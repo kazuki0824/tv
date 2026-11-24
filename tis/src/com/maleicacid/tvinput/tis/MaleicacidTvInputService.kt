@@ -16,6 +16,7 @@ class MaleicacidTvInputService : TvInputService() {
     override fun onCreate() {
         super.onCreate()
         registerUserUnlockDrainReceiver()
+        BootEpgSyncScheduler.schedulePeriodicRefresh(applicationContext)
         // サービス onCreate() からboot EPG同期は開始しない。
         // サービス作成直後にライブ session作成が続く場合があるため、boot排出は
         // boot/unlock receiverとライブ session解放後に処理し、tuner競合を避ける。
