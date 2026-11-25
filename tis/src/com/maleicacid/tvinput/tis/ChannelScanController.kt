@@ -121,7 +121,7 @@ class ChannelScanController(
         val reasons: List<String>,
     )
 
-    internal data class PublishSnapshotResult(
+    private data class PublishSnapshotResult(
         val changed: Int,
         val failures: List<TvProviderWriter.Diagnostic> = emptyList(),
         val hasCommittedProgramTarget: Boolean = false,
