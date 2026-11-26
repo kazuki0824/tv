@@ -215,7 +215,8 @@ jobs:
                              ("skipped", "failure", "error")) for case in cases), name
               if name == "RealTsHalSiIntegrationTest":
                   assert {case.get("name") for case in cases} == {"realTsProducesServiceAndProgramFacts", "realTsBurstLossAndRetransmissionStayWithinCandidate",
-                                                                "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation"}, name
+                                                                "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation",
+                                                                "initialScanRegistersTheSameCandidateAfterSdtRetransmission"}, name
               if name == "RealTsConsecutiveScanTest":
                   assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
                                                                   "previousCandidateSdtCallbackResumesDuringNextCollection"}, name
