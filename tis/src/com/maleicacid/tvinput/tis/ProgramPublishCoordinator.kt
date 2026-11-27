@@ -69,6 +69,7 @@ class ProgramPublishCoordinator(
 
     private data class LivePublication(
         val channelIds: Map<ServiceKey, Long>,
+        val satelliteServices: Set<ServiceKey>,
         val programs: List<ProgramRecord>,
         val windows: List<EpgUpdateWindow>,
         val verifiedEmptyServiceKeys: Set<ServiceKey>,
@@ -129,13 +130,13 @@ class ProgramPublishCoordinator(
             return ProgramPublishResult(0, 0, skippedUnchanged = 0)
         }
         val live = mode == ChannelScanController.PublishMode.LIVE_TUNE_REFRESH
-        val indexedChannelIds =
+        val indexedChannels =
             if (mode == ChannelScanController.PublishMode.SETUP_SCAN) {
                 null
             } else {
-                when (val result = tvProviderWriter.existingProgramChannels(allServiceKeys)) {
+                when (val result = tvProviderWriter.existingProgramChannels(allServiceKeys, allPrograms)) {
                     is TvProviderWriter.ExistingProgramChannelsResult.Success -> {
-                        result.channelIds
+                        result
                     }
 
                     is TvProviderWriter.ExistingProgramChannelsResult.Failure -> {
@@ -144,7 +145,7 @@ class ProgramPublishCoordinator(
                     }
                 }
             }
-        val allowed = filterServiceKeysForMode(mode, allServiceKeys, indexedChannelIds.orEmpty().keys, allowedServiceKeys)
+        val allowed = filterServiceKeysForMode(mode, allServiceKeys, indexedChannels?.channelIds.orEmpty().keys, allowedServiceKeys)
         val verifiedEmptyForAllowed = verifiedEmptyServiceKeys.intersect(allowed)
         val retryForAllowed = revalidateRetryWindows(allowed, updateWindows)
         val programs =
@@ -171,7 +172,8 @@ class ProgramPublishCoordinator(
         val livePublication =
             if (live) {
                 LivePublication(
-                    indexedChannelIds.orEmpty().filterKeys { it in allowed },
+                    indexedChannels?.channelIds.orEmpty().filterKeys { it in allowed },
+                    indexedChannels?.satelliteServices.orEmpty().intersect(allowed),
                     programs,
                     windows,
                     verifiedEmptyForAllowed,
@@ -184,7 +186,7 @@ class ProgramPublishCoordinator(
         }
         val publication =
             runCatching {
-                tvProviderWriter.prepareProgramPublication(programs, windows, verifiedEmptyForAllowed, indexedChannelIds)
+                tvProviderWriter.prepareProgramPublication(programs, windows, verifiedEmptyForAllowed, indexedChannels)
             }.getOrElse { error ->
                 enqueueRetryWindows(windows, failureClass = FailureClass.PROGRAM_PREPARATION_FAILED)
                 return ProgramPublishResult(
