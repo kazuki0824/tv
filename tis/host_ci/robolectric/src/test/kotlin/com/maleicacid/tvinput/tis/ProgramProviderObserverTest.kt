@@ -87,6 +87,7 @@ class ProgramProviderObserverTest {
                 "publishLivePrograms",
                 ReflectionHelpers.ClassParameter.from(List::class.java, emptyList<Any>()),
                 ReflectionHelpers.ClassParameter.from(ProgramPublishSnapshot::class.java, snapshot),
+                ReflectionHelpers.ClassParameter.from(ServiceKey::class.java, null),
             )
         }
 
