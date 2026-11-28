@@ -982,7 +982,7 @@ class PlaybackPipeline(
         val oldAudioMayRemain = audioInputQueued || outstandingAudioOutputs.isNotEmpty()
         val isolateOldAudio =
             sameAudioGraph && !samePid && oldAudioMayRemain &&
-                audioDecoder?.changesPresentationOnPidSwitch(selection.audioDualMono, selection.dualMonoPresentation) == true
+                audioDecoder?.mayChangePresentationOnPidSwitch(selection.audioDualMono) == true
         if (sameAudioGraph && !isolateOldAudio) {
             val oldFilter = audioFilter
             val switchGeneration = playbackGeneration
@@ -3037,16 +3037,9 @@ class PlaybackPipeline(
 
         fun hasAppliedPresentation(): Boolean = appliedPresentation != null
 
-        fun changesPresentationOnPidSwitch(
-            eit: Boolean?,
-            requested: DualMonoPresentation,
-        ): Boolean {
-            val layoutConfirmedByPmt = configuredFrontPair != null && stream.codecFacts.audioConfigHex != null
-            if (eit == true && independentStereo && layoutConfirmedByPmt) {
-                return appliedPresentation != requested
-            }
-            return appliedPresentation != null || (eit != false && configuredFrontPair != null)
-        }
+        // 宣言が同じでも新PIDの実フレームの配置を照合するまでは、適用中のモードが残るとみなさない。
+        fun mayChangePresentationOnPidSwitch(eit: Boolean?): Boolean =
+            hasAppliedPresentation() || (eit != false && configuredFrontPair != null)
 
         fun changePresentationInput(
             eit: Boolean?,

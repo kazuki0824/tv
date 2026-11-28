@@ -372,7 +372,8 @@ pub struct AacAdtsConfiguration {
 }
 
 /// 完全AUを再構成しない有限の構成probe。PCEがないframeは宣言長で送る。
-pub fn probe_adts_configuration(
+#[cfg(test)]
+pub(super) fn probe_adts_configuration(
     bytes: &[u8],
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
