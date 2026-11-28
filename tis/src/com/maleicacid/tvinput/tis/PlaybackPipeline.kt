@@ -979,8 +979,9 @@ class PlaybackPipeline(
             return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
         }
         // Codec、MediaSync、AudioTrackに残り得る旧音声へ新PIDのモードを適用しない。
+        val oldAudioMayRemain = audioInputQueued || outstandingAudioOutputs.isNotEmpty()
         val isolateOldAudio =
-            sameAudioGraph && !samePid && (audioInputQueued || outstandingAudioOutputs.isNotEmpty()) &&
+            sameAudioGraph && !samePid && oldAudioMayRemain &&
                 audioDecoder?.changesPresentationOnPidSwitch(selection.audioDualMono, selection.dualMonoPresentation) == true
         if (sameAudioGraph && !isolateOldAudio) {
             val oldFilter = audioFilter
@@ -1010,8 +1011,13 @@ class PlaybackPipeline(
                 onAudioPresentationChanged(playbackGeneration)
                 AudioSwitchResult(true, listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"))
             }.getOrElse { error ->
-                audioDecoder?.clearAppliedPresentation()
-                logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, "音声PID切替失敗: ${error.message}")
+                val detail = "音声PID切替失敗: ${error.message}"
+                if (oldAudioMayRemain && audioDecoder?.hasAppliedPresentation() == true) {
+                    handleAudioFailure(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, detail, selection.video == null)
+                } else {
+                    audioDecoder?.clearAppliedPresentation()
+                }
+                logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, detail)
                 AudioSwitchResult(
                     false,
                     listOf("AUDIO_PID_SWITCH_FAILED: ${error.message}"),
@@ -3028,6 +3034,8 @@ class PlaybackPipeline(
             receivedFrontPair = null
             aacDualMono = null
         }
+
+        fun hasAppliedPresentation(): Boolean = appliedPresentation != null
 
         fun changesPresentationOnPidSwitch(
             eit: Boolean?,
