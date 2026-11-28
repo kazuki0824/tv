@@ -132,8 +132,10 @@ class NativeAribSiParserCasDiscoveryTest {
                     ByteArray::class.java,
                     ByteArray::class.java,
                     Boolean::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
                 ).apply { isAccessible = true }
-        val result = method.invoke(null, ByteArray(0), null, false)
+        val result = method.invoke(null, ByteArray(0), null, false, -1, -1)
         check(result is com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto)
         check(result.status == com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending)
         check(result.reason == null && result.configuration == null)
@@ -148,8 +150,10 @@ class NativeAribSiParserCasDiscoveryTest {
                     ByteArray::class.java,
                     ByteArray::class.java,
                     Boolean::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
                 ).apply { isAccessible = true }
-        val thrown = runCatching { method.invoke(null, null, null, false) }.exceptionOrNull()
+        val thrown = runCatching { method.invoke(null, null, null, false, -1, -1) }.exceptionOrNull()
         check(thrown is java.lang.reflect.InvocationTargetException)
         val failure = thrown.cause
         check(failure is NativeSiException && failure.reason == NativeSiFailureReason.JNI_INPUT)
