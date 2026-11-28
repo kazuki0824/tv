@@ -655,9 +655,10 @@ class PlaybackPipeline(
         tuner: Tuner,
         channel: TunerController.ResolvedChannel,
         selection: TunerController.AvStreamSelection,
+        restartAacFormat: MediaFormat? = null,
     ): StartResult =
         try {
-            startOnPlaybackExecutor(tuner, channel, selection)
+            startOnPlaybackExecutor(tuner, channel, selection, restartAacFormat)
         } catch (error: RuntimeException) {
             // 部分生成した資源も既存の停止処理で回収し、未完義務はResourceCleanupに残す。
             val cleanupFailure = runCatching { stopOnPlaybackExecutor() }.exceptionOrNull()
@@ -972,11 +973,16 @@ class PlaybackPipeline(
                 previous.audio.codecFacts == audio.codecFacts &&
                 PcmChannelMaskPolicy.multichannelMask(previous.audioChannelConfiguration) ==
                 PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
-        if (sameVideoClock && sameAudioFormat && audioDecoder != null) {
-            if (previous?.audio?.elementaryPid == audio.elementaryPid && audioFilter != null) {
-                return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
-            }
-            // 同一クロック・同一構成ならDecoder/AudioTrack/MediaSyncは継続してPID入力だけ替える。
+        val sameAudioGraph = sameVideoClock && sameAudioFormat && audioDecoder != null
+        val samePid = previous?.audio?.elementaryPid == audio.elementaryPid
+        if (sameAudioGraph && samePid && audioFilter != null) {
+            return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
+        }
+        // Codec、MediaSync、AudioTrackに残り得る旧音声へ新PIDのモードを適用しない。
+        val isolateOldAudio =
+            sameAudioGraph && !samePid && (audioInputQueued || outstandingAudioOutputs.isNotEmpty()) &&
+                audioDecoder?.changesPresentationOnPidSwitch(selection.audioDualMono, selection.dualMonoPresentation) == true
+        if (sameAudioGraph && !isolateOldAudio) {
             val oldFilter = audioFilter
             val switchGeneration = playbackGeneration
             audioFilter = null
@@ -1013,11 +1019,12 @@ class PlaybackPipeline(
                 )
             }
         }
-        // PID-only切替では映像世代を保持する。全再生成の経路だけSurfaceを要求する。
+        // 全再生成の経路だけSurfaceを要求する。
         if (selection.video != null && surface?.isValid != true) {
             return AudioSwitchResult(false, listOf("有効な映像Surfaceを待機しています"))
         }
-        val restarted = startRequestedPlayback(tuner, channel, selection)
+        val restartAacFormat = if (isolateOldAudio) audioDecoder?.aacFormatForRestart() else null
+        val restarted = startRequestedPlayback(tuner, channel, selection, restartAacFormat)
         return AudioSwitchResult(
             switchedAudio = restarted.startedAudio,
             diagnostics = restarted.diagnostics + "MEDIASYNC_GENERATION_RECREATED_FOR_AUDIO_SWITCH",
@@ -3022,6 +3029,16 @@ class PlaybackPipeline(
             aacDualMono = null
         }
 
+        fun changesPresentationOnPidSwitch(
+            eit: Boolean?,
+            requested: DualMonoPresentation,
+        ): Boolean {
+            if (eit == true && independentStereo && configuredFrontPair != null && stream.codecFacts.audioConfigHex != null) {
+                return appliedPresentation != requested
+            }
+            return appliedPresentation != null || (eit != false && configuredFrontPair != null)
+        }
+
         fun changePresentationInput(
             eit: Boolean?,
             requested: DualMonoPresentation,
@@ -3124,19 +3141,9 @@ class PlaybackPipeline(
             if (!current()) return false
             if (format == null) {
                 if (observed.hasProgramConfig || observed.elementOrder == null) return false
-                return when (NativeAribSiParser.matchesObservedAacConfiguration(observed, configured)) {
-                    true -> {
-                        configuredAacMatchesInput = true
-                        false
-                    }
-
-                    false -> {
-                        configuredAacMatchesInput = false
-                        restartWithInferredAacFormat(frame, current)
-                    }
-
-                    null -> false
-                }
+                val matches = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured) ?: return false
+                configuredAacMatchesInput = matches
+                return !matches && restartWithInferredAacFormat(frame, current)
             }
             val asc = aacAsc(format) ?: return false
             val changed =
