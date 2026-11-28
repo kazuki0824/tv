@@ -1053,9 +1053,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     adts: JByteArray<'_>,
     asc: JByteArray<'_>,
     infer_missing_pce_layout: jboolean,
+    observed_key: jint,
+    observed_element_order: jint,
 ) -> jobject {
     use maleicacid_arib_si_engine_core::codec_signaling::{
-        probe_adts_configuration, AacConfigurationProbe,
+        probe_adts_configuration_with_observed_layout, AacConfigurationProbe,
     };
     let input = bounded_codec_bytes(&mut env, &adts, 64 * 1024);
     let config = if asc.is_null() {
@@ -1065,7 +1067,15 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     };
     let result = match (input, config) {
         (Ok(input), Ok(config)) => {
-            probe_adts_configuration(&input, config.as_deref(), infer_missing_pce_layout != 0)
+            let observation = u16::try_from(observed_key)
+                .ok()
+                .zip(u16::try_from(observed_element_order).ok());
+            probe_adts_configuration_with_observed_layout(
+                &input,
+                config.as_deref(),
+                infer_missing_pce_layout != 0,
+                observation,
+            )
         }
         (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
             return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))

@@ -4,6 +4,7 @@ import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import java.nio.ByteBuffer
 
 internal class UnsupportedCodecFormat(
@@ -125,12 +126,13 @@ internal object CodecFormatPolicy {
         facts: AribCodecFacts,
         signaledCodec: String?,
         inferMissingPceLayout: Boolean = false,
+        observed: AacFramePresentationDto? = null,
     ): MediaFormat? {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
         val config =
             try {
                 com.maleicacid.tvinput.aribsi.NativeAribSiParser
-                    .probeAacConfiguration(bytes, facts.audioConfigHex, inferMissingPceLayout)
+                    .probeAacConfiguration(bytes, facts.audioConfigHex, inferMissingPceLayout, observed)
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null
