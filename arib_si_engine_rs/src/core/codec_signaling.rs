@@ -701,6 +701,26 @@ fn front_pair_key(frequency: u8, tags: [u8; 2]) -> i32 {
     ((0x900 | (i32::from(frequency) << 4)) << 8) | (i32::from(tags[0]) << 4) | i32::from(tags[1])
 }
 
+/// 構文で確定済みの固定ステレオを保持できるかだけを照合する。
+pub fn matches_confirmed_adts_stereo(
+    prefix: [u8; 8],
+    protected_payload_start: u8,
+    frame_length: usize,
+    confirmed_configuration: u16,
+) -> bool {
+    let payload_start = if aac_elements::adts_payload_offset(prefix[1]) == 7 {
+        prefix[7]
+    } else {
+        protected_payload_start
+    };
+    let fixed_stereo = prefix[2] & 1 == 0 && prefix[3] >> 6 == 2;
+    // 先頭PCEは、全体を判定できない場合でも既存の構成照合に渡す。
+    fixed_stereo
+        && prefix[6] & 3 == 0
+        && payload_start >> 5 != 5
+        && aac_elements::adts_frame_header(&prefix) == Some((frame_length, confirmed_configuration))
+}
+
 pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFramePresentationDto {
     use crate::codec_probe_dto::{AacFramePresentationDto, AacProbeStatusDto};
     if frame.len() < 7 {
@@ -744,7 +764,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFrameP
             }
             None => {
                 // 主副を確定できなくても、先頭PCEがあれば構成probeに照合を委ねる。
-                let payload = if frame[1] & 1 == 0 { 9 } else { 7 };
+                let payload = aac_elements::adts_payload_offset(frame[1]);
                 (None, None, None, frame[payload] >> 5 == 5)
             }
         };
@@ -801,6 +821,47 @@ mod tests {
         0xff, 0xf1, 0x4c, 0, 2, 0x1f, 0xfc, 0xa0, 0x99, 0, 0, 0, 2, 1, 0xab, 0xe0,
     ];
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
+
+    #[test]
+    fn confirmed_adts_stereo_checks_length_configuration_and_leading_pce() {
+        let protected = [0xff, 0xf8, 0x4c, 0x80, 2, 0, 4, 0x33];
+        let unprotected = [0xff, 0xf9, 0x4c, 0x80, 1, 0xc0, 4, 0x20];
+        let (length, configuration) = aac_elements::adts_frame_header(&protected).unwrap();
+        assert!(matches_confirmed_adts_stereo(
+            protected,
+            0x20,
+            length,
+            configuration
+        ));
+        assert!(matches_confirmed_adts_stereo(
+            unprotected,
+            0,
+            14,
+            configuration
+        ));
+        assert!(!matches_confirmed_adts_stereo(
+            protected,
+            0x20,
+            length - 1,
+            configuration
+        ));
+        assert!(!matches_confirmed_adts_stereo(
+            protected,
+            0xa0,
+            length,
+            configuration
+        ));
+        for (index, byte) in [(2, 0x54), (3, 0), (6, 5)] {
+            let mut changed = protected;
+            changed[index] = byte;
+            assert!(!matches_confirmed_adts_stereo(
+                changed,
+                0x20,
+                length,
+                configuration
+            ));
+        }
+    }
 
     #[test]
     fn adts_pce_is_relocated_to_asc_alignment_with_exact_comment() {

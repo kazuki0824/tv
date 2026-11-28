@@ -75,6 +75,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -2233,6 +2234,43 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun confirmedFixedStereoKeepsPresentationWithoutProbingEachFrame() {
+        registerAacDecoder()
+        val protected = aacBytes("fff84c8002000433b42064000190000e")
+        val unprotected = aacBytes("fff94c8001c0042064000190000e")
+        val malformed = protected.copyOf().also { it[it.lastIndex] = 0 }
+        val leadingPce = malformed.copyOf().also { it[9] = 0xa0.toByte() }
+        assertNull(NativeAribSiParser.adtsPresentation(malformed).dualMono)
+        assertTrue(NativeAribSiParser.adtsPresentation(leadingPce).hasProgramConfig)
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+
+            fixture.feedAac(malformed)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertNull(ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            val beforeConfirmation = AacProbeBoundary.presentationProbes.get()
+            fixture.feedAac(protected)
+            assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(false, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            fixture.feedAac(protected)
+            fixture.feedAac(unprotected, offset = 3)
+            fixture.feedAac(malformed)
+            assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(false, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+
+            fixture.feedAac(leadingPce)
+            fixture.feedAac(protected.copyOf(12))
+            assertEquals(beforeConfirmation + 3, AacProbeBoundary.presentationProbes.get())
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
     private fun registerAacDecoder() {
         val lcProfile =
             MediaCodecInfo.CodecProfileLevel().apply {
@@ -2795,10 +2833,13 @@ class PlaybackFilterAdmissionTest {
         return undecidable
     }
 
-    private fun Fixture.feedAac(frame: ByteArray): NativeMediaEvent {
-        val event = mediaEvent(frame.size.toLong())
+    private fun Fixture.feedAac(
+        frame: ByteArray,
+        offset: Int = 0,
+    ): NativeMediaEvent {
+        val event = mediaEvent(frame.size.toLong(), offset = offset.toLong())
         val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
-        Shadow.extract<NativeLinearBlock>(block).data = frame
+        Shadow.extract<NativeLinearBlock>(block).data = if (offset == 0) frame else ByteArray(offset) + frame
         val nativeEvent = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
         deliver(ReflectionHelpers.getField(pipeline, "audioFilter"), event)
         drain()
@@ -5704,17 +5745,16 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
-        fun probeDualMono(frame: ByteArray): AacFramePresentationDto? =
-            if (failNext.getAndSet(false)) {
-                null
-            } else {
-                Shadow.directlyOn(
-                    parser,
-                    NativeAribSiParser.Companion::class.java,
-                    "probeDualMono",
-                    ReflectionHelpers.ClassParameter.from(ByteArray::class.java, frame),
-                )
-            }
+        fun probeDualMono(frame: ByteArray): AacFramePresentationDto? {
+            presentationProbes.incrementAndGet()
+            if (failNext.getAndSet(false)) return null
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "probeDualMono",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, frame),
+            )
+        }
 
         @Implementation
         fun nativeMatchesObservedAacConfiguration(
@@ -5746,6 +5786,7 @@ class PlaybackFilterAdmissionTest {
 
         companion object {
             val failNext = AtomicBoolean()
+            val presentationProbes = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
             val failNextObservedMatch = AtomicBoolean()
             val failNextConfiguredFrontPair = AtomicBoolean()

@@ -927,6 +927,32 @@ fn bounded_codec_bytes(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeKeepsAdtsStereo(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    prefix: jlong,
+    protected_payload_start: jint,
+    frame_length: jint,
+    confirmed_configuration: jint,
+) -> jboolean {
+    let (Ok(payload_start), Ok(length), Ok(configuration)) = (
+        u8::try_from(protected_payload_start),
+        usize::try_from(frame_length),
+        u16::try_from(confirmed_configuration),
+    ) else {
+        return jboolean::from(false);
+    };
+    jboolean::from(
+        maleicacid_arib_si_engine_core::codec_signaling::matches_confirmed_adts_stereo(
+            prefix.to_be_bytes(),
+            payload_start,
+            length,
+            configuration,
+        ),
+    )
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_probeDualMono(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,

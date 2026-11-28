@@ -31,13 +31,21 @@ pub(super) fn adts_frame_header(frame: &[u8]) -> Option<(usize, u16)> {
     let size = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
     if h[0] != 255
         || h[1] & 0xf6 != 0xf0
-        || size <= if h[1] & 1 == 0 { 9 } else { 7 }
+        || size <= adts_payload_offset(h[1])
         || (h[2] >> 2) & 15 >= 13
     {
         return None;
     }
     let key = (u16::from(h[1] & 8) << 8) | (u16::from(h[2] & 0xfd) << 2) | u16::from(h[3] >> 6);
     Some((size, key))
+}
+
+pub(super) fn adts_payload_offset(sync_low: u8) -> usize {
+    if sync_low & 1 == 0 {
+        9
+    } else {
+        7
+    }
 }
 
 #[cfg(test)]
@@ -60,7 +68,7 @@ pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
         return None;
     }
     let mut bits = AudioConfigBits {
-        bytes: frame.get(if h[1] & 1 != 0 { 7 } else { 9 }..)?,
+        bytes: frame.get(adts_payload_offset(h[1])..)?,
         offset: 0,
     };
     let mut tags = [0u16; 4];
