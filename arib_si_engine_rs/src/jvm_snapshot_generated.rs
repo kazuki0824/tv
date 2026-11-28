@@ -257,7 +257,7 @@ pub(super) fn aac_frame_to_java<'local>(
     let result = new_generated(
         env,
         "AacFramePresentationDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;Z)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;ZZ)V",
         &[
             JValue::Object(&status),
             JValue::Object(&reason),
@@ -266,6 +266,7 @@ pub(super) fn aac_frame_to_java<'local>(
             JValue::Object(&pair),
             JValue::Object(&element_order),
             JValue::Bool(u8::from(value.has_program_config)),
+            JValue::Bool(u8::from(value.fixed_stereo)),
         ],
     );
     for object in [status, reason, configuration, fact, pair, element_order] {
