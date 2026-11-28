@@ -2791,7 +2791,7 @@ class PlaybackPipeline(
                 if (observed.hasProgramConfig || observed.elementOrder == null) return false
                 val matches = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured) ?: return false
                 configuredAacMatchesInput = matches
-                return !matches && restartWithInferredAacFormat(frame, current)
+                return !matches && restartWithInferredAacFormat(frame, observed, current)
             }
             val asc = aacAsc(format) ?: return false
             val changed =
@@ -2803,6 +2803,7 @@ class PlaybackPipeline(
         // 不一致を確定した現入力だけから合成し、同じ構成のPCE由来設定は維持する。
         private fun restartWithInferredAacFormat(
             frame: ByteArray,
+            observed: AacFramePresentationDto,
             current: () -> Boolean,
         ): Boolean {
             val replacement =
@@ -2812,6 +2813,7 @@ class PlaybackPipeline(
                         stream.codecFacts,
                         stream.codec,
                         inferMissingPceLayout = true,
+                        observed = observed,
                     )
                 } catch (_: UnsupportedCodecFormat) {
                     null

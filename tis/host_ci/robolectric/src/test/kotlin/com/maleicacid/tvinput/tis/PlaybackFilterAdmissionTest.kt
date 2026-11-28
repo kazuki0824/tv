@@ -4671,6 +4671,8 @@ class PlaybackFilterAdmissionTest {
             adts: ByteArray,
             asc: ByteArray?,
             inferMissingPceLayout: Boolean,
+            observedKey: Int,
+            observedElementOrder: Int,
         ): AacConfigurationProbeDto {
             if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
                 throw NativeSiException("JNI_INPUT", "新ASC合成の障害注入")
@@ -4682,6 +4684,8 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(ByteArray::class.java, adts),
                 ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
                 ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inferMissingPceLayout),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedKey),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
             )
         }
 
