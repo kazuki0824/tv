@@ -3063,11 +3063,13 @@ class PlaybackPipeline(
             current: () -> Boolean,
         ) {
             if (kind != AudioCodecKind.AAC_ADTS || sample.size !in 7..8191) return
+            val mapped = runCatching { sample.block.map().duplicate() }.getOrNull() ?: return
+            if (sample.offset > mapped.limit() - sample.size) return
+            mapped.position(sample.offset)
+            mapped.limit(sample.offset + sample.size)
+            if (canKeepAdtsStereo(mapped, sample, current)) return
             val bytes =
                 runCatching {
-                    val mapped = sample.block.map().duplicate()
-                    mapped.position(sample.offset)
-                    mapped.limit(sample.offset + sample.size)
                     val bytes = ByteArray(sample.size)
                     mapped.get(bytes)
                     bytes
@@ -3084,6 +3086,25 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) reportAacPresentationFailure(error)
             }
+        }
+
+        @Suppress("MagicNumber", "ReturnCount")
+        private fun canKeepAdtsStereo(
+            mapped: ByteBuffer,
+            sample: MediaSample,
+            current: () -> Boolean,
+        ): Boolean {
+            val configuration = aacConfiguration ?: return false
+            if (aacDualMono != false || receivedAacElementOrder != null) return false
+            if (configuredAacAsc == null || !hasConfiguredCodec()) return false
+            if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
+            val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
+            return NativeAribSiParser.matchesConfirmedAdtsStereo(
+                mapped.getLong(sample.offset),
+                protectedPayloadStart,
+                sample.size,
+                configuration,
+            )
         }
 
         private fun reportAacPresentationFailure(error: NativeSiException) {
