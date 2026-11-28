@@ -371,12 +371,23 @@ class NativeAribSiParser : AutoCloseable {
         internal fun observedAacConfigurationMismatch(
             frame: AacFramePresentationDto,
             asc: ByteArray,
-        ): Boolean =
-            nativeMatchesObservedAacConfiguration(
-                checkNotNull(frame.configuration),
-                frame.elementOrder ?: -1,
-                asc,
-            ) == 0
+        ): Boolean = matchesObservedAacConfiguration(frame, asc) == false
+
+        internal fun matchesObservedAacConfiguration(
+            frame: AacFramePresentationDto,
+            asc: ByteArray,
+        ): Boolean? =
+            when (
+                nativeMatchesObservedAacConfiguration(
+                    checkNotNull(frame.configuration),
+                    frame.elementOrder ?: -1,
+                    asc,
+                )
+            ) {
+                0 -> false
+                1 -> true
+                else -> null
+            }
 
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 
