@@ -3033,7 +3033,8 @@ class PlaybackPipeline(
             eit: Boolean?,
             requested: DualMonoPresentation,
         ): Boolean {
-            if (eit == true && independentStereo && configuredFrontPair != null && stream.codecFacts.audioConfigHex != null) {
+            val layoutConfirmedByPmt = configuredFrontPair != null && stream.codecFacts.audioConfigHex != null
+            if (eit == true && independentStereo && layoutConfirmedByPmt) {
                 return appliedPresentation != requested
             }
             return appliedPresentation != null || (eit != false && configuredFrontPair != null)
