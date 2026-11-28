@@ -657,7 +657,7 @@ fn matches_aac_layout(
     has_program_config: bool,
     asc: &[u8],
 ) -> Option<bool> {
-    let channel_configuration = (configuration & 7) as u8;
+    let channel_configuration = adts_channel_configuration(configuration);
     let frequency_index = ((configuration >> 4) & 15) as u8;
     // ADTSの通常probeで生成する2バイトの固定構成AAC LC ASC。
     if asc.len() == 2 && asc[1] & 0x07 == 0 {
@@ -713,12 +713,15 @@ pub fn matches_confirmed_adts_stereo(
     } else {
         protected_payload_start
     };
-    let fixed_stereo = prefix[2] & 1 == 0 && prefix[3] >> 6 == 2;
     // 先頭PCEは、全体を判定できない場合でも既存の構成照合に渡す。
-    fixed_stereo
+    adts_channel_configuration(confirmed_configuration) == 2
         && prefix[6] & 3 == 0
         && payload_start >> 5 != 5
         && aac_elements::adts_frame_header(&prefix) == Some((frame_length, confirmed_configuration))
+}
+
+fn adts_channel_configuration(configuration: u16) -> u8 {
+    (configuration & 7) as u8
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFramePresentationDto {
@@ -750,7 +753,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFrameP
                     front_pair_key((frame[2] >> 2) & 15, tags)
                 });
                 // 構成0の2要素を、型とタグを各4ビットで並べた比較値にする。
-                let element_order = (((frame[2] & 1) | (frame[3] >> 6)) == 0).then(|| {
+                let element_order = (adts_channel_configuration(configuration) == 0).then(|| {
                     i32::from(u16::from_be_bytes(
                         parsed.first_elements.map(|(kind, tag)| (kind << 4) | tag),
                     ))
@@ -776,6 +779,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFrameP
         front_pair,
         element_order,
         has_program_config,
+        fixed_stereo: dual_mono == Some(false) && adts_channel_configuration(configuration) == 2,
     }
 }
 

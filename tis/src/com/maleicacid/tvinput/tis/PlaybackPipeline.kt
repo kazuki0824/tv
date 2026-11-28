@@ -2638,7 +2638,7 @@ class PlaybackPipeline(
         private var volume: Float = initialVolume
         private var dualMonoPresentation: DualMonoPresentation = initialDualMonoPresentation
         private var eitDualMono: Boolean? = dualMono
-        private var aacConfiguration: Int? = null
+        private var receivedAacFrame: AacFramePresentationDto? = null
         private var receivedAacElementOrder: Int? = null
         private var aacDualMono: Boolean? = null
         private var aacInputCurrent: (() -> Boolean)? = null
@@ -2668,7 +2668,7 @@ class PlaybackPipeline(
         }
 
         private fun clearReceivedAacPresentation() {
-            aacConfiguration = null
+            receivedAacFrame = null
             receivedAacElementOrder = null
             receivedFrontPair = null
             aacDualMono = null
@@ -2733,8 +2733,7 @@ class PlaybackPipeline(
             sample: MediaSample,
             current: () -> Boolean,
         ): Boolean {
-            val configuration = aacConfiguration ?: return false
-            if (aacDualMono != false || receivedAacElementOrder != null) return false
+            val configuration = receivedAacFrame?.takeIf { it.fixedStereo }?.configuration ?: return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
@@ -2768,7 +2767,8 @@ class PlaybackPipeline(
             current: () -> Boolean,
         ) {
             val configuration = checkNotNull(value.configuration)
-            val sameConfiguration = aacConfiguration == configuration && aacInputCurrent?.invoke() == true
+            val sameConfiguration =
+                receivedAacFrame?.configuration == configuration && aacInputCurrent?.invoke() == true
             val fact = value.dualMono ?: aacDualMono.takeIf { sameConfiguration }
             val pair = if (value.dualMono == null && sameConfiguration) receivedFrontPair else value.frontPair
             val order = value.elementOrder ?: receivedAacElementOrder.takeIf { sameConfiguration }
@@ -2779,7 +2779,7 @@ class PlaybackPipeline(
             receivedAacElementOrder = order
             if (samePresentation) return
             receivedFrontPair = pair
-            aacConfiguration = configuration
+            receivedAacFrame = value
             aacDualMono = fact
             reconcilePresentation()
             onAudioPresentationChanged(generation)
@@ -2856,7 +2856,7 @@ class PlaybackPipeline(
             if (audioTrack == null) return
             val fact = eitDualMono ?: aacDualMono.takeIf { aacInputCurrent?.invoke() == true }
             val matchesLayout =
-                if (aacInputCurrent?.invoke() == true && aacConfiguration != null) {
+                if (aacInputCurrent?.invoke() == true && receivedAacFrame != null) {
                     receivedFrontPair == configuredFrontPair && aacDualMono == true
                 } else {
                     stream.codecFacts.audioConfigHex != null
