@@ -3150,8 +3150,7 @@ class PlaybackPipeline(
             val changed =
                 !asc.contentEquals(configured) && !NativeAribSiParser.sameAacDecoderConfiguration(configured, asc)
             configuredAacMatchesInput = !changed
-            if (changed) return restartPlaybackWithAacFormat(generation, format)
-            return false
+            return changed && restartPlaybackWithAacFormat(generation, format)
         }
 
         // 不一致を確定した現入力だけから合成し、同じ構成のPCE由来設定は維持する。
