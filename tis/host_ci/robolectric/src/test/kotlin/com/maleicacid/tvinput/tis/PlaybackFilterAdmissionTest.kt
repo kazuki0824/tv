@@ -2587,9 +2587,9 @@ class PlaybackFilterAdmissionTest {
     @Test
     fun switchedAudioCanReuseAscVerifiedOnTheNewInput() {
         registerAacDecoder()
-        val pce = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
-        val noPce = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
-        val asc = aacBytes("118004c40400211000")
+        val pce = aacBytes("fff94c00035ffca0990004000200000000000010000020004ab8")
+        val noPce = aacBytes("fff94c00025ffc0000000010000020004ab8")
+        val asc = aacBytes("118004c80020001000")
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -2605,13 +2605,19 @@ class PlaybackFilterAdmissionTest {
             val nextFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
             assertTrue(nextFilter !== previousFilter)
             assertEquals(1, Shadow.extract<NativeFilter>(previousFilter).closes)
+            val late = mappedMediaEvent()
+            deliver(previousFilter, late)
+            fixture.drain()
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(late).releases)
             fixture.feedAac(undecidableProtectedAac(noPce, asc))
+            assertNull(
+                fixture.executor.callControl(5_000L) {
+                    ReflectionHelpers.callInstanceMethod<MediaFormat?>(decoder, "aacFormatForRestart")
+                },
+            )
             assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(noPce, asc))
             val matching = fixture.feedAac(noPce)
             assertEquals(0, matching.releases)
-            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
-            assertNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "configuredAacFormat"))
-            fixture.feedAac(pce)
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
             verifyAacRouteRestart(fixture, start.generation)

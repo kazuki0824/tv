@@ -2994,6 +2994,7 @@ class PlaybackPipeline(
         private var startupAacFormat: MediaFormat? = null
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
+        private var configuredAacMatchesInput = false
         private var configuredFrontPair: Int? = null
         private var receivedFrontPair: Int? = null
         private var appliedPresentation: DualMonoPresentation? = null
@@ -3003,11 +3004,12 @@ class PlaybackPipeline(
             startupAacFormat = format
         }
 
-        fun aacFormatForRestart(): MediaFormat? = configuredAacFormat.takeIf { aacInputCurrent?.invoke() == true }
+        fun aacFormatForRestart(): MediaFormat? =
+            configuredAacFormat.takeIf { configuredAacMatchesInput && aacInputCurrent?.invoke() == true }
 
         fun invalidateAudioInput() {
             startupAacFormat = null
-            configuredAacFormat = null
+            configuredAacMatchesInput = false
             aacInputCurrent = null
             clearReceivedAacPresentation()
             onAudioPresentationChanged(generation)
@@ -3094,7 +3096,7 @@ class PlaybackPipeline(
             val samePresentation = sameConfiguration && aacDualMono == fact && receivedFrontPair == pair
             // 構成キーと主副が同じでも、判定できた音声要素の配置が変われば照合する。
             val recheckConfiguration = !sameConfiguration || value.hasProgramConfig || order != receivedAacElementOrder
-            if (recheckConfiguration && restartForInBandAacChange(bytes, value.hasProgramConfig, current)) return
+            if (recheckConfiguration && restartForInBandAacChange(bytes, value, current)) return
             receivedAacElementOrder = order
             if (samePresentation) return
             receivedFrontPair = pair
@@ -3108,7 +3110,7 @@ class PlaybackPipeline(
         @Suppress("ReturnCount")
         private fun restartForInBandAacChange(
             frame: ByteArray,
-            hasProgramConfig: Boolean,
+            observed: AacFramePresentationDto,
             current: () -> Boolean,
         ): Boolean {
             val configured = configuredAacAsc ?: return false
@@ -3121,15 +3123,26 @@ class PlaybackPipeline(
                 }
             if (!current()) return false
             if (format == null) {
-                if (hasProgramConfig) return false
-                val matches = NativeAribSiParser.matchesInheritedAacConfiguration(frame, configured)
-                return matches == false && restartWithInferredAacFormat(frame, current)
+                if (observed.hasProgramConfig || observed.elementOrder == null) return false
+                return when (NativeAribSiParser.matchesObservedAacConfiguration(observed, configured)) {
+                    true -> {
+                        configuredAacMatchesInput = true
+                        false
+                    }
+
+                    false -> {
+                        configuredAacMatchesInput = false
+                        restartWithInferredAacFormat(frame, current)
+                    }
+
+                    null -> false
+                }
             }
             val asc = aacAsc(format) ?: return false
             val changed =
                 !asc.contentEquals(configured) && !NativeAribSiParser.sameAacDecoderConfiguration(configured, asc)
+            configuredAacMatchesInput = !changed
             if (changed) return restartPlaybackWithAacFormat(generation, format)
-            configuredAacFormat = format
             return false
         }
 
@@ -3282,6 +3295,7 @@ class PlaybackPipeline(
                 }
             }
             configuredAacFormat = format.takeIf { configuredAacAsc != null && stream.codecFacts.audioConfigHex == null }
+            configuredAacMatchesInput = configuredAacFormat != null
             configuredFrontPair =
                 try {
                     configuredAacAsc?.let(NativeAribSiParser::frontPairForDecoder)
