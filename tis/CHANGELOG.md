@@ -17,6 +17,11 @@
 - 字幕のSDK 35試験をPES Filterから入力を確立するfixtureへ更新した。同一構成での言語保持、同一PIDのcomponentTag変更時のFilter交換と旧言語の失効、新しい入力の言語公開、AV再生世代の維持を確認する。Filterの開始失敗では再開用の字幕選択を維持し、次回SI評価での成功時にだけ更新することも検査する。
 - 未実施の検証は、LineageOS製品ビルド、実機・VMの放送波入力によるPMT切替の確認、CTS/VTS。
 
+# 2026-11-29 PCM残借用の回帰試験を部分返却の契約に合わせる（#241）
+
+- `mixerops_tests` で2フレームを取得し、1フレームだけ返却して残借用を作る。試験用の供給元は取得要求の上限を守る。`reset()` 前は返却0回、実行後とラッパー破棄後は1回であることを検査する。
+- 指定LineageOSの `CopyBufferProvider` 実装を使ったLinuxホストの当該GoogleTest 1件は成功した。AndroidのSoongビルドおよび実機での出力確認は未実施。
+
 # 2026-11-29 Track破棄時にPCMの残借用を返す（#241）
 
 - 通常MixerのDualMonoBufferProviderはTrackのデストラクター本体で残るPCMの借用を返し、tee patchのロック・参照がメンバー破棄で失われる前に`Track::releaseBuffer()`を完了する。部分消費後にflushを伴わず停止・解放した場合も、通常PCMを含めて同じ寿命順とする。
