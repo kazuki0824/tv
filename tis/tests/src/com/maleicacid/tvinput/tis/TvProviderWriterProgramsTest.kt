@@ -238,7 +238,9 @@ class TvProviderWriterProgramsTest {
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val (first, second) = seedPresentFollowing(writer)
         val secondId =
-            store.programs.entries.single { it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 11 }.key
+            store.programs.entries
+                .single { it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 11 }
+                .key
         val replacement =
             second.copy(
                 eventId = 12,
@@ -262,7 +264,11 @@ class TvProviderWriterProgramsTest {
         val result = writer.upsertProgramsForWindows(listOf(first, replacement, moved), listOf(window))
         check(result.failures.isEmpty() && result.inserted == 1 && result.updated == 2) { result.toString() }
         check(key in result.succeededServiceKeys) { result.toString() }
-        check(store.programs.values.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }.toSet() == setOf(10, 11, 12))
+        check(
+            store.programs.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet() == setOf(10, 11, 12),
+        )
         val updated = store.programs.getValue(secondId)
         check(updated.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
         val inserted = store.programs.values.single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 12 }
