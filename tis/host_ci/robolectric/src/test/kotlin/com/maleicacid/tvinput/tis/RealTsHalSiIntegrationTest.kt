@@ -13,6 +13,7 @@ import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.maleicacid.tvinput.aribsi.AribComponentProjectionPolicy
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -489,6 +490,15 @@ class RealTsHalSiIntegrationTest {
             val facts = checkNotNull(registration.semanticFactsByServiceKey[service.serviceKey])
             assertEquals(reference.getBoolean("partial_reception"), facts.partialReception)
         }
+        val selectedService = actual.getValue(expected.getInt("selected_service_id"))
+        val captionStream = selectedService.streams.single { it.elementaryPid.value == 276 }
+        assertTrue(captionStream.isCaption)
+        assertTrue(TunerSelectionPolicy.isCaptionStream(captionStream))
+        assertTrue(
+            AribComponentProjectionPolicy
+                .componentsForService(selectedService)
+                .subtitle.any { it.esPid == captionStream.elementaryPid },
+        )
         val broadcastSystem = ServicePolicyEvaluator.expectedSmdBroadcastSystem(SiDiscoveryProfile.ISDB_T)
         val ready =
             registration.services.filter { service ->
