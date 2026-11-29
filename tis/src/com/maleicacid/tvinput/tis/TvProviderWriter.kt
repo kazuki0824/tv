@@ -503,24 +503,29 @@ class TvProviderWriter private constructor(
                     val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
                     return rows.any { row ->
                         row.sourceTableId < program.source.tableId &&
-                            (row.programId == existingEntry?.programId ||
-                                (row.startTimeMillis < programEnd && program.startTimeMillis < row.endTimeMillis))
-                    } || incomingPf.any { other ->
-                        other.source.tableId < program.source.tableId && other.startTimeMillis < programEnd &&
-                            program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(other))
-                    }
+                            (
+                                row.programId == existingEntry?.programId ||
+                                    (row.startTimeMillis < programEnd && program.startTimeMillis < row.endTimeMillis)
+                            )
+                    } ||
+                        incomingPf.any { other ->
+                            other.source.tableId < program.source.tableId && other.startTimeMillis < programEnd &&
+                                program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(other))
+                        }
                 }
 
                 // 同じ公開で移動できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
                 val movedPfRowIds =
-                    incomingPf.mapNotNull { program ->
-                        val entry = matchingExistingEntry(program) ?: return@mapNotNull null
-                        entry.takeIf {
-                            it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                it.startTimeMillis != program.startTimeMillis &&
-                                !blockedByPf(program, entry, existingPfRows)
-                        }?.programId
-                    }.toSet()
+                    incomingPf
+                        .mapNotNull { program ->
+                            val entry = matchingExistingEntry(program) ?: return@mapNotNull null
+                            entry
+                                .takeIf {
+                                    it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                        it.startTimeMillis != program.startTimeMillis &&
+                                        !blockedByPf(program, entry, existingPfRows)
+                                }?.programId
+                        }.toSet()
                 val pfRows = existingPfRows.filterNot { it.programId in movedPfRowIds }
                 val publicationKeys = linkedSetOf<String>()
                 val writes =
