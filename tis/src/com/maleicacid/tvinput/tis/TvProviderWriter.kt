@@ -466,6 +466,7 @@ class TvProviderWriter private constructor(
                     val existingId: Long?,
                 )
                 val incomingPf = sortedPrograms.map { it.first }.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
+
                 fun matchingExistingEntry(program: ProgramRecord): ExistingProgramIndexEntry? {
                     val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
                     val guardStart =
@@ -481,12 +482,14 @@ class TvProviderWriter private constructor(
                 }
                 // 同じ公開で時刻を更新する行は、旧区間ではなく受信したp/fの新区間で保護する。
                 val movedActualPfRowIds =
-                    incomingPf.filter { it.source.tableId == EIT_PF_ACTUAL }.mapNotNull { program ->
-                        matchingExistingEntry(program)?.takeIf { entry ->
-                            entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                entry.startTimeMillis != program.startTimeMillis
-                        }?.programId
-                    }.toSet()
+                    incomingPf
+                        .filter { it.source.tableId == EIT_PF_ACTUAL }
+                        .mapNotNull { program ->
+                            matchingExistingEntry(program)?.takeIf { entry ->
+                                entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                    entry.startTimeMillis != program.startTimeMillis
+                            }?.programId
+                        }.toSet()
                 val incomingPfByKey = incomingPf.associateBy(::programIdentity)
                 val pfRows =
                     existingPrograms.flatMap { (key, entries) ->
