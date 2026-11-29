@@ -124,6 +124,11 @@
 - Kotlinは保存済みprovider-dataのバイト列を加工せずJNI引数へ渡し、RustがUTF-8/JSON/既存schemaを一度だけ解析して基本・拡張情報を統合する。新規番組のrequest組立てとTvProvider列書込みは従来の所有者に維持する。
 - 既存JNI入口の引数と両側の試験呼出しを同時に更新し、実JNIで保存済みBLOBの成功・不正JSON・不正UTF-8を検査する。今回の変更では実機・VM・OSフルビルドは未実施。
 
+# 2026-11-29 PCM残借用の回帰試験を部分返却の契約に合わせる（#241）
+
+- `mixerops_tests` で2フレームを取得し、1フレームだけ返却して残借用を作る。試験用の供給元は取得要求の上限を守る。`reset()` 前は返却0回、実行後とラッパー破棄後は1回であることを検査する。
+- 指定LineageOSの `CopyBufferProvider` 実装を使ったLinuxホストの当該GoogleTest 1件は成功した。AndroidのSoongビルドおよび実機での出力確認は未実施。
+
 # 2026-11-29 Track破棄時にPCMの残借用を返す（#241）
 
 - 通常MixerのDualMonoBufferProviderはTrackのデストラクター本体で残るPCMの借用を返し、tee patchのロック・参照がメンバー破棄で失われる前に`Track::releaseBuffer()`を完了する。部分消費後にflushを伴わず停止・解放した場合も、通常PCMを含めて同じ寿命順とする。
