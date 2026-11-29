@@ -17,6 +17,11 @@
 - 字幕のSDK 35試験をPES Filterから入力を確立するfixtureへ更新した。同一構成での言語保持、同一PIDのcomponentTag変更時のFilter交換と旧言語の失効、新しい入力の言語公開、AV再生世代の維持を確認する。Filterの開始失敗では再開用の字幕選択を維持し、次回SI評価での成功時にだけ更新することも検査する。
 - 未実施の検証は、LineageOS製品ビルド、実機・VMの放送波入力によるPMT切替の確認、CTS/VTS。
 
+# 2026-11-29 Track破棄時にPCMの残借用を返す（#241）
+
+- 通常MixerのDualMonoBufferProviderはTrackのデストラクター本体で残るPCMの借用を返し、tee patchのロック・参照がメンバー破棄で失われる前に`Track::releaseBuffer()`を完了する。部分消費後にflushを伴わず停止・解放した場合も、通常PCMを含めて同じ寿命順とする。
+- 既存の`mixerops_tests`に実際の`CopyBufferProvider`で部分消費後の残借用返却を検査する回帰を追加した。LineageOS 22.1の指定baselineへのpatch適用とメンバー破棄順を照合する。host試験の実行、native build・実機出力・OSフルビルドは未実施。
+
 # 2026-11-29 通常PCM Mixerの主副音声patch統合手順とコメントを補正
 
 - LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用とtools #27による製品適用、tv #241とのcheckoutの組合せを`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
