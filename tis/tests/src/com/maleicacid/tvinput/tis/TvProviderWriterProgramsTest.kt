@@ -170,7 +170,60 @@ class TvProviderWriterProgramsTest {
         check(description() == "映像: HD")
         check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
         check(description() == "出演者の詳細\n映像: HD")
+        verifyLongDescriptionSurvivesBlobLimit(writer, store, first)
         verifyCurrentActualTimeChange(writer, store, first)
+    }
+
+    private fun verifyLongDescriptionSurvivesBlobLimit(
+        writer: TvProviderWriter,
+        store: FakeStore,
+        first: ProgramRecord,
+    ) {
+        val free = "放送種別: 無料放送"
+        val short = AribShortEventText("jpn", "番組", "基本")
+        val item = AribExtendedItem("jpn", "項", "目")
+        val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+        val descriptors = ProgramDescriptors(freeCaMode = AribFreeCaMode(0, false))
+        val basic = first.copy(description = free, descriptors = descriptors)
+        val cases =
+            listOf(
+                Triple("報道".repeat(5_500), null, null),
+                Triple(null, "x".repeat(32_768), null),
+                Triple(null, null, "詳細".repeat(5_500)),
+            )
+        for ((genre, shortText, longText) in cases) {
+            val details = listOfNotNull(longText, "【項】目").joinToString("\n")
+            val full = listOfNotNull(details, genre?.let { "ジャンル: $it" }, free).joinToString("\n")
+            val initial =
+                basic.copy(
+                    description = full,
+                    descriptors =
+                        basic.descriptors.copy(
+                            shortEvents = listOf(short.copy(text = shortText ?: short.text)),
+                            extendedTexts = listOfNotNull(longText?.let { AribExtendedEventText("jpn", it) }),
+                            extendedItems = listOf(item),
+                            contentGenres = listOfNotNull(genre?.let { AribContentGenre(0, 0, aribName = it) }),
+                        ),
+                )
+            check(writer.upsertPrograms(listOf(initial)).updated == 1)
+
+            fun row() = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+            val blob = row().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            val facts = org.json.JSONObject(blob.toString(Charsets.UTF_8))
+            check(facts.getJSONObject("diagnostics").getBoolean("providerDataTruncated"))
+            check(facts.getJSONArray("extendedItems").length() == 0)
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
+
+            val refreshed = basic.copy(descriptors = basic.descriptors.copy(shortEvents = listOf(short)))
+            repeat(2) {
+                check(writer.upsertPrograms(listOf(refreshed)).failures.isEmpty())
+                check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == "$details\n$free")
+            }
+            val englishDescriptors = basic.descriptors.copy(shortEvents = listOf(short.copy(languageCode = "eng")))
+            val english = refreshed.copy(descriptors = englishDescriptors)
+            check(writer.upsertPrograms(listOf(english)).updated == 1)
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == free)
+        }
     }
 
     private fun verifyCurrentActualTimeChange(

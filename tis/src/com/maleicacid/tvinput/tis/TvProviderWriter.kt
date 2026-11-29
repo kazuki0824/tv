@@ -551,19 +551,20 @@ class TvProviderWriter private constructor(
                                         program,
                                         oldData,
                                         detailOnly,
-                                        oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
                                     )
                                 if (merged !is ProviderDataBridge.Success) {
                                     failures += Diagnostic(serviceKey, "program-provider-data", merged.toString())
                                     return@mapNotNull null
                                 }
+                                val description =
+                                    merged.descriptionMerge?.render(oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION))
                                 (if (detailOnly) ContentValues() else ContentValues(values)).apply {
                                     put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, merged.bytes)
-                                    merged.mergedDescription?.let { description ->
-                                        if (description.isBlank()) {
+                                    description?.let {
+                                        if (it.isBlank()) {
                                             putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
                                         } else {
-                                            put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, description)
+                                            put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
                                         }
                                     }
                                 }

@@ -13,7 +13,7 @@ const HARD_LIMIT_BYTES: usize = 32 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderDataResult {
     pub success: bool,
-    pub merged_description: Option<String>,
+    pub description_merge: Option<serde_json::Value>,
     pub json: String,
     pub schema_version: i64,
     pub truncated: bool,
@@ -520,7 +520,6 @@ struct ProgramRequestDiagnosticsV1 {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProgramProviderDataRequestV1 {
-    existing_description: Option<String>,
     #[serde(default)]
     update_only_extended: bool,
     schema: String,
@@ -655,7 +654,6 @@ pub fn build_program_provider_data(
             )
         }
     };
-    let mut request = request;
     let existing = match existing {
         Some(bytes) => match serde_json::from_slice::<ProgramProviderDataV1>(bytes) {
             Ok(data) => Some(data),
@@ -669,7 +667,6 @@ pub fn build_program_provider_data(
         },
         None => None,
     };
-    let existing_description = request.existing_description.take();
     let update_only_extended = request.update_only_extended;
     let Some(mut data) = program_data_from_request(request) else {
         return failure_result(
@@ -678,8 +675,7 @@ pub fn build_program_provider_data(
             PROVIDER_SCHEMA_VERSION,
         );
     };
-    let mut description = None;
-    let mut retained_details = None;
+    let mut description_merge = None;
     if let Some(mut previous) = existing {
         if !valid_program_provider_data(&previous) || previous.program_key != data.program_key {
             return failure_result(
@@ -688,192 +684,49 @@ pub fn build_program_provider_data(
                 PROVIDER_SCHEMA_VERSION,
             );
         }
+        let mut previous_description = None;
         if update_only_extended {
             previous.extended_texts = data.extended_texts;
             previous.extended_items = data.extended_items;
             data = previous;
         } else if data.extended_texts.is_empty() && data.extended_items.is_empty() {
-            let language = data
-                .short_events
-                .first()
-                .map(|v| v.language_code.as_str())
-                .or_else(|| {
-                    previous
-                        .extended_texts
-                        .first()
-                        .map(|v| v.language_code.as_str())
-                })
-                .or_else(|| {
-                    previous
-                        .extended_items
-                        .first()
-                        .map(|v| v.language_code.as_str())
-                });
-            if language.is_some() && description_language(&previous) == language {
-                if let Some(old) = existing_description {
-                    retained_details = retained_standard_details(&previous, &old);
-                }
-            }
+            previous_description = Some(serde_json::json!({
+                "shortLanguage": previous.short_events.first().map(|text| &text.language_code),
+                "extendedTextLanguage": previous.extended_texts.first().map(|text| &text.language_code),
+                "extendedItemLanguage": previous.extended_items.first().map(|item| &item.language_code),
+                "supplements": description_supplement_facts(&previous),
+                "truncated": previous.diagnostics.provider_data_truncated == Some(true),
+            }));
             data.extended_texts = previous.extended_texts;
             data.extended_items = previous.extended_items;
         }
-        if retained_details.is_some()
+        if previous_description.is_some()
             || !data.extended_texts.is_empty()
             || !data.extended_items.is_empty()
         {
-            let details = retained_details.unwrap_or_else(|| description_details(&data));
-            let mut parts = description_supplements(&data);
-            if !details.is_empty() {
-                parts.insert(0, details);
-            }
-            description = Some(parts.join("\n"));
+            description_merge = Some(serde_json::json!({
+                "shortLanguage": data.short_events.first().map(|text| &text.language_code),
+                "extendedTexts": data.extended_texts,
+                "extendedItems": data.extended_items,
+                "supplements": description_supplement_facts(&data),
+                "previous": previous_description,
+            }));
         }
     }
     let mut result = finalize_program(data);
     if result.success {
-        result.merged_description = description;
+        result.description_merge = description_merge;
     }
     result
 }
 
-fn retained_standard_details(previous: &ProgramProviderDataV1, old: &str) -> Option<String> {
-    let mut supplements = description_supplements(previous);
-    if previous.diagnostics.provider_data_truncated == Some(true) && !previous.genres.is_empty() {
-        restore_shortened_genre_supplement(previous, old, &mut supplements);
-    }
-    strip_description_supplements(old, &supplements).map(str::to_owned)
-}
-
-fn restore_shortened_genre_supplement(
-    previous: &ProgramProviderDataV1,
-    old: &str,
-    supplements: &mut Vec<String>,
-) {
-    // 上限処理はジャンル名をUTF-8の末尾から短縮する。標準列の同じ行だけを
-    // 旧BLOBの件数と各名称の前方一致で照合し、本文と他の補足はそのまま扱う。
-    let end = supplements.len() - usize::from(previous.free_ca_mode.is_some());
-    let Some(genre_line) = strip_description_supplements(old, &supplements[end..])
-        .and_then(|without_ca| without_ca.rsplit('\n').next())
-    else {
-        return;
-    };
-    let Some(names) = genre_line.strip_prefix("ジャンル: ") else {
-        return;
-    };
-    let mut stored_names = previous.genres.iter().map(|genre| genre.arib_name.as_str());
-    for name in names.split('、') {
-        if !stored_names
-            .next()
-            .is_some_and(|stored| name.starts_with(stored))
-        {
-            return;
-        }
-    }
-    if stored_names.next().is_some() {
-        return;
-    }
-    if end > 0 && supplements[end - 1].starts_with("ジャンル: ") {
-        supplements[end - 1] = genre_line.to_owned();
-    } else {
-        supplements.insert(end, genre_line.to_owned());
-    }
-}
-
-fn strip_description_supplements<'a>(
-    description: &'a str,
-    supplements: &[String],
-) -> Option<&'a str> {
-    let suffix = supplements.join("\n");
-    if suffix.is_empty() {
-        Some(description)
-    } else if description == suffix {
-        Some("")
-    } else {
-        description.strip_suffix(&format!("\n{suffix}"))
-    }
-}
-
-fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
-    data.short_events
-        .first()
-        .map(|v| v.language_code.as_str())
-        .or_else(|| {
-            data.extended_texts
-                .first()
-                .map(|v| v.language_code.as_str())
-        })
-        .or_else(|| {
-            data.extended_items
-                .first()
-                .map(|v| v.language_code.as_str())
-        })
-}
-
-fn description_details(data: &ProgramProviderDataV1) -> String {
-    let language = description_language(data);
-    let mut parts = Vec::new();
-    if let Some(body) = data
-        .extended_texts
-        .iter()
-        .find(|v| Some(v.language_code.as_str()) == language)
-    {
-        parts.push(body.text.clone());
-    }
-    for item in data
-        .extended_items
-        .iter()
-        .filter(|v| Some(v.language_code.as_str()) == language)
-    {
-        parts.push(if item.description.trim().is_empty() {
-            item.text.clone()
-        } else {
-            format!("【{}】{}", item.description, item.text)
-        });
-    }
-    parts.retain(|v| !v.trim().is_empty());
-    parts.join("\n")
-}
-
-fn description_supplements(data: &ProgramProviderDataV1) -> Vec<String> {
-    let mut parts = Vec::new();
-    let video = data
-        .components
-        .video
-        .iter()
-        .filter_map(|v| v.text.as_deref())
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let audio = data
-        .components
-        .audio
-        .iter()
-        .filter_map(|v| v.text.as_deref())
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let genre = data
-        .genres
-        .iter()
-        .map(|v| v.arib_name.as_str())
-        .collect::<Vec<_>>()
-        .join("、");
-    for (label, value) in [("映像", video), ("音声", audio), ("ジャンル", genre)] {
-        if !value.trim().is_empty() {
-            parts.push(format!("{label}: {value}"));
-        }
-    }
-    if let Some(mode) = &data.free_ca_mode {
-        parts.push(
-            if mode.scrambled {
-                "放送種別: 有料放送"
-            } else {
-                "放送種別: 無料放送"
-            }
-            .to_owned(),
-        );
-    }
-    parts
+fn description_supplement_facts(data: &ProgramProviderDataV1) -> serde_json::Value {
+    serde_json::json!({
+        "videoTexts": data.components.video.iter().filter_map(|component| component.text.as_deref()).collect::<Vec<_>>(),
+        "audioTexts": data.components.audio.iter().filter_map(|component| component.text.as_deref()).collect::<Vec<_>>(),
+        "genreNames": data.genres.iter().map(|genre| genre.arib_name.as_str()).collect::<Vec<_>>(),
+        "scrambled": data.free_ca_mode.as_ref().map(|mode| mode.scrambled),
+    })
 }
 
 pub fn build_channel_provider_data(request_json: &str) -> ProviderDataResult {
@@ -1668,7 +1521,7 @@ fn valid_optional_es_pid(v: Option<i64>) -> bool {
 fn failure_result(code: &str, message: String, schema_version: i64) -> ProviderDataResult {
     ProviderDataResult {
         success: false,
-        merged_description: None,
+        description_merge: None,
         json: String::new(),
         schema_version,
         truncated: false,
@@ -1686,7 +1539,7 @@ fn success_result(
 ) -> ProviderDataResult {
     ProviderDataResult {
         success: true,
-        merged_description: None,
+        description_merge: None,
         json,
         schema_version,
         truncated,
@@ -1935,7 +1788,7 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn basic_updates_remove_a_shortened_genre_without_losing_details() {
+    fn basic_updates_return_previous_shortened_genre_as_a_fact() {
         let mut basic = minimal_program_request_value();
         basic["shortEvents"] = serde_json::json!([
             {"parseStatus":"OK", "languageCode":"jpn","title":"番組", "text":"基本"}
@@ -1954,25 +1807,20 @@ mod provider_data_tests {
         let shortened = stored["genres"][0]["aribName"].as_str().unwrap();
         assert!(shortened.len() < genre_name.len() && genre_name.starts_with(shortened));
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
-        let mut existing = serde_json::to_vec(&stored).unwrap();
-        basic["existingDescription"] = serde_json::json!(format!(
-            "【項】目\nジャンル: {genre_name}\n放送種別: 無料放送"
-        ));
-        for version in [13, 14] {
-            basic["source"]["version"] = serde_json::json!(version);
-            let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
-            assert!(merged.success && !merged.truncated);
-            assert_eq!(
-                merged.merged_description.as_deref(),
-                Some("【項】目\n放送種別: 無料放送")
-            );
-            existing = merged.json.into_bytes();
-            basic["existingDescription"] = serde_json::json!(merged.merged_description);
-        }
+        let existing = serde_json::to_vec(&stored).unwrap();
+        let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
+        assert!(merged.success && !merged.truncated);
+        let facts = merged.description_merge.unwrap();
+        assert_eq!(
+            facts["previous"]["supplements"]["genreNames"],
+            serde_json::json!([shortened])
+        );
+        assert_eq!(facts["previous"]["truncated"], true);
+        assert_eq!(facts["supplements"]["genreNames"], serde_json::json!([]));
     }
 
     #[test]
-    fn basic_updates_keep_description_when_all_extended_items_were_dropped() {
+    fn basic_updates_return_language_when_all_extended_items_were_dropped() {
         let mut basic = minimal_program_request_value();
         basic["shortEvents"] = serde_json::json!([
             {"parseStatus":"OK", "languageCode":"jpn","title":"番組", "text":"基本"}
@@ -1987,27 +1835,14 @@ mod provider_data_tests {
         let bytes: serde_json::Value = serde_json::from_str(&first.json).unwrap();
         assert_eq!(bytes["extendedTexts"], serde_json::json!([]));
         assert_eq!(bytes["extendedItems"], serde_json::json!([]));
-        let mut existing = serde_json::to_vec(&bytes).unwrap();
-        let old = serde_json::from_str::<ProgramProviderDataV1>(&first.json).unwrap();
-        let mut description = vec!["【項】目".to_owned()];
-        description.extend(description_supplements(&old));
-        let description = description.join("\n");
-        basic["existingDescription"] = serde_json::json!(description);
-        for version in [13, 14] {
-            basic["source"]["version"] = serde_json::json!(version);
-            let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
-            assert!(merged.success && !merged.truncated);
-            assert_eq!(
-                merged.merged_description.as_deref(),
-                Some(description.as_str())
-            );
-            existing = merged.json.into_bytes();
-            basic["existingDescription"] = serde_json::json!(merged.merged_description);
-        }
+        let existing = serde_json::to_vec(&bytes).unwrap();
         basic["shortEvents"][0]["languageCode"] = serde_json::json!("eng");
-        let changed = build_program_provider_data(&basic.to_string(), Some(&existing));
-        assert!(changed.success);
-        assert_eq!(changed.merged_description, None);
+        let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
+        assert!(merged.success && !merged.truncated);
+        let facts = merged.description_merge.unwrap();
+        assert_eq!(facts["shortLanguage"], "eng");
+        assert_eq!(facts["previous"]["shortLanguage"], "jpn");
+        assert_eq!(facts["extendedItems"], serde_json::json!([]));
     }
 
     #[test]
@@ -2036,21 +1871,12 @@ mod provider_data_tests {
         assert_eq!(output["shortEvents"][0]["title"], "日本語");
         let mut basic = minimal_program_request_value();
         let existing = serde_json::to_vec(&output).unwrap();
-        let old = serde_json::from_value::<ProgramProviderDataV1>(output.clone()).unwrap();
-        let mut lines = vec!["長文".repeat(5000)];
-        lines.extend(description_supplements(&old));
-        basic["existingDescription"] = serde_json::json!(lines.join("\n"));
         basic["shortEvents"] = value["shortEvents"].clone();
         let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
-        assert_eq!(
-            merged.merged_description.as_deref(),
-            Some(lines.join("\n").as_str())
-        );
-
-        let existing = merged.json.as_bytes();
-        basic["existingDescription"] = serde_json::json!(merged.merged_description);
-        let repeated = build_program_provider_data(&basic.to_string(), Some(existing));
-        assert_eq!(repeated.merged_description, merged.merged_description);
+        assert!(merged.success);
+        let facts = merged.description_merge.unwrap();
+        assert_eq!(facts["extendedTexts"], output["extendedTexts"]);
+        assert_eq!(facts["previous"]["extendedTextLanguage"], "jpn");
         assert_eq!(
             finalize_program(serde_json::from_str(&first.json).unwrap()).json,
             first.json

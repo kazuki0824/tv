@@ -18,7 +18,7 @@ object ProviderDataBridge {
         val schemaVersion: Int,
         val truncated: Boolean,
         val diagnosticsDroppedCount: Int,
-        val mergedDescription: String? = null,
+        val descriptionMerge: ProgramDescription.Merge? = null,
     ) : ProviderDataResult {
         val json: String get() = bytes.toString(Charsets.UTF_8)
 
@@ -28,7 +28,7 @@ object ProviderDataBridge {
             return bytes.contentEquals(other.bytes) &&
                 schemaVersion == other.schemaVersion &&
                 truncated == other.truncated &&
-                diagnosticsDroppedCount == other.diagnosticsDroppedCount && mergedDescription == other.mergedDescription
+                diagnosticsDroppedCount == other.diagnosticsDroppedCount && descriptionMerge == other.descriptionMerge
         }
 
         override fun hashCode(): Int {
@@ -36,7 +36,7 @@ object ProviderDataBridge {
             result = 31 * result + schemaVersion
             result = 31 * result + truncated.hashCode()
             result = 31 * result + diagnosticsDroppedCount
-            return 31 * result + mergedDescription.hashCode()
+            return 31 * result + descriptionMerge.hashCode()
         }
     }
 
@@ -155,11 +155,10 @@ object ProviderDataBridge {
         program: ProgramRecord,
         existing: ByteArray? = null,
         updateOnlyExtended: Boolean = false,
-        existingDescription: String? = null,
     ): ProviderDataResult {
         val request =
             runCatching {
-                programRequest(program, updateOnlyExtended, existingDescription)
+                programRequest(program, updateOnlyExtended)
             }.getOrElse { error ->
                 return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
             }
@@ -171,7 +170,6 @@ object ProviderDataBridge {
     private fun programRequest(
         program: ProgramRecord,
         updateOnlyExtended: Boolean,
-        existingDescription: String?,
     ): String {
         val descriptors = program.descriptors
         runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
@@ -227,7 +225,6 @@ object ProviderDataBridge {
                         .put("lastSectionNumber", program.source.lastSectionNumber),
                 ).put("malformedCaDescriptorCount", program.malformedCaDescriptorCount.coerceAtLeast(0))
                 .put("updateOnlyExtended", updateOnlyExtended)
-                .put("existingDescription", existingDescription)
         return request.toString()
     }
 
@@ -351,8 +348,13 @@ object ProviderDataBridge {
         val invalid = Failure("PROVIDER_DATA_RESULT_INVALID", "provider-data JNI result envelope is invalid")
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return invalid
         val fields = setOf("success", "bytes", "schemaVersion", "truncated", "diagnosticsDroppedCount", "errorCode", "errorMessage")
-        val description = if (obj.has("mergedDescription")) obj.opt("mergedDescription") as? String ?: return invalid else null
-        if (obj.keys().asSequence().toSet() - "mergedDescription" != fields) return invalid
+        val merge =
+            if (obj.has("descriptionMerge")) {
+                runCatching { parseDescriptionMerge(obj.getJSONObject("descriptionMerge")) }.getOrNull() ?: return invalid
+            } else {
+                null
+            }
+        if (obj.keys().asSequence().toSet() - "descriptionMerge" != fields) return invalid
         val success = obj.opt("success") as? Boolean ?: return invalid
         val json = obj.opt("bytes") as? String ?: return invalid
         val version = obj.opt("schemaVersion") as? Int ?: return invalid
@@ -367,17 +369,66 @@ object ProviderDataBridge {
             if (invalidSuccessEnvelope) {
                 invalid
             } else {
-                Success(json.toByteArray(Charsets.UTF_8), version, truncated, dropped, description)
+                Success(json.toByteArray(Charsets.UTF_8), version, truncated, dropped, merge)
             }
         } else {
             val invalidFailureEnvelope =
-                description != null || json.isNotEmpty() || truncated || dropped != 0 || code.isBlank() || message.isBlank()
+                merge != null || json.isNotEmpty() || truncated || dropped != 0 || code.isBlank() || message.isBlank()
             if (invalidFailureEnvelope) {
                 invalid
             } else {
                 Failure(code, message, version)
             }
         }
+    }
+
+    private fun parseDescriptionMerge(obj: JSONObject): ProgramDescription.Merge {
+        val texts = obj.getJSONArray("extendedTexts")
+        val items = obj.getJSONArray("extendedItems")
+        val current =
+            ProgramDescription(
+                shortLanguage = obj.opt("shortLanguage") as? String,
+                extendedTexts =
+                    List(texts.length()) { index ->
+                        val text = texts.getJSONObject(index)
+                        text.getString("languageCode") to text.getString("text")
+                    },
+                extendedItems =
+                    List(items.length()) { index ->
+                        val item = items.getJSONObject(index)
+                        AribExtendedItem(
+                            item.getString("languageCode"),
+                            item.getString("description"),
+                            item.getString("text"),
+                        )
+                    },
+                supplements = parseDescriptionSupplements(obj.getJSONObject("supplements")),
+            )
+        val previous =
+            obj.optJSONObject("previous")?.let {
+                ProgramDescription.Previous(
+                    language =
+                        it.opt("shortLanguage") as? String
+                            ?: it.opt("extendedTextLanguage") as? String
+                            ?: it.opt("extendedItemLanguage") as? String,
+                    supplements = parseDescriptionSupplements(it.getJSONObject("supplements")),
+                    truncated = it.getBoolean("truncated"),
+                )
+            }
+        return ProgramDescription.Merge(current, previous)
+    }
+
+    private fun parseDescriptionSupplements(obj: JSONObject): ProgramDescription.Supplements {
+        fun texts(name: String): List<String> {
+            val values = obj.getJSONArray(name)
+            return List(values.length(), values::getString)
+        }
+        return ProgramDescription.Supplements(
+            videoTexts = texts("videoTexts"),
+            audioTexts = texts("audioTexts"),
+            genreNames = texts("genreNames"),
+            scrambled = obj.opt("scrambled") as? Boolean,
+        )
     }
 
     private fun toShortEventsArray(items: List<AribShortEventText>): JSONArray =
