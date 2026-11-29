@@ -976,7 +976,18 @@ class PlaybackPipeline(
         val sameAudioGraph = sameVideoClock && sameAudioFormat && audioDecoder != null
         val samePid = previous?.audio?.elementaryPid == audio.elementaryPid
         if (sameAudioGraph && samePid && audioFilter != null) {
-            return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
+            val switchGeneration = playbackGeneration
+            val applied = audioDecoder?.changePresentationInput(
+                selection.audioDualMono,
+                selection.dualMonoPresentation,
+                requirePresentation,
+            )
+            if (applied != true || switchGeneration != playbackGeneration) {
+                return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
+            }
+            activeSelection = selection
+            onAudioPresentationChanged(playbackGeneration)
+            return AudioSwitchResult(true, listOf("AUDIO_PID_UNCHANGED"))
         }
         // Codec、MediaSync、AudioTrackに残り得る旧音声へ新PIDのモードを適用しない。
         val oldAudioMayRemain = audioInputQueued || outstandingAudioOutputs.isNotEmpty()
@@ -3046,14 +3057,22 @@ class PlaybackPipeline(
             requested: DualMonoPresentation,
             requirePresentation: Boolean,
         ): Boolean {
+            val previousEit = eitDualMono
+            val previousPresentation = dualMonoPresentation
             eitDualMono = eit
             dualMonoPresentation = requested
             reconcilePresentation()
-            return if (appliedPresentation == null) {
+            val applied = if (appliedPresentation == null) {
                 !requirePresentation
             } else {
                 selectable && appliedPresentation == requested
             }
+            if (!applied && generation == playbackGeneration) {
+                eitDualMono = previousEit
+                dualMonoPresentation = previousPresentation
+                reconcilePresentation()
+            }
+            return applied
         }
 
         // ADTSの固定ヘッダ長と13ビットのフレーム長に収まる現入力だけを検査する。
