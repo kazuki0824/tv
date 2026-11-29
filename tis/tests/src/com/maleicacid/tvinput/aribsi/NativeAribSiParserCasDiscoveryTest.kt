@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Test
@@ -15,27 +16,59 @@ class NativeAribSiParserCasDiscoveryTest {
     fun oneSegCaptionClassificationCrossesNativeSnapshotWithoutKotlinReinterpretation() {
         val pmt =
             mutableListOf(
-                0x02, 0xb0, 0x00, 0x00, 0x01, 0xc1, 0x00, 0x00,
-                0xe1, 0x14, 0xf0, 0x00,
-                0x06, 0xe1, 0x14, 0xf0, 0x05, 0xfd, 0x03, 0x00, 0x12, 0x00,
+                0x02,
+                0xb0,
+                0x00,
+                0x00,
+                0x01,
+                0xc1,
+                0x00,
+                0x00,
+                0xe1,
+                0x14,
+                0xf0,
+                0x00,
+                0x06,
+                0xe1,
+                0x14,
+                0xf0,
+                0x05,
+                0xfd,
+                0x03,
+                0x00,
+                0x12,
+                0x00,
             )
         setSectionLength(pmt, 0xb0)
         NativeAribSiParser().use { parser ->
             check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_PMT), section(pmt.toIntArray())) == SiStatus.OK)
-            val stream = parser.serviceRegistrationSnapshot().services.single().streams.single()
+            val stream =
+                parser
+                    .serviceRegistrationSnapshot()
+                    .services
+                    .single()
+                    .streams
+                    .single()
             check(stream.dataComponentId == 0x0012)
             check(stream.isCaption && !stream.isSuperimpose)
             check(
                 AribComponentProjectionPolicy
                     .componentsForStreams(listOf(stream))
-                    .subtitle.single().esPid == stream.elementaryPid,
+                    .subtitle
+                    .single()
+                    .esPid == stream.elementaryPid,
             )
-            check(com.maleicacid.tvinput.tis.TunerSelectionPolicy.isCaptionStream(stream))
+            check(TunerSelectionPolicy.isCaptionStream(stream))
             val unclassified = stream.copy(isCaption = false)
-            check(AribComponentProjectionPolicy.componentsForStreams(listOf(unclassified)).subtitle.isEmpty())
-            check(!com.maleicacid.tvinput.tis.TunerSelectionPolicy.isCaptionStream(unclassified))
+            check(
+                AribComponentProjectionPolicy
+                    .componentsForStreams(listOf(unclassified))
+                    .subtitle
+                    .isEmpty(),
+            )
+            check(!TunerSelectionPolicy.isCaptionStream(unclassified))
         }
     }
 

@@ -497,7 +497,8 @@ class RealTsHalSiIntegrationTest {
         assertTrue(
             AribComponentProjectionPolicy
                 .componentsForService(selectedService)
-                .subtitle.any { it.esPid == captionStream.elementaryPid },
+                .subtitle
+                .any { it.esPid == captionStream.elementaryPid },
         )
         val broadcastSystem = ServicePolicyEvaluator.expectedSmdBroadcastSystem(SiDiscoveryProfile.ISDB_T)
         val ready =
