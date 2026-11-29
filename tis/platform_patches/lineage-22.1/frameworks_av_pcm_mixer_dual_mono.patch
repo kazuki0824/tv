@@ -73,7 +73,7 @@ index 3f0bd70..def1371 100644
  
              mAudioMixer->setParameter(trackId, param, AudioMixer::VOLUME0, &vlf);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..957890c 100644
+index a692773..09a5d9c 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
 @@ -30,6 +30,7 @@
@@ -149,7 +149,7 @@ index a692773..957890c 100644
          thread->fastTrackAvailMask_l() &= ~(1 << i);
      }
  
-+    if (!isFastTrack() && thread->type() == IAfThreadBase::MIXER
++    if (!isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
 +            && channelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (format == AUDIO_FORMAT_PCM_16_BIT || format == AUDIO_FORMAT_PCM_FLOAT)) {
 +        mDualMonoBufferProvider = std::make_unique<DualMonoBufferProvider>(format);
@@ -184,7 +184,7 @@ index a692773..957890c 100644
              ALOGD_IF((status == NO_ERROR) && (mDualMonoMode != *mode),
                      "%s: mode %d inconsistent", __func__, mDualMonoMode);
          }
-+    } else if (!isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
++    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
 +        const sp<IAfThreadBase> thread = mThread.promote();
 +        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
@@ -200,7 +200,7 @@ index a692773..957890c 100644
                  mDualMonoMode = mode;
              }
          }
-+    } else if (!isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
++    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
 +        if (mode != AUDIO_DUAL_MONO_MODE_OFF && mode != AUDIO_DUAL_MONO_MODE_LL
 +                && mode != AUDIO_DUAL_MONO_MODE_RR && mode != AUDIO_DUAL_MONO_MODE_LR) {
