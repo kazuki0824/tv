@@ -3201,6 +3201,31 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             nativeTrack.accept = true
+            nativeTrack.rejectMode = AudioTrack.DUAL_MONO_MODE_RR
+            val noticesBeforePrivateCommand = selected.size
+            session.onAppPrivateCommand(
+                MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
+                android.os.Bundle().apply {
+                    putString(MaleicacidLiveSession.EXTRA_DUAL_MONO_PRESENTATION, MaleicacidLiveSession.DUAL_MONO_SUB)
+                },
+            )
+            val privateCommandDrained = CountDownLatch(1)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").executeData {
+                privateCommandDrained.countDown()
+            }
+            assertTrue(privateCommandDrained.await(5, TimeUnit.SECONDS))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf(AudioTrack.DUAL_MONO_MODE_LL, AudioTrack.DUAL_MONO_MODE_RR),
+                nativeTrack.modes.takeLast(2),
+            )
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals(noticesBeforePrivateCommand + 1, selected.size)
+            assertEquals("$physical:main", selected.last())
+            nativeTrack.rejectMode = null
             // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
             assertFalse(
                 MaleicacidLiveSession::class.java
@@ -3901,6 +3926,7 @@ class PlaybackFilterAdmissionTest {
     class DualMonoAudioTrack : org.robolectric.shadows.ShadowAudioTrack() {
         val modes = mutableListOf<Int>()
         var accept = true
+        var rejectMode: Int? = null
         var route: AudioDeviceInfo? = null
 
         companion object {
@@ -3920,7 +3946,7 @@ class PlaybackFilterAdmissionTest {
         @Implementation
         fun setDualMonoMode(mode: Int): Boolean {
             modes += mode
-            return accept
+            return accept && mode != rejectMode
         }
     }
 
