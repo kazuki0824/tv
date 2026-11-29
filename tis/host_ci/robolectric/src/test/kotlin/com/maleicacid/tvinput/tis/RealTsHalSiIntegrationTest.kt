@@ -466,6 +466,10 @@ class RealTsHalSiIntegrationTest {
         assertTrue(provider.rows.all { it.getAsLong(channel) == 8L })
         val rated = provider.rows.single { it.getAsInteger(event) == 0xbdac }
         assertEquals(null, rated.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING))
+        val data = rated.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        val broadcastRating = JSONObject(String(data, Charsets.UTF_8)).getJSONArray("ratings").getJSONObject(0)
+        assertEquals("JPN", broadcastRating.getString("countryCode"))
+        assertEquals(12, broadcastRating.getInt("rawRatingByte"))
         provider.rows.clear()
         engine.reset(SiDiscoveryProfile.ISDB_T)
         return ratedSections
