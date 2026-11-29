@@ -3236,12 +3236,12 @@ class PlaybackFilterAdmissionTest {
             val noticesBeforeRejection = selected.size
             nativeTrack.accept = false
             assertFalse(
-                fixture.pipeline.switchAudio(
-                    fixture.tuner,
-                    selectionBeforeRejection.copy(dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN),
-                    requirePresentation = true,
-                )
-                    .switchedAudio,
+                fixture.pipeline
+                    .switchAudio(
+                        fixture.tuner,
+                        selectionBeforeRejection.copy(dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN),
+                        requirePresentation = true,
+                    ).switchedAudio,
             )
             assertEquals(
                 selectionBeforeRejection,
