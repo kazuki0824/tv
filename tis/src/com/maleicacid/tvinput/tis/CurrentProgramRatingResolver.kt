@@ -186,6 +186,7 @@ class CurrentProgramRatingResolver internal constructor(
         ratingProfile: AribRatingMapper.BroadcastProfile,
         nowMillis: Long = System.currentTimeMillis(),
         eitAuthority: EitAuthority = EitAuthority.Unconfirmed,
+        allowProviderFallback: Boolean = true,
     ): ResolveResult {
         if (eitAuthority == EitAuthority.AuthoritativeEmpty) {
             return ResolveResult.Ratings(unresolvedRatingFallback(channelUri, serviceKey))
@@ -200,6 +201,9 @@ class CurrentProgramRatingResolver internal constructor(
         val latestEit = fromLatestEit(channelUri, serviceKey, latestEvents, ratingProfile, nowMillis)
         if (latestEit != null) {
             return ResolveResult.Ratings(latestEit)
+        }
+        if (!allowProviderFallback) {
+            return ResolveResult.Ratings(unresolvedRatingFallback(channelUri, serviceKey))
         }
         return when (val tvProvider = fromTvProvider(channelUri, serviceKey, nowMillis)) {
             is TvProviderLookupResult.Success -> {

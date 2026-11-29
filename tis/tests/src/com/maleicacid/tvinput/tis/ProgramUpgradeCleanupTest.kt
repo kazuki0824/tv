@@ -35,7 +35,10 @@ class ProgramUpgradeCleanupTest {
                         check(release.await(5, TimeUnit.SECONDS))
                         ProgramUpgradeCleanup.runCleanupTransaction(
                             rows.toList(),
-                            deleteProgram = { if (it == 5000L) false else rows.remove(it) },
+                            deletePrograms = { ids ->
+                                ids.takeWhile { it != 5000L }.forEach(rows::remove)
+                                false
+                            },
                             commitIdentity = {
                                 committed = true
                                 true
@@ -61,7 +64,7 @@ class ProgramUpgradeCleanupTest {
                 !ProgramUpgradeCleanup.ensure(cleanup = {
                     ProgramUpgradeCleanup.runCleanupTransaction(
                         rows.toList(),
-                        deleteProgram = { rows.remove(it) },
+                        deletePrograms = { ids -> ids.forEach(rows::remove); true },
                         commitIdentity = {
                             committed = true
                             true
@@ -143,7 +146,7 @@ class ProgramUpgradeCleanupTest {
         val success =
             ProgramUpgradeCleanup.runCleanupTransaction(
                 programIds = listOf(10L, 20L, 30L),
-                deleteProgram = {
+                deletePrograms = {
                     deleted += it
                     true
                 },
@@ -164,9 +167,9 @@ class ProgramUpgradeCleanupTest {
         val success =
             ProgramUpgradeCleanup.runCleanupTransaction(
                 programIds = listOf(10L, 20L, 30L),
-                deleteProgram = {
-                    deleted += it
-                    it != 20L
+                deletePrograms = {
+                    deleted += it.takeWhile { id -> id != 20L }
+                    false
                 },
                 commitIdentity = {
                     committed = true
@@ -174,7 +177,7 @@ class ProgramUpgradeCleanupTest {
                 },
             )
         check(!success)
-        check(deleted == listOf(10L, 20L))
+        check(deleted == listOf(10L))
         check(!committed)
     }
 }

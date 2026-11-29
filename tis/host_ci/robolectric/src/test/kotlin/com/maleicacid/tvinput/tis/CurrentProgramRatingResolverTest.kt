@@ -127,4 +127,19 @@ class CurrentProgramRatingResolverTest {
         assertEquals(CurrentProgramRatingResolver.Source.UNRATED_FALLBACK, ratings.source)
         assertTrue(cursor.isClosed)
     }
+
+    @Test
+    fun pendingCleanupUsesUnratedWithoutConsultingOldProviderRows() {
+        val resolver = CurrentProgramRatingResolver { _, _, _, _, _ -> error("旧Programを参照しました") }
+        val result =
+            resolver.resolveDetailed(
+                channelUri = TvContract.buildChannelUri(7L),
+                serviceKey = null,
+                latestEvents = emptyList(),
+                ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                allowProviderFallback = false,
+            )
+        val ratings = (result as CurrentProgramRatingResolver.ResolveResult.Ratings).ratingSet
+        assertEquals(CurrentProgramRatingResolver.Source.UNRATED_FALLBACK, ratings.source)
+    }
 }

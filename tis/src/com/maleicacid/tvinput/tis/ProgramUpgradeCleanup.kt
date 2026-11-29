@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import android.content.ContentProviderOperation
 import android.content.ContentUris
 import android.content.Context
 import android.media.tv.TvContract
@@ -131,7 +132,7 @@ object ProgramUpgradeCleanup {
         commitIdentity: () -> Boolean,
     ): Boolean {
         val programIds = queryOwnedProgramIds(context, inputId) ?: return false
-        return runCleanupTransaction(programIds, { deleteProgram(context, it) }, commitIdentity)
+        return runCleanupTransaction(programIds, { deletePrograms(context, it) }, commitIdentity)
     }
 
     private fun currentSoftwareIdentity(context: Context): String? =
@@ -189,18 +190,27 @@ object ProgramUpgradeCleanup {
             Log.w(LogTags.TIS, "旧Program行の列挙に失敗しました", it)
         }.getOrNull()
 
-    private fun deleteProgram(
+    private fun deletePrograms(
         context: Context,
-        programId: Long,
+        programIds: List<Long>,
     ): Boolean =
         runCatching {
-            context.contentResolver.delete(
-                ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, programId),
-                null,
-                null,
-            ) == 1
+            val operations =
+                programIds.map { id ->
+                    ContentProviderOperation
+                        .newDelete(ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id))
+                        .withExpectedCount(1)
+                        .build()
+                }
+            TvProviderWriter.programOperationBatches(operations, context.attributionSource).forEach { batch ->
+                val results = context.contentResolver.applyBatch(TvContract.AUTHORITY, ArrayList(batch))
+                check(results.size == batch.size && results.all { it.count == 1 }) {
+                    "旧Program行の一括削除結果が一致しません"
+                }
+            }
+            true
         }.onFailure {
-            Log.w(LogTags.TIS, "旧Program行の削除に失敗しました id=$programId", it)
+            Log.w(LogTags.TIS, "旧Program行の一括削除に失敗しました", it)
         }.getOrDefault(false)
 
     internal fun ownedProgramIds(
@@ -210,12 +220,9 @@ object ProgramUpgradeCleanup {
 
     internal fun runCleanupTransaction(
         programIds: List<Long>,
-        deleteProgram: (Long) -> Boolean,
+        deletePrograms: (List<Long>) -> Boolean,
         commitIdentity: () -> Boolean,
     ): Boolean {
-        for (programId in programIds) {
-            if (!deleteProgram(programId)) return false
-        }
-        return commitIdentity()
+        return deletePrograms(programIds) && commitIdentity()
     }
 }

@@ -3,6 +3,8 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentInterface
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
@@ -48,9 +50,9 @@ class ProgramCleanupProviderTest {
                 ContentInterface::class.java.classLoader,
                 arrayOf(ContentInterface::class.java),
             ) { _, method, args ->
-                val uri = args[0] as Uri
                 when (method.name) {
                     "query" -> {
+                        val uri = args[0] as Uri
                         if (uri.path == "/channel") {
                             entered.countDown()
                             check(release.await(5, TimeUnit.SECONDS))
@@ -64,17 +66,17 @@ class ProgramCleanupProviderTest {
                         }
                     }
 
-                    "delete" -> {
-                        check(uri.pathSegments.first() == "program")
-                        val id = uri.lastPathSegment!!.toLong()
-                        check(id != 20000L)
-                        if (rejectDelete && id == 5000L) {
-                            0
-                        } else if (rows.remove(id)) {
-                            1
-                        } else {
-                            0
+                    "applyBatch" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val operations = args[0] as ArrayList<ContentProviderOperation>
+                        val ids = operations.map { operation -> operation.uri.lastPathSegment!!.toLong() }
+                        check(ids.size <= 64 && ids.none { it == 20000L })
+                        if (rejectDelete && 5000L in ids) {
+                            throw android.content.OperationApplicationException("旧Programの一括削除失敗")
                         }
+                        check(ids.all(rows::contains))
+                        ids.forEach(rows::remove)
+                        Array(ids.size) { ContentProviderResult(1) }
                     }
 
                     else -> {
@@ -100,6 +102,9 @@ class ProgramCleanupProviderTest {
                 override fun getContentResolver(): ContentResolver = resolver
 
                 override fun getPackageName(): String = "own.package"
+
+                override fun getAttributionSource(): android.content.AttributionSource =
+                    org.robolectric.RuntimeEnvironment.getApplication().attributionSource
 
                 override fun getApplicationContext() = this
 
@@ -160,7 +165,7 @@ class ProgramCleanupProviderTest {
             check(firstCompletion.get() == null && !ready.get() && !committed)
             release.countDown()
             worker.submit {}.get(5, TimeUnit.SECONDS)
-            check(!ready.get() && !committed && rows.size == 5001 && firstCompletion.get() == false)
+            check(!ready.get() && !committed && rows.size == 5056 && firstCompletion.get() == false)
             scanWorker.submit {}.get(5, TimeUnit.SECONDS)
             val failed = ChannelScanManager.currentState() as ScanState.Failed
             check(failed.generation == setupGeneration && failed.message == "Program cleanupに失敗しました")

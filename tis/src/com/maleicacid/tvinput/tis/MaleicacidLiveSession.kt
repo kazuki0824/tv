@@ -76,6 +76,8 @@ class MaleicacidLiveSession(
     private val tuneRequestLock = Any()
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
+    private val programCleanupCallbackPending = AtomicBoolean(false)
+    @Volatile private var programCleanupReady = false
     private var surface: Surface? = null
     private var currentChannelUri: Uri? = null
     private var currentService: ServiceKey? = null
@@ -367,22 +369,8 @@ class MaleicacidLiveSession(
                 else -> {
                     tuneRequestQueued = true
                     runCatching {
-                        ProgramUpgradeCleanup.ensure(appContext) { success ->
-                            enqueueSessionAction(control = true) {
-                                if (success) {
-                                    processLatestTuneRequest()
-                                } else {
-                                    val uri =
-                                        synchronized(tuneRequestLock) {
-                                            tuneRequestQueued = false
-                                            pendingTuneUri.also { pendingTuneUri = null }
-                                        }
-                                    if (uri != null) {
-                                        handleAcceptedTuneFailure(uri, IllegalStateException("Program cleanupに失敗しました"))
-                                    }
-                                }
-                            }
-                        }
+                        requestProgramCleanup()
+                        enqueueSessionAction(control = true) { processLatestTuneRequest() }
                         true
                     }.onFailure {
                         tuneRequestQueued = false
@@ -391,6 +379,32 @@ class MaleicacidLiveSession(
                 }
             }
         return queued
+    }
+
+    private fun requestProgramCleanup() {
+        if (programCleanupReady || !programCleanupCallbackPending.compareAndSet(false, true)) return
+        try {
+            ProgramUpgradeCleanup.ensure(appContext) { success ->
+                enqueueSessionAction(control = true) {
+                    programCleanupCallbackPending.set(false)
+                    if (success) {
+                        programCleanupReady = true
+                        programPublishCoordinator.invalidateProviderState()
+                        val newerTunePending = synchronized(tuneRequestLock) { pendingTuneUri != null }
+                        if (currentService != null && !newerTunePending) {
+                            publishLiveProgramsForCurrentService()
+                            refreshCurrentProgramRatingState()
+                            reevaluateParentalControls()
+                        }
+                    } else {
+                        android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "Program cleanup失敗。旧番組行を使わずライブ選局を継続します")
+                    }
+                }
+            }
+        } catch (failure: Exception) {
+            programCleanupCallbackPending.set(false)
+            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "Program cleanupの受付に失敗しました", failure)
+        }
     }
 
     private fun processLatestTuneRequest() {
@@ -1446,6 +1460,7 @@ class MaleicacidLiveSession(
                     latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                     eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                     ratingProfile = currentRatingProfile,
+                    allowProviderFallback = programCleanupReady,
                 )
         ) {
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
@@ -1658,6 +1673,7 @@ class MaleicacidLiveSession(
                     latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                     eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                     ratingProfile = currentRatingProfile,
+                    allowProviderFallback = programCleanupReady,
                 )
         ) {
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
@@ -1703,6 +1719,7 @@ class MaleicacidLiveSession(
         records: List<ProgramRecord>,
         snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot,
     ) {
+        if (!programCleanupReady) return
         if (programProviderDirty.getAndSet(false)) programPublishCoordinator.invalidateProviderState()
         val key = currentService ?: return
         if (!currentServicePolicy().registrationReady) return
@@ -1759,6 +1776,7 @@ class MaleicacidLiveSession(
                         latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                         eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                         ratingProfile = currentRatingProfile,
+                        allowProviderFallback = programCleanupReady,
                     )
             ) {
                 is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
