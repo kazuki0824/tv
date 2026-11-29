@@ -1036,10 +1036,19 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     request_json: JString<'_>,
+    existing: JByteArray<'_>,
 ) -> jstring {
-    let result = match env.get_string(&request_json) {
-        Ok(request) => provider_data_api::build_program_provider_data(&String::from(request)),
-        Err(error) => provider_jni_failure(error),
+    let request = env.get_string(&request_json).map(String::from);
+    let existing = if existing.is_null() {
+        Ok(None)
+    } else {
+        env.convert_byte_array(existing).map(Some)
+    };
+    let result = match (request, existing) {
+        (Ok(request), Ok(existing)) => {
+            provider_data_api::build_program_provider_data(&request, existing.as_deref())
+        }
+        (Err(error), _) | (_, Err(error)) => provider_jni_failure(error),
     };
     java_string(&mut env, Ok(provider_result_json(result)))
 }

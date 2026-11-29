@@ -520,7 +520,6 @@ struct ProgramRequestDiagnosticsV1 {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProgramProviderDataRequestV1 {
-    existing: Option<ProgramProviderDataV1>,
     existing_description: Option<String>,
     #[serde(default)]
     update_only_extended: bool,
@@ -642,7 +641,10 @@ pub fn build_program_key(onid: i32, tsid: i32, sid: i32, event_id: i32) -> Strin
     .unwrap_or_default()
 }
 
-pub fn build_program_provider_data(request_json: &str) -> ProviderDataResult {
+pub fn build_program_provider_data(
+    request_json: &str,
+    existing: Option<&[u8]>,
+) -> ProviderDataResult {
     let request = match serde_json::from_str::<ProgramProviderDataRequestV1>(request_json) {
         Ok(request) => request,
         Err(err) => {
@@ -654,7 +656,19 @@ pub fn build_program_provider_data(request_json: &str) -> ProviderDataResult {
         }
     };
     let mut request = request;
-    let existing = request.existing.take();
+    let existing = match existing {
+        Some(bytes) => match serde_json::from_slice::<ProgramProviderDataV1>(bytes) {
+            Ok(data) => Some(data),
+            Err(err) => {
+                return failure_result(
+                    "PROGRAM_REQUEST_INVALID",
+                    format!("保存済み番組BLOBの解析に失敗しました: {err}"),
+                    PROVIDER_SCHEMA_VERSION,
+                )
+            }
+        },
+        None => None,
+    };
     let existing_description = request.existing_description.take();
     let update_only_extended = request.update_only_extended;
     let Some(mut data) = program_data_from_request(request) else {
@@ -1852,12 +1866,25 @@ mod provider_data_tests {
     use super::*;
 
     #[test]
+    fn existing_program_blob_is_parsed_in_rust_and_invalid_bytes_fail() {
+        let request = minimal_program_request_value().to_string();
+        let first = build_program_provider_data(&request, None);
+        assert!(first.success);
+        assert!(build_program_provider_data(&request, Some(first.json.as_bytes())).success);
+        for invalid in [b"{".as_slice(), b"{}".as_slice(), &[0xff]] {
+            let result = build_program_provider_data(&request, Some(invalid));
+            assert!(!result.success);
+            assert_eq!(result.error_code, "PROGRAM_REQUEST_INVALID");
+        }
+    }
+
+    #[test]
     fn runtime_publish_judgement_is_rejected_in_requests_and_stored_programs() {
         let diagnostic =
             serde_json::json!([{"code":"OLD_POLICY","message":"旧公開判断","severity":null}]);
         let mut request = minimal_program_request_value();
         request["diagnostics"]["publishDiagnostics"] = diagnostic.clone();
-        assert!(!build_program_provider_data(&request.to_string()).success);
+        assert!(!build_program_provider_data(&request.to_string(), None).success);
 
         let mut stored: serde_json::Value =
             serde_json::from_str(&minimal_program_json("")).unwrap();
@@ -1873,9 +1900,9 @@ mod provider_data_tests {
             "captionTiming":null,"automaticPresentationOnReception":null,
             "language":null,"captionServiceKind":"CAPTION","parseStatus":"OK"
         }]);
-        assert!(build_program_provider_data(&request.to_string()).success);
+        assert!(build_program_provider_data(&request.to_string(), None).success);
         request["components"]["subtitle"][0]["language"] = serde_json::json!("jpn");
-        assert!(!build_program_provider_data(&request.to_string()).success);
+        assert!(!build_program_provider_data(&request.to_string(), None).success);
     }
 
     #[test]
@@ -1921,25 +1948,25 @@ mod provider_data_tests {
         initial["extendedItems"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"jpn","description":"項","text":"目"}
         ]);
-        let first = build_program_provider_data(&initial.to_string());
+        let first = build_program_provider_data(&initial.to_string(), None);
         assert!(first.success && first.truncated);
         let stored: serde_json::Value = serde_json::from_str(&first.json).unwrap();
         let shortened = stored["genres"][0]["aribName"].as_str().unwrap();
         assert!(shortened.len() < genre_name.len() && genre_name.starts_with(shortened));
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
-        basic["existing"] = stored;
+        let mut existing = serde_json::to_vec(&stored).unwrap();
         basic["existingDescription"] = serde_json::json!(format!(
             "【項】目\nジャンル: {genre_name}\n放送種別: 無料放送"
         ));
         for version in [13, 14] {
             basic["source"]["version"] = serde_json::json!(version);
-            let merged = build_program_provider_data(&basic.to_string());
+            let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
             assert!(merged.success && !merged.truncated);
             assert_eq!(
                 merged.merged_description.as_deref(),
                 Some("【項】目\n放送種別: 無料放送")
             );
-            basic["existing"] = serde_json::from_str(&merged.json).unwrap();
+            existing = merged.json.into_bytes();
             basic["existingDescription"] = serde_json::json!(merged.merged_description);
         }
     }
@@ -1955,12 +1982,12 @@ mod provider_data_tests {
         initial["extendedItems"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"jpn","description":"項","text":"目"}
         ]);
-        let first = build_program_provider_data(&initial.to_string());
+        let first = build_program_provider_data(&initial.to_string(), None);
         assert!(first.success && first.truncated);
         let bytes: serde_json::Value = serde_json::from_str(&first.json).unwrap();
         assert_eq!(bytes["extendedTexts"], serde_json::json!([]));
         assert_eq!(bytes["extendedItems"], serde_json::json!([]));
-        basic["existing"] = bytes;
+        let mut existing = serde_json::to_vec(&bytes).unwrap();
         let old = serde_json::from_str::<ProgramProviderDataV1>(&first.json).unwrap();
         let mut description = vec!["【項】目".to_owned()];
         description.extend(description_supplements(&old));
@@ -1968,17 +1995,17 @@ mod provider_data_tests {
         basic["existingDescription"] = serde_json::json!(description);
         for version in [13, 14] {
             basic["source"]["version"] = serde_json::json!(version);
-            let merged = build_program_provider_data(&basic.to_string());
+            let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
             assert!(merged.success && !merged.truncated);
             assert_eq!(
                 merged.merged_description.as_deref(),
                 Some(description.as_str())
             );
-            basic["existing"] = serde_json::from_str(&merged.json).unwrap();
+            existing = merged.json.into_bytes();
             basic["existingDescription"] = serde_json::json!(merged.merged_description);
         }
         basic["shortEvents"][0]["languageCode"] = serde_json::json!("eng");
-        let changed = build_program_provider_data(&basic.to_string());
+        let changed = build_program_provider_data(&basic.to_string(), Some(&existing));
         assert!(changed.success);
         assert_eq!(changed.merged_description, None);
     }
@@ -1995,10 +2022,10 @@ mod provider_data_tests {
             {"parseStatus":"OK", "languageCode":"eng","text":"long".repeat(5000)}
         ]);
         let input = value.to_string();
-        let first = build_program_provider_data(&input);
+        let first = build_program_provider_data(&input, None);
         assert!(first.success && first.truncated, "{}", first.json);
         assert!(first.json.len() <= HARD_LIMIT_BYTES);
-        assert_eq!(build_program_provider_data(&input).json, first.json);
+        assert_eq!(build_program_provider_data(&input, None).json, first.json);
         let output: serde_json::Value = serde_json::from_str(&first.json).unwrap();
         for field in ["shortEvents", "extendedTexts"] {
             assert_eq!(output[field].as_array().unwrap().len(), 2);
@@ -2008,21 +2035,21 @@ mod provider_data_tests {
         assert_eq!(output["extendedTexts"][1]["text"], "");
         assert_eq!(output["shortEvents"][0]["title"], "日本語");
         let mut basic = minimal_program_request_value();
-        basic["existing"] = output.clone();
+        let existing = serde_json::to_vec(&output).unwrap();
         let old = serde_json::from_value::<ProgramProviderDataV1>(output.clone()).unwrap();
         let mut lines = vec!["長文".repeat(5000)];
         lines.extend(description_supplements(&old));
         basic["existingDescription"] = serde_json::json!(lines.join("\n"));
         basic["shortEvents"] = value["shortEvents"].clone();
-        let merged = build_program_provider_data(&basic.to_string());
+        let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
         assert_eq!(
             merged.merged_description.as_deref(),
             Some(lines.join("\n").as_str())
         );
 
-        basic["existing"] = serde_json::from_str(&merged.json).unwrap();
+        let existing = merged.json.as_bytes();
         basic["existingDescription"] = serde_json::json!(merged.merged_description);
-        let repeated = build_program_provider_data(&basic.to_string());
+        let repeated = build_program_provider_data(&basic.to_string(), Some(existing));
         assert_eq!(repeated.merged_description, merged.merged_description);
         assert_eq!(
             finalize_program(serde_json::from_str(&first.json).unwrap()).json,
@@ -2149,7 +2176,7 @@ mod provider_data_tests {
             .as_object_mut()
             .unwrap()
             .remove("casFactsCanonicalJson");
-        assert!(!build_program_provider_data(&program.to_string()).success);
+        assert!(!build_program_provider_data(&program.to_string(), None).success);
         let mut channel: serde_json::Value =
             serde_json::from_str(&minimal_channel_request("", 16400)).unwrap();
         channel
@@ -2164,7 +2191,9 @@ mod provider_data_tests {
         assert!(extract_program_key_result(stored.to_string().as_bytes()).is_none());
 
         assert!(extract_program_key_result(minimal_program_json("").as_bytes()).is_some());
-        assert!(build_program_provider_data(&minimal_program_request_value().to_string()).success);
+        assert!(
+            build_program_provider_data(&minimal_program_request_value().to_string(), None).success
+        );
         assert!(build_channel_provider_data(&minimal_channel_request("", 16400)).success);
     }
 
@@ -2179,7 +2208,7 @@ mod provider_data_tests {
             "parseStatus": "OK",
         }]);
 
-        let result = build_program_provider_data(&request.to_string());
+        let result = build_program_provider_data(&request.to_string(), None);
         assert!(result.success, "{}", result.error_message);
         let actual: serde_json::Value = serde_json::from_str(&result.json).unwrap();
         let expected: serde_json::Value = serde_json::from_str(include_str!(
@@ -2194,7 +2223,7 @@ mod provider_data_tests {
         let mut request = minimal_program_request_value();
         request["freeCaMode"]["text"] = serde_json::json!("無料放送");
 
-        let result = build_program_provider_data(&request.to_string());
+        let result = build_program_provider_data(&request.to_string(), None);
         assert!(!result.success);
         assert_eq!(result.error_code, "PROGRAM_REQUEST_PARSE_FAILED");
     }
@@ -2214,7 +2243,7 @@ mod provider_data_tests {
             "parseStatus": "OK"
         }]);
 
-        let result = build_program_provider_data(&request.to_string());
+        let result = build_program_provider_data(&request.to_string(), None);
         assert!(result.success, "{}", result.error_message);
         let canonical: serde_json::Value = serde_json::from_str(&result.json).unwrap();
         let subtitle = &canonical["components"]["subtitle"][0];
@@ -2239,13 +2268,13 @@ mod provider_data_tests {
             "parseStatus": "OK",
         });
 
-        let valid = build_program_provider_data(&request.to_string());
+        let valid = build_program_provider_data(&request.to_string(), None);
         assert!(valid.success, "{}", valid.error_message);
         let canonical: serde_json::Value = serde_json::from_str(&valid.json).unwrap();
         assert_eq!(canonical["series"]["expireDate"], 0xe123);
 
         request["series"]["expireDateValid"] = serde_json::json!(false);
-        let invalid = build_program_provider_data(&request.to_string());
+        let invalid = build_program_provider_data(&request.to_string(), None);
         assert!(!invalid.success);
         assert_eq!(invalid.error_code, "PROGRAM_REQUEST_INVALID");
     }
@@ -2324,7 +2353,7 @@ mod provider_data_tests {
         "parseStatus": "OK"
               }
           ]);
-        let valid = build_program_provider_data(&request.to_string());
+        let valid = build_program_provider_data(&request.to_string(), None);
         assert!(valid.success, "{}", valid.error_message);
         let canonical: serde_json::Value = serde_json::from_str(&valid.json).unwrap();
         assert!(canonical.get("skippedUnresolvedTransport").is_none());
@@ -2349,20 +2378,21 @@ mod provider_data_tests {
               "privateDataHex": "",
               "parseStatus": "OK"
           }]);
-        let rejected = build_program_provider_data(&invalid.to_string());
+        let rejected = build_program_provider_data(&invalid.to_string(), None);
         assert!(!rejected.success);
         assert_eq!(rejected.error_code, "PROGRAM_REQUEST_INVALID");
 
         let mut legacy = minimal_program_request_value();
         legacy["skippedUnresolvedTransport"] = serde_json::json!(false);
-        let rejected = build_program_provider_data(&legacy.to_string());
+        let rejected = build_program_provider_data(&legacy.to_string(), None);
         assert!(!rejected.success);
         assert_eq!(rejected.error_code, "PROGRAM_REQUEST_PARSE_FAILED");
     }
 
     #[test]
     fn generated_program_key_matches_key_extracted_from_provider_data() {
-        let result = build_program_provider_data(&minimal_program_request_value().to_string());
+        let result =
+            build_program_provider_data(&minimal_program_request_value().to_string(), None);
         assert!(result.success, "{}", result.error_message);
         assert_eq!(
             build_program_key(4, 16400, 101, 12345),
@@ -2381,7 +2411,7 @@ mod provider_data_tests {
             "parseStatus": "OK",
         }]);
 
-        let result = build_program_provider_data(&request.to_string());
+        let result = build_program_provider_data(&request.to_string(), None);
         assert!(result.success, "{}", result.error_message);
         let canonical: serde_json::Value = serde_json::from_str(&result.json).unwrap();
         assert_eq!(canonical["genres"][0]["userNibble"], 0x34);
@@ -2434,7 +2464,7 @@ mod provider_data_tests {
 
     #[test]
     fn invalid_program_provider_data_returns_failure_not_empty_json() {
-        let result = build_program_provider_data("{not-json");
+        let result = build_program_provider_data("{not-json", None);
         assert!(!result.success);
         assert!(result.json.is_empty());
         assert_eq!(result.error_code, "PROGRAM_REQUEST_PARSE_FAILED");
