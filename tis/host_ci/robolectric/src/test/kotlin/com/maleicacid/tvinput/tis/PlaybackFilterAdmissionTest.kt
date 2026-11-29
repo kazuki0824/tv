@@ -2499,18 +2499,26 @@ class PlaybackFilterAdmissionTest {
         return nativeEvent
     }
 
-    private fun Fixture.applyAacPcmFormat(rate: Int) {
+    private fun Fixture.applyAacPcmFormat(
+        rate: Int,
+        acceptDualMono: Boolean? = null,
+    ) {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, rate, 2)
         format.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
         executor.callControl(5_000L) {
             val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             Shadow.extract<NativeCodec>(codec).registeredName = "c2.android.aac.decoder"
-            ReflectionHelpers.callInstanceMethod<Unit>(
-                decoder,
-                "onOutputFormatChanged",
-                ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, format),
-            )
+            if (acceptDualMono != null) DualMonoAudioTrack.acceptOnNextRouteRead.set(acceptDualMono)
+            try {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    decoder,
+                    "onOutputFormatChanged",
+                    ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, format),
+                )
+            } finally {
+                if (acceptDualMono != null) DualMonoAudioTrack.acceptOnNextRouteRead.remove()
+            }
         }
     }
 
@@ -3592,6 +3600,7 @@ class PlaybackFilterAdmissionTest {
     private fun Fixture.queueAacPcm(
         frame: ByteArray,
         generation: Long,
+        acceptDualMono: Boolean? = null,
     ): Pair<MediaCodec, NativeMediaEvent> {
         val sample = feedAac(frame)
         val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
@@ -3599,7 +3608,7 @@ class PlaybackFilterAdmissionTest {
         postCodecCallback(codec, 1, 0, null)
         assertTrue(Shadow.extract<NativeCodec>(codec).inputQueued.await(5, TimeUnit.SECONDS))
         drain()
-        applyAacPcmFormat(48_000)
+        applyAacPcmFormat(48_000, acceptDualMono)
         verifyAacDecodedOutput(this, codec, generation, frame.size)
         return codec to sample
     }
@@ -3681,6 +3690,88 @@ class PlaybackFilterAdmissionTest {
             assertTrue(notices.lastIndex > publication, notices.toString())
             assertTrue(ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack") !== track)
             assertEquals(listOf(0), native.releasedIndexes)
+        }
+        verifyDualMonoPidRoundTrip(dual, acceptSecondMode = true)
+        verifyDualMonoPidRoundTrip(dual, acceptSecondMode = false)
+    }
+
+    // 同じSessionで物理PIDの往復と論理選択の通知順を追い、出力が成立する前後を観測する。
+    @Suppress("LongMethod")
+    private fun verifyDualMonoPidRoundTrip(
+        dual: ByteArray,
+        acceptSecondMode: Boolean,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val first = fixture.audioSelection().copy(video = null)
+            val firstAudio = requireNotNull(first.audio)
+            val secondAudio = firstAudio.copy(elementaryPid = TsPid(0x111))
+            val second = first.copy(audio = secondAudio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), first)
+            assertTrue(start.startedAudio)
+            val session = fixture.audioSession(first, second, connectNotifications = true, serviceType = 2, generation = start.generation)
+            val a = TunerSelectionPolicy.trackIdForAudio(firstAudio)
+            val b = TunerSelectionPolicy.trackIdForAudio(secondAudio)
+            val notices = observeRouteAudioNotifications(session, fixture.pipeline, "$a:sub")
+
+            fun assertPublication(
+                ids: List<String>,
+                selected: String?,
+            ) {
+                drainRouteAudioNotifications(session)
+                val tracks = notices.indexOfLast { it.startsWith("一覧:") }
+                val selection = notices.indexOfFirst { it.startsWith("選択:") }
+                assertTrue(tracks >= 0 && selection > tracks, notices.toString())
+                assertEquals("一覧:${ids.joinToString(",")}", notices[tracks])
+                assertEquals(listOf("選択:$selected"), notices.filter { it.startsWith("選択:") })
+                notices.clear()
+            }
+
+            fun selectPhysical(id: String): Long {
+                val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+                assertTrue(fixture.selectAudio(session, id))
+                assertPublication(listOf(a, b), null)
+                assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+                return fixture.pipeline.currentPlaybackGenerationForTest().also { assertTrue(it > generation) }
+            }
+
+            fun track(): DualMonoAudioTrack = Shadow.extract(ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+
+            val aTracks = listOf("$a:main", "$a:sub", "$a:main_sub", b)
+            fixture.queueAacPcm(dual, start.generation)
+            assertPublication(aTracks, "$a:main")
+            assertTrue(fixture.selectAudio(session, "$a:sub"))
+            drainRouteAudioNotifications(session)
+            assertEquals(listOf("選択:$a:sub"), notices)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, track().modes.last())
+            notices.clear()
+
+            val bGeneration = selectPhysical(b)
+            fixture.queueAacPcm(dual, bGeneration, acceptDualMono = acceptSecondMode)
+            if (acceptSecondMode) {
+                assertPublication(listOf(a, "$b:main", "$b:sub", "$b:main_sub"), "$b:main")
+                val bTrack = track()
+                assertEquals(AudioTrack.DUAL_MONO_MODE_LL, bTrack.modes.last())
+                assertTrue(fixture.selectAudio(session, "$b:sub"))
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b:sub"), notices)
+                assertEquals(AudioTrack.DUAL_MONO_MODE_RR, bTrack.modes.last())
+                notices.clear()
+            } else {
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b"), notices)
+                assertFalse(track().accept)
+                assertTrue(AudioTrack.DUAL_MONO_MODE_LL in track().modes)
+                assertFalse(fixture.selectAudio(session, "$b:sub"))
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b"), notices)
+                return
+            }
+
+            val returnGeneration = selectPhysical(a)
+            fixture.queueAacPcm(dual, returnGeneration)
+            assertPublication(aTracks, "$a:main")
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, track().modes.last())
         }
     }
 
