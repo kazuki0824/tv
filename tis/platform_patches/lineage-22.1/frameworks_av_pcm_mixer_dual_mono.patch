@@ -1,0 +1,176 @@
+diff --git a/services/audioflinger/IAfTrack.h b/services/audioflinger/IAfTrack.h
+index ee834d6..1d0dc44 100644
+--- a/services/audioflinger/IAfTrack.h
++++ b/services/audioflinger/IAfTrack.h
+@@ -311,6 +311,7 @@ public:
+     virtual void signal() = 0;
+     virtual status_t getDualMonoMode(audio_dual_mono_mode_t* mode) const = 0;
+     virtual status_t setDualMonoMode(audio_dual_mono_mode_t mode) = 0;
++    virtual AudioBufferProvider* dualMonoBufferProvider_l() = 0;
+     virtual status_t getAudioDescriptionMixLevel(float* leveldB) const = 0;
+     virtual status_t setAudioDescriptionMixLevel(float leveldB) = 0;
+     virtual status_t getPlaybackRateParameters(audio_playback_rate_t* playbackRate) const = 0;
+diff --git a/services/audioflinger/PlaybackTracks.h b/services/audioflinger/PlaybackTracks.h
+index 84758a4..8cf1d8a 100644
+--- a/services/audioflinger/PlaybackTracks.h
++++ b/services/audioflinger/PlaybackTracks.h
+@@ -27,6 +27,8 @@
+ 
+ namespace android {
+ 
++class DualMonoBufferProvider;
++
+ // Checks and monitors OP_PLAY_AUDIO
+ class OpPlayAudioMonitor : public RefBase {
+     friend class sp<OpPlayAudioMonitor>;
+@@ -133,6 +135,7 @@ public:
+     void signal() final;
+     status_t getDualMonoMode(audio_dual_mono_mode_t* mode) const final;
+     status_t setDualMonoMode(audio_dual_mono_mode_t mode) final;
++    AudioBufferProvider* dualMonoBufferProvider_l() final;
+     status_t getAudioDescriptionMixLevel(float* leveldB) const final;
+     status_t setAudioDescriptionMixLevel(float leveldB) final;
+     status_t getPlaybackRateParameters(audio_playback_rate_t* playbackRate) const final;
+@@ -356,6 +359,7 @@ protected:
+     sp<os::ExternalVibration>    mExternalVibration;
+ 
+     audio_dual_mono_mode_t mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
++    std::unique_ptr<DualMonoBufferProvider> mDualMonoBufferProvider;
+     float               mAudioDescriptionMixLevel = -std::numeric_limits<float>::infinity();
+     audio_playback_rate_t  mPlaybackRateParameters = AUDIO_PLAYBACK_RATE_INITIALIZER;
+ 
+diff --git a/services/audioflinger/Threads.cpp b/services/audioflinger/Threads.cpp
+index 3f0bd70..26f4e83 100644
+--- a/services/audioflinger/Threads.cpp
++++ b/services/audioflinger/Threads.cpp
+@@ -6114,7 +6114,7 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
+             }
+ 
+             // XXX: these things DON'T need to be done each time
+-            mAudioMixer->setBufferProvider(trackId, track->asExtendedAudioBufferProvider());
++            mAudioMixer->setBufferProvider(trackId, track->dualMonoBufferProvider_l());
+             mAudioMixer->enable(trackId);
+ 
+             mAudioMixer->setParameter(trackId, param, AudioMixer::VOLUME0, &vlf);
+diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
+index a692773..2e41b19 100644
+--- a/services/audioflinger/Tracks.cpp
++++ b/services/audioflinger/Tracks.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include <audio_utils/minifloat.h>
+ #include <media/AudioValidator.h>
++#include <media/BufferProviders.h>
+ #include <media/RecordBufferConverter.h>
+ #include <media/nbaio/Pipe.h>
+ #include <media/nbaio/PipeReader.h>
+@@ -68,6 +69,48 @@
+ 
+ namespace android {
+ 
++// The normal mixer copies only this track's stereo PCM before its volume and mixing stages.
++// Allocation happens on the control thread, never when the mixer requests a buffer.
++class DualMonoBufferProvider final : public CopyBufferProvider {
++public:
++    explicit DualMonoBufferProvider(audio_format_t format)
++            : CopyBufferProvider(audio_bytes_per_frame(2, format),
++                    audio_bytes_per_frame(2, format), 256), mFormat(format) {}
++
++    void setMode(audio_dual_mono_mode_t mode) { mMode = mode; }
++
++    void copyFrames(void* dst, const void* src, size_t frames) override {
++        if (mFormat == AUDIO_FORMAT_PCM_16_BIT) {
++            const auto* input = static_cast<const int16_t*>(src);
++            auto* output = static_cast<int16_t*>(dst);
++            for (size_t i = 0; i < frames; ++i) {
++                const int16_t left = input[2 * i];
++                const int16_t right = input[2 * i + 1];
++                const int16_t sample = mMode == AUDIO_DUAL_MONO_MODE_LL ? left
++                        : mMode == AUDIO_DUAL_MONO_MODE_RR ? right
++                        : static_cast<int16_t>((static_cast<int32_t>(left) + right) / 2);
++                output[2 * i] = sample;
++                output[2 * i + 1] = sample;
++            }
++        } else {
++            const auto* input = static_cast<const float*>(src);
++            auto* output = static_cast<float*>(dst);
++            for (size_t i = 0; i < frames; ++i) {
++                const float left = input[2 * i];
++                const float right = input[2 * i + 1];
++                const float sample = mMode == AUDIO_DUAL_MONO_MODE_LL ? left
++                        : mMode == AUDIO_DUAL_MONO_MODE_RR ? right : left * 0.5f + right * 0.5f;
++                output[2 * i] = sample;
++                output[2 * i + 1] = sample;
++            }
++        }
++    }
++
++private:
++    const audio_format_t mFormat;
++    audio_dual_mono_mode_t mMode = AUDIO_DUAL_MONO_MODE_OFF;
++};
++
+ using ::android::aidl_utils::binderStatusFromStatusT;
+ using binder::Status;
+ using content::AttributionSourceState;
+@@ -1960,6 +2003,7 @@ void Track::signal()
+ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+ {
+     status_t status = INVALID_OPERATION;
++    if (mode == nullptr) return BAD_VALUE;
+     if (isOffloadedOrDirect()) {
+         const sp<IAfThreadBase> thread = mThread.promote();
+         if (thread != nullptr) {
+@@ -1969,6 +2013,15 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+             ALOGD_IF((status == NO_ERROR) && (mDualMonoMode != *mode),
+                     "%s: mode %d inconsistent", __func__, mDualMonoMode);
+         }
++    } else if (!isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
++            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
++        const sp<IAfThreadBase> thread = mThread.promote();
++        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
++            auto* const t = thread->asIAfPlaybackThread().get();
++            audio_utils::lock_guard lock(t->mutex());
++            *mode = mDualMonoMode;
++            status = NO_ERROR;
++        }
+     }
+     return status;
+ }
+@@ -1986,10 +2039,36 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+                 mDualMonoMode = mode;
+             }
+         }
++    } else if (!isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
++            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
++        if (mode != AUDIO_DUAL_MONO_MODE_OFF && mode != AUDIO_DUAL_MONO_MODE_LL
++                && mode != AUDIO_DUAL_MONO_MODE_RR && mode != AUDIO_DUAL_MONO_MODE_LR) {
++            return BAD_VALUE;
++        }
++        const sp<IAfThreadBase> thread = mThread.promote();
++        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
++            auto* const t = thread->asIAfPlaybackThread().get();
++            audio_utils::lock_guard lock(t->mutex());
++            if (mode != AUDIO_DUAL_MONO_MODE_OFF && mDualMonoBufferProvider == nullptr) {
++                mDualMonoBufferProvider = std::make_unique<DualMonoBufferProvider>(mFormat);
++            }
++            mDualMonoMode = mode;
++            status = NO_ERROR;
++        }
+     }
+     return status;
+ }
+ 
++AudioBufferProvider* Track::dualMonoBufferProvider_l()
++{
++    if (mDualMonoMode == AUDIO_DUAL_MONO_MODE_OFF || mDualMonoBufferProvider == nullptr) {
++        return asExtendedAudioBufferProvider();
++    }
++    mDualMonoBufferProvider->setMode(mDualMonoMode);
++    mDualMonoBufferProvider->setBufferProvider(asExtendedAudioBufferProvider());
++    return mDualMonoBufferProvider.get();
++}
++
+ status_t Track::getAudioDescriptionMixLevel(float* leveldB) const
+ {
+     status_t status = INVALID_OPERATION;
