@@ -327,6 +327,68 @@ class TvProviderWriterProgramsTest {
         check(store.programs.values.none { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 14 })
     }
 
+    @Suppress("MaxLineLength")
+    @Test
+    fun shortenedOtherPfFreesTailOnlyWhenItsUpdateIsAccepted() {
+        fun verify(withActualBlocker: Boolean) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            writer.upsertChannels(
+                listOf(ChannelRecord(key, 0x01, "101", "NHK", FrequencyHz(473_142_857L), casFactsCanonicalJson = testCasFacts(false))),
+            )
+
+            fun identity(eventId: Int) =
+                "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":$eventId}"
+
+            val first =
+                ProgramRecord(
+                    key,
+                    11,
+                    identity(11),
+                    1_700_000_000_000L,
+                    3_600_000L,
+                    "other",
+                    "other",
+                    casFactsCanonicalJson = testCasFacts(false),
+                )
+            val other = first.copy(source = first.source.copy(tableId = 0x4f))
+            check(writer.upsertPrograms(listOf(other)).inserted == 1)
+            if (withActualBlocker) {
+                val actual =
+                    first.copy(
+                        eventId = 13,
+                        stableIdentity = identity(13),
+                        startTimeMillis = first.startTimeMillis + 300_000L,
+                        durationMillis = 300_000L,
+                    )
+                check(writer.upsertPrograms(listOf(actual)).inserted == 1)
+            }
+            val shortened = other.copy(durationMillis = 1_800_000L)
+            val schedule =
+                other.copy(
+                    eventId = 12,
+                    stableIdentity = identity(12),
+                    startTimeMillis = first.startTimeMillis + 1_800_000L,
+                    durationMillis = 1_800_000L,
+                    source = other.source.copy(tableId = 0x60),
+                )
+            val result = writer.upsertProgramsForWindows(listOf(shortened, schedule), emptyList())
+            check(result.failures.isEmpty()) { result.toString() }
+            check(result.updated == if (withActualBlocker) 0 else 1) { result.toString() }
+            check(result.inserted == if (withActualBlocker) 0 else 1) { result.toString() }
+            val atFortyFiveMinutes = first.startTimeMillis + 2_700_000L
+            val covering =
+                store.programs.values.filter { values ->
+                    values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) <= atFortyFiveMinutes &&
+                        atFortyFiveMinutes < values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+                }
+            check(covering.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) } == listOf(if (withActualBlocker) 11 else 12))
+        }
+
+        verify(withActualBlocker = false)
+        verify(withActualBlocker = true)
+    }
+
     @Test
     fun duplicateExistingProgramKeyRejectsEntireServiceBatch() {
         val store = FakeStore()
