@@ -3201,7 +3201,20 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             nativeTrack.accept = true
-            // 選択要求の一覧評価でモードが回復した場合も、公開済みの旧IDを残さない。
+            // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
+            assertFalse(
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("onSelectTrackOnSessionExecutor", Int::class.javaPrimitiveType, String::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(session, TvTrackInfo.TYPE_SUBTITLE, "missing-subtitle") as Boolean,
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals("$physical:main", selected.last())
+            // 公開済みの旧物理IDは、回復後の一覧に残らない。
             assertFalse(fixture.selectAudio(session, physical))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(

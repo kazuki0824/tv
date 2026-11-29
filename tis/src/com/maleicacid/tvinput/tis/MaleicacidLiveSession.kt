@@ -882,17 +882,20 @@ class MaleicacidLiveSession(
     ): Boolean {
         val service = latestService ?: return false
         val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
-        val tracks = displayTracksFor(service, defaultComponentGroupTags)
+        val output = currentAudioOutput(service)
+        val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
+        val appliedAudioTrackId =
+            tracks.firstOrNull { track ->
+                output != null && track.type == TvTrackInfo.TYPE_AUDIO && track.pid == output.pid &&
+                    track.audioPresentation == output.applied
+            }?.id
+        if (appliedAudioTrackId != notifiedAudioTrackId) updateTracks(service)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
                 val requested =
                     trackId?.let { wanted ->
                         tracks.firstOrNull { it.type == TvTrackInfo.TYPE_AUDIO && it.id == wanted }
-                    } ?: run {
-                        // 一覧の照合中にAudioTrackへの主副適用が成功していれば、先に現出力を通知する。
-                        updateTracks(service)
-                        return false
-                    }
+                    } ?: return false
                 val physicalTrackId = TunerSelectionPolicy.physicalAudioTrackId(requested)
                 val presentation = requested.audioPresentation ?: PlaybackPipeline.DualMonoPresentation.MAIN
                 // 再生準備前は既存Sessionの選択意図だけを更新する。
