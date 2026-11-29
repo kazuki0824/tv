@@ -47,7 +47,10 @@ class PlaybackSurfaceWaitTest {
                 payloads.first { parser.ingest(it.payload)?.management != null }
             }
 
-        fun deliver(session: MaleicacidLiveSession, sourceId: String) {
+        fun deliver(
+            session: MaleicacidLiveSession,
+            sourceId: String,
+        ) {
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val callback =
