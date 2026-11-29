@@ -34,7 +34,7 @@ object AribComponentProjectionPolicy {
                         )
                 }
 
-                stream.isCaption || stream.isSuperimpose || stream.dataComponentId == 0x0012 -> {
+                stream.isCaption || stream.isSuperimpose -> {
                     subtitle +=
                         AribComponentEntry(
                             esPid = stream.elementaryPid,
