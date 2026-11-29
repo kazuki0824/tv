@@ -4,7 +4,7 @@ index a1e1702..4b95b85 100644
 +++ b/include/private/media/AudioTrackShared.h
 @@ -299,2 +299,3 @@ public:
          size_t  mNonContig;             // number of additional non-contiguous frames available
-+        int32_t mFlushGeneration;       // streaming output flush acknowledged by this obtain
++        int32_t mFlushGeneration;       // この取得で確認したストリーミング出力のflush世代
      };
 diff --git a/media/libaudioclient/AudioTrackShared.cpp b/media/libaudioclient/AudioTrackShared.cpp
 index e3b79b2..a7fdbdf 100644
@@ -52,7 +52,7 @@ index 3f0bd70..86a1abc 100644
 @@ -5685,2 +5685,10 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
  
 +        if (track->isDualMonoFlushPending_l()) {
-+            // Return downstream buffers before checking the wrapper's borrowed PCM generation.
++            // ラッパーが借用したPCMの世代を調べる前に、下流のバッファを返す。
 +            if (mAudioMixer->exists(track->id())) {
 +                mAudioMixer->setBufferProvider(track->id(), nullptr);
 +            }
@@ -79,8 +79,8 @@ index a692773..e54ed71 100644
  #include <linux/futex.h>
 @@ -70,2 +72,48 @@ namespace android {
  
-+// The normal mixer copies only this track's stereo PCM before its volume and mixing stages.
-+// Allocation happens on the control thread, never when the mixer requests a buffer.
++// 通常のMixerで、このトラックのステレオPCMだけを音量調整・混合前にコピーする。
++// 確保は制御スレッドで行い、Mixerのバッファ要求時には行わない。
 +class DualMonoBufferProvider final : public CopyBufferProvider {
 +public:
 +    explicit DualMonoBufferProvider(audio_format_t format)
@@ -145,8 +145,8 @@ index a692773..e54ed71 100644
  {
 +    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
 +            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
-+        // A shared flush can be acknowledged by framesReady() before the Binder flush arrives.
-+        // The old loan must not advance the new front when the wrapper releases it.
++        // 共有flushはBinderのflush到着より先にframesReady()で確認され得る。
++        // ラッパーが古い借用バッファを返す際に、新しい先頭位置を進めない。
 +        buffer->raw = nullptr;
 +        buffer->frameCount = 0;
 +        return;
