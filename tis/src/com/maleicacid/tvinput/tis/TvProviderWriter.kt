@@ -485,10 +485,11 @@ class TvProviderWriter private constructor(
                     incomingPf
                         .filter { it.source.tableId == EIT_PF_ACTUAL }
                         .mapNotNull { program ->
-                            matchingExistingEntry(program)?.takeIf { entry ->
-                                entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                    entry.startTimeMillis != program.startTimeMillis
-                            }?.programId
+                            matchingExistingEntry(program)
+                                ?.takeIf { entry ->
+                                    entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                        entry.startTimeMillis != program.startTimeMillis
+                                }?.programId
                         }.toSet()
                 val incomingPfByKey = incomingPf.associateBy(::programIdentity)
                 val pfRows =
