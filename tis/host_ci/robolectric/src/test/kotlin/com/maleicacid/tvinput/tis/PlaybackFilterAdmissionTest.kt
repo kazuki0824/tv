@@ -3201,6 +3201,60 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             nativeTrack.accept = true
+            val noticesBeforeSubtitle = selected.size
+            // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
+            assertFalse(
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("onSelectTrackOnSessionExecutor", Int::class.javaPrimitiveType, String::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(session, TvTrackInfo.TYPE_SUBTITLE, "missing-subtitle") as Boolean,
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals(noticesBeforeSubtitle + 1, selected.size)
+            assertEquals("$physical:main", selected.last())
+            // 公開済みの旧物理IDは、回復後の一覧に残らない。
+            assertFalse(fixture.selectAudio(session, physical))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals("$physical:main", selected.last())
+            // 別入口の回帰は、再びLL未適用・物理ID公開の状態から開始する。
+            val ordinaryEvent =
+                event.copy(
+                    descriptors =
+                        event.descriptors.copy(
+                            components =
+                                event.descriptors.components.copy(
+                                    audio =
+                                        event.descriptors.components.audio
+                                            .map { it.copy(dualMono = false) },
+                                ),
+                        ),
+                )
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(ordinaryEvent))),
+            )
+            refresh()
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            nativeTrack.accept = false
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(event))),
+            )
+            refresh()
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertEquals(physical, selected.last())
+            nativeTrack.accept = true
             nativeTrack.rejectMode = AudioTrack.DUAL_MONO_MODE_RR
             val noticesBeforePrivateCommand = selected.size
             session.onAppPrivateCommand(
@@ -3226,27 +3280,6 @@ class PlaybackFilterAdmissionTest {
             assertEquals(noticesBeforePrivateCommand + 1, selected.size)
             assertEquals("$physical:main", selected.last())
             nativeTrack.rejectMode = null
-            // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
-            assertFalse(
-                MaleicacidLiveSession::class.java
-                    .getDeclaredMethod("onSelectTrackOnSessionExecutor", Int::class.javaPrimitiveType, String::class.java)
-                    .apply { isAccessible = true }
-                    .invoke(session, TvTrackInfo.TYPE_SUBTITLE, "missing-subtitle") as Boolean,
-            )
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(
-                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
-                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
-            )
-            assertEquals("$physical:main", selected.last())
-            // 公開済みの旧物理IDは、回復後の一覧に残らない。
-            assertFalse(fixture.selectAudio(session, physical))
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            assertEquals(
-                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
-                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
-            )
-            assertEquals("$physical:main", selected.last())
             outputChanged()
             session.onAppPrivateCommand(
                 MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
@@ -3301,18 +3334,6 @@ class PlaybackFilterAdmissionTest {
             nativeTrack.accept = true
             // 同じPIDの物理ESを明示選択した意図は、EITの主副が再び有効になっても維持する。
             val unchangedGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
-            val ordinaryEvent =
-                event.copy(
-                    descriptors =
-                        event.descriptors.copy(
-                            components =
-                                event.descriptors.components.copy(
-                                    audio =
-                                        event.descriptors.components.audio
-                                            .map { it.copy(dualMono = false) },
-                                ),
-                        ),
-                )
             ReflectionHelpers.setField(
                 session,
                 "latestLiveSnapshot",
