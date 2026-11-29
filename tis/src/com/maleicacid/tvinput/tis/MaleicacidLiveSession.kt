@@ -853,10 +853,12 @@ class MaleicacidLiveSession(
                     DUAL_MONO_MAIN_SUB -> PlaybackPipeline.DualMonoPresentation.MAIN_SUB
                     else -> return@enqueueSessionAction
                 }
-            if (tunerController.setDualMonoPresentation(presentation) == true) {
+            val applied = tunerController.setDualMonoPresentation(presentation)
+            if (applied == true) {
                 dualMonoPresentation = presentation
-                latestService?.let(::updateTracks)
             }
+            // 要求が拒否されても、再照合中に主音声へ回復した場合は実出力を公開する。
+            if (applied != null) latestService?.let(::updateTracks)
         }
     }
 
