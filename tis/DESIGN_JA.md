@@ -921,7 +921,9 @@ TIS が JNI へ渡す JSON は、保存形式ではなく Rust へ値を渡す�
 
 受け渡し用形式の schema 名は `maleicacid.tv.programRequest` / `maleicacid.tv.channelRequest` とし、保存用 schema 名 `maleicacid.tv.program` / `maleicacid.tv.channel` を名乗らない。
 
-Rust は受け渡し用 JSON を serde 型へ読み込み、検査し、保存用JSON、識別子、切り詰め診断を生成する。TIS は Rustが返した保存用JSONをそのままTvProviderの`internal_provider_data`に保存する。TISはRustが返した識別子と診断結果だけを使う。TIS runtimeのpolicy結果、track identity、Android投影結果はbuilder入力へ含めず、保存JSONへ戻さない。
+Rust は受け渡し用 JSON を serde 型へ読み込み、検査し、保存用JSON、識別子、切り詰め診断、統合した番組の構造化factを返す。TIS は Rustが返した保存用JSONをそのままTvProviderの`internal_provider_data`に保存する。TIS runtimeのpolicy結果、track identity、Android投影結果はbuilder入力へ含めず、保存JSONへ戻さない。
+
+標準の`LONG_DESCRIPTION`は、新規行と既存行の統合の両方で、TISの同じ書式化処理を使う。既存行のBLOBは未加工のままRustに渡し、検証・統合した構造化factを受け取る。基本情報だけの更新で表示言語が同じ場合、旧補足を照合して標準列に保持されていた拡張本文・項目を引き継ぐ。これにより、保存上限でBLOBの本文や項目が短縮・除去された後も標準列を保持できる。言語選択、旧標準列との照合、表示ラベルの付加はKotlinで行う。
 
 TIS は保存データの型、正規化、必須項目判定、欠落補完、旧形式互換、識別子抽出、サイズ上限処理を実装してはならない。TIS 側で `0`、`false`、`jpn`、`UNKNOWN`、空文字などを使って必須項目欠落を補い、provider-data を成立させてはならない。
 

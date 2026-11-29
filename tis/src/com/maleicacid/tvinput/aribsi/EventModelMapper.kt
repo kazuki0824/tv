@@ -83,41 +83,18 @@ class EventModelMapper {
 
     private fun providerDescription(event: AribEvent): String {
         val d = event.descriptors
-        val selectedLanguage =
-            d.shortEvents.firstOrNull()?.languageCode
-                ?: d.extendedTexts.firstOrNull()?.languageCode
-                ?: d.extendedItems.firstOrNull()?.languageCode
-        val extended =
-            d.extendedItems
-                .asSequence()
-                .filter { item -> selectedLanguage == null || item.languageCode == selectedLanguage }
-                .joinToString("\n") { item ->
-                    if (item.itemDescription.isBlank()) item.itemText else "【${item.itemDescription}】${item.itemText}"
-                }
-        val uiSupplements =
-            listOfNotNull(
-                d.componentText?.takeIf { it.isNotBlank() }?.let { "映像: $it" },
-                d.audioComponentText?.takeIf { it.isNotBlank() }?.let { "音声: $it" },
-                d.genreSupplementText?.takeIf { it.isNotBlank() }?.let { "ジャンル: $it" },
-                when (d.scrambled) {
-                    true -> "放送種別: 有料放送"
-                    false -> "放送種別: 無料放送"
-                    null -> null
-                },
-            )
-        val body =
-            if (d.extendedTexts.isEmpty()) {
-                event.extendedDescription
-            } else {
-                d.extendedTexts
-                    .firstOrNull { it.languageCode == selectedLanguage }
-                    ?.text
-                    .orEmpty()
-            }
-        return listOf(body, extended)
-            .plus(uiSupplements)
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
+        return ProgramDescription(
+            shortLanguage = d.shortEvents.firstOrNull()?.languageCode,
+            extendedTexts = d.extendedTexts.map { it.languageCode to it.text },
+            extendedItems = d.extendedItems,
+            supplements =
+                ProgramDescription.Supplements(
+                    videoTexts = listOfNotNull(d.componentText),
+                    audioTexts = listOfNotNull(d.audioComponentText),
+                    genreNames = listOfNotNull(d.genreSupplementText),
+                    scrambled = d.scrambled,
+                ),
+        ).render(event.extendedDescription)
     }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
