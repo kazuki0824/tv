@@ -135,13 +135,21 @@ index a692773..e54ed71 100644
 +    }
 +
      populateUsageAndContentTypeFromStreamType();
-@@ -1152,2 +1206,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+@@ -948,2 +1002,7 @@ Track::~Track()
+ {
++    // Trackのメンバーが破棄される前に、残るPCMの借用を返す。
++    if (mDualMonoBufferProvider != nullptr) {
++        mDualMonoBufferProvider->reset();
++    }
++
+     ALOGV("%s(%d)", __func__, mId);
+@@ -1152,2 +1211,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
      status_t status = mServerProxy->obtainBuffer(&buf);
 +    if (mDualMonoBufferProvider != nullptr && buf.mFrameCount != 0) {
 +        mDualMonoBorrowedFlush = buf.mFlushGeneration;
 +    }
      buffer->frameCount = buf.mFrameCount;
-@@ -1166,2 +1223,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
+@@ -1166,2 +1228,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
  {
 +    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
 +            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
@@ -152,7 +160,7 @@ index a692773..e54ed71 100644
 +        return;
 +    }
      interceptBuffer(*buffer);
-@@ -1499,4 +1564,8 @@ void Track::flush()
+@@ -1499,4 +1569,8 @@ void Track::flush()
          // Requires FastTrack removal be BLOCK_UNTIL_ACKED
 -        if (!playbackThread->isTrackActive(this)) {
 +        const bool isActive = playbackThread->isTrackActive(this);
@@ -162,11 +170,11 @@ index a692773..e54ed71 100644
 +        } else if (mDualMonoBufferProvider != nullptr) {
 +            mDualMonoFlushPending = true;
          }
-@@ -1962,2 +2031,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1962,2 +2036,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
      status_t status = INVALID_OPERATION;
 +    if (mode == nullptr) return BAD_VALUE;
      if (isOffloadedOrDirect()) {
-@@ -1971,2 +2041,11 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1971,2 +2046,11 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
          }
 +    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
@@ -178,7 +186,7 @@ index a692773..e54ed71 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1988,2 +2067,16 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1988,2 +2072,16 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
          }
 +    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
@@ -195,7 +203,7 @@ index a692773..e54ed71 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1992,2 +2085,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1992,2 +2090,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
  
 +AudioBufferProvider* Track::dualMonoBufferProvider_l()
 +{
@@ -222,3 +230,65 @@ index a692773..e54ed71 100644
 +}
 +
  status_t Track::getAudioDescriptionMixLevel(float* leveldB) const
+diff --git a/media/libaudioprocessing/tests/mixerops_tests.cpp b/media/libaudioprocessing/tests/mixerops_tests.cpp
+--- a/media/libaudioprocessing/tests/mixerops_tests.cpp
++++ b/media/libaudioprocessing/tests/mixerops_tests.cpp
+@@ -19,9 +19,11 @@
+ #include <log/log.h>
+ 
++#include <cstring>
+ #include <inttypes.h>
+ #include <type_traits>
+ 
+ #include <../AudioMixerOps.h>
++#include <media/BufferProviders.h>
+ #include <gtest/gtest.h>
+ 
+ using namespace android;
+@@ -175,4 +177,46 @@ TEST(mixerops, channel_equivalence) {
+         if (system == AUDIO_CHANNEL_INVALID) continue;
+         EXPECT_EQ(system, actual);
+     }
+ }
++
++class BorrowedPcmSource final : public AudioBufferProvider {
++public:
++    status_t getNextBuffer(Buffer* buffer) override {
++        buffer->raw = mSamples;
++        buffer->frameCount = 2;
++        return OK;
++    }
++    void releaseBuffer(Buffer* buffer) override {
++        EXPECT_TRUE(mAlive);
++        ++releases;
++        buffer->raw = nullptr;
++        buffer->frameCount = 0;
++    }
++    void invalidate() { mAlive = false; }
++    int releases = 0;
++private:
++    int16_t mSamples[4] = {1, 2, 3, 4};
++    bool mAlive = true;
++};
++
++class BorrowedPcmCopy final : public CopyBufferProvider {
++public:
++    BorrowedPcmCopy() : CopyBufferProvider(sizeof(int16_t) * 2, sizeof(int16_t) * 2, 2) {}
++    void copyFrames(void* dst, const void* src, size_t frames) override {
++        std::memcpy(dst, src, frames * sizeof(int16_t) * 2);
++    }
++};
++
++TEST(mixerops, partial_copy_reset_returns_borrow_before_source_lifetime_ends) {
++    BorrowedPcmSource source;
++    BorrowedPcmCopy copy;
++    copy.setBufferProvider(&source);
++    AudioBufferProvider::Buffer buffer;
++    buffer.frameCount = 1;
++    ASSERT_EQ(OK, copy.getNextBuffer(&buffer));
++    copy.releaseBuffer(&buffer);
++    EXPECT_EQ(0, source.releases);
++    copy.reset();
++    EXPECT_EQ(1, source.releases);
++    source.invalidate();
++}
