@@ -480,18 +480,22 @@ class TvProviderWriter private constructor(
                         .maxByOrNull { it.programId }
                 }
                 // 同じ公開で時刻を更新する行は、旧区間ではなく受信したp/fの新区間で保護する。
-                val replacedPfRowIds =
-                    incomingPf.mapNotNull { program ->
+                val movedActualPfRowIds =
+                    incomingPf.filter { it.source.tableId == EIT_PF_ACTUAL }.mapNotNull { program ->
                         matchingExistingEntry(program)?.takeIf { entry ->
                             entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                program.source.tableId <= entry.sourceTableId
+                                entry.startTimeMillis != program.startTimeMillis
                         }?.programId
                     }.toSet()
+                val incomingPfByKey = incomingPf.associateBy(::programIdentity)
                 val pfRows =
                     existingPrograms.flatMap { (key, entries) ->
                         entries.filter { entry ->
                             entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                entry.programId !in replacedPfRowIds &&
+                                entry.programId !in movedActualPfRowIds &&
+                                incomingPfByKey[key]?.let { program ->
+                                    program.source.tableId <= entry.sourceTableId && program.startTimeMillis == entry.startTimeMillis
+                                } != true &&
                                 serviceWindows.none { window ->
                                     window.deletionAuthoritative && key !in window.validProgramKeys &&
                                         entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
