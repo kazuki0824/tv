@@ -885,10 +885,11 @@ class MaleicacidLiveSession(
         val output = currentAudioOutput(service)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
         val appliedAudioTrackId =
-            tracks.firstOrNull { track ->
-                output != null && track.type == TvTrackInfo.TYPE_AUDIO && track.pid == output.pid &&
-                    track.audioPresentation == output.applied
-            }?.id
+            tracks
+                .firstOrNull { track ->
+                    output != null && track.type == TvTrackInfo.TYPE_AUDIO && track.pid == output.pid &&
+                        track.audioPresentation == output.applied
+                }?.id
         if (appliedAudioTrackId != notifiedAudioTrackId) updateTracks(service)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
