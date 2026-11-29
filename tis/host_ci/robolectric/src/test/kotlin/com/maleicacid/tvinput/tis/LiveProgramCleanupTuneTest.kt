@@ -101,6 +101,8 @@ class LiveProgramCleanupTuneTest {
             executor.callControl(5_000L) {
                 check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
+                // 実際の公開入口を通し、削除中の旧Programへのアクセスを検出する。
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramsForCurrentService")
             }
             check(!ready.get() && provider.programReads.get() == 0 && provider.programWrites.get() == 0)
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
@@ -249,8 +251,8 @@ class LiveProgramCleanupTuneTest {
             uri: Uri,
             values: ContentValues?,
         ): Uri? {
-            check(allowPrograms.get())
             programWrites.incrementAndGet()
+            check(allowPrograms.get()) { "cleanup前にProgramを書きました" }
             writtenChannelIds += checkNotNull(values).getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
         }
