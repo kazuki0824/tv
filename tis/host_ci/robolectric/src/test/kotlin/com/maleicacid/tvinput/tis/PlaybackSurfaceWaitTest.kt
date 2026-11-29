@@ -33,7 +33,6 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35],
-    instrumentedPackages = ["com.maleicacid.tvinput.aribsi"],
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 class PlaybackSurfaceWaitTest {
