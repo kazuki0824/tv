@@ -66,7 +66,7 @@ index 3f0bd70..def1371 100644
 +            mAudioMixer->setBufferProvider(trackId, track->dualMonoBufferProvider_l());
              mAudioMixer->enable(trackId);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..a669a3b 100644
+index a692773..e54ed71 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
 @@ -32,2 +32,3 @@
@@ -195,7 +195,7 @@ index a692773..a669a3b 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1992,2 +2085,25 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1992,2 +2085,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
  
 +AudioBufferProvider* Track::dualMonoBufferProvider_l()
 +{
@@ -214,7 +214,8 @@ index a692773..a669a3b 100644
 +
 +void Track::resetDualMonoBufferProvider_l()
 +{
-+    if (mDualMonoBufferProvider != nullptr) {
++    if (mDualMonoBufferProvider != nullptr &&
++            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
 +        mDualMonoBufferProvider->reset();
 +    }
 +    mDualMonoFlushPending = false;
