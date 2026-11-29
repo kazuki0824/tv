@@ -7,6 +7,7 @@ import com.maleicacid.tvinput.aribsi.generated.BroadcastSystemDto
 import com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto
 import com.maleicacid.tvinput.aribsi.generated.CaDescriptorScopeDto
 import com.maleicacid.tvinput.aribsi.generated.CaMetadataSourceDto
+import com.maleicacid.tvinput.aribsi.generated.CaMetadataDto
 import com.maleicacid.tvinput.aribsi.generated.CodecFactsDto
 import com.maleicacid.tvinput.aribsi.generated.ComponentGroupDescriptorDto
 import com.maleicacid.tvinput.aribsi.generated.ContentGenreDto
@@ -89,6 +90,17 @@ private fun CaMetadataSourceDto.toDomain(): CaMetadataSource =
         CaMetadataSourceDto.ElementaryStream -> CaMetadataSource.ELEMENTARY_STREAM
         CaMetadataSourceDto.Cat -> CaMetadataSource.CAT
     }
+
+private fun CaMetadataDto.toDomain(): CaMetadata =
+    CaMetadata(
+        serviceKey = serviceKey?.toDomain(),
+        caSystemId = caSystemId,
+        ecmPid = ecmPid?.let(::TsPid),
+        emmPid = emmPid?.let(::TsPid),
+        elementaryPid = elementaryPid?.let(::TsPid),
+        privateData = privateDataHex.hexBytes(),
+        source = source.toDomain(),
+    )
 
 private fun CodecFactsDto.toDomain(): AribCodecFacts =
     AribCodecFacts(
@@ -459,18 +471,8 @@ internal fun BulkSnapshotDto.toDomainSnapshot(): NativeSiSnapshot =
                     complete = it.complete,
                 )
             },
-        catCaMetadata =
-            catCaMetadata.map {
-                CaMetadata(
-                    serviceKey = it.serviceKey?.toDomain(),
-                    caSystemId = it.caSystemId,
-                    ecmPid = it.ecmPid?.let(::TsPid),
-                    emmPid = it.emmPid?.let(::TsPid),
-                    elementaryPid = it.elementaryPid?.let(::TsPid),
-                    privateData = it.privateDataHex.hexBytes(),
-                    source = it.source.toDomain(),
-                )
-            },
+        catCaMetadata = catCaMetadata.map { it.toDomain() },
+        effectiveCaMetadata = serviceSemanticFacts.flatMap { facts -> facts.effectiveCaMetadata.map { it.toDomain() } },
         malformedCaDescriptorDiagnostics =
             malformedCaDescriptorDiagnostics.map {
                 MalformedCaDescriptorDiagnostic(

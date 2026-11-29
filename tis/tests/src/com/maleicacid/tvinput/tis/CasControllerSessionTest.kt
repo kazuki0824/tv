@@ -3,11 +3,8 @@
 
 package com.maleicacid.tvinput.tis
 
-import com.maleicacid.tvinput.aribsi.AribElementaryStream
-import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.CaMetadataSource
-import com.maleicacid.tvinput.aribsi.PmtCatCaMetadataMapper
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.common.TunerKeyToken
@@ -32,37 +29,15 @@ class CasControllerSessionTest {
         val key = requireNotNull(first.serviceKey)
         val video = TsPid(0x101)
         val audio = TsPid(0x102)
-        val service =
-            AribService(
-                serviceKey = key,
-                name = "CAS owner test",
-                streams =
-                    listOf(
-                        AribElementaryStream(video, 0x02, null, null, null),
-                        AribElementaryStream(audio, 0x0f, null, null, null),
-                    ),
-            )
-        val program = first.copy(ecmPid = TsPid(0x031), elementaryPid = null, source = CaMetadataSource.PROGRAM)
         val firstClear = first.copy(elementaryPid = video, ecmPid = TsPid.NULL)
         val secondClear = firstClear.copy(elementaryPid = audio)
-        val mapper = PmtCatCaMetadataMapper()
-        val allClear =
-            mapper.expandProgramLevelToElementaryStreams(
-                listOf(program, firstClear, secondClear),
-                listOf(service),
-            )
-        check(allClear.isEmpty())
         CasController(mediaCasFactory = Factory()).use { controller ->
-            val update = controller.updateFromCaMetadata(allClear, generation = 3)
+            val update = controller.updateFromCaMetadata(emptyList(), generation = 3)
             check(update.diagnostics.isEmpty() && update.ecmPids.isEmpty() && update.emmPids.isEmpty())
         }
         val explicitFirst = firstClear.copy(ecmPid = TsPid(0x032))
         val explicitSecond = secondClear.copy(ecmPid = TsPid(0x033))
-        val metadata =
-            mapper.expandProgramLevelToElementaryStreams(
-                listOf(program, explicitFirst, explicitSecond),
-                listOf(service),
-            )
+        val metadata = listOf(explicitFirst, explicitSecond)
         check(metadata.size == 2 && metadata.none { it.source == CaMetadataSource.PROGRAM })
         val factory = Factory()
         val descramblers = mutableListOf<Descrambler>()

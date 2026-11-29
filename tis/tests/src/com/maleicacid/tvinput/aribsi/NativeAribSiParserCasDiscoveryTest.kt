@@ -547,6 +547,18 @@ class NativeAribSiParserCasDiscoveryTest {
             check(liveSnapshot.pmtPids.values.single() == TsPid(PID_PMT))
             check(liveSnapshot.caMetadata == snapshot.caMetadata)
             check(liveSnapshot.caMetadata.any { it.source == CaMetadataSource.PROGRAM && it.ecmPid == TsPid(ECM_PID_PROGRAM) })
+            check(
+                liveSnapshot.effectiveCaMetadata.any {
+                    it.source == CaMetadataSource.ELEMENTARY_STREAM && it.elementaryPid == TsPid(AUDIO_PID) &&
+                        it.ecmPid == TsPid(ECM_PID_PROGRAM)
+                },
+            )
+            check(
+                liveSnapshot.effectiveCaMetadata.none {
+                    it.source == CaMetadataSource.ELEMENTARY_STREAM && it.elementaryPid == TsPid(VIDEO_PID) &&
+                        it.ecmPid == TsPid(ECM_PID_PROGRAM)
+                },
+            )
             check(liveSnapshot.catEmmPids == listOf(TsPid(EMM_PID)))
 
             val metadata = snapshot.caMetadata

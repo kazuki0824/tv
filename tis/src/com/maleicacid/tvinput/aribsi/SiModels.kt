@@ -568,6 +568,7 @@ data class LivePlaybackSnapshot(
     val ingestSequence: Long,
     val services: List<AribService>,
     val caMetadata: List<CaMetadata>,
+    val effectiveCaMetadata: List<CaMetadata>,
     val pmtPids: Map<ServiceKey, TsPid>,
     val catEmmPids: List<TsPid>,
     val semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts>,

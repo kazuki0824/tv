@@ -12,8 +12,8 @@ use crate::provider_data::{
 };
 use crate::runtime_snapshot_dto::*;
 use crate::service_discovery::{
-    BroadcastSystem, DiscoveredElementaryStream, DiscoveredTransport, ServiceSemanticFacts,
-    SmdSemanticState, TableRequirementStatus,
+    effective_ca_bindings, BroadcastSystem, DiscoveredElementaryStream, DiscoveredTransport,
+    ServiceSemanticFacts, SmdSemanticState, TableRequirementStatus,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -240,6 +240,32 @@ fn service_ca_descriptor(
 }
 
 pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFactsDto {
+    let key = service_key(
+        value.original_network_id,
+        value.transport_stream_id,
+        value.service_id,
+    );
+    let effective = effective_ca_bindings(
+        &value.elementary_streams,
+        &value.program_ca_descriptors,
+        &value.es_ca_descriptors,
+    )
+    .iter()
+    .map(|(descriptor, pid)| {
+        ca_metadata(
+            Some(key.clone()),
+            descriptor,
+            Some(descriptor.ca_pid),
+            None,
+            *pid,
+            if pid.is_some() {
+                "ELEMENTARY_STREAM"
+            } else {
+                "PROGRAM"
+            },
+        )
+    })
+    .collect();
     let mut ca = value
         .program_ca_descriptors
         .iter()
@@ -308,6 +334,7 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
         pmt_pid: value.pmt_pid.map(i32::from),
         pcr_pid: value.pcr_pid.map(i32::from),
         service_scoped_ca_descriptors: ca,
+        effective_ca_metadata: effective,
     }
 }
 

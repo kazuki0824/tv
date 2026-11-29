@@ -22,5 +22,6 @@ data class ServiceSemanticFactsDto(
     val providerName: String?,
     val pmtPid: Int?,
     val pcrPid: Int?,
-    val serviceScopedCaDescriptors: List<ServiceCaDescriptorDto>
+    val serviceScopedCaDescriptors: List<ServiceCaDescriptorDto>,
+    val effectiveCaMetadata: List<CaMetadataDto>
 )

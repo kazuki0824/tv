@@ -711,10 +711,11 @@ fn build_service_semantic_facts<'local>(
         &value.service_scoped_ca_descriptors,
         build_ca_descriptor,
     )?;
+    let effective = object_list(env, &value.effective_ca_metadata, build_ca_metadata)?;
     let result = new_generated(
         env,
         "ServiceSemanticFactsDto",
-        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;)V",
+        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
         &[
             JValue::Int(value.original_network_id),
             JValue::Int(value.transport_stream_id),
@@ -737,6 +738,7 @@ fn build_service_semantic_facts<'local>(
             JValue::Object(&pmt_pid),
             JValue::Object(&pcr_pid),
             JValue::Object(&descriptors),
+            JValue::Object(&effective),
         ],
     );
     for object in [
@@ -752,6 +754,7 @@ fn build_service_semantic_facts<'local>(
         pmt_pid,
         pcr_pid,
         descriptors,
+        effective,
     ] {
         if !object.is_null() {
             jni_result(env.delete_local_ref(object))?;

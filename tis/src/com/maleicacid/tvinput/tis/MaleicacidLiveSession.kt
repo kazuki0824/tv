@@ -17,7 +17,6 @@ import android.view.View
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
-import com.maleicacid.tvinput.aribsi.PmtCatCaMetadataMapper
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiParseStatus
@@ -45,7 +44,6 @@ class MaleicacidLiveSession(
     private val tunerController = TunerController(serviceContext, inputId, sessionId = sessionId, sessionContext = sessionContext)
     private val casController =
         CasController(mediaCasFactory = FrameworkMediaCasBridgeFactory(serviceContext, sessionId))
-    private val caMapper = PmtCatCaMetadataMapper()
     private val eventModelMapper =
         com.maleicacid.tvinput.aribsi
             .EventModelMapper()
@@ -574,18 +572,8 @@ class MaleicacidLiveSession(
             tunerController.updatePmtFilters(pmtPids, currentGeneration)
             return
         }
-        val allCaMetadata = if (ENABLE_CAS_ORCHESTRATION) transaction.caMetadata else emptyList()
-        val serviceScopedCa =
-            allCaMetadata.filter {
-                it.serviceKey == serviceKey && it.source != com.maleicacid.tvinput.aribsi.CaMetadataSource.CAT
-            }
-        val catCa = allCaMetadata.filter { it.source == com.maleicacid.tvinput.aribsi.CaMetadataSource.CAT }
-        val expanded =
-            caMapper.expandProgramLevelToElementaryStreams(
-                serviceScopedCa + catCa,
-                transaction.services,
-            )
-        val caMetadata = SectionFilterPolicy.metadataForLiveService(decision.requiresCas, serviceKey, expanded)
+        val allCaMetadata = if (ENABLE_CAS_ORCHESTRATION) transaction.effectiveCaMetadata else emptyList()
+        val caMetadata = SectionFilterPolicy.metadataForLiveService(decision.requiresCas, serviceKey, allCaMetadata)
         val casResult =
             try {
                 tunerController.updateCasMetadataAndFilters(caMetadata, pmtPids, currentGeneration, decision.casDecisionReady)

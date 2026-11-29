@@ -15,7 +15,6 @@ import android.media.tv.tuner.filter.MediaEvent
 import android.os.HandlerThread
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribSiEngine
-import com.maleicacid.tvinput.aribsi.PmtCatCaMetadataMapper
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -807,7 +806,6 @@ class PlaybackFailureCallbacksTest {
             set(session, "playbackState", PlaybackStartState.Idle)
             set(session, "tunerController", controller)
             set(session, "aribSiEngine", engine)
-            set(session, "caMapper", PmtCatCaMetadataMapper())
             for (name in listOf("captionController", "superimposeController")) {
                 ReflectionHelpers.getField<AribCaptionController>(session, name).close()
             }

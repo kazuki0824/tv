@@ -226,6 +226,7 @@ pub struct ServiceSemanticFactsDto {
     pub pmt_pid: Option<i32>,
     pub pcr_pid: Option<i32>,
     pub service_scoped_ca_descriptors: Vec<ServiceCaDescriptorDto>,
+    pub effective_ca_metadata: Vec<CaMetadataDto>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

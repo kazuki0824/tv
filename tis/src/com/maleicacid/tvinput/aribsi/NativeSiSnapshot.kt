@@ -18,6 +18,7 @@ data class NativeSiSnapshot(
     val eitInstances: List<EitInstanceState>,
     val serviceSemanticFacts: List<ServiceSemanticFacts>,
     val parserDiagnostics: List<ParserDiagnostic>,
+    val effectiveCaMetadata: List<CaMetadata>,
 ) {
     val services: List<AribService> get() =
         serviceSemanticFacts.map { facts ->

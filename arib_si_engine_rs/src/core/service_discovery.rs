@@ -138,6 +138,59 @@ pub struct EsCaMetadata {
     pub descriptors: Vec<CaDescriptor>,
 }
 
+/// PMT第2ループは同じCA方式の第1ループをES単位で上書きする。
+/// raw descriptorは変更せず、実際にECMを送出する束縛だけを返す。
+pub(crate) fn effective_ca_bindings<'a>(
+    streams: &[DiscoveredElementaryStream],
+    program: &'a [CaDescriptor],
+    es: &'a [EsCaMetadata],
+) -> Vec<(&'a CaDescriptor, Option<u16>)> {
+    let explicit = es
+        .iter()
+        .flat_map(|group| {
+            group
+                .descriptors
+                .iter()
+                .map(|descriptor| (group.elementary_pid, descriptor.ca_system_id))
+        })
+        .collect::<BTreeSet<_>>();
+    let applicable_programs = program.iter().filter(|descriptor| {
+        descriptor.ca_pid != 0x1fff
+            && (streams.is_empty()
+                || streams.iter().any(|stream| {
+                    !explicit.contains(&(stream.elementary_pid, descriptor.ca_system_id))
+                }))
+    });
+    let mut result = applicable_programs
+        .clone()
+        .map(|descriptor| (descriptor, None))
+        .collect::<Vec<_>>();
+    result.extend(es.iter().flat_map(|group| {
+        group
+            .descriptors
+            .iter()
+            .filter(|descriptor| descriptor.ca_pid != 0x1fff)
+            .map(|descriptor| (descriptor, Some(group.elementary_pid)))
+    }));
+    let mut seen = result
+        .iter()
+        .filter_map(|(descriptor, pid)| {
+            pid.map(|pid| (descriptor.ca_system_id, descriptor.ca_pid, pid))
+        })
+        .collect::<BTreeSet<_>>();
+    for descriptor in applicable_programs {
+        for stream in streams {
+            let pid = stream.elementary_pid;
+            if !explicit.contains(&(pid, descriptor.ca_system_id))
+                && seen.insert((descriptor.ca_system_id, descriptor.ca_pid, pid))
+            {
+                result.push((descriptor, Some(pid)));
+            }
+        }
+    }
+    result
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CatCaMetadata {
     pub descriptors: Vec<CaDescriptor>,
@@ -1372,22 +1425,16 @@ impl ServiceDiscoveryCollector {
                 .collect::<Vec<_>>();
             missing_for_service.sort_unstable();
             missing_for_service.dedup();
-            // 0x1FFFはECM非送出。ES第2ループは同方式のPROGRAMに優先する。
-            // raw CA descriptorは引き続きsnapshotに保持する。
-            let semantic_requires_cas = service.streams.iter().any(|stream| {
-                let es_descriptors = service
-                    .es_ca_descriptors
-                    .iter()
-                    .filter(|group| group.elementary_pid == stream.elementary_pid)
-                    .flat_map(|group| &group.descriptors)
-                    .collect::<Vec<_>>();
-                es_descriptors.iter().any(|ca| ca.ca_pid != 0x1fff)
-                    || service.program_ca_descriptors.iter().any(|program_ca| {
-                        program_ca.ca_pid != 0x1fff
-                            && !es_descriptors
-                                .iter()
-                                .any(|es_ca| es_ca.ca_system_id == program_ca.ca_system_id)
-                    })
+            let semantic_requires_cas = effective_ca_bindings(
+                &service.streams,
+                &service.program_ca_descriptors,
+                &service.es_ca_descriptors,
+            )
+            .iter()
+            .any(|(_, pid)| {
+                pid.is_some_and(|pid| {
+                    service.streams.iter().any(|stream| stream.elementary_pid == pid)
+                })
             });
             // free_CA_modeの整合診断はPMTのraw CA descriptor有無を見る。
             // 復号対象ESの有無を表すrequires_casとは別の放送事実。
@@ -3164,6 +3211,60 @@ mod semantic_facts_coverage_tests {
             assert_eq!(facts.requires_cas, expected, "{name}");
             assert_provider_data_accepts_cas_facts(&facts, true);
         }
+    }
+
+    #[test]
+    fn effective_ca_metadata_matches_requires_cas_without_rewriting_raw_descriptors() {
+        use crate::runtime_snapshot_build::service_semantic_facts;
+        use crate::runtime_snapshot_dto::CaMetadataSourceDto;
+
+        let ca = |pid| CaDescriptor {
+            ca_system_id: 5,
+            ca_pid: pid,
+            private_data: vec![pid as u8],
+            raw_descriptor: Vec::new(),
+        };
+        let mut service = base_service(vec![
+            stream(0x0101, 0x02),
+            stream(0x0102, 0x0f),
+            stream(0x0103, 0x0d),
+        ]);
+        service.program_ca_descriptors.push(ca(0x0031));
+        service.es_ca_descriptors.push(EsCaMetadata {
+            elementary_pid: 0x0101,
+            descriptors: vec![ca(0x1fff)],
+        });
+        service.es_ca_descriptors.push(EsCaMetadata {
+            elementary_pid: 0x0103,
+            descriptors: vec![ca(0x0032)],
+        });
+        let facts = semantic_facts_for(service.clone());
+        let dto = service_semantic_facts(&facts);
+        assert!(facts.requires_cas);
+        assert_eq!(dto.service_scoped_ca_descriptors.len(), 3);
+        assert_eq!(dto.effective_ca_metadata.len(), 3);
+        assert!(dto.effective_ca_metadata.iter().any(|entry| {
+            entry.source == CaMetadataSourceDto::ElementaryStream
+                && entry.elementary_pid == Some(0x0102) && entry.ecm_pid == Some(0x0031)
+        }));
+        assert!(dto.effective_ca_metadata.iter().any(|entry| {
+            entry.source == CaMetadataSourceDto::ElementaryStream
+                && entry.elementary_pid == Some(0x0103) && entry.ecm_pid == Some(0x0032)
+        }));
+        assert!(dto
+            .effective_ca_metadata
+            .iter()
+            .all(|entry| entry.ecm_pid != Some(0x1fff)));
+        service.es_ca_descriptors.push(EsCaMetadata {
+            elementary_pid: 0x0102,
+            descriptors: vec![ca(0x1fff)],
+        });
+        service.es_ca_descriptors[1].descriptors = vec![ca(0x1fff)];
+        let clear = semantic_facts_for(service);
+        assert!(!clear.requires_cas);
+        assert!(service_semantic_facts(&clear).effective_ca_metadata.is_empty());
+        assert_eq!(clear.program_ca_descriptors.len(), 1);
+        assert_eq!(clear.es_ca_descriptors.len(), 3);
     }
 
     #[test]

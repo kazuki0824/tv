@@ -137,6 +137,7 @@ class NativeAribSiParser : AutoCloseable {
             ingestSequence = snapshot.ingestSequence,
             services = snapshot.services,
             caMetadata = snapshot.caMetadata,
+            effectiveCaMetadata = snapshot.effectiveCaMetadata + snapshot.catCaMetadata,
             pmtPids = snapshot.pmtPids,
             catEmmPids =
                 snapshot.catCaMetadata
