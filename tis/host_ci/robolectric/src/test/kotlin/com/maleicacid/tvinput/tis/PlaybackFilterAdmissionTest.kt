@@ -3231,6 +3231,66 @@ class PlaybackFilterAdmissionTest {
                 PlaybackPipeline.DualMonoPresentation.SUB,
                 ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").dualMonoPresentation,
             )
+            val selectionBeforeRejection =
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val noticesBeforeRejection = selected.size
+            nativeTrack.accept = false
+            assertFalse(
+                fixture.pipeline.switchAudio(
+                    fixture.tuner,
+                    selectionBeforeRejection.copy(dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN),
+                    requirePresentation = true,
+                ).switchedAudio,
+            )
+            assertEquals(
+                selectionBeforeRejection,
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection"),
+            )
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.SUB,
+                ReflectionHelpers.getField<Any>(decoder, "dualMonoPresentation"),
+            )
+            assertEquals(noticesBeforeRejection, selected.size)
+            nativeTrack.accept = true
+            // 同じPIDの物理ESを明示選択した意図は、EITの主副が再び有効になっても維持する。
+            val unchangedGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+            val ordinaryEvent =
+                event.copy(
+                    descriptors =
+                        event.descriptors.copy(
+                            components =
+                                event.descriptors.components.copy(
+                                    audio = event.descriptors.components.audio.map { it.copy(dualMono = false) },
+                                ),
+                        ),
+                )
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(ordinaryEvent))),
+            )
+            refresh()
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            assertTrue(fixture.selectAudio(session, physical))
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.MAIN,
+                ReflectionHelpers.getField<Any>(decoder, "dualMonoPresentation"),
+            )
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.MAIN,
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").dualMonoPresentation,
+            )
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(event))),
+            )
+            refresh()
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, nativeTrack.modes.last())
+            assertEquals("$physical:main", selected.last())
+            assertEquals(unchangedGeneration, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
             val otherAudio = selection.audio!!.copy(elementaryPid = TsPid(0x111), componentTag = 0x11)
             val otherService = service.copy(streams = service.streams + otherAudio)
             val otherEvent =
