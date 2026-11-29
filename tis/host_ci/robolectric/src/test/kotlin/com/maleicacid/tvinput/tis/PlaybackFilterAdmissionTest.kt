@@ -3240,7 +3240,8 @@ class PlaybackFilterAdmissionTest {
                     fixture.tuner,
                     selectionBeforeRejection.copy(dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN),
                     requirePresentation = true,
-                ).switchedAudio,
+                )
+                    .switchedAudio,
             )
             assertEquals(
                 selectionBeforeRejection,
@@ -3260,7 +3261,9 @@ class PlaybackFilterAdmissionTest {
                         event.descriptors.copy(
                             components =
                                 event.descriptors.components.copy(
-                                    audio = event.descriptors.components.audio.map { it.copy(dualMono = false) },
+                                    audio =
+                                        event.descriptors.components.audio
+                                            .map { it.copy(dualMono = false) },
                                 ),
                         ),
                 )
