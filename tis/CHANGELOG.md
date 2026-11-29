@@ -124,6 +124,11 @@
 - Kotlinは保存済みprovider-dataのバイト列を加工せずJNI引数へ渡し、RustがUTF-8/JSON/既存schemaを一度だけ解析して基本・拡張情報を統合する。新規番組のrequest組立てとTvProvider列書込みは従来の所有者に維持する。
 - 既存JNI入口の引数と両側の試験呼出しを同時に更新し、実JNIで保存済みBLOBの成功・不正JSON・不正UTF-8を検査する。今回の変更では実機・VM・OSフルビルドは未実施。
 
+# 2026-11-29 通常PCM Mixerの主副音声patch統合手順とコメントを補正
+
+- LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用とtools #27による製品適用、tv #241とのcheckoutの組合せを`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
+- patchで新規追加した説明コメントを日本語に統一した。処理は変更しない。patch適用と静的整合の確認は既存のものを維持し、native build、実機のPCM出力と選択通知は未確認。
+
 # 2026-11-29 選択要求中の主副回復とPID交換時の旧PCMを整合
 
 - 選択要求の一覧照合で主副モードが適用された場合、要求の種類・成否によらず現行一覧と実適用済みIDを先に通知する。

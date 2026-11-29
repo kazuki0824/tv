@@ -236,6 +236,21 @@ m MaleicacidTvInput
 
 patchを適用した構成の実機ではprivate listenerのJava/JNI/native型接続と、`DESIGN_JA.md`がExact modeに要求する観測を確認する。TIS host CIはstock APIでの静的compileとrepository内契約を確認するものであり、このplatform patchのnative実行時確認を代替しない。未パッチ構成では公開Codec callbackを近似Compatibilityとして使用する。利用不能なprivate callbackだけを理由に正常視聴を停止させず、最終出力の厳密な継続監視は表明しない。未パッチ構成のruntime結果をExact modeの確認結果として扱わない。これらは任意patchを採用する製品の統合・検証gateなので`future_work/r53`へ重複配置しない。
 
+## 通常PCM Mixerの主副音声patch統合
+
+LineageOS 22.1の`frameworks/av`（適用確認済みHEAD `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。対象は`AudioTrackShared`と`AudioFlinger`の通常Mixer用Trackである。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
+
+```bash
+git -C frameworks/av apply --check \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch"
+git -C frameworks/av apply \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch"
+```
+
+製品ビルドでは[tools #27](https://github.com/kazuki0824/android_device_maleicacid_androidtv_tools/pull/27)の`patches/lineage-22.1/apply_patches.sh`が同じpatchを無条件に適用する。toolsの既定manifestはtvの#116ブランチを取得し、そこにはこのpatchがないため、その組合せのビルドはpatch適用段階で失敗する。tools #27を使うビルドではtv #241の`feat/aac-dual-mono-fallback`を選び、両方の差分を含むcheckoutを使う。
+
+適用後は`libaudioflinger`と`MaleicacidTvInput`を再buildし、対象機器の通常ステレオPCM16/floatのMixer経路で主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。
+
 ## 黒画面・停止不能・旧映像の診断採取
 
 通常の理由ログは、再生不能理由・圧縮入力欠落・Codec error・停止段階を識別する。control待機超過時のowner Java stackはnative内部の待機相手を示さない。旧映像の所属世代を調べる場合も、Compatibility通知を最終表示の証拠にしてはならない。この節の採取は診断専用であり、再生期限・容量・回復方針を変更しない。
