@@ -8,6 +8,7 @@ internal class EpgPublicationPolicy {
         val events: List<AribEvent>,
         val windows: List<AribEpgUpdateWindow>,
         val authoritativeProgramKeysByService: Map<ServiceKey, Set<String>>,
+        val excludedEvents: List<AribEvent>,
     )
 
     private var collection: Pair<Int, Long>? = null
@@ -60,8 +61,15 @@ internal class EpgPublicationPolicy {
                     )
             }
         }
-        val supplemental = supplementalEvents(profile, selected, presentFollowing)
-        return Publication(mergeExtended(presentFollowing + supplemental, selected), windows, authoritative)
+        val accepted = presentFollowing + supplementalEvents(profile, selected, presentFollowing)
+        // 記述子の補完前に、元のeventを採否の判定に使う。
+        val acceptedSources = accepted.toHashSet()
+        return Publication(
+            mergeExtended(accepted, selected),
+            windows,
+            authoritative,
+            events.filterNot(acceptedSources::contains),
+        )
     }
 
     private fun supplementalEvents(

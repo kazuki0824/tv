@@ -165,7 +165,6 @@ class NativeAribSiParser : AutoCloseable {
                 snapshot.events,
                 snapshot.eitInstances,
             )
-        val publishedEvents = publication.events.toSet()
         // PMT由来のSID別診断は一意に確認できた受信TSのサービスにだけ対応させる。
         val actual = snapshot.transportSemanticFacts.singleOrNull { it.sdtActual }
         val malformedCaCounts =
@@ -183,7 +182,7 @@ class NativeAribSiParser : AutoCloseable {
             authoritativeProgramKeysByService = publication.authoritativeProgramKeysByService,
             eitInstances = snapshot.eitInstances,
             excludedEventDescriptorFacts =
-                snapshot.events.filter { it !in publishedEvents }.map { event ->
+                publication.excludedEvents.map { event ->
                     ExcludedEventDescriptorFacts(event.serviceKey, event.stableIdentity, event.eventId, event.source, event.descriptors)
                 },
             semanticFactsByServiceKey = snapshot.serviceSemanticFacts.associateBy { it.serviceKey },

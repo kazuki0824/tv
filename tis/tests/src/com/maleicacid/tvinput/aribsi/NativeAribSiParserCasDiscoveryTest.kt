@@ -226,8 +226,8 @@ class NativeAribSiParserCasDiscoveryTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun nativeUntimedPresentRemainsRatingAuthority() {
-        for (undefinedRange in listOf(16..20, 21..23)) {
+    fun nativePresentRemainsRatingAuthorityWithMissingTimingOrScheduleDetails() {
+        for (undefinedRange in listOf(16..20, 21..23, IntRange.EMPTY)) {
             NativeAribSiParser().use { parser ->
                 val resolver =
                     com.maleicacid.tvinput.tis
@@ -238,8 +238,21 @@ class NativeAribSiParserCasDiscoveryTest {
                 val body = eitWithDescriptors(listOf(0x55, 4, 0x4a, 0x50, 0x4e, 0x0c))
                 for (index in undefinedRange) body[index] = 0xff
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
+                if (undefinedRange.isEmpty()) {
+                    val detail = eitWithDescriptors(listOf(0x4e, 10, 0, 0x6a, 0x70, 0x6e, 0, 4, 0x1b, 0x28, 0x42, 0x41))
+                    detail[0] = 0x58
+                    detail[13] = 0x58
+                    check(parser.ingestSection(TsPid(PID_EIT), section(detail)) == SiStatus.OK)
+                }
                 val snapshot = parser.livePlaybackSnapshot().programs
-                check(snapshot.events.single().timingState == com.maleicacid.tvinput.aribsi.EitTimingState.UNDEFINED_TIME)
+                val event = snapshot.events.single()
+                if (undefinedRange.isEmpty()) {
+                    val text = event.descriptors.extendedTexts.single()
+                    val excluded = snapshot.excludedEventDescriptorFacts.single()
+                    check(text.text == "A" && excluded.source.tableId == 0x58)
+                } else {
+                    check(event.timingState == EitTimingState.UNDEFINED_TIME)
+                }
                 val authority = resolver.eitAuthority(snapshot, key)
                 check(authority is com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.PresentObserved)
                 check(authority.event?.eventId == 0x1234)
@@ -253,11 +266,9 @@ class NativeAribSiParserCasDiscoveryTest {
                         authority,
                     )
                         as com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.ResolveResult.Ratings
-                check(
-                    result.ratingSet.eventId == 0x1234 &&
-                        result.ratingSet.startTimeMillis == null &&
-                        result.ratingSet.endTimeMillis == null,
-                )
+                check(result.ratingSet.eventId == 0x1234)
+                check((result.ratingSet.startTimeMillis != null) == undefinedRange.isEmpty())
+                check((result.ratingSet.endTimeMillis != null) == undefinedRange.isEmpty())
                 check(
                     result.ratingSet.ratings.single() ==
                         AribRatingMapper.toTvContentRating(AribParentalRating("JPN", 0x0c), AribRatingMapper.BroadcastProfile.BS_CS),
