@@ -466,14 +466,32 @@ class TvProviderWriter private constructor(
                     val existingId: Long?,
                 )
                 val incomingPf = sortedPrograms.map { it.first }.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
-                val incomingPfByKey = incomingPf.associateBy(::programIdentity)
+                fun matchingExistingEntry(program: ProgramRecord): ExistingProgramIndexEntry? {
+                    val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
+                    val guardStart =
+                        runCatching { Math.subtractExact(program.startTimeMillis, EVENT_ID_REUSE_GUARD_MS) }
+                            .getOrDefault(Long.MIN_VALUE)
+                    val guardEnd =
+                        runCatching { Math.addExact(programEnd, EVENT_ID_REUSE_GUARD_MS) }
+                            .getOrDefault(Long.MAX_VALUE)
+                    return existingPrograms[programIdentity(program)]
+                        .orEmpty()
+                        .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
+                        .maxByOrNull { it.programId }
+                }
+                // 同じ公開で時刻を更新する行は、旧区間ではなく受信したp/fの新区間で保護する。
+                val replacedPfRowIds =
+                    incomingPf.mapNotNull { program ->
+                        matchingExistingEntry(program)?.takeIf { entry ->
+                            entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                program.source.tableId <= entry.sourceTableId
+                        }?.programId
+                    }.toSet()
                 val pfRows =
                     existingPrograms.flatMap { (key, entries) ->
                         entries.filter { entry ->
                             entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                incomingPfByKey[key]?.let { program ->
-                                    program.source.tableId <= entry.sourceTableId && program.startTimeMillis == entry.startTimeMillis
-                                } != true &&
+                                entry.programId !in replacedPfRowIds &&
                                 serviceWindows.none { window ->
                                     window.deletionAuthoritative && key !in window.validProgramKeys &&
                                         entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
@@ -489,18 +507,7 @@ class TvProviderWriter private constructor(
                             return@mapNotNull null
                         }
                         val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
-                        val guardStart =
-                            runCatching { Math.subtractExact(program.startTimeMillis, EVENT_ID_REUSE_GUARD_MS) }
-                                .getOrDefault(Long.MIN_VALUE)
-                        val guardEnd =
-                            runCatching { Math.addExact(programEnd, EVENT_ID_REUSE_GUARD_MS) }
-                                .getOrDefault(Long.MAX_VALUE)
-                        val existingEntry =
-                            existingPrograms[key]
-                                .orEmpty()
-                                .filter { entry ->
-                                    entry.endTimeMillis > guardStart && entry.startTimeMillis < guardEnd
-                                }.maxByOrNull { it.programId }
+                        val existingEntry = matchingExistingEntry(program)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
                         val blocked =
                             pfRows.any {

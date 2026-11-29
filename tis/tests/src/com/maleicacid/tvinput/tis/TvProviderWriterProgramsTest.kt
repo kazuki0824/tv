@@ -231,6 +231,44 @@ class TvProviderWriterProgramsTest {
         )
     }
 
+    @Suppress("MaxLineLength")
+    @Test
+    fun movedPfFreesItsPreviousWindowForScheduleInSamePublication() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val secondId =
+            store.programs.entries.single { it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 11 }.key
+        val replacement =
+            second.copy(
+                eventId = 12,
+                stableIdentity =
+                    "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":12}",
+                title = "旧枠の別番組",
+                source = second.source.copy(tableId = 0x50),
+            )
+        val scheduleOnly = writer.upsertProgramsForWindows(listOf(replacement), emptyList())
+        check(scheduleOnly.inserted == 0 && scheduleOnly.updated == 0)
+
+        val moved = second.copy(startTimeMillis = second.startTimeMillis + second.durationMillis)
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                first.startTimeMillis,
+                moved.startTimeMillis + moved.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first), ProviderDataBridge.buildProgramKey(moved)),
+                true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(first, replacement, moved), listOf(window))
+        check(result.failures.isEmpty() && result.inserted == 1 && result.updated == 2) { result.toString() }
+        check(key in result.succeededServiceKeys) { result.toString() }
+        check(store.programs.values.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }.toSet() == setOf(10, 11, 12))
+        val updated = store.programs.getValue(secondId)
+        check(updated.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        val inserted = store.programs.values.single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 12 }
+        check(inserted.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == second.startTimeMillis)
+    }
+
     @Test
     fun duplicateExistingProgramKeyRejectsEntireServiceBatch() {
         val store = FakeStore()
