@@ -222,7 +222,5 @@ object ProgramUpgradeCleanup {
         programIds: List<Long>,
         deletePrograms: (List<Long>) -> Boolean,
         commitIdentity: () -> Boolean,
-    ): Boolean {
-        return deletePrograms(programIds) && commitIdentity()
-    }
+    ): Boolean = deletePrograms(programIds) && commitIdentity()
 }

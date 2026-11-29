@@ -104,7 +104,9 @@ class ProgramCleanupProviderTest {
                 override fun getPackageName(): String = "own.package"
 
                 override fun getAttributionSource(): android.content.AttributionSource =
-                    org.robolectric.RuntimeEnvironment.getApplication().attributionSource
+                    org.robolectric.RuntimeEnvironment
+                        .getApplication()
+                        .attributionSource
 
                 override fun getApplicationContext() = this
 
@@ -165,7 +167,9 @@ class ProgramCleanupProviderTest {
             check(firstCompletion.get() == null && !ready.get() && !committed)
             release.countDown()
             worker.submit {}.get(5, TimeUnit.SECONDS)
-            check(!ready.get() && !committed && rows.size == 5056 && firstCompletion.get() == false)
+            check(!ready.get() && !committed && rows.size == 5056 && firstCompletion.get() == false) {
+                "cleanup部分削除 ready=${ready.get()} committed=$committed remaining=${rows.size} callback=${firstCompletion.get()}"
+            }
             scanWorker.submit {}.get(5, TimeUnit.SECONDS)
             val failed = ChannelScanManager.currentState() as ScanState.Failed
             check(failed.generation == setupGeneration && failed.message == "Program cleanupに失敗しました")

@@ -77,6 +77,7 @@ class MaleicacidLiveSession(
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
     private val programCleanupCallbackPending = AtomicBoolean(false)
+
     @Volatile private var programCleanupReady = false
     private var surface: Surface? = null
     private var currentChannelUri: Uri? = null
@@ -381,6 +382,7 @@ class MaleicacidLiveSession(
         return queued
     }
 
+    @Suppress("TooGenericExceptionCaught")
     private fun requestProgramCleanup() {
         if (programCleanupReady || !programCleanupCallbackPending.compareAndSet(false, true)) return
         try {
@@ -397,7 +399,10 @@ class MaleicacidLiveSession(
                             reevaluateParentalControls()
                         }
                     } else {
-                        android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "Program cleanup失敗。旧番組行を使わずライブ選局を継続します")
+                        android.util.Log.w(
+                            com.maleicacid.tvinput.common.LogTags.TIS,
+                            "Program cleanup失敗。旧番組行を使わずライブ選局を継続します",
+                        )
                     }
                 }
             }
@@ -1715,6 +1720,7 @@ class MaleicacidLiveSession(
     private fun applyLatestVideoMetadata(records: List<ProgramRecord>): List<ProgramRecord> =
         ProgramVideoMetadataPolicy.merge(records, latestVideoMetadataByProgramKey)
 
+    @Suppress("ReturnCount")
     private fun publishLivePrograms(
         records: List<ProgramRecord>,
         snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot,

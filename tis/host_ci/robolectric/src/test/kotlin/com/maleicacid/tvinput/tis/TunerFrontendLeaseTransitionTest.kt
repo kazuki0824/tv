@@ -646,6 +646,7 @@ class TunerFrontendLeaseTransitionTest {
             val instances = mutableListOf<NativeTuner>()
             var successfulTunes = false
             var failNextConstruction = false
+            var onTuneRequest: (() -> Unit)? = null
         }
 
         @Implementation(methodName = "__constructor__")
@@ -694,6 +695,7 @@ class TunerFrontendLeaseTransitionTest {
             check(fullClosed == 0) { "閉鎖済みTunerを再利用しました" }
             check(heldType == null || heldType == settings.type) { "SDKでは異種frontendを同一Tunerで選局できません" }
             requested += settings.type
+            onTuneRequest?.invoke()
             heldType = settings.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
             return if (successfulTunes) Tuner.RESULT_SUCCESS else Tuner.RESULT_UNAVAILABLE
@@ -946,6 +948,7 @@ class TunerFrontendLeaseTransitionTest {
             NativeTuner.current = null
             NativeTuner.successfulTunes = false
             NativeTuner.failNextConstruction = false
+            NativeTuner.onTuneRequest = null
             return TunerController(
                 RuntimeEnvironment.getApplication(),
                 "lease-integration-test",

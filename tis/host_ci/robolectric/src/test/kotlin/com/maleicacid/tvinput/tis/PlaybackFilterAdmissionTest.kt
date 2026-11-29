@@ -557,6 +557,7 @@ class PlaybackFilterAdmissionTest {
         private val surface = Surface(texture)
 
         init {
+            ReflectionHelpers.setField(session, "programCleanupReady", true)
             ReflectionHelpers.setField(session, "surface", surface.takeIf { surfaceReady })
             ReflectionHelpers.setField(session, "currentGeneration", 1L)
             check(surface.isValid)

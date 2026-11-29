@@ -64,7 +64,10 @@ class ProgramUpgradeCleanupTest {
                 !ProgramUpgradeCleanup.ensure(cleanup = {
                     ProgramUpgradeCleanup.runCleanupTransaction(
                         rows.toList(),
-                        deletePrograms = { ids -> ids.forEach(rows::remove); true },
+                        deletePrograms = { ids ->
+                            ids.forEach(rows::remove)
+                            true
+                        },
                         commitIdentity = {
                             committed = true
                             true
