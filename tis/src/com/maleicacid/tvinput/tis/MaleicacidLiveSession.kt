@@ -1090,7 +1090,7 @@ class MaleicacidLiveSession(
     ): List<TunerController.TisTrack> =
         TunerSelectionPolicy.withDualMonoPresentations(
             tunerController.tracksFor(service.streams, defaultComponentGroupTags),
-            { track, _ -> output?.selectable == true && track.pid == output.pid },
+            { track -> output?.selectable == true && track.pid == output.pid },
         ) { componentTag -> currentAudioComponent(service.serviceKey, componentTag) }
 
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")

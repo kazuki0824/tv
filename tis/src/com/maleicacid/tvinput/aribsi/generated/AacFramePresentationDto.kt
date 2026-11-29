@@ -9,5 +9,5 @@ data class AacFramePresentationDto(
     val frontPair: Int?,
     val elementOrder: Int?,
     val hasProgramConfig: Boolean,
-    val fixedStereo: Boolean
+    val fixedMonoOrStereo: Boolean
 )

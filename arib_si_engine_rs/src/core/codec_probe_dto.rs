@@ -18,7 +18,7 @@ pub struct AacFramePresentationDto {
     pub front_pair: Option<i32>,
     pub element_order: Option<i32>,
     pub has_program_config: bool,
-    pub fixed_stereo: bool,
+    pub fixed_mono_or_stereo: bool,
 }
 
 impl AacFramePresentationDto {
@@ -31,7 +31,7 @@ impl AacFramePresentationDto {
             front_pair: None,
             element_order: None,
             has_program_config: false,
-            fixed_stereo: false,
+            fixed_mono_or_stereo: false,
         }
     }
 }
