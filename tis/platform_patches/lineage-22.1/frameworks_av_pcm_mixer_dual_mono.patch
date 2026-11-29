@@ -53,7 +53,7 @@ index 3f0bd70..26f4e83 100644
  
              mAudioMixer->setParameter(trackId, param, AudioMixer::VOLUME0, &vlf);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..2e41b19 100644
+index a692773..c84aa6c 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
 @@ -30,6 +30,7 @@
@@ -64,7 +64,15 @@ index a692773..2e41b19 100644
  #include <media/RecordBufferConverter.h>
  #include <media/nbaio/Pipe.h>
  #include <media/nbaio/PipeReader.h>
-@@ -68,6 +69,48 @@
+@@ -39,6 +40,7 @@
+ #include <utils/Log.h>
+ #include <utils/Trace.h>
+ 
++#include <cstring>
+ #include <linux/futex.h>
+ #include <math.h>
+ #include <sys/syscall.h>
+@@ -68,6 +70,52 @@
  
  namespace android {
  
@@ -79,6 +87,10 @@ index a692773..2e41b19 100644
 +    void setMode(audio_dual_mono_mode_t mode) { mMode = mode; }
 +
 +    void copyFrames(void* dst, const void* src, size_t frames) override {
++        if (mMode == AUDIO_DUAL_MONO_MODE_OFF) {
++            std::memcpy(dst, src, frames * mInputFrameSize);
++            return;
++        }
 +        if (mFormat == AUDIO_FORMAT_PCM_16_BIT) {
 +            const auto* input = static_cast<const int16_t*>(src);
 +            auto* output = static_cast<int16_t*>(dst);
@@ -113,7 +125,7 @@ index a692773..2e41b19 100644
  using ::android::aidl_utils::binderStatusFromStatusT;
  using binder::Status;
  using content::AttributionSourceState;
-@@ -1960,6 +2003,7 @@ void Track::signal()
+@@ -1960,6 +2008,7 @@ void Track::signal()
  status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
  {
      status_t status = INVALID_OPERATION;
@@ -121,7 +133,7 @@ index a692773..2e41b19 100644
      if (isOffloadedOrDirect()) {
          const sp<IAfThreadBase> thread = mThread.promote();
          if (thread != nullptr) {
-@@ -1969,6 +2013,15 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1969,6 +2018,15 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
              ALOGD_IF((status == NO_ERROR) && (mDualMonoMode != *mode),
                      "%s: mode %d inconsistent", __func__, mDualMonoMode);
          }
@@ -137,7 +149,7 @@ index a692773..2e41b19 100644
      }
      return status;
  }
-@@ -1986,10 +2039,36 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1986,10 +2044,36 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
                  mDualMonoMode = mode;
              }
          }
@@ -163,7 +175,7 @@ index a692773..2e41b19 100644
  
 +AudioBufferProvider* Track::dualMonoBufferProvider_l()
 +{
-+    if (mDualMonoMode == AUDIO_DUAL_MONO_MODE_OFF || mDualMonoBufferProvider == nullptr) {
++    if (mDualMonoBufferProvider == nullptr) {
 +        return asExtendedAudioBufferProvider();
 +    }
 +    mDualMonoBufferProvider->setMode(mDualMonoMode);
