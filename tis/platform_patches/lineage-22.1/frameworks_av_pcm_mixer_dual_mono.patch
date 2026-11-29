@@ -231,31 +231,30 @@ index a692773..e54ed71 100644
 +
  status_t Track::getAudioDescriptionMixLevel(float* leveldB) const
 diff --git a/media/libaudioprocessing/tests/mixerops_tests.cpp b/media/libaudioprocessing/tests/mixerops_tests.cpp
+index 235129f..5854ecb 100644
 --- a/media/libaudioprocessing/tests/mixerops_tests.cpp
 +++ b/media/libaudioprocessing/tests/mixerops_tests.cpp
-@@ -19,9 +19,11 @@
- #include <log/log.h>
+@@ -20,2 +20,4 @@
  
++#include <algorithm>
 +#include <cstring>
  #include <inttypes.h>
- #include <type_traits>
- 
+@@ -24,2 +26,3 @@
  #include <../AudioMixerOps.h>
 +#include <media/BufferProviders.h>
  #include <gtest/gtest.h>
- 
- using namespace android;
-@@ -175,4 +177,46 @@ TEST(mixerops, channel_equivalence) {
-         if (system == AUDIO_CHANNEL_INVALID) continue;
-         EXPECT_EQ(system, actual);
-     }
+@@ -178 +181,52 @@ TEST(mixerops, channel_equivalence) {
  }
 +
 +class BorrowedPcmSource final : public AudioBufferProvider {
 +public:
 +    status_t getNextBuffer(Buffer* buffer) override {
++        buffer->frameCount = std::min(buffer->frameCount, size_t{2});
++        if (buffer->frameCount == 0) {
++            buffer->raw = nullptr;
++            return NOT_ENOUGH_DATA;
++        }
 +        buffer->raw = mSamples;
-+        buffer->frameCount = 2;
 +        return OK;
 +    }
 +    void releaseBuffer(Buffer* buffer) override {
@@ -281,14 +280,19 @@ diff --git a/media/libaudioprocessing/tests/mixerops_tests.cpp b/media/libaudiop
 +
 +TEST(mixerops, partial_copy_reset_returns_borrow_before_source_lifetime_ends) {
 +    BorrowedPcmSource source;
-+    BorrowedPcmCopy copy;
-+    copy.setBufferProvider(&source);
-+    AudioBufferProvider::Buffer buffer;
-+    buffer.frameCount = 1;
-+    ASSERT_EQ(OK, copy.getNextBuffer(&buffer));
-+    copy.releaseBuffer(&buffer);
-+    EXPECT_EQ(0, source.releases);
-+    copy.reset();
++    {
++        BorrowedPcmCopy copy;
++        copy.setBufferProvider(&source);
++        AudioBufferProvider::Buffer buffer;
++        buffer.frameCount = 2;
++        ASSERT_EQ(OK, copy.getNextBuffer(&buffer));
++        ASSERT_EQ(2u, buffer.frameCount);
++        buffer.frameCount = 1;
++        copy.releaseBuffer(&buffer);
++        EXPECT_EQ(0, source.releases);
++        copy.reset();
++        EXPECT_EQ(1, source.releases);
++        source.invalidate();
++    }
 +    EXPECT_EQ(1, source.releases);
-+    source.invalidate();
 +}
