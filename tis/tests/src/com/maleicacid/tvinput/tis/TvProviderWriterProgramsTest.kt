@@ -275,6 +275,43 @@ class TvProviderWriterProgramsTest {
         check(inserted.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == second.startTimeMillis)
     }
 
+    @Suppress("MaxLineLength")
+    @Test
+    fun movedOtherPfFreesOldSlotOnlyWhenHigherPriorityPfDoesNotBlockIt() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        writer.upsertChannels(
+            listOf(
+                ChannelRecord(key, 0x01, "101", "NHK", FrequencyHz(473_142_857L), casFactsCanonicalJson = testCasFacts(false)),
+            ),
+        )
+        fun identity(eventId: Int) =
+            "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":$eventId}"
+
+        val first =
+            ProgramRecord(key, 11, identity(11), 1_700_000_000_000L, 1_800_000L, "other", "other", casFactsCanonicalJson = testCasFacts(false))
+        val other = first.copy(source = first.source.copy(tableId = 0x4f))
+        check(writer.upsertPrograms(listOf(other)).inserted == 1)
+        val otherId = store.programs.keys.single()
+        val moved = other.copy(startTimeMillis = other.startTimeMillis + other.durationMillis)
+        val schedule = other.copy(eventId = 12, stableIdentity = identity(12), source = other.source.copy(tableId = 0x60))
+        val published = writer.upsertProgramsForWindows(listOf(schedule, moved), emptyList())
+        check(published.failures.isEmpty() && published.inserted == 1 && published.updated == 1) { published.toString() }
+        check(key in published.succeededServiceKeys)
+        check(store.programs.getValue(otherId).getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        check(store.programs.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 12 })
+
+        val blocker = first.copy(eventId = 13, stableIdentity = identity(13), startTimeMillis = moved.startTimeMillis + moved.durationMillis)
+        check(writer.upsertPrograms(listOf(blocker)).inserted == 1)
+        val blockedMove = moved.copy(startTimeMillis = blocker.startTimeMillis)
+        val nextSchedule = schedule.copy(eventId = 14, stableIdentity = identity(14), startTimeMillis = moved.startTimeMillis)
+        val blocked = writer.upsertProgramsForWindows(listOf(nextSchedule, blockedMove), emptyList())
+        check(blocked.failures.isEmpty() && blocked.inserted == 0 && blocked.updated == 0) { blocked.toString() }
+        check(key !in blocked.succeededServiceKeys)
+        check(store.programs.getValue(otherId).getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        check(store.programs.values.none { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 14 })
+    }
+
     @Test
     fun duplicateExistingProgramKeyRejectsEntireServiceBatch() {
         val store = FakeStore()
