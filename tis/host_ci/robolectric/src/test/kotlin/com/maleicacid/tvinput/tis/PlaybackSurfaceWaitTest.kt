@@ -108,7 +108,7 @@ class PlaybackSurfaceWaitTest {
             val caption = ReflectionHelpers.getField<AribCaptionController>(session, "captionController")
             ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor").callControl(5_000L) {}
             val selectedCaption = checkNotNull(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack"))
-            check(selectedCaption.id == trackId && selectedCaption.elementaryPid == stream.elementaryPid)
+            check(selectedCaption.id == trackId && selectedCaption.pid == stream.elementaryPid)
             check(selectedCaption.captionLanguageId == 1)
 
             val overlay = ReflectionHelpers.getField<CaptionOverlayView>(session, "captionOverlayView")
