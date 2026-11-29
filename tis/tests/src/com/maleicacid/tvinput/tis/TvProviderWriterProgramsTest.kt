@@ -139,7 +139,10 @@ class TvProviderWriterProgramsTest {
         val row = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "改題" }
         check(row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == "出演者の詳細")
         check(row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).utf8Contains("出演者の詳細"))
+        val storedBytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(ProviderDataBridge.buildProgramProviderData(first, storedBytes) is ProviderDataBridge.Success)
         check(ProviderDataBridge.buildProgramProviderData(first, "{}".toByteArray()) is ProviderDataBridge.Failure)
+        check(ProviderDataBridge.buildProgramProviderData(first, byteArrayOf(0xff.toByte())) is ProviderDataBridge.Failure)
         val video =
             AribComponentEntry(esPid = TsPid(0x101), text = "HD")
         val updatedBasic =
