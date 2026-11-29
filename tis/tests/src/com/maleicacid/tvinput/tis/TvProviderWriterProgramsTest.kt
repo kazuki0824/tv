@@ -142,9 +142,8 @@ class TvProviderWriterProgramsTest {
         val storedBytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
         check(ProviderDataBridge.buildProgramProviderData(first, storedBytes) is ProviderDataBridge.Success)
         check(ProviderDataBridge.buildProgramProviderData(first, "{}".toByteArray()) is ProviderDataBridge.Failure)
-        check(
-            ProviderDataBridge.buildProgramProviderData(first, byteArrayOf(0xff.toByte())) is ProviderDataBridge.Failure,
-        )
+        val invalidBytes = byteArrayOf(0xff.toByte())
+        check(ProviderDataBridge.buildProgramProviderData(first, invalidBytes) is ProviderDataBridge.Failure)
         val video =
             AribComponentEntry(esPid = TsPid(0x101), text = "HD")
         val updatedBasic =
