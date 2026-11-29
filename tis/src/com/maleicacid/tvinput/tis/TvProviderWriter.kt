@@ -480,14 +480,10 @@ class TvProviderWriter private constructor(
                         .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
                         .maxByOrNull { it.programId }
                 }
-                val incomingPfByKey = incomingPf.associateBy(::programIdentity)
                 val existingPfRows =
                     existingPrograms.flatMap { (key, entries) ->
                         entries.filter { entry ->
                             entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                incomingPfByKey[key]?.let { program ->
-                                    program.source.tableId <= entry.sourceTableId && program.startTimeMillis == entry.startTimeMillis
-                                } != true &&
                                 serviceWindows.none { window ->
                                     window.deletionAuthoritative && key !in window.validProgramKeys &&
                                         entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
@@ -514,19 +510,18 @@ class TvProviderWriter private constructor(
                         }
                 }
 
-                // 同じ公開で移動できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
-                val movedPfRowIds =
+                // 同じ公開で更新できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
+                val replacedPfRowIds =
                     incomingPf
                         .mapNotNull { program ->
                             val entry = matchingExistingEntry(program) ?: return@mapNotNull null
                             entry
                                 .takeIf {
                                     it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                        it.startTimeMillis != program.startTimeMillis &&
                                         !blockedByPf(program, entry, existingPfRows)
                                 }?.programId
                         }.toSet()
-                val pfRows = existingPfRows.filterNot { it.programId in movedPfRowIds }
+                val pfRows = existingPfRows.filterNot { it.programId in replacedPfRowIds }
                 val publicationKeys = linkedSetOf<String>()
                 val writes =
                     sortedPrograms.mapNotNull { (program, values) ->
