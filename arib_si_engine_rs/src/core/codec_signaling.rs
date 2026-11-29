@@ -299,23 +299,18 @@ fn parse_program_config(bits: &mut AudioConfigBits<'_>) -> Option<ProgramConfig>
         bits.read(3)?;
     }
     let mut channel_count = 0u8;
-    let mut tags = std::collections::BTreeSet::new();
+    let mut element_tags = [0u16; 4];
     let mut first_elements = [(0, 0); 2];
     for index in 0..front + side + back {
-        let pair = bits.read(1)?;
-        let tag = bits.read(4)?;
+        let pair = bits.read(1)? as usize;
+        let tag = bits.read_unique_element_tag(&mut element_tags[pair])?;
         if let Some(slot) = first_elements.get_mut(index as usize) {
-            *slot = (pair as u8, tag as u8);
-        }
-        if !tags.insert((pair, tag)) {
-            return None;
+            *slot = (pair as u8, tag);
         }
         channel_count += if pair == 1 { 2 } else { 1 };
     }
     for _ in 0..lfe {
-        if !tags.insert((3, bits.read(4)?)) {
-            return None;
-        }
+        bits.read_unique_element_tag(&mut element_tags[3])?;
         channel_count += 1;
     }
     for _ in 0..associated {
@@ -331,10 +326,6 @@ fn parse_program_config(bits: &mut AudioConfigBits<'_>) -> Option<ProgramConfig>
     let comment_end = comment_start.checked_add(1 + comment_count)?;
     bits.bytes.get(comment_start..comment_end)?;
     bits.offset = comment_end * 8;
-    let mut element_tags = [0u16; 4];
-    for (kind, tag) in tags {
-        element_tags[kind as usize] |= 1 << tag;
-    }
     let front_pair = (front == 2 && side + back + lfe == 0 && element_tags[0].count_ones() == 2)
         .then(|| first_elements.map(|(_, tag)| tag));
     // channel_configuration=0では、主副の前方2 SCEまたは前方CPE→後方要素を照合できる。
@@ -701,8 +692,8 @@ fn front_pair_key(frequency: u8, tags: [u8; 2]) -> i32 {
     ((0x900 | (i32::from(frequency) << 4)) << 8) | (i32::from(tags[0]) << 4) | i32::from(tags[1])
 }
 
-/// 構文で確定済みの固定ステレオを保持できるかだけを照合する。
-pub fn matches_confirmed_adts_stereo(
+/// 構文確認済みの固定モノラルまたは固定ステレオの判定を維持できるか照合する。
+pub fn matches_confirmed_fixed_adts(
     prefix: [u8; 8],
     protected_payload_start: u8,
     frame_length: usize,
@@ -714,7 +705,7 @@ pub fn matches_confirmed_adts_stereo(
         protected_payload_start
     };
     // 先頭PCEは、全体を判定できない場合でも既存の構成照合に渡す。
-    adts_channel_configuration(confirmed_configuration) == 2
+    is_fixed_mono_or_stereo(confirmed_configuration)
         && prefix[6] & 3 == 0
         && payload_start >> 5 != 5
         && aac_elements::adts_frame_header(&prefix) == Some((frame_length, confirmed_configuration))
@@ -722,6 +713,10 @@ pub fn matches_confirmed_adts_stereo(
 
 fn adts_channel_configuration(configuration: u16) -> u8 {
     (configuration & 7) as u8
+}
+
+fn is_fixed_mono_or_stereo(configuration: u16) -> bool {
+    matches!(adts_channel_configuration(configuration), 1 | 2)
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFramePresentationDto {
@@ -779,7 +774,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFrameP
         front_pair,
         element_order,
         has_program_config,
-        fixed_stereo: dual_mono == Some(false) && adts_channel_configuration(configuration) == 2,
+        fixed_mono_or_stereo: dual_mono == Some(false) && is_fixed_mono_or_stereo(configuration),
     }
 }
 
@@ -798,6 +793,15 @@ impl AudioConfigBits<'_> {
             self.offset += 1;
         }
         Some(value)
+    }
+    fn read_unique_element_tag(&mut self, tags: &mut u16) -> Option<u8> {
+        let tag = self.read(4)? as u8;
+        let bit = 1 << tag;
+        if *tags & bit != 0 {
+            return None;
+        }
+        *tags |= bit;
+        Some(tag)
     }
     fn object_type(&mut self) -> Option<u8> {
         let value = self.read(5)? as u8;
@@ -827,29 +831,29 @@ mod tests {
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
 
     #[test]
-    fn confirmed_adts_stereo_checks_length_configuration_and_leading_pce() {
+    fn confirmed_fixed_adts_checks_length_configuration_and_leading_pce() {
         let protected = [0xff, 0xf8, 0x4c, 0x80, 2, 0, 4, 0x33];
         let unprotected = [0xff, 0xf9, 0x4c, 0x80, 1, 0xc0, 4, 0x20];
         let (length, configuration) = aac_elements::adts_frame_header(&protected).unwrap();
-        assert!(matches_confirmed_adts_stereo(
+        assert!(matches_confirmed_fixed_adts(
             protected,
             0x20,
             length,
             configuration
         ));
-        assert!(matches_confirmed_adts_stereo(
+        assert!(matches_confirmed_fixed_adts(
             unprotected,
             0,
             14,
             configuration
         ));
-        assert!(!matches_confirmed_adts_stereo(
+        assert!(!matches_confirmed_fixed_adts(
             protected,
             0x20,
             length - 1,
             configuration
         ));
-        assert!(!matches_confirmed_adts_stereo(
+        assert!(!matches_confirmed_fixed_adts(
             protected,
             0xa0,
             length,
@@ -858,12 +862,34 @@ mod tests {
         for (index, byte) in [(2, 0x54), (3, 0), (6, 5)] {
             let mut changed = protected;
             changed[index] = byte;
-            assert!(!matches_confirmed_adts_stereo(
+            assert!(!matches_confirmed_fixed_adts(
                 changed,
                 0x20,
                 length,
                 configuration
             ));
+        }
+    }
+
+    #[test]
+    fn adts_auxiliary_parser_covers_broadcast_rates_and_preserves_general_configuration() {
+        // max_sfb=0の固定モノラルなので、周波数index以外の構文は全入力で共通。
+        let mut mono = [0xff, 0xf9, 0x4c, 0x40, 1, 0x7f, 0xfc, 1, 0x18, 0x20, 7];
+        let rates = [
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+        ];
+        for (index, rate) in rates.into_iter().enumerate() {
+            mono[2] = 0x40 | ((index as u8) << 2);
+            let in_scope = (3..=8).contains(&index);
+            let result = frame_presentation_dto(&mono);
+            assert_eq!(result.dual_mono, in_scope.then_some(false), "{rate} Hz");
+            assert_eq!(result.fixed_mono_or_stereo, in_scope, "{rate} Hz");
+            let AacConfigurationProbe::Ready { configuration } =
+                probe_adts_configuration(&mono, None, false)
+            else {
+                panic!("通常の構成取得に失敗しました: {rate} Hz");
+            };
+            assert_eq!(configuration.sampling_frequency, rate);
         }
     }
 

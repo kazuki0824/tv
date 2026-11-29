@@ -110,7 +110,7 @@ jobs:
           playback_cases = playback.findall("testcase")
           assert {"aacObservationDistinguishesPendingInvalidAndJniFailure",
                   "confirmedFixedStereoKeepsPresentationWithoutProbingEachFrame",
-                  "fixedMonoBypassesStereoCheckUntilSwitchToFixedStereo",
+                  "confirmedFixedMonoSkipsDetailedParsingUntilStereoSwitch",
                   "inBandAacConfigurationChangeReconfiguresThroughNewFilter",
                   "aacPceIsNotRequiredAfterPcmChangeOrRouteChangeFollowingJniFailure",
                   "routedAacDiscardsOnlyIncompatiblePendingFrames",

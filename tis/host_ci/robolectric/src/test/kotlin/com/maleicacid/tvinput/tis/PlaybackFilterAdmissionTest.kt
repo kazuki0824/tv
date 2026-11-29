@@ -1891,7 +1891,7 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
-    fun fixedMonoBypassesStereoCheckUntilSwitchToFixedStereo() {
+    fun confirmedFixedMonoSkipsDetailedParsingUntilStereoSwitch() {
         registerAacDecoder()
         val mono = aacBytes("fff94c40017ffc01182007")
         val stereo = aacBytes("fff94c8001c0042064000190000e")
@@ -1905,22 +1905,22 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes("1188"), fixture.configuredAacAsc())
 
             val probes = AacProbeBoundary.presentationProbes.get()
-            val stereoChecks = AacProbeBoundary.stereoChecks.get()
+            val fixedAdtsChecks = AacProbeBoundary.fixedAdtsChecks.get()
             repeat(3) { fixture.feedAac(mono) }
-            assertEquals(probes + 3, AacProbeBoundary.presentationProbes.get())
-            assertEquals(stereoChecks, AacProbeBoundary.stereoChecks.get())
+            assertEquals(probes, AacProbeBoundary.presentationProbes.get())
+            assertEquals(fixedAdtsChecks + 3, AacProbeBoundary.fixedAdtsChecks.get())
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
 
             fixture.feedAac(stereo)
-            assertEquals(probes + 4, AacProbeBoundary.presentationProbes.get())
-            assertEquals(stereoChecks, AacProbeBoundary.stereoChecks.get())
+            assertEquals(probes + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(fixedAdtsChecks + 4, AacProbeBoundary.fixedAdtsChecks.get())
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > start.generation)
             fixture.feedAac(stereo)
             assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
             val probesAfterSwitch = AacProbeBoundary.presentationProbes.get()
             fixture.feedAac(stereo)
             assertEquals(probesAfterSwitch, AacProbeBoundary.presentationProbes.get())
-            assertEquals(stereoChecks + 1, AacProbeBoundary.stereoChecks.get())
+            assertEquals(fixedAdtsChecks + 5, AacProbeBoundary.fixedAdtsChecks.get())
         }
     }
 
@@ -4830,17 +4830,17 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
-        fun nativeKeepsAdtsStereo(
+        fun nativeKeepsFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
             confirmedConfiguration: Int,
         ): Boolean {
-            stereoChecks.incrementAndGet()
+            fixedAdtsChecks.incrementAndGet()
             return Shadow.directlyOn(
                 parser,
                 NativeAribSiParser.Companion::class.java,
-                "nativeKeepsAdtsStereo",
+                "nativeKeepsFixedAdts",
                 ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, prefix),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, protectedPayloadStart),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, frameLength),
@@ -4879,7 +4879,7 @@ class PlaybackFilterAdmissionTest {
         companion object {
             val failNext = AtomicBoolean()
             val presentationProbes = AtomicInteger()
-            val stereoChecks = AtomicInteger()
+            val fixedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
             val failNextObservedMatch = AtomicBoolean()
             val failNextConfiguredFrontPair = AtomicBoolean()
