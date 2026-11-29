@@ -3067,7 +3067,7 @@ class PlaybackPipeline(
             if (sample.offset > mapped.limit() - sample.size) return
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
-            if (canKeepAdtsStereo(mapped, sample, current)) return
+            if (canKeepFixedAdts(mapped, sample, current)) return
             val bytes =
                 runCatching {
                     val bytes = ByteArray(sample.size)
@@ -3089,16 +3089,16 @@ class PlaybackPipeline(
         }
 
         @Suppress("MagicNumber", "ReturnCount")
-        private fun canKeepAdtsStereo(
+        private fun canKeepFixedAdts(
             mapped: ByteBuffer,
             sample: MediaSample,
             current: () -> Boolean,
         ): Boolean {
-            val configuration = receivedAacFrame?.takeIf { it.fixedStereo }?.configuration ?: return false
+            val configuration = receivedAacFrame?.takeIf { it.fixedMonoOrStereo }?.configuration ?: return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
-            return NativeAribSiParser.matchesConfirmedAdtsStereo(
+            return NativeAribSiParser.matchesConfirmedFixedAdts(
                 mapped.getLong(sample.offset),
                 protectedPayloadStart,
                 sample.size,

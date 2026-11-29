@@ -369,8 +369,10 @@ class TisReviewBoundaryTest {
                 componentType = null,
                 language = "jpn",
             )
-        val supported = { _: TunerController.TisTrack, fact: AribComponentEntry? -> fact?.dualMono == true }
-        val unchanged = TunerSelectionPolicy.withDualMonoPresentations(listOf(base), supported) { null }
+        val unchanged =
+            TunerSelectionPolicy.withDualMonoPresentations(listOf(base), { false }) {
+                error("出力未確定の音声ESでEITを再検索しました")
+            }
         check(unchanged == listOf(base))
         val descriptor =
             AribComponentEntry(
@@ -380,7 +382,16 @@ class TisReviewBoundaryTest {
                 secondLanguage = "eng",
                 dualMono = true,
             )
-        val advertised = TunerSelectionPolicy.withDualMonoPresentations(listOf(base), supported) { descriptor }
+        val alternate = base.copy(id = "audio:275:17", pid = TsPid(275), componentTag = 0x11)
+        val lookedUpTags = mutableListOf<Int?>()
+        val displayed =
+            TunerSelectionPolicy.withDualMonoPresentations(listOf(base, alternate), { it.pid == base.pid }) { tag ->
+                lookedUpTags += tag
+                descriptor
+            }
+        check(lookedUpTags == listOf(base.componentTag))
+        check(displayed.last() == alternate)
+        val advertised = displayed.dropLast(1)
         check(advertised.map { it.id } == listOf("audio:274:16:main", "audio:274:16:sub", "audio:274:16:main_sub"))
         val expectedPresentations =
             listOf(
@@ -392,12 +403,6 @@ class TisReviewBoundaryTest {
         check(advertised.map { it.pid }.distinct() == listOf(base.pid))
         check(advertised.all { TunerSelectionPolicy.physicalAudioTrackId(it) == base.id })
         check(advertised[1].language == "eng")
-        val nonDualMono =
-            TunerSelectionPolicy.withDualMonoPresentations(
-                listOf(base),
-                { _, fact -> fact?.dualMono == true },
-            ) { descriptor.copy(dualMono = false) }
-        check(nonDualMono == listOf(base))
     }
 
     @Test fun videoTrackGeometryRequiresExactPositiveDimensions() {

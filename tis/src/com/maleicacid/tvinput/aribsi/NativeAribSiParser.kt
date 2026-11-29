@@ -435,19 +435,19 @@ class NativeAribSiParser : AutoCloseable {
         internal fun adtsPresentation(frame: ByteArray): AacFramePresentationDto =
             probeDualMono(frame) ?: throw NativeSiException("JNI_OUTPUT", "JNIがAACフレーム判定を返しませんでした")
 
-        @JvmStatic private external fun nativeKeepsAdtsStereo(
+        @JvmStatic private external fun nativeKeepsFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
             confirmedConfiguration: Int,
         ): Boolean
 
-        internal fun matchesConfirmedAdtsStereo(
+        internal fun matchesConfirmedFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
             confirmedConfiguration: Int,
-        ): Boolean = nativeKeepsAdtsStereo(prefix, protectedPayloadStart, frameLength, confirmedConfiguration)
+        ): Boolean = nativeKeepsFixedAdts(prefix, protectedPayloadStart, frameLength, confirmedConfiguration)
 
         @JvmStatic private external fun nativeProbeAacConfiguration(
             adts: ByteArray,

@@ -61,7 +61,8 @@ pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
     if h[0] != 255
         || h[1] & 0xfe != 0xf8
         || h[2] >> 6 != 1
-        || frequency >= 12
+        // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
+        || !(3..=8).contains(&frequency)
         || length != frame.len()
         || h[6] & 3 != 0
     {
@@ -89,15 +90,10 @@ pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
                     return None;
                 }
                 audio_elements += 1;
-                let instance = bits.read(4)?;
-                let tag = 1 << instance;
+                let instance = bits.read_unique_element_tag(&mut tags[element])?;
                 if let Some(slot) = next_element.next() {
-                    *slot = (element as u8, instance as u8);
+                    *slot = (element as u8, instance);
                 }
-                if tags[element] & tag != 0 {
-                    return None;
-                }
-                tags[element] |= tag;
                 let shared = if element == 1 && bits.read(1)? != 0 {
                     let window = Window::read(&mut bits, frequency)?;
                     match bits.read(2)? {
@@ -240,13 +236,10 @@ impl Window {
             return None;
         }
         let (long, small) = match frequency {
-            0 | 1 => (LONG_96K, SHORT_64K),
-            2 => (LONG_64K, SHORT_64K),
             3 | 4 => (LONG_48K, SHORT_48K),
             5 => (LONG_32K, SHORT_48K),
             6 | 7 => (LONG_24K, SHORT_24K),
-            8..=10 => (LONG_16K, SHORT_16K),
-            11 => (LONG_8K, SHORT_8K),
+            8 => (LONG_16K, SHORT_16K),
             _ => return None,
         };
         let offsets = if short { small } else { long };
