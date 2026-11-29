@@ -3201,6 +3201,14 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             nativeTrack.accept = true
+            // 選択要求の一覧評価でモードが回復した場合も、公開済みの旧IDを残さない。
+            assertFalse(fixture.selectAudio(session, physical))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals("$physical:main", selected.last())
             outputChanged()
             session.onAppPrivateCommand(
                 MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
@@ -4012,6 +4020,47 @@ class PlaybackFilterAdmissionTest {
         // 構成0の実要素矛盾と、レビューで再現した固定ステレオヘッダの矛盾の両方を通す。
         verifySameModePidSwitchRetiresPcm(null)
         verifySameModePidSwitchRetiresPcm(null, headerMatchesPmtAsc = false)
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun pidSwitchRetiresDualLayoutPcmBeforeLaterEitEnablesPresentation() {
+        registerAacDecoder()
+        val dual = aacBytes("fff94c00025ffc0000000010000020004ab8")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selected = fixture.audioSelection()
+            val oldStream = requireNotNull(selected.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c80020001000"))
+            val initial =
+                selected.copy(
+                    audio = oldStream,
+                    video = null,
+                    audioDualMono = false,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN,
+                )
+            val nextPid = TsPid(0x111)
+            val next = initial.copy(audio = oldStream.copy(elementaryPid = nextPid))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(start.startedAudio)
+            val (codec, sample) = fixture.queueAacPcm(dual, start.generation)
+            val native = Shadow.extract<NativeCodec>(codec)
+            val oldTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val oldModes = Shadow.extract<DualMonoAudioTrack>(oldTrack).modes
+            assertTrue(oldModes.isEmpty())
+            assertTrue(native.releasedIndexes.isEmpty())
+            assertEquals(1, ReflectionHelpers.getField<Map<Int, Any>>(fixture.pipeline, "outstandingAudioOutputs").size)
+
+            val result = fixture.pipeline.switchAudio(fixture.tuner, next)
+            assertTrue(result.switchedAudio)
+            assertTrue(result.generation > start.generation)
+            assertTrue(result.previousInputClosed)
+            assertEquals(listOf(0), native.releasedIndexes)
+            assertEquals(1, sample.releases)
+            assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+            assertTrue(oldModes.isEmpty())
+            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, mapOf(nextPid to true)))
+            assertTrue(oldModes.isEmpty())
+        }
     }
 
     // 同じRRの予定でも、旧Trackの出力寿命と新PIDで確定する選択を同じ試行で確認する。
