@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 
 /**
  * TvProvider 登録用のサービス snapshot を構築する。
@@ -59,14 +60,6 @@ object ServicePolicyEvaluator {
     private const val SERVICE_TYPE_DIGITAL_TV = 0x01
     private const val SERVICE_TYPE_DIGITAL_AUDIO = 0x02
     private const val SERVICE_TYPE_DATA = 0xc0
-
-    // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
-    @Suppress("MagicNumber")
-    private val RECOGNIZED_UNSUPPORTED_VIDEO_STREAM_TYPES = setOf(0x24)
-
-    // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
-    @Suppress("MagicNumber")
-    private val RECOGNIZED_UNSUPPORTED_AUDIO_STREAM_TYPES = setOf(0x11)
 
     fun expectedSmdBroadcastSystem(profile: Int): BroadcastSystem? =
         when (profile) {
@@ -137,17 +130,12 @@ object ServicePolicyEvaluator {
             pending = true
             registrationReasons += "NO_PCR_PID"
         }
-        val streamTypes = facts.elementaryStreams.map { it.streamType }.toSet()
+        val streams = facts.elementaryStreams
         when (facts.serviceType) {
             SERVICE_TYPE_DIGITAL_TV, SERVICE_TYPE_DATA -> {
-                if (facts.elementaryStreams.none(com.maleicacid.tvinput.tis.TunerSelectionPolicy::isSupportedVideoStream)) {
+                if (streams.none(TunerSelectionPolicy::isSupportedVideoStream)) {
                     registrationReasons +=
-                        if (streamTypes.any {
-                                com.maleicacid.tvinput.tis.TunerSelectionPolicy
-                                    .isSupportedVideoStreamType(it) ||
-                                    it in RECOGNIZED_UNSUPPORTED_VIDEO_STREAM_TYPES
-                            }
-                        ) {
+                        if (streams.any { it.codecKind == ElementaryStreamKind.VIDEO }) {
                             unsupported = true
                             "NO_SUPPORTED_VIDEO_CODEC"
                         } else {
@@ -158,14 +146,9 @@ object ServicePolicyEvaluator {
             }
 
             SERVICE_TYPE_DIGITAL_AUDIO -> {
-                if (facts.elementaryStreams.none(com.maleicacid.tvinput.tis.TunerSelectionPolicy::isSupportedAudioStream)) {
+                if (streams.none(TunerSelectionPolicy::isSupportedAudioStream)) {
                     registrationReasons +=
-                        if (streamTypes.any {
-                                com.maleicacid.tvinput.tis.TunerSelectionPolicy
-                                    .isSupportedAudioStreamType(it) ||
-                                    it in RECOGNIZED_UNSUPPORTED_AUDIO_STREAM_TYPES
-                            }
-                        ) {
+                        if (streams.any { it.codecKind == ElementaryStreamKind.AUDIO }) {
                             unsupported = true
                             "NO_SUPPORTED_AUDIO_CODEC"
                         } else {
