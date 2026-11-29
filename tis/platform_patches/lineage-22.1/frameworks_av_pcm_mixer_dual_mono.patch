@@ -13,7 +13,7 @@ index ee834d6..54794b1 100644
      virtual status_t setAudioDescriptionMixLevel(float leveldB) = 0;
      virtual status_t getPlaybackRateParameters(audio_playback_rate_t* playbackRate) const = 0;
 diff --git a/services/audioflinger/PlaybackTracks.h b/services/audioflinger/PlaybackTracks.h
-index 84758a4..f388c08 100644
+index 84758a4..73fe8a9 100644
 --- a/services/audioflinger/PlaybackTracks.h
 +++ b/services/audioflinger/PlaybackTracks.h
 @@ -27,6 +27,8 @@
@@ -35,12 +35,14 @@ index 84758a4..f388c08 100644
      status_t getAudioDescriptionMixLevel(float* leveldB) const final;
      status_t setAudioDescriptionMixLevel(float leveldB) final;
      status_t getPlaybackRateParameters(audio_playback_rate_t* playbackRate) const final;
-@@ -356,6 +361,8 @@ protected:
+@@ -356,6 +361,10 @@ protected:
      sp<os::ExternalVibration>    mExternalVibration;
  
      audio_dual_mono_mode_t mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
 +    std::unique_ptr<DualMonoBufferProvider> mDualMonoBufferProvider;
 +    bool mDualMonoFlushPending = false;
++    int32_t mDualMonoBorrowedFlush = 0;
++    bool mDualMonoBorrowedDuringFlush = false;
      float               mAudioDescriptionMixLevel = -std::numeric_limits<float>::infinity();
      audio_playback_rate_t  mPlaybackRateParameters = AUDIO_PLAYBACK_RATE_INITIALIZER;
  
@@ -73,7 +75,7 @@ index 3f0bd70..def1371 100644
  
              mAudioMixer->setParameter(trackId, param, AudioMixer::VOLUME0, &vlf);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..09a5d9c 100644
+index a692773..139414f 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
 @@ -30,6 +30,7 @@
@@ -158,7 +160,39 @@ index a692773..09a5d9c 100644
      populateUsageAndContentTypeFromStreamType();
  
      // Audio patch and call assistant volume are always max
-@@ -1497,8 +1551,12 @@ void Track::flush()
+@@ -1149,7 +1203,14 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+     ServerProxy::Buffer buf;
+     size_t desiredFrames = buffer->frameCount;
+     buf.mFrameCount = desiredFrames;
++    const int32_t flushBefore = mDualMonoBufferProvider == nullptr ? 0
++            : android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush);
+     status_t status = mServerProxy->obtainBuffer(&buf);
++    if (mDualMonoBufferProvider != nullptr && buf.mFrameCount != 0) {
++        mDualMonoBorrowedFlush = flushBefore;
++        mDualMonoBorrowedDuringFlush =
++                android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != flushBefore;
++    }
+     buffer->frameCount = buf.mFrameCount;
+     buffer->raw = buf.mRaw;
+     if (buf.mFrameCount == 0 && !isStopping() && !isStopped() && !isPaused() && !isOffloaded()) {
+@@ -1165,5 +1226,16 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
+ {
++    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
++            (mDualMonoBorrowedDuringFlush ||
++             android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush)) {
++        // A shared flush can be acknowledged by framesReady() before the Binder flush arrives.
++        // The old loan must not advance the new front when the wrapper releases it.
++        buffer->raw = nullptr;
++        buffer->frameCount = 0;
++        mDualMonoBorrowedDuringFlush = false;
++        return;
++    }
++    mDualMonoBorrowedDuringFlush = false;
+     interceptBuffer(*buffer);
+     TrackBase::releaseBuffer(buffer);
+ }
+@@ -1497,8 +1569,12 @@ void Track::flush()
          // Flush the ring buffer now if the track is not active in the PlaybackThread.
          // Otherwise the flush would not be done until the track is resumed.
          // Requires FastTrack removal be BLOCK_UNTIL_ACKED
@@ -172,7 +206,7 @@ index a692773..09a5d9c 100644
          }
  
          if (isOffloaded()) {
-@@ -1960,6 +2018,7 @@ void Track::signal()
+@@ -1960,6 +2036,7 @@ void Track::signal()
  status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
  {
      status_t status = INVALID_OPERATION;
@@ -180,7 +214,7 @@ index a692773..09a5d9c 100644
      if (isOffloadedOrDirect()) {
          const sp<IAfThreadBase> thread = mThread.promote();
          if (thread != nullptr) {
-@@ -1969,6 +2028,15 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1969,6 +2046,15 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
              ALOGD_IF((status == NO_ERROR) && (mDualMonoMode != *mode),
                      "%s: mode %d inconsistent", __func__, mDualMonoMode);
          }
@@ -196,7 +230,7 @@ index a692773..09a5d9c 100644
      }
      return status;
  }
-@@ -1986,10 +2054,47 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1986,10 +2072,47 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
                  mDualMonoMode = mode;
              }
          }
