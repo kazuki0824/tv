@@ -876,11 +876,12 @@ class PlaybackPipeline(
         val samePid = previous?.audio?.elementaryPid == audio.elementaryPid
         if (sameAudioGraph && samePid && audioFilter != null) {
             val switchGeneration = playbackGeneration
-            val applied = audioDecoder?.changePresentationInput(
-                selection.audioDualMono,
-                selection.dualMonoPresentation,
-                requirePresentation,
-            )
+            val applied =
+                audioDecoder?.changePresentationInput(
+                    selection.audioDualMono,
+                    selection.dualMonoPresentation,
+                    requirePresentation,
+                )
             if (applied != true || switchGeneration != playbackGeneration) {
                 return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
             }
@@ -2701,11 +2702,12 @@ class PlaybackPipeline(
             eitDualMono = eit
             dualMonoPresentation = requested
             reconcilePresentation()
-            val applied = if (appliedPresentation == null) {
-                !requirePresentation
-            } else {
-                selectable && appliedPresentation == requested
-            }
+            val applied =
+                if (appliedPresentation == null) {
+                    !requirePresentation
+                } else {
+                    selectable && appliedPresentation == requested
+                }
             if (!applied && generation == playbackGeneration) {
                 eitDualMono = previousEit
                 dualMonoPresentation = previousPresentation
