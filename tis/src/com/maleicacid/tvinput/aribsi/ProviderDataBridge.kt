@@ -159,25 +159,20 @@ object ProviderDataBridge {
     ): ProviderDataResult {
         val request =
             runCatching {
-                val request = programRequest(program)
-                if (existing == null) {
-                    request
-                } else {
-                    JSONObject(request)
-                        .put("existing", JSONObject(existing.toString(Charsets.UTF_8)))
-                        .put("updateOnlyExtended", updateOnlyExtended)
-                        .put("existingDescription", existingDescription)
-                        .toString()
-                }
+                programRequest(program, updateOnlyExtended, existingDescription)
             }.getOrElse { error ->
                 return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
             }
-        return parseResult(native.buildProgramProviderData(request))
+        return parseResult(native.buildProgramProviderData(request, existing))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun programRequest(program: ProgramRecord): String {
+    private fun programRequest(
+        program: ProgramRecord,
+        updateOnlyExtended: Boolean,
+        existingDescription: String?,
+    ): String {
         val descriptors = program.descriptors
         runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
             .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
@@ -231,6 +226,8 @@ object ProviderDataBridge {
                         .put("sectionNumber", program.source.sectionNumber)
                         .put("lastSectionNumber", program.source.lastSectionNumber),
                 ).put("malformedCaDescriptorCount", program.malformedCaDescriptorCount.coerceAtLeast(0))
+                .put("updateOnlyExtended", updateOnlyExtended)
+                .put("existingDescription", existingDescription)
         return request.toString()
     }
 

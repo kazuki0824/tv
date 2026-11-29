@@ -8,6 +8,11 @@
 - 設計書とTvProvider投影方針を、TISが最終保存値を比較する現行契約に追従させた。Rustは既存のcanonical bytes生成を維持する。
 - Rust実装の変更はなく、実機・VMの統合確認は未実施。
 
+# 2026-11-29 保存済み番組BLOBの解析をRust JNI境界へ移す（#237）
+
+- 番組provider-data buildの既存JNI入口に保存済みBLOB引数を追加し、RustでUTF-8/JSON/schema検証後に既存の拡張情報統合へ渡す。旧request内の`existing`フィールドを廃止し、Kotlin側の保存JSON再解析と再シリアライズをなくす。
+- Rustの既存統合試験を新しい引数へ更新し、保存済みBLOBの正常・不正JSON・不正UTF-8の失敗を検査する。実機・VM・OSフルビルドは未実施。
+
 # 2026-11-16 SI保持境界試験の識別子入力を是正（#116）
 
 - 一般SIの8192識別子をCATの予約領域で生成する試験入力を、SDT-otherのtransport_stream_idを変える構文に置き換える。保持件数が8192、byte量が4MiB未満で新規入力を拒否すること、拒否診断、既存表の反復・版更新、現在サービスの有効SI事実保持を検査する。

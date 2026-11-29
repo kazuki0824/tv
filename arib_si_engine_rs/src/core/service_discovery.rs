@@ -3129,7 +3129,7 @@ mod semantic_facts_coverage_tests {
             "diagnostics": {},
         });
         for (result, is_program) in [
-            (build_program_provider_data(&program.to_string()), true),
+            (build_program_provider_data(&program.to_string(), None), true),
             (build_channel_provider_data(&channel.to_string()), false),
         ] {
             assert_eq!(result.success, accepted, "{}", result.error_message);

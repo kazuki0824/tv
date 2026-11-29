@@ -158,7 +158,6 @@ class NativeAribSiParserCasDiscoveryTest {
         NativeAribSiParser().use { parser ->
             for ((name, parameter) in listOf(
                 "nativeBuildChannelProviderData" to String::class.java,
-                "nativeBuildProgramProviderData" to String::class.java,
             )) {
                 val method = NativeAribSiParser::class.java.getDeclaredMethod(name, parameter)
                 method.isAccessible = true
@@ -168,6 +167,18 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(result.getString("errorCode") == "JNI_ERROR")
                 check(result.getString("errorMessage").isNotBlank())
             }
+            val method =
+                NativeAribSiParser::class.java.getDeclaredMethod(
+                    "nativeBuildProgramProviderData",
+                    String::class.java,
+                    ByteArray::class.java,
+                )
+            method.isAccessible = true
+            val result = JSONObject(method.invoke(parser, null, null) as String)
+            check(!result.getBoolean("success"))
+            check(result.getString("bytes").isEmpty())
+            check(result.getString("errorCode") == "JNI_ERROR")
+            check(result.getString("errorMessage").isNotBlank())
         }
     }
 

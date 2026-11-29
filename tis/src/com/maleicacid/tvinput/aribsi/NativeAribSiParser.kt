@@ -38,8 +38,11 @@ class NativeAribSiParser : AutoCloseable {
         return requireNativeString(result)
     }
 
-    fun buildProgramProviderData(requestJson: String): String {
-        val result = nativeBuildProgramProviderData(requestJson)
+    fun buildProgramProviderData(
+        requestJson: String,
+        existing: ByteArray?,
+    ): String {
+        val result = nativeBuildProgramProviderData(requestJson, existing)
         return requireNativeString(result)
     }
 
@@ -246,7 +249,10 @@ class NativeAribSiParser : AutoCloseable {
 
     private external fun nativeBuildChannelProviderData(requestJson: String): String?
 
-    private external fun nativeBuildProgramProviderData(requestJson: String): String?
+    private external fun nativeBuildProgramProviderData(
+        requestJson: String,
+        existing: ByteArray?,
+    ): String?
 
     private external fun nativeBuildProgramKey(
         onid: Int,
