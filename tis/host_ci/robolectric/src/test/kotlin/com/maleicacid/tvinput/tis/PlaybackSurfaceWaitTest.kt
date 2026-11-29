@@ -42,10 +42,8 @@ class PlaybackSurfaceWaitTest {
     fun fixedCaptionPesConnectsTunerCallbackToSessionSelectionAndOff() {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val payloads = RealTsCaptionFactTest().captionPayloads(fixture.readBytes())
-        val management =
-            NativeAribCaptionFactParser(superimpose = false).use { parser ->
-                payloads.first { parser.ingest(it.payload)?.management != null }
-            }
+        // 固定TSの先頭PESは管理データ。復号はControllerの実JNI経路で検査する。
+        val management = payloads.first()
 
         fun deliver(
             session: MaleicacidLiveSession,
