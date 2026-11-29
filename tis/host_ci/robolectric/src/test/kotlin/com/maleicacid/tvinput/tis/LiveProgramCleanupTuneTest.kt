@@ -25,10 +25,6 @@ import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -36,6 +32,10 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -77,12 +77,14 @@ class LiveProgramCleanupTuneTest {
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
         val session = MaleicacidLiveSession(context, context, inputId, "cleanup-live-test")
         try {
-            check(!ProgramUpgradeCleanup.ensure(cleanup = {
-                entered.countDown()
-                check(unblock.await(5, TimeUnit.SECONDS))
-                provider.allowPrograms.set(true)
-                true
-            }))
+            check(
+                !ProgramUpgradeCleanup.ensure(cleanup = {
+                    entered.countDown()
+                    check(unblock.await(5, TimeUnit.SECONDS))
+                    provider.allowPrograms.set(true)
+                    true
+                }),
+            )
             check(entered.await(5, TimeUnit.SECONDS))
             check(session.onTune(TvContract.buildChannelUri(1L)))
             check(firstRequest.await(5, TimeUnit.SECONDS))
@@ -179,7 +181,9 @@ class LiveProgramCleanupTuneTest {
         )
     }
 
-    private class ChannelOnlyProvider(private val inputId: String) : ContentProvider() {
+    private class ChannelOnlyProvider(
+        private val inputId: String,
+    ) : ContentProvider() {
         val programReads = AtomicInteger()
         val programWrites = AtomicInteger()
         val allowPrograms = AtomicBoolean(false)
@@ -211,7 +215,8 @@ class LiveProgramCleanupTuneTest {
                             "局$id",
                             FrequencyHz(473_142_857L),
                         )
-                    val payload = (ProviderDataBridge.buildChannelProviderData(channel) as ProviderDataBridge.Success).bytes
+                    val payload =
+                        (ProviderDataBridge.buildChannelProviderData(channel) as ProviderDataBridge.Success).bytes
                     val values =
                         mapOf(
                             TvContract.Channels._ID to id,
@@ -231,19 +236,31 @@ class LiveProgramCleanupTuneTest {
 
         override fun getType(uri: Uri): String? = null
 
-        override fun insert(uri: Uri, values: ContentValues?): Uri? {
+        override fun insert(
+            uri: Uri,
+            values: ContentValues?,
+        ): Uri? {
             check(allowPrograms.get())
             programWrites.incrementAndGet()
             writtenChannelIds += checkNotNull(values).getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
         }
 
-        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int {
             programWrites.incrementAndGet()
             error("cleanup前にProgramを書きました")
         }
 
-        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+        override fun delete(
+            uri: Uri,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ): Int {
             programWrites.incrementAndGet()
             error("cleanup前にProgramを書きました")
         }

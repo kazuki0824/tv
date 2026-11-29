@@ -388,9 +388,9 @@ class MaleicacidLiveSession(
         try {
             ProgramUpgradeCleanup.ensure(appContext) { success ->
                 enqueueSessionAction(control = true) {
-                    programCleanupCallbackPending.set(false)
                     if (success) {
                         programCleanupReady = true
+                        programCleanupCallbackPending.set(false)
                         programPublishCoordinator.invalidateProviderState()
                         val newerTunePending = synchronized(tuneRequestLock) { pendingTuneUri != null }
                         if (currentService != null && !newerTunePending) {
@@ -399,6 +399,7 @@ class MaleicacidLiveSession(
                             reevaluateParentalControls()
                         }
                     } else {
+                        programCleanupCallbackPending.set(false)
                         android.util.Log.w(
                             com.maleicacid.tvinput.common.LogTags.TIS,
                             "Program cleanup失敗。旧番組行を使わずライブ選局を継続します",

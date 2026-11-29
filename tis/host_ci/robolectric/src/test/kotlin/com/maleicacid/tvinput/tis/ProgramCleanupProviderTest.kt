@@ -68,7 +68,7 @@ class ProgramCleanupProviderTest {
 
                     "applyBatch" -> {
                         @Suppress("UNCHECKED_CAST")
-                        val operations = args[0] as ArrayList<ContentProviderOperation>
+                        val operations = args[1] as ArrayList<ContentProviderOperation>
                         val ids = operations.map { operation -> operation.uri.lastPathSegment!!.toLong() }
                         check(ids.size <= 64 && ids.none { it == 20000L })
                         if (rejectDelete && 5000L in ids) {
@@ -168,7 +168,8 @@ class ProgramCleanupProviderTest {
             release.countDown()
             worker.submit {}.get(5, TimeUnit.SECONDS)
             check(!ready.get() && !committed && rows.size == 5056 && firstCompletion.get() == false) {
-                "cleanup部分削除 ready=${ready.get()} committed=$committed remaining=${rows.size} callback=${firstCompletion.get()}"
+                "cleanup部分削除 ready=${ready.get()} committed=$committed " +
+                    "remaining=${rows.size} callback=${firstCompletion.get()}"
             }
             scanWorker.submit {}.get(5, TimeUnit.SECONDS)
             val failed = ChannelScanManager.currentState() as ScanState.Failed
