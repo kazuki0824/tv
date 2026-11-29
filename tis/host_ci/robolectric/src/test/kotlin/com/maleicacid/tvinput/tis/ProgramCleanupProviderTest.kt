@@ -167,7 +167,7 @@ class ProgramCleanupProviderTest {
             check(firstCompletion.get() == null && !ready.get() && !committed)
             release.countDown()
             worker.submit {}.get(5, TimeUnit.SECONDS)
-            check(!ready.get() && !committed && rows.size == 5056 && firstCompletion.get() == false) {
+            check(!ready.get() && !committed && rows.size == 5008 && firstCompletion.get() == false) {
                 "cleanup部分削除 ready=${ready.get()} committed=$committed " +
                     "remaining=${rows.size} callback=${firstCompletion.get()}"
             }

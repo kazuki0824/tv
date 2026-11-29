@@ -87,7 +87,13 @@ class LiveProgramCleanupTuneTest {
             )
             check(entered.await(5, TimeUnit.SECONDS))
             check(session.onTune(TvContract.buildChannelUri(1L)))
-            check(firstRequest.await(5, TimeUnit.SECONDS))
+            check(firstRequest.await(5, TimeUnit.SECONDS)) {
+                "Frontendに到達しません channelReads=${provider.channelReads.get()} " +
+                    "released=${ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get()} " +
+                    "uri=${ReflectionHelpers.getField<Uri?>(session, "currentChannelUri")} " +
+                    "tuner=${TunerFrontendLeaseTransitionTest.NativeTuner.instances.map { it.requested }} " +
+                    "logs=${org.robolectric.shadows.ShadowLog.getLogs().takeLast(8).map { it.msg }}"
+            }
             check(session.onTune(TvContract.buildChannelUri(2L)))
             // 同一ownerがcleanup完了前にA、B両局の実Tuner.tuneへ到達する。
             check(requests.await(5, TimeUnit.SECONDS))
@@ -186,6 +192,7 @@ class LiveProgramCleanupTuneTest {
     ) : ContentProvider() {
         val programReads = AtomicInteger()
         val programWrites = AtomicInteger()
+        val channelReads = AtomicInteger()
         val allowPrograms = AtomicBoolean(false)
         val writtenChannelIds = mutableListOf<Long>()
 
@@ -204,6 +211,7 @@ class LiveProgramCleanupTuneTest {
                 check(allowPrograms.get()) { "cleanup前に旧Programを読みました" }
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
+            channelReads.incrementAndGet()
             return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
                 val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it) } ?: listOf(1L, 2L)
                 ids.forEach { id ->
