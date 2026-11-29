@@ -480,23 +480,11 @@ class TvProviderWriter private constructor(
                         .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
                         .maxByOrNull { it.programId }
                 }
-                // 同じ公開で時刻を更新する行は、旧区間ではなく受信したp/fの新区間で保護する。
-                val movedActualPfRowIds =
-                    incomingPf
-                        .filter { it.source.tableId == EIT_PF_ACTUAL }
-                        .mapNotNull { program ->
-                            matchingExistingEntry(program)
-                                ?.takeIf { entry ->
-                                    entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                        entry.startTimeMillis != program.startTimeMillis
-                                }?.programId
-                        }.toSet()
                 val incomingPfByKey = incomingPf.associateBy(::programIdentity)
-                val pfRows =
+                val existingPfRows =
                     existingPrograms.flatMap { (key, entries) ->
                         entries.filter { entry ->
                             entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                entry.programId !in movedActualPfRowIds &&
                                 incomingPfByKey[key]?.let { program ->
                                     program.source.tableId <= entry.sourceTableId && program.startTimeMillis == entry.startTimeMillis
                                 } != true &&
@@ -506,6 +494,34 @@ class TvProviderWriter private constructor(
                                 }
                         }
                     }
+
+                fun blockedByPf(
+                    program: ProgramRecord,
+                    existingEntry: ExistingProgramIndexEntry?,
+                    rows: List<ExistingProgramIndexEntry>,
+                ): Boolean {
+                    val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
+                    return rows.any { row ->
+                        row.sourceTableId < program.source.tableId &&
+                            (row.programId == existingEntry?.programId ||
+                                (row.startTimeMillis < programEnd && program.startTimeMillis < row.endTimeMillis))
+                    } || incomingPf.any { other ->
+                        other.source.tableId < program.source.tableId && other.startTimeMillis < programEnd &&
+                            program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(other))
+                    }
+                }
+
+                // 同じ公開で移動できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
+                val movedPfRowIds =
+                    incomingPf.mapNotNull { program ->
+                        val entry = matchingExistingEntry(program) ?: return@mapNotNull null
+                        entry.takeIf {
+                            it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                it.startTimeMillis != program.startTimeMillis &&
+                                !blockedByPf(program, entry, existingPfRows)
+                        }?.programId
+                    }.toSet()
+                val pfRows = existingPfRows.filterNot { it.programId in movedPfRowIds }
                 val publicationKeys = linkedSetOf<String>()
                 val writes =
                     sortedPrograms.mapNotNull { (program, values) ->
@@ -514,21 +530,9 @@ class TvProviderWriter private constructor(
                             failures += Diagnostic(serviceKey, "program-batch", "同一publication内に重複program keyがあります key=$key")
                             return@mapNotNull null
                         }
-                        val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
                         val existingEntry = matchingExistingEntry(program)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
-                        val blocked =
-                            pfRows.any {
-                                it.sourceTableId < program.source.tableId &&
-                                    (
-                                        it.programId == existingEntry?.programId ||
-                                            (it.startTimeMillis < programEnd && program.startTimeMillis < it.endTimeMillis)
-                                    )
-                            } ||
-                                incomingPf.any {
-                                    it.source.tableId < program.source.tableId && it.startTimeMillis < programEnd &&
-                                        program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(it))
-                                }
+                        val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended = program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty()
                         val detailOnly = blocked || EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
                         if (blocked) allProgramsStored = false
