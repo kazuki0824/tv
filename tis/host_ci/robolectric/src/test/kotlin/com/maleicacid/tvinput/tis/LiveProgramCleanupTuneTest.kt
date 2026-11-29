@@ -222,6 +222,7 @@ class LiveProgramCleanupTuneTest {
                             id.toString(),
                             "局$id",
                             FrequencyHz(473_142_857L),
+                            casFactsCanonicalJson = testCasFacts(false),
                         )
                     val payload =
                         (ProviderDataBridge.buildChannelProviderData(channel) as ProviderDataBridge.Success).bytes
