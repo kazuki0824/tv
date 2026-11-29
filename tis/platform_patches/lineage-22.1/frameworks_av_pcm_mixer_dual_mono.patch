@@ -46,13 +46,13 @@ index 84758a4..57bf0e5 100644
 +    int32_t mDualMonoBorrowedFlush = 0;
      float               mAudioDescriptionMixLevel = -std::numeric_limits<float>::infinity();
 diff --git a/services/audioflinger/Threads.cpp b/services/audioflinger/Threads.cpp
-index 3f0bd70..def1371 100644
+index 3f0bd70..86a1abc 100644
 --- a/services/audioflinger/Threads.cpp
 +++ b/services/audioflinger/Threads.cpp
 @@ -5685,2 +5685,10 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
  
 +        if (track->isDualMonoFlushPending_l()) {
-+            // Release downstream buffers before discarding the wrapper's borrowed PCM.
++            // Return downstream buffers before checking the wrapper's borrowed PCM generation.
 +            if (mAudioMixer->exists(track->id())) {
 +                mAudioMixer->setBufferProvider(track->id(), nullptr);
 +            }
