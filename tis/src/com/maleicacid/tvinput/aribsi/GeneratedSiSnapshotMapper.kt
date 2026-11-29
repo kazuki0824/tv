@@ -6,8 +6,8 @@ import com.maleicacid.tvinput.aribsi.generated.AudioComponentDto
 import com.maleicacid.tvinput.aribsi.generated.BroadcastSystemDto
 import com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto
 import com.maleicacid.tvinput.aribsi.generated.CaDescriptorScopeDto
-import com.maleicacid.tvinput.aribsi.generated.CaMetadataSourceDto
 import com.maleicacid.tvinput.aribsi.generated.CaMetadataDto
+import com.maleicacid.tvinput.aribsi.generated.CaMetadataSourceDto
 import com.maleicacid.tvinput.aribsi.generated.CodecFactsDto
 import com.maleicacid.tvinput.aribsi.generated.ComponentGroupDescriptorDto
 import com.maleicacid.tvinput.aribsi.generated.ContentGenreDto

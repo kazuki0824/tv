@@ -568,13 +568,13 @@ data class LivePlaybackSnapshot(
     val ingestSequence: Long,
     val services: List<AribService>,
     val caMetadata: List<CaMetadata>,
-    val effectiveCaMetadata: List<CaMetadata>,
     val pmtPids: Map<ServiceKey, TsPid>,
     val catEmmPids: List<TsPid>,
     val semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts>,
     val descriptorDiagnostics: List<DescriptorDiagnostic>,
     val parserDiagnostics: List<ParserDiagnostic>,
     val malformedCaDescriptorDiagnostics: List<MalformedCaDescriptorDiagnostic> = emptyList(),
+    val effectiveCaMetadata: List<CaMetadata> = emptyList(),
 ) {
     fun pmtPidsFor(key: ServiceKey): Set<TsPid> = listOfNotNull(pmtPids[key]).toSet()
 }

@@ -1433,7 +1433,10 @@ impl ServiceDiscoveryCollector {
             .iter()
             .any(|(_, pid)| {
                 pid.is_some_and(|pid| {
-                    service.streams.iter().any(|stream| stream.elementary_pid == pid)
+                    service
+                        .streams
+                        .iter()
+                        .any(|stream| stream.elementary_pid == pid)
                 })
             });
             // free_CA_modeの整合診断はPMTのraw CA descriptor有無を見る。
@@ -3245,11 +3248,13 @@ mod semantic_facts_coverage_tests {
         assert_eq!(dto.effective_ca_metadata.len(), 3);
         assert!(dto.effective_ca_metadata.iter().any(|entry| {
             entry.source == CaMetadataSourceDto::ElementaryStream
-                && entry.elementary_pid == Some(0x0102) && entry.ecm_pid == Some(0x0031)
+                && entry.elementary_pid == Some(0x0102)
+                && entry.ecm_pid == Some(0x0031)
         }));
         assert!(dto.effective_ca_metadata.iter().any(|entry| {
             entry.source == CaMetadataSourceDto::ElementaryStream
-                && entry.elementary_pid == Some(0x0103) && entry.ecm_pid == Some(0x0032)
+                && entry.elementary_pid == Some(0x0103)
+                && entry.ecm_pid == Some(0x0032)
         }));
         assert!(dto
             .effective_ca_metadata
@@ -3262,7 +3267,9 @@ mod semantic_facts_coverage_tests {
         service.es_ca_descriptors[1].descriptors = vec![ca(0x1fff)];
         let clear = semantic_facts_for(service);
         assert!(!clear.requires_cas);
-        assert!(service_semantic_facts(&clear).effective_ca_metadata.is_empty());
+        assert!(service_semantic_facts(&clear)
+            .effective_ca_metadata
+            .is_empty());
         assert_eq!(clear.program_ca_descriptors.len(), 1);
         assert_eq!(clear.es_ca_descriptors.len(), 3);
     }
