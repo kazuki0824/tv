@@ -124,6 +124,11 @@
 - Kotlinは保存済みprovider-dataのバイト列を加工せずJNI引数へ渡し、RustがUTF-8/JSON/既存schemaを一度だけ解析して基本・拡張情報を統合する。新規番組のrequest組立てとTvProvider列書込みは従来の所有者に維持する。
 - 既存JNI入口の引数と両側の試験呼出しを同時に更新し、実JNIで保存済みBLOBの成功・不正JSON・不正UTF-8を検査する。今回の変更では実機・VM・OSフルビルドは未実施。
 
+# 2026-11-29 Track破棄時にPCMの残借用を返す（#241）
+
+- 通常MixerのDualMonoBufferProviderはTrackのデストラクター本体で残るPCMの借用を返し、tee patchのロック・参照がメンバー破棄で失われる前に`Track::releaseBuffer()`を完了する。部分消費後にflushを伴わず停止・解放した場合も、通常PCMを含めて同じ寿命順とする。
+- 既存の`mixerops_tests`に実際の`CopyBufferProvider`で部分消費後の残借用返却を検査する回帰を追加した。LineageOS 22.1の指定baselineへのpatch適用とメンバー破棄順を照合する。host試験の実行、native build・実機出力・OSフルビルドは未実施。
+
 # 2026-11-29 通常PCM Mixerの主副音声patch統合手順とコメントを補正
 
 - LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用とtools #27による製品適用、tv #241とのcheckoutの組合せを`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
