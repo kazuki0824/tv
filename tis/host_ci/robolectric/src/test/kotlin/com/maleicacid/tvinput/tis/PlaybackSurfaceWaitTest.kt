@@ -27,6 +27,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -51,7 +53,9 @@ class PlaybackSurfaceWaitTest {
             val callback =
                 ReflectionHelpers.getField<(Long, String, ByteArray, CaptionTimestamp) -> Unit>(pipeline, "onSubtitlePes")
             callback(7L, sourceId, management.payload, CaptionTimestamp.NoPts)
-            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            val delivered = CountDownLatch(1)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").executeData { delivered.countDown() }
+            check(delivered.await(5L, TimeUnit.SECONDS))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
         }
 
