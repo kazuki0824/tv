@@ -17,6 +17,11 @@
 - 字幕のSDK 35試験をPES Filterから入力を確立するfixtureへ更新した。同一構成での言語保持、同一PIDのcomponentTag変更時のFilter交換と旧言語の失効、新しい入力の言語公開、AV再生世代の維持を確認する。Filterの開始失敗では再開用の字幕選択を維持し、次回SI評価での成功時にだけ更新することも検査する。
 - 未実施の検証は、LineageOS製品ビルド、実機・VMの放送波入力によるPMT切替の確認、CTS/VTS。
 
+# 2026-11-29 通常PCM Mixerの主副音声patch統合手順とコメントを補正
+
+- LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用とtools #27による製品適用、tv #241とのcheckoutの組合せを`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
+- patchで新規追加した説明コメントを日本語に統一した。処理は変更しない。patch適用と静的整合の確認は既存のものを維持し、native build、実機のPCM出力と選択通知は未確認。
+
 # 2026-11-29 選択要求中の主副回復とPID交換時の旧PCMを整合
 
 - 選択要求の一覧照合で主副モードが適用された場合、要求の種類・成否によらず現行一覧と実適用済みIDを先に通知する。
