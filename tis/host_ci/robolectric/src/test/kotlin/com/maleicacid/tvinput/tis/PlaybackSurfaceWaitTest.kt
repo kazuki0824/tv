@@ -2,24 +2,31 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.tv.TvTrackInfo
 import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
+import android.os.Handler
+import android.os.Looper
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
+import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -28,6 +35,117 @@ import org.robolectric.util.ReflectionHelpers
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 class PlaybackSurfaceWaitTest {
+    @Suppress("LongMethod", "MaxLineLength")
+    @Test
+    fun fixedCaptionPesConnectsTunerCallbackToSessionSelectionAndOff() {
+        val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
+        val payloads = RealTsCaptionFactTest().captionPayloads(fixture.readBytes())
+        val management =
+            NativeAribCaptionFactParser(superimpose = false).use { parser ->
+                payloads.first { parser.ingest(it.payload)?.management != null }
+            }
+
+        fun deliver(session: MaleicacidLiveSession, sourceId: String) {
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val callback =
+                ReflectionHelpers.getField<(Long, String, ByteArray, CaptionTimestamp) -> Unit>(pipeline, "onSubtitlePes")
+            callback(7L, sourceId, management.payload, CaptionTimestamp.NoPts)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val stream = service.streams.single { it.isCaption }
+            val sourceId = TunerSelectionPolicy.subtitleSourceId(stream)
+            val trackId = TunerSelectionPolicy.trackIdForSubtitle(stream)
+            val published = mutableListOf<List<TvTrackInfo>>()
+            val selected = mutableListOf<String?>()
+            val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
+            val callback =
+                java.lang.reflect.Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { _, method, args ->
+                    when (method.name) {
+                        "onTracksChanged" -> published += (args!![0] as List<*>).filterIsInstance<TvTrackInfo>()
+                        "onTrackSelected" -> if (args!![0] == TvTrackInfo.TYPE_SUBTITLE) selected += args[1] as String?
+                    }
+                    null
+                }
+            ReflectionHelpers.setField(session, "mSessionCallback", callback)
+            ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                checkNotNull(
+                    ReflectionHelpers.callInstanceMethod<AvPlaybackSignature?>(
+                        session,
+                        "playbackSignatureFor",
+                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                        ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                    ),
+                )
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            ReflectionHelpers.setField(session, "currentGeneration", 7L)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "updateTracks",
+                ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            check(published.last().none { it.type == TvTrackInfo.TYPE_SUBTITLE })
+
+            deliver(session, sourceId)
+            val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
+            check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
+            session.onSetCaptionEnabled(true)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, trackId))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            check(selected.last() == trackId)
+            val caption = ReflectionHelpers.getField<AribCaptionController>(session, "captionController")
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor").callControl(5_000L) {}
+            val selectedCaption = checkNotNull(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack"))
+            check(selectedCaption.id == trackId && selectedCaption.elementaryPid == stream.elementaryPid)
+            check(selectedCaption.captionLanguageId == 1)
+
+            val overlay = ReflectionHelpers.getField<CaptionOverlayView>(session, "captionOverlayView")
+            overlay.layout(0, 0, 16, 16)
+            check(
+                overlay.showCaptionFrame(
+                    "caption",
+                    listOf(NativeAribCaptionRenderer.RenderedCaptionImage(0, 0, 1, 1, 4, byteArrayOf(-1, -1, -1, -1))),
+                    0,
+                    0,
+                ),
+            )
+            check(ReflectionHelpers.getField<Map<*, *>>(overlay, "layers").isNotEmpty())
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
+            session.onSetCaptionEnabled(false)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor").callControl(5_000L) {}
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            check(selected.last() == null)
+            check(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack") == null)
+            check(ReflectionHelpers.getField<Map<*, *>>(overlay, "layers").isEmpty())
+        }
+        withSurfaceWaitSession(audioOnly = true, caption = false) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                checkNotNull(
+                    ReflectionHelpers.callInstanceMethod<AvPlaybackSignature?>(
+                        session,
+                        "playbackSignatureFor",
+                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                        ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                    ),
+                )
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            deliver(session, "subtitle:276")
+            check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
+            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
+        }
+    }
+
     @Test
     fun audioOnlyServiceAdvertisesAndSelectsItsCaptionLanguage() {
         withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
@@ -179,7 +297,7 @@ class PlaybackSurfaceWaitTest {
             val stream = AribElementaryStream(TsPid(0x101), if (audioOnly) 0x03 else 0x02, null, null, null)
             val captionStreams =
                 if (caption) {
-                    listOf(AribElementaryStream(TsPid(0x130), 0x06, null, null, null, isCaption = true))
+                    listOf(AribElementaryStream(TsPid(0x114), 0x06, null, null, null, isCaption = true))
                 } else {
                     emptyList()
                 }

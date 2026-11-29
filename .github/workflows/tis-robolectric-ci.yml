@@ -141,7 +141,7 @@ jobs:
           from pathlib import Path
 
           report = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest/TEST-com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest.xml")
-          for name, expected in (("SectionMetricsBoundaryTest", 3), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 3), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
+          for name, expected in (("SectionMetricsBoundaryTest", 3), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 4), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
               migrated = ET.parse(report.with_name(f"TEST-com.maleicacid.tvinput.tis.{name}.xml")).getroot()
               assert migrated.get("tests") == str(expected), migrated.attrib
               assert migrated.get("failures") == "0" and migrated.get("errors") == "0", migrated.attrib
