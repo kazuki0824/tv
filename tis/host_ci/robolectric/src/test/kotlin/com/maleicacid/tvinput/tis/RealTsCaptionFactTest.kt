@@ -155,13 +155,13 @@ class RealTsCaptionFactTest {
         }
     }
 
-    private data class CaptionPes(
+    internal data class CaptionPes(
         val payload: ByteArray,
         val ptsMillis: Long,
     )
 
     // 固定fixtureのTBSフルセグ字幕PIDから長さ指定のprivate_stream_1 PESを取り出す。
-    private fun captionPayloads(ts: ByteArray): List<CaptionPes> {
+    internal fun captionPayloads(ts: ByteArray): List<CaptionPes> {
         val result = mutableListOf<CaptionPes>()
         val pes = ByteArrayOutputStream()
 
