@@ -476,7 +476,13 @@ class TisReviewBoundaryTest {
                     ),
             )
         check(project(service.copy(streams = listOf(changed)), changed) == null)
-        set(session, "playbackState", PlaybackStartState.Started(source.copy(videoPid = second.elementaryPid), 8L))
+        val next =
+            PlaybackStartRequest(
+                source.selection.copy(video = second),
+                requiresCas = false,
+                casLinkageReady = false,
+            )
+        set(session, "playbackState", PlaybackStartState.Started(next, 8L))
         check(project(service, second) == null)
         set(session, "videoTrackFormat", 8L to exact.copy(width = 1920))
         check((project(service, second) as PlaybackPipeline.VideoFormatInfo).width == 1920)
