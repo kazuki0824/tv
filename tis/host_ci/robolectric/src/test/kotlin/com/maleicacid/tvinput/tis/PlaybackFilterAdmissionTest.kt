@@ -2201,6 +2201,9 @@ class PlaybackFilterAdmissionTest {
         verifyLatePmtAacConfiguration()
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
+        verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
     }
 
     private fun verifyLatePmtAacConfiguration() {
@@ -2248,7 +2251,10 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun verifyWithdrawnPmtAacConfiguration(programDefined: Boolean) {
+    private fun verifyWithdrawnPmtAacConfiguration(
+        programDefined: Boolean,
+        failPresentationProbe: Boolean = false,
+    ) {
         val asc = if (programDefined) "118004c40400200003ac1043" else "1190"
         val pcmChannels = if (programDefined) 3 else 2
         val pcmMask = if (programDefined) 0x4000c else AudioFormat.CHANNEL_OUT_STEREO
@@ -2271,6 +2277,12 @@ class PlaybackFilterAdmissionTest {
                 if (programDefined) aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070") else steady
             fixture.feedAac(first)
             fixture.feedAac(steady)
+            if (failPresentationProbe) {
+                AacProbeBoundary.failNext.set(true)
+                fixture.feedAac(steady)
+                assertFalse(AacProbeBoundary.failNext.get())
+                fixture.feedAac(steady)
+            }
             assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
             fixture.applyAacPcmFormat(48_000, channels = pcmChannels, channelMask = pcmMask)
             val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
@@ -2298,6 +2310,43 @@ class PlaybackFilterAdmissionTest {
             val changedMask = if (programDefined) 0x40c else AudioFormat.CHANNEL_OUT_MONO
             fixture.applyAacPcmFormat(48_000, channels = if (programDefined) 3 else 1, channelMask = changedMask)
             assertEquals(changedMask, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
+        }
+    }
+
+    private fun verifyAacProgramChangeDuringPmtWithdrawal(pceFirst: Boolean) {
+        val ordinary = aacBytes("fff94c00033ffca0988080040000206400019000000c800070")
+        val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
+        val steady = aacBytes("fff94c00025ffc206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200000"))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            fixture.feedAac(ordinary)
+            assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            if (pceFirst) fixture.feedAac(raised)
+            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            maybeStart.isAccessible = true
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(!pceFirst, started.generation == fixture.pipeline.currentPlaybackGenerationForTest())
+            if (!pceFirst) fixture.feedAac(raised)
+
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertTrue(oldFilter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            repeat(3) { fixture.feedAac(steady) }
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x4000c)
+            assertEquals(0x4000c, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
         }
     }
 
