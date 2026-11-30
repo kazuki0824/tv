@@ -270,7 +270,7 @@ class CurrentProgramRatingResolver internal constructor(
         if (cursor.isNull(START_TIME_COLUMN) || cursor.isNull(END_TIME_COLUMN)) return null
         val start = cursor.getLong(START_TIME_COLUMN)
         val end = cursor.getLong(END_TIME_COLUMN)
-        if (nowMillis < start || nowMillis >= end) return null
+        if (nowMillis !in start until end) return null
         return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN))
     }
 

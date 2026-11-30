@@ -1,6 +1,7 @@
 # 2026-11-30 番組行の更新時再利用と通知判定の単純化（#116）
 
 - APK更新を判定するdigest・完了記録と番組表の一括削除を廃止する。現行形式の所有行を再利用し、通常のEIT公開で確定した区間の不要な所有行だけを削除する。保存ratingは現行形式・選局中のservice・event ID・現在時刻が一致した行に限って利用する。
+- 保存番組行の現在時刻判定を、開始を含み終了を除く半開区間で記述する。
 - 通知する `TvTrackInfo` の集合とスキャンのサービス状態を型のまま比較する。一時解除は時刻が確定した `ServiceKey` とevent IDを現在番組として扱い、その番組内の `TvContentRating` と期限だけを保持する。選局切替、release、番組変更、期限切れでの失効を維持する。
 - 一括削除専用の通常ホスト試験 `ProgramUpgradeCleanupTest`（1クラス・5件）を削除した。Robolectricの `ProgramUpgradeIdentityTest`（1件）と旧cleanupのcallback試験（1件）を削除し、`ProgramCleanupProviderTest`（2件）を `ProgramProviderOwnershipTest`（1件）に、`LiveProgramCleanupTuneTest`（1件）を `LiveProgramTuneTest`（1件）に置換した。所有行の再利用・削除範囲・他パッケージの保護、連続選局時の番組公開、不適合な保存行のrating除外を検査する。
 - 一時解除の既存試験を、rating値の一致、別のrating system・subratingの拒否、番組・サービスの変更、時刻不明、延長・時計後退時の既存期限の維持を検査する形に更新した。 保存行へのfallbackを検査する既存試験のevent ID列を、同じ行のprovider-dataと一致させた。
