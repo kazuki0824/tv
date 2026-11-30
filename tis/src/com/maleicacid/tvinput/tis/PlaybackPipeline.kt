@@ -1071,6 +1071,42 @@ class PlaybackPipeline(
             filter
         }
 
+    fun refreshCaptionInputs(
+        generation: Long,
+        subtitle: AribElementaryStream?,
+        superimpose: AribElementaryStream?,
+    ) {
+        runOnPlaybackExecutorBlocking {
+            if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
+            val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking
+            subtitle?.let { replaceCaptionInput(tuner, it, superimpose = false) }
+            superimpose?.let { replaceCaptionInput(tuner, it, superimpose = true) }
+        }
+    }
+
+    private fun replaceCaptionInput(
+        tuner: Tuner,
+        stream: AribElementaryStream,
+        superimpose: Boolean,
+    ) {
+        val trackId =
+            if (superimpose) {
+                TunerSelectionPolicy.trackIdForSuperimpose(stream)
+            } else {
+                TunerSelectionPolicy.subtitleSourceId(stream)
+            }
+        // bytesと通知を同じFilter寿命で退役させ、旧FMQを新通知で読まない。
+        val source = if (superimpose) superimposeFilter else subtitleFilter
+        if (superimpose) superimposeFilter = null else subtitleFilter = null
+        runCatching {
+            resourceCleanup.retry()
+            closeFilter(source)
+            onSubtitleContinuityLost(playbackGeneration, trackId)
+            resourceCleanup.requireComplete()
+            createAndStartCaptionPesFilter(tuner, stream, trackId, superimpose).getOrThrow()
+        }.onFailure { Log.w(LogTags.TIS, "字幕Filterの入力再開に失敗しました", it) }
+    }
+
     // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("CyclomaticComplexMethod", "MaxLineLength")
@@ -1089,17 +1125,6 @@ class PlaybackPipeline(
             val filterGeneration = playbackGeneration
             val pendingCapacityLoss = AtomicBoolean(false)
 
-            fun replaceCaptionInput(source: Filter) {
-                // bytesと通知を同じFilter寿命で退役させ、旧FMQを新通知で読まない。
-                if (superimpose) superimposeFilter = null else subtitleFilter = null
-                onSubtitleContinuityLost(filterGeneration, trackId)
-                runCatching {
-                    closeFilter(source)
-                    resourceCleanup.requireComplete()
-                    createAndStartCaptionPesFilter(tuner, stream, trackId, superimpose).getOrThrow()
-                }.onFailure { Log.w(LogTags.TIS, "字幕Filterの入力再開に失敗しました", it) }
-            }
-
             fun reportCapacityLoss(source: Filter) {
                 if (!pendingCapacityLoss.compareAndSet(false, true)) return
                 enqueuePlaybackControl {
@@ -1107,7 +1132,7 @@ class PlaybackPipeline(
                     if (filterGeneration == playbackGeneration && !released.get() &&
                         (if (superimpose) superimposeFilter else subtitleFilter) === source
                     ) {
-                        replaceCaptionInput(source)
+                        replaceCaptionInput(tuner, stream, superimpose)
                     }
                 }
             }
@@ -1161,7 +1186,7 @@ class PlaybackPipeline(
                                         error,
                                     )
                                     if (sourceIsCurrent(filter)) {
-                                        replaceCaptionInput(filter)
+                                        replaceCaptionInput(tuner, stream, superimpose)
                                     }
                                 }
                             }
@@ -1180,7 +1205,7 @@ class PlaybackPipeline(
                                     "caption PES filter 状態 inputId=$inputId pid=$pid superimpose=$superimpose status=$status",
                                 )
                                 if (sourceIsCurrent(filter) && status and Filter.STATUS_OVERFLOW != 0) {
-                                    replaceCaptionInput(filter)
+                                    replaceCaptionInput(tuner, stream, superimpose)
                                 }
                             }
                         }
@@ -1205,12 +1230,13 @@ class PlaybackPipeline(
                     }
                 },
                 commit = {
-                    onCaptionInputStarted(stream)
                     if (superimpose) superimposeFilter = filter else subtitleFilter = filter
                     val startResult = filter.start()
                     check(startResult == Tuner.RESULT_SUCCESS) {
                         "字幕PES filterの開始に失敗しました result=$startResult pid=$pid"
                     }
+                    // Eventは再生ownerへ配送されるため、先に現在の入力構成を確定できる。
+                    onCaptionInputStarted(stream)
                 },
                 rollback = {
                     if (superimpose && superimposeFilter === filter) superimposeFilter = null

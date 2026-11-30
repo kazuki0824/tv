@@ -1967,6 +1967,18 @@ class TunerController(
             captionTiming == other.captionTiming &&
             TunerSelectionPolicy.captionKind(this) == TunerSelectionPolicy.captionKind(other)
 
+    fun refreshCaptionInputs(
+        selection: AvStreamSelection,
+        pipelineGeneration: Long,
+    ) {
+        fun sourceChanged(stream: AribElementaryStream): Boolean =
+            captionStreamsByPid[stream.elementaryPid]?.sameCaptionSource(stream) == false
+        val subtitle = selection.subtitle?.takeIf(::sourceChanged)
+        val superimpose = selection.superimpose?.takeIf(::sourceChanged)
+        if (subtitle == null && superimpose == null) return
+        playbackPipeline.refreshCaptionInputs(pipelineGeneration, subtitle, superimpose)
+    }
+
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
         val pid = stream.elementaryPid

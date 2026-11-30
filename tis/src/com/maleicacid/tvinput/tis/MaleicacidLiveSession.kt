@@ -763,6 +763,13 @@ class MaleicacidLiveSession(
         val stateBeforeAttempt = playbackState
         if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, signature)) {
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
+            if (stateBeforeAttempt is PlaybackStartState.Started ||
+                stateBeforeAttempt is PlaybackStartState.WaitingFirstOutput
+            ) {
+                PlaybackStartTransitions.pipelineGeneration(stateBeforeAttempt)?.let {
+                    tunerController.refreshCaptionInputs(selection, it)
+                }
+            }
             return stateBeforeAttempt is PlaybackStartState.Started && stateBeforeAttempt.signature == signature
         }
         tracePlaybackGate(

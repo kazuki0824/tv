@@ -2,6 +2,8 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.tv.tuner.Tuner
+import android.media.tv.tuner.filter.Filter
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
@@ -16,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -83,8 +86,11 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
-    @Test fun audioOnlyPlaybackCanRemainStartedWithoutSurface() {
-        withSurfaceWaitSession(audioOnly = true) { session, service ->
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [PlaybackFilterAdmissionTest.NativeTuner::class, PlaybackFilterAdmissionTest.NativeFilter::class])
+    fun audioOnlyPlaybackCanRemainStartedWithoutSurface() {
+        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
             val controller =
                 session.javaClass
                     .getDeclaredField("tunerController")
@@ -101,11 +107,48 @@ class PlaybackSurfaceWaitTest {
                     .invoke(session, service, selection) as AvPlaybackSignature
             val before = PlaybackStartState.Started(signature, 7L)
             set(session, "playbackState", before)
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+            val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
+            val caption = checkNotNull(selection.subtitle)
+            val createFilter =
+                PlaybackPipeline::class.java.declaredMethods
+                    .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
+                    .apply { isAccessible = true }
+            val original =
+                executor.callControl(5_000L) {
+                    set(pipeline, "activeTuner", tuner)
+                    set(pipeline, "playbackGeneration", before.pipelineGeneration)
+                    val sourceId = TunerSelectionPolicy.subtitleSourceId(caption)
+                    createFilter.invoke(pipeline, tuner, caption, sourceId, false) as Filter
+                }
+            val languages =
+                ReflectionHelpers.getField<MutableMap<TsPid, List<NativeAribCaptionFactParser.Language>>>(
+                    controller,
+                    "captionLanguagesByPid",
+                )
+            val japanese = NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0)
+            languages[caption.elementaryPid] = listOf(japanese)
             val start =
                 session.javaClass
                     .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
                     .apply { isAccessible = true }
-            check(start.invoke(session, service) == true)
+            val originalNative = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(original)
+            check(start.invoke(session, service) == true && originalNative.closes == 0)
+            check(controller.tracksFor(listOf(caption)).single().language == "jpn")
+            val newCaption = caption.copy(componentTag = 0x31)
+            val newService = service.copy(streams = service.streams.map { if (it == caption) newCaption else it })
+            check(start.invoke(session, newService) == true && originalNative.closes == 1)
+            val replacement = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            check(replacement !== original)
+            check(controller.tracksFor(listOf(caption, newCaption)).isEmpty())
+            languages[caption.elementaryPid] = listOf(japanese.copy(iso639LanguageCode = "eng"))
+            val newTrack = controller.tracksFor(listOf(newCaption)).single()
+            check(newTrack.id == TunerSelectionPolicy.trackIdForSubtitle(newCaption) && newTrack.language == "eng")
+            check(controller.tracksFor(listOf(caption)).isEmpty())
+            check(start.invoke(session, newService) == true)
+            check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === replacement)
+            check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
             check(
                 session.javaClass
                     .getDeclaredField("playbackState")
