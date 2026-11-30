@@ -144,7 +144,13 @@ internal object CodecFormatPolicy {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
         val config =
             try {
-                NativeAribSiParser.probeAacConfiguration(bytes, facts.audioConfigHex, inferMissingPceLayout, observed)
+                NativeAribSiParser.probeAacConfiguration(
+                    bytes,
+                    facts.audioConfigHex,
+                    inferMissingPceLayout,
+                    observed,
+                    completeProgramFrameOnly = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
+                )
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null

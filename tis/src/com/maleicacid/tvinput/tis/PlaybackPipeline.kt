@@ -3273,10 +3273,18 @@ class PlaybackPipeline(
             }
         }
 
-        private fun inBandAacFormat(bytes: ByteArray): MediaFormat? {
+        private fun inBandAacFormat(
+            bytes: ByteArray,
+            observed: AacFramePresentationDto,
+        ): MediaFormat? {
             val facts = stream.codecFacts
             val inBandFacts = if (facts.audioConfigHex == null) facts else facts.copy(audioConfigHex = null)
-            return CodecFormatPolicy.adtsAudioFormat(bytes, inBandFacts, stream.codec)
+            return CodecFormatPolicy.adtsAudioFormat(
+                bytes,
+                inBandFacts,
+                stream.codec,
+                observed = observed,
+            )
         }
 
         // 未判定入力では再生成せず、設定済みASCとの構成不一致が確定した場合だけ作り直す。
@@ -3318,17 +3326,13 @@ class PlaybackPipeline(
             if (audioDecoder !== this) return false
             val facts = stream.codecFacts
             val configured = configuredAacAsc.takeIf { facts.audioConfigHex == null }
-            if (observed.hasProgramConfig && observed.elementOrder == null) {
-                verifiedAacInputFormat = null
-                return false
-            }
             if (!observed.hasProgramConfig) {
                 discardIncompatibleVerifiedAacFormat(observed)
                 if (configured == null) return false
             }
             val format =
                 try {
-                    inBandAacFormat(frame)
+                    inBandAacFormat(frame, observed)
                 } catch (_: UnsupportedCodecFormat) {
                     if (observed.hasProgramConfig) verifiedAacInputFormat = null
                     return false

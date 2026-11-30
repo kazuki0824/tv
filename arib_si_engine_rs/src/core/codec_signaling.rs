@@ -223,7 +223,9 @@ fn parse_asc_header(bytes: &[u8]) -> Option<AudioSpecificConfigHeader> {
         .core_audio_object_type
         .unwrap_or(header.audio_object_type);
     header.channel_count = if core_type == 2 && header.channel_configuration == 0 {
-        read_asc_program_config(&mut bits, &header).map(|config| config.channel_count)
+        read_asc_program_config(&mut bits, &header)
+            .filter(|config| config.element_heights.is_some())
+            .map(|config| config.channel_count)
     } else if matches!(core_type, 2 | 5 | 29) {
         channel_count_for_configuration(header.channel_configuration)
     } else {
@@ -450,19 +452,13 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
-        if complete_program_frame_only {
-            if header.length != bytes.len()
+        if complete_program_frame_only
+            && (header.length != bytes.len()
                 || header.raw_data_blocks != 0
                 || header.configuration.channel_configuration != 0
-                || !header.starts_with_program_config(bytes)
-            {
-                return AacConfigurationProbe::Pending;
-            }
-            if aac_elements::parse_frame_with_header(bytes, &header).is_none() {
-                return AacConfigurationProbe::Invalid {
-                    reason: "PCEとADTSの音声要素を照合できません",
-                };
-            }
+                || !header.starts_with_program_config(bytes))
+        {
+            return AacConfigurationProbe::Pending;
         }
         let header_size = header.payload;
         let object_type = header.configuration.profile as u8 + 1;
@@ -600,6 +596,44 @@ pub fn probe_adts_configuration_with_observed_layout(
                     reason: "PCEのprofileまたは周波数がADTSと不一致です",
                 };
             }
+            if pce.element_heights.is_none() {
+                if complete_program_frame_only {
+                    return AacConfigurationProbe::Invalid {
+                        reason: "PCEの高さ拡張が不正です",
+                    };
+                }
+                cursor = frame_end;
+                continue;
+            }
+            let already_verified = observation.is_some_and(|(configuration, order)| {
+                cursor == 0
+                    && frame_end == bytes.len()
+                    && configuration == header.configuration
+                    && pce.arib_element_order == Some(unpack_element_order(order))
+            });
+            let checked = if already_verified {
+                Some(true)
+            } else {
+                bytes
+                    .get(cursor..frame_end)
+                    .and_then(|frame| aac_elements::parse_lc_frame_with_header(frame, &header))
+                    .map(|parsed| {
+                        parsed.program_config_matches
+                            && (!complete_program_frame_only
+                                || header.configuration.mpeg_id == 0
+                                || parsed.supported_arib_layout)
+                    })
+            };
+            if complete_program_frame_only && checked != Some(true) {
+                return AacConfigurationProbe::Invalid {
+                    reason: "PCEとADTSの音声要素を照合できません",
+                };
+            }
+            // 構成待ちでは、完全な音声要素と矛盾するPCEを飛ばして次の入力を確認する。
+            if checked == Some(false) {
+                cursor = frame_end;
+                continue;
+            }
             let mut config = prefix.to_vec();
             let mut output_bit = 16usize;
             for source_bit in pce.fields_start..pce.fields_end {
@@ -719,7 +753,10 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
     let header = aac_elements::adts_frame_header(frame)?;
-    let parsed = aac_elements::parse_frame_with_header(frame, &header)?;
+    let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
+    if !parsed.supported_arib_layout || !parsed.program_config_matches {
+        return None;
+    }
     matches_aac_layout(
         header.configuration.sampling_frequency_index as u8,
         header.configuration.channel_configuration as u8,
@@ -1065,6 +1102,23 @@ mod tests {
             recover(&conflicting),
             AacConfigurationProbe::Invalid { .. }
         ));
+        let mut invalid_height = verified_program;
+        invalid_height[16] ^= 1;
+        for invalid in [conflicting, invalid_height] {
+            assert!(matches!(
+                recover(&invalid),
+                AacConfigurationProbe::Invalid { .. }
+            ));
+            assert!(matches!(
+                probe_adts_configuration(&invalid, None, false),
+                AacConfigurationProbe::Pending
+            ));
+            assert!(matches!(
+                probe_adts_configuration(&[invalid, verified_program].concat(), None, false),
+                AacConfigurationProbe::Ready { configuration }
+                    if configuration.audio_specific_config_hex == "118004c40400200003ac1043"
+            ));
+        }
         let mut reserved_frequency = DUAL_MONO_ADTS.to_vec();
         reserved_frequency[2] |= 0x3c;
         let mut missing_pce = DUAL_MONO_ADTS.to_vec();
@@ -1136,6 +1190,25 @@ mod tests {
             &top_rear_with_padding
         ));
         assert!(!same_aac_decoder_configuration(&rear, &top_rear));
+        let no_pce_adts = [
+            0xff, 0xf9, 0x4c, 0, 2, 0x5f, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 0, 0x0c, 0x80, 0, 0x70,
+        ];
+        for (asc, expected) in [
+            (rear.as_slice(), "118004c40400200000"),
+            (top_rear.as_slice(), "118004c40400200003ac1043"),
+        ] {
+            assert!(matches!(
+                probe_adts_configuration(&no_pce_adts, Some(asc), false),
+                AacConfigurationProbe::Ready { configuration }
+                    if configuration.channel_count == 3 && configuration.audio_specific_config_hex == expected
+            ));
+        }
+        let mut corrupt_top_rear = top_rear.clone();
+        *corrupt_top_rear.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            probe_adts_configuration(&no_pce_adts, Some(&corrupt_top_rear), false),
+            AacConfigurationProbe::Invalid { .. }
+        ));
         let mut rear_with_text = rear;
         rear_with_text[8] = 1;
         assert!(same_aac_decoder_configuration(
