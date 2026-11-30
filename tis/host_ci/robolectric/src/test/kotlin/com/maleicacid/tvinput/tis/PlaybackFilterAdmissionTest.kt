@@ -2160,7 +2160,7 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
     fun pmtAacCommentDoesNotRestartPlaybackButLayoutChangesDo() {
         Fixture().use { fixture ->
@@ -2208,6 +2208,7 @@ class PlaybackFilterAdmissionTest {
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
         verifyUnsignaledAacProgramChangeRequiresMatchingElements()
+        verifyAacChangeFromFixedHeaderOrMpeg4Program()
         verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
 
@@ -2377,6 +2378,7 @@ class PlaybackFilterAdmissionTest {
     private fun verifyUnsignaledAacProgramChangeRequiresMatchingElements() {
         val ordinary = aacBytes("fff94c00033ffca0988080040000206400019000000c800070")
         val conflicting = aacBytes("fff94c00039ffca0988080040003ac1043226400019000000c800070")
+        val invalidHeight = aacBytes("fff94c00039ffca0988080040003ac1042206400019000000c800070")
         val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
         val steady = aacBytes("fff94c00025ffc206400019000000c800070")
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
@@ -2384,25 +2386,87 @@ class PlaybackFilterAdmissionTest {
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
             assertTrue(started.startedAudio)
+            for (frame in listOf(conflicting, invalidHeight)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
             fixture.feedAac(ordinary)
             fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
-            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
-            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
-            for (frame in listOf(ordinary, conflicting)) {
+            val initialFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val initialTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            for (frame in listOf(ordinary, conflicting, invalidHeight)) {
                 fixture.feedAac(frame)
                 repeat(3) { fixture.feedAac(steady) }
                 assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
-                assertEquals(0, Shadow.extract<NativeFilter>(filter).closes)
-                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+                assertEquals(0, Shadow.extract<NativeFilter>(initialFilter).closes)
+                assertTrue(initialTrack === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
                 assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
             }
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(invalidHeight)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            verifyAacRouteRestart(fixture, started.generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > started.generation)
+            fixture.feedAac(conflicting)
+            assertNull(fixture.configuredAacAsc())
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
             fixture.feedAac(raised)
             val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
-            assertTrue(restarted > started.generation)
+            assertTrue(restarted > routed)
             assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
             repeat(3) { fixture.feedAac(steady) }
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyAacChangeFromFixedHeaderOrMpeg4Program() {
+        val stereo = "fff84c8002000433b42064000190000e"
+        val ordinary = "fff94c00033ffca0988080040000206400019000000c800070"
+        val raisedMpeg4 = "fff14c00039ffca0988080040003ac1043206400019000000c800070"
+        val steadyMpeg4 = "fff14c00025ffc206400019000000c800070"
+        verifyAacConfigurationChange(
+            stereo,
+            "fff84c40028004c5d4a098800000000001182007",
+            "fff84c400180040001182007",
+            "1188",
+        )
+        verifyAacConfigurationChange(ordinary, "fff94c8002bffca09880000400002064000190000e", stereo, "1190")
+        verifyAacConfigurationChange(
+            ordinary,
+            "fff84d40044004428da09900800804220000c800010320000c800011320000c80007",
+            "fff84d40034004340800c800010320000c800011320000c80007",
+            "11a8",
+        )
+        verifyAacConfigurationChange(ordinary.replaceFirst("fff9", "fff1"), raisedMpeg4, steadyMpeg4, "118004c40400200003ac1043")
+    }
+
+    private fun verifyAacConfigurationChange(
+        initial: String,
+        changed: String,
+        steady: String,
+        asc: String,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(aacBytes(initial))
+            assertNotNull(fixture.configuredAacAsc())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            fixture.feedAac(aacBytes(changed))
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            repeat(3) { fixture.feedAac(aacBytes(steady)) }
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
 
