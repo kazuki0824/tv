@@ -1,7 +1,6 @@
 use maleicacid_arib_si_engine_core::codec_probe_dto::{
     AacAdtsConfigurationDto, AacConfigurationProbeDto, AacFramePresentationDto, AacFrontPairDto,
-    AdtsConfigurationDto,
-    AacProbeStatusDto,
+    AacProbeStatusDto, AdtsConfigurationDto,
 };
 use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
     BroadcastSystemDto, BulkSnapshotDto, CaDescriptorScopeDto, CaMetadataSourceDto,

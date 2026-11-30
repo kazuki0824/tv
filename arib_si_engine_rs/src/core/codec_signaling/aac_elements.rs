@@ -74,10 +74,7 @@ pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
     parse_frame_with_header(frame, &read_adts_header(frame)?)
 }
 
-pub(super) fn parse_frame_with_header(
-    frame: &[u8],
-    header: &AdtsHeader,
-) -> Option<ParsedAacFrame> {
+pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
     if header.configuration.mpeg_id != 1

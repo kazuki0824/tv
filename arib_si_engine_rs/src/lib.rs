@@ -1057,9 +1057,10 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     element_order: jint,
     asc: JByteArray<'_>,
 ) -> jint {
-    let (Ok(frequency), Ok(channels)) =
-        (u8::try_from(frequency_index), u8::try_from(channel_configuration))
-    else {
+    let (Ok(frequency), Ok(channels)) = (
+        u8::try_from(frequency_index),
+        u8::try_from(channel_configuration),
+    ) else {
         return -1;
     };
     if frequency >= 13 || channels > 7 {
@@ -1108,9 +1109,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     };
     let result = match (input, config) {
         (Ok(input), Ok(config)) => {
-            let observation =
-                AdtsConfigurationDto::from_fields(mpeg_id, profile, frequency_index, channel_configuration)
-                    .zip(u16::try_from(observed_element_order).ok());
+            let observation = AdtsConfigurationDto::from_fields(
+                mpeg_id,
+                profile,
+                frequency_index,
+                channel_configuration,
+            )
+            .zip(u16::try_from(observed_element_order).ok());
             probe_adts_configuration_with_observed_layout(
                 &input,
                 config.as_deref(),
