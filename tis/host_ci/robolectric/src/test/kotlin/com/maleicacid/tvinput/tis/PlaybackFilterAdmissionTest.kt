@@ -3722,7 +3722,12 @@ class PlaybackFilterAdmissionTest {
             assertTrue(first.block === nativeCodec.lastInputBlock)
 
             fixture.applyAacPcmFormat(48_000, channels = channels, channelMask = channelMask)
-            verifyAacDecodedOutput(fixture, codec, start.generation, withoutPce.size, pcmFrameSize = channels * 2)
+            val sync = ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync")
+            val queuedAudioSizes = Shadow.extract<PlaybackStartupCleanupTest.NativeMediaSync>(sync).queuedAudioSizes
+            val queuedBefore = queuedAudioSizes.size
+            val pcmFrameSize = channels * Short.SIZE_BYTES
+            verifyAacDecodedOutput(fixture, codec, start.generation, withoutPce.size, pcmFrameSize)
+            assertEquals(listOf(pcmFrameSize * 4), queuedAudioSizes.drop(queuedBefore))
             drainRouteAudioNotifications(session)
             assertFalse(fixture.selectAudio(session, sub))
             assertTrue(fixture.selectAudio(session, physical))

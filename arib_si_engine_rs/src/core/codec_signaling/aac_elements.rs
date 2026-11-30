@@ -2,7 +2,7 @@
 use super::{aac_tables::*, parse_program_config, AudioConfigBits};
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum AacPresentation {
+pub(super) enum AacPresentation {
     DualMono,
     Other,
 }

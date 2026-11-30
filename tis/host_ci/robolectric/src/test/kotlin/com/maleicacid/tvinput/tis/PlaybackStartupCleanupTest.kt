@@ -172,6 +172,7 @@ class PlaybackStartupCleanupTest {
     @Implements(MediaSync::class)
     class NativeMediaSync {
         val events = mutableListOf<String>()
+        val queuedAudioSizes = mutableListOf<Int>()
         var rejectCleanup = false
         var connected = false
         var mediaTimestamp: MediaTimestamp? = null
@@ -214,7 +215,9 @@ class PlaybackStartupCleanupTest {
             buffer: java.nio.ByteBuffer,
             bufferId: Int,
             presentationTimeUs: Long,
-        ) = Unit
+        ) {
+            queuedAudioSizes += buffer.remaining()
+        }
 
         @Implementation
         fun flush() = Unit
