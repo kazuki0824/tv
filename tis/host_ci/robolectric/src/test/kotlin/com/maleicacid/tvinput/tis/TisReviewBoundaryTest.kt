@@ -441,16 +441,10 @@ class TisReviewBoundaryTest {
                     streams = listOf(first, second),
                 )
         val source =
-            AvPlaybackSignature(
-                key,
-                service.pcrPid,
-                first.elementaryPid,
-                first.streamType,
-                null,
-                null,
-                true,
-                false,
-                videoConfiguration = DecoderConfigurationIdentity.from(first),
+            PlaybackStartRequest(
+                TunerController.AvStreamSelection(key, service.pcrPid, first, null),
+                requiresCas = false,
+                casLinkageReady = false,
             )
         val exact = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1440, 1080)
         set(session, "playbackState", PlaybackStartState.Started(source, 7L))
@@ -499,10 +493,17 @@ class TisReviewBoundaryTest {
         check(policy.copy(requiresCas = false).livePlaybackEligible(false))
     }
 
-    @Test fun casUnavailableAllowsSameSignatureToRestartAfterRapidRecovery() {
+    @Test fun casUnavailableAllowsSameInputToRestartAfterRapidRecovery() {
         val session = session()
-        val signature = AvPlaybackSignature(ServiceKey(4, 1, 1), null, TsPid(0x101), 0x1b, null, null, false, true)
-        val started = PlaybackStartState.Started(signature, 7L)
+        val selection =
+            TunerController.AvStreamSelection(
+                ServiceKey(4, 1, 1),
+                null,
+                AribElementaryStream(TsPid(0x101), 0x1b, null, null, null),
+                null,
+            )
+        val request = PlaybackStartRequest(selection, requiresCas = true, casLinkageReady = true)
+        val started = PlaybackStartState.Started(request, 7L)
         set(session, "playbackState", started)
         val unavailable =
             PlaybackPipeline.PlaybackUnavailable(
@@ -522,7 +523,7 @@ class TisReviewBoundaryTest {
         method.invoke(session, unavailable)
         val stopped = field.get(session) as PlaybackStartState
         check(stopped == PlaybackStartState.Stopped)
-        check(PlaybackStartTransitions.shouldAttempt(stopped, signature))
+        check(PlaybackStartTransitions.shouldAttempt(stopped, selection, requiresCas = true, casLinkageReady = true))
     }
 
     @Test fun setupRejectsAmbiguousFrameworkInputRegistration() {

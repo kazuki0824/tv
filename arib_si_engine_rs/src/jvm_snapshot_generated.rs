@@ -269,14 +269,27 @@ pub(super) fn aac_frame_to_java<'local>(
         aac_probe_status_variant(&value.status),
     )?;
     let reason = optional_string_object(env, value.reason.as_deref())?;
-    let configuration = boxed_int(env, value.configuration)?;
+    let configuration = match value.configuration {
+        Some(configuration) => new_generated(
+            env,
+            "AdtsConfigurationDto",
+            "(IIII)V",
+            &[
+                JValue::Int(configuration.mpeg_id),
+                JValue::Int(configuration.profile),
+                JValue::Int(configuration.sampling_frequency_index),
+                JValue::Int(configuration.channel_configuration),
+            ],
+        )?,
+        None => JObject::null(),
+    };
     let fact = boxed_bool(env, value.dual_mono)?;
     let pair = aac_front_pair_to_java(env, value.front_pair)?;
     let element_order = boxed_int(env, value.element_order)?;
     let result = new_generated(
         env,
         "AacFramePresentationDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZ)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZ)V",
         &[
             JValue::Object(&status),
             JValue::Object(&reason),

@@ -1,5 +1,5 @@
 //! MPEG-2 AAC LCの構文要素を終端まで読む。伝送CRCの照合や係数・PCMの展開は行わない。
-use super::{aac_tables::*, parse_program_config, AudioConfigBits};
+use super::{aac_tables::*, parse_program_config, AdtsConfigurationDto, AudioConfigBits};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AacPresentation {
@@ -25,19 +25,36 @@ const FIXED_AUDIO_ELEMENT_ORDER: [&[u8]; 8] = [
     &[0, 1, 1, 1, 3],
 ];
 
-/// 完全フレームで確認できたMPEG ID、profile、周波数、チャンネル構成の同一性。
-pub(super) fn adts_frame_header(frame: &[u8]) -> Option<(usize, u16)> {
+pub(super) struct AdtsHeader {
+    pub(super) length: usize,
+    pub(super) payload: usize,
+    pub(super) raw_data_blocks: u8,
+    pub(super) configuration: AdtsConfigurationDto,
+}
+
+pub(super) fn read_adts_header(frame: &[u8]) -> Option<AdtsHeader> {
     let h = frame.get(..7)?;
-    let size = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
-    if h[0] != 255
-        || h[1] & 0xf6 != 0xf0
-        || size <= adts_payload_offset(h[1])
-        || (h[2] >> 2) & 15 >= 13
-    {
+    let length = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
+    let payload = adts_payload_offset(h[1]);
+    let frequency = (h[2] >> 2) & 15;
+    if h[0] != 255 || h[1] & 0xf6 != 0xf0 || length < payload || frequency >= 13 {
         return None;
     }
-    let key = (u16::from(h[1] & 8) << 8) | (u16::from(h[2] & 0xfd) << 2) | u16::from(h[3] >> 6);
-    Some((size, key))
+    Some(AdtsHeader {
+        length,
+        payload,
+        raw_data_blocks: h[6] & 3,
+        configuration: AdtsConfigurationDto {
+            mpeg_id: i32::from((h[1] >> 3) & 1),
+            profile: i32::from(h[2] >> 6),
+            sampling_frequency_index: i32::from(frequency),
+            channel_configuration: i32::from(((h[2] & 1) << 2) | (h[3] >> 6)),
+        },
+    })
+}
+
+pub(super) fn adts_frame_header(frame: &[u8]) -> Option<AdtsHeader> {
+    read_adts_header(frame).filter(|header| header.length > header.payload)
 }
 
 pub(super) fn adts_payload_offset(sync_low: u8) -> usize {
@@ -54,22 +71,26 @@ fn adts_presentation(frame: &[u8]) -> Option<AacPresentation> {
 }
 
 pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
-    let h = frame.get(..7)?;
-    let frequency = (h[2] >> 2) & 15;
-    let configuration = ((h[2] & 1) << 2) | (h[3] >> 6);
-    let length = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
-    if h[0] != 255
-        || h[1] & 0xfe != 0xf8
-        || h[2] >> 6 != 1
+    parse_frame_with_header(frame, &read_adts_header(frame)?)
+}
+
+pub(super) fn parse_frame_with_header(
+    frame: &[u8],
+    header: &AdtsHeader,
+) -> Option<ParsedAacFrame> {
+    let frequency = header.configuration.sampling_frequency_index as u8;
+    let configuration = header.configuration.channel_configuration as u8;
+    if header.configuration.mpeg_id != 1
+        || header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
         || !(3..=8).contains(&frequency)
-        || length != frame.len()
-        || h[6] & 3 != 0
+        || header.length != frame.len()
+        || header.raw_data_blocks != 0
     {
         return None;
     }
     let mut bits = AudioConfigBits {
-        bytes: frame.get(adts_payload_offset(h[1])..)?,
+        bytes: frame.get(header.payload..)?,
         offset: 0,
     };
     let mut tags = [0u16; 4];

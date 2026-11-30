@@ -1570,15 +1570,8 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) as TunerController
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                session.javaClass
-                    .getDeclaredMethod(
-                        "playbackSignatureFor",
-                        AribService::class.java,
-                        TunerController.AvStreamSelection::class.java,
-                    ).apply { isAccessible = true }
-                    .invoke(session, service, selection) as AvPlaybackSignature
-            val before = PlaybackStartState.Started(signature, 7L)
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            val before = PlaybackStartState.Started(request, 7L)
             set(session, "playbackState", before)
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")

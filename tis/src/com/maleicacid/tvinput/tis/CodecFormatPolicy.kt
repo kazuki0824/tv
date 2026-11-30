@@ -4,6 +4,8 @@ import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import java.nio.ByteBuffer
 
@@ -93,6 +95,40 @@ internal object CodecFormatPolicy {
             else -> CodecProfileLevel.AACObjectLC
         }
 
+    fun sameVideoConfiguration(
+        previous: AribElementaryStream?,
+        next: AribElementaryStream?,
+    ): Boolean {
+        if (previous?.elementaryPid != next?.elementaryPid || previous?.streamType != next?.streamType) return false
+        return previous?.streamType != PlaybackPipeline.VideoCodecKind.AVC.streamType ||
+            previous.codecFacts.avc == next?.codecFacts?.avc
+    }
+
+    // 構成の照合は、Codecの設定と出力PCMに使う入力値を直接比較する。
+    @Suppress("MagicNumber", "ReturnCount")
+    fun sameAudioConfiguration(
+        previous: TunerController.AvStreamSelection,
+        next: TunerController.AvStreamSelection,
+    ): Boolean {
+        val first = previous.audio
+        val second = next.audio
+        if (first?.streamType != second?.streamType ||
+            PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(previous.audioChannelConfiguration) !=
+            PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(next.audioChannelConfiguration)
+        ) {
+            return false
+        }
+        if (first?.streamType != 0x0f || second == null) return true
+        val firstProfile = aacProfile(first.codecFacts.audioConfigHeader?.audioObjectType, first.codec)
+        val secondProfile = aacProfile(second.codecFacts.audioConfigHeader?.audioObjectType, second.codec)
+        if (firstProfile != secondProfile) return false
+        val firstAsc = first.codecFacts.audioConfigHex
+        val secondAsc = second.codecFacts.audioConfigHex
+        if (firstAsc.equals(secondAsc, ignoreCase = true)) return true
+        return firstAsc != null && secondAsc != null &&
+            NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
+    }
+
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
@@ -107,8 +143,7 @@ internal object CodecFormatPolicy {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
         val config =
             try {
-                com.maleicacid.tvinput.aribsi.NativeAribSiParser
-                    .probeAacConfiguration(bytes, facts.audioConfigHex, inferMissingPceLayout, observed)
+                NativeAribSiParser.probeAacConfiguration(bytes, facts.audioConfigHex, inferMissingPceLayout, observed)
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null

@@ -327,16 +327,9 @@ class MaleicacidLiveSession(
         tunerController.setSurface(surface)
         tracePlaybackGate(if (surface == null) "SURFACE_DETACHED" else "SURFACE_ATTACHED")
         // 現在の再生世代にboundされた選択を優先し、SI一時未取得で予約を失効させない。
-        val signature =
-            when (val state = playbackState) {
-                is PlaybackStartState.Starting -> state.signature
-                is PlaybackStartState.WaitingFirstOutput -> state.signature
-                is PlaybackStartState.Started -> state.signature
-                is PlaybackStartState.Failed -> state.signature
-                PlaybackStartState.Idle, PlaybackStartState.Stopped -> null
-            }
+        val selection = PlaybackStartTransitions.request(playbackState)?.selection
         val audioOnly =
-            signature?.takeIf { it.serviceKey == currentService }?.let { it.videoPid == null && it.audioPid != null }
+            selection?.takeIf { it.serviceKey == currentService }?.let { it.video == null && it.audio != null }
                 ?: PlaybackPolicy.isAudioOnlyService(latestService?.serviceType)
         if (audioOnly) {
             if (playbackState !is PlaybackStartState.Started && playbackRetryTask == null) {
@@ -759,18 +752,19 @@ class MaleicacidLiveSession(
             tracePlaybackGate("START_WAITING_SURFACE")
             return false
         }
-        val signature = playbackSignatureFor(service, selection)
-        if (signature == null) {
-            tracePlaybackGate("INVALID_PLAYBACK_SIGNATURE")
+        if (!hasPlaybackInput(service, selection)) {
+            tracePlaybackGate("INVALID_PLAYBACK_INPUT")
             return false
         }
         val stateBeforeAttempt = playbackState
-        if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, signature)) {
-            playbackState = PlaybackStartTransitions.withEquivalentSignature(stateBeforeAttempt, signature)
+        val requiresCas = servicePolicy.requiresCas
+        val protectedLinkage = requiresCas && casLinkageReady
+        if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, selection, requiresCas, protectedLinkage)) {
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
                 stateBeforeAttempt is PlaybackStartState.WaitingFirstOutput
             ) {
+                PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
                 PlaybackStartTransitions.pipelineGeneration(stateBeforeAttempt)?.let {
                     tunerController.refreshCaptionInputs(selection, it)
                 }
@@ -783,15 +777,16 @@ class MaleicacidLiveSession(
                 "requiresCas=${servicePolicy.requiresCas}",
         )
         cancelPlaybackRetry()
-        playbackState = PlaybackStartState.Starting(signature)
-        val result = tunerController.startPlayback(selection, servicePolicy.requiresCas, currentGeneration)
+        val request = PlaybackStartRequest(selection, requiresCas, protectedLinkage)
+        playbackState = PlaybackStartState.Starting(request)
+        val result = tunerController.startPlayback(request.selection, request.requiresCas, currentGeneration)
         val next =
             if (result == null) {
-                PlaybackStartState.Failed(signature, pipelineGeneration = null)
+                PlaybackStartState.Failed(request, pipelineGeneration = null)
             } else {
                 PlaybackStartTransitions.afterRestartResult(
                     playbackState,
-                    signature,
+                    request,
                     result.generation,
                     result.firstFramePending,
                     result.firstFramePending || (if (audioOnly) result.startedAudio else result.startedVideo),
@@ -808,40 +803,15 @@ class MaleicacidLiveSession(
         return started
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MaxLineLength", "ReturnCount")
-    private fun playbackSignatureFor(
+    private fun hasPlaybackInput(
         service: AribService,
         selection: TunerController.AvStreamSelection,
-    ): AvPlaybackSignature? {
-        val video = selection.video
-        if (PlaybackPolicy.isAudioOnlyService(service.serviceType) && selection.audio == null) return null
-        if (!PlaybackPolicy.isAudioOnlyService(service.serviceType) && video == null) return null
-        val audio = selection.audio
-        return AvPlaybackSignature(
-            serviceKey = service.serviceKey,
-            pcrPid = selection.pcrPid,
-            videoPid = video?.elementaryPid,
-            videoStreamType = video?.streamType,
-            audioPid = audio?.elementaryPid,
-            audioStreamType = audio?.streamType,
-            videoConfiguration = video?.let { DecoderConfigurationIdentity.from(it) },
-            audioConfiguration =
-                audio?.let {
-                    DecoderConfigurationIdentity.from(
-                        it,
-                        selection.audioChannelConfiguration,
-                    )
-                },
-            subtitlePid = selection.subtitle?.elementaryPid,
-            subtitleDataComponentId = selection.subtitle?.dataComponentId,
-            superimposePid = selection.superimpose?.elementaryPid,
-            superimposeDataComponentId = selection.superimpose?.dataComponentId,
-            clear = !currentServicePolicy().requiresCas,
-            keyTokenAvailable = currentServicePolicy().requiresCas && currentCasLinkageReady(),
-        )
-    }
+    ): Boolean =
+        if (PlaybackPolicy.isAudioOnlyService(service.serviceType)) {
+            selection.audio != null
+        } else {
+            selection.video != null
+        }
 
     override fun onAppPrivateCommand(
         action: String,
@@ -953,19 +923,24 @@ class MaleicacidLiveSession(
                         audioChannelConfiguration = currentAudioComponent?.channelConfiguration,
                         audioDualMono = currentAudioComponent?.dualMono,
                     )
-                val signature =
-                    playbackSignatureFor(service, selection) ?: run {
-                        preferredAudioTrackId = previousAudioTrackId
-                        audioFallbackDisabled = previousAudioFallbackDisabled
-                        dualMonoPresentation = previousDualMonoPresentation
-                        return false
-                    }
-                val switched = tunerController.switchAudioTrack(selection, requirePresentation = requested.audioPresentation != null)
+                if (!hasPlaybackInput(service, selection)) {
+                    preferredAudioTrackId = previousAudioTrackId
+                    audioFallbackDisabled = previousAudioFallbackDisabled
+                    dualMonoPresentation = previousDualMonoPresentation
+                    return false
+                }
+                val requiresCas = currentServicePolicy().requiresCas
+                val request = PlaybackStartRequest(selection, requiresCas, requiresCas && currentCasLinkageReady())
+                val switched =
+                    tunerController.switchAudioTrack(
+                        request.selection,
+                        requirePresentation = requested.audioPresentation != null,
+                    )
                 if (switched != null && switched.generation >= 0L) {
                     val next =
                         PlaybackStartTransitions.afterRestartResult(
                             playbackState,
-                            signature,
+                            request,
                             switched.generation,
                             switched.firstFramePending,
                             switched.switchedAudio,
@@ -975,7 +950,7 @@ class MaleicacidLiveSession(
                 if (switched?.switchedAudio == true) {
                     if (switched.generation < 0L) {
                         (playbackState as? PlaybackStartState.Started)?.let { current ->
-                            updatePlaybackStartState(current.copy(signature = signature))
+                            updatePlaybackStartState(current.copy(request = request))
                         }
                     }
                     updateTracks(service)
@@ -1086,13 +1061,10 @@ class MaleicacidLiveSession(
     private fun currentAudioOutput(
         service: AribService,
         audioComponents: Map<Int, AribComponentEntry>,
-    ): PlaybackPipeline.AudioPresentationOutput? {
-        val facts =
-            service.streams.filter(TunerSelectionPolicy::isSupportedAudioStream).associate { stream ->
-                stream.elementaryPid to stream.componentTag?.let(audioComponents::get)?.dualMono
-            }
-        return tunerController.audioPresentationOutput(service.serviceKey, facts)
-    }
+    ): PlaybackPipeline.AudioPresentationOutput? =
+        tunerController.audioPresentationOutput(service.serviceKey, service.streams) { componentTag ->
+            componentTag?.let(audioComponents::get)?.dualMono
+        }
 
     private fun displayTracksFor(
         service: AribService,
@@ -1264,7 +1236,7 @@ class MaleicacidLiveSession(
         } else {
             beginCaptionPresentationGeneration(
                 PlaybackStartTransitions.pipelineGeneration(next) ?: -1L,
-                hasVideo = PlaybackStartTransitions.signature(next)?.videoPid != null,
+                hasVideo = PlaybackStartTransitions.request(next)?.selection?.video != null,
             )
         }
         onCaptionPlaybackClockChanged()
@@ -1288,7 +1260,7 @@ class MaleicacidLiveSession(
     private fun handleFirstFrameAvailable(generation: Long) {
         val state = playbackState as? PlaybackStartState.WaitingFirstOutput ?: return
         if (state.pipelineGeneration != generation || !tunerController.isCurrentPlaybackGeneration(generation)) return
-        playbackState = PlaybackStartState.Started(state.signature, state.pipelineGeneration)
+        playbackState = PlaybackStartState.Started(state.request, state.pipelineGeneration)
         tracePlaybackGate("FIRST_FRAME_AVAILABLE pipelineGeneration=$generation")
         onCaptionPlaybackClockChanged()
         when (val decision = contentAccessDecision()) {
@@ -1400,7 +1372,7 @@ class MaleicacidLiveSession(
             )
             return
         }
-        // ECM失敗でpipelineが停止済みなら、直後の復旧通知が最新readyを観測しても同じ署名を再開できる。
+        // ECM失敗でpipelineが停止済みなら、直後の復旧通知が最新readyを観測しても同じ入力で再開できる。
         if (reason.reason == PlaybackPipeline.PlaybackUnavailableReason.CAS_NO_KEY ||
             reason.reason == PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED ||
             reason.reason == PlaybackPipeline.PlaybackUnavailableReason.SURFACE_NOT_SET
@@ -1417,11 +1389,11 @@ class MaleicacidLiveSession(
                 reason.reason == PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_VIDEO_STREAM ||
                 reason.reason == PlaybackPipeline.PlaybackUnavailableReason.VIDEO_FILTER_NOT_STARTED
         if (videoStartupFailed) {
-            val signature = PlaybackStartTransitions.signature(playbackState)
-            if (signature != null) {
+            val request = PlaybackStartTransitions.request(playbackState)
+            if (request != null) {
                 playbackState =
                     PlaybackStartState.Failed(
-                        signature,
+                        request,
                         PlaybackStartTransitions.pipelineGeneration(playbackState),
                     )
             }
@@ -1447,7 +1419,7 @@ class MaleicacidLiveSession(
         val failed = playbackState as? PlaybackStartState.Failed ?: return false
         // 映像Surfaceは失敗した再生世代に映像がある場合だけ再試行の前提とする。
         if (!isRecoverablePlaybackFailure(reason.reason) || releaseOnce.get() ||
-            frontendSignalUnavailable || (failed.signature.videoPid != null && surface?.isValid != true)
+            frontendSignalUnavailable || (failed.request.selection.video != null && surface?.isValid != true)
         ) {
             return false
         }
@@ -1461,8 +1433,9 @@ class MaleicacidLiveSession(
                         if (playbackRetryTask !== this) return@enqueueSessionAction
                         playbackRetryTask = null
                         val current = playbackState as? PlaybackStartState.Failed ?: return@enqueueSessionAction
+                        val waitsForSurface = current.request.selection.video != null && surface?.isValid != true
                         if (releaseOnce.get() || tuneGeneration != currentGeneration ||
-                            current != failed || (current.signature.videoPid != null && surface?.isValid != true) ||
+                            current != failed || waitsForSurface ||
                             frontendSignalUnavailable
                         ) {
                             return@enqueueSessionAction
@@ -1644,19 +1617,12 @@ class MaleicacidLiveSession(
         service: AribService,
         track: TunerController.TisTrack,
     ): PlaybackPipeline.VideoFormatInfo? {
-        val source = PlaybackStartTransitions.signature(playbackState)
+        val input = PlaybackStartTransitions.request(playbackState)?.selection
         val stream = service.streams.firstOrNull { it.elementaryPid == track.pid }
-        if (source == null || stream == null) return null
-        val currentVideo =
-            source.copy(
-                serviceKey = service.serviceKey,
-                videoPid = track.pid,
-                videoStreamType = track.streamType,
-                videoConfiguration = DecoderConfigurationIdentity.from(stream),
-            )
         return videoTrackFormat
             ?.takeIf {
-                source == currentVideo &&
+                input?.serviceKey == service.serviceKey && stream != null &&
+                    CodecFormatPolicy.sameVideoConfiguration(input.video, stream) &&
                     PlaybackStartTransitions.acceptsGeneration(playbackState, it.first) &&
                     it.second.streamType == track.streamType
             }?.second
@@ -1957,12 +1923,12 @@ class MaleicacidLiveSession(
             notifyUnavailable: (Int) -> Unit,
         ) {
             if (!PlaybackStartTransitions.acceptsGeneration(current, restart.originGeneration)) return
-            val signature = PlaybackStartTransitions.signature(current) ?: return
+            val request = PlaybackStartTransitions.request(current) ?: return
             val result = restart.result
             val next =
                 PlaybackStartTransitions.afterRestartResult(
                     current,
-                    signature,
+                    request,
                     result.generation,
                     result.firstFramePending,
                     result.startedVideo || result.startedAudio || result.firstFramePending,
