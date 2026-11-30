@@ -266,7 +266,7 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 
 字幕PESはprogram-synchronous経路として`TYPE_TS / SUBTYPE_PES`、字幕PID、ARIB利用設定の`streamId=0xBD`（`private_stream_1`）で取得し、独立PES dataの`data_identifier=0x80`を検証する。文字スーパーPESはasynchronous経路として同じAOSP PES filter APIを使うが、文字スーパーPID、`streamId=0xBF`（`private_stream_2`）、`data_identifier=0x81`を別契約として検証する。captionとsuperimposeを同じparser/filter pathへ流用しない。これらはTISが選ぶARIB利用設定であり、Tuner HALのPES capability・受理値域・wildcard契約は `../TUNER_HAL_DESIGN_JA.md` を正とし、本書では再掲しない。
 
-同一PIDでもPMTの字幕種別・入力構成が変わった場合は、新FilterのPESを処理する前に旧fact parser、言語、文字スーパーのtimingを失効させる。AV再開始条件が変わらない場合は、既存の再生ownerで構成が変わったPES Filterだけを交換し、同一のAV再生世代を維持する。言語は新しい入力構成の管理PESから取得して公開する。同一構成の再開ではparserと言語を維持し、入力不連続には既存のリセットを適用する。
+同一PIDでもPMTの字幕種別・入力構成が変わった場合は、新FilterのPESを処理する前に旧fact parser、言語、文字スーパーのtimingを失効させる。AV再開始条件が変わらない場合は、既存の再生ownerで構成が変わったPES Filterだけを交換し、同一のAV再生世代を維持する。交換の開始成功時に、同じownerで再開用の選択情報も更新する。失敗時はその選択情報を維持し、次のSI再評価で交換を再試行する。言語は新しい入力構成の管理PESから取得して公開する。同一構成の再開ではparserと言語を維持し、入力不連続には既存のリセットを適用する。
 
 `arib_si_engine_rs` の自前ARIB文字列decoderはサービス名・番組名・番組説明など字幕以外のSI/EPG文字列に限定し、字幕/文字スーパーPES本文を渡さない。libaribcaptionはC APIのみを使用し、独自C/C++薄層は書かない。Kotlinから直接C APIを呼ばず、TIS Kotlin → Rust JNI boundary → 安全なRustラッパー → libaribcaption C APIの順に接続する。BML / data broadcast実行環境、双方向データ放送UI、データ放送UIは恒久対象外である。
 
@@ -947,7 +947,7 @@ Program cleanupの完了通知は準備済み同期経路とworker完了経路�
 
 ### 音声PIDのみの切替
 
-音声再選択は同一実効構成かつ有効な音声Filterを保持している場合だけ副作用なしとする。同じservice/PCR/video、同じaudio codec facts・channel configuration・dual-monoでPIDだけ異なる場合は音声Filterだけを交替し、Decoder・AudioTrack・MediaSyncと映像generationを維持する。旧Filterの遅延入力はidentityで拒否する。音声入力交替では新Filterの開始成功後にactiveSelectionを確定する。失敗時は未解放義務を既存ResourceCleanupへ保持し映像を継続して音声失敗を返す。Sessionは旧選択を維持し、同じtrackの再選択もPipelineへ渡す。実Filter不在なら既存cleanupを再試行し、完了後にFilterを一度だけ再取得する。codec/構成変更または実出力PCM形式変更では既存の全generation再生成を使用し、既存MediaSyncへ別AudioTrackを再設定しない。
+音声再選択は同一実効構成かつ有効な音声Filterを保持している場合だけ副作用なしとする。同じservice/PCR/video、同じaudio codec facts・channel configuration・dual-monoでPIDだけ異なる場合は音声Filterだけを交替し、Decoder・AudioTrack・MediaSyncと映像generationを維持する。旧Filterの遅延入力はidentityで拒否する。音声入力交替では新Filterの開始成功後にactiveSelectionの音声を確定し、字幕と文字スーパーは稼働中の選択を維持する。失敗時は未解放義務を既存ResourceCleanupへ保持し映像を継続して音声失敗を返す。Sessionは旧選択を維持し、同じtrackの再選択もPipelineへ渡す。実Filter不在なら既存cleanupを再試行し、完了後にFilterを一度だけ再取得する。codec/構成変更または実出力PCM形式変更では既存の全generation再生成を使用し、既存MediaSyncへ別AudioTrackを再設定しない。
 
 
 ### 再生診断と最終表示の観測境界

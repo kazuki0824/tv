@@ -342,7 +342,7 @@ pub struct DescriptorDiagnosticV1 {
 
 ### canonical JSON
 
-canonical JSON は Rust `serde_json` で生成し、struct フィールド順序と`BTreeMap`により出力順序を固定する。これは保存bytesの決定性、32 KiB上限制御、回帰試験データとのbyte比較のために必要である。provider-data単体の同一内容判定には、TISがTvProvider更新抑止用に計算する行全体のpublish fingerprintが既にprovider-data bytesを含むため、別のSHA-256値を生成・返却・保存しない。provider-dataの暗号学的署名、MAC、真正性、送信者認証、改ざん防止も要件としない。
+canonical JSON は Rust `serde_json` で生成し、struct フィールド順序と`BTreeMap`により出力順序を固定する。これは保存bytesの決定性、32 KiB上限制御、回帰試験データとのbyte比較のために必要である。TvProviderへの書込み抑止はTISが最終保存値を既存行と比較して判定し、provider-dataはbytesで比較する。Rustでは同一内容判定用のSHA-256値を生成・返却・保存しない。provider-dataの暗号学的署名、MAC、真正性、送信者認証、改ざん防止も要件としない。
 
 ### Runtime identity / collection generation の枯渇契約
 
@@ -407,11 +407,11 @@ build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersio
 
 `rawBytes` は任意バイナリではなく、既存 TvProvider に保存済みの JSON v1 UTF-8 バイト列を指す。JNI 呼び出し元は provider-data を `String` 化して渡してはならず、保存済み BLOB バイト列をそのまま渡す。互換上 TvProvider が文字列として返す場合も、呼び出し元は UTF-8 バイト列へ戻すだけに限定し、provider-data JSON を Kotlin 側で解釈・再構築しない。
 
-Rust は `rawBytes` が invalid UTF-8 または malformed JSON の場合、通常実行経路では panic せず、key 抽出失敗またはchannel decode失敗へ落とす。provider-data bytesだけのdigest APIは設けない。同一公開内容の抑止判定はTISの行全体publish fingerprintを正とし、Rust builderの責務へ重複させない。
+Rust は `rawBytes` が invalid UTF-8 または malformed JSON の場合、通常実行経路では panic せず、key 抽出失敗またはchannel decode失敗へ落とす。provider-data bytesだけのdigest APIは設けない。TvProviderへの書込み抑止の正本は [TIS設計](../tis/DESIGN_JA.md) とし、Rust builderの責務はcanonical bytesの生成までとする。
 
 ### current-program 診断情報
 
-TvProvider row idやprocess内のquery結果に依存する現在番組選択の診断情報は、`ProgramProviderDataV1`へ保存せず、provider-data identity、canonical bytes、publish fingerprintの入力にしない。TISの状態保持方針は`../tis/DESIGN_JA.md`の「未使用の診断状態と試験専用関数」を正とする。Rust provider-data schema と JNI に `diagnostics.currentProgram` および `appendCurrentProgramDiagnostics()` を設けない。
+TvProvider row idやprocess内のquery結果に依存する現在番組選択の診断情報は、`ProgramProviderDataV1`へ保存せず、provider-data identityとcanonical bytesの入力にも使わない。TISの状態保持方針は`../tis/DESIGN_JA.md`の「未使用の診断状態と試験専用関数」を正とする。Rust provider-data schema と JNI に `diagnostics.currentProgram` および `appendCurrentProgramDiagnostics()` を設けない。
 
 ### ChannelProviderDataV1
 

@@ -201,7 +201,7 @@ Programs.COLUMN_LONG_DESCRIPTION のUI補足:
 
 Programs.COLUMN_INTERNAL_PROVIDER_DATA:
   SI engine正本が生成したcanonical JSON v1 UTF-8 bytesを保存する。schema、nested key、canonical encode、正規化、安定キー抽出は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を唯一の正本とし、本書では再定義しない。
-  TvProvider標準列への投影結果、TISのcurrent product policy、runtime診断をprovider-data schemaへ逆流させない。publish fingerprintやprocess-local cache等の書込み抑止・runtime診断方式は `tis/DESIGN_JA.md` を正とする。
+  TvProvider標準列への投影結果、TISのcurrent product policy、runtime診断をprovider-data schemaへ逆流させない。最終保存値の比較による書込み抑止とruntime診断は `tis/DESIGN_JA.md` を正とする。
 
 Channels.COLUMN_TYPE:
   channel insert時の種別は、本書のdelivery system対応表に従う。部分受信の放送factも同表に従って適用する。

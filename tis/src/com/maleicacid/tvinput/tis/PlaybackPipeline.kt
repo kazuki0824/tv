@@ -846,7 +846,7 @@ class PlaybackPipeline(
                 resourceCleanup.requireComplete()
                 createAndStartAvFilter(tuner, audio, isAudio = true).getOrThrow()
                 // 開始成功した実入力と同時に選択を確定する。失敗時は同じ選択から再取得できる。
-                activeSelection = selection
+                activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
                 AudioSwitchResult(true, listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"))
             }.getOrElse { error ->
                 logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, "音声PID切替失敗: ${error.message}")
@@ -1104,6 +1104,11 @@ class PlaybackPipeline(
             onSubtitleContinuityLost(playbackGeneration, trackId)
             resourceCleanup.requireComplete()
             createAndStartCaptionPesFilter(tuner, stream, trackId, superimpose).getOrThrow()
+            // 後続の再生世代も、開始に成功した字幕入力から再開する。
+            activeSelection =
+                activeSelection?.let {
+                    if (superimpose) it.copy(superimpose = stream) else it.copy(subtitle = stream)
+                }
         }.onFailure { Log.w(LogTags.TIS, "字幕Filterの入力再開に失敗しました", it) }
     }
 

@@ -118,6 +118,7 @@ class PlaybackSurfaceWaitTest {
             val original =
                 executor.callControl(5_000L) {
                     set(pipeline, "activeTuner", tuner)
+                    set(pipeline, "activeSelection", selection)
                     set(pipeline, "playbackGeneration", before.pipelineGeneration)
                     val sourceId = TunerSelectionPolicy.subtitleSourceId(caption)
                     createFilter.invoke(pipeline, tuner, caption, sourceId, false) as Filter
@@ -138,9 +139,15 @@ class PlaybackSurfaceWaitTest {
             check(controller.tracksFor(listOf(caption)).single().language == "jpn")
             val newCaption = caption.copy(componentTag = 0x31)
             val newService = service.copy(streams = service.streams.map { if (it == caption) newCaption else it })
+            Shadow.extract<PlaybackFilterAdmissionTest.NativeTuner>(tuner).failNextOpenAt = "start"
+            check(start.invoke(session, newService) == true && originalNative.closes == 1)
+            check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+            check(ReflectionHelpers.getField<Any>(pipeline, "activeSelection") == selection)
             check(start.invoke(session, newService) == true && originalNative.closes == 1)
             val replacement = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
             check(replacement !== original)
+            val restartSelection = ReflectionHelpers.getField<Any>(pipeline, "activeSelection")
+            check(restartSelection == selection.copy(subtitle = newCaption))
             check(controller.tracksFor(listOf(caption, newCaption)).isEmpty())
             languages[caption.elementaryPid] = listOf(japanese.copy(iso639LanguageCode = "eng"))
             val newTrack = controller.tracksFor(listOf(newCaption)).single()
