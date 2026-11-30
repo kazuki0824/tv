@@ -319,21 +319,7 @@ class RealTsHalSiIntegrationTest {
                 val cancelled = phase == "cancel"
                 val before = provider.updatedIds.size
                 lateCallback = runSetupCandidate(context, sections, expected, cancelled, lateCallback)
-                val rows = linkedMapOf<Int, Long>()
-                provider.database.rawQuery(
-                    "SELECT _id,service_id,browsable,internal_provider_flag1,original_network_id,transport_stream_id " +
-                        "FROM channels WHERE input_id=?", arrayOf("real-ts-setup"),
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val sid = cursor.getInt(1)
-                        assertEquals(phase, null, rows.put(sid, cursor.getLong(0)))
-                        assertEquals(phase, if (sid == 1432) 0 else 1, cursor.getInt(2))
-                        assertEquals(phase, 0, cursor.getInt(3))
-                        assertEquals(phase, expected.getInt("original_network_id"), cursor.getInt(4))
-                        assertEquals(phase, expected.getInt("transport_stream_id"), cursor.getInt(5))
-                    }
-                }
-                assertEquals(phase, setOf(1048, 1049, 1432), rows.keys)
+                val rows = provider.registeredRows(expected, phase)
                 if (initialRows == null) initialRows = rows else assertEquals(phase, initialRows, rows)
                 if (cancelled) assertEquals(phase, before, provider.updatedIds.size)
             }
@@ -344,95 +330,120 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
-    // setupタスクと同じ寿命でengine/controllerを生成し、Providerだけを次回へ引き継ぐ。
-    @Suppress("LongMethod")
+    // setupタスクと同じ寿命でengine/controllerを生成し、途中取消しとfinallyの解放を同じ時系列で追う。
+    @Suppress("LongMethod", "NestedBlockDepth")
     private fun runSetupCandidate(
         context: Context,
         sections: List<Section>,
         expected: JSONObject,
         cancelAfterPat: Boolean,
         previousCallback: (() -> Unit)?,
-    ): () -> Unit = AribSiEngine(context).use { engine ->
-        val controller = ChannelScanController(context, "real-ts-setup", engine, ScanPurpose.SETUP_SCAN)
-        val tuner = ReflectionHelpers.getField<TunerController>(controller, "tunerController")
-        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
-        val worker = Executors.newSingleThreadExecutor()
-        val tuned = CountDownLatch(1)
-        TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { tuned.countDown() }
-        try {
-            val scan = worker.submit<ChannelScanController.ScanResult> {
-                controller.startInitialScan(listOf(TunerFrontendLeaseTransitionTest.terrestrial()))
-            }
-            check(tuned.await(5, TimeUnit.SECONDS))
-            // tuneと初期Filter開始は同じowner操作。後続controlでcommit完了を待つ。
-            tuner.currentGeneration()
-            val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
-            val patFilter = filters(tuner).getValue(TsPid(0)).single()
-            val pat = sections.first { it.pid == 0 }
-            previousCallback?.invoke()
-            awaitIdle(owner)
-            assertTrue(engine.pmtPidsForSectionFilters().isEmpty())
-            val late = {
-                sdk.filterCallbacks.getValue(patFilter).onFilterEvent(patFilter, arrayOf(sectionEvent(pat)))
-            }
+    ): () -> Unit =
+        AribSiEngine(context).use { engine ->
+            val controller = ChannelScanController(context, "real-ts-setup", engine, ScanPurpose.SETUP_SCAN)
+            val tuner = ReflectionHelpers.getField<TunerController>(controller, "tunerController")
+            val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+            val worker = Executors.newSingleThreadExecutor()
+            val tuned = CountDownLatch(1)
+            TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { tuned.countDown() }
+            try {
+                val scan =
+                    worker.submit<ChannelScanController.ScanResult> {
+                        controller.startInitialScan(listOf(TunerFrontendLeaseTransitionTest.terrestrial()))
+                    }
+                check(tuned.await(5, TimeUnit.SECONDS))
+                // tuneと初期Filter開始は同じowner操作。後続controlでcommit完了を待つ。
+                tuner.currentGeneration()
+                val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+                val patFilter = filters(tuner).getValue(TsPid(0)).single()
+                val pat = sections.first { it.pid == 0 }
+                previousCallback?.invoke()
+                awaitIdle(owner)
+                assertTrue(engine.pmtPidsForSectionFilters().isEmpty())
+                val late = {
+                    sdk.filterCallbacks.getValue(patFilter).onFilterEvent(patFilter, arrayOf(sectionEvent(pat)))
+                }
 
-            // Robolectricの停止時計を実経過時間で進め、製品のpoll/期限判定を動かす。
-            val origin = System.nanoTime()
-            var advancedMs = 0L
-            fun tick() {
-                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - origin)
-                ShadowSystemClock.advanceBy(Duration.ofMillis(elapsed - advancedMs))
-                advancedMs = elapsed
+                // Robolectricの停止時計を実経過時間で進め、製品のpoll/期限判定を動かす。
+                val origin = System.nanoTime()
+                var advancedMs = 0L
+
+                fun tick() {
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - origin)
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(elapsed - advancedMs))
+                    advancedMs = elapsed
+                }
+                for (section in sections) {
+                    tick()
+                    deliverIfOpen(tuner, owner, sdk, section)
+                    if (cancelAfterPat && section.pid == 0) {
+                        assertTrue(engine.pmtPidsForSectionFilters().isNotEmpty())
+                        controller.cancelScan()
+                        break
+                    }
+                }
+                while (!scan.isDone) {
+                    check(advancedMs < 20000) { "setup scanが終了しません" }
+                    Thread.sleep(20)
+                    tick()
+                }
+                verifySetupResult(scan.get(), cancelAfterPat, engine, expected, sdk)
+                late
+            } finally {
+                controller.cancelScan()
+                worker.shutdown()
+                try {
+                    check(worker.awaitTermination(5, TimeUnit.SECONDS))
+                } finally {
+                    controller.close()
+                }
+                assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
+                val released = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+                assertEquals(1, released.fullClosed)
+                assertEquals(1, released.trm.frontendReleases)
             }
-            for (section in sections) {
-                tick()
-                val filter = owner.submitControl {
+        }
+
+    private fun verifySetupResult(
+        result: ChannelScanController.ScanResult,
+        cancelAfterPat: Boolean,
+        engine: AribSiEngine,
+        expected: JSONObject,
+        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
+    ) {
+        val outcome =
+            if (cancelAfterPat) {
+                ChannelScanController.ScanTerminalOutcome.CANCELLED
+            } else {
+                ChannelScanController.ScanTerminalOutcome.COMPLETED
+            }
+        assertEquals(result.toString(), outcome, result.terminal.outcome)
+        assertEquals(result.toString(), if (cancelAfterPat) 0 else 1, result.successfulCandidates)
+        assertEquals(result.toString(), if (cancelAfterPat) 0 else 3, result.published)
+        if (!cancelAfterPat) verifyServices(engine, expected)
+        for (filter in sdk.filters) {
+            assertEquals(1, Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).closes)
+        }
+    }
+
+    private fun deliverIfOpen(
+        tuner: TunerController,
+        owner: ControllerSerialExecutor,
+        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
+        section: Section,
+    ) {
+        val filter =
+            owner
+                .submitControl {
                     filters(tuner)[TsPid(section.pid)].orEmpty().singleOrNull {
                         val config = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).configuration
                         val settings = (config as TsFilterConfiguration).settings as SectionSettingsWithSectionBits
                         settings.mask.isEmpty() || settings.filterBytes.single() == section.bytes.first()
                     }
                 }.get(5, TimeUnit.SECONDS)
-                if (filter != null) {
-                    deliver(sdk, filter, section)
-                    awaitIdle(owner)
-                }
-                if (cancelAfterPat && section.pid == 0) {
-                    assertTrue(engine.pmtPidsForSectionFilters().isNotEmpty())
-                    controller.cancelScan()
-                    break
-                }
-            }
-            while (!scan.isDone) {
-                check(advancedMs < 20000) { "setup scanが終了しません" }
-                Thread.sleep(20)
-                tick()
-            }
-            val result = scan.get()
-            val outcome =
-                if (cancelAfterPat) {
-                    ChannelScanController.ScanTerminalOutcome.CANCELLED
-                } else {
-                    ChannelScanController.ScanTerminalOutcome.COMPLETED
-                }
-            assertEquals(result.toString(), outcome, result.terminal.outcome)
-            assertEquals(result.toString(), if (cancelAfterPat) 0 else 1, result.successfulCandidates)
-            assertEquals(result.toString(), if (cancelAfterPat) 0 else 3, result.published)
-            if (!cancelAfterPat) verifyServices(engine, expected)
-            assertTrue(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
-            late
-        } finally {
-            controller.cancelScan()
-            worker.shutdown()
-            try {
-                check(worker.awaitTermination(5, TimeUnit.SECONDS))
-            } finally {
-                controller.close()
-            }
-            assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
-            val released = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
-            assertEquals(1, released.fullClosed)
-            assertEquals(1, released.trm.frontendReleases)
+        if (filter != null) {
+            deliver(sdk, filter, section)
+            awaitIdle(owner)
         }
     }
 

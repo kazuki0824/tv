@@ -13,7 +13,9 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.media.tv.TvContract
 import android.net.Uri
+import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -195,7 +197,11 @@ class TvProviderVisibilityTransactionTest {
         ): Cursor {
             val predicates = mutableListOf<String>()
             val args = mutableListOf<String>()
-            fun restrict(column: String, value: String?) {
+
+            fun restrict(
+                column: String,
+                value: String?,
+            ) {
                 if (value != null) {
                     predicates += column
                     args += value
@@ -208,9 +214,38 @@ class TvProviderVisibilityTransactionTest {
             restrict("start_time_utc_millis<=?", uri.getQueryParameter("end_time"))
             check(selection == null && selectionArgs == null)
             return database.query(
-                table(uri), projection, predicates.joinToString(" AND ").ifEmpty { null },
-                args.toTypedArray(), null, null, sortOrder,
+                table(uri),
+                projection,
+                predicates.joinToString(" AND ").ifEmpty { null },
+                args.toTypedArray(),
+                null,
+                null,
+                sortOrder,
             )
+        }
+
+        fun registeredRows(
+            expected: JSONObject,
+            phase: String,
+        ): Map<Int, Long> {
+            val rows = linkedMapOf<Int, Long>()
+            database
+                .rawQuery(
+                    "SELECT _id,service_id,browsable,internal_provider_flag1,original_network_id,transport_stream_id " +
+                        "FROM channels WHERE input_id=?",
+                    arrayOf("real-ts-setup"),
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val sid = cursor.getInt(1)
+                        assertEquals(phase, null, rows.put(sid, cursor.getLong(0)))
+                        assertEquals(phase, if (sid == 1432) 0 else 1, cursor.getInt(2))
+                        assertEquals(phase, 0, cursor.getInt(3))
+                        assertEquals(phase, expected.getInt("original_network_id"), cursor.getInt(4))
+                        assertEquals(phase, expected.getInt("transport_stream_id"), cursor.getInt(5))
+                    }
+                }
+            assertEquals(phase, setOf(1048, 1049, 1432), rows.keys)
+            return rows
         }
 
         override fun getType(uri: Uri): String = TvContract.Channels.CONTENT_ITEM_TYPE
