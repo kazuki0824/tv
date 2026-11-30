@@ -450,13 +450,19 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
-        if complete_program_frame_only
-            && (header.length != bytes.len()
+        if complete_program_frame_only {
+            if header.length != bytes.len()
                 || header.raw_data_blocks != 0
                 || header.configuration.channel_configuration != 0
-                || !header.starts_with_program_config(bytes))
-        {
-            return AacConfigurationProbe::Pending;
+                || !header.starts_with_program_config(bytes)
+            {
+                return AacConfigurationProbe::Pending;
+            }
+            if aac_elements::parse_frame_with_header(bytes, &header).is_none() {
+                return AacConfigurationProbe::Invalid {
+                    reason: "PCEとADTSの音声要素を照合できません",
+                };
+            }
         }
         let header_size = header.payload;
         let object_type = header.configuration.profile as u8 + 1;
@@ -1042,9 +1048,22 @@ mod tests {
         let recover = |frame: &[u8]| {
             probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
         };
+        let verified_program = [
+            0xff, 0xf9, 0x4c, 0, 3, 0x9f, 0xfc, 0xa0, 0x98, 0x80, 0x80, 4, 0, 3, 0xac, 0x10, 0x43,
+            0x20, 0x64, 0, 1, 0x90, 0, 0, 0x0c, 0x80, 0, 0x70,
+        ];
+        let AacConfigurationProbe::Ready { configuration } = recover(&verified_program) else {
+            panic!("宣言と音声要素が一致するPCEを回収できません");
+        };
+        assert_eq!(
+            configuration.audio_specific_config_hex,
+            "118004c40400200003ac1043"
+        );
+        let mut conflicting = verified_program;
+        conflicting[17] = 0x22;
         assert!(matches!(
-            recover(DUAL_MONO_ADTS),
-            AacConfigurationProbe::Ready { .. }
+            recover(&conflicting),
+            AacConfigurationProbe::Invalid { .. }
         ));
         let mut reserved_frequency = DUAL_MONO_ADTS.to_vec();
         reserved_frequency[2] |= 0x3c;
