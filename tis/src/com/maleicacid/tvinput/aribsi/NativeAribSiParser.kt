@@ -1,8 +1,10 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.util.Log
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.TsPid
 
 class NativeParserCleanupException(
@@ -353,6 +355,20 @@ class NativeAribSiParser : AutoCloseable {
             first: ByteArray,
             second: ByteArray,
         ): Boolean = nativeSameAacDecoderConfiguration(first, second)
+
+        @Suppress("MagicNumber")
+        internal fun sameSignaledAacDecoderConfiguration(
+            first: String,
+            second: String,
+        ): Boolean =
+            try {
+                sameAacDecoderConfiguration(codecConfigBytes(first, 255), codecConfigBytes(second, 255))
+            } catch (_: IllegalArgumentException) {
+                false
+            } catch (error: NativeSiException) {
+                Log.w(LogTags.ARIBSI, "PMTのAAC構成を照合できません reason=${error.reason}", error)
+                false
+            }
 
         @JvmStatic
         private external fun nativeMatchesInheritedAacConfiguration(

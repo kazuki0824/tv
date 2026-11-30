@@ -865,16 +865,17 @@ class PlaybackPipeline(
             return AudioSwitchResult(false, listOf("audio stream_type 未対応"))
         }
         val previous = activeSelection
+        val previousAudio = previous?.audio
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && previous.video == selection.video
         val sameAudioFormat =
-            previous?.audio?.streamType == audio.streamType &&
-                previous.audio.codecFacts == audio.codecFacts &&
-                PcmChannelMaskPolicy.multichannelMask(previous.audioChannelConfiguration) ==
-                PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
+            previous != null && previousAudio != null && previousAudio.streamType == audio.streamType &&
+                DecoderConfigurationIdentity
+                    .from(previousAudio, previous.audioChannelConfiguration)
+                    .matches(DecoderConfigurationIdentity.from(audio, selection.audioChannelConfiguration))
         val sameAudioGraph = sameVideoClock && sameAudioFormat && audioDecoder != null
-        val samePid = previous?.audio?.elementaryPid == audio.elementaryPid
+        val samePid = previousAudio?.elementaryPid == audio.elementaryPid
         if (sameAudioGraph && samePid && audioFilter != null) {
             val switchGeneration = playbackGeneration
             val applied =

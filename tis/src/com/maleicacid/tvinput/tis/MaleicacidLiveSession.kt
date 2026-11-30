@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Surface
 import android.view.View
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
+import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -736,7 +738,7 @@ class MaleicacidLiveSession(
                     tunerController.refreshCaptionInputs(selection, it)
                 }
             }
-            return stateBeforeAttempt is PlaybackStartState.Started && stateBeforeAttempt.signature == signature
+            return stateBeforeAttempt is PlaybackStartState.Started
         }
         tracePlaybackGate(
             "START_ATTEMPT videoPid=${selection.video?.elementaryPid} videoType=${selection.video?.streamType} " +
@@ -847,9 +849,11 @@ class MaleicacidLiveSession(
         trackId: String?,
     ): Boolean {
         val service = latestService ?: return false
-        val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
-        val output = currentAudioOutput(service)
-        val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
+        val currentEvent = currentProgramEvent(service.serviceKey)
+        val audioComponents = audioComponentsByTag(currentEvent)
+        val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
+        val output = currentAudioOutput(service, audioComponents)
+        val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
         val appliedAudioTrackId =
             tracks
                 .firstOrNull { track ->
@@ -906,8 +910,7 @@ class MaleicacidLiveSession(
                         defaultComponentGroupTags = defaultComponentGroupTags,
                         dualMonoPresentation = dualMonoPresentation,
                     )
-                val currentAudioComponent =
-                    currentAudioComponent(service.serviceKey, initialSelection.audio?.componentTag)
+                val currentAudioComponent = initialSelection.audio?.componentTag?.let(audioComponents::get)
                 val selection =
                     initialSelection.copy(
                         audioChannelConfiguration = currentAudioComponent?.channelConfiguration,
@@ -1011,34 +1014,28 @@ class MaleicacidLiveSession(
             .firstOrNull { component -> component.parseStatus == SiParseStatus.OK && component.componentTag == componentTag }
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MaxLineLength", "ReturnCount")
-    private fun currentVideoComponent(
-        serviceKey: ServiceKey,
-        componentTag: Int?,
-        nowMillis: Long = System.currentTimeMillis(),
-    ): com.maleicacid.tvinput.aribsi.AribComponentEntry? {
-        componentTag ?: return null
-        val currentEvent = currentProgramEvent(serviceKey, nowMillis) ?: return null
-        return currentEvent.descriptors.components.video
-            .firstOrNull { component -> component.parseStatus == SiParseStatus.OK && component.componentTag == componentTag }
-    }
+    private fun audioComponentsByTag(event: AribEvent?): Map<Int, AribComponentEntry> =
+        buildMap {
+            event?.descriptors?.components?.audio.orEmpty().forEach { component ->
+                val tag = component.componentTag
+                if (tag != null && component.parseStatus == SiParseStatus.OK && tag !in this) put(tag, component)
+            }
+        }
 
-    private fun currentDefaultComponentGroupTags(
-        serviceKey: ServiceKey,
-        nowMillis: Long = System.currentTimeMillis(),
-    ): Set<Int>? {
-        val currentEvent = currentProgramEvent(serviceKey, nowMillis) ?: return null
-        return currentEvent.descriptors.componentGroups
-            .asSequence()
-            .filter { it.componentGroupType == 0 }
-            .flatMap { it.groups.asSequence() }
-            .firstOrNull { it.componentGroupId == 0 }
+    private fun currentDefaultComponentGroupTags(serviceKey: ServiceKey): Set<Int>? =
+        defaultComponentGroupTags(currentProgramEvent(serviceKey))
+
+    private fun defaultComponentGroupTags(event: AribEvent?): Set<Int>? =
+        event
+            ?.descriptors
+            ?.componentGroups
+            ?.asSequence()
+            ?.filter { it.componentGroupType == 0 }
+            ?.flatMap { it.groups.asSequence() }
+            ?.firstOrNull { it.componentGroupId == 0 }
             ?.componentTags
             ?.toSet()
             ?.takeIf { it.isNotEmpty() }
-    }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
@@ -1049,34 +1046,40 @@ class MaleicacidLiveSession(
         notifyTrackSelected(TvTrackInfo.TYPE_AUDIO, id)
     }
 
-    private fun currentAudioOutput(service: AribService): PlaybackPipeline.AudioPresentationOutput? {
+    private fun currentAudioOutput(
+        service: AribService,
+        audioComponents: Map<Int, AribComponentEntry>,
+    ): PlaybackPipeline.AudioPresentationOutput? {
         val facts =
             service.streams.filter(TunerSelectionPolicy::isSupportedAudioStream).associate { stream ->
-                stream.elementaryPid to currentAudioComponent(service.serviceKey, stream.componentTag)?.dualMono
+                stream.elementaryPid to stream.componentTag?.let(audioComponents::get)?.dualMono
             }
         return tunerController.audioPresentationOutput(service.serviceKey, facts)
     }
 
     private fun displayTracksFor(
         service: AribService,
-        defaultComponentGroupTags: Set<Int>? = currentDefaultComponentGroupTags(service.serviceKey),
-        output: PlaybackPipeline.AudioPresentationOutput? = currentAudioOutput(service),
+        defaultComponentGroupTags: Set<Int>?,
+        output: PlaybackPipeline.AudioPresentationOutput?,
+        audioComponents: Map<Int, AribComponentEntry>,
     ): List<TunerController.TisTrack> =
         TunerSelectionPolicy.withDualMonoPresentations(
             tunerController.tracksFor(service.streams, defaultComponentGroupTags),
             { track -> output?.selectable == true && track.pid == output.pid },
-        ) { componentTag -> currentAudioComponent(service.serviceKey, componentTag) }
+        ) { componentTag -> componentTag?.let(audioComponents::get) }
 
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
     private fun updateTracks(service: AribService) {
-        val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
-        val output = currentAudioOutput(service)
-        val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
+        val currentEvent = currentProgramEvent(service.serviceKey)
+        val audioComponents = audioComponentsByTag(currentEvent)
+        val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
+        val output = currentAudioOutput(service, audioComponents)
+        val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
         val audioMetadataByTrackId =
             tracks
                 .filter { it.type == TvTrackInfo.TYPE_AUDIO }
                 .associate { track ->
-                    val component = currentAudioComponent(service.serviceKey, track.componentTag)
+                    val component = track.componentTag?.let(audioComponents::get)
                     val projected = AudioTrackMetadataPolicy.project(track.streamType, track.language, component)
                     val presentationLabel =
                         when (track.audioPresentation) {
@@ -1103,7 +1106,10 @@ class MaleicacidLiveSession(
             tracks
                 .filter { it.type == TvTrackInfo.TYPE_VIDEO }
                 .associate { track ->
-                    val component = currentVideoComponent(service.serviceKey, track.componentTag)
+                    val component =
+                        currentEvent?.descriptors?.components?.video?.firstOrNull {
+                            track.componentTag != null && it.componentTag == track.componentTag && it.parseStatus == SiParseStatus.OK
+                        }
                     val exact = exactVideoFormatForTrack(service, track)
                     track.id to VideoTrackMetadataPolicy.project(component, exact)
                 }
@@ -1145,7 +1151,7 @@ class MaleicacidLiveSession(
             }
         if (applied != null) preferredAudioTrackId = TunerSelectionPolicy.physicalAudioTrackId(applied)
         publishAudioSelection(applied?.id)
-        updateSuperimposeSelection(service)
+        updateSuperimposeSelection(service, defaultComponentGroupTags)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1167,12 +1173,15 @@ class MaleicacidLiveSession(
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun updateSuperimposeSelection(service: AribService) {
+    private fun updateSuperimposeSelection(
+        service: AribService,
+        defaultComponentGroupTags: Set<Int>?,
+    ) {
         if (PlaybackPolicy.isAudioOnlyService(service.serviceType)) {
             superimposeController.selectTrack(null)
             return
         }
-        val track = tunerController.superimposeTrackFor(service.streams, currentDefaultComponentGroupTags(service.serviceKey))
+        val track = tunerController.superimposeTrackFor(service.streams, defaultComponentGroupTags)
         superimposeController.selectTrack(track?.takeIf { it.automaticPresentationOnReception == true })
     }
 
