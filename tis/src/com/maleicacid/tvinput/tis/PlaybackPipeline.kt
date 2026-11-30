@@ -871,7 +871,9 @@ class PlaybackPipeline(
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && CodecFormatPolicy.sameVideoConfiguration(previous.video, selection.video)
         val sameAudioFormat = previous != null && CodecFormatPolicy.sameAudioConfiguration(previous, selection)
-        val sameAudioGraph = sameVideoClock && sameAudioFormat && audioDecoder != null
+        val sameAudioGraph =
+            sameVideoClock && sameAudioFormat &&
+                audioDecoder?.canKeepChannelConfiguration(selection.audioChannelConfiguration) == true
         val samePid = previousAudio?.elementaryPid == audio.elementaryPid
         if (sameAudioGraph && samePid && audioFilter != null) {
             val switchGeneration = playbackGeneration
@@ -884,6 +886,7 @@ class PlaybackPipeline(
             if (applied != true || switchGeneration != playbackGeneration) {
                 return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
             }
+            audioDecoder?.channelConfiguration = selection.audioChannelConfiguration
             activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
             onAudioPresentationChanged(playbackGeneration)
             return AudioSwitchResult(true, listOf("AUDIO_PID_UNCHANGED"))
@@ -917,6 +920,7 @@ class PlaybackPipeline(
                     }
                     return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"), previousInputClosed = true)
                 }
+                audioDecoder?.channelConfiguration = selection.audioChannelConfiguration
                 activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
                 onAudioPresentationChanged(playbackGeneration)
                 AudioSwitchResult(true, listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"))
@@ -1171,6 +1175,19 @@ class PlaybackPipeline(
             superimpose?.let { replaceCaptionInput(tuner, it, superimpose = true) }
         }
     }
+
+    internal fun refreshAudioChannelConfiguration(
+        generation: Long,
+        configuration: String?,
+    ): Boolean =
+        runOnPlaybackExecutorBlocking {
+            if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking true
+            val decoder = audioDecoder ?: return@runOnPlaybackExecutorBlocking true
+            if (!decoder.canKeepChannelConfiguration(configuration)) return@runOnPlaybackExecutorBlocking false
+            decoder.channelConfiguration = configuration
+            activeSelection = activeSelection?.copy(audioChannelConfiguration = configuration)
+            true
+        }
 
     private fun replaceCaptionInput(
         tuner: Tuner,
@@ -2639,7 +2656,7 @@ class PlaybackPipeline(
     private inner class AudioDecoderPipeline(
         private val kind: AudioCodecKind,
         private val stream: AribElementaryStream,
-        private val channelConfiguration: String?,
+        var channelConfiguration: String?,
         dualMono: Boolean?,
         initialDualMonoPresentation: DualMonoPresentation,
         initialVolume: Float,
@@ -2881,7 +2898,7 @@ class PlaybackPipeline(
             if (audioTrack == null) return
             val fact = eitDualMono ?: aacDualMono.takeIf { aacInputCurrent?.invoke() == true }
             val matchesLayout =
-                if (aacInputCurrent?.invoke() == true && receivedAacFrame != null) {
+                if (aacInputCurrent?.invoke() == true && aacDualMono != null) {
                     receivedFrontPair == configuredFrontPair && aacDualMono == true
                 } else {
                     stream.codecFacts.audioConfigHex != null
@@ -2909,9 +2926,16 @@ class PlaybackPipeline(
         private var outputSampleRate: Int = DEFAULT_AUDIO_SAMPLE_RATE
         private var outputChannels: Int = DEFAULT_AUDIO_CHANNEL_COUNT
         private var outputPcmFormat: OutputPcmFormat? = null
+        private var outputDecoderMask: Int? = null
         override val budget = PlaybackBudget.forAudio(kind)
         override val configurationProbeKind =
             if (kind == AudioCodecKind.AAC_ADTS) CodecHeaderProbe.Kind.AAC_ADTS else CodecHeaderProbe.Kind.MPEG_AUDIO
+
+        fun canKeepChannelConfiguration(configuration: String?): Boolean {
+            val current = outputPcmFormat ?: return true
+            val nextMask = PcmChannelMaskPolicy.resolve(outputDecoderMask, current.channelCount, configuration)
+            return nextMask == current.channelMask
+        }
 
         fun setVolume(value: Float) {
             volume = value
@@ -3077,6 +3101,7 @@ class PlaybackPipeline(
             outputSampleRate = sampleRate
             outputChannels = channelCount
             outputPcmFormat = next
+            outputDecoderMask = decoderMask
             // 製品のC2SoftAacDecはFDKの既定の独立出力を使う。未知のcodecや推定maskには適用しない。
             independentStereo = codec?.canonicalName == "c2.android.aac.decoder" &&
                 channelCount == 2 && decoderMask == AudioFormat.CHANNEL_OUT_STEREO

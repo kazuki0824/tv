@@ -51,6 +51,11 @@ object PlaybackStartTransitions {
             input.superimpose?.elementaryPid != selection.superimpose?.elementaryPid ||
             input.superimpose?.dataComponentId != selection.superimpose?.dataComponentId ||
             !CodecFormatPolicy.sameVideoConfiguration(input.video, selection.video) ||
+            (
+                state is PlaybackStartState.Failed &&
+                    PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(input.audioChannelConfiguration) !=
+                    PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
+            ) ||
             !CodecFormatPolicy.sameAudioConfiguration(input, selection)
     }
 

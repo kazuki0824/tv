@@ -146,13 +146,15 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
                 bits.skip(size as usize * 8)?;
             }
             5 => {
-                let parsed = parse_program_config(&mut bits)?;
-                if parsed.object_type != 2
-                    || parsed.frequency_index != frequency
-                    || pce.replace(parsed).is_some()
-                {
+                // ISO/IEC 13818-7 §8.5.2.2。対応する単一PCEは他の構文要素に先行する。
+                if bits.offset != 3 {
                     return None;
                 }
+                let parsed = parse_program_config(&mut bits)?;
+                if parsed.object_type != 2 || parsed.frequency_index != frequency {
+                    return None;
+                }
+                pce = Some(parsed);
             }
             6 => {
                 let mut count = bits.read(4)?;
@@ -415,6 +417,26 @@ mod tests {
     use crate::codec_signaling::{
         frame_presentation_dto, probe_adts_configuration, AacConfigurationProbe,
     };
+
+    #[test]
+    fn program_config_must_precede_other_syntax_elements() {
+        let first = [
+            0xff, 0xf9, 0x4c, 0, 2, 0xdf, 0xfc, 0xa0, 0x99, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0x10, 0, 0,
+            0x38,
+        ];
+        let late = [
+            0xff, 0xf9, 0x4c, 0, 2, 0xdf, 0xfc, 0, 0, 0, 5, 4, 0xc8, 0, 0, 0, 0x10, 0, 2, 0, 0, 7,
+        ];
+        assert_eq!(frame_presentation_dto(&first).dual_mono, Some(true));
+        let undecided = frame_presentation_dto(&late);
+        assert_eq!(
+            undecided.configuration,
+            frame_presentation_dto(&first).configuration
+        );
+        assert_eq!(undecided.dual_mono, None);
+        assert_eq!(undecided.front_pair, None);
+        assert!(!undecided.has_program_config);
+    }
 
     #[test]
     fn program_config_requires_matching_audio_element_order() {
