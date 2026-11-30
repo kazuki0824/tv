@@ -345,6 +345,7 @@ class NativeAribSiParser : AutoCloseable {
             ascHex: String?,
             inferMissingPceLayout: Boolean = false,
             observed: AacFramePresentationDto? = null,
+            completeProgramFrameOnly: Boolean = false,
         ): AribAacConfiguration? {
             val adtsConfiguration = observed?.configuration
             val result =
@@ -357,6 +358,7 @@ class NativeAribSiParser : AutoCloseable {
                     adtsConfiguration?.samplingFrequencyIndex ?: -1,
                     adtsConfiguration?.channelConfiguration ?: -1,
                     observed?.elementOrder ?: -1,
+                    completeProgramFrameOnly,
                 )
             return when (result.status) {
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending -> {
@@ -513,6 +515,7 @@ class NativeAribSiParser : AutoCloseable {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
             observedElementOrder: Int,
+            completeProgramFrameOnly: Boolean,
         ): com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 
         init {
