@@ -47,8 +47,8 @@ class ProgramPublishCoordinatorR51FixTest {
             )
         val withoutAudio = p.copy(descriptors = p.descriptors.copy(components = AribComponents()))
         check(
-            programSignatureForTest(listOf(p)) !=
-                programSignatureForTest(listOf(withoutAudio)),
+            programColumnsForTest(listOf(p)) !=
+                programColumnsForTest(listOf(withoutAudio)),
         )
     }
 }

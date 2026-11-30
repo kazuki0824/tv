@@ -43,6 +43,7 @@ class PlaybackPipeline(
     private val inputId: String,
     private val sessionId: String?,
     private val sessionContext: Context? = null,
+    private val onCaptionInputStarted: (AribElementaryStream) -> Unit = {},
 ) : AutoCloseable {
     private val executor =
         LifecycleSerialExecutor(
@@ -1204,6 +1205,7 @@ class PlaybackPipeline(
                     }
                 },
                 commit = {
+                    onCaptionInputStarted(stream)
                     if (superimpose) superimposeFilter = filter else subtitleFilter = filter
                     val startResult = filter.start()
                     check(startResult == Tuner.RESULT_SUCCESS) {

@@ -266,6 +266,8 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 
 字幕PESはprogram-synchronous経路として`TYPE_TS / SUBTYPE_PES`、字幕PID、ARIB利用設定の`streamId=0xBD`（`private_stream_1`）で取得し、独立PES dataの`data_identifier=0x80`を検証する。文字スーパーPESはasynchronous経路として同じAOSP PES filter APIを使うが、文字スーパーPID、`streamId=0xBF`（`private_stream_2`）、`data_identifier=0x81`を別契約として検証する。captionとsuperimposeを同じparser/filter pathへ流用しない。これらはTISが選ぶARIB利用設定であり、Tuner HALのPES capability・受理値域・wildcard契約は `../TUNER_HAL_DESIGN_JA.md` を正とし、本書では再掲しない。
 
+同一PIDでもPMTの字幕種別・入力構成が変わった場合は、新Filterの受付開始前に旧fact parser、言語、文字スーパーのtimingを失効させる。言語は同じ入力構成の管理PESから得た値を公開する。同一構成の再開ではparserと言語を維持し、入力不連続には既存のリセットを適用する。
+
 `arib_si_engine_rs` の自前ARIB文字列decoderはサービス名・番組名・番組説明など字幕以外のSI/EPG文字列に限定し、字幕/文字スーパーPES本文を渡さない。libaribcaptionはC APIのみを使用し、独自C/C++薄層は書かない。Kotlinから直接C APIを呼ばず、TIS Kotlin → Rust JNI boundary → 安全なRustラッパー → libaribcaption C APIの順に接続する。BML / data broadcast実行環境、双方向データ放送UI、データ放送UIは恒久対象外である。
 
 
@@ -500,7 +502,7 @@ Descrambler API の `setKeyToken()`、`addPid()`、`removePid()` は戻り値が
 
 ## TvProvider failure semantics
 
-TvProvider query failure と channel なしは別状態として扱う。既存 channel query が失敗した場合は `skippedNoChannel` として扱わず、failure診断とし、publish fingerprint更新・`DirectBootEpgPending`解除の根拠に使わない。
+TvProvider query failure と channel なしは別状態として扱う。既存 channel query が失敗した場合は `skippedNoChannel` として扱わず、failure診断とし、ライブ公開入力の更新・`DirectBootEpgPending`解除の根拠に使わない。
 
 TvProvider query は必須問い合わせと任意問い合わせを区別する。チャンネル・番組の追加または更新、廃止行削除、既存チャンネル・番組検索、Direct Boot準備完了判定に使う query は必須問い合わせとする。必須問い合わせで `ContentResolver.query()` が null cursor を返した場合は `TvProviderQueryFailure` とし、empty resultとみなさない。 自TISのchannel検索・一覧は `TvContract.buildChannelsUriForInput(inputId)`、channel単位のprogram検索は `TvContract.buildProgramsUriForChannel(...)` のURI制約を使い、`ACCESS_ALL_EPG_DATA`を要求せずSQL `selection`を渡さない。`TvProviderQueryFailure` が発生したサービス/windowでは channel insert、program insert/update、廃止行削除、publish fingerprint cache更新、`DirectBootEpgPending`解除に進まず、再試行区間を保持する。provider-dataはcurrent policyのfallback sourceにしないため、policy判定のためのprovider-data代替参照queryを設けない。
 
@@ -514,7 +516,7 @@ dirty-window queueは全体上限512 windowsの単一LRUとする。超過時は
 
 SDT-other / NIT-other / BAT 由来で現在 candidate の actual transport に解決できないサービスは、現在 candidate の物理情報で channel insertしない。未登録で Program row が存在しない unresolved transport は scan/maintenance 診断情報に `skippedUnresolvedTransportCount` として記録し、Program provider-dataには書かない。unresolved transport はTISのpublish policy上の結果であって放送由来のProgram意味情報ではないため、解決済み・publish済みProgramについてもその否定値をprovider-dataへ保存しない。unresolved情報だけを根拠に現在candidateのONID / TSID / 物理情報を補完してChannel / Programを生成・更新せず、既存rowの失効・削除は通常のauthoritative snapshot契約だけに従う。
 
-## provider-data 利用境界 / publish fingerprint
+## provider-data と番組行の比較
 
 `Programs.COLUMN_INTERNAL_PROVIDER_DATA` / `Channels.COLUMN_INTERNAL_PROVIDER_DATA` の具体schema、正規化、安定キー抽出、保存上限は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を正とする。TIS は保存schemaを再定義しない。
 
@@ -526,9 +528,7 @@ EIT文字列をTvProviderへ投影する際、TISはARIBの異なるlanguage cod
 
 TIS は `components.video[]`、`components.audio[]`、`components.subtitle[]`、`components.data[]` を provider-data schema として再定義しない。TIS は TvProvider 標準列、`TvTrackInfo`、MediaFormat / AudioTrack / 字幕表示経路へ接続する接着層に限定する。runtimeで選択したmain audio/video要約や`trackId`をprovider-dataへ戻さない。
 
-Program publish fingerprintは、同一process内で同じ公開transactionをTvProviderへ重複書き込みしないためだけに使用する。TvProviderへ実際に書く`ContentValues`（provider-data bytesを含む）と更新windowを、固定column list順の`<columnName>\0<byteLength>\0<bytes>`へ直列化し、そのSHA-256 lowercase hexをprocess-local cacheにだけ保持する。TvProvider rowやprovider-dataには保存せず、診断、真正性、改ざん検出、永続identityには使用しない。insert後にprovider-dataを再生成した場合は、実際に書いた最終bytesからfingerprintを再生成する。この行全体fingerprintがprovider-data bytesの同一性も包含するため、provider-data単体のdigestは生成しない。
-
-publish fingerprint は、provider-data bytesを含む TvProvider へ実際に書く最終 `ContentValues` と更新windowだけを固定column順で直列化して計算し、JSON key単位の除外規則を設けない。TvProvider row id に依存する診断値を provider-data へ混ぜないことで、row作成後の診断更新が fingerprint を自己参照的に変更する構造を禁止する。
+番組行の不要な更新は、実際に保存する最終 `ContentValues` とTvProviderの既存行を比較して省略する。provider-dataはbytesを比較する。部分EITでは受信済みの列だけを比較し、既存値を保持する列を変更とみなさない。更新区間の廃止行削除と必須照会は既存の権限・再試行契約に従う。
 
 
 ## 現在番組選択
@@ -580,7 +580,7 @@ data class ChannelProviderDataResult(
 )
 ```
 
-Rust JNIのclosed envelopeは`arib_si_engine_rs/DESIGN_JA.md`を正とし、facadeはfield集合・型・成功/失敗の整合を検査してSuccess/Failureへ変換する。入力不正・正規化失敗をIllegalStateExceptionに変換しない。現行requestのCAS根拠欠落もFailureとし、TvProviderWriterは当該serviceのchannel/program書込み・削除を開始せずerrorCode/errorMessageを診断へ渡す。失敗したprepared publicationのfingerprintはnull、commit対象サービスから除外し、Direct Boot完了根拠にしない。
+Rust JNIのclosed envelopeは`arib_si_engine_rs/DESIGN_JA.md`を正とし、facadeはfield集合・型・成功/失敗の整合を検査してSuccess/Failureへ変換する。入力不正・正規化失敗をIllegalStateExceptionに変換しない。現行requestのCAS根拠欠落もFailureとし、TvProviderWriterは当該serviceのchannel/program書込み・削除を開始せずerrorCode/errorMessageを診断へ渡す。準備に失敗したサービスはcommit対象から除外し、Direct Boot完了根拠にしない。
 
 `ChannelTune` は `deliverySystem`、`frequencyHz`、`streamIdType`、`streamId`、`physicalChannel`、`satelliteBand`、`remoteControlKeyId` だけを持つtyped物理tune復元値とし、`inputId`、表示名、backend名、driver名、px4相対slot等を持たない。channelとTvInputServiceの関連付けはchannel rowのrequired fieldである`TvContract.Channels.COLUMN_INPUT_ID`を唯一のSSOTとする。tune復元前にrowの`COLUMN_INPUT_ID`がcurrent TISの`TvInputInfo.id`と一致することを検証し、不一致rowのprovider-dataを別inputの物理tuneとして使用しない。`decodeChannelProviderData()` は invalid UTF-8、malformed JSON、schema不整合を null または診断付き失敗へ落とす。現行String JNI surfaceではtyped resultを単一JSON envelopeで返し、Kotlinはこのresult envelopeだけを読む。保存済みprovider-data自体の解釈・修復やTAB/hexの第二wire protocolは設けない。
 
@@ -822,7 +822,7 @@ TIS は同一product buildでRustと同時更新されるRust所有`BulkSnapshot
 
 再試行の所有者、key、entry、現在の更新区間による再検証、cooldown、容量、破棄条件は本書「TvProvider failure semantics」を唯一の正本とする。本節に独立したqueue契約を定義しない。
 
-Provider 必須問い合わせ failure、Program insert/update failure、廃止行削除 failure、publish fingerprint build failureではpublish fingerprint cache更新と `DirectBootEpgPending`解除に進まない。廃止行削除は `deletionAuthoritative=true` の更新区間でのみ実行する。
+Provider 必須問い合わせ failure、Program insert/update failure、廃止行削除 failure、公開準備の失敗ではライブ公開入力の更新と `DirectBootEpgPending`解除に進まない。廃止行削除は `deletionAuthoritative=true` の更新区間でのみ実行する。
 
 ### AttributionSource
 
@@ -899,7 +899,7 @@ service_typeが未解決のSI factはSERVICE_TYPE_UNRESOLVEDとしてPENDINGへ�
 ### live SI初期待ちのPMT取得
 
 PENDING中もPATで得たPMT PIDを既存controllerのupdatePmtFiltersへ渡し、PMT取得を継続する。初期待ちは再生開始・Program公開・CAS確定を待つ条件であり、PMT filter開始を止める条件ではない。scanとliveは同じPMT更新入口を使い、新しい取得ownerやretryを持たない。
-live refreshのProgram publicationは同一入力snapshotのsignatureをProvider I/Oより前に確定し、dirty retryがなく`LIVE_TUNE_REFRESH`でsignatureが不変ならchannel/program query・write・readbackを開始しない。setup / boot / backgroundは各taskのcommit意味を保持するため、この早期skipを使用しない。既存channel IDはpublication単位で一括indexし、ServiceKeyごとの同一queryを繰り返さない。`ChannelStore.indexExistingChannelIds`を唯一の既存channel照会契約とし、production/testとも一括indexを直接供給する。Program insert/updateはService単位で最大64 operationのContentProvider batchへまとめ、canonical genre readbackもService単位の1 queryへまとめる。obsolete rowのdeleteも各authoritative window内で最大64 operationのbatchとし、Program件数分の個別Binder往復を設けない。batch failureは当該Service/windowのpublish failureとして既存dirty-window retryへ接続し、部分成功をfingerprint更新の根拠にしない。
+ライブ更新では既存channel IDの一括照会後に、登録済み対象局の番組fact・有効な更新区間・確認済みの空情報を前回の正常評価と比較する。未処理の再試行がなく同じ入力なら、番組行の投影・照会・書込みを省略する。setup・boot・backgroundは毎回の必須照会とcommit判定を行う。既存channel IDはpublication単位で一括indexし、ServiceKeyごとの同一queryを繰り返さない。`ChannelStore.indexExistingChannelIds`を唯一の既存channel照会契約とし、production/testとも一括indexを直接供給する。Program insert/updateはService単位で最大64 operationのContentProvider batchへまとめ、canonical genre readbackもService単位の1 queryへまとめる。obsolete rowのdeleteも各authoritative window内で最大64 operationのbatchとし、Program件数分の個別Binder往復を設けない。batch failureは当該Service/windowのpublish failureとして既存dirty-window retryへ接続し、部分成功をfingerprint更新の根拠にしない。
 
 ### Program書込みのIPC予算
 
@@ -972,9 +972,9 @@ setupの開始要求がactiveTaskにより拒否された場合は、呼出元�
 
 音声のみのサービスではSurface着脱を理由にSessionの既存再試行予約を取り消さず、失敗世代・選局世代の照合を維持する。予約中はSurface通知だけを契機とするSI再評価を重ねず、予約の消費後に通常の開始入口で最新条件を評価する。映像を持つサービスはSurface変更時に従来どおり予約を取り消す。
 
-### Live Program公開署名のProvider変更による失効
+### Live Program公開入力のProvider変更による失効
 
-live Sessionは最初の選局からreleaseまでChannels/ProgramsのContentObserverを登録し、Provider通知は単一atomic dirty状態へ集約し、通知ごとのtaskを作らない。既存Session ownerの次の公開評価でdirty状態を消費し、ProgramPublishCoordinatorの入力署名と公開署名だけを失効させ、dirty windowの再試行義務は保持する。次の通常SI再評価で同じ入力も再照会・再投影する。変更がなければ従来の早期省略を維持する。自分の書込み通知も失効対象とするが、通知から即時再公開やSI resetを開始しない。新しいworker・周期poll・Provider内容の第二台帳は持たない。
+live Sessionは最初の選局からreleaseまでChannels/ProgramsのContentObserverを登録し、Provider通知は単一atomic dirty状態へ集約し、通知ごとのtaskを作らない。既存Session ownerの次の公開評価でdirty状態を消費し、ProgramPublishCoordinatorの前回ライブ公開入力だけを失効させ、dirty windowの再試行義務は保持する。次の通常SI再評価で同じ入力も再照会・再投影する。変更がなければ従来の早期省略を維持する。自分の書込み通知も失効対象とするが、通知から即時再公開やSI resetを開始しない。新しいworker・周期poll・Provider内容の第二台帳は持たない。
 
 software identityのAPK digestは既存cleanup workerでstream読取りし、同じversionCodeでAPKが置換されても旧Programを引き継がない。読取り失敗時はidentity不明としてcleanup未完了にする。schema migration、別の保存形式、別workerは追加しない。base APK以外のproduct native componentの更新は、従来どおり同一product buildとBuild.FINGERPRINTの契約に従う。
 

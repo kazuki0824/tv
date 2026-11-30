@@ -16,6 +16,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -34,6 +35,11 @@ class PlaybackSurfaceWaitTest {
                     .get(session) as TunerController
             val caption = service.streams.first { it.isCaption }
 
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "prepareCaptionInput",
+                ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, caption),
+            )
             @Suppress("UNCHECKED_CAST", "MaxLineLength")
             val languages =
                 TunerController::class.java

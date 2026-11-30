@@ -44,7 +44,7 @@ internal fun TvProviderWriter.programValuesForTest(
         providerData = (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes,
     )
 
-internal fun programSignatureForTest(programs: List<ProgramRecord>): List<String> {
+internal fun programColumnsForTest(programs: List<ProgramRecord>): List<Map<String, Any?>> {
     val writer =
         TvProviderWriter(
             "test",
@@ -69,5 +69,11 @@ internal fun programSignatureForTest(programs: List<ProgramRecord>): List<String
                 .thenBy { it.serviceKey.serviceId }
                 .thenBy { it.stableIdentity }
                 .thenBy { it.eventId },
-        ).map { writer.publicationInputSignature(it, emptyList()).getOrThrow() }
+        ).map { program ->
+            val values = writer.programValuesForTest(1L, program)
+            values.keySet().associateWith { column ->
+                val value = values.get(column)
+                if (value is ByteArray) value.toList() else value
+            }
+        }
 }

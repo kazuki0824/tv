@@ -253,7 +253,7 @@ class TvProviderWriterR51FixTest {
         check(diagnostic.readBackCanonicalGenre == "MOVIES")
         check(diagnostic.readFailure == null)
         store.genreReadback = Result.failure(IllegalStateException("読戻し失敗"))
-        val second = writer.upsertPrograms(listOf(program))
+        val second = writer.upsertPrograms(listOf(program.copy(title = "更新した番組")))
         check(second.updated == 1 && second.failures.isEmpty())
         check(second.genreDiagnostics.single().readFailure == "読戻し失敗")
     }
@@ -262,7 +262,7 @@ class TvProviderWriterR51FixTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("LongMethod", "MaxLineLength")
     @Test
-    fun publicationFingerprintUsesActualChannelAndWindowAndWritesPreparedBytes() {
+    fun publicationUsesCurrentChannelAndReusesOnlyRegisteredLiveInputs() {
         val store = MergeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         writer.upsertChannels(
@@ -300,7 +300,6 @@ class TvProviderWriterR51FixTest {
                 setOf(ProviderDataBridge.buildProgramKey(program)),
             )
         val plan = writer.prepareProgramPublication(listOf(program), listOf(window))
-        check(requireNotNull(plan.fingerprint).matches(Regex("[0-9a-f]{64}")))
         val values =
             plan.services
                 .single()
@@ -316,23 +315,29 @@ class TvProviderWriterR51FixTest {
                     TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
                 ).contentEquals(values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)),
         )
-        check(
-            writer.prepareProgramPublication(listOf(program), listOf(window.copy(windowEndMs = window.windowEndMs + 1))).fingerprint !=
-                plan.fingerprint,
-        )
-
         val coordinator = ProgramPublishCoordinator(writer)
-        check(coordinator.publish(ChannelScanController.PublishMode.SETUP_SCAN, listOf(program), null).updated == 1)
         check(coordinator.publish(ChannelScanController.PublishMode.SETUP_SCAN, listOf(program), null).skippedUnchanged == 1)
         store.channels[17L] = requireNotNull(store.channels.remove(1L))
         store.removeProgramsForChannel(1L)
-        check(writer.prepareProgramPublication(listOf(program), listOf(window)).fingerprint != plan.fingerprint)
         check(coordinator.publish(ChannelScanController.PublishMode.SETUP_SCAN, listOf(program), null).inserted == 1)
         check(
             store.programs.values
                 .single()
                 .getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 17L,
         )
+        val queriesBeforeLive = store.programIndexQueries
+        val mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH
+        val unregistered = program.copy(serviceKey = ServiceKey(key.originalNetworkId, key.transportStreamId, key.serviceId + 1))
+        repeat(10) { index ->
+            check(coordinator.publish(mode, listOf(program, unregistered.copy(title = index.toString())), null).updated == 0)
+        }
+        check(store.programIndexQueries == queriesBeforeLive + 1)
+        repeat(10) {
+            coordinator.invalidateProviderState()
+            val result = coordinator.publish(mode, listOf(program), null)
+            check(result.skippedUnchanged == 1 && result.changed == 0 && result.failures.isEmpty())
+        }
+        check(store.programIndexQueries == queriesBeforeLive + 11)
     }
 
     // 必須store操作を一つのrow所有者へ明示実装し、fixtureの状態を分散しない。
@@ -343,6 +348,8 @@ class TvProviderWriterR51FixTest {
         val channels = LinkedHashMap<Long, ContentValues>()
         val programs = LinkedHashMap<Long, ContentValues>()
         var genreReadback: Result<String?> = Result.success(null)
+        var programIndexQueries = 0
+            private set
 
         override fun readCanonicalGenres(
             channelId: Long,
@@ -423,8 +430,9 @@ class TvProviderWriterR51FixTest {
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<TvProviderWriter.ExistingProgramIndexEntry>>> =
-            Result.success(
+        ): Result<Map<String, List<TvProviderWriter.ExistingProgramIndexEntry>>> {
+            programIndexQueries++
+            return Result.success(
                 programs.entries
                     .mapNotNull { (id, values) ->
                         if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@mapNotNull null
@@ -435,9 +443,10 @@ class TvProviderWriterR51FixTest {
                             TvProviderWriter.parseProgramKey(
                                 values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
                             ) ?: return@mapNotNull null
-                        key to TvProviderWriter.ExistingProgramIndexEntry(id, start, end)
+                        key to TvProviderWriter.ExistingProgramIndexEntry(id, start, end, ContentValues(values))
                     }.groupBy({ it.first }, { it.second }),
             )
+        }
 
         override fun deleteObsoletePrograms(
             channelId: Long,

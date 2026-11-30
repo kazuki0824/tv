@@ -2244,7 +2244,7 @@ class TisR51FixedPlanAcceptanceTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun programPublishSignatureChangesOnlyWhenProjectedContentChanges() {
+    fun programColumnsChangeOnlyWhenProjectedContentChanges() {
         val first = listOf(program(key, description = "desc"))
         val same = listOf(program(key, description = "desc"))
         val changedDescription = listOf(program(key, description = "updated"))
@@ -2264,12 +2264,12 @@ class TisR51FixedPlanAcceptanceTest {
                         ),
                 ),
             )
-        check(programSignatureForTest(first) == programSignatureForTest(same))
+        check(programColumnsForTest(first) == programColumnsForTest(same))
         check(
-            programSignatureForTest(first) !=
-                programSignatureForTest(changedDescription),
+            programColumnsForTest(first) !=
+                programColumnsForTest(changedDescription),
         )
-        check(programSignatureForTest(first) != programSignatureForTest(changedRating))
+        check(programColumnsForTest(first) != programColumnsForTest(changedRating))
     }
 
     @Test fun currentProgramChangeClearsTemporaryUnblockKeys() {

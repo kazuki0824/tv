@@ -15,7 +15,6 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 // channel/program投影、setup visibility commit、rollbackは同一TvProvider transaction ownerで扱う。
@@ -52,6 +51,7 @@ class TvProviderWriter private constructor(
         val updated: Int,
         val failures: List<Diagnostic>,
         val deleted: Int = 0,
+        val skippedUnchanged: Int = 0,
         val succeededServiceKeys: Set<ServiceKey> = emptySet(),
         val genreDiagnostics: List<GenreReadbackDiagnostic> = emptyList(),
         val insertedChannelIds: Map<ServiceKey, Long> = emptyMap(),
@@ -300,10 +300,7 @@ class TvProviderWriter private constructor(
     internal class PreparedProgramPublication(
         val services: List<PreparedServicePrograms>,
         val failures: List<Diagnostic>,
-    ) {
-        // 再生成や仮channelIdを使わず、このまま書く最終ContentValuesから計算する。
-        val fingerprint: String? = if (failures.isEmpty()) publicationFingerprint(services) else null
-    }
+    )
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
@@ -311,13 +308,14 @@ class TvProviderWriter private constructor(
         programs: List<ProgramRecord>,
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
         verifiedEmptyServiceKeys: Set<ServiceKey> = emptySet(),
+        indexedChannelIds: Map<ServiceKey, Long>? = null,
     ): PreparedProgramPublication {
         val failures = mutableListOf<Diagnostic>()
         val programsByService = programs.groupBy { it.serviceKey }
         val windowsByService = windows.groupBy { it.serviceKey }
         val targetKeys = programsByService.keys + windowsByService.keys + verifiedEmptyServiceKeys
         val channelIds =
-            channelStore.indexExistingChannelIds(targetKeys).getOrElse { error ->
+            indexedChannelIds ?: channelStore.indexExistingChannelIds(targetKeys).getOrElse { error ->
                 return PreparedProgramPublication(
                     emptyList(),
                     targetKeys.map { key -> Diagnostic(key, "program-channel-query", error.message.orEmpty()) },
@@ -379,13 +377,11 @@ class TvProviderWriter private constructor(
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 候補の処理と入れ子の資源寿命を同じ手順内で確認できる構造を保つ。
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "NestedBlockDepth")
-    internal fun upsertPreparedPrograms(
-        publication: PreparedProgramPublication,
-        skipUnchangedRows: Boolean = false,
-    ): UpsertResult {
+    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult {
         var inserted = 0
         var updated = 0
         var deleted = 0
+        var skippedUnchanged = 0
         val failures = publication.failures.toMutableList()
         val genreDiagnostics = mutableListOf<GenreReadbackDiagnostic>()
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
@@ -459,7 +455,8 @@ class TvProviderWriter private constructor(
                                     entry.endTimeMillis > guardStart && entry.startTimeMillis < guardEnd
                                 }.maxByOrNull { it.programId }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
-                        if (skipUnchangedRows && existingEntry?.values?.let { programValuesMatch(values, it) } == true) {
+                        if (existingEntry?.values?.let { programValuesMatch(values, it) } == true) {
+                            skippedUnchanged++
                             return@mapNotNull null
                         }
                         PendingWrite(values, existingEntry?.programId)
@@ -554,31 +551,31 @@ class TvProviderWriter private constructor(
             updated,
             failures,
             deleted = deleted,
+            skippedUnchanged = skippedUnchanged,
             succeededServiceKeys = succeededServiceKeys,
             genreDiagnostics = genreDiagnostics,
         )
     }
 
-    sealed class ExistingServiceKeysResult {
+    sealed class ExistingProgramChannelsResult {
         data class Success(
-            val keys: Set<ServiceKey>,
-        ) : ExistingServiceKeysResult()
+            val channelIds: Map<ServiceKey, Long>,
+        ) : ExistingProgramChannelsResult()
 
         data class Failure(
             val diagnostics: List<Diagnostic>,
-        ) : ExistingServiceKeysResult()
+        ) : ExistingProgramChannelsResult()
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    fun existingServiceKeysResult(keys: Iterable<ServiceKey>): ExistingServiceKeysResult {
-        val requested = keys.toSet()
-        val indexed = channelStore.indexExistingChannelIds(requested)
+    internal fun existingProgramChannels(keys: Set<ServiceKey>): ExistingProgramChannelsResult {
+        val indexed = channelStore.indexExistingChannelIds(keys)
         return if (indexed.isSuccess) {
-            ExistingServiceKeysResult.Success(indexed.getOrThrow().keys)
+            ExistingProgramChannelsResult.Success(indexed.getOrThrow())
         } else {
             val message = indexed.exceptionOrNull()?.message.orEmpty()
-            ExistingServiceKeysResult.Failure(requested.map { key -> Diagnostic(key, "channel-query", message) })
+            ExistingProgramChannelsResult.Failure(keys.map { key -> Diagnostic(key, "channel-query", message) })
         }
     }
 
@@ -586,31 +583,6 @@ class TvProviderWriter private constructor(
         channelStore
             .listExistingChannels()
             .onFailure { error -> Log.w(LogTags.TIS, "既存channel復元に失敗しました inputId=$inputId", error) }
-
-    internal fun publicationInputSignature(
-        program: ProgramRecord,
-        windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
-    ): Result<String> =
-        runCatching {
-            val providerData =
-                when (val built = ProviderDataBridge.buildProgramProviderData(program)) {
-                    is ProviderDataBridge.Success -> {
-                        built.bytes
-                    }
-
-                    is ProviderDataBridge.Failure -> {
-                        error("${built.errorCode}: ${built.errorMessage}")
-                    }
-                }
-            signatureForContentValues(
-                programValues(
-                    channelId = PUBLICATION_INPUT_SENTINEL_CHANNEL_ID,
-                    program = program,
-                    clearAbsentOptionalColumns = hasAuthoritativeOptionalColumnSnapshot(program, windows),
-                    providerData = providerData,
-                ),
-            )
-        }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     @Suppress("MagicNumber")
@@ -877,13 +849,12 @@ class TvProviderWriter private constructor(
          */
         const val PROGRAM_KEY_FIELD = "programKey"
         internal const val EVENT_ID_REUSE_GUARD_MS = 24L * 60L * 60L * 1_000L
-        private const val PUBLICATION_INPUT_SENTINEL_CHANNEL_ID = 0L
         private const val INITIAL_BROWSABLE_PENDING = 1L
         const val COLUMN_SCRAMBLED = "scrambled"
         const val COLUMN_SERIES_ID = "series_id"
         const val COLUMN_MULTI_SERIES_ID = "multi_series_id"
         const val COLUMN_EPISODE_DISPLAY_NUMBER = "episode_display_number"
-        private val SIGNATURE_COLUMNS =
+        private val PROGRAM_VALUE_COLUMNS =
             listOf(
                 TvContract.Programs.COLUMN_CHANNEL_ID,
                 TvContract.Programs.COLUMN_TITLE,
@@ -926,63 +897,6 @@ class TvProviderWriter private constructor(
             validProgramKeys: Set<String>,
         ): Boolean = ownerPackage == ownPackage && (programKey == null || programKey !in validProgramKeys)
 
-        private fun MessageDigest.appendField(
-            column: String,
-            value: Any?,
-        ) {
-            val bytes =
-                when (value) {
-                    null -> byteArrayOf()
-                    is ByteArray -> value
-                    else -> value.toString().toByteArray(Charsets.UTF_8)
-                }
-            update(column.toByteArray(Charsets.UTF_8))
-            update(0.toByte())
-            update(bytes.size.toString().toByteArray(Charsets.US_ASCII))
-            update(0.toByte())
-            update(bytes)
-        }
-
-        private fun MessageDigest.appendRow(values: ContentValues) {
-            SIGNATURE_COLUMNS.forEach { column -> appendField(column, values.get(column)) }
-        }
-
-        private fun MessageDigest.lowercaseHex(): String = digest().joinToString("") { "%02x".format(it) }
-
-        internal fun publicationFingerprint(services: List<PreparedServicePrograms>): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val sorted =
-                services.sortedWith(
-                    compareBy<PreparedServicePrograms> { it.serviceKey.originalNetworkId }
-                        .thenBy { it.serviceKey.transportStreamId }
-                        .thenBy { it.serviceKey.serviceId },
-                )
-            digest.appendField("serviceCount", sorted.size)
-            sorted.forEach { service ->
-                digest.appendField("channelId", service.channelId)
-                digest.appendField("rowCount", service.programs.size)
-                service.programs
-                    .sortedWith(
-                        compareBy<Pair<ProgramRecord, ContentValues>> { it.first.eventId }
-                            .thenBy { it.first.startTimeMillis },
-                    ).forEach { (_, values) -> digest.appendRow(values) }
-                digest.appendField("windowCount", service.windows.size)
-                service.windows
-                    .sortedWith(
-                        compareBy<ProgramPublishCoordinator.EpgUpdateWindow> { it.windowStartMs }
-                            .thenBy { it.windowEndMs }
-                            .thenBy { it.deletionAuthoritative },
-                    ).forEach { window ->
-                        digest.appendField("windowStartMs", window.windowStartMs)
-                        digest.appendField("windowEndMs", window.windowEndMs)
-                        digest.appendField("deletionAuthoritative", window.deletionAuthoritative)
-                        digest.appendField("validProgramKeyCount", window.validProgramKeys.size)
-                        window.validProgramKeys.sorted().forEach { key -> digest.appendField("validProgramKey", key) }
-                    }
-            }
-            return digest.lowercaseHex()
-        }
-
         internal fun programValuesMatch(
             expected: ContentValues,
             actual: ContentValues,
@@ -995,9 +909,6 @@ class TvProviderWriter private constructor(
                     expected.getAsString(column) == actual.getAsString(column)
                 }
             }
-
-        internal fun signatureForContentValues(values: ContentValues): String =
-            MessageDigest.getInstance("SHA-256").apply { appendRow(values) }.lowercaseHex()
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1244,7 +1155,7 @@ class TvProviderWriter private constructor(
                             TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS,
                             TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS,
                             TvContract.Programs.COLUMN_PACKAGE_NAME,
-                        ) + SIGNATURE_COLUMNS
+                        ) + PROGRAM_VALUE_COLUMNS
                     ).distinct().toTypedArray()
                 val uri = TvContract.buildProgramsUriForChannel(channelId, windowStartMs, windowEndMs)
                 val cursor =

@@ -200,7 +200,7 @@ class ProgramPublishCoordinatorBk10CompletionTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun bootSyncDoesNotTreatFingerprintCacheAsCurrentTaskCommit() {
+    fun bootSyncDoesNotTreatLiveEvaluationAsCurrentTaskCommit() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val coordinator = ProgramPublishCoordinator(writer)
@@ -219,12 +219,15 @@ class ProgramPublishCoordinatorBk10CompletionTest {
             ),
         )
 
-        val first = coordinator.publish(ChannelScanController.PublishMode.BOOT_EPG_SYNC, listOf(program), allowedServiceKeys = setOf(key))
-        val second = coordinator.publish(ChannelScanController.PublishMode.BOOT_EPG_SYNC, listOf(program), allowedServiceKeys = setOf(key))
+        val live = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH
+        val first = coordinator.publish(live, listOf(program), allowedServiceKeys = setOf(key))
+        val unchanged = coordinator.publish(live, listOf(program), allowedServiceKeys = setOf(key))
+        val boot = coordinator.publish(ChannelScanController.PublishMode.BOOT_EPG_SYNC, listOf(program), allowedServiceKeys = setOf(key))
 
         check(first.inserted == 1 && first.hasCommittedTarget)
-        check(second.updated == 1 && second.hasCommittedTarget)
-        check(store.updatedPrograms == 1)
+        check(unchanged.skippedUnchanged == 1 && !unchanged.hasCommittedTarget)
+        check(boot.skippedUnchanged == 1 && boot.hasCommittedTarget && boot.changed == 0)
+        check(store.updatedPrograms == 0)
     }
 
     @Test fun nonAuthoritativeWindowWithoutProgramIsNotABootCommitTarget() {
@@ -522,7 +525,7 @@ class ProgramPublishCoordinatorBk10CompletionTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun invalidProviderDataCannotWriteDeleteOrCommitFingerprint() {
+    fun invalidProviderDataCannotWriteDeleteOrCommit() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val coordinator = ProgramPublishCoordinator(writer)
@@ -597,7 +600,7 @@ class ProgramPublishCoordinatorBk10CompletionTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun eligibleRetryBypassesPreviouslySuccessfulFingerprint() {
+    fun eligibleRetryBypassesPreviouslySuccessfulLiveEvaluation() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         var now = 1_000L
