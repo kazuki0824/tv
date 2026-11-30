@@ -32,6 +32,12 @@ pub(super) struct AdtsHeader {
     pub(super) configuration: AdtsConfigurationDto,
 }
 
+impl AdtsHeader {
+    pub(super) fn starts_with_program_config(&self, frame: &[u8]) -> bool {
+        frame.get(self.payload).is_some_and(|byte| byte >> 5 == 5)
+    }
+}
+
 pub(super) fn read_adts_header(frame: &[u8]) -> Option<AdtsHeader> {
     let h = frame.get(..7)?;
     let length = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
@@ -196,9 +202,7 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
         presentation: if configuration == 0
             && sce == 2
             && channels == 2
-            && pce
-                .as_ref()
-                .map_or(true, |config| config.element_heights == Some(0))
+            && pce.as_ref().map_or(true, |config| config.is_horizontal())
         {
             AacPresentation::DualMono
         } else {
