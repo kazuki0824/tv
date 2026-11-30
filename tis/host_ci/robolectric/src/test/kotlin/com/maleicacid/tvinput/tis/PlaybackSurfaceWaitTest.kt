@@ -244,6 +244,39 @@ class PlaybackSurfaceWaitTest {
             check(captionLanguage() == null && controller.superimposeTrackFor(listOf(superimpose)) == null)
             deliverManagement(replacement, superManagement, true)
             check(controller.superimposeTrackFor(listOf(superimpose))?.language == "eng")
+
+            pipeline.stop()
+            val beforeTagChange = open(caption, false)
+            deliverManagement(beforeTagChange, management, false)
+            check(captionLanguage() == "jpn")
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
+                    session,
+                    "playbackSignatureFor",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                )
+            val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
+            executor.callControl(5_000L) { ReflectionHelpers.setField(pipeline, "activeTuner", tuner) }
+            val playing = PlaybackStartState.Started(signature, generation)
+            ReflectionHelpers.setField(session, "playbackState", playing)
+            val newCaption = caption.copy(componentTag = 0x31)
+            val newService = service.copy(streams = service.streams - caption + newCaption)
+            val started =
+                ReflectionHelpers.callInstanceMethod<Boolean>(
+                    session,
+                    "maybeStartPlayback",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, newService),
+                )
+            check(started && ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(beforeTagChange).closes == 1)
+            check(controller.tracksFor(listOf(caption, newCaption)).isEmpty())
+            val afterTagChange = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            deliverManagement(afterTagChange, management, false)
+            val newTrack = controller.tracksFor(listOf(newCaption)).single()
+            check(newTrack.id == TunerSelectionPolicy.trackIdForSubtitle(newCaption) && newTrack.language == "jpn")
+            check(captionLanguage() == null)
         }
     }
 
