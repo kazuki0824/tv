@@ -251,7 +251,7 @@ git -C frameworks/av apply \
 
 製品の主副選択は単一のvirtio-snd出力を対象に確認する。AudioFlingerが同じTrackを副出力へ同時に複製する構成では、主出力の通常Mixerが変換後のPCMを読み、副出力には変換前のPCMを複製する。選択したモードの実出力を保証する範囲は主出力までとする。
 
-同梱patchは`C2SoftAacDec`も修正し、FDKの3ch・4chの水平・高さ位置と同種内indexから`KEY_CHANNEL_MASK`を設定し、PCMの並びも同じ位置順に揃える。適用後は`libcodec2_soft_aacdec`、`libaudioflinger`、`MaleicacidTvInput`を再buildする。2/1・2/2ではマスクと通常の物理音声出力を、通常ステレオPCM16/floatのMixer経路では主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。
+同梱patchは`C2SoftAacDec`も修正し、FDKの3ch・4chの水平・高さ位置と同種内indexから`KEY_CHANNEL_MASK`を設定し、PCMの並びも同じ位置順に揃える。適用後は`libcodec2_soft_aacdec`、`libaudioflinger`、`MaleicacidTvInput`を再buildする。2/1・2/2ではマスクと通常の物理音声出力を、通常ステレオPCM16/floatのMixer経路では主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。 リポジトリのルートで `bash tis/host_ci/diagnostics/check_platform_patch.sh` を実行すると、固定版への適用とC2の上方前3chのマスク・PCM順をホストで検証できる。
 
 ## 黒画面・停止不能・旧映像の診断採取
 
