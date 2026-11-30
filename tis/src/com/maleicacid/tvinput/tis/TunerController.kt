@@ -2137,6 +2137,11 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, selection.subtitle, selection.superimpose)
     }
 
+    internal fun refreshAudioChannelConfiguration(
+        generation: Long,
+        configuration: String?,
+    ): Boolean = playbackPipeline.refreshAudioChannelConfiguration(generation, configuration)
+
     // PMTの後でSessionのSI通知を集約しても、途中で外れた字幕ESの寿命は終える。
     @Suppress("ReturnCount")
     private fun retireCaptionInputsAfterPmt(

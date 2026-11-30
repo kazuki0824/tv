@@ -2946,10 +2946,13 @@ class PlaybackFilterAdmissionTest {
     fun latestEitModeIsUsedByPlaybackRestart() {
         registerAacDecoder()
         val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val ascHex = "118004c80000001000"
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
             val selection =
-                fixture.audioSelection().copy(
+                initial.copy(
                     video = null,
+                    audio = requireNotNull(initial.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = ascHex)),
                     audioDualMono = true,
                     dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
                 )
@@ -2959,8 +2962,10 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(dual)
             fixture.applyAacPcmFormat(48_000)
             val firstTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
-            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), Shadow.extract<DualMonoAudioTrack>(firstTrack).modes)
+            val modes = Shadow.extract<DualMonoAudioTrack>(firstTrack).modes
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
             val pid = requireNotNull(selection.audio).elementaryPid
+            fixture.verifySubWithUndecidedAac(selection, dual, aacBytes(ascHex))
             assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") })
             val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio)) { false }
             assertEquals(pid, state?.pid)
@@ -2975,6 +2980,31 @@ class PlaybackFilterAdmissionTest {
             assertTrue(newTrack !== firstTrack)
             assertTrue(Shadow.extract<DualMonoAudioTrack>(newTrack).modes.isEmpty())
         }
+    }
+
+    private fun Fixture.verifySubWithUndecidedAac(
+        selection: TunerController.AvStreamSelection,
+        dualFrame: ByteArray,
+        asc: ByteArray,
+    ) {
+        val track = ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack")
+        val modes = Shadow.extract<DualMonoAudioTrack>(track).modes
+        val streams = listOfNotNull(selection.audio)
+
+        fun output() = pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }
+
+        AacProbeBoundary.failNext.set(true)
+        feedAac(dualFrame)
+        assertFalse(AacProbeBoundary.failNext.get())
+        feedAac(undecidableProtectedAac(dualFrame, asc))
+        assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
+        assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
+
+        feedAac(aacBytes("fff84c8002000433b42064000190000e"))
+        assertEquals(false, output()?.selectable)
+        assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, modes.last())
+        feedAac(dualFrame)
+        assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
     }
 
     private fun aacBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -3010,10 +3040,10 @@ class PlaybackFilterAdmissionTest {
         rate: Int,
         acceptDualMono: Boolean? = null,
         channels: Int = 2,
-        channelMask: Int = AudioFormat.CHANNEL_OUT_STEREO,
+        channelMask: Int? = AudioFormat.CHANNEL_OUT_STEREO,
     ) {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, rate, channels)
-        format.setInteger(MediaFormat.KEY_CHANNEL_MASK, channelMask)
+        if (channelMask != null) format.setInteger(MediaFormat.KEY_CHANNEL_MASK, channelMask)
         executor.callControl(5_000L) {
             val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
@@ -3741,6 +3771,43 @@ class PlaybackFilterAdmissionTest {
             channels = 4,
             channelMask = AudioFormat.CHANNEL_OUT_QUAD,
         )
+        verifyEitChannelConfigurationRefresh(withExplicitMask = true)
+        verifyEitChannelConfigurationRefresh(withExplicitMask = false)
+    }
+
+    private fun verifyEitChannelConfigurationRefresh(withExplicitMask: Boolean) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val updated = selection.copy(audioChannelConfiguration = "2/1")
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            val frame = aacBytes("fff84c000280043910206400019000000c800070")
+            fixture.feedAac(frame)
+            val mask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER
+            val reportedMask = mask.takeIf { withExplicitMask }
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val state = PlaybackStartState.Started(PlaybackStartRequest(selection, false, false), start.generation)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(state, updated, false, false))
+            assertEquals(withExplicitMask, fixture.pipeline.refreshAudioChannelConfiguration(start.generation, "2/1"))
+            val result = fixture.pipeline.switchAudio(fixture.tuner, updated)
+            assertTrue(result.switchedAudio)
+            if (withExplicitMask) {
+                assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            } else {
+                assertTrue(result.generation > start.generation)
+                fixture.feedAac(frame)
+                fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = null)
+                val replacement = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+                assertTrue(track !== replacement)
+                assertEquals(mask, replacement.format.channelMask)
+            }
+        }
     }
 
     @Test
