@@ -168,11 +168,8 @@ internal class CodecHeaderProbe(
         if (adts.size() < 7) return null
         if (adtsFrameLength == 0) {
             val header = adts.toByteArray()
-            val length =
-                ((header[3].toInt() and 0x03) shl 11) or
-                    ((header[4].toInt() and 0xff) shl 3) or
-                    ((header[5].toInt() and 0xe0) ushr 5)
-            val headerSize = if (header[1].toInt() and 1 != 0) 7 else 9
+            val length = adtsLength(header)
+            val headerSize = adtsHeaderSize(header)
             if (length !in headerSize..MAX_ADTS_FRAME_BYTES) {
                 adts.reset()
                 return null
@@ -186,11 +183,28 @@ internal class CodecHeaderProbe(
         return frame
     }
 
-    private companion object {
+    companion object {
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
-        const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
+        private const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
 
         // ADTSフレーム長は13bit。
-        const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1
+        private const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1
+
+        private fun adtsLength(header: ByteArray): Int =
+            ((header[3].toInt() and 0x03) shl 11) or
+                ((header[4].toInt() and 0xff) shl 3) or
+                ((header[5].toInt() and 0xe0) ushr 5)
+
+        private fun adtsHeaderSize(header: ByteArray): Int = if (header[1].toInt() and 1 != 0) 7 else 9
+
+        // 補助判定に失敗した場合の構成probeには、先頭PCEを持つ完全な構成0のイベントだけを渡す。
+        @Suppress("MagicNumber")
+        fun isCompleteAdtsProgramFrame(frame: ByteArray): Boolean {
+            if (frame.size < 7 || frame[0].toInt() and 0xff != 0xff || frame[1].toInt() and 0xf6 != 0xf0) return false
+            val payload = adtsHeaderSize(frame)
+            val programDefined = frame[2].toInt() and 1 == 0 && frame[3].toInt() and 0xc0 == 0
+            return programDefined && frame.size > payload && adtsLength(frame) == frame.size &&
+                frame[payload].toInt() and 0xe0 == 0xa0
+        }
     }
 }
