@@ -365,7 +365,7 @@ pub struct AacAdtsConfiguration {
 
 /// 完全AUを再構成しない有限の構成probe。PCEがないframeは宣言長で送る。
 #[cfg(test)]
-pub(super) fn probe_adts_configuration(
+fn probe_adts_configuration(
     bytes: &[u8],
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
@@ -590,6 +590,9 @@ fn unpack_element_order(order: u16) -> [(u8, u8); 2] {
 mod aac_elements;
 #[path = "codec_signaling/aac_tables.rs"]
 mod aac_tables;
+
+use aac_elements::AacPresentation;
+
 fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
     let mut bits = AudioConfigBits {
         bytes: asc,
@@ -603,13 +606,21 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
         return None;
     }
     let config = parse_program_config(&mut bits)?;
-    if config.comment_range.end != asc.len()
-        || config.object_type != 2
-        || audio_frequency(config.frequency_index)? != frequency
-    {
+    if config.object_type != 2 || audio_frequency(config.frequency_index)? != frequency {
         return None;
     }
-    Some(config)
+    match asc.len() - config.comment_range.end {
+        0 => Some(config),
+        // 11ビットのsyncExtensionType、AOT 5、SBR無効フラグと7ビットのゼロpadding。
+        3 if bits.read(11)? == 0x2b7
+            && bits.object_type()? == 5
+            && bits.read(1)? == 0
+            && bits.read(7)? == 0 =>
+        {
+            Some(config)
+        }
+        _ => None,
+    }
 }
 
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
@@ -687,7 +698,10 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
         return true;
     }
     match (lc_asc_program_config(first), lc_asc_program_config(second)) {
-        (Some(a), Some(b)) => first[..a.comment_range.start] == second[..b.comment_range.start],
+        (Some(a), Some(b)) => {
+            first[..a.comment_range.start] == second[..b.comment_range.start]
+                && first[a.comment_range.end..] == second[b.comment_range.end..]
+        }
         _ => false,
     }
 }
@@ -776,8 +790,6 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         fixed_mono_or_stereo: dual_mono == Some(false) && is_fixed_mono_or_stereo(configuration),
     }
 }
-
-pub use aac_elements::AacPresentation;
 
 struct AudioConfigBits<'a> {
     bytes: &'a [u8],
@@ -921,6 +933,36 @@ mod tests {
                 second_sce_tag: 1,
             })
         );
+    }
+
+    #[test]
+    fn out_of_band_asc_with_disabled_sbr_preserves_the_front_pair() {
+        let frame = [
+            0xff, 0xf9, 0x4c, 0, 2, 0x3f, 0xfc, 0x01, 0x54, 0, 0x84, 0x21, 0, 0x35, 0x40, 0,
+            0x70,
+        ];
+        let plain = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0];
+        let extended = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x00];
+        let expected = frame_presentation_dto(&frame).front_pair;
+        assert!(expected.is_some());
+        for asc in [plain.as_slice(), extended.as_slice()] {
+            let AacConfigurationProbe::Ready { configuration } =
+                probe_adts_configuration(&frame, Some(asc), false)
+            else {
+                panic!("有効な外部ASCの構成を取得できません");
+            };
+            assert_eq!(configuration.audio_specific_config_hex, hex(asc));
+            assert_eq!(configured_front_pair(asc), expected);
+            assert_eq!(matches_inherited_aac_configuration(&frame, asc), Some(true));
+        }
+        // ASCを再利用する判定では、SBRの明示と省略を区別する。
+        assert!(!same_aac_decoder_configuration(&plain, &extended));
+        assert_eq!(configured_front_pair(&extended[..11]), None);
+        for (index, byte) in [(9, 0x54), (10, 0xe6), (11, 0x80), (11, 0x01)] {
+            let mut unrecognized = extended;
+            unrecognized[index] = byte;
+            assert_eq!(configured_front_pair(&unrecognized), None);
+        }
     }
 
     #[test]
