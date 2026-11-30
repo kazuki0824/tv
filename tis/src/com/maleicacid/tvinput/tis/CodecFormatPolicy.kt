@@ -2,6 +2,7 @@ package com.maleicacid.tvinput.tis
 
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
+import com.maleicacid.tvinput.aribsi.AribAacConfiguration
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
@@ -147,7 +148,15 @@ internal object CodecFormatPolicy {
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null
-        return MediaFormat
+        return aacAudioFormat(config, signaledCodec)
+    }
+
+    @Suppress("MagicNumber")
+    internal fun aacAudioFormat(
+        config: AribAacConfiguration,
+        signaledCodec: String?,
+    ): MediaFormat =
+        MediaFormat
             .createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
                 config.extensionSamplingFrequency ?: config.samplingFrequency,
@@ -157,7 +166,6 @@ internal object CodecFormatPolicy {
                 setAacProfile(aacProfile(config.audioObjectType, signaledCodec))
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.audioSpecificConfig))
             }
-    }
 
     fun aacFormatWithProfile(
         format: MediaFormat,

@@ -889,7 +889,11 @@ class PlaybackPipeline(
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && CodecFormatPolicy.sameVideoConfiguration(previous.video, selection.video)
-        val sameAudioFormat = previous != null && CodecFormatPolicy.sameAudioConfiguration(previous, selection)
+        val sameAudioFormat =
+            previous != null &&
+                CodecFormatPolicy.sameAudioConfiguration(previous, selection) { asc ->
+                    asc != null && audioDecoder?.matchesConfiguredAac(asc) == true
+                }
         val sameAudioGraph =
             sameVideoClock && sameAudioFormat &&
                 audioDecoder?.canKeepChannelConfiguration(selection.audioChannelConfiguration) == true
@@ -905,6 +909,7 @@ class PlaybackPipeline(
             if (applied != true || switchGeneration != playbackGeneration) {
                 return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
             }
+            audioDecoder?.updateAacSignaling(audio, sameInput = true)
             audioDecoder?.channelConfiguration = selection.audioChannelConfiguration
             activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
             onAudioPresentationChanged(playbackGeneration)
@@ -939,6 +944,7 @@ class PlaybackPipeline(
                     }
                     return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"), previousInputClosed = true)
                 }
+                audioDecoder?.updateAacSignaling(audio, sameInput = false)
                 audioDecoder?.channelConfiguration = selection.audioChannelConfiguration
                 activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
                 onAudioPresentationChanged(playbackGeneration)
@@ -1218,7 +1224,7 @@ class PlaybackPipeline(
                 selection.audio?.takeIf {
                     (current.audio?.codecFacts?.audioConfigHex == null) != (it.codecFacts.audioConfigHex == null)
                 }
-            if (updatedAudio != null) decoder?.updateAacSignaling(updatedAudio)
+            if (updatedAudio != null) decoder?.updateAacSignaling(updatedAudio, sameInput = true)
             decoder?.channelConfiguration = configuration
             activeSelection =
                 current.copy(
@@ -2756,9 +2762,14 @@ class PlaybackPipeline(
             }
         }
 
-        fun updateAacSignaling(stream: AribElementaryStream) {
+        fun updateAacSignaling(
+            stream: AribElementaryStream,
+            sameInput: Boolean,
+        ) {
+            configuredAacMatchesInput =
+                sameInput && stream.codecFacts.audioConfigHex == null &&
+                (this.stream.codecFacts.audioConfigHex != null || configuredAacMatchesInput)
             this.stream = stream
-            configuredAacMatchesInput = stream.codecFacts.audioConfigHex == null
         }
 
         fun invalidateAudioInput() {
@@ -2881,14 +2892,19 @@ class PlaybackPipeline(
             bytes: ByteArray,
             current: () -> Boolean,
         ) {
-            if (!CodecHeaderProbe.isCompleteAdtsProgramFrame(bytes)) return
             try {
-                val format = inBandAacFormat(bytes) ?: return
+                val configuration =
+                    NativeAribSiParser.probeAacConfiguration(
+                        bytes,
+                        null,
+                        completeProgramFrameOnly = true,
+                    ) ?: return
                 if (!current()) return
+                val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
                 val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configured != null) restartForDetectedAacFormat(format, configured)
-            } catch (_: UnsupportedCodecFormat) {
+            } catch (_: IllegalArgumentException) {
                 // 構成を回収できない場合は、確認済みの入力の判定を維持する。
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)

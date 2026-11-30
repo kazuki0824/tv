@@ -2026,6 +2026,7 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Suppress("LongMethod")
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
     fun sameAudioSelectionAndPidOnlySwitchKeepVideoAndMediaSync() {
         Fixture().use { fixture ->
@@ -2114,6 +2115,49 @@ class PlaybackFilterAdmissionTest {
             val changedVideo = fixture.pipeline.switchAudio(fixture.tuner, next.copy(video = changedAvc, audio = stream))
             assertFalse(changedVideo.switchedAudio)
             assertEquals(listOf("有効な映像Surfaceを待機しています"), changedVideo.diagnostics)
+        }
+        ShadowMediaCodecList.reset()
+        registerAacDecoder()
+        verifyPidSwitchToSignaledAac("1190", expectReuse = true)
+        verifyPidSwitchToSignaledAac("1188", expectReuse = false)
+    }
+
+    private fun verifyPidSwitchToSignaledAac(
+        asc: String,
+        expectReuse: Boolean,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(codec = "AAC-LC")
+            val selection = initial.copy(audio = audio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val texture = SurfaceTexture(0)
+            fixture.codecTexture = texture
+            fixture.codecSurface = Surface(texture)
+            fixture.pipeline.setSurface(fixture.codecSurface)
+            val start = fixture.pipeline.start(fixture.tuner, channel, selection)
+            assertTrue(start.startedAudio && start.firstFramePending, start.diagnostics.toString())
+            fixture.feedAac(aacBytes("fff84c8002000433b42064000190000e"))
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000)
+            val oldVideo = ReflectionHelpers.getField<Filter>(fixture.pipeline, "videoFilter")
+            val oldAudio = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val sync = ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync")
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val next = audio.copy(elementaryPid = TsPid(0x111), codecFacts = AribCodecFacts(audioConfigHex = asc))
+            val switched = fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audio = next))
+            assertTrue(switched.switchedAudio, switched.diagnostics.toString())
+            assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
+            assertEquals(if (expectReuse) 0 else 1, Shadow.extract<NativeFilter>(oldVideo).closes)
+            assertEquals(expectReuse, start.generation == fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(expectReuse, sync === ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync"))
+            if (expectReuse) {
+                assertEquals(listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"), switched.diagnostics)
+                assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
+                assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+                assertEquals(next, ReflectionHelpers.getField<AribElementaryStream>(decoder, "stream"))
+            }
         }
     }
 
@@ -5657,6 +5701,7 @@ class PlaybackFilterAdmissionTest {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
             observedElementOrder: Int,
+            completeProgramFrameOnly: Boolean,
         ): AacConfigurationProbeDto {
             if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
                 throw NativeSiException("JNI_INPUT", "新ASC合成の障害注入")
@@ -5673,6 +5718,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeProgramFrameOnly),
             )
         }
 
