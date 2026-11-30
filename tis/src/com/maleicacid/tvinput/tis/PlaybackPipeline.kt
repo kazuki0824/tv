@@ -538,18 +538,19 @@ class PlaybackPipeline(
 
     fun audioPresentationOutput(
         service: ServiceKey,
-        facts: Map<TsPid, Boolean?>,
+        streams: List<AribElementaryStream>,
+        dualMonoFor: (Int?) -> Boolean?,
     ): AudioPresentationOutput? =
         runOnPlaybackExecutorBlocking {
             val selection = activeSelection?.takeIf { it.serviceKey == service }
             val pid = selection?.audio?.elementaryPid
-            if (pid == null || pid !in facts || audioFilter == null) {
-                null
-            } else {
-                val eit = facts[pid]
-                activeSelection = selection.copy(audioDualMono = eit)
-                audioDecoder?.presentationOutput(pid, eit)
-            }
+            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
+            val stream =
+                streams.firstOrNull { it.elementaryPid == pid && TunerSelectionPolicy.isSupportedAudioStream(it) }
+                    ?: return@runOnPlaybackExecutorBlocking null
+            val eit = dualMonoFor(stream.componentTag)
+            if (selection.audioDualMono != eit) activeSelection = selection.copy(audioDualMono = eit)
+            audioDecoder?.presentationOutput(pid, eit)
         }
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, VideoFormatInfo) -> Unit) {
@@ -967,20 +968,10 @@ class PlaybackPipeline(
         }
         val previous = activeSelection
         val previousAudio = previous?.audio
-        val previousVideo = previous?.video
-        val nextVideo = selection.video
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
-                previous.pcrPid == selection.pcrPid &&
-                previousVideo?.elementaryPid == nextVideo?.elementaryPid &&
-                previousVideo?.streamType == nextVideo?.streamType &&
-                previousVideo?.let { DecoderConfigurationIdentity.from(it) } ==
-                nextVideo?.let { DecoderConfigurationIdentity.from(it) }
-        val sameAudioFormat =
-            previous != null && previousAudio != null && previousAudio.streamType == audio.streamType &&
-                DecoderConfigurationIdentity
-                    .from(previousAudio, previous.audioChannelConfiguration)
-                    .matches(DecoderConfigurationIdentity.from(audio, selection.audioChannelConfiguration))
+                previous.pcrPid == selection.pcrPid && CodecFormatPolicy.sameVideoConfiguration(previous.video, selection.video)
+        val sameAudioFormat = previous != null && CodecFormatPolicy.sameAudioConfiguration(previous, selection)
         val sameAudioGraph = sameVideoClock && sameAudioFormat && audioDecoder != null
         val samePid = previousAudio?.elementaryPid == audio.elementaryPid
         if (sameAudioGraph && samePid && audioFilter != null) {
@@ -3164,7 +3155,7 @@ class PlaybackPipeline(
             val pair = if (value.dualMono == null && sameConfiguration) receivedFrontPair else value.frontPair
             val order = value.elementOrder ?: receivedAacElementOrder.takeIf { sameConfiguration }
             val samePresentation = sameConfiguration && aacDualMono == fact && receivedFrontPair == pair
-            // 構成キーと主副が同じでも、判定できた音声要素の配置が変われば照合する。
+            // ADTSの規格フィールドと主副が同じでも、判定できた音声要素の配置が変われば照合する。
             val recheckConfiguration = !sameConfiguration || value.hasProgramConfig || order != receivedAacElementOrder
             if (recheckConfiguration && restartForInBandAacChange(bytes, value, current)) return
             val recoveredFrontPair = retryConfiguredFrontPair(value)

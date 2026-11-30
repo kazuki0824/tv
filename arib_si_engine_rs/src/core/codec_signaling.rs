@@ -1,4 +1,6 @@
-use crate::codec_probe_dto::{AacFramePresentationDto, AacFrontPairDto, AacProbeStatusDto};
+use crate::codec_probe_dto::{
+    AacFramePresentationDto, AacFrontPairDto, AacProbeStatusDto, AdtsConfigurationDto,
+};
 use serde::Serialize;
 
 /// PMT ES記述子から取得した放送事実。復号器の対応可否は含まない。
@@ -376,40 +378,33 @@ fn probe_adts_configuration(
     )
 }
 
-/// observationは同じ完全フレームについてframe_presentation_dtoが確定した構成キーと要素順。
+/// observationは同じ完全フレームについて確認済みのADTS規格フィールドと要素順。
 pub fn probe_adts_configuration_with_observed_layout(
     bytes: &[u8],
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
-    observation: Option<(u16, u16)>,
+    observation: Option<(AdtsConfigurationDto, u16)>,
 ) -> AacConfigurationProbe {
     let mut cursor = 0usize;
     while let Some(header) = bytes.get(cursor..).and_then(|tail| tail.get(..7)) {
-        if header[0] != 0xff || header[1] & 0xf6 != 0xf0 {
+        let Some(header) = aac_elements::read_adts_header(header) else {
             cursor += 1;
             continue;
-        }
-        let header_size = if header[1] & 1 == 0 { 9 } else { 7 };
-        let object_type = (header[2] >> 6) + 1;
-        let frequency_index = (header[2] >> 2) & 15;
+        };
+        let header_size = header.payload;
+        let object_type = header.configuration.profile as u8 + 1;
+        let frequency_index = header.configuration.sampling_frequency_index as u8;
         let Some(frequency) = audio_frequency(frequency_index) else {
             cursor += 1;
             continue;
         };
-        let configuration = ((header[2] & 1) << 2) | (header[3] >> 6);
-        let length = (usize::from(header[3] & 3) << 11)
-            | (usize::from(header[4]) << 3)
-            | usize::from(header[5] >> 5);
-        if length < header_size {
-            cursor += 1;
-            continue;
-        }
-        if object_type != 2 || header[6] & 3 != 0 {
+        let configuration = header.configuration.channel_configuration as u8;
+        if object_type != 2 || header.raw_data_blocks != 0 {
             return AacConfigurationProbe::Invalid {
                 reason: "ADTSのobject typeまたはraw data block数が未対応です",
             };
         }
-        let frame_end = cursor + length;
+        let frame_end = cursor + header.length;
         if cursor + header_size > bytes.len() {
             return AacConfigurationProbe::Pending;
         }
@@ -564,12 +559,13 @@ fn configuration_elements_without_pce(
     bytes: &[u8],
     cursor: usize,
     frame_end: usize,
-    observation: Option<(u16, u16)>,
+    observation: Option<(AdtsConfigurationDto, u16)>,
 ) -> Option<[(u8, u8); 2]> {
-    if let Some((key, order)) = observation {
+    if let Some((configuration, order)) = observation {
         if cursor == 0
             && frame_end == bytes.len()
-            && aac_elements::adts_frame_header(bytes) == Some((frame_end, key))
+            && aac_elements::adts_frame_header(bytes)
+                .is_some_and(|header| header.length == frame_end && header.configuration == configuration)
         {
             return Some(unpack_element_order(order));
         }
@@ -645,10 +641,11 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
-    let (_, configuration) = aac_elements::adts_frame_header(frame)?;
-    let parsed = aac_elements::parse_frame(frame)?;
+    let header = aac_elements::adts_frame_header(frame)?;
+    let parsed = aac_elements::parse_frame_with_header(frame, &header)?;
     matches_aac_layout(
-        configuration,
+        header.configuration.sampling_frequency_index as u8,
+        header.configuration.channel_configuration as u8,
         Some(parsed.first_elements),
         parsed.has_program_config,
         asc,
@@ -657,12 +654,14 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
 
 /// 完全に構文確認済みのPCEなしADTSを、最終的に採用したASCと照合する。
 pub fn matches_observed_aac_configuration(
-    configuration: u16,
+    frequency_index: u8,
+    channel_configuration: u8,
     element_order: Option<u16>,
     asc: &[u8],
 ) -> Option<bool> {
     matches_aac_layout(
-        configuration,
+        frequency_index,
+        channel_configuration,
         element_order.map(unpack_element_order),
         false,
         asc,
@@ -670,13 +669,12 @@ pub fn matches_observed_aac_configuration(
 }
 
 fn matches_aac_layout(
-    configuration: u16,
+    frequency_index: u8,
+    channel_configuration: u8,
     elements: Option<[(u8, u8); 2]>,
     has_program_config: bool,
     asc: &[u8],
 ) -> Option<bool> {
-    let channel_configuration = adts_channel_configuration(configuration);
-    let frequency_index = ((configuration >> 4) & 15) as u8;
     // ADTSの通常probeで生成する2バイトの固定構成AAC LC ASC。
     if asc.len() == 2 && asc[1] & 0x07 == 0 {
         let fixed = parse_asc_header(asc)?;
@@ -730,7 +728,7 @@ pub fn matches_confirmed_fixed_adts(
     prefix: [u8; 8],
     protected_payload_start: u8,
     frame_length: usize,
-    confirmed_configuration: u16,
+    confirmed_configuration: AdtsConfigurationDto,
 ) -> bool {
     let payload_start = if aac_elements::adts_payload_offset(prefix[1]) == 7 {
         prefix[7]
@@ -741,46 +739,45 @@ pub fn matches_confirmed_fixed_adts(
     is_fixed_mono_or_stereo(confirmed_configuration)
         && prefix[6] & 3 == 0
         && payload_start >> 5 != 5
-        && aac_elements::adts_frame_header(&prefix) == Some((frame_length, confirmed_configuration))
+        && aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
+            header.length == frame_length && header.configuration == confirmed_configuration
+        })
 }
 
-fn adts_channel_configuration(configuration: u16) -> u8 {
-    (configuration & 7) as u8
-}
-
-fn is_fixed_mono_or_stereo(configuration: u16) -> bool {
-    matches!(adts_channel_configuration(configuration), 1 | 2)
+fn is_fixed_mono_or_stereo(configuration: AdtsConfigurationDto) -> bool {
+    matches!(configuration.channel_configuration, 1 | 2)
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     if frame.len() < 7 {
         return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending, None);
     }
-    let Some((declared_length, configuration)) = aac_elements::adts_frame_header(frame) else {
+    let Some(header) = aac_elements::adts_frame_header(frame) else {
         return AacFramePresentationDto::unresolved(
             AacProbeStatusDto::Invalid,
             Some("ADTSヘッダが不正です"),
         );
     };
-    if frame.len() < declared_length {
+    if frame.len() < header.length {
         return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending, None);
     }
-    if frame.len() != declared_length {
+    if frame.len() != header.length {
         return AacFramePresentationDto::unresolved(
             AacProbeStatusDto::Invalid,
             Some("ADTSの宣言長が入力と一致しません"),
         );
     }
+    let configuration = header.configuration;
     let (dual_mono, front_pair, element_order, has_program_config) =
-        match aac_elements::parse_frame(frame) {
+        match aac_elements::parse_frame_with_header(frame, &header) {
             Some(parsed) => {
                 let dual_mono = parsed.presentation == AacPresentation::DualMono;
                 let front_pair = dual_mono.then(|| {
                     let tags = parsed.first_elements.map(|(_, tag)| tag);
-                    AacFrontPairDto::new((frame[2] >> 2) & 15, tags)
+                    AacFrontPairDto::new(configuration.sampling_frequency_index as u8, tags)
                 });
                 // 構成0の2要素を、型とタグを各4ビットで並べた比較値にする。
-                let element_order = (adts_channel_configuration(configuration) == 0).then(|| {
+                let element_order = (configuration.channel_configuration == 0).then(|| {
                     i32::from(u16::from_be_bytes(
                         parsed.first_elements.map(|(kind, tag)| (kind << 4) | tag),
                     ))
@@ -794,14 +791,13 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
             }
             None => {
                 // 主副を確定できなくても、先頭PCEがあれば構成probeに照合を委ねる。
-                let payload = aac_elements::adts_payload_offset(frame[1]);
-                (None, None, None, frame[payload] >> 5 == 5)
+                (None, None, None, frame[header.payload] >> 5 == 5)
             }
         };
     AacFramePresentationDto {
         status: AacProbeStatusDto::Ready,
         reason: None,
-        configuration: Some(i32::from(configuration)),
+        configuration: Some(configuration),
         dual_mono,
         front_pair,
         element_order,
@@ -861,10 +857,37 @@ mod tests {
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
 
     #[test]
+    fn adts_configuration_keeps_the_four_header_fields() {
+        for mpeg_id in 0..=1 {
+            for profile in 0..=3 {
+                for frequency_index in 0..13 {
+                    for channels in 0..=7 {
+                        let mut frame = [0xff, 0xf1, 0, 0, 2, 0, 0xfc];
+                        frame[1] |= mpeg_id << 3;
+                        frame[2] = (profile << 6) | (frequency_index << 2) | (channels >> 2);
+                        frame[3] = (channels & 3) << 6;
+                        let expected = AdtsConfigurationDto {
+                            mpeg_id: i32::from(mpeg_id),
+                            profile: i32::from(profile),
+                            sampling_frequency_index: i32::from(frequency_index),
+                            channel_configuration: i32::from(channels),
+                        };
+                        assert_eq!(aac_elements::adts_frame_header(&frame).unwrap().configuration, expected);
+                        frame[2] ^= 2;
+                        assert_eq!(aac_elements::adts_frame_header(&frame).unwrap().configuration, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn confirmed_fixed_adts_checks_length_configuration_and_leading_pce() {
         let protected = [0xff, 0xf8, 0x4c, 0x80, 2, 0, 4, 0x33];
         let unprotected = [0xff, 0xf9, 0x4c, 0x80, 1, 0xc0, 4, 0x20];
-        let (length, configuration) = aac_elements::adts_frame_header(&protected).unwrap();
+        let header = aac_elements::adts_frame_header(&protected).unwrap();
+        let length = header.length;
+        let configuration = header.configuration;
         assert!(matches_confirmed_fixed_adts(
             protected,
             0x20,
