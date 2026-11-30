@@ -40,6 +40,8 @@ object PlaybackStartTransitions {
         selection: TunerController.AvStreamSelection,
         requiresCas: Boolean,
         casLinkageReady: Boolean,
+        canKeepAudio: (TunerController.AvStreamSelection, TunerController.AvStreamSelection) -> Boolean =
+            { previous, next -> CodecFormatPolicy.sameAudioConfiguration(previous, next) },
     ): Boolean {
         val previous = request(state) ?: return true
         val input = previous.selection
@@ -56,7 +58,7 @@ object PlaybackStartTransitions {
                     PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(input.audioChannelConfiguration) !=
                     PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
             ) ||
-            !CodecFormatPolicy.sameAudioConfiguration(input, selection)
+            !canKeepAudio(input, selection)
     }
 
     fun allowRetry(state: PlaybackStartState): PlaybackStartState =

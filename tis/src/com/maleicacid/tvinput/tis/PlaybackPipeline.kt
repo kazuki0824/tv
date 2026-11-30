@@ -1176,11 +1176,11 @@ class PlaybackPipeline(
         }
     }
 
-    internal fun refreshAudioChannelConfiguration(selection: TunerController.AvStreamSelection): Boolean =
+    internal fun refreshAudioConfig(selection: TunerController.AvStreamSelection): Boolean =
         runOnPlaybackExecutorBlocking {
-            if (released.get()) return@runOnPlaybackExecutorBlocking true
-            val current = activeSelection ?: return@runOnPlaybackExecutorBlocking true
-            // EITは出力世代ではなくサービスとESに属する。経路再生成後も同じ選択の現ownerへ反映する。
+            if (released.get()) return@runOnPlaybackExecutorBlocking false
+            val current = activeSelection ?: return@runOnPlaybackExecutorBlocking false
+            // PMT/EITは出力世代ではなくサービスとESに属する。経路再生成後も同じ選択の現ownerと照合する。
             if (current.serviceKey != selection.serviceKey ||
                 current.audio?.elementaryPid != selection.audio?.elementaryPid
             ) {
@@ -1188,9 +1188,24 @@ class PlaybackPipeline(
             }
             val configuration = selection.audioChannelConfiguration
             val decoder = audioDecoder
-            if (decoder?.canKeepChannelConfiguration(configuration) == false) return@runOnPlaybackExecutorBlocking false
+            val sameConfiguration =
+                CodecFormatPolicy.sameAudioConfiguration(current, selection) { asc ->
+                    decoder?.matchesConfiguredAac(asc) == true
+                }
+            if (!sameConfiguration || decoder?.canKeepChannelConfiguration(configuration) == false) {
+                return@runOnPlaybackExecutorBlocking false
+            }
+            val lateAudio =
+                selection.audio?.takeIf {
+                    current.audio?.codecFacts?.audioConfigHex == null && it.codecFacts.audioConfigHex != null
+                }
+            if (lateAudio != null) decoder?.acceptSignaledAac(lateAudio)
             decoder?.channelConfiguration = configuration
-            activeSelection = current.copy(audioChannelConfiguration = configuration)
+            activeSelection =
+                current.copy(
+                    audio = lateAudio ?: current.audio,
+                    audioChannelConfiguration = configuration,
+                )
             true
         }
 
@@ -2660,7 +2675,7 @@ class PlaybackPipeline(
     @Suppress("LongParameterList", "TooManyFunctions")
     private inner class AudioDecoderPipeline(
         private val kind: AudioCodecKind,
-        private val stream: AribElementaryStream,
+        private var stream: AribElementaryStream,
         var channelConfiguration: String?,
         dualMono: Boolean?,
         initialDualMonoPresentation: DualMonoPresentation,
@@ -2692,6 +2707,15 @@ class PlaybackPipeline(
 
         fun aacFormatForRestart(): MediaFormat? =
             configuredAacFormat.takeIf { configuredAacMatchesInput && aacInputCurrent?.invoke() == true }
+
+        fun matchesConfiguredAac(asc: String): Boolean =
+            hasConfiguredCodec() &&
+                configuredAacAsc?.let { NativeAribSiParser.sameSignaledAacDecoderConfiguration(it, asc) } == true
+
+        fun acceptSignaledAac(stream: AribElementaryStream) {
+            this.stream = stream
+            configuredAacFormat = null
+        }
 
         fun invalidateAudioInput() {
             startupAacFormat = null
@@ -2776,7 +2800,7 @@ class PlaybackPipeline(
             sample: MediaSample,
             current: () -> Boolean,
         ): Boolean {
-            val configuration = receivedAacFrame?.takeIf { it.fixedMonoOrStereo }?.configuration ?: return false
+            val configuration = receivedAacFrame?.takeIf { it.fixedAdtsConfiguration }?.configuration ?: return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
@@ -2821,9 +2845,9 @@ class PlaybackPipeline(
             if (recheckConfiguration && restartForInBandAacChange(bytes, value, current)) return
             val recoveredFrontPair = retryConfiguredFrontPair(value)
             receivedAacElementOrder = order
+            receivedAacFrame = value
             if (samePresentation && !recoveredFrontPair) return
             receivedFrontPair = pair
-            receivedAacFrame = value
             aacDualMono = fact
             reconcilePresentation()
             onAudioPresentationChanged(generation)

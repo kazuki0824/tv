@@ -280,6 +280,8 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeDecodeAribString(bytes: ByteArray): String?
 
     companion object {
+        private const val MAX_SIGNALED_ASC_BYTES = 255
+
         private fun requireNativeString(value: String?): String {
             if (value == null) {
                 throw NativeSiException("JNI_OUTPUT", "JNIが例外なしのnullを返しました")
@@ -315,7 +317,7 @@ class NativeAribSiParser : AutoCloseable {
             val result =
                 nativeProbeAacConfiguration(
                     adts,
-                    ascHex?.let { codecConfigBytes(it, 255) },
+                    ascHex?.let { codecConfigBytes(it, MAX_SIGNALED_ASC_BYTES) },
                     inferMissingPceLayout,
                     adtsConfiguration?.mpegId ?: -1,
                     adtsConfiguration?.profile ?: -1,
@@ -361,13 +363,22 @@ class NativeAribSiParser : AutoCloseable {
             second: ByteArray,
         ): Boolean = nativeSameAacDecoderConfiguration(first, second)
 
-        @Suppress("MagicNumber")
         internal fun sameSignaledAacDecoderConfiguration(
             first: String,
             second: String,
+        ): Boolean = compareSignaledAacDecoderConfiguration(second) { codecConfigBytes(first, MAX_SIGNALED_ASC_BYTES) }
+
+        internal fun sameSignaledAacDecoderConfiguration(
+            first: ByteArray,
+            second: String,
+        ): Boolean = compareSignaledAacDecoderConfiguration(second) { first }
+
+        private inline fun compareSignaledAacDecoderConfiguration(
+            second: String,
+            first: () -> ByteArray,
         ): Boolean =
             try {
-                sameAacDecoderConfiguration(codecConfigBytes(first, 255), codecConfigBytes(second, 255))
+                sameAacDecoderConfiguration(first(), codecConfigBytes(second, MAX_SIGNALED_ASC_BYTES))
             } catch (_: IllegalArgumentException) {
                 false
             } catch (error: NativeSiException) {

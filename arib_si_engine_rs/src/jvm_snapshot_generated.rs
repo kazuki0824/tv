@@ -298,7 +298,7 @@ pub(super) fn aac_frame_to_java<'local>(
             JValue::Object(&pair),
             JValue::Object(&element_order),
             JValue::Bool(u8::from(value.has_program_config)),
-            JValue::Bool(u8::from(value.fixed_mono_or_stereo)),
+            JValue::Bool(u8::from(value.fixed_adts_configuration)),
         ],
     );
     for object in [status, reason, configuration, fact, pair, element_order] {

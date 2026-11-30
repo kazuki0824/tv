@@ -723,9 +723,16 @@ class MaleicacidLiveSession(
         val stateBeforeAttempt = playbackState
         val requiresCas = servicePolicy.requiresCas
         val protectedLinkage = requiresCas && casLinkageReady
-        if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, selection, requiresCas, protectedLinkage) &&
-            keepPlaybackAudioChannelConfiguration(stateBeforeAttempt, selection)
-        ) {
+        val shouldAttempt =
+            PlaybackStartTransitions.shouldAttempt(
+                stateBeforeAttempt,
+                selection,
+                requiresCas,
+                protectedLinkage,
+            ) { previous, next ->
+                keepPlaybackAudioConfiguration(stateBeforeAttempt, previous, next)
+            }
+        if (!shouldAttempt) {
             PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
@@ -769,14 +776,20 @@ class MaleicacidLiveSession(
         return started
     }
 
-    private fun keepPlaybackAudioChannelConfiguration(
+    private fun keepPlaybackAudioConfiguration(
         state: PlaybackStartState,
+        previous: TunerController.AvStreamSelection,
         selection: TunerController.AvStreamSelection,
     ): Boolean {
-        val previous = PlaybackStartTransitions.request(state)?.selection
-        return previous?.audioChannelConfiguration == selection.audioChannelConfiguration ||
-            (state !is PlaybackStartState.Started && state !is PlaybackStartState.WaitingFirstOutput) ||
-            tunerController.refreshAudioChannelConfiguration(selection)
+        val active = state is PlaybackStartState.Started || state is PlaybackStartState.WaitingFirstOutput
+        val ascArrived =
+            previous.audio?.codecFacts?.audioConfigHex == null && selection.audio?.codecFacts?.audioConfigHex != null
+        val channelConfigurationChanged = previous.audioChannelConfiguration != selection.audioChannelConfiguration
+        return if (active && (ascArrived || channelConfigurationChanged)) {
+            tunerController.refreshAudioConfig(selection)
+        } else {
+            CodecFormatPolicy.sameAudioConfiguration(previous, selection)
+        }
     }
 
     private fun hasPlaybackInput(

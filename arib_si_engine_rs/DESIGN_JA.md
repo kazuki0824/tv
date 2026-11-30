@@ -376,7 +376,7 @@ Java VMが例外を保持している場合（メモリー不足など）は、�
 
 ADTSヘッダは起動probe・構文走査・固定構成の確認で共通に読み、MPEG ID・profile・sampling frequency index・channel configurationを `AdtsConfigurationDto` の各フィールドで渡す。継続照合に必要な同一性はこの4フィールドを直接比較する。
 
-`AacFramePresentationDto.fixedMonoOrStereo` は、ADTS構成1または2の音声要素を構文解析で確認できた場合だけ真とする。確認済み固定モノラル・ステレオの継続照合は、先頭の数byteと実入力長を受けて、共通のADTSヘッダ解釈で宣言長・ADTSの規格フィールドの一致と、構成1または2、単一raw data block、先頭PCEの不在を確かめる。結果は既存の確認を保持できるかの真偽値であり、新しいpayloadの構文判定は返さない。
+`AacFramePresentationDto.fixedAdtsConfiguration` は、PCEのないADTS固定構成1〜6の音声要素を構文解析で確認できた場合だけ真とする。確認済み固定構成の継続照合は、先頭の数byteと実入力長を受けて、共通のADTSヘッダ解釈で宣言長・ADTSの規格フィールドの一致と、構成1〜6、単一raw data block、先頭PCEの不在を確かめる。結果は既存の確認を保持できるかの真偽値であり、新しいpayloadの構文判定は返さない。
 
 Rust は少なくとも以下の JNI API 相当を提供する。
 
@@ -484,11 +484,11 @@ PMT ESのAVC video descriptor、MPEG-4 audio descriptor、MPEG-4 audio extension
 
 #### AAC構文とASCの要素配置
 
-主・副に対応する前方2 SCEは、AACの周波数indexと送出順の第1・第2 SCEタグを `AacFrontPairDto` として返す。設定済みASCでは検証済みPCE、受信ADTSでは二重音声が確定した完全フレームから取得する。
+主・副に対応する前方2 SCEは、AACの周波数indexと送出順の第1・第2 SCEタグを `AacFrontPairDto` として返す。設定済みASCでは検証済みPCE、受信ADTSでは二重音声が確定した完全フレームから取得する。PCEがある場合はFDKの高さ拡張を確認し、全要素が通常の高さにある配置で前方2 SCEを認定する。
 
-外部AAC LC ASCの配置確認では、PCE後にSBR無効を明示するsync extension、またはそれにPS無効のsync extensionが続く場合も、ゼロ埋めを確認して同じ配置として扱う。未知・不完全・有効化された拡張では配置を確定しない。デコーダ構成の同一性を判定するときはPCEコメントを除き、末尾の拡張も比較する。[ISO/IEC 14496-3:2009/Amd.1 表1.15](https://cdn.standards.iteh.ai/samples/53944/df43eb467f3f4c9e935c26babad9de3d/ISO-IEC-14496-3-2009-Amd-1-2009.pdf)
+外部AAC LC ASCの配置確認では、PCE後にSBR無効を明示するsync extension、またはそれにPS無効のsync extensionが続く場合も、ゼロ埋めを確認して同じ配置として扱う。未知・不完全・有効化された拡張では配置を確定しない。[ISO/IEC 14496-3:2009/Amd.1 表1.15](https://cdn.standards.iteh.ai/samples/53944/df43eb467f3f4c9e935c26babad9de3d/ISO-IEC-14496-3-2009-Amd-1-2009.pdf)
 
-デコーダ構成の同一性は、AAC LCに加えて、明示SBRまたは同期拡張でSBRを持つLCコアのASCにも同じPCE読取を使う。先頭設定のバイト列とPCEコメント後の拡張を比較し、コメントの長さと内容だけを除外する。
+デコーダ構成の同一性は、AAC LCに加えて、明示SBRまたは同期拡張でSBRを持つLCコアのASCにも同じPCE読取を使う。先頭設定のバイト列、PCEコメント後の拡張、FDKがコメント先頭から読む高さ情報を比較する。高さ拡張は同期値・範囲・CRC-8を確認し、不正な拡張を持つ異なるASCを同一視しない。テキストコメントの差は構成比較から除外する。
 
 `codec_signaling`はASC内とADTS内のPCEを同一の純粋構文処理で読む。SI収集stateを作らない独立JNI entryで、有限なADTS startup入力と任意のPMT ASCから`Pending` / `Invalid` / `Ready(AacAdtsConfiguration)`を返す。JNI transport は `codec_probe_dto.rs` の `AacConfigurationProbeDto` / `AacAdtsConfigurationDto` / `AacProbeStatusDto` をRust側SSOTとし、SI snapshotと同じhost-only serde-reflection / serde-generate経路で生成したKotlin bindingを直接構築する。codec probeの結果をJSON文字列、`JSONObject`、dynamic field-name lookupへ変換しない。これはcodec構成metadataの解析であり、TS/PES demux、AU再構成、decoder選択、再生可否policyは担当しない。ARIBで用いるLC coreのPCEについて、profile・sampling frequencyの一致、要素参照の重複禁止、CC数0、mono/stereo mixdown不使用を検証する。channel_configuration=0はPCEのSCE/CPE/LFEからchannel countを求め、欠落を1chへ昇格しない。帯域内PCEからASCへ移す場合はPCE fieldとcomment原bytesを保ち、byte alignmentだけASCの起点に合わせる。根拠は[ISO/IEC 14496-3:2009 Table 4.2とADTS節](https://csclub.uwaterloo.ca/~pbarfuss/ISO14496-3-2009.pdf)、[ARIB STD-B32 3.11-E1 Part 2 5.2.3 / 6.2.3](https://www.arib.or.jp/english/html/overview/doc/6-STD-B32v3_11-2p3-E1.pdf)とする。
 
