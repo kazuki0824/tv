@@ -81,40 +81,16 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, profile.level)
     }
 
-    // H.265のprofile/tier/levelをAndroid公開定数へ写像する。放送の対応範囲は開発規則を正とする。
+    // AACのAudio Object Typeを、MediaFormatへ渡すAndroidプロファイルに写像する。
     @Suppress("MagicNumber")
-    fun configureHevc(
-        format: MediaFormat,
-        value: HevcConfigParser.ProfileTierLevel,
-    ) {
-        if (value.profileSpace != 0 || value.highTier) {
-            throw UnsupportedCodecFormat("未対応のHEVC profile space/tierです: $value")
-        }
-        val profile =
-            when (value.profileIdc) {
-                1 -> CodecProfileLevel.HEVCProfileMain
-                2 -> CodecProfileLevel.HEVCProfileMain10
-                else -> null
-            }
-        val level = hevcMainTierLevel(value.levelIdc)
-        if (profile == null || level == null) {
-            throw UnsupportedCodecFormat("未対応のHEVC profile/levelです: $value")
-        }
-        format.setInteger(MediaFormat.KEY_PROFILE, profile)
-        format.setInteger(MediaFormat.KEY_LEVEL, level)
-    }
-
-    @Suppress("MagicNumber")
-    private fun hevcMainTierLevel(levelIdc: Int): Int? =
-        when (levelIdc) {
-            30 -> CodecProfileLevel.HEVCMainTierLevel1
-            60 -> CodecProfileLevel.HEVCMainTierLevel2
-            63 -> CodecProfileLevel.HEVCMainTierLevel21
-            90 -> CodecProfileLevel.HEVCMainTierLevel3
-            93 -> CodecProfileLevel.HEVCMainTierLevel31
-            120 -> CodecProfileLevel.HEVCMainTierLevel4
-            123 -> CodecProfileLevel.HEVCMainTierLevel41
-            else -> null
+    fun aacProfile(
+        audioObjectType: Int?,
+        signaledCodec: String?,
+    ): Int =
+        when {
+            audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> CodecProfileLevel.AACObjectHE_PS
+            audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
+            else -> CodecProfileLevel.AACObjectLC
         }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -136,12 +112,8 @@ internal object CodecFormatPolicy {
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null
-        val profile =
-            when {
-                config.audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
-                config.audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
-                else -> CodecProfileLevel.AACObjectLC
-            }
+        val profile = aacProfile(config.audioObjectType, signaledCodec)
+        if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
         return MediaFormat
             .createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
