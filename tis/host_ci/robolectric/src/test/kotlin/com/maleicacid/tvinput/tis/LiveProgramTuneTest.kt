@@ -152,8 +152,15 @@ class LiveProgramTuneTest {
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
         check(provider.obsoleteQueries > 0)
         val queriesBeforeVideo = provider.obsoleteQueries
-        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
-        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+        val selection =
+            TunerController.AvStreamSelection(
+                key,
+                null,
+                snapshot.services.single { it.serviceKey == key }.streams.single(),
+                null,
+            )
+        val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, 7L))
         val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
