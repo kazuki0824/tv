@@ -609,18 +609,20 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
     if config.object_type != 2 || audio_frequency(config.frequency_index)? != frequency {
         return None;
     }
-    match asc.len() - config.comment_range.end {
-        0 => Some(config),
-        // 11ビットのsyncExtensionType、AOT 5、SBR無効フラグと7ビットのゼロpadding。
-        3 if bits.read(11)? == 0x2b7
-            && bits.object_type()? == 5
-            && bits.read(1)? == 0
-            && bits.read(7)? == 0 =>
-        {
-            Some(config)
-        }
-        _ => None,
+    let extension_bytes = asc.len() - config.comment_range.end;
+    if extension_bytes == 0 {
+        return Some(config);
     }
+    if bits.read(11)? != 0x2b7 || bits.object_type()? != 5 || bits.read(1)? != 0 {
+        return None;
+    }
+    // SBR無効の後はゼロ埋め、またはPS無効の拡張に続くゼロ埋めだけを認める。
+    let valid_tail = match extension_bytes {
+        3 => bits.read(7)? == 0,
+        4 => bits.read(11)? == 0x548 && bits.read(1)? == 0 && bits.read(3)? == 0,
+        _ => false,
+    };
+    valid_tail.then_some(config)
 }
 
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
@@ -936,15 +938,16 @@ mod tests {
     }
 
     #[test]
-    fn out_of_band_asc_with_disabled_sbr_preserves_the_front_pair() {
+    fn out_of_band_asc_with_disabled_sbr_and_ps_preserves_the_front_pair() {
         let frame = [
             0xff, 0xf9, 0x4c, 0, 2, 0x3f, 0xfc, 0x01, 0x54, 0, 0x84, 0x21, 0, 0x35, 0x40, 0, 0x70,
         ];
         let plain = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0];
-        let extended = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x00];
-        let expected = frame_presentation_dto(&frame).front_pair;
-        assert!(expected.is_some());
-        for asc in [plain.as_slice(), extended.as_slice()] {
+        let sbr_off = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x00];
+        let sbr_ps_off = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x54, 0x80];
+        let expected = Some(AacFrontPairDto::new(3, [0, 1]));
+        assert_eq!(frame_presentation_dto(&frame).front_pair, expected);
+        for asc in [&plain[..], &sbr_off[..], &sbr_ps_off[..]] {
             let AacConfigurationProbe::Ready { configuration } =
                 probe_adts_configuration(&frame, Some(asc), false)
             else {
@@ -954,12 +957,20 @@ mod tests {
             assert_eq!(configured_front_pair(asc), expected);
             assert_eq!(matches_inherited_aac_configuration(&frame, asc), Some(true));
         }
-        // ASCを再利用する判定では、SBRの明示と省略を区別する。
-        assert!(!same_aac_decoder_configuration(&plain, &extended));
-        assert_eq!(configured_front_pair(&extended[..11]), None);
+        // ASCを再利用する判定では、SBR・PSの明示と省略を区別する。
+        assert!(!same_aac_decoder_configuration(&plain, &sbr_off));
+        assert!(!same_aac_decoder_configuration(&sbr_off, &sbr_ps_off));
+        assert_eq!(configured_front_pair(&sbr_off[..11]), None);
+        assert_eq!(configured_front_pair(&sbr_ps_off[..12]), None);
         for (index, byte) in [(9, 0x54), (10, 0xe6), (11, 0x80), (11, 0x01)] {
-            let mut unrecognized = extended;
+            let mut unrecognized = sbr_off;
             unrecognized[index] = byte;
+            assert_eq!(configured_front_pair(&unrecognized), None);
+        }
+        // 未知の拡張識別子、PS有効、ゼロでない埋めビット。
+        for last_byte in [0x90, 0x88, 0x81] {
+            let mut unrecognized = sbr_ps_off;
+            unrecognized[12] = last_byte;
             assert_eq!(configured_front_pair(&unrecognized), None);
         }
     }

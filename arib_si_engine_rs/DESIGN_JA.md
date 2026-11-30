@@ -511,7 +511,7 @@ PMT ESのAVC video descriptor、MPEG-4 audio descriptor、MPEG-4 audio extension
 
 主・副に対応する前方2 SCEは、AACの周波数indexと送出順の第1・第2 SCEタグを `AacFrontPairDto` として返す。設定済みASCでは検証済みPCE、受信ADTSでは二重音声が確定した完全フレームから取得する。
 
-外部AAC LC ASCの配置確認では、PCE後にSBR無効を明示するsync extensionとゼロpaddingがある場合も同じ配置として扱う。未知・不完全・有効化された拡張では配置を確定しない。デコーダ構成の同一性を判定するときはPCEコメントを除き、末尾の拡張も比較する。
+外部AAC LC ASCの配置確認では、PCE後にSBR無効を明示するsync extension、またはそれにPS無効のsync extensionが続く場合も、ゼロ埋めを確認して同じ配置として扱う。未知・不完全・有効化された拡張では配置を確定しない。デコーダ構成の同一性を判定するときはPCEコメントを除き、末尾の拡張も比較する。[ISO/IEC 14496-3:2009/Amd.1 表1.15](https://cdn.standards.iteh.ai/samples/53944/df43eb467f3f4c9e935c26babad9de3d/ISO-IEC-14496-3-2009-Amd-1-2009.pdf)
 
 `codec_signaling`はASC内とADTS内のPCEを同一の純粋構文処理で読む。SI収集stateを作らない独立JNI entryで、有限なADTS startup入力と任意のPMT ASCから`Pending` / `Invalid` / `Ready(AacAdtsConfiguration)`を返す。JNI transport は `codec_probe_dto.rs` の `AacConfigurationProbeDto` / `AacAdtsConfigurationDto` / `AacProbeStatusDto` をRust側SSOTとし、SI snapshotと同じhost-only serde-reflection / serde-generate経路で生成したKotlin bindingを直接構築する。codec probeの結果をJSON文字列、`JSONObject`、dynamic field-name lookupへ変換しない。これはcodec構成metadataの解析であり、TS/PES demux、AU再構成、decoder選択、再生可否policyは担当しない。ARIBで用いるLC coreのPCEについて、profile・sampling frequencyの一致、要素参照の重複禁止、CC数0、mono/stereo mixdown不使用を検証する。channel_configuration=0はPCEのSCE/CPE/LFEからchannel countを求め、欠落を1chへ昇格しない。帯域内PCEからASCへ移す場合はPCE fieldとcomment原bytesを保ち、byte alignmentだけASCの起点に合わせる。根拠は[ISO/IEC 14496-3:2009 Table 4.2とADTS節](https://csclub.uwaterloo.ca/~pbarfuss/ISO14496-3-2009.pdf)、[ARIB STD-B32 3.11-E1 Part 2 5.2.3 / 6.2.3](https://www.arib.or.jp/english/html/overview/doc/6-STD-B32v3_11-2p3-E1.pdf)とする。
 
