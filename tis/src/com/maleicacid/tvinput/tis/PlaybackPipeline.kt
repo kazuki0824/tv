@@ -3266,7 +3266,8 @@ class PlaybackPipeline(
                 val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (_: IllegalArgumentException) {
-                // 構成を回収できない場合は、確認済みの入力の判定を維持する。
+                // 完全な先頭PCEを持つ入力で構成が不正なら、現入力の候補を失効させる。
+                if (current()) verifiedAacInputFormat = null
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
             }
