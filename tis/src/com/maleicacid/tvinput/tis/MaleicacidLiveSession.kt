@@ -760,11 +760,11 @@ class MaleicacidLiveSession(
         val requiresCas = servicePolicy.requiresCas
         val protectedLinkage = requiresCas && casLinkageReady
         if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, selection, requiresCas, protectedLinkage)) {
+            PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
                 stateBeforeAttempt is PlaybackStartState.WaitingFirstOutput
             ) {
-                PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
                 PlaybackStartTransitions.pipelineGeneration(stateBeforeAttempt)?.let {
                     tunerController.refreshCaptionInputs(selection, it)
                 }
