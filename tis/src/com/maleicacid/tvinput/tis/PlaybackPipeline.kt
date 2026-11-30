@@ -1195,15 +1195,15 @@ class PlaybackPipeline(
             if (!sameConfiguration || decoder?.canKeepChannelConfiguration(configuration) == false) {
                 return@runOnPlaybackExecutorBlocking false
             }
-            val lateAudio =
+            val updatedAudio =
                 selection.audio?.takeIf {
-                    current.audio?.codecFacts?.audioConfigHex == null && it.codecFacts.audioConfigHex != null
+                    (current.audio?.codecFacts?.audioConfigHex == null) != (it.codecFacts.audioConfigHex == null)
                 }
-            if (lateAudio != null) decoder?.acceptSignaledAac(lateAudio)
+            if (updatedAudio != null) decoder?.updateAacSignaling(updatedAudio)
             decoder?.channelConfiguration = configuration
             activeSelection =
                 current.copy(
-                    audio = lateAudio ?: current.audio,
+                    audio = updatedAudio ?: current.audio,
                     audioChannelConfiguration = configuration,
                 )
             true
@@ -2706,15 +2706,31 @@ class PlaybackPipeline(
         }
 
         fun aacFormatForRestart(): MediaFormat? =
-            configuredAacFormat.takeIf { configuredAacMatchesInput && aacInputCurrent?.invoke() == true }
+            configuredAacFormat.takeIf {
+                stream.codecFacts.audioConfigHex == null &&
+                    configuredAacMatchesInput && aacInputCurrent?.invoke() == true
+            }
 
-        fun matchesConfiguredAac(asc: String): Boolean =
-            hasConfiguredCodec() &&
-                configuredAacAsc?.let { NativeAribSiParser.sameSignaledAacDecoderConfiguration(it, asc) } == true
+        // ASCの指定を外すときは、現在の入力だけで構成が決まる確認済み固定ADTSに限る。
+        @Suppress("ReturnCount")
+        fun matchesConfiguredAac(asc: String?): Boolean {
+            val configured = configuredAacAsc?.takeIf { hasConfiguredCodec() } ?: return false
+            if (asc != null) return NativeAribSiParser.sameSignaledAacDecoderConfiguration(configured, asc)
+            val observed =
+                receivedAacFrame?.takeIf {
+                    it.fixedAdtsConfiguration && aacInputCurrent?.invoke() == true
+                } ?: return false
+            return try {
+                NativeAribSiParser.matchesObservedAacConfiguration(observed, configured) == true
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                false
+            }
+        }
 
-        fun acceptSignaledAac(stream: AribElementaryStream) {
+        fun updateAacSignaling(stream: AribElementaryStream) {
             this.stream = stream
-            configuredAacFormat = null
+            configuredAacMatchesInput = stream.codecFacts.audioConfigHex == null
         }
 
         fun invalidateAudioInput() {
@@ -3049,8 +3065,8 @@ class PlaybackPipeline(
                     }
                 }
             }
-            configuredAacFormat = format.takeIf { configuredAacAsc != null && stream.codecFacts.audioConfigHex == null }
-            configuredAacMatchesInput = configuredAacFormat != null
+            configuredAacFormat = format.takeIf { configuredAacAsc != null }
+            configuredAacMatchesInput = configuredAacFormat != null && stream.codecFacts.audioConfigHex == null
             updateConfiguredFrontPair()
             outputSampleRate = getIntegerOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, DEFAULT_AUDIO_SAMPLE_RATE)
             outputChannels = getIntegerOrDefault(format, MediaFormat.KEY_CHANNEL_COUNT, DEFAULT_AUDIO_CHANNEL_COUNT)
