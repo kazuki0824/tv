@@ -5,6 +5,8 @@ package com.maleicacid.tvinput.tis
 import android.media.tv.TvTrackInfo
 import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.filter.FilterEvent
+import android.media.tv.tuner.filter.PesEvent
 import android.os.Handler
 import android.os.Looper
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
@@ -98,6 +100,11 @@ class PlaybackSurfaceWaitTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             check(published.last().none { it.type == TvTrackInfo.TYPE_SUBTITLE })
 
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "prepareCaptionInput",
+                ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, stream),
+            )
             deliver(session, sourceId)
             val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
@@ -148,6 +155,95 @@ class PlaybackSurfaceWaitTest {
             deliver(session, "subtitle:276")
             check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
             check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [PlaybackFilterAdmissionTest.NativeTuner::class, PlaybackFilterAdmissionTest.NativeFilter::class])
+    fun samePidCaptionReplacementReadsNewManagementLanguage() {
+        val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
+        val management = RealTsCaptionFactTest().captionPayloads(fixture.readBytes()).first().payload
+        val superManagement =
+            "81ff000000000007000100656e671067c9"
+                .chunked(2)
+                .map { it.toInt(16).toByte() }
+                .toByteArray()
+        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+            val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
+            val caption = service.streams.single { it.isCaption }
+            val superimpose = caption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x02)
+            val createFilter =
+                PlaybackPipeline::class.java.declaredMethods
+                    .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
+                    .apply { isAccessible = true }
+            controller.setOnSubtitlePesCallback { _, _, _, _, _ -> }
+
+            fun open(
+                stream: AribElementaryStream,
+                superimposed: Boolean,
+            ): Filter {
+                val sourceId =
+                    if (superimposed) {
+                        TunerSelectionPolicy.trackIdForSuperimpose(stream)
+                    } else {
+                        TunerSelectionPolicy.subtitleSourceId(stream)
+                    }
+                return executor.callControl(5_000L) {
+                    createFilter.invoke(pipeline, tuner, stream, sourceId, superimposed) as Filter
+                }
+            }
+
+            fun deliverManagement(
+                filter: Filter,
+                payload: ByteArray,
+                superimposed: Boolean,
+            ) {
+                val start = if (superimposed) 6 else 9
+                val pes = ByteArray(start + payload.size)
+                pes[2] = 1
+                pes[3] = if (superimposed) 0xbf.toByte() else 0xbd.toByte()
+                pes[4] = ((pes.size - 6) shr 8).toByte()
+                pes[5] = (pes.size - 6).toByte()
+                if (!superimposed) pes[6] = 0x80.toByte()
+                payload.copyInto(pes, start)
+                Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter).offer(pes)
+                val event =
+                    PesEvent::class.java.declaredConstructors
+                        .single { it.parameterCount == 3 }
+                        .apply { isAccessible = true }
+                        .newInstance(0, pes.size, 0) as PesEvent
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    filter,
+                    "onFilterEvent",
+                    ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+                )
+                val delivered = CountDownLatch(1)
+                executor.executeData { delivered.countDown() }
+                check(delivered.await(5, TimeUnit.SECONDS))
+            }
+
+            fun captionLanguage(): String? =
+                controller.tracksFor(listOf(caption)).singleOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }?.language
+
+            val original = open(caption, false)
+            deliverManagement(original, management, false)
+            check(captionLanguage() == "jpn")
+            pipeline.stop()
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(original).closes == 1)
+
+            val reopened = open(caption, false)
+            check(captionLanguage() == "jpn")
+            pipeline.stop()
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(reopened).closes == 1)
+
+            val replacement = open(superimpose, true)
+            check(captionLanguage() == null && controller.superimposeTrackFor(listOf(superimpose)) == null)
+            deliverManagement(replacement, superManagement, true)
+            check(controller.superimposeTrackFor(listOf(superimpose))?.language == "eng")
         }
     }
 
