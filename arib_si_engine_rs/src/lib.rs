@@ -985,15 +985,18 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_con
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     asc: JByteArray<'_>,
-) -> jint {
-    match bounded_codec_bytes(&mut env, &asc, 512) {
-        Ok(bytes) => maleicacid_arib_si_engine_core::codec_signaling::configured_front_pair(&bytes)
-            .unwrap_or(-1),
-        Err(CodecInputFailure::TooLarge) => -1,
+) -> jobject {
+    let value = match bounded_codec_bytes(&mut env, &asc, 512) {
+        Ok(bytes) => maleicacid_arib_si_engine_core::codec_signaling::configured_front_pair(&bytes),
+        Err(CodecInputFailure::TooLarge) => None,
         Err(CodecInputFailure::Jni(error)) => {
-            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
-            -1
+            return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
+                as jobject
         }
+    };
+    match jvm_snapshot_generated::aac_front_pair_to_java(&mut env, value) {
+        Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
     }
 }
 

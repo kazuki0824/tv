@@ -8,6 +8,24 @@ pub enum AacProbeStatusDto {
     Ready,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AacFrontPairDto {
+    pub frequency_index: i32,
+    pub first_sce_tag: i32,
+    pub second_sce_tag: i32,
+}
+
+impl AacFrontPairDto {
+    pub(super) fn new(frequency_index: u8, [first_sce_tag, second_sce_tag]: [u8; 2]) -> Self {
+        Self {
+            frequency_index: i32::from(frequency_index),
+            first_sce_tag: i32::from(first_sce_tag),
+            second_sce_tag: i32::from(second_sce_tag),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AacFramePresentationDto {
@@ -15,7 +33,7 @@ pub struct AacFramePresentationDto {
     pub reason: Option<String>,
     pub configuration: Option<i32>,
     pub dual_mono: Option<bool>,
-    pub front_pair: Option<i32>,
+    pub front_pair: Option<AacFrontPairDto>,
     pub element_order: Option<i32>,
     pub has_program_config: bool,
     pub fixed_mono_or_stereo: bool,
