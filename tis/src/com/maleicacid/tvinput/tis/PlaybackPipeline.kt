@@ -3168,6 +3168,8 @@ class PlaybackPipeline(
             if (audioTrack != null) return
             val minBuffer =
                 AudioTrack.getMinBufferSize(outputSampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(32 * 1024)
+            val frameSize = outputChannels * Short.SIZE_BYTES
+            val bufferSize = Math.addExact(minBuffer, (frameSize - minBuffer % frameSize) % frameSize)
             val builder =
                 AudioTrack
                     .Builder()
@@ -3186,7 +3188,7 @@ class PlaybackPipeline(
                             ).setChannelMask(channelMask)
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .build(),
-                    ).setBufferSizeInBytes(minBuffer)
+                    ).setBufferSizeInBytes(bufferSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setContext(requireNotNull(sessionContext) { "AudioTrackにはsessionContextが必要です" })
             val created = builder.build()
