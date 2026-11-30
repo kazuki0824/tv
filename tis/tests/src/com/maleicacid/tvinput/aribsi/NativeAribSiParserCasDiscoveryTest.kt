@@ -64,17 +64,7 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun codecProbeCrossesJniAsGeneratedTypedDto() {
-        val method =
-            NativeAribSiParser::class.java
-                .getDeclaredMethod(
-                    "nativeProbeAacConfiguration",
-                    ByteArray::class.java,
-                    ByteArray::class.java,
-                    Boolean::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                ).apply { isAccessible = true }
-        val result = method.invoke(null, ByteArray(0), null, false, -1, -1)
+        val result = probeWithoutObservedAdts(ByteArray(0))
         check(result is com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto)
         check(result.status == com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending)
         check(result.reason == null && result.configuration == null)
@@ -82,21 +72,26 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun codecJniFailureDoesNotBecomeInvalidCodecData() {
-        val method =
-            NativeAribSiParser::class.java
-                .getDeclaredMethod(
-                    "nativeProbeAacConfiguration",
-                    ByteArray::class.java,
-                    ByteArray::class.java,
-                    Boolean::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType,
-                ).apply { isAccessible = true }
-        val thrown = runCatching { method.invoke(null, null, null, false, -1, -1) }.exceptionOrNull()
+        val thrown = runCatching { probeWithoutObservedAdts(null) }.exceptionOrNull()
         check(thrown is java.lang.reflect.InvocationTargetException)
         val failure = thrown.cause
         check(failure is NativeSiException && failure.reason == NativeSiFailureReason.JNI_INPUT)
     }
+
+    private fun probeWithoutObservedAdts(adts: ByteArray?): Any? =
+        NativeAribSiParser::class.java
+            .getDeclaredMethod(
+                "nativeProbeAacConfiguration",
+                ByteArray::class.java,
+                ByteArray::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType, // MPEG ID
+                Int::class.javaPrimitiveType, // profile
+                Int::class.javaPrimitiveType, // 周波数index
+                Int::class.javaPrimitiveType, // チャンネル構成
+                Int::class.javaPrimitiveType, // 要素順
+            ).apply { isAccessible = true }
+            .invoke(null, adts, null, false, -1, -1, -1, -1, -1)
 
     @Test
     fun providerJniInputFailureIsNotAnEmptyDomainValue() {
