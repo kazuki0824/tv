@@ -18,7 +18,9 @@ import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.CaptionTimestamp
+import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.StreamSelector
 import com.maleicacid.tvinput.common.TsPid
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -160,7 +162,13 @@ class PlaybackSurfaceWaitTest {
 
     @Suppress("LongMethod")
     @Test
-    @Config(shadows = [PlaybackFilterAdmissionTest.NativeTuner::class, PlaybackFilterAdmissionTest.NativeFilter::class])
+    @Config(
+        shadows = [
+            PlaybackFilterAdmissionTest.NativeTuner::class,
+            PlaybackFilterAdmissionTest.NativeFilter::class,
+            PlaybackStartupCleanupTest.NativeMediaSync::class,
+        ],
+    )
     fun samePidCaptionReplacementReadsNewManagementLanguage() {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val management = RealTsCaptionFactTest().captionPayloads(fixture.readBytes()).first().payload
@@ -246,10 +254,26 @@ class PlaybackSurfaceWaitTest {
             check(controller.superimposeTrackFor(listOf(superimpose))?.language == "eng")
 
             pipeline.stop()
-            val beforeTagChange = open(caption, false)
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val channel =
+                TunerController.ResolvedChannel(
+                    uri = null,
+                    inputId = "surface-wait-test",
+                    serviceKey = service.serviceKey,
+                    serviceType = checkNotNull(service.serviceType),
+                    displayName = checkNotNull(service.name),
+                    displayNumber = "1",
+                    deliverySystem = "ISDB_T",
+                    frequencyHz = FrequencyHz(473_000_000L),
+                    streamSelector = StreamSelector.NONE,
+                    physicalChannel = null,
+                    backendHint = null,
+                )
+            val initial = pipeline.start(tuner, channel, selection)
+            check(initial.startedAudio)
+            val beforeTagChange = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
             deliverManagement(beforeTagChange, management, false)
             check(captionLanguage() == "jpn")
-            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
             val signature =
                 ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
                     session,
@@ -257,8 +281,7 @@ class PlaybackSurfaceWaitTest {
                     ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
                     ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
                 )
-            val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
-            executor.callControl(5_000L) { ReflectionHelpers.setField(pipeline, "activeTuner", tuner) }
+            val generation = initial.generation
             val playing = PlaybackStartState.Started(signature, generation)
             ReflectionHelpers.setField(session, "playbackState", playing)
             val newCaption = caption.copy(componentTag = 0x31)
@@ -277,6 +300,19 @@ class PlaybackSurfaceWaitTest {
             val newTrack = controller.tracksFor(listOf(newCaption)).single()
             check(newTrack.id == TunerSelectionPolicy.trackIdForSubtitle(newCaption) && newTrack.language == "jpn")
             check(captionLanguage() == null)
+
+            executor.callControl(5_000L) {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    pipeline,
+                    "restartCurrentPlaybackGeneration",
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                )
+            }
+            check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") != generation)
+            val afterRestart = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            check(afterRestart !== afterTagChange)
+            deliverManagement(afterRestart, management, false)
+            check(controller.tracksFor(listOf(newCaption)).single() == newTrack && captionLanguage() == null)
         }
     }
 
