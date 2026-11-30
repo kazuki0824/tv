@@ -2051,7 +2051,7 @@ class PlaybackFilterAdmissionTest {
         verifyAacConfigurationChange(
             stereo,
             "fff84c40028004c5d4a098800000000001182007",
-            "fff84c400180040001182007",
+            "fff94c40017ffc01182007",
             "1188",
         )
         verifyAacConfigurationChange(ordinary, "fff94c8002bffca09880000400002064000190000e", stereo, "1190")
