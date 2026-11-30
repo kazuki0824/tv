@@ -98,11 +98,13 @@ internal object CodecFormatPolicy {
     fun sameVideoConfiguration(
         previous: AribElementaryStream?,
         next: AribElementaryStream?,
-    ): Boolean {
-        if (previous?.elementaryPid != next?.elementaryPid || previous?.streamType != next?.streamType) return false
-        return previous?.streamType != PlaybackPipeline.VideoCodecKind.AVC.streamType ||
-            previous.codecFacts.avc == next?.codecFacts?.avc
-    }
+    ): Boolean =
+        previous?.elementaryPid == next?.elementaryPid &&
+            previous?.streamType == next?.streamType &&
+            (
+                previous?.streamType != PlaybackPipeline.VideoCodecKind.AVC.streamType ||
+                    previous.codecFacts.avc == next?.codecFacts?.avc
+            )
 
     // 構成の照合は、Codecの設定と出力PCMに使う入力値を直接比較する。
     @Suppress("MagicNumber", "ReturnCount")
@@ -124,9 +126,11 @@ internal object CodecFormatPolicy {
         if (firstProfile != secondProfile) return false
         val firstAsc = first.codecFacts.audioConfigHex
         val secondAsc = second.codecFacts.audioConfigHex
-        if (firstAsc.equals(secondAsc, ignoreCase = true)) return true
-        return firstAsc != null && secondAsc != null &&
-            NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
+        return firstAsc.equals(secondAsc, ignoreCase = true) ||
+            (
+                firstAsc != null && secondAsc != null &&
+                    NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
+            )
     }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

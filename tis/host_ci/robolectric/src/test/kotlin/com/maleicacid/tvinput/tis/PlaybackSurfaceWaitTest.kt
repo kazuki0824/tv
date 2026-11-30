@@ -24,7 +24,7 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35],
-    instrumentedPackages = ["com.maleicacid.tvinput.aribsi"],
+    instrumentedPackages = ["com.maleicacid.tvinput.aribsi.AribSiEngine"],
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 class PlaybackSurfaceWaitTest {
@@ -168,7 +168,17 @@ class PlaybackSurfaceWaitTest {
             val failed = PlaybackStartState.Failed(failedRequest, before.pipelineGeneration)
             set(session, "playbackState", failed)
             val updatedService = newService.copy(streams = newService.streams.map { if (it == audio) newAac else it })
-            repeat(100) { check(start.invoke(session, updatedService) == false) }
+            check(
+                CodecFormatPolicy.sameAudioConfiguration(
+                    failedRequest.selection,
+                    failedRequest.selection.copy(audio = newAac),
+                ),
+            )
+            repeat(100) {
+                check(start.invoke(session, updatedService) == false)
+                val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
+                check(diagnostic.contains(" stage=START_SKIPPED ")) { diagnostic }
+            }
             check(failedRequest.selection.audio == newAac)
             check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") === failed)
             check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
