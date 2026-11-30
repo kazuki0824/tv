@@ -238,7 +238,7 @@ patchを適用した構成の実機ではprivate listenerのJava/JNI/native型�
 
 ## 通常PCM Mixerの主副音声patch統合
 
-LineageOS 22.1の`frameworks/av`（適用対象リビジョン `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。対象は`AudioTrackShared`と`AudioFlinger`の通常Mixer用Trackである。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
+LineageOS 22.1の`frameworks/av`（適用対象リビジョン `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。主副変換は、通常MixerでストリーミングのステレオPCM16/floatを再生するアプリTrackに適用する。内部の`PatchTrack`と`OutputTrack`は既存のバッファ供給と返却を使う。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
 
 ```bash
 git -C frameworks/av apply --check \
@@ -248,6 +248,8 @@ git -C frameworks/av apply \
 ```
 
 製品ビルドでは、同梱patch本体を含むtvのリビジョンと、`patches/lineage-22.1/apply_patches.sh`の必須適用リストに同patchを登録したtoolsのリビジョンを組み合わせ、上記の`frameworks/av`を使う。tools側が要求するpatch本体がtvのcheckoutにない場合は、製品ビルドのpatch適用段階で失敗する。
+
+製品の主副選択は単一のvirtio-snd出力を対象に確認する。AudioFlingerが同じTrackを副出力へ同時に複製する構成では、主出力の通常Mixerが変換後のPCMを読み、副出力には変換前のPCMを複製する。選択したモードの実出力を保証する範囲は主出力までとする。
 
 適用後は`libaudioflinger`と`MaleicacidTvInput`を再buildし、対象機器の通常ステレオPCM16/floatのMixer経路で主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。
 

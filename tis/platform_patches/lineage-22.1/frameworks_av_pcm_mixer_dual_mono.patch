@@ -66,7 +66,7 @@ index 3f0bd70..86a1abc 100644
 +            mAudioMixer->setBufferProvider(trackId, track->dualMonoBufferProvider_l());
              mAudioMixer->enable(trackId);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..e54ed71 100644
+index a692773..9b41923 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
 @@ -32,2 +32,3 @@
@@ -126,16 +126,17 @@ index a692773..e54ed71 100644
 +};
 +
  using ::android::aidl_utils::binderStatusFromStatusT;
-@@ -861,2 +909,8 @@ Track::Track(
+@@ -861,2 +909,9 @@ Track::Track(
  
-+    if (!isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
++    // 内部Trackには既存のBufferProviderを使い、PatchTrackのpeerへの返却を保つ。
++    if (isExternalTrack() && !isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
 +            && channelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (format == AUDIO_FORMAT_PCM_16_BIT || format == AUDIO_FORMAT_PCM_FLOAT)) {
 +        mDualMonoBufferProvider = std::make_unique<DualMonoBufferProvider>(format);
 +    }
 +
      populateUsageAndContentTypeFromStreamType();
-@@ -948,2 +1002,7 @@ Track::~Track()
+@@ -949,2 +1004,7 @@ Track::~Track()
  {
 +    // Trackのメンバーが破棄される前に、残るPCMの借用を返す。
 +    if (mDualMonoBufferProvider != nullptr) {
@@ -143,13 +144,13 @@ index a692773..e54ed71 100644
 +    }
 +
      ALOGV("%s(%d)", __func__, mId);
-@@ -1152,2 +1211,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+@@ -1152,2 +1212,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
      status_t status = mServerProxy->obtainBuffer(&buf);
 +    if (mDualMonoBufferProvider != nullptr && buf.mFrameCount != 0) {
 +        mDualMonoBorrowedFlush = buf.mFlushGeneration;
 +    }
      buffer->frameCount = buf.mFrameCount;
-@@ -1166,2 +1228,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
+@@ -1166,2 +1229,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
  {
 +    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
 +            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
@@ -160,7 +161,7 @@ index a692773..e54ed71 100644
 +        return;
 +    }
      interceptBuffer(*buffer);
-@@ -1499,4 +1569,8 @@ void Track::flush()
+@@ -1499,4 +1570,8 @@ void Track::flush()
          // Requires FastTrack removal be BLOCK_UNTIL_ACKED
 -        if (!playbackThread->isTrackActive(this)) {
 +        const bool isActive = playbackThread->isTrackActive(this);
@@ -170,14 +171,13 @@ index a692773..e54ed71 100644
 +        } else if (mDualMonoBufferProvider != nullptr) {
 +            mDualMonoFlushPending = true;
          }
-@@ -1962,2 +2036,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1962,2 +2037,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
      status_t status = INVALID_OPERATION;
 +    if (mode == nullptr) return BAD_VALUE;
      if (isOffloadedOrDirect()) {
-@@ -1971,2 +2046,11 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+@@ -1971,2 +2047,10 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
          }
-+    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
-+            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
++    } else if (mDualMonoBufferProvider != nullptr) {
 +        const sp<IAfThreadBase> thread = mThread.promote();
 +        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
 +            auto* const t = thread->asIAfPlaybackThread().get();
@@ -186,10 +186,9 @@ index a692773..e54ed71 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1988,2 +2072,16 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1988,2 +2072,14 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
          }
-+    } else if (!isStatic() && !isFastTrack() && mChannelMask == AUDIO_CHANNEL_OUT_STEREO
-+            && (mFormat == AUDIO_FORMAT_PCM_16_BIT || mFormat == AUDIO_FORMAT_PCM_FLOAT)) {
++    } else if (mDualMonoBufferProvider != nullptr) {
 +        if (mode != AUDIO_DUAL_MONO_MODE_OFF && mode != AUDIO_DUAL_MONO_MODE_LL
 +                && mode != AUDIO_DUAL_MONO_MODE_RR && mode != AUDIO_DUAL_MONO_MODE_LR) {
 +            return BAD_VALUE;
@@ -198,12 +197,11 @@ index a692773..e54ed71 100644
 +        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
 +            auto* const t = thread->asIAfPlaybackThread().get();
 +            audio_utils::lock_guard lock(t->mutex());
-+            if (mDualMonoBufferProvider == nullptr) return INVALID_OPERATION;
 +            mDualMonoMode = mode;
 +            status = NO_ERROR;
 +        }
      }
-@@ -1992,2 +2090,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+@@ -1992,2 +2088,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
  
 +AudioBufferProvider* Track::dualMonoBufferProvider_l()
 +{
