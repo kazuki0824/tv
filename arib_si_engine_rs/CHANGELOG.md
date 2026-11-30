@@ -123,6 +123,7 @@
 
 - 完全なAAC LCフレームの要素列とPCEを読む`aac_elements.rs`、Huffman表等の`aac_tables.rs`、MPL-2.0のライセンスを追加し、`Android.bp`へ解析ソースとライセンスを登録した。
 - 二重音声の判定を返すJNI入口を追加し、要素順と実出力の照合結果を`AacFramePresentationDto`、Rustのcodegen、生成したJVM bindingへ接続した。TISは現行入力の判定とデコーダ出力を照合し、実際に適用できた主副選択だけを公開する。
+- 文書追従として、`DESIGN_JA.md`にAACフレーム判定・ASCの要素配置と照合の契約、`CODE_CONVENTION.md`に`AacFramePresentationDto`の生成と型付きJNIの構築規約を記載した。
 - 初回導入時の変更履歴を補った。既存の後続補修と試験項目は各日付の記録を維持する。今回の文書補正では実行処理と試験期待値を変更せず、実機・VM・OSフルビルドは未実施。
 
 # 2026-11-16 SI保持境界試験の識別子入力を是正（#116）
