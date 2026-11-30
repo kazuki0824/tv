@@ -595,7 +595,10 @@ fn read_asc_program_config(
     bits: &mut AudioConfigBits<'_>,
     header: &AudioSpecificConfigHeader,
 ) -> Option<ProgramConfig> {
-    if header.core_audio_object_type.unwrap_or(header.audio_object_type) != 2
+    if header
+        .core_audio_object_type
+        .unwrap_or(header.audio_object_type)
+        != 2
         || header.channel_configuration != 0
         || bits.read(3)? != 0
     {
@@ -969,7 +972,10 @@ mod tests {
         let mut different_sbr = implicit_comment;
         different_sbr[12] = 0xa0;
         assert!(!same_aac_decoder_configuration(&implicit, &different_sbr));
-        assert!(!same_aac_decoder_configuration(&explicit, &explicit_comment[..10]));
+        assert!(!same_aac_decoder_configuration(
+            &explicit,
+            &explicit_comment[..10]
+        ));
     }
 
     #[test]
