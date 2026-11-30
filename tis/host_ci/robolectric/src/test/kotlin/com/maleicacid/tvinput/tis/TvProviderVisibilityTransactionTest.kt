@@ -123,7 +123,18 @@ class TvProviderVisibilityTransactionTest {
         override fun onCreate(): Boolean {
             database = SQLiteDatabase.create(null)
             database.execSQL(
-                "CREATE TABLE channels (_id INTEGER PRIMARY KEY, browsable INTEGER, internal_provider_flag1 INTEGER)",
+                """CREATE TABLE channels (_id INTEGER PRIMARY KEY, browsable INTEGER, internal_provider_flag1 INTEGER,
+                    input_id TEXT, type TEXT, service_type TEXT, display_number TEXT, display_name TEXT,
+                    original_network_id INTEGER, transport_stream_id INTEGER, service_id INTEGER,
+                    searchable INTEGER, internal_provider_data BLOB)""",
+            )
+            database.execSQL(
+                """CREATE TABLE programs (_id INTEGER PRIMARY KEY, package_name TEXT, channel_id INTEGER,
+                    title TEXT, episode_title TEXT, event_id INTEGER, short_description TEXT, long_description TEXT,
+                    start_time_utc_millis INTEGER, end_time_utc_millis INTEGER, audio_language TEXT,
+                    video_width INTEGER, video_height INTEGER, broadcast_genre TEXT, canonical_genre TEXT,
+                    content_rating TEXT, scrambled INTEGER, series_id TEXT, multi_series_id TEXT,
+                    episode_display_number TEXT, internal_provider_data BLOB)""",
             )
             return true
         }
@@ -143,7 +154,20 @@ class TvProviderVisibilityTransactionTest {
         override fun insert(
             uri: Uri,
             values: ContentValues?,
-        ): Uri = TvContract.buildChannelUri(database.insertOrThrow("channels", null, values))
+        ): Uri {
+            val row = ContentValues(checkNotNull(values))
+            if (uri == TvContract.Programs.CONTENT_URI) {
+                row.put(TvContract.Programs.COLUMN_PACKAGE_NAME, checkNotNull(context).packageName)
+            }
+            return ContentUris.withAppendedId(uri, database.insertOrThrow(table(uri), null, row))
+        }
+
+        private fun table(uri: Uri): String =
+            when (uri.pathSegments.first()) {
+                "channel" -> "channels"
+                "program" -> "programs"
+                else -> error("未対応URI: $uri")
+            }
 
         override fun update(
             uri: Uri,
@@ -153,14 +177,14 @@ class TvProviderVisibilityTransactionTest {
         ): Int {
             val id = ContentUris.parseId(uri)
             updatedIds += id
-            return database.update("channels", values, "_id=?", arrayOf(id.toString()))
+            return database.update(table(uri), values, "_id=?", arrayOf(id.toString()))
         }
 
         override fun delete(
             uri: Uri,
             selection: String?,
             selectionArgs: Array<out String>?,
-        ): Int = database.delete("channels", "_id=?", arrayOf(ContentUris.parseId(uri).toString()))
+        ): Int = database.delete(table(uri), "_id=?", arrayOf(ContentUris.parseId(uri).toString()))
 
         override fun query(
             uri: Uri,
@@ -168,16 +192,26 @@ class TvProviderVisibilityTransactionTest {
             selection: String?,
             selectionArgs: Array<out String>?,
             sortOrder: String?,
-        ): Cursor =
-            database.query(
-                "channels",
-                projection,
-                "_id=?",
-                arrayOf(ContentUris.parseId(uri).toString()),
-                null,
-                null,
-                null,
+        ): Cursor {
+            val predicates = mutableListOf<String>()
+            val args = mutableListOf<String>()
+            fun restrict(column: String, value: String?) {
+                if (value != null) {
+                    predicates += column
+                    args += value
+                }
+            }
+            restrict("_id=?", uri.pathSegments.getOrNull(1))
+            restrict("input_id=?", uri.getQueryParameter("input"))
+            restrict("channel_id=?", uri.getQueryParameter("channel"))
+            restrict("end_time_utc_millis>=?", uri.getQueryParameter("start_time"))
+            restrict("start_time_utc_millis<=?", uri.getQueryParameter("end_time"))
+            check(selection == null && selectionArgs == null)
+            return database.query(
+                table(uri), projection, predicates.joinToString(" AND ").ifEmpty { null },
+                args.toTypedArray(), null, null, sortOrder,
             )
+        }
 
         override fun getType(uri: Uri): String = TvContract.Channels.CONTENT_ITEM_TYPE
     }

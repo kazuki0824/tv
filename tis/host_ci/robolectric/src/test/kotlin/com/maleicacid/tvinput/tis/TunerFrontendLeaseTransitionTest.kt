@@ -893,6 +893,9 @@ class TunerFrontendLeaseTransitionTest {
         var rejectClose = false
         private val pending = ArrayDeque<Byte>()
 
+        lateinit var configuration: FilterConfiguration
+            private set
+
         fun offer(bytes: ByteArray) = bytes.forEach(pending::addLast)
 
         @Implementation
@@ -901,7 +904,10 @@ class TunerFrontendLeaseTransitionTest {
             type: Int,
             subtype: Int,
             configuration: FilterConfiguration,
-        ): Int = Tuner.RESULT_SUCCESS
+        ): Int {
+            this.configuration = configuration
+            return Tuner.RESULT_SUCCESS
+        }
 
         @Implementation
         fun nativeStartFilter(): Int {

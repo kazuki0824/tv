@@ -12,6 +12,8 @@ import android.database.MatrixCursor
 import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.SectionEvent
+import android.media.tv.tuner.filter.SectionSettingsWithSectionBits
+import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
@@ -35,11 +37,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.io.DataInputStream
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -293,6 +297,145 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
+    @Test(timeout = 90000)
+    fun setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation() {
+        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
+        val expected = JSONObject(File(directory, "expected.json").readText())
+        val input = File(directory, expected.getString("fixture"))
+        assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
+        val references = objects(expected.getJSONArray("section_reference"))
+        val sections = runHal(input, expected, references)
+        verifySections(sections, references)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val provider = TvProviderVisibilityTransactionTest.VisibilityProvider()
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val sdk = TunerFrontendLeaseTransitionTest.NativeTuner
+        sdk.successfulTunes = true
+        var lateCallback: (() -> Unit)? = null
+        try {
+            var initialRows: Map<Int, Long>? = null
+            for (phase in listOf("initial", "rescan", "cancel", "after-cancel")) {
+                val cancelled = phase == "cancel"
+                val before = provider.updatedIds.size
+                lateCallback = runSetupCandidate(context, sections, expected, cancelled, lateCallback)
+                val rows = linkedMapOf<Int, Long>()
+                provider.database.rawQuery(
+                    "SELECT _id,service_id,browsable,internal_provider_flag1,original_network_id,transport_stream_id " +
+                        "FROM channels WHERE input_id=?", arrayOf("real-ts-setup"),
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val sid = cursor.getInt(1)
+                        assertEquals(phase, null, rows.put(sid, cursor.getLong(0)))
+                        assertEquals(phase, if (sid == 1432) 0 else 1, cursor.getInt(2))
+                        assertEquals(phase, 0, cursor.getInt(3))
+                        assertEquals(phase, expected.getInt("original_network_id"), cursor.getInt(4))
+                        assertEquals(phase, expected.getInt("transport_stream_id"), cursor.getInt(5))
+                    }
+                }
+                assertEquals(phase, setOf(1048, 1049, 1432), rows.keys)
+                if (initialRows == null) initialRows = rows else assertEquals(phase, initialRows, rows)
+                if (cancelled) assertEquals(phase, before, provider.updatedIds.size)
+            }
+        } finally {
+            sdk.onTuneRequest = null
+            sdk.successfulTunes = false
+            provider.database.close()
+        }
+    }
+
+    // setupタスクと同じ寿命でengine/controllerを生成し、Providerだけを次回へ引き継ぐ。
+    @Suppress("LongMethod")
+    private fun runSetupCandidate(
+        context: Context,
+        sections: List<Section>,
+        expected: JSONObject,
+        cancelAfterPat: Boolean,
+        previousCallback: (() -> Unit)?,
+    ): () -> Unit = AribSiEngine(context).use { engine ->
+        val controller = ChannelScanController(context, "real-ts-setup", engine, ScanPurpose.SETUP_SCAN)
+        val tuner = ReflectionHelpers.getField<TunerController>(controller, "tunerController")
+        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+        val worker = Executors.newSingleThreadExecutor()
+        val tuned = CountDownLatch(1)
+        TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { tuned.countDown() }
+        try {
+            val scan = worker.submit<ChannelScanController.ScanResult> {
+                controller.startInitialScan(listOf(TunerFrontendLeaseTransitionTest.terrestrial()))
+            }
+            check(tuned.await(5, TimeUnit.SECONDS))
+            // tuneと初期Filter開始は同じowner操作。後続controlでcommit完了を待つ。
+            tuner.currentGeneration()
+            val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+            val patFilter = filters(tuner).getValue(TsPid(0)).single()
+            val pat = sections.first { it.pid == 0 }
+            previousCallback?.invoke()
+            awaitIdle(owner)
+            assertTrue(engine.pmtPidsForSectionFilters().isEmpty())
+            val late = {
+                sdk.filterCallbacks.getValue(patFilter).onFilterEvent(patFilter, arrayOf(sectionEvent(pat)))
+            }
+
+            // Robolectricの停止時計を実経過時間で進め、製品のpoll/期限判定を動かす。
+            val origin = System.nanoTime()
+            var advancedMs = 0L
+            fun tick() {
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - origin)
+                ShadowSystemClock.advanceBy(Duration.ofMillis(elapsed - advancedMs))
+                advancedMs = elapsed
+            }
+            for (section in sections) {
+                tick()
+                val filter = owner.submitControl {
+                    filters(tuner)[TsPid(section.pid)].orEmpty().singleOrNull {
+                        val config = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).configuration
+                        val settings = (config as TsFilterConfiguration).settings as SectionSettingsWithSectionBits
+                        settings.mask.isEmpty() || settings.filterBytes.single() == section.bytes.first()
+                    }
+                }.get(5, TimeUnit.SECONDS)
+                if (filter != null) {
+                    deliver(sdk, filter, section)
+                    awaitIdle(owner)
+                }
+                if (cancelAfterPat && section.pid == 0) {
+                    assertTrue(engine.pmtPidsForSectionFilters().isNotEmpty())
+                    controller.cancelScan()
+                    break
+                }
+            }
+            while (!scan.isDone) {
+                check(advancedMs < 20000) { "setup scanが終了しません" }
+                Thread.sleep(20)
+                tick()
+            }
+            val result = scan.get()
+            val outcome =
+                if (cancelAfterPat) {
+                    ChannelScanController.ScanTerminalOutcome.CANCELLED
+                } else {
+                    ChannelScanController.ScanTerminalOutcome.COMPLETED
+                }
+            assertEquals(result.toString(), outcome, result.terminal.outcome)
+            assertEquals(result.toString(), if (cancelAfterPat) 0 else 1, result.successfulCandidates)
+            assertEquals(result.toString(), if (cancelAfterPat) 0 else 3, result.published)
+            if (!cancelAfterPat) verifyServices(engine, expected)
+            assertTrue(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
+            late
+        } finally {
+            controller.cancelScan()
+            worker.shutdown()
+            try {
+                check(worker.awaitTermination(5, TimeUnit.SECONDS))
+            } finally {
+                controller.close()
+            }
+            assertTrue(owner.awaitTermination(5, TimeUnit.SECONDS))
+            val released = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+            assertEquals(1, released.fullClosed)
+            assertEquals(1, released.trm.frontendReleases)
+        }
+    }
+
     private fun collectionComplete(engine: AribSiEngine): Boolean {
         val snapshot = engine.serviceRegistrationSnapshot()
         val complete =
@@ -323,20 +466,26 @@ class RealTsHalSiIntegrationTest {
         section: Section,
     ) {
         val filter = filters(tuner).getValue(TsPid(section.pid)).first()
-        Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(section.bytes)
-        val event =
-            ReflectionHelpers.callConstructor(
-                SectionEvent::class.java,
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, section.bytes[0].toInt() and 255),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, section.bytes.size.toLong()),
-            )
-        checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
-            .filterCallbacks
-            .getValue(filter)
-            .onFilterEvent(filter, arrayOf(event))
+        deliver(checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current), filter, section)
     }
+
+    private fun deliver(
+        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
+        filter: Filter,
+        section: Section,
+    ) {
+        Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(section.bytes)
+        sdk.filterCallbacks.getValue(filter).onFilterEvent(filter, arrayOf(sectionEvent(section)))
+    }
+
+    private fun sectionEvent(section: Section): SectionEvent =
+        ReflectionHelpers.callConstructor(
+            SectionEvent::class.java,
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, section.bytes[0].toInt() and 255),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, section.bytes.size.toLong()),
+        )
 
     private fun deliverStale(
         tuner: TunerController,
