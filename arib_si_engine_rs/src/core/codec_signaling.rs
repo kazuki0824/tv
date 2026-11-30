@@ -564,8 +564,9 @@ fn configuration_elements_without_pce(
     if let Some((configuration, order)) = observation {
         if cursor == 0
             && frame_end == bytes.len()
-            && aac_elements::adts_frame_header(bytes)
-                .is_some_and(|header| header.length == frame_end && header.configuration == configuration)
+            && aac_elements::adts_frame_header(bytes).is_some_and(|header| {
+                header.length == frame_end && header.configuration == configuration
+            })
         {
             return Some(unpack_element_order(order));
         }
@@ -872,9 +873,19 @@ mod tests {
                             sampling_frequency_index: i32::from(frequency_index),
                             channel_configuration: i32::from(channels),
                         };
-                        assert_eq!(aac_elements::adts_frame_header(&frame).unwrap().configuration, expected);
+                        assert_eq!(
+                            aac_elements::adts_frame_header(&frame)
+                                .unwrap()
+                                .configuration,
+                            expected
+                        );
                         frame[2] ^= 2;
-                        assert_eq!(aac_elements::adts_frame_header(&frame).unwrap().configuration, expected);
+                        assert_eq!(
+                            aac_elements::adts_frame_header(&frame)
+                                .unwrap()
+                                .configuration,
+                            expected
+                        );
                     }
                 }
             }
