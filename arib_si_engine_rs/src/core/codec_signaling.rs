@@ -614,15 +614,18 @@ pub fn probe_adts_configuration_with_observed_layout(
             let checked = if already_verified {
                 Some(true)
             } else {
-                bytes
-                    .get(cursor..frame_end)
-                    .and_then(|frame| aac_elements::parse_lc_frame_with_header(frame, &header))
-                    .map(|parsed| {
+                bytes.get(cursor..frame_end).and_then(|frame| {
+                    let (parsed, tag_mismatch) = aac_elements::inspect_lc_frame(frame, &header);
+                    if tag_mismatch {
+                        return Some(false);
+                    }
+                    parsed.map(|parsed| {
                         parsed.program_config_matches
                             && (!complete_program_frame_only
                                 || header.configuration.mpeg_id == 0
                                 || parsed.supported_arib_layout)
                     })
+                })
             };
             if complete_program_frame_only && checked != Some(true) {
                 return AacConfigurationProbe::Invalid {
@@ -754,12 +757,26 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
     let header = aac_elements::adts_frame_header(frame)?;
     let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
+    let adts = header.configuration;
+    if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
+        if let Some(config) = lc_asc_program_config(asc) {
+            return Some(
+                !parsed.has_program_config
+                    && adts.sampling_frequency_index == i32::from(config.frequency_index)
+                    && config.element_heights.is_some()
+                    && config.element_tags == parsed.element_tags
+                    && config
+                        .arib_element_order
+                        .map_or(true, |order| order == parsed.first_elements),
+            );
+        }
+    }
     if !parsed.supported_arib_layout || !parsed.program_config_matches {
         return None;
     }
     matches_aac_layout(
-        header.configuration.sampling_frequency_index as u8,
-        header.configuration.channel_configuration as u8,
+        adts.sampling_frequency_index as u8,
+        adts.channel_configuration as u8,
         Some(parsed.first_elements),
         parsed.has_program_config,
         asc,
@@ -1104,7 +1121,9 @@ mod tests {
         ));
         let mut invalid_height = verified_program;
         invalid_height[16] ^= 1;
-        for invalid in [conflicting, invalid_height] {
+        let mut conflicting_and_broken = conflicting;
+        *conflicting_and_broken.last_mut().unwrap() = 0;
+        for invalid in [conflicting, conflicting_and_broken, invalid_height] {
             assert!(matches!(
                 recover(&invalid),
                 AacConfigurationProbe::Invalid { .. }
