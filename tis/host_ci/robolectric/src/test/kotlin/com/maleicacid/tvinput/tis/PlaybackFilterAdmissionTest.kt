@@ -1996,6 +1996,7 @@ class PlaybackFilterAdmissionTest {
     private fun verifyUnsignaledAacProgramChangeRequiresMatchingElements() {
         val ordinary = aacBytes("fff94c00033ffca0988080040000206400019000000c800070")
         val conflicting = aacBytes("fff94c00039ffca0988080040003ac1043226400019000000c800070")
+        val conflictingAndBroken = conflicting.copyOf().apply { this[lastIndex] = 0 }
         val invalidHeight = aacBytes("fff94c00039ffca0988080040003ac1042206400019000000c800070")
         val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
         val steady = aacBytes("fff94c00025ffc206400019000000c800070")
@@ -2004,7 +2005,7 @@ class PlaybackFilterAdmissionTest {
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
             assertTrue(started.startedAudio)
-            for (frame in listOf(conflicting, invalidHeight)) {
+            for (frame in listOf(conflicting, conflictingAndBroken, invalidHeight)) {
                 fixture.feedAac(frame)
                 assertNull(fixture.configuredAacAsc())
             }
@@ -2027,8 +2028,10 @@ class PlaybackFilterAdmissionTest {
             verifyAacRouteRestart(fixture, started.generation)
             val routed = fixture.pipeline.currentPlaybackGenerationForTest()
             assertTrue(routed > started.generation)
-            fixture.feedAac(conflicting)
-            assertNull(fixture.configuredAacAsc())
+            for (frame in listOf(conflicting, conflictingAndBroken)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
             repeat(3) { fixture.feedAac(steady) }
             assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
             assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
@@ -2062,6 +2065,29 @@ class PlaybackFilterAdmissionTest {
             "11a8",
         )
         verifyAacConfigurationChange(ordinary.replaceFirst("fff9", "fff1"), raisedMpeg4, steadyMpeg4, "118004c40400200003ac1043")
+        verifyMpeg4AacProgramChanges(ordinary.replaceFirst("fff9", "fff1"))
+    }
+
+    private fun verifyMpeg4AacProgramChanges(ordinary: String) {
+        verifyAacConfigurationChange(ordinary, "fff14c00025ffca098800000000001182007", "fff14c00017ffc01182007", "118004c400000000")
+        verifyAacConfigurationChange(
+            ordinary,
+            "fff14c0002bffca09880000400002064000190000e",
+            "fff14c0001dffc2064000190000e",
+            "118004c400002000",
+        )
+        verifyAacConfigurationChange(
+            "fff14800033ffca0908080040000206400019000000c800070",
+            "fff14800039ffca0908080040003ac1043206400019000000c800070",
+            "fff14800025ffc206400019000000c800070",
+            "110004840400200003ac1043",
+        )
+        verifyAacConfigurationChange(
+            "fff16400033ffca0c88080040000206400019000000c800070",
+            "fff16400039ffca0c88080040003ac1043206400019000000c800070",
+            "fff16400025ffc206400019000000c800070",
+            "148006440400200003ac1043",
+        )
     }
 
     private fun verifyAacConfigurationChange(
@@ -2082,9 +2108,11 @@ class PlaybackFilterAdmissionTest {
             val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
             assertTrue(restarted > started.generation)
             assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
-            repeat(3) { fixture.feedAac(aacBytes(steady)) }
-            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
-            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            repeat(3) {
+                fixture.feedAac(aacBytes(steady))
+                assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
         }
     }
 
