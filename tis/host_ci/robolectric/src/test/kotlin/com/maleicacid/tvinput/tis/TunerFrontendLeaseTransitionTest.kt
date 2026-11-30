@@ -63,6 +63,7 @@ import java.util.concurrent.locks.ReentrantLock
     ],
 )
 class TunerFrontendLeaseTransitionTest {
+    @Suppress("LongMethod")
     @Test
     fun captionManagementAloneDeterminesAdvertisedLanguages() {
         val controller = controller()
@@ -79,6 +80,28 @@ class TunerFrontendLeaseTransitionTest {
             check(controller.superimposeTrackFor(streams) == null)
             val pending = controller.selectAvStreams(ServiceKey(4, 1, 1), null, streams)
             check(pending.subtitle == caption)
+
+            val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
+            ReflectionHelpers.setField(controller, "tuner", tuner)
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+            val openPesFilter =
+                PlaybackPipeline::class.java.declaredMethods
+                    .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
+                    .apply { isAccessible = true }
+            owner.callControl(5_000L) {
+                check(openPesFilter.invoke(pipeline, tuner, caption, TunerSelectionPolicy.subtitleSourceId(caption), false) is Filter)
+                check(
+                    openPesFilter.invoke(
+                        pipeline,
+                        tuner,
+                        superimpose,
+                        TunerSelectionPolicy.trackIdForSuperimpose(superimpose),
+                        true,
+                    ) is Filter,
+                )
+            }
+            check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
 
             fun language(tag: Int) = NativeAribCaptionFactParser.Language(tag, "jpn", 0, true, null, 0, 0, 0)
             languages[caption.elementaryPid] = listOf(language(2))

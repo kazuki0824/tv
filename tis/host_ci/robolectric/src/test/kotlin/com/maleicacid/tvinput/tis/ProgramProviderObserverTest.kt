@@ -2,6 +2,9 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.content.ContentValues
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
+import com.maleicacid.tvinput.common.ServiceKey
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -11,6 +14,7 @@ import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -28,47 +32,87 @@ class ProgramProviderObserverTest {
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val released = ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce")
         val dirty = ReflectionHelpers.getField<AtomicBoolean>(session, "programProviderDirty")
-        val coordinator = ReflectionHelpers.getField<ProgramPublishCoordinator>(session, "programPublishCoordinator")
-        ReflectionHelpers.setField(session, "programCleanupReady", true)
+        val service = ServiceKey(4, 1, 1)
+        val reads = AtomicInteger()
+        val store =
+            object : TvProviderWriter.ChannelStore {
+                override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
+                    Result.success(mapOf(service to 1L).filterKeys { it in keys })
 
-        @Suppress("UNCHECKED_CAST")
-        val signatures =
-            ProgramPublishCoordinator::class.java
-                .getDeclaredField("lastInputSignatureByMode")
-                .apply { isAccessible = true }
-                .get(coordinator) as MutableMap<ChannelScanController.PublishMode, String>
-        signatures[ChannelScanController.PublishMode.LIVE_TUNE_REFRESH] = "old"
+                override fun indexExistingProgramsForService(channelId: Long): Result<Map<String, Long>> {
+                    check(channelId == 1L)
+                    reads.incrementAndGet()
+                    return Result.success(emptyMap())
+                }
+
+                override fun upsertProgramsBatch(
+                    requests: List<TvProviderWriter.ProgramUpsertRequest>,
+                ): Result<List<TvProviderWriter.ProgramUpsertOutcome>> {
+                    check(requests.isEmpty())
+                    return Result.success(emptyList())
+                }
+
+                override fun insertChannel(values: ContentValues): Result<Long?> = error("予期しないチャンネル追加")
+
+                override fun updateChannel(
+                    channelId: Long,
+                    values: ContentValues,
+                ): Result<Int> = error("予期しないチャンネル更新")
+            }
+        val coordinator = ProgramPublishCoordinator(TvProviderWriter("provider-burst-test", store, testOnly = true))
+        ReflectionHelpers.setField(session, "programPublishCoordinator", coordinator)
+        ReflectionHelpers.setField(session, "programCleanupReady", true)
+        val snapshot =
+            ProgramPublishSnapshot(
+                discoveryProfile = 0,
+                ingestSequence = 0L,
+                events = emptyList(),
+                updateWindows = emptyList(),
+                semanticFactsByServiceKey = emptyMap(),
+                descriptorDiagnostics = emptyList(),
+                parserDiagnostics = emptyList(),
+            )
+
+        fun checkVerifiedEmptyProgram(): ProgramPublishCoordinator.ProgramPublishResult =
+            coordinator.publishWithUpdates(
+                ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                emptyList(),
+                emptyList(),
+                setOf(service),
+                verifiedEmptyServiceKeys = setOf(service),
+            )
+
+        fun consumeProviderNotification() {
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "publishLivePrograms",
+                ReflectionHelpers.ClassParameter.from(List::class.java, emptyList<Any>()),
+                ReflectionHelpers.ClassParameter.from(ProgramPublishSnapshot::class.java, snapshot),
+            )
+        }
+
         val observer = ReflectionHelpers.getField<android.database.ContentObserver>(session, "programProviderObserver")
         val entered = CountDownLatch(1)
         val unblock = CountDownLatch(1)
-        executor.executeControl {
-            entered.countDown()
-            check(unblock.await(5, TimeUnit.SECONDS))
-        }
         try {
+            executor.callControl(5_000L) {
+                check(checkVerifiedEmptyProgram().hasCommittedTarget)
+                check(checkVerifiedEmptyProgram().skippedUnchanged == 1 && reads.get() == 1)
+            }
+            executor.executeControl {
+                entered.countDown()
+                check(unblock.await(5, TimeUnit.SECONDS))
+            }
             check(entered.await(5, TimeUnit.SECONDS))
             repeat(128) { observer.onChange(false) }
-            check(!released.get() && dirty.get() && signatures.isNotEmpty())
+            check(!released.get() && dirty.get() && reads.get() == 1)
             unblock.countDown()
             executor.callControl(5_000L) {
-                val snapshot =
-                    com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot(
-                        discoveryProfile = 0,
-                        ingestSequence = 0L,
-                        events = emptyList(),
-                        updateWindows = emptyList(),
-                        semanticFactsByServiceKey = emptyMap(),
-                        descriptorDiagnostics = emptyList(),
-                        parserDiagnostics = emptyList(),
-                    )
-                MaleicacidLiveSession::class.java
-                    .getDeclaredMethod(
-                        "publishLivePrograms",
-                        List::class.java,
-                        snapshot.javaClass,
-                    ).apply { isAccessible = true }
-                    .invoke(session, emptyList<Any>(), snapshot)
-                check(signatures.isEmpty() && !dirty.get() && !released.get())
+                consumeProviderNotification()
+                check(checkVerifiedEmptyProgram().hasCommittedTarget && reads.get() == 2)
+                consumeProviderNotification()
+                check(checkVerifiedEmptyProgram().skippedUnchanged == 1 && reads.get() == 2)
+                check(!dirty.get() && !released.get())
             }
         } finally {
             unblock.countDown()
