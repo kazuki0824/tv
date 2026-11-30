@@ -1630,6 +1630,23 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) == before,
             )
+
+            val audio = checkNotNull(request.selection.audio)
+            val oldAac =
+                audio.copy(
+                    streamType = 0x0f,
+                    codec = "AAC-LC",
+                    codecFacts = audio.codecFacts.copy(audioConfigHex = "118004c80000001000"),
+                )
+            val newAac = oldAac.copy(codecFacts = oldAac.codecFacts.copy(audioConfigHex = "118004c8000000100141"))
+            val failedRequest = PlaybackStartRequest(request.selection.copy(audio = oldAac), false, false)
+            val failed = PlaybackStartState.Failed(failedRequest, before.pipelineGeneration)
+            set(session, "playbackState", failed)
+            val updatedService = newService.copy(streams = newService.streams.map { if (it == audio) newAac else it })
+            repeat(100) { check(start.invoke(session, updatedService) == false) }
+            check(failedRequest.selection.audio == newAac)
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") === failed)
+            check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
         }
     }
 
