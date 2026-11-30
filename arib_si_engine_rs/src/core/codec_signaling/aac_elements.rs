@@ -1,5 +1,7 @@
 //! AAC LCの構文要素を終端まで読む。ADTS伝送CRCの照合や係数・PCMの展開は行わない。
-use super::{aac_tables::*, parse_program_config, AdtsConfigurationDto, AudioConfigBits};
+use super::{
+    aac_tables::*, parse_program_config, AdtsConfigurationDto, AudioConfigBits, ProgramConfig,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AacPresentation {
@@ -10,6 +12,7 @@ pub(super) enum AacPresentation {
 pub(super) struct ParsedAacFrame {
     pub(super) presentation: AacPresentation,
     pub(super) first_elements: [(u8, u8); 2],
+    pub(super) element_tags: [u16; 4],
     pub(super) has_program_config: bool,
     pub(super) program_config_matches: bool,
     pub(super) supported_arib_layout: bool,
@@ -94,11 +97,29 @@ pub(super) fn parse_lc_frame_with_header(
     frame: &[u8],
     header: &AdtsHeader,
 ) -> Option<ParsedAacFrame> {
+    inspect_lc_frame(frame, header).0
+}
+
+/// 音声要素のタグ矛盾は、それより後ろの構文が破損していても確定できる。
+pub(super) fn inspect_lc_frame(
+    frame: &[u8],
+    header: &AdtsHeader,
+) -> (Option<ParsedAacFrame>, bool) {
+    let mut tag_mismatch = false;
+    let parsed = scan_lc_frame(frame, header, &mut tag_mismatch);
+    (parsed, tag_mismatch)
+}
+
+fn scan_lc_frame(
+    frame: &[u8],
+    header: &AdtsHeader,
+    tag_mismatch: &mut bool,
+) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
     if header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
-        || !(3..=8).contains(&frequency)
+        || (header.configuration.mpeg_id == 1 && !(3..=8).contains(&frequency))
         || header.length != frame.len()
         || header.raw_data_blocks != 0
     {
@@ -115,7 +136,7 @@ pub(super) fn parse_lc_frame_with_header(
     let fixed_order =
         (configuration != 0).then(|| FIXED_AUDIO_ELEMENT_ORDER[configuration as usize]);
     let mut audio_elements = 0;
-    let mut pce = None;
+    let mut pce: Option<ProgramConfig<'_>> = None;
     loop {
         let element = bits.read(3)? as usize;
         match element {
@@ -127,6 +148,14 @@ pub(super) fn parse_lc_frame_with_header(
                 }
                 audio_elements += 1;
                 let instance = bits.read_unique_element_tag(&mut tags[element])?;
+                if configuration == 0
+                    && pce
+                        .as_ref()
+                        .is_some_and(|program| program.element_tags[element] & (1 << instance) == 0)
+                {
+                    *tag_mismatch = true;
+                    return None;
+                }
                 if let Some(slot) = next_element.next() {
                     *slot = (element as u8, instance);
                 }
@@ -217,6 +246,7 @@ pub(super) fn parse_lc_frame_with_header(
             AacPresentation::Other
         },
         first_elements,
+        element_tags: tags,
         has_program_config: pce.is_some(),
         program_config_matches: pce.as_ref().map_or(true, |config| {
             config.element_tags == tags
@@ -283,10 +313,13 @@ impl Window {
             return None;
         }
         let (long, small) = match frequency {
+            0 | 1 => (LONG_96K, SHORT_64K),
+            2 => (LONG_64K, SHORT_64K),
             3 | 4 => (LONG_48K, SHORT_48K),
             5 => (LONG_32K, SHORT_48K),
             6 | 7 => (LONG_24K, SHORT_24K),
-            8 => (LONG_16K, SHORT_16K),
+            8..=10 => (LONG_16K, SHORT_16K),
+            11 | 12 => (LONG_8K, SHORT_8K),
             _ => return None,
         };
         let offsets = if short { small } else { long };
