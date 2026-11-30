@@ -930,12 +930,16 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     prefix: jlong,
     protected_payload_start: jint,
     frame_length: jint,
-    confirmed_configuration: jint,
+    mpeg_id: jint,
+    profile: jint,
+    frequency_index: jint,
+    channel_configuration: jint,
 ) -> jboolean {
-    let (Ok(payload_start), Ok(length), Ok(configuration)) = (
+    use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
+    let (Ok(payload_start), Ok(length), Some(configuration)) = (
         u8::try_from(protected_payload_start),
         usize::try_from(frame_length),
-        u16::try_from(confirmed_configuration),
+        AdtsConfigurationDto::from_fields(mpeg_id, profile, frequency_index, channel_configuration),
     ) else {
         return jboolean::from(false);
     };
@@ -1048,17 +1052,24 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeMatchesObservedAacConfiguration(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
-    configuration: jint,
+    frequency_index: jint,
+    channel_configuration: jint,
     element_order: jint,
     asc: JByteArray<'_>,
 ) -> jint {
-    let Ok(configuration) = u16::try_from(configuration) else {
+    let (Ok(frequency), Ok(channels)) =
+        (u8::try_from(frequency_index), u8::try_from(channel_configuration))
+    else {
         return -1;
     };
+    if frequency >= 13 || channels > 7 {
+        return -1;
+    }
     match bounded_codec_bytes(&mut env, &asc, 512) {
         Ok(asc) => {
             maleicacid_arib_si_engine_core::codec_signaling::matches_observed_aac_configuration(
-                configuration,
+                frequency,
+                channels,
                 u16::try_from(element_order).ok(),
                 &asc,
             )
@@ -1079,9 +1090,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     adts: JByteArray<'_>,
     asc: JByteArray<'_>,
     infer_missing_pce_layout: jboolean,
-    observed_key: jint,
+    mpeg_id: jint,
+    profile: jint,
+    frequency_index: jint,
+    channel_configuration: jint,
     observed_element_order: jint,
 ) -> jobject {
+    use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
     use maleicacid_arib_si_engine_core::codec_signaling::{
         probe_adts_configuration_with_observed_layout, AacConfigurationProbe,
     };
@@ -1093,9 +1108,9 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     };
     let result = match (input, config) {
         (Ok(input), Ok(config)) => {
-            let observation = u16::try_from(observed_key)
-                .ok()
-                .zip(u16::try_from(observed_element_order).ok());
+            let observation =
+                AdtsConfigurationDto::from_fields(mpeg_id, profile, frequency_index, channel_configuration)
+                    .zip(u16::try_from(observed_element_order).ok());
             probe_adts_configuration_with_observed_layout(
                 &input,
                 config.as_deref(),

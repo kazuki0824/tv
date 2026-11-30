@@ -113,7 +113,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.setField(
                     fixture.session,
                     "playbackState",
-                    PlaybackStartState.WaitingFirstOutput(fixture.signature, 7L),
+                    PlaybackStartState.WaitingFirstOutput(fixture.request, 7L),
                 )
                 val controller = ReflectionHelpers.getField<TunerController>(fixture.session, "tunerController")
                 val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
@@ -186,7 +186,7 @@ class PlaybackFilterAdmissionTest {
                     }
                 ReflectionHelpers.setField(fixture.session, "currentProgramRatingResolver", resolver)
                 ReflectionHelpers.setField(fixture.session, "currentChannelUri", TvContract.buildChannelUri(1L))
-                ReflectionHelpers.setField(fixture.session, "currentService", fixture.signature.serviceKey)
+                ReflectionHelpers.setField(fixture.session, "currentService", fixture.request.selection.serviceKey)
                 reevaluateParentalControls(fixture.session)
                 unblockOnOwner(fixture.session, first)
                 assertEquals(3, queries)
@@ -311,7 +311,7 @@ class PlaybackFilterAdmissionTest {
                 val reasons = mutableListOf<Int>()
                 captureSessionNotifications(fixture.session, mutableListOf()) { reasons.add(it) }
                 fixture.executor.callControl(5_000L) {
-                    ReflectionHelpers.setField(fixture.session, "playbackState", PlaybackStartState.Started(fixture.signature, 7L))
+                    ReflectionHelpers.setField(fixture.session, "playbackState", PlaybackStartState.Started(fixture.request, 7L))
                     val loss =
                         PlaybackPipeline.PlaybackUnavailable(
                             PlaybackPipeline.PlaybackUnavailableReason.COMPRESSED_INPUT_LOSS,
@@ -370,7 +370,7 @@ class PlaybackFilterAdmissionTest {
                             }
                         }
                     retry.executor.callControl(5_000L) {
-                        val started = PlaybackStartState.Started(retry.signature, generation)
+                        val started = PlaybackStartState.Started(retry.request, generation)
                         ReflectionHelpers.setField(retry.session, "playbackState", started)
                     }
                     playback.executor.callControl(5_000L) {
@@ -383,7 +383,7 @@ class PlaybackFilterAdmissionTest {
                     }
                     retry.advanceClock(0L)
                     retry.advanceClock(299L)
-                    assertEquals(PlaybackStartState.Failed(retry.signature, generation), retry.state())
+                    assertEquals(PlaybackStartState.Failed(retry.request, generation), retry.state())
                     assertTrue(retry.hasReservation())
                     assertEquals(1, nativeSync.events.count { it == "release" })
                     assertEquals(1, Shadow.extract<NativeCodec>(codec).decoderReleases)
@@ -411,7 +411,7 @@ class PlaybackFilterAdmissionTest {
                 for (generation in listOf(7L, 9L)) {
                     fixture.reportFailure(generation)
                     fixture.advanceClock(299L)
-                    assertEquals(PlaybackStartState.Failed(fixture.signature, generation), fixture.state())
+                    assertEquals(PlaybackStartState.Failed(fixture.request, generation), fixture.state())
                     assertTrue(fixture.hasReservation())
                     fixture.advanceClock(1L)
                     assertEquals(PlaybackStartState.Idle, fixture.state())
@@ -505,14 +505,14 @@ class PlaybackFilterAdmissionTest {
         RetryFixture(surfaceReady = false).use { fixture ->
             fixture.failAndSchedule(7L)
             assertFalse(fixture.hasReservation())
-            assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
+            assertEquals(PlaybackStartState.Failed(fixture.request, 7L), fixture.state())
         }
         RetryFixture().use { fixture ->
             fixture.failAndSchedule(7L)
             assertTrue(fixture.hasReservation())
             fixture.detachSurface()
             fixture.runReservation()
-            assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
+            assertEquals(PlaybackStartState.Failed(fixture.request, 7L), fixture.state())
         }
     }
 
@@ -530,7 +530,7 @@ class PlaybackFilterAdmissionTest {
                         ReflectionHelpers.setField(
                             fixture.session,
                             "playbackState",
-                            PlaybackStartState.Failed(fixture.signature, 9L),
+                            PlaybackStartState.Failed(fixture.request, 9L),
                         )
                     }
                 }
@@ -557,16 +557,16 @@ class PlaybackFilterAdmissionTest {
             )
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val released = ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce")
-        val signature =
-            AvPlaybackSignature(
-                serviceKey = ServiceKey(4, 0x4010, 101),
-                pcrPid = TsPid(0x100),
-                videoPid = if (audioOnly) null else TsPid(0x101),
-                videoStreamType = if (audioOnly) null else 0x1b,
-                audioPid = if (audioOnly) TsPid(0x102) else null,
-                audioStreamType = if (audioOnly) 0x03 else null,
-                clear = true,
-                keyTokenAvailable = false,
+        val request =
+            PlaybackStartRequest(
+                TunerController.AvStreamSelection(
+                    ServiceKey(4, 0x4010, 101),
+                    TsPid(0x100),
+                    if (audioOnly) null else AribElementaryStream(TsPid(0x101), 0x1b, null, null, null),
+                    if (audioOnly) AribElementaryStream(TsPid(0x102), 0x03, null, null, null) else null,
+                ),
+                requiresCas = false,
+                casLinkageReady = false,
             )
         private val texture = SurfaceTexture(0)
         private val surface = Surface(texture)
@@ -582,7 +582,7 @@ class PlaybackFilterAdmissionTest {
             reason: PlaybackPipeline.PlaybackUnavailableReason = PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
         ) {
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Failed(signature, generation))
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Failed(request, generation))
                 MaleicacidLiveSession::class.java
                     .getDeclaredMethod(
                         "scheduleRecoverablePlaybackRetry",
@@ -606,7 +606,7 @@ class PlaybackFilterAdmissionTest {
 
         fun reportFailure(generation: Long) {
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, generation))
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, generation))
                 val failure =
                     PlaybackPipeline.PlaybackUnavailable(
                         PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
@@ -639,9 +639,9 @@ class PlaybackFilterAdmissionTest {
                 )
             val service =
                 com.maleicacid.tvinput.aribsi
-                    .AribService(signature.serviceKey, "audio-only", serviceType = 2)
+                    .AribService(request.selection.serviceKey, "audio-only", serviceType = 2)
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "currentService", signature.serviceKey)
+                ReflectionHelpers.setField(session, "currentService", request.selection.serviceKey)
                 ReflectionHelpers.setField(
                     session,
                     "latestLiveSnapshot",
@@ -1774,44 +1774,35 @@ class PlaybackFilterAdmissionTest {
             val selection = fixture.audioSelection()
             val stream = requireNotNull(selection.audio).copy(codec = "AAC-LC")
 
-            fun signature(
+            fun input(
                 asc: String,
                 codec: String = "AAC-LC",
-            ) = AvPlaybackSignature(
-                selection.serviceKey,
-                selection.pcrPid,
-                selection.video?.elementaryPid,
-                selection.video?.streamType,
-                stream.elementaryPid,
-                stream.streamType,
-                true,
-                false,
-                audioConfiguration =
-                    DecoderConfigurationIdentity.from(
-                        stream.copy(codec = codec, codecFacts = AribCodecFacts(audioConfigHex = asc)),
-                    ),
-            )
+            ) = selection.copy(audio = stream.copy(codec = codec, codecFacts = AribCodecFacts(audioConfigHex = asc)))
 
-            val started = PlaybackStartState.Started(signature("118004c80000001000"), 7L)
-            val commented = signature("118004c8000000100141")
-            assertFalse(PlaybackStartTransitions.shouldAttempt(started, commented))
-            val updated = PlaybackStartTransitions.withEquivalentSignature(started, commented)
-            assertEquals(started.copy(signature = commented), updated)
-            repeat(100) {
-                assertFalse(PlaybackStartTransitions.shouldAttempt(updated, commented))
-                assertTrue(updated === PlaybackStartTransitions.withEquivalentSignature(updated, commented))
-            }
-            assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("118004c80000020000")))
-            assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("120005080000001000")))
-            val explicitHe = PlaybackStartState.Started(signature("2b018802c40000000800", "HE-AAC"), 7L)
-            assertFalse(PlaybackStartTransitions.shouldAttempt(explicitHe, signature("2b018802c4000000080141", "HE-AAC")))
-            assertTrue(PlaybackStartTransitions.shouldAttempt(explicitHe, signature("2b020802c40000000800", "HE-AAC")))
-            val implicitHe = PlaybackStartState.Started(signature("13000588000000100056e598", "HE-AAC"), 7L)
-            assertFalse(PlaybackStartTransitions.shouldAttempt(implicitHe, signature("1300058800000010014156e598", "HE-AAC")))
-            assertTrue(PlaybackStartTransitions.shouldAttempt(implicitHe, signature("1300058800000010014156e5a0", "HE-AAC")))
-            val fixedAac = PlaybackStartState.Started(signature("1190", "AAC"), 7L)
-            assertFalse(PlaybackStartTransitions.shouldAttempt(fixedAac, signature("1190", "AAC-LC")))
-            assertTrue(PlaybackStartTransitions.shouldAttempt(fixedAac, signature("1190", "HE-AAC")))
+            fun start(input: TunerController.AvStreamSelection) = PlaybackStartState.Started(PlaybackStartRequest(input, false, false), 7L)
+
+            fun shouldAttempt(
+                state: PlaybackStartState,
+                input: TunerController.AvStreamSelection,
+            ) = PlaybackStartTransitions.shouldAttempt(state, input, false, false)
+
+            val started = start(input("118004c80000001000"))
+            val commented = input("118004c8000000100141")
+            assertFalse(shouldAttempt(started, commented))
+            started.request.selection = commented
+            repeat(100) { assertFalse(shouldAttempt(started, commented)) }
+            assertEquals(7L, started.pipelineGeneration)
+            assertTrue(shouldAttempt(started, input("118004c80000020000")))
+            assertTrue(shouldAttempt(started, input("120005080000001000")))
+            val explicitHe = start(input("2b018802c40000000800", "HE-AAC"))
+            assertFalse(shouldAttempt(explicitHe, input("2b018802c4000000080141", "HE-AAC")))
+            assertTrue(shouldAttempt(explicitHe, input("2b020802c40000000800", "HE-AAC")))
+            val implicitHe = start(input("13000588000000100056e598", "HE-AAC"))
+            assertFalse(shouldAttempt(implicitHe, input("1300058800000010014156e598", "HE-AAC")))
+            assertTrue(shouldAttempt(implicitHe, input("1300058800000010014156e5a0", "HE-AAC")))
+            val fixedAac = start(input("1190", "AAC"))
+            assertFalse(shouldAttempt(fixedAac, input("1190", "AAC-LC")))
+            assertTrue(shouldAttempt(fixedAac, input("1190", "HE-AAC")))
         }
     }
 
@@ -2588,7 +2579,9 @@ class PlaybackFilterAdmissionTest {
             val firstTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
             assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), Shadow.extract<DualMonoAudioTrack>(firstTrack).modes)
             val pid = requireNotNull(selection.audio).elementaryPid
-            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, mapOf(pid to false))
+            assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") })
+            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio)) { false }
+            assertEquals(pid, state?.pid)
             assertEquals(false, state?.selectable)
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, Shadow.extract<DualMonoAudioTrack>(firstTrack).modes.last())
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
@@ -3996,7 +3989,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(1, sample.releases)
             assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
             assertTrue(oldModes.isEmpty())
-            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, mapOf(nextPid to true)))
+            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
             assertTrue(oldModes.isEmpty())
         }
     }
@@ -4075,7 +4068,8 @@ class PlaybackFilterAdmissionTest {
                 if (headerMatchesPmtAsc) {
                     assertNotNull(observed.elementOrder)
                     fixture.applyAacPcmFormat(48_000)
-                    val output = assertNotNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, mapOf(nextPid to true)))
+                    val output =
+                        assertNotNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
                     assertFalse(output.selectable)
                     assertNull(output.applied)
                     refreshAudioTracks(session)
@@ -4888,18 +4882,8 @@ class PlaybackFilterAdmissionTest {
                     emptyList(),
                 ),
             )
-            val signature =
-                AvPlaybackSignature(
-                    selection.serviceKey,
-                    selection.pcrPid,
-                    selection.video?.elementaryPid,
-                    selection.video?.streamType,
-                    selection.audio?.elementaryPid,
-                    selection.audio?.streamType,
-                    true,
-                    false,
-                )
-            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, generation))
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, generation))
             for (name in listOf("captionController", "superimposeController")) {
                 ReflectionHelpers.getField<AribCaptionController>(session, name).close()
             }
@@ -5227,11 +5211,15 @@ class PlaybackFilterAdmissionTest {
         @RealObject private lateinit var parser: NativeAribSiParser.Companion
 
         @Implementation
+        @Suppress("LongParameterList")
         fun nativeProbeAacConfiguration(
             adts: ByteArray,
             asc: ByteArray?,
             inferMissingPceLayout: Boolean,
-            observedKey: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
             observedElementOrder: Int,
         ): AacConfigurationProbeDto {
             if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
@@ -5244,7 +5232,10 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(ByteArray::class.java, adts),
                 ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
                 ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inferMissingPceLayout),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedKey),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
             )
         }
@@ -5262,11 +5253,15 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
+        @Suppress("LongParameterList")
         fun nativeKeepsFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
-            confirmedConfiguration: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
         ): Boolean {
             fixedAdtsChecks.incrementAndGet()
             return Shadow.directlyOn(
@@ -5276,7 +5271,10 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, prefix),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, protectedPayloadStart),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, frameLength),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, confirmedConfiguration),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
             )
         }
 
@@ -5297,7 +5295,8 @@ class PlaybackFilterAdmissionTest {
 
         @Implementation
         fun nativeMatchesObservedAacConfiguration(
-            configuration: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
             elementOrder: Int,
             asc: ByteArray,
         ): Int {
@@ -5306,7 +5305,8 @@ class PlaybackFilterAdmissionTest {
                 parser,
                 NativeAribSiParser.Companion::class.java,
                 "nativeMatchesObservedAacConfiguration",
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, configuration),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, elementOrder),
                 ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
             )

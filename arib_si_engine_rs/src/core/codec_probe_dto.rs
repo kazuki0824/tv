@@ -31,12 +31,41 @@ impl AacFrontPairDto {
 pub struct AacFramePresentationDto {
     pub status: AacProbeStatusDto,
     pub reason: Option<String>,
-    pub configuration: Option<i32>,
+    pub configuration: Option<AdtsConfigurationDto>,
     pub dual_mono: Option<bool>,
     pub front_pair: Option<AacFrontPairDto>,
     pub element_order: Option<i32>,
     pub has_program_config: bool,
     pub fixed_mono_or_stereo: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdtsConfigurationDto {
+    pub mpeg_id: i32,
+    pub profile: i32,
+    pub sampling_frequency_index: i32,
+    pub channel_configuration: i32,
+}
+
+impl AdtsConfigurationDto {
+    pub fn from_fields(
+        mpeg_id: i32,
+        profile: i32,
+        sampling_frequency_index: i32,
+        channel_configuration: i32,
+    ) -> Option<Self> {
+        ((0..=1).contains(&mpeg_id)
+            && (0..=3).contains(&profile)
+            && (0..13).contains(&sampling_frequency_index)
+            && (0..=7).contains(&channel_configuration))
+        .then_some(Self {
+            mpeg_id,
+            profile,
+            sampling_frequency_index,
+            channel_configuration,
+        })
+    }
 }
 
 impl AacFramePresentationDto {

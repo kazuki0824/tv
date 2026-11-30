@@ -3,6 +3,7 @@ package com.maleicacid.tvinput.aribsi
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
+import com.maleicacid.tvinput.aribsi.generated.AdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.TsPid
@@ -310,12 +311,16 @@ class NativeAribSiParser : AutoCloseable {
             inferMissingPceLayout: Boolean = false,
             observed: AacFramePresentationDto? = null,
         ): AribAacConfiguration? {
+            val adtsConfiguration = observed?.configuration
             val result =
                 nativeProbeAacConfiguration(
                     adts,
                     ascHex?.let { codecConfigBytes(it, 255) },
                     inferMissingPceLayout,
-                    observed?.configuration ?: -1,
+                    adtsConfiguration?.mpegId ?: -1,
+                    adtsConfiguration?.profile ?: -1,
+                    adtsConfiguration?.samplingFrequencyIndex ?: -1,
+                    adtsConfiguration?.channelConfiguration ?: -1,
                     observed?.elementOrder ?: -1,
                 )
             return when (result.status) {
@@ -388,7 +393,8 @@ class NativeAribSiParser : AutoCloseable {
 
         @JvmStatic
         private external fun nativeMatchesObservedAacConfiguration(
-            configuration: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
             elementOrder: Int,
             asc: ByteArray,
         ): Int
@@ -401,10 +407,12 @@ class NativeAribSiParser : AutoCloseable {
         internal fun matchesObservedAacConfiguration(
             frame: AacFramePresentationDto,
             asc: ByteArray,
-        ): Boolean? =
-            when (
+        ): Boolean? {
+            val configuration = checkNotNull(frame.configuration)
+            return when (
                 nativeMatchesObservedAacConfiguration(
-                    checkNotNull(frame.configuration),
+                    configuration.samplingFrequencyIndex,
+                    configuration.channelConfiguration,
                     frame.elementOrder ?: -1,
                     asc,
                 )
@@ -413,31 +421,53 @@ class NativeAribSiParser : AutoCloseable {
                 1 -> true
                 else -> null
             }
+        }
 
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 
         internal fun adtsPresentation(frame: ByteArray): AacFramePresentationDto =
             probeDualMono(frame) ?: throw NativeSiException("JNI_OUTPUT", "JNIがAACフレーム判定を返しませんでした")
 
-        @JvmStatic private external fun nativeKeepsFixedAdts(
+        // 放送ヘッダのフィールドをJNIで個別に渡す。
+        @Suppress("LongParameterList")
+        @JvmStatic
+        private external fun nativeKeepsFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
-            confirmedConfiguration: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
         ): Boolean
 
         internal fun matchesConfirmedFixedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
-            confirmedConfiguration: Int,
-        ): Boolean = nativeKeepsFixedAdts(prefix, protectedPayloadStart, frameLength, confirmedConfiguration)
+            confirmedConfiguration: AdtsConfigurationDto,
+        ): Boolean =
+            nativeKeepsFixedAdts(
+                prefix,
+                protectedPayloadStart,
+                frameLength,
+                confirmedConfiguration.mpegId,
+                confirmedConfiguration.profile,
+                confirmedConfiguration.samplingFrequencyIndex,
+                confirmedConfiguration.channelConfiguration,
+            )
 
-        @JvmStatic private external fun nativeProbeAacConfiguration(
+        // 放送ヘッダのフィールドをJNIで個別に渡す。
+        @Suppress("LongParameterList")
+        @JvmStatic
+        private external fun nativeProbeAacConfiguration(
             adts: ByteArray,
             asc: ByteArray?,
             inferMissingPceLayout: Boolean,
-            observedKey: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
             observedElementOrder: Int,
         ): com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 

@@ -1,5 +1,6 @@
 use maleicacid_arib_si_engine_core::codec_probe_dto::{
     AacAdtsConfigurationDto, AacConfigurationProbeDto, AacFramePresentationDto, AacFrontPairDto,
+    AdtsConfigurationDto,
     AacProbeStatusDto,
 };
 use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
@@ -25,6 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     tracer.trace_simple_type::<AacAdtsConfigurationDto>()?;
     tracer.trace_simple_type::<AacFramePresentationDto>()?;
     tracer.trace_simple_type::<AacFrontPairDto>()?;
+    tracer.trace_simple_type::<AdtsConfigurationDto>()?;
     tracer.trace_simple_type::<AacProbeStatusDto>()?;
     tracer.trace_simple_type::<BulkSnapshotDto>()?;
     tracer.trace_simple_type::<SiCollectionSnapshotDto>()?;

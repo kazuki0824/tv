@@ -428,8 +428,9 @@ class TunerController(
 
     fun audioPresentationOutput(
         service: ServiceKey,
-        facts: Map<TsPid, Boolean?>,
-    ) = playbackPipeline.audioPresentationOutput(service, facts)
+        streams: List<AribElementaryStream>,
+        dualMonoFor: (Int?) -> Boolean?,
+    ) = playbackPipeline.audioPresentationOutput(service, streams, dualMonoFor)
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, PlaybackPipeline.VideoFormatInfo) -> Unit) {
         playbackPipeline.setOnVideoFormatDiscoveredCallback(callback)
