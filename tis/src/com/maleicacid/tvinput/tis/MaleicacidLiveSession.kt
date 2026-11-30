@@ -776,10 +776,7 @@ class MaleicacidLiveSession(
         val previous = PlaybackStartTransitions.request(state)?.selection
         return previous?.audioChannelConfiguration == selection.audioChannelConfiguration ||
             (state !is PlaybackStartState.Started && state !is PlaybackStartState.WaitingFirstOutput) ||
-            tunerController.refreshAudioChannelConfiguration(
-                checkNotNull(PlaybackStartTransitions.pipelineGeneration(state)),
-                selection.audioChannelConfiguration,
-            )
+            tunerController.refreshAudioChannelConfiguration(selection)
     }
 
     private fun hasPlaybackInput(

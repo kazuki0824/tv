@@ -37,11 +37,21 @@ import android.os.Looper
 import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
+import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
+import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.NativeSiException
 import com.maleicacid.tvinput.aribsi.NativeSiFailureReason
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
+import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
+import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
@@ -3374,7 +3384,7 @@ class PlaybackFilterAdmissionTest {
     fun routingRestartPublishesPhysicalAudioWhenSubReapplicationIsRejected() = checkRoutingRestart(2, acceptDualMono = false)
 
     @Test
-    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     fun multichannelAacPublishesOnlyPhysicalTrack() {
         registerAacDecoder()
         verifyAacStartupWithPhysicalTrack(
@@ -3391,6 +3401,8 @@ class PlaybackFilterAdmissionTest {
         )
         verifyEitChannelConfigurationRefresh(withExplicitMask = true)
         verifyEitChannelConfigurationRefresh(withExplicitMask = false)
+        verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask = false)
+        verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask = true)
     }
 
     private fun verifyEitChannelConfigurationRefresh(withExplicitMask: Boolean) {
@@ -3410,7 +3422,7 @@ class PlaybackFilterAdmissionTest {
             val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
             val state = PlaybackStartState.Started(PlaybackStartRequest(selection, false, false), start.generation)
             assertFalse(PlaybackStartTransitions.shouldAttempt(state, updated, false, false))
-            assertEquals(withExplicitMask, fixture.pipeline.refreshAudioChannelConfiguration(start.generation, "2/1"))
+            assertEquals(withExplicitMask, fixture.pipeline.refreshAudioChannelConfiguration(updated))
             val result = fixture.pipeline.switchAudio(fixture.tuner, updated)
             assertTrue(result.switchedAudio)
             if (withExplicitMask) {
@@ -3426,6 +3438,98 @@ class PlaybackFilterAdmissionTest {
                 assertEquals(mask, replacement.format.channelMask)
             }
         }
+    }
+
+    private fun verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask: Boolean) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(componentTag = 0x10)
+            val selection = initial.copy(video = null, audio = audio)
+            val session = fixture.audioSession(selection, selection, serviceType = 2)
+            val service = installAudioLayoutEvent(session, audio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            val request = PlaybackStartRequest(selection, false, false)
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, started.generation))
+            val frame = aacBytes("fff84c000280043910206400019000000c800070")
+            val mask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER
+            val reportedMask = mask.takeIf { withExplicitMask }
+            fixture.feedAac(frame)
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            var pending: PlaybackPipeline.PlaybackGenerationRestart? = null
+            fixture.pipeline.setOnPlaybackGenerationRestartedCallback { pending = it }
+            verifyAacRouteRestart(fixture, started.generation)
+            val restart = assertNotNull(pending)
+            assertEquals(started.generation, restart.originGeneration)
+            assertTrue(restart.result.generation > started.generation)
+
+            fixture.feedAac(frame)
+            if (withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            val trackBeforeEit = ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack")
+            val maybeStart =
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+                    .apply { isAccessible = true }
+            assertEquals(true, maybeStart.invoke(session, service))
+            assertEquals("2/1", request.selection.audioChannelConfiguration)
+            val restartHandler =
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("handlePlaybackGenerationRestart", PlaybackPipeline.PlaybackGenerationRestart::class.java)
+                    .apply { isAccessible = true }
+            restartHandler.invoke(session, restart)
+            assertEquals(true, maybeStart.invoke(session, service))
+            if (!withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = null)
+            val output = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(mask, output.format.channelMask)
+            if (withExplicitMask) assertTrue(output === trackBeforeEit)
+            assertEquals(restart.result.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun installAudioLayoutEvent(
+        session: MaleicacidLiveSession,
+        audio: AribElementaryStream,
+    ): AribService {
+        val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        val service = snapshot.services.single().copy(streams = listOf(audio), freeCaMode = false)
+        val key = service.serviceKey
+        val facts =
+            ServiceSemanticFacts(
+                serviceKey = key,
+                serviceType = service.serviceType,
+                pmtPidResolved = true,
+                pmtParsed = true,
+                pcrPidResolved = true,
+                elementaryStreams = service.streams,
+                requiresCas = false,
+                caDescriptorsResolved = true,
+                freeCaMode = false,
+                smd = SmdSemanticFacts(true, true, 0x0300, 0, 3, BroadcastSystem.ISDB_T, 0, "", SmdSemanticState.SUPPORTED_BROADCAST, null),
+                missingComponents = emptyList(),
+                semanticDiagnostics = emptyList(),
+                casFactsCanonicalJson = testCasFacts(),
+            )
+        val component = AribComponentEntry(audio.elementaryPid, componentTag = audio.componentTag, channelConfiguration = "2/1")
+        val event =
+            AribEvent(
+                serviceKey = key,
+                stableIdentity = null,
+                eventId = 1,
+                startTimeMillis = System.currentTimeMillis() - 1_000L,
+                durationMillis = 60_000L,
+                title = "試験番組",
+                description = "",
+                descriptors = AribEventDescriptors(components = AribComponents(audio = listOf(component))),
+            )
+        val serviceFacts = mapOf(key to facts)
+        val programs = snapshot.programs.copy(events = listOf(event), semanticFactsByServiceKey = serviceFacts)
+        ReflectionHelpers.setField(
+            session,
+            "latestLiveSnapshot",
+            snapshot.copy(services = listOf(service), programs = programs, semanticFactsByServiceKey = serviceFacts),
+        )
+        return service
     }
 
     @Test

@@ -1989,10 +1989,8 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, subtitle, superimpose)
     }
 
-    internal fun refreshAudioChannelConfiguration(
-        generation: Long,
-        configuration: String?,
-    ): Boolean = playbackPipeline.refreshAudioChannelConfiguration(generation, configuration)
+    internal fun refreshAudioChannelConfiguration(selection: AvStreamSelection): Boolean =
+        playbackPipeline.refreshAudioChannelConfiguration(selection)
 
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
