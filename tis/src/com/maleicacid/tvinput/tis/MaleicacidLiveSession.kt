@@ -1007,7 +1007,7 @@ class MaleicacidLiveSession(
         serviceKey: ServiceKey,
         componentTag: Int?,
         nowMillis: Long = System.currentTimeMillis(),
-    ): com.maleicacid.tvinput.aribsi.AribComponentEntry? {
+    ): AribComponentEntry? {
         componentTag ?: return null
         val currentEvent = currentProgramEvent(serviceKey, nowMillis) ?: return null
         return currentEvent.descriptors.components.audio
