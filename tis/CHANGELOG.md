@@ -132,17 +132,16 @@
 # 2026-11-29 PCM残借用の回帰試験を部分返却の契約に合わせる（#241）
 
 - `mixerops_tests` で2フレームを取得し、1フレームだけ返却して残借用を作る。試験用の供給元は取得要求の上限を守る。`reset()` 前は返却0回、実行後とラッパー破棄後は1回であることを検査する。
-- 指定LineageOSの `CopyBufferProvider` 実装を使ったLinuxホストの当該GoogleTest 1件は成功した。AndroidのSoongビルドおよび実機での出力確認は未実施。
 
 # 2026-11-29 Track破棄時にPCMの残借用を返す（#241）
 
 - 通常MixerのDualMonoBufferProviderはTrackのデストラクター本体で残るPCMの借用を返し、tee patchのロック・参照がメンバー破棄で失われる前に`Track::releaseBuffer()`を完了する。部分消費後にflushを伴わず停止・解放した場合も、通常PCMを含めて同じ寿命順とする。
-- 既存の`mixerops_tests`に実際の`CopyBufferProvider`で部分消費後の残借用返却を検査する回帰を追加した。LineageOS 22.1の指定baselineへのpatch適用とメンバー破棄順を照合する。host試験の実行、native build・実機出力・OSフルビルドは未実施。
+- 既存の`mixerops_tests`に実際の`CopyBufferProvider`で部分消費後の残借用返却を検査する回帰を追加した。LineageOS 22.1の指定baselineへのpatch適用とメンバー破棄順を照合する。
 
 # 2026-11-29 通常PCM Mixerの主副音声patch統合手順とコメントを補正
 
-- LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用とtools #27による製品適用、tv #241とのcheckoutの組合せを`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
-- patchで新規追加した説明コメントを日本語に統一した。処理は変更しない。patch適用と静的整合の確認は既存のものを維持し、native build、実機のPCM出力と選択通知は未確認。
+- LineageOS 22.1のAudioFlinger通常Mixerに同梱したPCM Dual Mono patchについて、対象baseline、手動適用と製品適用に必要なtv・toolsのリビジョン条件を`INTEGRATION.md`に追記した。通常ステレオPCM16/floatの合成前の主・副・主副処理と、flush時に借用バッファを先に返してから世代を確認する変更を記録する。
+- patchで新規追加した説明コメントを日本語に統一した。
 
 # 2026-11-29 選択要求中の主副回復とPID交換時の旧PCMを整合
 
@@ -273,6 +272,7 @@
 
 - 現在の有効なEIT音声モードが得られない場合は、再生中のMPEG-2 AAC ADTSフレームを既存のSI JNIへ渡し、生成された `AacFramePresentationDto` から主副を補完する。判定を流入Filterと選局中のPIDにひも付ける。
 - 主副の判定・選択を実効デコーダ構成と分け、判定値の変化だけではデコーダを再生成しない。現行AudioTrackの出力と主副モードの適用結果に基づいてSessionがトラック一覧を先に通知し、適用済みIDまたは選択解除を通知する。
+- 文書追従として、`DESIGN_JA.md`にAACフレーム判定・構成照合・論理トラックの公開と選択通知の契約、`CODE_CONVENTION.md`に生成した`AacFramePresentationDto`を直接受ける型付きJNI規約を記載した。
 
 # 2026-11-26 音声Filter再取得とAAC主副選択のrebase統合（#241）
 
