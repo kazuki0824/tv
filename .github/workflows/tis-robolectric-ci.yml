@@ -191,7 +191,7 @@ jobs:
                   "switchedAudioReconfiguresWhenInheritedAscDoesNotMatch",
                   "switchedAudioKeepsConfirmedMismatchWhenAscInferenceFails",
                   "routingRestartPublishesPhysicalAudioWhenSubReapplicationIsRejected",
-                  "multichannelAacWithStereoPcmPublishesOnlyPhysicalTrack",
+                  "multichannelAacPublishesOnlyPhysicalTrack",
                   "frontPairJniFailureKeepsPhysicalAudioAndPlayback",
                   "advertisedDualMonoSelectionCommitsOnlyAfterAudioTrackAccepts",
                   "pidSwitchRetiresDualLayoutPcmBeforeLaterEitEnablesPresentation",

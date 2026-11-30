@@ -3022,6 +3022,7 @@ class PlaybackPipeline(
         private var configuredAacFormat: MediaFormat? = null
         private var configuredAacMatchesInput = false
         private var configuredFrontPair: AacFrontPairDto? = null
+        private var configuredFrontPairNeedsRetry = false
         private var receivedFrontPair: AacFrontPairDto? = null
         private var appliedPresentation: DualMonoPresentation? = null
         private var selectable = false
@@ -3051,7 +3052,8 @@ class PlaybackPipeline(
         fun hasAppliedPresentation(): Boolean = appliedPresentation != null
 
         // EIT=falseでも後着EITで旧PCMへ主副モードを適用し得るため、前方2 SCEの旧出力を先に回収する。
-        fun mayChangePresentationOnPidSwitch(): Boolean = hasAppliedPresentation() || configuredFrontPair != null
+        fun mayChangePresentationOnPidSwitch(): Boolean =
+            hasAppliedPresentation() || configuredFrontPair != null || configuredFrontPairNeedsRetry
 
         fun changePresentationInput(
             eit: Boolean?,
@@ -3158,14 +3160,18 @@ class PlaybackPipeline(
             // 構成キーと主副が同じでも、判定できた音声要素の配置が変われば照合する。
             val recheckConfiguration = !sameConfiguration || value.hasProgramConfig || order != receivedAacElementOrder
             if (recheckConfiguration && restartForInBandAacChange(bytes, value, current)) return
+            val recoveredFrontPair = retryConfiguredFrontPair(value)
             receivedAacElementOrder = order
-            if (samePresentation) return
+            if (samePresentation && !recoveredFrontPair) return
             receivedFrontPair = pair
             receivedAacFrame = value
             aacDualMono = fact
             reconcilePresentation()
             onAudioPresentationChanged(generation)
         }
+
+        private fun retryConfiguredFrontPair(value: AacFramePresentationDto): Boolean =
+            configuredFrontPairNeedsRetry && value.frontPair != null && updateConfiguredFrontPair()
 
         // PCEのない完全な入力でも、設定済みASCと照合して不一致を確定できる。
         @Suppress("ReturnCount")
@@ -3356,15 +3362,22 @@ class PlaybackPipeline(
             }
             configuredAacFormat = format.takeIf { configuredAacAsc != null && stream.codecFacts.audioConfigHex == null }
             configuredAacMatchesInput = configuredAacFormat != null
+            updateConfiguredFrontPair()
+            outputSampleRate = getIntegerOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, DEFAULT_AUDIO_SAMPLE_RATE)
+            outputChannels = getIntegerOrDefault(format, MediaFormat.KEY_CHANNEL_COUNT, DEFAULT_AUDIO_CHANNEL_COUNT)
+        }
+
+        private fun updateConfiguredFrontPair(): Boolean {
+            configuredFrontPairNeedsRetry = false
             configuredFrontPair =
                 try {
                     configuredAacAsc?.let(NativeAribSiParser::frontPairForDecoder)
                 } catch (error: NativeSiException) {
                     logAacPresentationFailure(error)
+                    configuredFrontPairNeedsRetry = true
                     null
                 }
-            outputSampleRate = getIntegerOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, DEFAULT_AUDIO_SAMPLE_RATE)
-            outputChannels = getIntegerOrDefault(format, MediaFormat.KEY_CHANNEL_COUNT, DEFAULT_AUDIO_CHANNEL_COUNT)
+            return configuredFrontPair != null
         }
 
         private fun aacAsc(format: MediaFormat): ByteArray? =
