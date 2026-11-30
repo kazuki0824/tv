@@ -35,6 +35,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.NativeAribSiParser
@@ -1773,23 +1774,44 @@ class PlaybackFilterAdmissionTest {
             val selection = fixture.audioSelection()
             val stream = requireNotNull(selection.audio).copy(codec = "AAC-LC")
 
-            fun signature(asc: String) =
-                AvPlaybackSignature(
-                    selection.serviceKey,
-                    selection.pcrPid,
-                    selection.video?.elementaryPid,
-                    selection.video?.streamType,
-                    stream.elementaryPid,
-                    stream.streamType,
-                    true,
-                    false,
-                    audioConfiguration = DecoderConfigurationIdentity.from(stream.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))),
-                )
+            fun signature(
+                asc: String,
+                codec: String = "AAC-LC",
+            ) = AvPlaybackSignature(
+                selection.serviceKey,
+                selection.pcrPid,
+                selection.video?.elementaryPid,
+                selection.video?.streamType,
+                stream.elementaryPid,
+                stream.streamType,
+                true,
+                false,
+                audioConfiguration =
+                    DecoderConfigurationIdentity.from(
+                        stream.copy(codec = codec, codecFacts = AribCodecFacts(audioConfigHex = asc)),
+                    ),
+            )
 
             val started = PlaybackStartState.Started(signature("118004c80000001000"), 7L)
-            assertFalse(PlaybackStartTransitions.shouldAttempt(started, signature("118004c8000000100141")))
+            val commented = signature("118004c8000000100141")
+            assertFalse(PlaybackStartTransitions.shouldAttempt(started, commented))
+            val updated = PlaybackStartTransitions.withEquivalentSignature(started, commented)
+            assertEquals(started.copy(signature = commented), updated)
+            repeat(100) {
+                assertFalse(PlaybackStartTransitions.shouldAttempt(updated, commented))
+                assertTrue(updated === PlaybackStartTransitions.withEquivalentSignature(updated, commented))
+            }
             assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("118004c80000020000")))
             assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("120005080000001000")))
+            val explicitHe = PlaybackStartState.Started(signature("2b018802c40000000800", "HE-AAC"), 7L)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(explicitHe, signature("2b018802c4000000080141", "HE-AAC")))
+            assertTrue(PlaybackStartTransitions.shouldAttempt(explicitHe, signature("2b020802c40000000800", "HE-AAC")))
+            val implicitHe = PlaybackStartState.Started(signature("13000588000000100056e598", "HE-AAC"), 7L)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(implicitHe, signature("1300058800000010014156e598", "HE-AAC")))
+            assertTrue(PlaybackStartTransitions.shouldAttempt(implicitHe, signature("1300058800000010014156e5a0", "HE-AAC")))
+            val fixedAac = PlaybackStartState.Started(signature("1190", "AAC"), 7L)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(fixedAac, signature("1190", "AAC-LC")))
+            assertTrue(PlaybackStartTransitions.shouldAttempt(fixedAac, signature("1190", "HE-AAC")))
         }
     }
 
@@ -1809,7 +1831,11 @@ class PlaybackFilterAdmissionTest {
                     codec = "AAC-LC",
                     codecFacts = AribCodecFacts(rawDescriptorsHex = "1c0150", profileLevel = "MPEG4_audio_profile_and_level=80"),
                 )
-            val selection = initial.copy(audio = stream)
+            val videoStream =
+                requireNotNull(initial.video).copy(
+                    codecFacts = AribCodecFacts(avc = AribAvcSignaling(100, 0, 40), rawDescriptorsHex = "28046400281f"),
+                )
+            val selection = initial.copy(audio = stream, video = videoStream)
             ReflectionHelpers.setField(fixture.pipeline, "activeSelection", selection)
             val audioCodec = fixture.attachCodec(audio = true)
             val track = newStereoTrack()
@@ -1845,6 +1871,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(0, Shadow.extract<NativeFilter>(oldAudio).closes)
             val next =
                 pending.copy(
+                    video = videoStream.copy(codecFacts = videoStream.codecFacts.copy(rawDescriptorsHex = "28046400289f")),
                     audio =
                         stream.copy(
                             elementaryPid = TsPid(0x111),
@@ -1859,7 +1886,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(result.switchedAudio)
             assertEquals(listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"), result.diagnostics)
             val switched = ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection")
-            assertEquals(active.copy(audio = next.audio), switched)
+            assertEquals(active.copy(audio = next.audio, video = next.video), switched)
             assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
             assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
             assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder"))
@@ -1872,6 +1899,11 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(stale).releases)
+            val changedAvc =
+                videoStream.copy(codecFacts = videoStream.codecFacts.copy(avc = AribAvcSignaling(100, 0, 41)))
+            val changedVideo = fixture.pipeline.switchAudio(fixture.tuner, next.copy(video = changedAvc, audio = stream))
+            assertFalse(changedVideo.switchedAudio)
+            assertEquals(listOf("有効な映像Surfaceを待機しています"), changedVideo.diagnostics)
         }
     }
 

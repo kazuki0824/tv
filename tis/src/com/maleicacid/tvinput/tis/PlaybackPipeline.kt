@@ -866,9 +866,15 @@ class PlaybackPipeline(
         }
         val previous = activeSelection
         val previousAudio = previous?.audio
+        val previousVideo = previous?.video
+        val nextVideo = selection.video
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
-                previous.pcrPid == selection.pcrPid && previous.video == selection.video
+                previous.pcrPid == selection.pcrPid &&
+                previousVideo?.elementaryPid == nextVideo?.elementaryPid &&
+                previousVideo?.streamType == nextVideo?.streamType &&
+                previousVideo?.let { DecoderConfigurationIdentity.from(it) } ==
+                nextVideo?.let { DecoderConfigurationIdentity.from(it) }
         val sameAudioFormat =
             previous != null && previousAudio != null && previousAudio.streamType == audio.streamType &&
                 DecoderConfigurationIdentity

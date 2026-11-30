@@ -81,6 +81,18 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, profile.level)
     }
 
+    // AACのAudio Object Typeを、MediaFormatへ渡すAndroidプロファイルに写像する。
+    @Suppress("MagicNumber")
+    fun aacProfile(
+        audioObjectType: Int?,
+        signaledCodec: String?,
+    ): Int =
+        when {
+            audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> CodecProfileLevel.AACObjectHE_PS
+            audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
+            else -> CodecProfileLevel.AACObjectLC
+        }
+
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
@@ -100,12 +112,8 @@ internal object CodecFormatPolicy {
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null
-        val profile =
-            when {
-                config.audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
-                config.audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
-                else -> CodecProfileLevel.AACObjectLC
-            }
+        val profile = aacProfile(config.audioObjectType, signaledCodec)
+        if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
         return MediaFormat
             .createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
