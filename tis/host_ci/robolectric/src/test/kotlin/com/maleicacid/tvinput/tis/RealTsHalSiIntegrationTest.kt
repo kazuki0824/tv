@@ -11,9 +11,6 @@ import android.content.pm.ProviderInfo
 import android.database.MatrixCursor
 import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
-import android.media.tv.tuner.filter.SectionEvent
-import android.media.tv.tuner.filter.SectionSettingsWithSectionBits
-import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
@@ -27,7 +24,6 @@ import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
-import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -39,10 +35,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
-import java.io.DataInputStream
 import java.io.File
-import java.nio.file.Files
-import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -61,28 +54,16 @@ class RealTsHalSiIntegrationTest {
     // Rust JNIの未対応PID/table通知値。製品の公開定数を試験のために復活させない。
     private val ignoredUnsupportedPidOrTable = 1
 
-    private data class Section(
-        val pid: Int,
-        val bytes: ByteArray,
-    )
-
     @Test(timeout = 60000)
     fun realTsProducesServiceAndProgramFacts() {
-        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
-        val expected = JSONObject(File(directory, "expected.json").readText())
-        val input = File(directory, expected.getString("fixture"))
-        assertEquals(expected.getLong("size_bytes"), input.length())
-        assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references = objects(expected.getJSONArray("section_reference"))
-        val sections = runHal(input, expected, references)
-        verifySections(sections, references)
+        val (expected, sections) = realTsSections()
         verifyLiveProgramPublication(sections, expected)
     }
 
     // 実TS取得を既存試験と共用し、製品Sessionの公開入口からProvider境界まで検査する。
     @Suppress("LongMethod")
     private fun verifyLiveProgramPublication(
-        sections: List<Section>,
+        sections: List<RealTsSection>,
         expected: JSONObject,
     ) {
         val key =
@@ -189,13 +170,7 @@ class RealTsHalSiIntegrationTest {
     @Suppress("LongMethod", "NestedBlockDepth", "MaxLineLength")
     @Test(timeout = 60000)
     fun realTsBurstLossAndRetransmissionStayWithinCandidate() {
-        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
-        val expected = JSONObject(File(directory, "expected.json").readText())
-        val input = File(directory, expected.getString("fixture"))
-        assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references = objects(expected.getJSONArray("section_reference"))
-        val sections = runHal(input, expected, references)
-        verifySections(sections, references)
+        val (expected, sections) = realTsSections()
         AribSiEngine(ApplicationProvider.getApplicationContext()).use { engine ->
             val tuner = TunerFrontendLeaseTransitionTest.controller()
             val ingest = SectionIngestController(engine)
@@ -299,13 +274,7 @@ class RealTsHalSiIntegrationTest {
 
     @Test(timeout = 90000)
     fun setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation() {
-        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
-        val expected = JSONObject(File(directory, "expected.json").readText())
-        val input = File(directory, expected.getString("fixture"))
-        assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references = objects(expected.getJSONArray("section_reference"))
-        val sections = runHal(input, expected, references)
-        verifySections(sections, references)
+        val (expected, sections) = realTsSections()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val provider = TvProviderVisibilityTransactionTest.VisibilityProvider()
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -334,7 +303,7 @@ class RealTsHalSiIntegrationTest {
     @Suppress("LongMethod", "NestedBlockDepth")
     private fun runSetupCandidate(
         context: Context,
-        sections: List<Section>,
+        sections: List<RealTsSection>,
         expected: JSONObject,
         cancelAfterPat: Boolean,
         previousCallback: (() -> Unit)?,
@@ -426,27 +395,6 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
-    private fun deliverIfOpen(
-        tuner: TunerController,
-        owner: ControllerSerialExecutor,
-        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
-        section: Section,
-    ) {
-        val filter =
-            owner
-                .submitControl {
-                    filters(tuner)[TsPid(section.pid)].orEmpty().singleOrNull {
-                        val config = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).configuration
-                        val settings = (config as TsFilterConfiguration).settings as SectionSettingsWithSectionBits
-                        settings.mask.isEmpty() || settings.filterBytes.single() == section.bytes.first()
-                    }
-                }.get(5, TimeUnit.SECONDS)
-        if (filter != null) {
-            deliver(sdk, filter, section)
-            awaitIdle(owner)
-        }
-    }
-
     private fun collectionComplete(engine: AribSiEngine): Boolean {
         val snapshot = engine.serviceRegistrationSnapshot()
         val complete =
@@ -465,44 +413,22 @@ class RealTsHalSiIntegrationTest {
         return outcome == ChannelScanController.SiCollectionOutcome.COMPLETE
     }
 
-    // 既存ownerの読み取り専用観測。長い型名を一式で示す。
-    @Suppress("MaxLineLength")
-    private fun filters(tuner: TunerController): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
-
     private fun handles(tuner: TunerController): Map<TsPid, TunerController.SectionFilterHandle> =
         ReflectionHelpers.getField(tuner, "sectionFilterHandles")
 
     private fun deliver(
         tuner: TunerController,
-        section: Section,
+        section: RealTsSection,
     ) {
         val filter = filters(tuner).getValue(TsPid(section.pid)).first()
         deliver(checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current), filter, section)
     }
 
-    private fun deliver(
-        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
-        filter: Filter,
-        section: Section,
-    ) {
-        Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(section.bytes)
-        sdk.filterCallbacks.getValue(filter).onFilterEvent(filter, arrayOf(sectionEvent(section)))
-    }
-
-    private fun sectionEvent(section: Section): SectionEvent =
-        ReflectionHelpers.callConstructor(
-            SectionEvent::class.java,
-            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, section.bytes[0].toInt() and 255),
-            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, section.bytes.size.toLong()),
-        )
-
     private fun deliverStale(
         tuner: TunerController,
         filter: Filter,
         handle: TunerController.SectionFilterHandle,
-        section: Section,
+        section: RealTsSection,
     ) {
         // close前にread済みだったbytesの後着。製品にテスト入口を追加しない。
         val method = TunerController::class.java.declaredMethods.single { it.name.startsWith("deliverSectionRead") }
@@ -513,7 +439,7 @@ class RealTsHalSiIntegrationTest {
     private fun replay(
         tuner: TunerController,
         owner: ControllerSerialExecutor,
-        sections: List<Section>,
+        sections: List<RealTsSection>,
     ) {
         sections.forEach {
             deliver(tuner, it)
@@ -521,106 +447,9 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
-    private fun awaitIdle(owner: ControllerSerialExecutor) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        val reached = java.util.concurrent.CountDownLatch(1)
-        // dataと同じ優先度の末尾へ入れ、dequeueと実行開始の間も完了と誤認しない。
-        while (true) {
-            try {
-                owner.executeData { reached.countDown() }
-                break
-            } catch (_: DataCapacityExceededException) {
-                check(System.nanoTime() < deadline) { "controllerのdata受付が回復しません" }
-                Thread.sleep(1)
-            }
-        }
-        check(reached.await((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)) {
-            "controllerのdata処理が完了しません"
-        }
-        // marker自身のpermit返却も完了させてから、次の容量試験へ進む。
-        owner.submitControl { }.get(5, TimeUnit.SECONDS)
-    }
-
-    private fun runHal(
-        input: File,
-        expected: JSONObject,
-        references: List<JSONObject>,
-    ): List<Section> {
-        val diagnostics = File(checkNotNull(System.getProperty("realTs.diagnosticsDirectory")))
-        Files.createDirectories(diagnostics.toPath())
-        val directory = Files.createTempDirectory(diagnostics.toPath(), "real-ts-").toFile()
-        val output = File(directory, "sections.bin")
-        val log = File(directory, "hal.log")
-        val executable = File(checkNotNull(System.getProperty("realTs.executable")))
-        check(executable.canExecute()) { "HAL試験実行器がありません: $executable" }
-        val command =
-            listOf(executable.absolutePath, input.absolutePath, output.absolutePath) +
-                references.map { "${it.getInt("pid")}:${it.getInt("table_id")}" }
-        val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start()
-        val cleanup =
-            AutoCloseable {
-                if (process.isAlive) {
-                    process.destroyForcibly()
-                    check(process.waitFor(5, TimeUnit.SECONDS)) { "HAL試験プロセスを回収できません: $log" }
-                }
-            }
-        cleanup.use {
-            check(process.waitFor(30, TimeUnit.SECONDS)) { "HAL試験が時間切れです: $log" }
-            assertEquals(log.readText(), 0, process.exitValue())
-        }
-        check(output.length() in 20..1048576) { "HAL出力の長さが不正です" }
-        return readSections(output, expected, references.sumOf { it.getInt("section_count") }, references.size)
-    }
-
-    private fun readSections(
-        file: File,
-        expected: JSONObject,
-        count: Int,
-        filters: Int,
-    ): List<Section> =
-        DataInputStream(file.inputStream().buffered()).use { stream ->
-            val sections =
-                (0 until count).map { sequence ->
-                    assertEquals("配送順序", sequence, stream.readInt())
-                    val pid = stream.readInt()
-                    checkNotNull(TsPid.fromOrNull(pid))
-                    val length = stream.readInt()
-                    check(length.toLong() in 3..SectionFilterPolicy.MAX_SECTION_EVENT_BYTES)
-                    val bytes = ByteArray(length)
-                    stream.readFully(bytes)
-                    Section(pid, bytes)
-                }
-            assertEquals("終了報告", -1, stream.readInt())
-            assertEquals(expected.getInt("complete_packets"), stream.readInt())
-            assertEquals(expected.getInt("trailing_bytes"), stream.readInt())
-            assertEquals(count, stream.readInt())
-            assertEquals("照合・解放したキュー数", filters, stream.readInt())
-            assertEquals("終了報告後の余分なデータ", -1, stream.read())
-            sections
-        }
-
-    private fun verifySections(
-        sections: List<Section>,
-        references: List<JSONObject>,
-    ) {
-        val groups = sections.groupBy { it.pid to (it.bytes.first().toInt() and 255) }
-        assertEquals(references.map { it.getInt("pid") to it.getInt("table_id") }.toSet(), groups.keys)
-        references.forEach { reference ->
-            val key = reference.getInt("pid") to reference.getInt("table_id")
-            val group = groups.getValue(key)
-            assertEquals("$key セクション数", reference.getInt("section_count"), group.size)
-            assertEquals("$key バイト数", reference.getInt("payload_bytes"), group.sumOf { it.bytes.size })
-            val hashes =
-                objects(reference.getJSONArray("unique_sections")).associate {
-                    it.getString("sha256") to it.getInt("count")
-                }
-            assertEquals("$key セクション内容", hashes, group.groupingBy { sha256(it.bytes) }.eachCount())
-        }
-    }
-
     private fun verifyIngest(
         engine: AribSiEngine,
-        sections: List<Section>,
+        sections: List<RealTsSection>,
     ) {
         val controller = SectionIngestController(engine)
         val ignored = mutableListOf<Pair<Int, Int>>()
@@ -718,9 +547,4 @@ class RealTsHalSiIntegrationTest {
             assertEquals(reference.getLong("duration_ms"), event.durationMillis)
         }
     }
-
-    private fun objects(array: JSONArray): List<JSONObject> = (0 until array.length()).map(array::getJSONObject)
-
-    private fun sha256(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 }
