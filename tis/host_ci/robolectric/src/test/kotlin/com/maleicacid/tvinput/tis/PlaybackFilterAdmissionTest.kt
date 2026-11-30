@@ -2158,10 +2158,39 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             val audioDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val selection = fixture.audioSelection()
-            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection).switchedAudio)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            val subtitle = AribElementaryStream(TsPid(0x130), 0x06, 0x30, null, null, isCaption = true)
+            val superimpose = AribElementaryStream(TsPid(0x138), 0x06, 0x38, null, null, isSuperimpose = true)
+            fixture.executor.callControl(5_000L) {
+                ReflectionHelpers.setField(fixture.pipeline, "activeTuner", fixture.tuner)
+            }
+            fixture.pipeline.refreshCaptionInputs(generation, subtitle, superimpose)
+            val active = selection.copy(subtitle = subtitle, superimpose = superimpose)
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
+
+            val pending =
+                active.copy(
+                    subtitle = subtitle.copy(componentTag = 0x31),
+                    superimpose = superimpose.copy(componentTag = 0x39),
+                )
+            val nativeTuner = Shadow.extract<NativeTuner>(fixture.tuner)
+            nativeTuner.failNextOpenAt = "start"
+            fixture.pipeline.refreshCaptionInputs(generation, pending.subtitle, null)
+            nativeTuner.failNextOpenAt = "start"
+            fixture.pipeline.refreshCaptionInputs(generation, null, pending.superimpose)
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "subtitleFilter"))
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "superimposeFilter"))
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
+
+            val reselected = fixture.pipeline.switchAudio(fixture.tuner, pending)
+            assertTrue(reselected.switchedAudio)
+            assertEquals(listOf("AUDIO_PID_UNCHANGED"), reselected.diagnostics)
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
             assertEquals(0, Shadow.extract<NativeFilter>(oldAudio).closes)
-            val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
+            val next = pending.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
             assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            val switched = ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection")
+            assertEquals(active.copy(audio = next.audio), switched)
             assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
             assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
             assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder"))
