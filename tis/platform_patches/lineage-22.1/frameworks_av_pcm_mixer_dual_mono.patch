@@ -295,7 +295,7 @@ index 235129f..5854ecb 100644
 +    EXPECT_EQ(1, source.releases);
 +}
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..49839e1 100644
+index c770d0c..8ff68b4 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -260,2 +260,3 @@ public:
@@ -335,7 +335,7 @@ index c770d0c..49839e1 100644
 +        return 0;
 +    }
      switch (channelCount) {
-@@ -1102,5 +1112,15 @@ uint32_t C2SoftAacDec::maskFromCount(uint32_t channelCount) {
+@@ -1102,5 +1112,19 @@ uint32_t C2SoftAacDec::maskFromCount(uint32_t channelCount) {
              return (CHANNEL_OUT_FL | CHANNEL_OUT_FR);
 -        case 4: // 4.0 = stereo with backs
 -            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC
@@ -343,8 +343,12 @@ index c770d0c..49839e1 100644
 +        case 3:
 +            if (types[2] == ACT_BACK) return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_BC;
 +            if (types[2] == ACT_FRONT) return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_FC;
++            if (types[2] == ACT_LFE) return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_LFE;
 +            return 0;
 +        case 4:
++            if (types[2] == ACT_SIDE && types[3] == ACT_SIDE) {
++                return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_SL | CHANNEL_OUT_SR;
++            }
 +            if (types[3] != ACT_BACK) return 0;
 +            if (types[2] == ACT_BACK) {
 +                return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_BL | CHANNEL_OUT_BR;

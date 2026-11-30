@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
@@ -9,7 +10,17 @@ data class DecoderConfigurationIdentity(
     val audioConfigHex: String?,
     val audioConfigHeader: com.maleicacid.tvinput.aribsi.AribAudioConfigHeader?,
     val audioChannelMask: Int?,
+    val audioConfigResolved: Boolean? = null,
 ) {
+    @Suppress("ReturnCount")
+    internal fun matches(other: DecoderConfigurationIdentity?): Boolean {
+        if (this == other) return true
+        val first = audioConfigHex ?: return false
+        val second = other?.audioConfigHex ?: return false
+        return copy(audioConfigHex = second) == other &&
+            NativeAribSiParser.sameSignaledAacDecoderConfiguration(first, second)
+    }
+
     companion object {
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")
@@ -28,6 +39,7 @@ data class DecoderConfigurationIdentity(
                         .takeIf { stream.streamType == 0x0f },
                 audioConfigHeader = stream.codecFacts.audioConfigHeader.takeIf { stream.streamType == 0x0f },
                 audioChannelMask = channelMask.takeIf { audio },
+                audioConfigResolved = stream.codecFacts.resolved.takeIf { stream.streamType == 0x0f },
             )
         }
     }
@@ -48,7 +60,14 @@ data class AvPlaybackSignature(
     val superimposeDataComponentId: Int? = null,
     val videoConfiguration: DecoderConfigurationIdentity? = null,
     val audioConfiguration: DecoderConfigurationIdentity? = null,
-)
+) {
+    internal fun matches(other: AvPlaybackSignature): Boolean =
+        this == other ||
+            (
+                copy(audioConfiguration = other.audioConfiguration) == other &&
+                    audioConfiguration?.matches(other.audioConfiguration) == true
+            )
+}
 
 /** LiveSession が一つだけ所有する AV 再生 lifecycle。 */
 sealed class PlaybackStartState {
@@ -86,20 +105,7 @@ object PlaybackStartTransitions {
     fun shouldAttempt(
         state: PlaybackStartState,
         signature: AvPlaybackSignature,
-    ): Boolean =
-        when (state) {
-            PlaybackStartState.Idle,
-            PlaybackStartState.Stopped,
-            -> true
-
-            is PlaybackStartState.Starting -> state.signature != signature
-
-            is PlaybackStartState.WaitingFirstOutput -> state.signature != signature
-
-            is PlaybackStartState.Started -> state.signature != signature
-
-            is PlaybackStartState.Failed -> state.signature != signature
-        }
+    ): Boolean = this.signature(state)?.matches(signature) != true
 
     fun allowRetry(state: PlaybackStartState): PlaybackStartState =
         when (state) {

@@ -2150,6 +2150,33 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    fun pmtAacCommentDoesNotRestartPlaybackButLayoutChangesDo() {
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection()
+            val stream = requireNotNull(selection.audio).copy(codec = "AAC-LC")
+
+            fun signature(asc: String) =
+                AvPlaybackSignature(
+                    selection.serviceKey,
+                    selection.pcrPid,
+                    selection.video?.elementaryPid,
+                    selection.video?.streamType,
+                    stream.elementaryPid,
+                    stream.streamType,
+                    true,
+                    false,
+                    audioConfiguration = DecoderConfigurationIdentity.from(stream.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))),
+                )
+
+            val started = PlaybackStartState.Started(signature("118004c80000001000"), 7L)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(started, signature("118004c8000000100141")))
+            assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("118004c80000020000")))
+            assertTrue(PlaybackStartTransitions.shouldAttempt(started, signature("120005080000001000")))
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
     fun sameAudioSelectionAndPidOnlySwitchKeepVideoAndMediaSync() {
         Fixture().use { fixture ->
             fixture.decoder(false)
@@ -2158,7 +2185,17 @@ class PlaybackFilterAdmissionTest {
             val oldAudio = fixture.avFilter(true)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             val audioDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            val selection = fixture.audioSelection()
+            val initial = fixture.audioSelection()
+            val stream =
+                requireNotNull(initial.audio).copy(
+                    codec = "AAC-LC",
+                    codecFacts = AribCodecFacts(rawDescriptorsHex = "1c0150", profileLevel = "MPEG4_audio_profile_and_level=80"),
+                )
+            val selection = initial.copy(audio = stream)
+            ReflectionHelpers.setField(fixture.pipeline, "activeSelection", selection)
+            val audioCodec = fixture.attachCodec(audio = true)
+            val track = newStereoTrack()
+            ReflectionHelpers.setField(fixture.pipeline, "audioTrack", track)
             val generation = fixture.pipeline.currentPlaybackGenerationForTest()
             val subtitle = AribElementaryStream(TsPid(0x130), 0x06, 0x30, null, null, isCaption = true)
             val superimpose = AribElementaryStream(TsPid(0x138), 0x06, 0x38, null, null, isSuperimpose = true)
@@ -2188,14 +2225,29 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf("AUDIO_PID_UNCHANGED"), reselected.diagnostics)
             assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
             assertEquals(0, Shadow.extract<NativeFilter>(oldAudio).closes)
-            val next = pending.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
-            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            val next =
+                pending.copy(
+                    audio =
+                        stream.copy(
+                            elementaryPid = TsPid(0x111),
+                            codecFacts =
+                                stream.codecFacts.copy(
+                                    rawDescriptorsHex = "1c0151",
+                                    profileLevel = "MPEG4_audio_profile_and_level=81",
+                                ),
+                        ),
+                )
+            val result = fixture.pipeline.switchAudio(fixture.tuner, next)
+            assertTrue(result.switchedAudio)
+            assertEquals(listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"), result.diagnostics)
             val switched = ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection")
             assertEquals(active.copy(audio = next.audio), switched)
             assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
             assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
             assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder"))
             assertTrue(audioDecoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
+            assertTrue(audioCodec === ReflectionHelpers.getField<MediaCodec>(audioDecoder, "codec"))
+            assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
             assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
             val stale = mappedMediaEvent()
             deliver(oldAudio, stale)
