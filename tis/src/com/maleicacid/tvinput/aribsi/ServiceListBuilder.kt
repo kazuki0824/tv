@@ -17,16 +17,6 @@ class ServiceListBuilder(
         val clearLivePlaybackStaticallyEligible: Boolean get() = decision.clearLivePlaybackStaticallyEligible
         val requiresCas: Boolean get() = decision.requiresCas
         val reasons: List<String> get() = decision.reasons
-
-        fun signatureToken(): String =
-            listOf(
-                serviceKey.originalNetworkId,
-                serviceKey.transportStreamId,
-                serviceKey.serviceId,
-                decision.registrationReady,
-                requiresCas,
-                reasons.joinToString(","),
-            ).joinToString(":")
     }
 
     data class ServiceSnapshotSummary(
@@ -44,14 +34,6 @@ class ServiceListBuilder(
         val total: Int get() = totalKeys.size
         val clearLivePlaybackStaticallyEligible: Int get() = clearLivePlaybackStaticallyEligibleKeys.size
         val registrationReady: Int get() = registrationReadyKeys.size
-
-        fun stableSignature(): String =
-            completeness
-                .sortedWith(
-                    compareBy<ServiceCompleteness> { it.serviceKey.originalNetworkId }
-                        .thenBy { it.serviceKey.transportStreamId }
-                        .thenBy { it.serviceKey.serviceId },
-                ).joinToString("|") { it.signatureToken() }
     }
 
     fun snapshot(): List<AribService> = engine.serviceRegistrationSnapshot().services

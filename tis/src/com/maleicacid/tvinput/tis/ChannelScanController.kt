@@ -110,8 +110,14 @@ class ChannelScanController(
         val total: Int,
         val clearLivePlaybackStaticallyEligible: Int,
         val registrationReady: Int,
-        val signature: String,
+        val serviceStates: Map<ServiceKey, ScanServiceState>,
         val incompleteReasons: Map<ServiceKey, List<String>>,
+    )
+
+    private data class ScanServiceState(
+        val registrationReady: Boolean,
+        val requiresCas: Boolean,
+        val reasons: List<String>,
     )
 
     private data class PublishSnapshotResult(
@@ -722,7 +728,15 @@ class ChannelScanController(
             total = summary.total,
             clearLivePlaybackStaticallyEligible = summary.clearLivePlaybackStaticallyEligible,
             registrationReady = summary.registrationReady,
-            signature = summary.stableSignature(),
+            serviceStates =
+                completeness.associate { service ->
+                    service.serviceKey to
+                        ScanServiceState(
+                            registrationReady = service.registrationReady,
+                            requiresCas = service.requiresCas,
+                            reasons = service.reasons,
+                        )
+                },
             incompleteReasons =
                 completeness
                     .filter { !it.registrationReady }
@@ -814,7 +828,7 @@ class ChannelScanController(
                             continue
                         }
                         val now = android.os.SystemClock.elapsedRealtime()
-                        if (counts.discoveryStage != lastCounts?.discoveryStage || counts.signature != lastCounts?.signature ||
+                        if (counts.discoveryStage != lastCounts?.discoveryStage || counts.serviceStates != lastCounts?.serviceStates ||
                             counts.collectionStatus != lastCounts?.collectionStatus
                         ) {
                             lastCounts = counts

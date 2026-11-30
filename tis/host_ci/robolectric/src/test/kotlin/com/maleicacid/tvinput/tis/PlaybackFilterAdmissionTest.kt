@@ -557,7 +557,6 @@ class PlaybackFilterAdmissionTest {
         private val surface = Surface(texture)
 
         init {
-            ReflectionHelpers.setField(session, "programCleanupReady", true)
             ReflectionHelpers.setField(session, "surface", surface.takeIf { surfaceReady })
             ReflectionHelpers.setField(session, "currentGeneration", 1L)
             check(surface.isValid)
@@ -2680,7 +2679,7 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(controller, "playbackPipeline", pipeline)
             ReflectionHelpers.setField(session, "tunerController", controller)
             ReflectionHelpers.setField(session, "currentService", selection.serviceKey)
-            ReflectionHelpers.setField(session, "currentTrackSignature", emptySet<String>())
+            ReflectionHelpers.setField(session, "publishedTracks", emptySet<TvTrackInfo>())
             ReflectionHelpers.setField(session, "latestVideoMetadataByProgramKey", linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>())
             ReflectionHelpers.setField(
                 controller,

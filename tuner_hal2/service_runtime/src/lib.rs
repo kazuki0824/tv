@@ -1135,7 +1135,10 @@ mod tests {
                 .begin_frontend_scan_session(
                     1_000_000,
                     scan_generation,
-                    "close-worker-test".to_string(),
+                    (
+                        maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                        isdbt_request(473_142_857),
+                    ),
                     vec![isdbt_request(473_142_857)],
                 )
                 .unwrap();

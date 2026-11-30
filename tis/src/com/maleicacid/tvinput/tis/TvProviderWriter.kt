@@ -879,17 +879,6 @@ class TvProviderWriter private constructor(
 
         fun parseProgramKey(providerData: ByteArray?): String? = ProviderDataBridge.extractProgramKey(providerData)
 
-        // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-        @Suppress("ReturnCount")
-        fun providerDataMatchesService(
-            providerData: ByteArray?,
-            serviceKey: ServiceKey?,
-        ): Boolean {
-            if (serviceKey == null) return true
-            val key = ProviderDataBridge.extractProgramKeyResult(providerData) ?: return false
-            return key.serviceKey == serviceKey
-        }
-
         internal fun shouldDeleteOwnedObsoleteProgramRow(
             ownerPackage: String?,
             ownPackage: String,

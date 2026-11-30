@@ -781,23 +781,27 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
             scan_generation,
         )
         .unwrap();
+    let request = FrontendTuneRequest {
+        system: FrontendSystem::IsdbT,
+        frequency: 473_142_857,
+        end_frequency: None,
+        stream_id: None,
+        stream_id_kind: None,
+        bandwidth_hz: Some(6_000_000),
+        symbol_rate: None,
+        isdbt_layer_settings: Vec::new(),
+        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+    };
     runtime
         .frontend_txn()
         .begin_frontend_scan_session(
             94_007,
             scan_generation,
-            "callback-lookup-test".into(),
-            vec![FrontendTuneRequest {
-                system: FrontendSystem::IsdbT,
-                frequency: 473_142_857,
-                end_frequency: None,
-                stream_id: None,
-                stream_id_kind: None,
-                bandwidth_hz: Some(6_000_000),
-                symbol_rate: None,
-                isdbt_layer_settings: Vec::new(),
-                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-            }],
+            (
+                maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                request.clone(),
+            ),
+            vec![request],
         )
         .unwrap();
 

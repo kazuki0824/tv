@@ -46,28 +46,15 @@ import java.util.concurrent.atomic.AtomicInteger
         TunerFrontendLeaseTransitionTest.NativeTrm::class,
     ],
 )
-class LiveProgramCleanupTuneTest {
+class LiveProgramTuneTest {
     @Suppress("LongMethod")
     @Test(timeout = 60_000)
-    fun frontendReceivesBothTunesWhileProgramCleanupIsBlocked() {
+    fun bothTunesReachFrontendAndPublishOnlyCurrentService() {
         val context = RuntimeEnvironment.getApplication()
-        val inputId = "cleanup-live-test"
+        val inputId = "live-program-test"
         val provider = ChannelOnlyProvider(inputId)
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
-        val ready =
-            ProgramUpgradeCleanup::class.java
-                .getDeclaredField("ready")
-                .apply { isAccessible = true }
-                .get(null) as AtomicBoolean
-        val worker =
-            ProgramUpgradeCleanup::class.java
-                .getDeclaredField("worker")
-                .apply { isAccessible = true }
-                .get(null) as java.util.concurrent.ExecutorService
-        val previous = ready.getAndSet(false)
-        val entered = CountDownLatch(1)
-        val unblock = CountDownLatch(1)
         val firstRequest = CountDownLatch(1)
         val requests = CountDownLatch(2)
         TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
@@ -75,17 +62,8 @@ class LiveProgramCleanupTuneTest {
             requests.countDown()
         }
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
-        val session = MaleicacidLiveSession(context, context, inputId, "cleanup-live-test")
+        val session = MaleicacidLiveSession(context, context, inputId, "live-program-test")
         try {
-            check(
-                !ProgramUpgradeCleanup.ensure(cleanup = {
-                    entered.countDown()
-                    check(unblock.await(5, TimeUnit.SECONDS))
-                    provider.allowPrograms.set(true)
-                    true
-                }),
-            )
-            check(entered.await(5, TimeUnit.SECONDS))
             check(session.onTune(TvContract.buildChannelUri(1L)))
             check(firstRequest.await(5, TimeUnit.SECONDS)) {
                 "Frontendに到達しません channelReads=${provider.channelReads.get()} " +
@@ -95,28 +73,20 @@ class LiveProgramCleanupTuneTest {
                     "logs=${org.robolectric.shadows.ShadowLog.getLogs().takeLast(8).map { it.msg }}"
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
-            // 同一ownerがcleanup完了前にA、B両局の実Tuner.tuneへ到達する。
+            // 同一ownerがA、B両局の実Tuner.tuneへ到達する。
             check(requests.await(5, TimeUnit.SECONDS))
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
             executor.callControl(5_000L) {
                 check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
-                // 実際の公開入口を通し、削除中の旧Programへのアクセスを検出する。
+                // 実際の公開入口が、選局中の局だけを登録する。
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramsForCurrentService")
             }
-            check(!ready.get() && provider.programReads.get() == 0 && provider.programWrites.get() == 0)
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
-            unblock.countDown()
-            worker.submit {}.get(5, TimeUnit.SECONDS)
-            executor.callControl(5_000L) { }
-            check(ready.get())
             check(provider.writtenChannelIds == listOf(2L))
         } finally {
-            unblock.countDown()
-            worker.submit {}.get(5, TimeUnit.SECONDS)
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             session.onRelease()
-            ready.set(previous)
         }
     }
 
@@ -192,10 +162,7 @@ class LiveProgramCleanupTuneTest {
     private class ChannelOnlyProvider(
         private val inputId: String,
     ) : ContentProvider() {
-        val programReads = AtomicInteger()
-        val programWrites = AtomicInteger()
         val channelReads = AtomicInteger()
-        val allowPrograms = AtomicBoolean(false)
         val writtenChannelIds = mutableListOf<Long>()
 
         override fun onCreate() = true
@@ -209,8 +176,6 @@ class LiveProgramCleanupTuneTest {
             sortOrder: String?,
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
-                programReads.incrementAndGet()
-                check(allowPrograms.get()) { "cleanup前に旧Programを読みました" }
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
             channelReads.incrementAndGet()
@@ -251,8 +216,6 @@ class LiveProgramCleanupTuneTest {
             uri: Uri,
             values: ContentValues?,
         ): Uri? {
-            programWrites.incrementAndGet()
-            check(allowPrograms.get()) { "cleanup前にProgramを書きました" }
             writtenChannelIds += checkNotNull(values).getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
         }
@@ -263,8 +226,7 @@ class LiveProgramCleanupTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            programWrites.incrementAndGet()
-            error("cleanup前にProgramを書きました")
+            error("現在局の新規Programだけを書き込むはずです")
         }
 
         override fun delete(
@@ -272,8 +234,7 @@ class LiveProgramCleanupTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            programWrites.incrementAndGet()
-            error("cleanup前にProgramを書きました")
+            error("現在局の新規Programだけを書き込むはずです")
         }
     }
 }

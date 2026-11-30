@@ -22,8 +22,8 @@ use crate::{
 };
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
-    FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendSystem,
-    FrontendTuneRequest, HalError, HalInternalKind, HalInvalidStateKind,
+    FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendScanRequest,
+    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidStateKind,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
@@ -4952,7 +4952,7 @@ struct CommittedScanReplacement {
     frontend_id: i32,
     generation: u64,
     entry: FrontendRegistryEntry,
-    fingerprint: String,
+    scan_request: FrontendScanRequest,
     candidates: Vec<FrontendTuneRequest>,
     locked_continuation: bool,
     scan_notifier: FrontendScanNotifier,
@@ -5021,7 +5021,7 @@ fn finish_committed_scan_replacement(
                 .complete_locked_frontend_scan_continuation_after_fence(
                     frontend_id,
                     generation,
-                    transition.fingerprint,
+                    transition.scan_request,
                     transition.candidates,
                 )?;
             drop(guard);
@@ -5115,7 +5115,7 @@ fn finish_committed_scan_replacement(
         if let Err(commit_error) = guard.frontend_txn().commit_frontend_scan_after_fence(
             frontend_id,
             generation,
-            transition.fingerprint,
+            transition.scan_request,
             transition.candidates,
         ) {
             let activation_error = activation_sender
@@ -5196,7 +5196,6 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
 ) -> Result<(), HalError> {
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let request = request.normalized_for_non_blind_operation();
-    let fingerprint = format!("{:?}:{:?}", scan_mode, request);
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
     dispatch.consume_for_object(
         &mut guard,
@@ -5232,13 +5231,14 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     }
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
     let candidates = guard.scan_candidates_for_frontend_entry(&entry, &request, scan_mode)?;
+    let scan_request = (scan_mode, request);
     let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
     let is_locked_continuation = frontend_snapshot
         .scan_session
         .as_ref()
         .is_some_and(|session| {
             session.phase() == FrontendScanPhase::LockedReported
-                && session.fingerprint() == fingerprint
+                && session.scan_request() == &scan_request
         });
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
@@ -5445,7 +5445,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             frontend_id,
             generation,
             entry,
-            fingerprint,
+            scan_request,
             candidates,
             locked_continuation: is_locked_continuation,
             scan_notifier,
@@ -8425,7 +8425,7 @@ mod scan_contract_tests {
             .commit_frontend_scan_after_fence(
                 frontend_id,
                 generation,
-                "same-scan".to_string(),
+                (FrontendScanMode::Auto, request.clone()),
                 vec![request],
             )
             .unwrap();

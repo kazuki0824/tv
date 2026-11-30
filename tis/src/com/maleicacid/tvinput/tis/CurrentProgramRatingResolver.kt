@@ -72,18 +72,7 @@ class CurrentProgramRatingResolver internal constructor(
             return stableProgramKey(serviceKey, eventId)
         }
 
-        fun currentRowSelectionKey(): String? {
-            if (eventId == null || startTimeMillis == null || endTimeMillis == null) return null
-            return listOf(
-                channelUriString,
-                serviceKey?.originalNetworkId?.toString().orEmpty(),
-                serviceKey?.transportStreamId?.toString().orEmpty(),
-                serviceKey?.serviceId?.toString().orEmpty(),
-                eventId.toString(),
-                startTimeMillis.toString(),
-                endTimeMillis.toString(),
-            ).joinToString("|")
-        }
+        fun hasCurrentRowSelection(): Boolean = eventId != null && startTimeMillis != null && endTimeMillis != null
 
         // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
 
@@ -94,7 +83,7 @@ class CurrentProgramRatingResolver internal constructor(
          */
         @Suppress("ReturnCount")
         fun exactUnblockKeyFor(rating: TvContentRating): String? {
-            if (programIdentityKey() == null || currentRowSelectionKey() == null) return null
+            if (serviceKey == null || !hasCurrentRowSelection()) return null
             val requested = rating.flattenToString()
             val currentRatings = ratingsForBlocking().map { it.flattenToString() }.toSet()
             if (requested !in currentRatings) return null
@@ -186,7 +175,6 @@ class CurrentProgramRatingResolver internal constructor(
         ratingProfile: AribRatingMapper.BroadcastProfile,
         nowMillis: Long = System.currentTimeMillis(),
         eitAuthority: EitAuthority = EitAuthority.Unconfirmed,
-        allowProviderFallback: Boolean = true,
     ): ResolveResult {
         if (eitAuthority == EitAuthority.AuthoritativeEmpty) {
             return ResolveResult.Ratings(unresolvedRatingFallback(channelUri, serviceKey))
@@ -201,9 +189,6 @@ class CurrentProgramRatingResolver internal constructor(
         val latestEit = fromLatestEit(channelUri, serviceKey, latestEvents, ratingProfile, nowMillis)
         if (latestEit != null) {
             return ResolveResult.Ratings(latestEit)
-        }
-        if (!allowProviderFallback) {
-            return ResolveResult.Ratings(unresolvedRatingFallback(channelUri, serviceKey))
         }
         return when (val tvProvider = fromTvProvider(channelUri, serviceKey, nowMillis)) {
             is TvProviderLookupResult.Success -> {
@@ -246,7 +231,7 @@ class CurrentProgramRatingResolver internal constructor(
         serviceKey: ServiceKey?,
         nowMillis: Long,
     ): TvProviderLookupResult {
-        if (channelUri == null) return TvProviderLookupResult.Success(null)
+        if (channelUri == null || serviceKey == null) return TvProviderLookupResult.Success(null)
         val projection =
             arrayOf(
                 TvContract.Programs._ID,
@@ -271,7 +256,7 @@ class CurrentProgramRatingResolver internal constructor(
             } ?: return TvProviderLookupResult.QueryFailed("QUERY_RETURNED_NULL_CURSOR")
         val selected =
             try {
-                firstMatchingCandidate(cursor, serviceKey)
+                firstMatchingCandidate(cursor, serviceKey, nowMillis)
             } catch (e: RuntimeException) {
                 return TvProviderLookupResult.QueryFailed(e.message ?: e.javaClass.name)
             } ?: return TvProviderLookupResult.Success(null)
@@ -291,27 +276,34 @@ class CurrentProgramRatingResolver internal constructor(
     // TvProviderがsortOrderで返した先頭の適格候補だけを読み、cursorは必ず閉じる。
     private fun firstMatchingCandidate(
         cursor: android.database.Cursor,
-        serviceKey: ServiceKey?,
+        serviceKey: ServiceKey,
+        nowMillis: Long,
     ): Candidate? {
         cursor.use { current ->
             while (current.moveToNext()) {
-                candidateFromCurrentRow(current, serviceKey)?.let { return it }
+                candidateFromCurrentRow(current, serviceKey, nowMillis)?.let { return it }
             }
         }
         return null
     }
 
+    @Suppress("ReturnCount")
     private fun candidateFromCurrentRow(
         cursor: android.database.Cursor,
-        serviceKey: ServiceKey?,
+        serviceKey: ServiceKey,
+        nowMillis: Long,
     ): Candidate? {
-        if (!TvProviderWriter.providerDataMatchesService(cursor.getBlob(PROVIDER_DATA_COLUMN), serviceKey)) return null
-        return Candidate(
-            eventId = cursor.getInt(EVENT_ID_COLUMN),
-            start = cursor.getLong(START_TIME_COLUMN),
-            end = cursor.getLong(END_TIME_COLUMN),
-            flattenedRatings = cursor.getString(CONTENT_RATING_COLUMN),
-        )
+        val key = ProviderDataBridge.extractProgramKeyResult(cursor.getBlob(PROVIDER_DATA_COLUMN)) ?: return null
+        if (key.serviceKey != serviceKey || cursor.isNull(EVENT_ID_COLUMN) ||
+            cursor.getLong(EVENT_ID_COLUMN) != key.eventId.toLong()
+        ) {
+            return null
+        }
+        if (cursor.isNull(START_TIME_COLUMN) || cursor.isNull(END_TIME_COLUMN)) return null
+        val start = cursor.getLong(START_TIME_COLUMN)
+        val end = cursor.getLong(END_TIME_COLUMN)
+        if (nowMillis < start || nowMillis >= end) return null
+        return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

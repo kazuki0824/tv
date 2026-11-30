@@ -74,9 +74,7 @@ class MaleicacidLiveSession(
     private val tuneRequestLock = Any()
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
-    private val programCleanupCallbackPending = AtomicBoolean(false)
 
-    @Volatile private var programCleanupReady = false
     private var surface: Surface? = null
     private var currentChannelUri: Uri? = null
     private var currentService: ServiceKey? = null
@@ -102,7 +100,7 @@ class MaleicacidLiveSession(
     private var frontendSignalUnavailable: Boolean = false
     private var selectedSubtitleTrackId: String? = null
     private var subtitleExplicitlyDisabled: Boolean = false
-    private var currentTrackSignature: Set<String> = emptySet()
+    private var publishedTracks: Set<TvTrackInfo> = emptySet()
     private val captionOverlayView = CaptionOverlayView(appContext)
     private val captionController =
         AribCaptionController(
@@ -368,7 +366,6 @@ class MaleicacidLiveSession(
                 else -> {
                     tuneRequestQueued = true
                     runCatching {
-                        requestProgramCleanup()
                         enqueueSessionAction(control = true) { processLatestTuneRequest() }
                         true
                     }.onFailure {
@@ -378,37 +375,6 @@ class MaleicacidLiveSession(
                 }
             }
         return queued
-    }
-
-    @Suppress("TooGenericExceptionCaught")
-    private fun requestProgramCleanup() {
-        if (programCleanupReady || !programCleanupCallbackPending.compareAndSet(false, true)) return
-        try {
-            ProgramUpgradeCleanup.ensure(appContext) { success ->
-                enqueueSessionAction(control = true) {
-                    if (success) {
-                        programCleanupReady = true
-                        programCleanupCallbackPending.set(false)
-                        programPublishCoordinator.invalidateProviderState()
-                        val newerTunePending = synchronized(tuneRequestLock) { pendingTuneUri != null }
-                        if (currentService != null && !newerTunePending) {
-                            publishLiveProgramsForCurrentService()
-                            refreshCurrentProgramRatingState()
-                            reevaluateParentalControls()
-                        }
-                    } else {
-                        programCleanupCallbackPending.set(false)
-                        android.util.Log.w(
-                            com.maleicacid.tvinput.common.LogTags.TIS,
-                            "Program cleanup失敗。旧番組行を使わずライブ選局を継続します",
-                        )
-                    }
-                }
-            }
-        } catch (failure: Exception) {
-            programCleanupCallbackPending.set(false)
-            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "Program cleanupの受付に失敗しました", failure)
-        }
     }
 
     private fun processLatestTuneRequest() {
@@ -530,7 +496,7 @@ class MaleicacidLiveSession(
         captionController.selectTrack(null)
         superimposeController.setEnabled(true)
         superimposeController.selectTrack(null)
-        currentTrackSignature = emptySet()
+        publishedTracks = emptySet()
     }
 
     private fun mapUnavailableReason(unavailable: PlaybackPipeline.PlaybackUnavailable): Int =
@@ -1117,56 +1083,32 @@ class MaleicacidLiveSession(
                     val exact = exactVideoFormatForTrack(service, track)
                     track.id to VideoTrackMetadataPolicy.project(component, exact)
                 }
-        val signature =
-            tracks
-                .map { track ->
-                    val audioMetadata = audioMetadataByTrackId[track.id]
-                    val videoMetadata = videoMetadataByTrackId[track.id]
-                    val subtitleDataComponentId = if (track.type == TvTrackInfo.TYPE_SUBTITLE) track.dataComponentId ?: -1 else -1
-                    listOf(
-                        track.id,
-                        track.type.toString(),
-                        track.pid.toString(),
-                        track.streamType.toString(),
-                        track.componentTag?.toString() ?: "-1",
-                        audioMetadata?.language ?: track.language.orEmpty(),
-                        audioMetadata?.encoding.orEmpty(),
-                        audioMetadata?.channelCount?.toString() ?: "-1",
-                        audioMetadata?.sampleRateHz?.toString() ?: "-1",
-                        audioMetadata?.description.orEmpty(),
-                        (audioMetadata?.audioDescription == true).toString(),
-                        (audioMetadata?.hardOfHearing == true).toString(),
-                        videoMetadata?.description.orEmpty(),
-                        videoMetadata?.width?.toString() ?: "-1",
-                        videoMetadata?.height?.toString() ?: "-1",
-                        subtitleDataComponentId.toString(),
-                    ).joinToString("|")
-                }.toSet()
-        if (signature != currentTrackSignature) {
-            currentTrackSignature = signature
-            notifyTracksChanged(
-                tracks.map { track ->
-                    val builder = TvTrackInfo.Builder(track.type, track.id)
-                    val audioMetadata = audioMetadataByTrackId[track.id]
-                    val videoMetadata = videoMetadataByTrackId[track.id]
-                    val language = audioMetadata?.language ?: track.language
-                    LanguageCodeNormalizer.normalizeForTvTrackLanguage(language)?.let(builder::setLanguage)
-                    if (track.type == TvTrackInfo.TYPE_AUDIO && audioMetadata != null) {
-                        audioMetadata.encoding?.let(builder::setEncoding)
-                        audioMetadata.channelCount?.let(builder::setAudioChannelCount)
-                        audioMetadata.sampleRateHz?.let(builder::setAudioSampleRate)
-                        audioMetadata.description?.let(builder::setDescription)
-                        if (audioMetadata.audioDescription) builder.setAudioDescription(true)
-                        if (audioMetadata.hardOfHearing) builder.setHardOfHearing(true)
-                    }
-                    if (track.type == TvTrackInfo.TYPE_VIDEO && videoMetadata != null) {
-                        videoMetadata.description?.let(builder::setDescription)
-                        videoMetadata.width?.let(builder::setVideoWidth)
-                        videoMetadata.height?.let(builder::setVideoHeight)
-                    }
-                    builder.build()
-                },
-            )
+        val projectedTracks =
+            tracks.map { track ->
+                val builder = TvTrackInfo.Builder(track.type, track.id)
+                val audioMetadata = audioMetadataByTrackId[track.id]
+                val videoMetadata = videoMetadataByTrackId[track.id]
+                val language = audioMetadata?.language ?: track.language
+                LanguageCodeNormalizer.normalizeForTvTrackLanguage(language)?.let(builder::setLanguage)
+                if (track.type == TvTrackInfo.TYPE_AUDIO && audioMetadata != null) {
+                    audioMetadata.encoding?.let(builder::setEncoding)
+                    audioMetadata.channelCount?.let(builder::setAudioChannelCount)
+                    audioMetadata.sampleRateHz?.let(builder::setAudioSampleRate)
+                    audioMetadata.description?.let(builder::setDescription)
+                    if (audioMetadata.audioDescription) builder.setAudioDescription(true)
+                    if (audioMetadata.hardOfHearing) builder.setHardOfHearing(true)
+                }
+                if (track.type == TvTrackInfo.TYPE_VIDEO && videoMetadata != null) {
+                    videoMetadata.description?.let(builder::setDescription)
+                    videoMetadata.width?.let(builder::setVideoWidth)
+                    videoMetadata.height?.let(builder::setVideoHeight)
+                }
+                builder.build()
+            }
+        val projectedTrackSet = projectedTracks.toSet()
+        if (projectedTrackSet != publishedTracks) {
+            publishedTracks = projectedTrackSet
+            notifyTracksChanged(projectedTracks)
             // トラック集合が変わらないSI更新では、選択通知も繰り返さない。
             // 明示的な選択操作はonSelectTrackで別途通知する。
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_VIDEO }?.let { notifyTrackSelected(TvTrackInfo.TYPE_VIDEO, it.id) }
@@ -1461,7 +1403,6 @@ class MaleicacidLiveSession(
                     latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                     eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                     ratingProfile = currentRatingProfile,
-                    allowProviderFallback = programCleanupReady,
                 )
         ) {
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
@@ -1540,7 +1481,7 @@ class MaleicacidLiveSession(
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun clearUnblocksIfCurrentProgramChanged(ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet) {
-        temporaryUnblocks.updateProgram(ratingSet.programIdentityKey().takeIf { ratingSet.currentRowSelectionKey() != null })
+        temporaryUnblocks.updateProgram(ratingSet.takeIf { it.hasCurrentRowSelection() }?.programIdentityKey())
         ratingSet.endTimeMillis?.let {
             temporaryUnblocks.restrictEnd(it, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
         }
@@ -1674,7 +1615,6 @@ class MaleicacidLiveSession(
                     latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                     eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                     ratingProfile = currentRatingProfile,
-                    allowProviderFallback = programCleanupReady,
                 )
         ) {
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
@@ -1721,7 +1661,6 @@ class MaleicacidLiveSession(
         records: List<ProgramRecord>,
         snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot,
     ) {
-        if (!programCleanupReady) return
         if (programProviderDirty.getAndSet(false)) programPublishCoordinator.invalidateProviderState()
         val key = currentService ?: return
         if (!currentServicePolicy().registrationReady) return
@@ -1778,7 +1717,6 @@ class MaleicacidLiveSession(
                         latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
                         eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
                         ratingProfile = currentRatingProfile,
-                        allowProviderFallback = programCleanupReady,
                     )
             ) {
                 is CurrentProgramRatingResolver.ResolveResult.Ratings -> {

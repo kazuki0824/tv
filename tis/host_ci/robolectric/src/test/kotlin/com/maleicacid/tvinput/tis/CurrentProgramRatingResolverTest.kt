@@ -8,8 +8,10 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.EitTimingState
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
+import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.db.ProgramRecord
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -75,24 +77,48 @@ class CurrentProgramRatingResolverTest {
             ),
         )
 
+    private fun programData(
+        key: ServiceKey,
+        eventId: Int,
+    ): ByteArray {
+        val program =
+            ProgramRecord(
+                key,
+                eventId,
+                ProviderDataBridge.buildProgramKey(key, eventId),
+                900L,
+                200L,
+                "番組",
+                "",
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        return (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes
+    }
+
     @Test
-    fun firstEligibleRowWinsWithoutReadingLaterMalformedRow() {
+    fun firstCompatibleCurrentRowWinsWithoutReadingLaterMalformedRow() {
+        val key = ServiceKey(4, 1, 1)
+        val valid = programData(key, 21)
         val cursor =
             candidateCursor().apply {
-                addRow(arrayOf(2L, 21, 900L, 1_100L, null, null))
-                // 先頭が適格なら後続行のeventIdは評価されない。
-                addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, null))
+                addRow(arrayOf(7L, 23, 900L, 1_100L, null, byteArrayOf(1)))
+                addRow(arrayOf(6L, 21, 900L, 1_100L, null, programData(ServiceKey(4, 1, 2), 21)))
+                addRow(arrayOf(5L, 23, 900L, 1_100L, null, valid))
+                addRow(arrayOf(4L, null, 900L, 1_100L, null, valid))
+                addRow(arrayOf(3L, 21, 900L, 1_000L, null, valid))
+                addRow(arrayOf(2L, 21, 900L, 1_100L, null, valid))
+                // 先頭の適格行を選んだら後続行は評価しない。
+                addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, valid))
             }
         val channel = TvContract.buildChannelUri(7L)
         val resolver =
             CurrentProgramRatingResolver { uri, projection, selection, args, order ->
                 assertEquals(null, selection)
                 assertEquals(null, args)
-                assertEquals(
+                val expectedOrder =
                     "${TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS} DESC, " +
-                        "${TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS} ASC, ${TvContract.Programs._ID} DESC",
-                    order,
-                )
+                        "${TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS} ASC, ${TvContract.Programs._ID} DESC"
+                assertEquals(expectedOrder, order)
                 assertEquals(6, projection.size)
                 assertTrue(uri.toString().contains("program"))
                 cursor
@@ -100,7 +126,7 @@ class CurrentProgramRatingResolverTest {
         val result =
             resolver.resolveDetailed(
                 channelUri = channel,
-                serviceKey = null,
+                serviceKey = key,
                 latestEvents = emptyList(),
                 ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
                 nowMillis = 1_000L,
@@ -108,6 +134,7 @@ class CurrentProgramRatingResolverTest {
         val ratings = (result as CurrentProgramRatingResolver.ResolveResult.Ratings).ratingSet
         assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, ratings.source)
         assertEquals(21, ratings.eventId)
+        assertEquals(1_100L, ratings.endTimeMillis)
         assertTrue(cursor.isClosed)
     }
 
@@ -118,7 +145,7 @@ class CurrentProgramRatingResolverTest {
         val result =
             resolver.resolveDetailed(
                 channelUri = TvContract.buildChannelUri(7L),
-                serviceKey = null,
+                serviceKey = ServiceKey(4, 1, 1),
                 latestEvents = emptyList(),
                 ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
                 nowMillis = 1_000L,
@@ -129,7 +156,7 @@ class CurrentProgramRatingResolverTest {
     }
 
     @Test
-    fun pendingCleanupUsesUnratedWithoutConsultingOldProviderRows() {
+    fun unresolvedServiceUsesUnratedWithoutConsultingProviderRows() {
         val resolver = CurrentProgramRatingResolver { _, _, _, _, _ -> error("旧Programを参照しました") }
         val result =
             resolver.resolveDetailed(
@@ -137,7 +164,6 @@ class CurrentProgramRatingResolverTest {
                 serviceKey = null,
                 latestEvents = emptyList(),
                 ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
-                allowProviderFallback = false,
             )
         val ratings = (result as CurrentProgramRatingResolver.ResolveResult.Ratings).ratingSet
         assertEquals(CurrentProgramRatingResolver.Source.UNRATED_FALLBACK, ratings.source)

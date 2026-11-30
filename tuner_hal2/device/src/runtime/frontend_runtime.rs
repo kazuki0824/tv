@@ -1,5 +1,5 @@
 use maleicacid_tuner_hal2_common::{
-    FrontendBackendKind, FrontendTuneRequest, HalError, HalInternalKind,
+    FrontendBackendKind, FrontendScanRequest, FrontendTuneRequest, HalError, HalInternalKind,
 };
 
 use std::sync::{Arc, Weak};
@@ -547,7 +547,7 @@ impl FrontendRuntime {
         &mut self,
         generation: u64,
         reader: FrontendLiveReaderDescriptor,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation
@@ -559,7 +559,7 @@ impl FrontendRuntime {
                 "scan commit requires the matching fenced frontend generation",
             ));
         }
-        let session = FrontendScanSession::start(generation, fingerprint, candidates)?;
+        let session = FrontendScanSession::start(generation, scan_request, candidates)?;
         self.live_reader_descriptor = Some(reader);
         self.active_tune_request = None;
         self.scan_session = Some(session);
@@ -892,7 +892,7 @@ impl FrontendRuntime {
     pub fn begin_scan_session(
         &mut self,
         generation: u64,
-        fingerprint: impl Into<String>,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation {
@@ -901,7 +901,7 @@ impl FrontendRuntime {
                 "scan session generation must match frontend runtime generation",
             ));
         }
-        let session = FrontendScanSession::start(generation, fingerprint, candidates)?;
+        let session = FrontendScanSession::start(generation, scan_request, candidates)?;
         self.mark_scanning(generation);
         self.scan_session = Some(session);
         Ok(())
@@ -1072,14 +1072,14 @@ impl FrontendRuntime {
     pub fn complete_locked_scan_continuation(
         &mut self,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let previous_generation = self.generation;
         let is_matching_continuation = self.scan_session.as_ref().is_some_and(|session| {
             session.generation() == previous_generation
                 && session.phase() == FrontendScanPhase::LockedReported
-                && session.fingerprint() == fingerprint
+                && session.scan_request() == &scan_request
         });
         if !is_matching_continuation {
             return Err(HalError::internal(
@@ -1092,7 +1092,7 @@ impl FrontendRuntime {
             FrontendWorkerCancelReason::SupersededByNewRequest,
         )?;
         self.commit_generation(generation)?;
-        self.begin_scan_session(generation, fingerprint, candidates)?;
+        self.begin_scan_session(generation, scan_request, candidates)?;
         let session = self.scan_session.as_mut().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -1114,13 +1114,13 @@ impl FrontendRuntime {
     pub fn complete_locked_scan_continuation_after_fence(
         &mut self,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation
             || !self.scan_session.as_ref().is_some_and(|session| {
                 session.phase() == FrontendScanPhase::LockedReported
-                    && session.fingerprint() == fingerprint
+                    && session.scan_request() == &scan_request
             })
         {
             return Err(HalError::internal(
@@ -1128,7 +1128,7 @@ impl FrontendRuntime {
                 "fenced scan continuation requires the matching locked-report session",
             ));
         }
-        let mut session = FrontendScanSession::start(generation, fingerprint, candidates)?;
+        let mut session = FrontendScanSession::start(generation, scan_request, candidates)?;
         session.complete();
         self.scan_session = Some(session);
         self.record_terminal_event(FrontendTerminalEvent {
@@ -1937,7 +1937,16 @@ mod tests {
             partial_reception:
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
-        assert!(runtime.begin_scan_session(2, "bad", vec![request]).is_err());
+        assert!(runtime
+            .begin_scan_session(
+                2,
+                (
+                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                    request.clone()
+                ),
+                vec![request]
+            )
+            .is_err());
     }
 
     #[test]
@@ -2031,7 +2040,14 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         runtime
-            .begin_scan_session(1, "scan", vec![request])
+            .begin_scan_session(
+                1,
+                (
+                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                    request.clone(),
+                ),
+                vec![request],
+            )
             .unwrap();
         runtime
             .cancel_scan_session(1, FrontendWorkerCancelReason::StopRequested)

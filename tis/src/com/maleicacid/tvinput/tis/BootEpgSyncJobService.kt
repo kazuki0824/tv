@@ -63,13 +63,6 @@ class BootEpgSyncJobService : JobService() {
                 // 続けて番組表の同期を開始する。
             }
         }
-        if (!ProgramUpgradeCleanup.ensure(applicationContext) { success ->
-                if (success) BootEpgSyncScheduler.scheduleIfEligible(applicationContext, "PROGRAM_CLEANUP_COMPLETED")
-            }
-        ) {
-            DirectBootGuard.deferPending(applicationContext, "PROGRAM_UPGRADE_CLEANUP_PENDING")
-            return finish(run, needsReschedule = true)
-        }
         val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
         if (inputId == null) {
             DirectBootGuard.deferPending(applicationContext, "TV_INPUT_ID_UNRESOLVED")

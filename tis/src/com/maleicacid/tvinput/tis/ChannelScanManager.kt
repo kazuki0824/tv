@@ -243,23 +243,7 @@ object ChannelScanManager {
                 finishScanIfCurrent(generation)
                 drainPendingBootEpgSyncIfIdle(appContext, "SCAN_FINISHED")
             }
-        ProgramUpgradeCleanup.ensure(appContext) { success ->
-            executor.execute {
-                if (success) {
-                    scanAction.run()
-                } else {
-                    setTerminalStateIfCurrent(
-                        generation,
-                        if (isCancelledGeneration(generation)) {
-                            ScanState.Cancelled(generation, ScanPurpose.SETUP_SCAN)
-                        } else {
-                            ScanState.Failed("Program cleanupに失敗しました", generation, ScanPurpose.SETUP_SCAN)
-                        },
-                    )
-                    finishScanIfCurrent(generation)
-                }
-            }
-        }
+        executor.execute(scanAction)
         return generation
     }
 
@@ -278,10 +262,6 @@ object ChannelScanManager {
         val targetSnapshot = targetChannels.toList()
         val requiredServiceKeys = targetSnapshot.map { it.serviceKey }.toSet()
         val appContext = context.applicationContext
-        if (!ProgramUpgradeCleanup.ensure(appContext)) {
-            markBootEpgSyncDeferred(appContext, "PROGRAM_UPGRADE_CLEANUP_PENDING")
-            return null
-        }
         val precheck =
             bootEpgSyncStartDecision(
                 activeLiveSessions.size,
@@ -419,10 +399,6 @@ object ChannelScanManager {
             return false
         }
         val appContext = context.applicationContext
-        if (!ProgramUpgradeCleanup.ensure(appContext)) {
-            markBackgroundMaintenanceSkipped("PROGRAM_UPGRADE_CLEANUP_PENDING", source)
-            return false
-        }
         val admission = beginScan(ScanPurpose.BACKGROUND_MAINTENANCE, appContext)
         val task = admission.task
         if (task == null) {

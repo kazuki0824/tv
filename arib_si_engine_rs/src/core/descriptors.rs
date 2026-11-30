@@ -1594,11 +1594,10 @@ fn event_descriptors_to_json(desc: &EventDescriptors) -> String {
         desc.unknown
             .iter()
             .map(|(tag, body)| format!(
-                "{{\"tag\":{},\"length\":{},\"hexPrefix\":\"{}\",\"checksum\":{}}}",
+                "{{\"tag\":{},\"length\":{},\"hexPrefix\":\"{}\"}}",
                 tag,
                 body.len(),
-                hex_prefix(body, 16),
-                additive_checksum(body)
+                hex_prefix(body, 16)
             ))
             .collect::<Vec<_>>()
             .join(",")
@@ -1749,13 +1748,6 @@ fn hex_prefix(bytes: &[u8], max_len: usize) -> String {
         .join("")
 }
 
-#[cfg(test)]
-fn additive_checksum(bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .fold(0u32, |acc, b| acc.wrapping_add(u32::from(*b)))
-}
-
 pub fn json_escape(value: &str) -> String {
     let mut out = String::new();
     for ch in value.chars() {
@@ -1777,7 +1769,7 @@ mod diagnostic_json_tests {
     use super::*;
 
     #[test]
-    fn descriptor_json_contains_major_values_and_unknown_digest() {
+    fn descriptor_json_contains_major_values_and_unknown_descriptor_prefix() {
         let descriptors = EventDescriptors {
             contents: vec![ContentDescriptorItem {
                 content_nibble_level_1: 1,

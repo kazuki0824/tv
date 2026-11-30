@@ -7,6 +7,7 @@ use super::{
     FrontendWorkerStartError, FrontendWorkerStopOutcome, HalError, HalInternalKind,
     HalInvalidStateKind, PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
+use maleicacid_tuner_hal2_common::FrontendScanRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
 };
@@ -108,7 +109,7 @@ impl TunerServiceRuntime {
         &mut self,
         frontend_id: i32,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let runtime = self
@@ -120,7 +121,7 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
-        runtime.begin_scan_session(generation, fingerprint, candidates)
+        runtime.begin_scan_session(generation, scan_request, candidates)
     }
 
     fn transact_cancel_frontend_scan_session(
@@ -734,7 +735,7 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: i32,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let entry = self
@@ -759,7 +760,7 @@ impl<'a> FrontendTxn<'a> {
                     "frontend runtime is missing at scan commit",
                 )
             })?;
-        runtime.commit_scan_after_fence(generation, reader, fingerprint, candidates)
+        runtime.commit_scan_after_fence(generation, reader, scan_request, candidates)
     }
 
     pub(crate) fn record_frontend_backend_activation_failure_after_commit(
@@ -887,13 +888,13 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: i32,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         self.runtime.transact_begin_frontend_scan_session(
             frontend_id,
             generation,
-            fingerprint,
+            scan_request,
             candidates,
         )
     }
@@ -930,7 +931,7 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: i32,
         generation: u64,
-        fingerprint: String,
+        scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let runtime = self
@@ -943,7 +944,7 @@ impl<'a> FrontendTxn<'a> {
                     "frontend runtime is missing for fenced scan continuation",
                 )
             })?;
-        runtime.complete_locked_scan_continuation_after_fence(generation, fingerprint, candidates)
+        runtime.complete_locked_scan_continuation_after_fence(generation, scan_request, candidates)
     }
 
     pub(crate) fn mark_frontend_tune_worker_failed(

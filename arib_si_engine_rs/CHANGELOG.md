@@ -1,3 +1,7 @@
+# 2026-11-30 descriptor試験の未使用checksumを削除（#116）
+
+- descriptor JSONの試験で実際に検査する値を試験名に記載し、未使用の加算checksumを削除する。Program provider-dataの形式検証と更新後の再利用条件を設計に反映する。
+
 # 2026-11-30 EPGの書込み抑止に関する設計参照を更新（#116）
 
 - 設計書とTvProvider投影方針を、TISが最終保存値を比較する現行契約に追従させた。Rustは既存のcanonical bytes生成を維持する。

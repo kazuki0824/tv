@@ -61,7 +61,6 @@ class ProgramProviderObserverTest {
             }
         val coordinator = ProgramPublishCoordinator(TvProviderWriter("provider-burst-test", store, testOnly = true))
         ReflectionHelpers.setField(session, "programPublishCoordinator", coordinator)
-        ReflectionHelpers.setField(session, "programCleanupReady", true)
         val snapshot =
             ProgramPublishSnapshot(
                 discoveryProfile = 0,

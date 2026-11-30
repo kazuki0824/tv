@@ -511,6 +511,8 @@ pub struct FrontendTuneRequest {
     pub partial_reception: FrontendIsdbtPartialReceptionRequirement,
 }
 
+pub type FrontendScanRequest = (FrontendScanMode, FrontendTuneRequest);
+
 impl FrontendTuneRequest {
     /// tune と non-blind scan では endFrequency を選局条件に含めない。
     pub fn normalized_for_non_blind_operation(mut self) -> Self {

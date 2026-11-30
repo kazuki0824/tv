@@ -80,11 +80,9 @@ Video track metadataもPMTとEITの責務を混同しない。filter/decoderへ�
 
 SI段階のproduct policyが出す`requiresCas`は放送由来のCA要否であり、既存の`ServicePolicyDecision.requiresCas`を唯一の型付き判断材料とする。`reasons`へ`CAS_REQUIRED`等の同義文字列を複製しない。SI段階ではMediaCas pluginの配置、初期容量通知、ECM処理、key token、Descramblerの結合状態を観測しないので、`requiresCas=true`のみを根拠に`CAS_NOT_IMPLEMENTED`やruntime失敗を宣言しない。`clearLivePlaybackStaticallyEligible=false`も非スクランブル静的候補ではないという別意味を維持する。r51のスクランブル視聴非対応宣言は`開発規則.md`のrelease契約を維持する。r52の視聴可否は既存の`livePlaybackEligible(currentCasLinkageReady())`とCasControllerのtyped failureを正とし、SI診断文字列を成功・失敗の代用にしない。
 
-## CASとProgram cleanupの失敗診断
+## CASの失敗診断
 
 ECM/EMMのCAS固有状態例外は公開APIのerrorCodeとdiagnosticInfoを既存messageへ保持し、元の例外もcauseへ残す。空の例外messageだけを失敗原因の証拠にしない。statusの記録だけからMediaCas instance無効化や利用者の契約状態を推測しない。
-
-ProgramUpgradeCleanup.ensureのfalseは非同期処理の開始・実行中を含む未準備を表す。呼出元はPENDINGとして利用要求を保留し、実失敗と記録しない。COMPLETED/FAILEDはworkerの完了結果から記録し、後続の再試行と既存の完了通知を維持する。
 
 ## CAS / descrambler の現行境界
 
@@ -448,7 +446,7 @@ TIS は `TvInputManager.ACTION_BLOCKED_RATINGS_CHANGED` と `TvInputManager.ACTI
 - `notifyVideoAvailable()`はmodeに対応するcurrent callback、current Surface、generation、fresh arm、視聴制限、error gateを満たす場合だけ呼ぶ。Exact/近似Compatibilityの根拠差を診断に残す。
 - ライブ tune refresh では新規 channel row を作らず、既存 channel の program 更新だけを行う。setup/rescan のみ channel row を作成できる。
 - H.264 は SPS/PPS 検出だけでなく SPS 由来の width / height を MediaFormat へ反映する。SPS 解析不能時は固定 1920x1080 代替処理で成功扱いしない。
-- PMT 由来の video/audio/subtitle track は `TvTrackInfo` として通知し、TIS runtimeがcomponent identityから`trackId`を生成して `onSelectTrack(TYPE_AUDIO, trackId)` 等へ接続する。`trackId`はsession/runtime identityであり、ARIB SI意味データやprovider-dataへ保存しない。字幕trackとlibaribcaption表示経路をrelease scopeへ含めるか、別video/data trackを対応宣言するかは `../開発規則.md` を正とする。本節は有効化されたtrack種別のruntime選択・表示契約だけを所有する。
+- PMT 由来の video/audio/subtitle track は `TvTrackInfo` として通知し、集合の値が変わった場合に一覧を再通知する。TIS runtimeがcomponent identityから`trackId`を生成して `onSelectTrack(TYPE_AUDIO, trackId)` 等へ接続する。`trackId`はsession/runtime identityであり、ARIB SI意味データやprovider-dataへ保存しない。字幕trackとlibaribcaption表示経路をrelease scopeへ含めるか、別video/data trackを対応宣言するかは `../開発規則.md` を正とする。本節は有効化されたtrack種別のruntime選択・表示契約だけを所有する。
 - CS110 は stream selector `NONE` のみ許可し、TSID / relative selector を HAL tune request へ渡さない。Android Tuner builder では NONE 時に selector setter を呼ばない。
 - boot 後 EPG 再同期は既存 channel の p/f 最小更新に限定し、新規 channel row は作成しない。`JapanIsdbScanPlan.defaultInitialScan()` は setup scan / explicit rescan 専用であり、boot EPG sync の既定候補に使わない。
 - background channel maintenance は現行スコープ内の必須実装とする。ただし boot critical path から分離し、boot EPG sync 完了後または明示的保守タイミングで実行開始を試行する。実行開始は scan/maintenance が未実行で、かつライブセッションが存在しない場合に限る。active ライブセッションまたは scan 実行中の場合は開始せず、skip 理由を診断情報に残す。対象は既存 channel と既存 transport メタデータ refresh までに限定し、新規 channel insert は行わない。
@@ -460,7 +458,7 @@ TIS は `TvInputManager.ACTION_BLOCKED_RATINGS_CHANGED` と `TvInputManager.ACTI
 - `Programs.COLUMN_CONTENT_RATING` とLive sessionの視聴制限判定は同じ`AribRatingMapper`を使う。具体的なraw値→Android rating写像は `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、本節はcurrent Program/EITの選択、blocking、temporary unblock等のruntime policyだけを所有する。
 - `MaleicacidTvInput` APK自身はrating-system XML / receiverを所有しない。productは独立した `AribContentRatings` APKを `/product` に組み込み、TIF標準 `ACTION_QUERY_CONTENT_RATING_SYSTEMS` / `META_DATA_CONTENT_RATING_SYSTEMS` 機構でexceptional ratingを公開する。このAPKはpublic APIだけで成立させ、platform certificateやprivileged permissionを要求しない。
 - ARIB exceptional ratingのpolicy ownerはLive TV Appとする。rating定義は独立`AribContentRatings` APKがTIF標準providerとして公開し、System TV App本体へ直接patchを当てない。Android 15 / LineageOS 22.1系の既存`ContentRatingLevelPolicy`はTIF rating-provider XMLの`contentAgeHint`をpreset policyの入力として使い、`HIGH`は6以上、`MEDIUM`は12以上、`LOW`は各rating system内の最大age hint以上をblocked候補へ投影し、`NONE`は空集合にする。`ARIB_EXCEPTIONAL`は単一rating `BROADCASTER_DEFINED`を`contentAgeHint=12`で公開するため、既存policyでは`HIGH/MEDIUM/LOW`の各presetでblocked候補に含まれる。ここでの12はproduct preset policy分類用metadataであり、ARIB raw `parental_rating_descriptor.rating`を12歳へ解釈・変換した値ではない。raw ratingからAndroid canonical ratingへの写像は `../ARIB_SI_EPG_TvProvider投影方針.md` を正とし、本節では値域を再定義しない。`CUSTOM`はstock TV Appの通常blocked-rating編集を正とし、このextensionがprivate stateを読んで強制上書きしない。第二policy APK、TV App private state reader、System TV App source patchを追加せず、PIN認証済みcurrent contentの`onUnblockContent()`一時解除と他domain/ratingSystemのpolicyを変更しない。TISはraw値から独自policyを実装せず`TvInputManager.isRatingBlocked()`の結果だけに従う。
-- Live session は、上記section 0の現在番組解決を先に適用する。present authority未確定の場合の時刻定義済みlatest EIT cacheとTvProvider current Programは、現在時刻の半開区間`start <= now < end`で絞り、`ServiceKey + eventId`とstart/endで同一番組・同一放送回を判定する。current generationのEITは、選局時にresetされgeneration違いのsectionがTunerControllerで破棄された後に受信した観測なので、同一放送回の保存済みProgramより新しいrating情報として優先する。eventIdが同じでもstart/endが変わった場合、またはeventIdが変わった場合も、旧Provider rowのratingを新しい放送回へ継承せずcurrent generationのEITを採用する。current generationに現在番組EITが無い場合だけTvProvider current Programへfallbackし、両方に現在時刻へ適用できる番組が無い場合だけ`TvContentRating.UNRATED`を使う。TvProvider query自体の失敗は情報不存在と同一視せず、直前のparental access状態を保持する。
+- Live session は、上記section 0の現在番組解決を先に適用する。present authority未確定の場合の時刻定義済みlatest EIT cacheとTvProvider current Programは、現在時刻の半開区間`start <= now < end`で絞り、`ServiceKey + eventId`とstart/endで同一番組・同一放送回を判定する。current generationのEITは、選局時にresetされgeneration違いのsectionがTunerControllerで破棄された後に受信した観測なので、同一放送回の保存済みProgramより新しいrating情報として優先する。eventIdが同じでもstart/endが変わった場合、またはeventIdが変わった場合も、旧Provider rowのratingを新しい放送回へ継承せずcurrent generationのEITを採用する。current generationに現在番組EITが無い場合だけTvProvider current Programへfallbackする。保存行は現行形式で復号でき、選局中のServiceKeyと列のevent IDが保存キーに一致し、現在時刻が行の半開区間内にある場合に限って採用する。両方に現在時刻へ適用できる番組が無い場合は`TvContentRating.UNRATED`を使う。TvProvider query自体の失敗は情報不存在と同一視せず、直前のparental access状態を保持する。
 - parental blocked の通知は `notifyContentBlocked(rating)` と AV停止を主とし、parental block の通知手段として `notifyVideoUnavailable()` を呼ばない。
 - `onUnblockContent()` の解除範囲は同一 `channelUri + serviceKey + eventId + ratingString` の現在番組 / レーティングに限定する。start/end は stable identity ではなく、解除対象が現在表示中の同一 Program row であることを確認する補助条件としてのみ使ってよい。start/end/duration を provider-data `programKey`、unblock stable identity、または Program identity の SSOT にしてはならない。
 
@@ -800,19 +798,9 @@ SetupActivity は自分が開始した `SETUP_SCAN` purpose かつ同一 scan ge
 
 Channel provider-data の新規書き込み・読み取り正形式は JSON v1 のみとする。`key=value;...` 形式、旧 flat provider-data、旧 provider-data 断片は読み取り互換入力としても残さない。JSON v1 は `schema="maleicacid.tv.channel"` / `schemaVersion=1` を持ち、保存項目と正規化は`arib_si_engine_rs/DESIGN_JA.md`とRust provider-data APIを正とする。表示名の正本は`Channels.COLUMN_DISPLAY_NAME`とし、provider-dataへ重複保存しない。`inputId`はprovider-dataへ重複保存せず、channel rowのrequired `TvContract.Channels.COLUMN_INPUT_ID`をSSOTとする。`channelRegistrationReady`、`epgPublishable`、`unsupportedCas`、`clearLivePlaybackSupported`等のTIS policyを保存しない。
 
-### product更新時のProgram破棄と再収集
+### product更新後のProgramの再利用と置換
 
-`TvProvider.Programs` はSI/EITから再生成できる番組表キャッシュであり、product/TISのrelease間でprovider-data互換性を維持する永続データではない。`../開発規則.md`の更新不変条件に従い、旧product buildが書いたProgram行を現行buildへmigration、normalize、旧schema decodeして引き継がない。
-
-TISはdevice-protected storageに、最後にProgram cleanupを完了したsoftware identityとして `Build.FINGERPRINT`、TIS packageの `longVersionCode`、PackageManagerが示すbase APK（ApplicationInfo.sourceDir）のSHA-256の組を保存する。起動時に現在値と一致しない場合、boot EPG sync、background maintenance、live sessionでの既存Program参照、Program upsert/delete、TvProviderによる現在番組解決より前に、current TIS inputに属するchannelのうち `TvContract.Programs.COLUMN_PACKAGE_NAME == context.packageName` のProgram行を全て削除する。削除は既存のProgram batch予算に従って実行し、全件成功した後だけcurrent software identityをcommitする。live sessionの選局・SI取得・EIT由来rating判定は待たない。
-
-cleanupのProvider・SharedPreferences・package照会はProgramUpgradeCleanupが所有する単一workerだけで実行する。ensureはメインスレッドでもI/Oやworker完了を待たず、process内の完了状態を返す。同時要求は一つの実行へ集約し、未完了中は受理済みsetup/EPG要求の処理開始とlive sessionのProgram利用を保留する。live選局は受理後ただちに同じsession ownerで進む。継続の扱いは「Program cleanup中の要求継続」に従う。旧Program参照・EPG/Program処理には進めない。成功後だけprocess内の完了状態を公開する。失敗時は次の利用要求で同じownerが再試行し、定期retryや重複queueを作らない。
-
-upgrade cleanupが失敗した場合は旧Program行を現行データとして使用せず、software identityを更新せず、EPG/Program処理を開始しない。live視聴は継続し、EITにratingがあれば利用し、不明ならUNRATEDとしてparental controlsを評価する。既存行の旧provider-dataからprogramKey、service identity、時刻、rating、CAS状態その他を抽出してcleanup失敗を回避してはならない。cleanupは再実行可能かつ冪等にする。
-
-cleanup完了後は現行buildのSI/EITからProgramを再収集し、現行provider-dataだけで再登録する。Channel rowはこのcleanupの対象外であり、channel scan結果、表示番号、ユーザーが利用するchannel identityをProgram cleanupの副作用で削除・再作成しない。`RecordedPrograms`も対象外とする。
-
-`extractProgramKey(rawBytes)` はcurrent buildが書いた現行Program provider-dataの検査・利用に限定し、product更新時の旧Program migration APIとして使わない。旧release形式の受理を追加してupgrade cleanupを迂回してはならない。
+`TvProvider.Programs` はSI/EITから再生成できる番組表キャッシュとし、更新の前後で現行保存形式に適合する所有行は同じ番組キーで再利用する。`extractProgramKey(rawBytes)` は現行形式を検証し、旧形式を補完・変換しない。形式不適合行のキーは更新対象や削除保護の根拠にせず、通常のEIT公開で削除根拠が確定した区間内の自パッケージ所有行だけを削除し、現行EITから必要な行を登録する。受信で確定していない区間の行、他パッケージの行、Channels・RecordedPrograms・ユーザー設定はこの処理で変更しない。
 
 ### 旧 indexed JNI / 廃止経路の禁止
 
@@ -935,15 +923,9 @@ MediaCodecのrelease成功を、そのcodecに従属するoutput bufferの解放
 
 MediaEvent解放の初回失敗では既存released fenceを立て、PLAYBACK_RECOVERY_FAILEDを通知し、既存terminal cleanupを同じplayback ownerへ一度投入する。通常AV入力の処理を継続せず、Filter closeによるcallback解除と有限の受理済みqueueの破棄を行う。AOSP Filter.closeはnative close失敗前にもcallbackを解除するため、保持量は既に受理したevent・decoder予算と既存資源の解放義務に閉じる。未解放義務は捨てず、同じResourceCleanupの再試行まで保持する。
 
-### Program cleanup中の要求継続
-
-cleanup未完了中でもlive sessionはlatest tune要求を同じsession control ownerで処理し、Frontend選局とSI/EIT収集を進める。Program参照・upsert/deleteとTvProvider rating fallbackだけを保留する。完了通知を同じsession ownerへ渡し、成功時は現在の選局のSIからProgramを公開してratingとparental controlsを再評価する。より新しい選局要求がある場合は旧局のSIを公開せず、新局の処理を待つ。失敗時もsessionを解放せず旧Program利用を保留し、次の選局要求でcleanupを再試行する。setupは既存ActiveScanTaskを予約してRunningを表示し、完了通知から同じscan executorで開始またはtyped失敗する。boot jobは既存pending/job再受付へ完了を接続する。I/Oは単一cleanup workerのままとし、完了と要求登録を同じlockで扱う。新しいscheduler・migration・cleanup ownerは作らない。
-
 ### MediaSync音声IDと遅延callback
 
 音声consume callbackはsync identityおよびplayback generationを照合してからoutstanding mapを変更する。同一MediaSyncではIDをchecked incrementし、解放済みIDも再利用しない。Int最大値ではfail-closedとし、callback寿命を推測する台帳は作らない。新MediaSync作成時だけIDを再開でき、旧sync callbackはidentity/generation fenceで拒否する。
-
-Program cleanupの完了通知は準備済み同期経路とworker完了経路で同じnotifyCompletionへ集約し、通知先例外は診断へ残してcleanup成否を変更せず、他の通知を妨げない。callbackはcompletion lock外で実行する。
 
 ### 音声PIDのみの切替
 
@@ -975,8 +957,6 @@ setupの開始要求がactiveTaskにより拒否された場合は、呼出元�
 ### Live Program公開入力のProvider変更による失効
 
 live Sessionは最初の選局からreleaseまでChannels/ProgramsのContentObserverを登録し、Provider通知は単一atomic dirty状態へ集約し、通知ごとのtaskを作らない。既存Session ownerの次の公開評価でdirty状態を消費し、ProgramPublishCoordinatorの前回ライブ公開入力だけを失効させ、dirty windowの再試行義務は保持する。次の通常SI再評価で同じ入力も再照会・再投影する。変更がなければ従来の早期省略を維持する。自分の書込み通知も失効対象とするが、通知から即時再公開やSI resetを開始しない。新しいworker・周期poll・Provider内容の第二台帳は持たない。
-
-software identityのAPK digestは既存cleanup workerでstream読取りし、同じversionCodeでAPKが置換されても旧Programを引き継がない。読取り失敗時はidentity不明としてcleanup未完了にする。schema migration、別の保存形式、別workerは追加しない。base APK以外のproduct native componentの更新は、従来どおり同一product buildとBuild.FINGERPRINTの契約に従う。
 
 ### ライブ再選局のSI初期化順序
 

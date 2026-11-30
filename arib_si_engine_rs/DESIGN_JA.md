@@ -241,7 +241,7 @@ required field 欠落時に `0`、`false`、`jpn`、`UNKNOWN`、空文字で補�
 
 Programs / Channels のprovider-dataには、放送由来の意味事実だけを保存する。CASについて保存してよいのはCA descriptor/free_CA_mode等から導出した「CASを要する信号が存在するか」とその根拠・parse状態であり、`unsupportedCas`、`clearLivePlaybackSupported`、`channelRegistrationReady`、`epgPublishable`、`publishStateSource`のような現在の製品能力・TIF判断を保存しない。保存済みprovider-dataをcurrent policyのfallback sourceにしない。現在のchannel登録、EPG公開、CAS対応、ライブ再生可否はTISがcurrent `ServiceSemanticFacts`とcurrent product capabilityから決定する。
 
-CAS根拠は独立したtop-level `casFacts` containerへ保存し、既存closed `cas` DTOのfieldを増やさない。Rustの `CasFactsV1` とそのvalidationをProgram/Channel共通の形式正本とし、PMT PID、`OK / PMT_UNRESOLVED / CA_UNRESOLVED`の解析状態、SDT由来free_CA_mode、program/ES scopeごとのCA system ID・CA PID・ES PID・raw descriptorを保持する。`requiresCas`は前述のES単位の実効CA判定を正とし、raw CA descriptorの有無とは同一視しない。保存形式には全ESの一覧がないため、保存側はPROGRAM指定が全ESで上書きされているかを再計算せず、算出済みの意味factを保持する。形式検証では、`requiresCas=true`なのに非0x1FFFのCA PIDが一つもない場合、および`requiresCas=false`なのにES scopeに非0x1FFFのCA PIDがある場合を拒否する。PROGRAM ECMが全ESの非スクランブル指定で無効になった場合やESが存在しない場合は、raw記述子を残したまま`requiresCas=false`を保存できる。free_CA_modeだけからCAS方式や実スクランブル状態を推測しない。Program provider-dataはproduct更新時に旧行を破棄するため、旧保存値の`casFacts`欠落/nullをnormalizeして救済しない。Channel旧保存値のdecodeについてだけ、Channel更新互換契約に従って根拠が無い場合の`casFacts=null`を許し、根拠や解析成功を捏造しない。現行Program/Channel build requestは`casFactsCanonicalJson`を必須とし、欠落・null・不正・上記の形式検証で判別できるrequiresCasとの矛盾をtyped failureへ落とす。requiresCas=falseでもPMT/CA未解決はそのparseStatusとnull PID等で明示し、根拠なしの成功requestを生成しない。この放送fact containerはRustのServiceSemanticFactsからcanonical JSONとして生成し、Kotlinは同じ文字列をpublication requestへ透過保持する。現在の登録・公開・再生判断はcurrent snapshotを使い、保存済みcasFactsをfallbackへ使わない。CAS事実は32 KiB切詰め時の保護対象である。
+CAS根拠は独立したtop-level `casFacts` containerへ保存し、既存closed `cas` DTOのfieldを増やさない。Rustの `CasFactsV1` とそのvalidationをProgram/Channel共通の形式正本とし、PMT PID、`OK / PMT_UNRESOLVED / CA_UNRESOLVED`の解析状態、SDT由来free_CA_mode、program/ES scopeごとのCA system ID・CA PID・ES PID・raw descriptorを保持する。`requiresCas`は前述のES単位の実効CA判定を正とし、raw CA descriptorの有無とは同一視しない。保存形式には全ESの一覧がないため、保存側はPROGRAM指定が全ESで上書きされているかを再計算せず、算出済みの意味factを保持する。形式検証では、`requiresCas=true`なのに非0x1FFFのCA PIDが一つもない場合、および`requiresCas=false`なのにES scopeに非0x1FFFのCA PIDがある場合を拒否する。PROGRAM ECMが全ESの非スクランブル指定で無効になった場合やESが存在しない場合は、raw記述子を残したまま`requiresCas=false`を保存できる。free_CA_modeだけからCAS方式や実スクランブル状態を推測しない。Program provider-dataでは旧保存値の`casFacts`欠落/nullをnormalizeして救済しない。Channel旧保存値のdecodeについてだけ、Channel更新互換契約に従って根拠が無い場合の`casFacts=null`を許し、根拠や解析成功を捏造しない。現行Program/Channel build requestは`casFactsCanonicalJson`を必須とし、欠落・null・不正・上記の形式検証で判別できるrequiresCasとの矛盾をtyped failureへ落とす。requiresCas=falseでもPMT/CA未解決はそのparseStatusとnull PID等で明示し、根拠なしの成功requestを生成しない。この放送fact containerはRustのServiceSemanticFactsからcanonical JSONとして生成し、Kotlinは同じ文字列をpublication requestへ透過保持する。現在の登録・公開・再生判断はcurrent snapshotを使い、保存済みcasFactsをfallbackへ使わない。CAS事実は32 KiB切詰め時の保護対象である。
 
 provider-data 全体は canonical UTF-8で16 KiBを目安上限、32 KiBを絶対上限とする。絶対上限を超える場合は、各操作後にcanonical encodeし直してサイズを測りながら、`diagnostics.rawProviderDataExtensions`、`diagnostics.descriptorFacts.unknownDescriptors`、`diagnostics.descriptorFacts.parentalRatingDescriptors`、`diagnostics.descriptorDiagnostics`、`extendedItems`の順に配列末尾から要素を除く。次に`extendedTexts[].text`、`shortEvents[].text / title`、`diagnostics.parserDiagnostics[].message`、`genres[].aribName`、`series.name`、`linkage[].privateDataPrefixHex`、`components.video[].sourceDescriptor / profileLevel / aspect / scan / resolution`、`components.audio[].sourceDescriptor / samplingInfo / channelConfiguration`の順に長文を短縮する。各配列は末尾要素から、同一要素内は記載フィールド順とする。1回の短縮は現在のcanonical byte超過量だけ末尾を除き、UTF-8 scalar境界まで切り下げる。parser messageは少なくとも1 scalar、hex prefixは偶数桁を保持する。各操作後に切詰め診断を含めて再encodeし、上限内になった時点で終了する。`shortEvents` / `extendedTexts`の言語候補そのものを削除して1言語へ縮約しない。それでも32 KiB以下にならない場合はprovider-data生成を失敗させ、識別子、時刻、CAS意味事実、レーティングraw値を欠落させた結果を保存しない。切り詰めた結果には`PROVIDER_DATA_TRUNCATED`、種類別dropped count、短縮前後のbyte数を必ず保存する。この診断自体を加えた後にも再度32 KiB以下であることを検証する。
 
@@ -288,13 +288,13 @@ pub struct ProgramKeyV1 {
 
 `ProgramKeyV1.kind` は `arib-event-v1` とする。`ProgramKeyV1` に start/end/duration を入れてはならない。
 
-`ProgramTimingV1` は `startUtcMillis` と `durationMillis` だけをcanonical保存し、終了時刻はchecked additionで導出する。現行Program保存形式に`endUtcMillis`を重複保持しない。旧releaseのProgram provider-dataは更新時に読み継がず破棄するため、旧形式の`endUtcMillis`をmigration入力として受理しない。
+`ProgramTimingV1` は `startUtcMillis` と `durationMillis` だけをcanonical保存し、終了時刻はchecked additionで導出する。現行Program保存形式に`endUtcMillis`を重複保持しない。旧形式の`endUtcMillis`をmigration入力として受理しない。
 
 ### JSON 表現規則
 
 JSON は正規表現ではなく、Rust `serde` / Rust validation / Kotlin JSON parser によって読み書き・検証する。`ProgramProviderDataV1` の canonical JSON では、任意の単一オブジェクトは値が無い場合 `null`、繰り返し要素は空の場合 `[]`、常設containerは空でもオブジェクトとして出力する。具体的には、`series`、`freeCaMode` は未取得時 `null`、`ratings`、`genres`、`eventGroups`、`linkage`、`shortEvents`、`extendedTexts`、`extendedItems` は未取得時 `[]`、`components` は常にオブジェクトとし、内部の `video`、`audio`、`subtitle`、`data` は空でも `[]` とする。runtimeで選択したmain `audio` / `video`要約をtop-levelへ保存しない。
 
-Rust serde型とvalidationはcanonical出力を検証し、`shortEvents`と`extendedTexts`を必須配列とする。現行Program保存形式では両配列を必ず出力し、欠落を空配列として補完しない。旧releaseのProgram provider-dataは更新時に破棄するため、旧入力のSchema不適合を正規化成功へ変換する互換処理を設けない。必須識別子や未知nested値も補完しない。
+Rust serde型とvalidationはcanonical出力を検証し、`shortEvents`と`extendedTexts`を必須配列とする。現行Program保存形式では両配列を必ず出力し、欠落を空配列として補完しない。旧入力のschema不適合を正規化成功へ変換する互換処理を設けない。必須識別子や未知nested値も補完しない。
 
 未知のtop-level keyを読み込んだ場合は、無言で破棄せず`diagnostics.rawProviderDataExtensions[]`へ正規化する。version 1のnested DTOはclosedとし、未知nested keyはschema不一致として拒否する。これによりbuilder requestはstrict DTOへ1回だけdeserializeでき、`Value`走査による第二validatorを持たない。nested構造を拡張する場合はschema versionを更新する。`JSONObject` の手書き構築や文字列連結によるcanonical JSON生成を禁止する。
 
@@ -316,7 +316,7 @@ PMT / 音声コンポーネントdescriptor から取得できるISO639言語は
 
 codec metadataの認識はライブviewable / playable対応宣言を意味しない。`ProgramProviderDataV1.components.video[]` / `components.audio[]` にrelease固有またはruntime capability判定の `r51PlaybackSupported` / `liveViewableClaim` を保存せず、再生可否とtrack選択はTIS runtimeの製品policyとdecoder capability判定に閉じる。
 
-現在の公開可否・再生能力・登録可否の診断はTISの実行中診断に閉じ、永続化しない。現行Program保存形式の`diagnostics.publishDiagnostics`は必須空配列とし、builder requestの非空配列を拒否する。旧releaseの非空値を読取り正規化やkey抽出で救済せず、旧Program行は更新時破棄の対象とする。放送構文の診断は既存のdescriptor/parser診断の型に従う。
+現在の公開可否・再生能力・登録可否の診断はTISの実行中診断に閉じ、永続化しない。現行Program保存形式の`diagnostics.publishDiagnostics`は必須空配列とし、builder requestの非空配列を拒否する。旧releaseの非空値を読取り正規化やkey抽出で受理しない。放送構文の診断は既存のdescriptor/parser診断の型に従う。
 
 ### DescriptorDiagnosticV1
 
@@ -383,7 +383,7 @@ buildChannelProviderData(inputJson) -> ProviderDataResult
 decodeChannelProviderData(rawBytes) -> ChannelProviderDataResult?
 ```
 
-Program key抽出はcurrent buildが生成した現行Program provider-dataだけを対象とする。`../開発規則.md`の更新不変条件により、product更新前のProgram行はTISが先に削除・再収集するため、旧release schemaのmigration、互換decode、field補完をこのAPIへ追加してはならない。
+Program key抽出は現行形式に適合する保存値を対象とする。旧release schemaのmigration、互換decode、field補完をこのAPIへ追加してはならない。形式不適合行を置き換える条件は `../tis/DESIGN_JA.md` のEIT公開契約を正とする。
 
 `decodeChannelProviderData()` は UTF-8、JSON、schema を Rust 側で検証し、canonical bytes、schema version、型付き `ServiceKey`、型付き `ChannelTune`、放送由来の`requiresCas`を返す。現行のString JNI surfaceではこれらを単一JSON result envelopeで返し、TAB区切り・hexという第二wire protocolを設けない。Kotlinが解釈するのはこのresult envelopeだけで、保存済みchannel provider-dataの検証・修復・canonical化はRustに閉じる。`ChannelTune` は `deliverySystem`、`frequencyHz`、`streamIdType`、`streamId`、`physicalChannel`、`satelliteBand`、`remoteControlKeyId` を持ち、`inputId`、表示名、backend名、driver名、driver固有slotを含めない。TV input ownershipはTvProvider channel rowのrequired `TvContract.Channels.COLUMN_INPUT_ID`をSSOTとし、Kotlin/TISはprovider-data decode前にrowのinputIdがcurrent TIS inputIdと一致することを検証する。
 
