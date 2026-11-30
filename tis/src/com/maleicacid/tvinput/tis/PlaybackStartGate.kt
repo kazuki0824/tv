@@ -5,7 +5,7 @@ import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
 data class DecoderConfigurationIdentity(
-    val codec: String?,
+    val aacProfile: Int?,
     val avc: com.maleicacid.tvinput.aribsi.AribAvcSignaling?,
     val audioConfigHex: String?,
     val audioConfigHeader: com.maleicacid.tvinput.aribsi.AribAudioConfigHeader?,
@@ -29,17 +29,26 @@ data class DecoderConfigurationIdentity(
             audioChannelConfiguration: String? = null,
         ): DecoderConfigurationIdentity {
             val audio = TunerSelectionPolicy.isSupportedAudioStreamType(stream.streamType)
+            val aac = stream.streamType == 0x0f
             val channelMask = PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(audioChannelConfiguration)
             return DecoderConfigurationIdentity(
-                codec = stream.codec.takeIf { audio },
+                aacProfile =
+                    if (aac) {
+                        CodecFormatPolicy.aacProfile(
+                            stream.codecFacts.audioConfigHeader?.audioObjectType,
+                            stream.codec,
+                        )
+                    } else {
+                        null
+                    },
                 avc = stream.codecFacts.avc.takeIf { stream.streamType == 0x1b },
                 audioConfigHex =
                     stream.codecFacts.audioConfigHex
                         ?.lowercase()
-                        .takeIf { stream.streamType == 0x0f },
-                audioConfigHeader = stream.codecFacts.audioConfigHeader.takeIf { stream.streamType == 0x0f },
+                        .takeIf { aac },
+                audioConfigHeader = stream.codecFacts.audioConfigHeader.takeIf { aac },
                 audioChannelMask = channelMask.takeIf { audio },
-                audioConfigResolved = stream.codecFacts.resolved.takeIf { stream.streamType == 0x0f },
+                audioConfigResolved = stream.codecFacts.resolved.takeIf { aac },
             )
         }
     }
@@ -106,6 +115,21 @@ object PlaybackStartTransitions {
         state: PlaybackStartState,
         signature: AvPlaybackSignature,
     ): Boolean = this.signature(state)?.matches(signature) != true
+
+    /** 同値確認済みの署名だけを取り込み、比較のための再解析を繰り返さない。 */
+    internal fun withEquivalentSignature(
+        state: PlaybackStartState,
+        signature: AvPlaybackSignature,
+    ): PlaybackStartState {
+        if (this.signature(state) == signature) return state
+        return when (state) {
+            is PlaybackStartState.Starting -> state.copy(signature = signature)
+            is PlaybackStartState.WaitingFirstOutput -> state.copy(signature = signature)
+            is PlaybackStartState.Started -> state.copy(signature = signature)
+            is PlaybackStartState.Failed -> state.copy(signature = signature)
+            PlaybackStartState.Idle, PlaybackStartState.Stopped -> state
+        }
+    }
 
     fun allowRetry(state: PlaybackStartState): PlaybackStartState =
         when (state) {

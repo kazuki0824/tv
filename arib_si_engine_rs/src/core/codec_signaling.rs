@@ -216,6 +216,21 @@ fn parse_audio_extension(body: &[u8]) -> Option<Mpeg4AudioExtension> {
 
 fn parse_asc_header(bytes: &[u8]) -> Option<AudioSpecificConfigHeader> {
     let mut bits = AudioConfigBits { bytes, offset: 0 };
+    let mut header = read_asc_header(&mut bits)?;
+    let core_type = header
+        .core_audio_object_type
+        .unwrap_or(header.audio_object_type);
+    header.channel_count = if core_type == 2 && header.channel_configuration == 0 {
+        read_asc_program_config(&mut bits, &header).map(|config| config.channel_count)
+    } else if matches!(core_type, 2 | 5 | 29) {
+        channel_count_for_configuration(header.channel_configuration)
+    } else {
+        None
+    };
+    Some(header)
+}
+
+fn read_asc_header(bits: &mut AudioConfigBits<'_>) -> Option<AudioSpecificConfigHeader> {
     let audio_object_type = bits.object_type()?;
     let sampling_frequency = bits.frequency()?;
     let channel_configuration = bits.read(4)? as u8;
@@ -225,30 +240,13 @@ fn parse_asc_header(bytes: &[u8]) -> Option<AudioSpecificConfigHeader> {
         } else {
             (None, None)
         };
-    let core_type = core_audio_object_type.unwrap_or(audio_object_type);
-    let channel_count = if core_type == 2 && channel_configuration == 0 {
-        if bits.read(3) == Some(0) {
-            parse_program_config(&mut bits)
-                .filter(|config| {
-                    config.object_type == core_type
-                        && audio_frequency(config.frequency_index) == Some(sampling_frequency)
-                })
-                .map(|config| config.channel_count)
-        } else {
-            None
-        }
-    } else if matches!(core_type, 2 | 5 | 29) {
-        channel_count_for_configuration(channel_configuration)
-    } else {
-        None
-    };
     Some(AudioSpecificConfigHeader {
         audio_object_type,
         sampling_frequency,
         channel_configuration,
         extension_sampling_frequency,
         core_audio_object_type,
-        channel_count,
+        channel_count: None,
     })
 }
 
@@ -593,22 +591,31 @@ mod aac_tables;
 
 use aac_elements::AacPresentation;
 
+fn read_asc_program_config(
+    bits: &mut AudioConfigBits<'_>,
+    header: &AudioSpecificConfigHeader,
+) -> Option<ProgramConfig> {
+    if header.core_audio_object_type.unwrap_or(header.audio_object_type) != 2
+        || header.channel_configuration != 0
+        || bits.read(3)? != 0
+    {
+        return None;
+    }
+    let config = parse_program_config(bits)?;
+    let frequency = audio_frequency(config.frequency_index)?;
+    (config.object_type == 2 && frequency == header.sampling_frequency).then_some(config)
+}
+
 fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
     let mut bits = AudioConfigBits {
         bytes: asc,
         offset: 0,
     };
-    if bits.object_type()? != 2 {
+    let header = read_asc_header(&mut bits)?;
+    if header.audio_object_type != 2 {
         return None;
     }
-    let frequency = bits.frequency()?;
-    if bits.read(4)? != 0 || bits.read(3)? != 0 {
-        return None;
-    }
-    let config = parse_program_config(&mut bits)?;
-    if config.object_type != 2 || audio_frequency(config.frequency_index)? != frequency {
-        return None;
-    }
+    let config = read_asc_program_config(&mut bits, &header)?;
     let extension_bytes = asc.len() - config.comment_range.end;
     if extension_bytes == 0 {
         return Some(config);
@@ -699,10 +706,17 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     if first == second {
         return true;
     }
-    match (lc_asc_program_config(first), lc_asc_program_config(second)) {
+    let comment_range = |bytes: &[u8]| {
+        let mut bits = AudioConfigBits { bytes, offset: 0 };
+        let header = read_asc_header(&mut bits)?;
+        if !matches!(header.audio_object_type, 2 | 5) {
+            return None;
+        }
+        read_asc_program_config(&mut bits, &header).map(|config| config.comment_range)
+    };
+    match (comment_range(first), comment_range(second)) {
         (Some(a), Some(b)) => {
-            first[..a.comment_range.start] == second[..b.comment_range.start]
-                && first[a.comment_range.end..] == second[b.comment_range.end..]
+            first[..a.start] == second[..b.start] && first[a.end..] == second[b.end..]
         }
         _ => false,
     }
@@ -935,6 +949,27 @@ mod tests {
                 second_sce_tag: 1,
             })
         );
+    }
+
+    #[test]
+    fn he_aac_ignores_only_the_pce_comment_in_decoder_comparison() {
+        let explicit = [0x2b, 1, 0x88, 2, 0xc4, 0, 0, 0, 8, 0];
+        let explicit_comment = [0x2b, 1, 0x88, 2, 0xc4, 0, 0, 0, 8, 1, 0x41];
+        let implicit = [0x13, 0, 5, 0x88, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x98];
+        let implicit_comment = [0x13, 0, 5, 0x88, 0, 0, 0, 0x10, 1, 0x41, 0x56, 0xe5, 0x98];
+        assert!(same_aac_decoder_configuration(&explicit, &explicit_comment));
+        assert!(same_aac_decoder_configuration(&implicit, &implicit_comment));
+        assert!(!same_aac_decoder_configuration(&explicit, &implicit));
+        assert_eq!(configured_front_pair(&explicit), None);
+        assert_eq!(configured_front_pair(&implicit), None);
+        let mut shifted_rate = explicit_comment;
+        shifted_rate[1] = 2;
+        shifted_rate[2] = 8;
+        assert!(!same_aac_decoder_configuration(&explicit, &shifted_rate));
+        let mut different_sbr = implicit_comment;
+        different_sbr[12] = 0xa0;
+        assert!(!same_aac_decoder_configuration(&implicit, &different_sbr));
+        assert!(!same_aac_decoder_configuration(&explicit, &explicit_comment[..10]));
     }
 
     #[test]
