@@ -279,6 +279,7 @@ struct ProgramConfig {
     fields_start: usize,
     fields_end: usize,
     comment_range: std::ops::Range<usize>,
+    element_heights: Option<u128>,
 }
 
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
@@ -325,7 +326,7 @@ fn parse_program_config(bits: &mut AudioConfigBits<'_>) -> Option<ProgramConfig>
     let comment_start = bits.offset / 8;
     let comment_count = bits.read(8)? as usize;
     let comment_end = comment_start.checked_add(1 + comment_count)?;
-    bits.bytes.get(comment_start..comment_end)?;
+    let comment = bits.bytes.get(comment_start + 1..comment_end)?;
     bits.offset = comment_end * 8;
     let front_pair = (front == 2 && side + back + lfe == 0 && element_tags[0].count_ones() == 2)
         .then(|| first_elements.map(|(_, tag)| tag));
@@ -343,7 +344,42 @@ fn parse_program_config(bits: &mut AudioConfigBits<'_>) -> Option<ProgramConfig>
         fields_start,
         fields_end,
         comment_range: comment_start..comment_end,
+        element_heights: pce_element_heights(comment, (front + side + back) as usize),
     })
+}
+
+// AOSP FDK CProgramConfig_ReadHeightExt: PCEコメントの先頭にある高さ情報を照合する。
+fn pce_element_heights(comment: &[u8], element_count: usize) -> Option<u128> {
+    const HEIGHT_SYNC: u8 = 0xac;
+    if comment.len() < 3 || comment[0] != HEIGHT_SYNC {
+        return Some(0);
+    }
+    let crc_index = 1 + (2 * element_count).div_ceil(8);
+    let extension = comment.get(..crc_index)?;
+    // FDKと同じCRC-8 (poly=0x07, init=0xff)。同期値と配置後のbyte alignmentも含む。
+    let crc = extension.iter().fold(0xffu8, |mut crc, byte| {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc & 0x80 == 0 { 0 } else { 0x07 };
+        }
+        crc
+    });
+    if comment.get(crc_index) != Some(&crc) {
+        return None;
+    }
+    let mut bits = AudioConfigBits {
+        bytes: extension,
+        offset: 8,
+    };
+    let mut heights = 0u128;
+    for _ in 0..element_count {
+        let height = bits.read(2)?;
+        if height == 3 {
+            return None;
+        }
+        heights = (heights << 2) | u128::from(height);
+    }
+    Some(heights)
 }
 
 #[derive(Debug)]
@@ -634,6 +670,9 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
 
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
     let config = lc_asc_program_config(asc)?;
+    if config.element_heights != Some(0) {
+        return None;
+    }
     Some(AacFrontPairDto::new(
         config.frequency_index,
         config.front_pair?,
@@ -703,28 +742,31 @@ fn matches_aac_layout(
     Some(elements == config.arib_element_order?)
 }
 
-/// ARIB STD-B32 Part 2 5.2.3(3)(d): PCEコメントは構成の比較に使わない。
+/// ARIBのPCEテキストは無視し、FDKがPCM配置に使う高さ情報は照合する。
 pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     if first == second {
         return true;
     }
-    let comment_range = |bytes: &[u8]| {
+    let program_config = |bytes: &[u8]| {
         let mut bits = AudioConfigBits { bytes, offset: 0 };
         let header = read_asc_header(&mut bits)?;
         if !matches!(header.audio_object_type, 2 | 5) {
             return None;
         }
-        read_asc_program_config(&mut bits, &header).map(|config| config.comment_range)
+        read_asc_program_config(&mut bits, &header)
     };
-    match (comment_range(first), comment_range(second)) {
+    match (program_config(first), program_config(second)) {
         (Some(a), Some(b)) => {
-            first[..a.start] == second[..b.start] && first[a.end..] == second[b.end..]
+            a.element_heights.is_some()
+                && a.element_heights == b.element_heights
+                && first[..a.comment_range.start] == second[..b.comment_range.start]
+                && first[a.comment_range.end..] == second[b.comment_range.end..]
         }
         _ => false,
     }
 }
 
-/// 構文確認済みの固定モノラルまたは固定ステレオの判定を維持できるか照合する。
+/// 構文確認済みの固定ADTS構成の判定を維持できるか照合する。
 pub fn matches_confirmed_fixed_adts(
     prefix: [u8; 8],
     protected_payload_start: u8,
@@ -737,7 +779,7 @@ pub fn matches_confirmed_fixed_adts(
         protected_payload_start
     };
     // 先頭PCEは、全体を判定できない場合でも既存の構成照合に渡す。
-    is_fixed_mono_or_stereo(confirmed_configuration)
+    is_fixed_adts_configuration(confirmed_configuration)
         && prefix[6] & 3 == 0
         && payload_start >> 5 != 5
         && aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
@@ -745,8 +787,8 @@ pub fn matches_confirmed_fixed_adts(
         })
 }
 
-fn is_fixed_mono_or_stereo(configuration: AdtsConfigurationDto) -> bool {
-    matches!(configuration.channel_configuration, 1 | 2)
+fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
+    (1..=6).contains(&configuration.channel_configuration)
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
@@ -803,7 +845,9 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         front_pair,
         element_order,
         has_program_config,
-        fixed_mono_or_stereo: dual_mono == Some(false) && is_fixed_mono_or_stereo(configuration),
+        fixed_adts_configuration: dual_mono == Some(false)
+            && !has_program_config
+            && is_fixed_adts_configuration(configuration),
     }
 }
 
@@ -947,7 +991,7 @@ mod tests {
             let in_scope = (3..=8).contains(&index);
             let result = frame_presentation_dto(&mono);
             assert_eq!(result.dual_mono, in_scope.then_some(false), "{rate} Hz");
-            assert_eq!(result.fixed_mono_or_stereo, in_scope, "{rate} Hz");
+            assert_eq!(result.fixed_adts_configuration, in_scope, "{rate} Hz");
             let AacConfigurationProbe::Ready { configuration } =
                 probe_adts_configuration(&mono, None, false)
             else {
@@ -986,6 +1030,42 @@ mod tests {
                 second_sce_tag: 1,
             })
         );
+    }
+
+    #[test]
+    fn decoder_configuration_distinguishes_pce_height_from_text() {
+        let horizontal_pair = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0];
+        let mut raised_pair = horizontal_pair[..8].to_vec();
+        raised_pair.extend_from_slice(&[3, 0xac, 0x40, 0xf4]);
+        assert!(configured_front_pair(&horizontal_pair).is_some());
+        assert_eq!(configured_front_pair(&raised_pair), None);
+        assert!(!same_aac_decoder_configuration(
+            &horizontal_pair,
+            &raised_pair
+        ));
+
+        let rear = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 0];
+        let mut top_rear = rear[..8].to_vec();
+        top_rear.extend_from_slice(&[3, 0xac, 0x10, 0x43]);
+        assert!(!same_aac_decoder_configuration(&rear, &top_rear));
+        let mut rear_with_text = rear;
+        rear_with_text[8] = 1;
+        assert!(same_aac_decoder_configuration(
+            &rear,
+            &[rear_with_text.as_slice(), b"A"].concat()
+        ));
+        let mut top_rear_with_text = top_rear.clone();
+        top_rear_with_text[8] = 4;
+        top_rear_with_text.push(b'A');
+        assert!(same_aac_decoder_configuration(
+            &top_rear,
+            &top_rear_with_text
+        ));
+        top_rear_with_text[11] ^= 1;
+        assert!(!same_aac_decoder_configuration(
+            &top_rear,
+            &top_rear_with_text
+        ));
     }
 
     #[test]

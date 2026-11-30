@@ -193,13 +193,19 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
         }
     }
     Some(ParsedAacFrame {
-        presentation: if configuration == 0 && sce == 2 && channels == 2 {
+        presentation: if configuration == 0
+            && sce == 2
+            && channels == 2
+            && pce
+                .as_ref()
+                .map_or(true, |config| config.element_heights == Some(0))
+        {
             AacPresentation::DualMono
         } else {
             AacPresentation::Other
         },
         first_elements,
-        has_program_config: configuration == 0 && pce.is_some(),
+        has_program_config: pce.is_some(),
     })
 }
 
@@ -428,6 +434,15 @@ mod tests {
             0xff, 0xf9, 0x4c, 0, 2, 0xdf, 0xfc, 0, 0, 0, 5, 4, 0xc8, 0, 0, 0, 0x10, 0, 2, 0, 0, 7,
         ];
         assert_eq!(frame_presentation_dto(&first).dual_mono, Some(true));
+        // 同じ2 SCEで先頭SCEの高さだけが変わると、主副の根拠に使えない。
+        let mut raised = first.to_vec();
+        raised.splice(13..14, [3, 0xac, 0x40, 0xf4]);
+        raised[4] = 3;
+        raised[5] = 0x3f; // 25 bytes
+        let raised = frame_presentation_dto(&raised);
+        assert!(raised.has_program_config);
+        assert_eq!(raised.dual_mono, Some(false));
+        assert_eq!(raised.front_pair, None);
         let undecided = frame_presentation_dto(&late);
         assert_eq!(
             undecided.configuration,
@@ -486,8 +501,8 @@ mod tests {
         let reversed = [
             0xff, 0xf9, 0x4c, 0xc0, 2, 0x5f, 0xfc, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x70,
         ];
-        assert_eq!(frame_presentation_dto(&ordered).dual_mono, Some(false));
-        assert_eq!(frame_presentation_dto(&reversed).dual_mono, None);
+        assert!(frame_presentation_dto(&ordered).fixed_adts_configuration);
+        assert!(!frame_presentation_dto(&reversed).fixed_adts_configuration);
         assert!(matches!(
             probe_adts_configuration(&reversed, None, false),
             AacConfigurationProbe::Ready { .. }

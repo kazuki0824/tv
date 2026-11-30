@@ -36,7 +36,7 @@ pub struct AacFramePresentationDto {
     pub front_pair: Option<AacFrontPairDto>,
     pub element_order: Option<i32>,
     pub has_program_config: bool,
-    pub fixed_mono_or_stereo: bool,
+    pub fixed_adts_configuration: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,7 +78,7 @@ impl AacFramePresentationDto {
             front_pair: None,
             element_order: None,
             has_program_config: false,
-            fixed_mono_or_stereo: false,
+            fixed_adts_configuration: false,
         }
     }
 }

@@ -111,6 +111,7 @@ internal object CodecFormatPolicy {
     fun sameAudioConfiguration(
         previous: TunerController.AvStreamSelection,
         next: TunerController.AvStreamSelection,
+        matchesConfiguredAac: (String) -> Boolean = { false },
     ): Boolean {
         val first = previous.audio
         val second = next.audio
@@ -121,11 +122,13 @@ internal object CodecFormatPolicy {
         if (firstProfile != secondProfile) return false
         val firstAsc = first.codecFacts.audioConfigHex
         val secondAsc = second.codecFacts.audioConfigHex
-        return firstAsc.equals(secondAsc, ignoreCase = true) ||
-            (
-                firstAsc != null && secondAsc != null &&
-                    NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
-            )
+        if (firstAsc.equals(secondAsc, ignoreCase = true)) return true
+        if (secondAsc == null) return false
+        return if (firstAsc == null) {
+            matchesConfiguredAac(secondAsc)
+        } else {
+            NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
+        }
     }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
