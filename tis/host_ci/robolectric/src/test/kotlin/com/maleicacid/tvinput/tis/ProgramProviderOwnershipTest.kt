@@ -8,6 +8,7 @@ import android.database.MatrixCursor
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implements
 import java.lang.reflect.Proxy
@@ -98,7 +99,7 @@ class ProgramProviderOwnershipTest {
             } as ContentInterface
         val resolver = ContentResolver.wrap(provider)
         val context =
-            object : ContextWrapper(null) {
+            object : ContextWrapper(RuntimeEnvironment.getApplication()) {
                 override fun getContentResolver() = resolver
 
                 override fun getPackageName() = "own.package"
