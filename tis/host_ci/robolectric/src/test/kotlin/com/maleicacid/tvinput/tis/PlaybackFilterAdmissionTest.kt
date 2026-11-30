@@ -43,6 +43,7 @@ import com.maleicacid.tvinput.aribsi.NativeSiFailureReason
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
+import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
@@ -3264,7 +3265,16 @@ class PlaybackFilterAdmissionTest {
         val dual = aacBytes("fff84c000220045e5700c8000016400038")
         val asc = requireNotNull(NativeAribSiParser.probeAacConfiguration(dual, null, inferMissingPceLayout = true)).audioSpecificConfig
         val frontPair = assertNotNull(NativeAribSiParser.adtsPresentation(dual).frontPair)
+        assertEquals(AacFrontPairDto(frequencyIndex = 3, firstSceTag = 0, secondSceTag = 1), frontPair)
         assertEquals(frontPair, NativeAribSiParser.frontPairForDecoder(asc))
+        assertEquals(
+            frontPair.copy(firstSceTag = 1, secondSceTag = 0),
+            NativeAribSiParser.frontPairForDecoder(aacBytes("118004c80000020000")),
+        )
+        assertEquals(
+            frontPair.copy(frequencyIndex = 4),
+            NativeAribSiParser.frontPairForDecoder(aacBytes("120005080000001000")),
+        )
         verifyAacStartupWithPhysicalTrack(
             withoutPce = dual,
             asc = asc,
@@ -5158,7 +5168,7 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
-        fun configuredFrontPair(asc: ByteArray): Int {
+        fun configuredFrontPair(asc: ByteArray): AacFrontPairDto? {
             if (failNextConfiguredFrontPair.getAndSet(false)) throw NativeSiException("JNI_INPUT", "前方SCE照合の障害注入")
             return Shadow.directlyOn(
                 parser,

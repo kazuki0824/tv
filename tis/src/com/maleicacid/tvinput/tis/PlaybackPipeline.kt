@@ -32,6 +32,7 @@ import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.NativeSiException
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
+import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.LogTags
@@ -2659,8 +2660,8 @@ class PlaybackPipeline(
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
         private var configuredAacMatchesInput = false
-        private var configuredFrontPair: Int? = null
-        private var receivedFrontPair: Int? = null
+        private var configuredFrontPair: AacFrontPairDto? = null
+        private var receivedFrontPair: AacFrontPairDto? = null
         private var appliedPresentation: DualMonoPresentation? = null
         private var selectable = false
 

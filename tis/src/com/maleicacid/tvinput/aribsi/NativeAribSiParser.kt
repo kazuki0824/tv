@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
+import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.TsPid
 
@@ -338,9 +339,9 @@ class NativeAribSiParser : AutoCloseable {
             }
         }
 
-        @JvmStatic private external fun configuredFrontPair(asc: ByteArray): Int
+        @JvmStatic private external fun configuredFrontPair(asc: ByteArray): AacFrontPairDto?
 
-        internal fun frontPairForDecoder(asc: ByteArray): Int? = configuredFrontPair(asc).takeIf { it >= 0 }
+        internal fun frontPairForDecoder(asc: ByteArray): AacFrontPairDto? = configuredFrontPair(asc)
 
         @JvmStatic
         private external fun nativeSameAacDecoderConfiguration(
