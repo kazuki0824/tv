@@ -111,7 +111,7 @@ internal object CodecFormatPolicy {
     fun sameAudioConfiguration(
         previous: TunerController.AvStreamSelection,
         next: TunerController.AvStreamSelection,
-        matchesConfiguredAac: (String) -> Boolean = { false },
+        matchesConfiguredAac: (String?) -> Boolean = { false },
     ): Boolean {
         val first = previous.audio
         val second = next.audio
@@ -123,8 +123,7 @@ internal object CodecFormatPolicy {
         val firstAsc = first.codecFacts.audioConfigHex
         val secondAsc = second.codecFacts.audioConfigHex
         if (firstAsc.equals(secondAsc, ignoreCase = true)) return true
-        if (secondAsc == null) return false
-        return if (firstAsc == null) {
+        return if (firstAsc == null || secondAsc == null) {
             matchesConfiguredAac(secondAsc)
         } else {
             NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
