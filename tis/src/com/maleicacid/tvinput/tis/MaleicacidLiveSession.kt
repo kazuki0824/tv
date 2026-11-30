@@ -122,18 +122,13 @@ class MaleicacidLiveSession(
     private val unblockTimerHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var unblockExpiryTask: Runnable? = null
     private var lastParentalAccessState: ParentalAccessState = ParentalAccessState.UNKNOWN
-    private var lastBlockedContent: BlockedContent? = null
-
-    private data class BlockedContent(
-        val rating: TvContentRating,
-        val unblockKey: String,
-    )
+    private var lastBlockedRating: TvContentRating? = null
 
     private enum class ParentalAccessState { UNKNOWN, ALLOWED, BLOCKED }
 
     private sealed class ContentAccessDecision {
         data class Block(
-            val blocked: BlockedContent,
+            val rating: TvContentRating,
         ) : ContentAccessDecision()
 
         object Allow : ContentAccessDecision()
@@ -483,7 +478,7 @@ class MaleicacidLiveSession(
         videoTrackFormat = null
         clearTemporaryUnblocks()
         lastParentalAccessState = ParentalAccessState.UNKNOWN
-        lastBlockedContent = null
+        lastBlockedRating = null
         programPublishCoordinator.reset()
         registerProgramProviderObserver()
         preferredAudioTrackId = null
@@ -653,8 +648,8 @@ class MaleicacidLiveSession(
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
                 tracePlaybackGate("PARENTAL_BLOCKED")
-                rememberBlockedContent(decision.blocked)
-                stopPlaybackForBlockedContent(decision.blocked)
+                rememberBlockedContent(decision.rating)
+                stopPlaybackForBlockedContent(decision.rating)
                 return false
             }
 
@@ -1195,8 +1190,8 @@ class MaleicacidLiveSession(
         onCaptionPlaybackClockChanged()
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
-                rememberBlockedContent(decision.blocked)
-                stopPlaybackForBlockedContent(decision.blocked)
+                rememberBlockedContent(decision.rating)
+                stopPlaybackForBlockedContent(decision.rating)
                 return
             }
 
@@ -1381,8 +1376,8 @@ class MaleicacidLiveSession(
         return true
     }
 
-    private fun stopPlaybackForBlockedContent(blocked: BlockedContent) {
-        notifyContentBlocked(blocked.rating)
+    private fun stopPlaybackForBlockedContent(rating: TvContentRating) {
+        notifyContentBlocked(rating)
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         tunerController.stopPlayback()
@@ -1411,11 +1406,10 @@ class MaleicacidLiveSession(
                 ratingSet
                     .ratingsForBlocking()
                     .firstNotNullOfOrNull { rating ->
-                        val unblockKey = ratingSet.unblockKeyFor(rating)
-                        if (!temporaryUnblocks.contains(unblockKey, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) &&
+                        if (!temporaryUnblocks.contains(rating, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) &&
                             manager.isRatingBlocked(rating)
                         ) {
-                            BlockedContent(rating, unblockKey)
+                            rating
                         } else {
                             null
                         }
@@ -1435,13 +1429,13 @@ class MaleicacidLiveSession(
     private fun notifyAllowedContent(unblockResponse: Boolean = false) {
         val changed = lastParentalAccessState != ParentalAccessState.ALLOWED
         lastParentalAccessState = ParentalAccessState.ALLOWED
-        lastBlockedContent = null
+        lastBlockedRating = null
         if (changed || unblockResponse) notifyContentAllowed()
     }
 
-    private fun rememberBlockedContent(blocked: BlockedContent) {
+    private fun rememberBlockedContent(rating: TvContentRating) {
         lastParentalAccessState = ParentalAccessState.BLOCKED
-        lastBlockedContent = blocked
+        lastBlockedRating = rating
     }
 
     private fun holdPreviousParentalAccessState(reason: String) {
@@ -1454,7 +1448,7 @@ class MaleicacidLiveSession(
             }
 
             ParentalAccessState.BLOCKED -> {
-                val blocked = lastBlockedContent
+                val blocked = lastBlockedRating
                 android.util.Log.w(
                     com.maleicacid.tvinput.common.LogTags.TIS,
                     "TvProvider rating query failure中のため、直前の遮断状態を維持します reason=$reason",
@@ -1481,7 +1475,8 @@ class MaleicacidLiveSession(
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun clearUnblocksIfCurrentProgramChanged(ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet) {
-        temporaryUnblocks.updateProgram(ratingSet.takeIf { it.hasCurrentRowSelection() }?.programIdentityKey())
+        val current = ratingSet.takeIf { it.hasCurrentRowSelection() }
+        temporaryUnblocks.updateProgram(current?.serviceKey, current?.eventId)
         ratingSet.endTimeMillis?.let {
             temporaryUnblocks.restrictEnd(it, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
         }
@@ -1524,8 +1519,8 @@ class MaleicacidLiveSession(
     private fun reevaluateParentalControls(unblockResponse: Boolean = false) {
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
-                rememberBlockedContent(decision.blocked)
-                stopPlaybackForBlockedContent(decision.blocked)
+                rememberBlockedContent(decision.rating)
+                stopPlaybackForBlockedContent(decision.rating)
             }
 
             ContentAccessDecision.Allow -> {
@@ -1732,10 +1727,10 @@ class MaleicacidLiveSession(
                     return
                 }
             }
-        val unblockKey = ratingSet.exactUnblockKeyFor(rating) ?: return
+        if (!ratingSet.acceptsTemporaryUnblock(rating)) return
         val endTimeMillis = ratingSet.endTimeMillis ?: return
         if (!temporaryUnblocks.grant(
-                unblockKey,
+                rating,
                 endTimeMillis,
                 System.currentTimeMillis(),
                 android.os.SystemClock.elapsedRealtime(),

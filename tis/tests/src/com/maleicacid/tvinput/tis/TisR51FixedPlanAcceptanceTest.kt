@@ -402,7 +402,7 @@ class TisR51FixedPlanAcceptanceTest {
                         resolver.eitAuthority(snapshot, key),
                     ) as CurrentProgramRatingResolver.ResolveResult.Ratings
                 check(result.ratingSet.source == CurrentProgramRatingResolver.Source.LATEST_EIT_CACHE && queries == 0)
-                check(result.ratingSet.eventId == event.eventId && result.ratingSet.programIdentityKey() != null)
+                check(result.ratingSet.eventId == event.eventId && result.ratingSet.serviceKey == key)
                 check(result.ratingSet.startTimeMillis == null && result.ratingSet.endTimeMillis == null)
                 check(
                     result.ratingSet.ratings.single() ==
@@ -411,7 +411,7 @@ class TisR51FixedPlanAcceptanceTest {
                             AribRatingMapper.BroadcastProfile.BS_CS,
                         ),
                 )
-                check(result.ratingSet.exactUnblockKeyFor(result.ratingSet.ratings.single()) == null)
+                check(!result.ratingSet.acceptsTemporaryUnblock(result.ratingSet.ratings.single()))
                 val unrated = present.copy(descriptors = AribEventDescriptors())
                 val noRating =
                     resolver.resolveDetailed(
@@ -1774,28 +1774,18 @@ class TisR51FixedPlanAcceptanceTest {
         check(!AribCaptionController.shouldDrawCaption(enabled = true, selectedTrackId = null, incomingTrackId = "subtitle:304:8"))
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
     @Test
-    fun unblockKeyIncludesCurrentProgramIdentityAndRating() {
-        val rating =
-            requireNotNull(
-                AribRatingMapper.parseFlattened(
-                    requireNotNull(
-                        AribRatingMapper.toTvContentRatingString(AribParentalRating("JPN", 12), AribRatingMapper.BroadcastProfile.BS_CS),
-                    ),
-                ),
-            )
-        val keyString =
-            CurrentProgramRatingResolver.unblockKey(
-                channelUriString = "content://android.media.tv/channel/1",
-                serviceKey = key,
-                eventId = 10,
-                ratingString = rating.flattenToString(),
-            )
-        check(keyString.contains("\"originalNetworkId\":4"))
-        check(keyString.contains("\"eventId\":10"))
-        check(keyString.contains("ISDB_15"))
+    fun temporaryUnblockMatchesFrameworkRatingByValue() {
+        val grants = TemporaryContentUnblocks()
+        val rating = TvContentRating.createRating("test.example", "test", "15", "D")
+        val equivalent = TvContentRating.createRating("test.example", "test", "15", "D")
+        val differentSystem = TvContentRating.createRating("test.example", "other", "15", "D")
+        val differentSubRating = TvContentRating.createRating("test.example", "test", "15", "V")
+        grants.updateProgram(key, 10)
+        check(rating !== equivalent && grants.grant(rating, 300, 100, 0))
+        check(grants.contains(equivalent, 101, 1))
+        check(!grants.contains(differentSystem, 101, 1))
+        check(!grants.contains(differentSubRating, 101, 1))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1822,26 +1812,24 @@ class TisR51FixedPlanAcceptanceTest {
             CurrentProgramRatingResolver.CurrentProgramRatingSet(
                 ratings = listOf(rating15),
                 source = CurrentProgramRatingResolver.Source.LATEST_EIT_CACHE,
-                channelUriString = "content://android.media.tv/channel/1",
                 serviceKey = key,
                 eventId = 10,
                 startTimeMillis = 1_700_000_000_000L,
                 endTimeMillis = 1_700_001_800_000L,
             )
-        check(current.exactUnblockKeyFor(rating15) != null)
-        check(current.exactUnblockKeyFor(rating18) == null)
+        check(current.acceptsTemporaryUnblock(rating15))
+        check(!current.acceptsTemporaryUnblock(rating18))
 
         val unratedFallback =
             CurrentProgramRatingResolver.CurrentProgramRatingSet(
                 ratings = listOf(TvContentRating.UNRATED),
                 source = CurrentProgramRatingResolver.Source.UNRATED_FALLBACK,
-                channelUriString = "content://android.media.tv/channel/1",
                 serviceKey = key,
                 eventId = null,
                 startTimeMillis = null,
                 endTimeMillis = null,
             )
-        check(unratedFallback.exactUnblockKeyFor(TvContentRating.UNRATED) == null)
+        check(!unratedFallback.acceptsTemporaryUnblock(TvContentRating.UNRATED))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1976,7 +1964,6 @@ class TisR51FixedPlanAcceptanceTest {
             CurrentProgramRatingResolver.CurrentProgramRatingSet(
                 ratings = listOf(rating15),
                 source = CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM,
-                channelUriString = "content://android.media.tv/channel/1",
                 serviceKey = key,
                 eventId = 10,
                 startTimeMillis = 1_700_000_000_000L,
@@ -2272,44 +2259,47 @@ class TisR51FixedPlanAcceptanceTest {
         check(programColumnsForTest(first) != programColumnsForTest(changedRating))
     }
 
-    @Test fun currentProgramChangeClearsTemporaryUnblockKeys() {
+    @Test fun currentProgramChangeClearsTemporaryUnblocks() {
         val grants = TemporaryContentUnblocks()
-        grants.updateProgram("program-a")
-        check(grants.grant("rating-key", 300, 100, 0))
-        grants.updateProgram("program-a")
-        check(grants.contains("rating-key", 101, 1))
-        grants.updateProgram("program-b")
-        check(!grants.contains("rating-key", 102, 2))
-        check(grants.grant("rating-key-b", 300, 102, 2))
-        grants.updateProgram(null)
-        check(!grants.contains("rating-key-b", 103, 3))
+        grants.updateProgram(key, 10)
+        check(grants.grant(TvContentRating.UNRATED, 300, 100, 0))
+        grants.updateProgram(key, 10)
+        check(grants.contains(TvContentRating.UNRATED, 101, 1))
+        grants.updateProgram(key, 11)
+        check(!grants.contains(TvContentRating.UNRATED, 102, 2))
+        check(grants.grant(TvContentRating.UNRATED, 300, 102, 2))
+        grants.updateProgram(ServiceKey(4, 0x4010, 102), 11)
+        check(!grants.contains(TvContentRating.UNRATED, 103, 3))
+        check(grants.grant(TvContentRating.UNRATED, 300, 103, 3))
+        grants.updateProgram(null, null)
+        check(!grants.contains(TvContentRating.UNRATED, 104, 4))
     }
 
     @Test fun reusedEventIdAndScheduleExtensionCannotExtendAnOldUnblock() {
         val grants = TemporaryContentUnblocks()
-        grants.updateProgram("same-stable-program")
-        check(grants.grant("rating-key", 300, 100, 1000))
-        grants.updateProgram("same-stable-program")
-        check(grants.grant("rating-key", 900, 101, 1001))
+        grants.updateProgram(key, 10)
+        check(grants.grant(TvContentRating.UNRATED, 300, 100, 1000))
+        grants.updateProgram(key, 10)
+        check(grants.grant(TvContentRating.UNRATED, 900, 101, 1001))
         check(grants.nextDelayMillis(299, 1199) == 1L)
-        check(!grants.contains("rating-key", 300, 1200))
-        grants.updateProgram("same-stable-program")
-        check(!grants.contains("rating-key", 600, 1500))
+        check(!grants.contains(TvContentRating.UNRATED, 300, 1200))
+        grants.updateProgram(key, 10)
+        check(!grants.contains(TvContentRating.UNRATED, 600, 1500))
     }
 
     @Test fun clockRollbackDoesNotRenewTemporaryUnblockAndInvalidExpiryIsRejected() {
         val grants = TemporaryContentUnblocks()
-        grants.updateProgram("program")
-        check(grants.grant("rating-key", 300, 100, 1000))
-        check(!grants.contains("rating-key", 50, 1200))
-        check(!grants.grant("past", 100, 100, 1000))
-        check(!grants.grant("overflow", Long.MAX_VALUE, 0, 1000))
+        grants.updateProgram(key, 10)
+        check(grants.grant(TvContentRating.UNRATED, 300, 100, 1000))
+        check(!grants.contains(TvContentRating.UNRATED, 50, 1200))
+        check(!grants.grant(TvContentRating.UNRATED, 100, 100, 1000))
+        check(!grants.grant(TvContentRating.UNRATED, Long.MAX_VALUE, 0, 1000))
         check(grants.nextDelayMillis(100, 1200) == null)
-        check(grants.grant("new-rating-key", 500, 100, 2000))
+        check(grants.grant(TvContentRating.UNRATED, 500, 100, 2000))
         grants.restrictEnd(200, 100, 2000)
         grants.restrictEnd(800, 101, 2001)
-        check(grants.contains("new-rating-key", 199, 2099))
-        check(!grants.contains("new-rating-key", 200, 2100))
+        check(grants.contains(TvContentRating.UNRATED, 199, 2099))
+        check(!grants.contains(TvContentRating.UNRATED, 200, 2100))
     }
 
     private fun aribService(

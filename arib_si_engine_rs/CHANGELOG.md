@@ -1,6 +1,7 @@
 # 2026-11-30 descriptor試験の未使用checksumを削除（#116）
 
 - descriptor JSONの試験で実際に検査する値を試験名に記載し、未使用の加算checksumを削除する。Program provider-dataの形式検証と更新後の再利用条件を設計に反映する。
+- descriptor試験は主要値とunknown descriptorのtag・hex prefixの検査を維持する。製品ビルドと実機・VMでの統合確認は未実施。
 
 # 2026-11-30 EPGの書込み抑止に関する設計参照を更新（#116）
 

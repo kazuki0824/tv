@@ -51,7 +51,6 @@ class CurrentProgramRatingResolver internal constructor(
     data class CurrentProgramRatingSet(
         val ratings: List<TvContentRating>,
         val source: Source,
-        val channelUriString: String,
         val serviceKey: ServiceKey?,
         val eventId: Int?,
         val startTimeMillis: Long?,
@@ -59,36 +58,10 @@ class CurrentProgramRatingResolver internal constructor(
     ) {
         fun ratingsForBlocking(): List<TvContentRating> = ratings.ifEmpty { listOf(AribRatingMapper.unrated()) }
 
-        fun unblockKeyFor(rating: TvContentRating): String =
-            unblockKey(
-                channelUriString = channelUriString,
-                serviceKey = serviceKey,
-                eventId = eventId,
-                ratingString = rating.flattenToString(),
-            )
-
-        fun programIdentityKey(): String? {
-            if (serviceKey == null || eventId == null) return null
-            return stableProgramKey(serviceKey, eventId)
-        }
-
         fun hasCurrentRowSelection(): Boolean = eventId != null && startTimeMillis != null && endTimeMillis != null
 
-        // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-
-        /**
-         * framework 提供 レーティングが現在 Program と一致し、現在 Program identity が完全な場合だけ
-         * unblock key を返す。event / start / end identity を持たない UNRATED 代替処理 は、
-         * 意図的に unblock 不可とする。
-         */
-        @Suppress("ReturnCount")
-        fun exactUnblockKeyFor(rating: TvContentRating): String? {
-            if (serviceKey == null || !hasCurrentRowSelection()) return null
-            val requested = rating.flattenToString()
-            val currentRatings = ratingsForBlocking().map { it.flattenToString() }.toSet()
-            if (requested !in currentRatings) return null
-            return unblockKeyFor(rating)
-        }
+        fun acceptsTemporaryUnblock(rating: TvContentRating): Boolean =
+            serviceKey != null && hasCurrentRowSelection() && rating in ratingsForBlocking()
     }
 
     sealed class EitAuthority {
@@ -177,23 +150,23 @@ class CurrentProgramRatingResolver internal constructor(
         eitAuthority: EitAuthority = EitAuthority.Unconfirmed,
     ): ResolveResult {
         if (eitAuthority == EitAuthority.AuthoritativeEmpty) {
-            return ResolveResult.Ratings(unresolvedRatingFallback(channelUri, serviceKey))
+            return ResolveResult.Ratings(unresolvedRatingFallback(serviceKey))
         }
         if (eitAuthority is EitAuthority.PresentObserved) {
             val event = eitAuthority.event?.takeIf { it.serviceKey == serviceKey }
             return ResolveResult.Ratings(
-                event?.let { ratingFromEvent(channelUri, it, ratingProfile) }
-                    ?: unresolvedRatingFallback(channelUri, serviceKey),
+                event?.let { ratingFromEvent(it, ratingProfile) }
+                    ?: unresolvedRatingFallback(serviceKey),
             )
         }
-        val latestEit = fromLatestEit(channelUri, serviceKey, latestEvents, ratingProfile, nowMillis)
+        val latestEit = fromLatestEit(serviceKey, latestEvents, ratingProfile, nowMillis)
         if (latestEit != null) {
             return ResolveResult.Ratings(latestEit)
         }
         return when (val tvProvider = fromTvProvider(channelUri, serviceKey, nowMillis)) {
             is TvProviderLookupResult.Success -> {
                 val selection = selectCurrentRating(tvProvider.ratingSet, latestEit)
-                ResolveResult.Ratings(selection ?: unresolvedRatingFallback(channelUri, serviceKey))
+                ResolveResult.Ratings(selection ?: unresolvedRatingFallback(serviceKey))
             }
 
             is TvProviderLookupResult.QueryFailed -> {
@@ -206,14 +179,10 @@ class CurrentProgramRatingResolver internal constructor(
         }
     }
 
-    private fun unresolvedRatingFallback(
-        channelUri: Uri?,
-        serviceKey: ServiceKey?,
-    ): CurrentProgramRatingSet =
+    private fun unresolvedRatingFallback(serviceKey: ServiceKey?): CurrentProgramRatingSet =
         CurrentProgramRatingSet(
             ratings = listOf(AribRatingMapper.unrated()),
             source = Source.UNRATED_FALLBACK,
-            channelUriString = channelUri?.toString().orEmpty(),
             serviceKey = serviceKey,
             eventId = null,
             startTimeMillis = null,
@@ -264,7 +233,6 @@ class CurrentProgramRatingResolver internal constructor(
             CurrentProgramRatingSet(
                 ratings = AribRatingMapper.parseFlattenedList(selected.flattenedRatings),
                 source = Source.TV_PROVIDER_CURRENT_PROGRAM,
-                channelUriString = channelUri.toString(),
                 serviceKey = serviceKey,
                 eventId = selected.eventId,
                 startTimeMillis = selected.start,
@@ -310,7 +278,6 @@ class CurrentProgramRatingResolver internal constructor(
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("MaxLineLength", "ReturnCount")
     private fun fromLatestEit(
-        channelUri: Uri?,
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
@@ -330,13 +297,12 @@ class CurrentProgramRatingResolver internal constructor(
                         .thenBy { it.second }
                         .thenByDescending { it.first.eventId },
                 ).firstOrNull() ?: return null
-        return ratingFromEvent(channelUri, selected.first, ratingProfile)
+        return ratingFromEvent(selected.first, ratingProfile)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun ratingFromEvent(
-        channelUri: Uri?,
         event: AribEvent,
         ratingProfile: AribRatingMapper.BroadcastProfile,
     ): CurrentProgramRatingSet {
@@ -349,7 +315,6 @@ class CurrentProgramRatingResolver internal constructor(
         return CurrentProgramRatingSet(
             ratings = event.descriptors.parentalRatings.mapNotNull { AribRatingMapper.toTvContentRating(it, ratingProfile) },
             source = Source.LATEST_EIT_CACHE,
-            channelUriString = channelUri?.toString().orEmpty(),
             serviceKey = event.serviceKey,
             eventId = event.eventId,
             startTimeMillis = event.startTimeMillis.takeIf { end != null },
@@ -373,22 +338,5 @@ class CurrentProgramRatingResolver internal constructor(
             provider: CurrentProgramRatingSet?,
             latestEit: CurrentProgramRatingSet?,
         ): CurrentProgramRatingSet? = latestEit ?: provider
-
-        fun stableProgramKey(
-            serviceKey: ServiceKey,
-            eventId: Int,
-        ): String = ProviderDataBridge.buildProgramKey(serviceKey, eventId)
-
-        fun unblockKey(
-            channelUriString: String,
-            serviceKey: ServiceKey?,
-            eventId: Int?,
-            ratingString: String,
-        ): String =
-            listOf(
-                channelUriString,
-                serviceKey?.let { stableProgramKey(it, eventId ?: -1) }.orEmpty(),
-                ratingString,
-            ).joinToString("|")
     }
 }
