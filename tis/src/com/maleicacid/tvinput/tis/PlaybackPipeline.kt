@@ -2957,6 +2957,10 @@ class PlaybackPipeline(
             if (audioDecoder !== this) return false
             val facts = stream.codecFacts
             val configured = configuredAacAsc.takeIf { facts.audioConfigHex == null }
+            if (observed.hasProgramConfig && observed.elementOrder == null) {
+                verifiedAacInputFormat = null
+                return false
+            }
             if (!observed.hasProgramConfig) {
                 discardIncompatibleVerifiedAacFormat(observed)
                 if (configured == null) return false
@@ -2969,7 +2973,7 @@ class PlaybackPipeline(
                     return false
                 }
             if (!current()) return false
-            if (observed.hasProgramConfig) verifiedAacInputFormat = format.takeIf { observed.elementOrder != null }
+            if (observed.hasProgramConfig) verifiedAacInputFormat = format
             return when {
                 configured == null -> false
                 format == null -> restartWithInferredAacFormat(frame, observed, current, configured)
