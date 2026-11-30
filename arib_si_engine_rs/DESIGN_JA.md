@@ -484,6 +484,8 @@ PMT ESのAVC video descriptor、MPEG-4 audio descriptor、MPEG-4 audio extension
 
 #### AAC構文とASCの要素配置
 
+ADTSの固定構成は、先頭PCEが添えられていてもヘッダをASCの根拠とする。STD-B32第2部5.2.3(3)(b)の構成5・6にはダウンミックス係数のPCEを送出できる。構成0ではMPEG-2・MPEG-4 AAC LCに同じ音声要素走査を使い、完全なフレームでPCEとの矛盾が判明した場合やPCEの高さ拡張のCRCが不正な場合は構成に採用しない。再生中の構成更新と補助判定の復旧では、完全なフレームでPCEを照合できた場合だけ採用する。 PMTなど外部から供給されたASCの構成0にも同じ高さ拡張のCRC検証を適用する。二重音声判定とPCE欠落時の配置合成には引き続きARIBのMPEG-2 AAC送出条件を適用する。
+
 主・副に対応する前方2 SCEは、AACの周波数indexと送出順の第1・第2 SCEタグを `AacFrontPairDto` として返す。設定済みASCでは検証済みPCE、受信ADTSでは二重音声が確定した完全フレームから取得する。PCEがある場合はFDKの高さ拡張を確認し、全要素が通常の高さにある配置で前方2 SCEを認定する。
 
 外部AAC LC ASCの配置確認では、PCE後にSBR無効を明示するsync extension、またはそれにPS無効のsync extensionが続く場合も、ゼロ埋めを確認して同じ配置として扱う。未知・不完全・有効化された拡張では配置を確定しない。[ISO/IEC 14496-3:2009/Amd.1 表1.15](https://cdn.standards.iteh.ai/samples/53944/df43eb467f3f4c9e935c26babad9de3d/ISO-IEC-14496-3-2009-Amd-1-2009.pdf)

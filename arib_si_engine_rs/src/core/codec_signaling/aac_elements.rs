@@ -1,4 +1,4 @@
-//! MPEG-2 AAC LCの構文要素を終端まで読む。伝送CRCの照合や係数・PCMの展開は行わない。
+//! AAC LCの構文要素を終端まで読む。ADTS伝送CRCの照合や係数・PCMの展開は行わない。
 use super::{aac_tables::*, parse_program_config, AdtsConfigurationDto, AudioConfigBits};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub(super) struct ParsedAacFrame {
     pub(super) presentation: AacPresentation,
     pub(super) first_elements: [(u8, u8); 2],
     pub(super) has_program_config: bool,
+    pub(super) program_config_matches: bool,
+    pub(super) supported_arib_layout: bool,
 }
 
 // ARIB STD-B32 第2部5.2.3(2) と MPEG-2 AAC の既定の音声要素順。
@@ -81,10 +83,20 @@ pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
 }
 
 pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Option<ParsedAacFrame> {
+    if header.configuration.mpeg_id != 1 {
+        return None;
+    }
+    parse_lc_frame_with_header(frame, header)
+        .filter(|parsed| parsed.supported_arib_layout && parsed.program_config_matches)
+}
+
+pub(super) fn parse_lc_frame_with_header(
+    frame: &[u8],
+    header: &AdtsHeader,
+) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
-    if header.configuration.mpeg_id != 1
-        || header.configuration.profile != 1
+    if header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
         || !(3..=8).contains(&frequency)
         || header.length != frame.len()
@@ -177,27 +189,23 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
     if bits.offset != bits.bytes.len() * 8
         || channels == 0
         || fixed_order.is_some_and(|order| audio_elements != order.len())
-        || pce.as_ref().is_some_and(|config| {
-            config.element_tags != tags
-                || usize::from(config.channel_count) != channels
-                || (configuration == 0 && config.arib_element_order != Some(first_elements))
-        })
     {
         return None;
     }
     let sce = tags[0].count_ones();
-    if configuration == 0 {
-        // ARIB STD-B32 第2部5.2.3(2) の送出順。
-        match (
-            first_elements[0].0,
-            sce,
-            tags[1].count_ones(),
-            tags[3].count_ones(),
-        ) {
-            (0, 2, 0, 0) | (1, 1, 1, 0) | (1, 0, 2, 0) => {}
-            _ => return None,
-        }
-    }
+    // ARIB STD-B32 第2部5.2.3(2) の送出順。
+    let supported_arib_layout = configuration != 0
+        || (matches!(
+            (
+                first_elements[0].0,
+                sce,
+                tags[1].count_ones(),
+                tags[3].count_ones()
+            ),
+            (0, 2, 0, 0) | (1, 1, 1, 0) | (1, 0, 2, 0)
+        ) && pce
+            .as_ref()
+            .map_or(true, |config| config.arib_element_order.is_some()));
     Some(ParsedAacFrame {
         presentation: if configuration == 0
             && sce == 2
@@ -210,6 +218,15 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
         },
         first_elements,
         has_program_config: pce.is_some(),
+        program_config_matches: pce.as_ref().map_or(true, |config| {
+            config.element_tags == tags
+                && usize::from(config.channel_count) == channels
+                && config
+                    .arib_element_order
+                    .map_or(true, |order| order == first_elements)
+                && config.element_heights.is_some()
+        }),
+        supported_arib_layout,
     })
 }
 
@@ -478,21 +495,26 @@ mod tests {
         both_front[8..11].copy_from_slice(&[0x99, 0, 0]);
 
         for (frame, order, asc) in [
-            (surround.as_slice(), Some(0x1000), "118004c40400200000"),
-            (ordered.as_slice(), Some(0x1011), "118004c40400211000"),
-            (reversed.as_slice(), None, "118004c40400211000"),
-            (both_front.as_slice(), None, "118004c80000211000"),
+            (
+                surround.as_slice(),
+                Some(0x1000),
+                Some("118004c40400200000"),
+            ),
+            (ordered.as_slice(), Some(0x1011), Some("118004c40400211000")),
+            (reversed.as_slice(), None, None),
+            (both_front.as_slice(), None, Some("118004c80000211000")),
         ] {
             let fact = frame_presentation_dto(frame);
             assert_eq!(fact.dual_mono, order.map(|_| false));
             assert_eq!(fact.element_order, order);
             assert!(fact.has_program_config);
-            let AacConfigurationProbe::Ready { configuration } =
-                probe_adts_configuration(frame, None, false)
-            else {
-                panic!("通常の構成取得は帯域内PCEを使用する");
-            };
-            assert_eq!(configuration.audio_specific_config_hex, asc);
+            match (probe_adts_configuration(frame, None, false), asc) {
+                (AacConfigurationProbe::Ready { configuration }, Some(asc)) => {
+                    assert_eq!(configuration.audio_specific_config_hex, asc);
+                }
+                (AacConfigurationProbe::Pending, None) => {}
+                _ => panic!("帯域内PCEの構成照合結果が異なります"),
+            }
         }
     }
 
