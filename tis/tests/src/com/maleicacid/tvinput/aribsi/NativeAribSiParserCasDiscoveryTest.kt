@@ -151,8 +151,9 @@ class NativeAribSiParserCasDiscoveryTest {
                 Int::class.javaPrimitiveType, // 周波数index
                 Int::class.javaPrimitiveType, // チャンネル構成
                 Int::class.javaPrimitiveType, // 要素順
+                Boolean::class.javaPrimitiveType, // 完全な先頭PCE付きフレームだけを対象にする
             ).apply { isAccessible = true }
-            .invoke(null, adts, null, false, -1, -1, -1, -1, -1)
+            .invoke(null, adts, null, false, -1, -1, -1, -1, -1, false)
 
     @Test
     fun providerJniInputFailureIsNotAnEmptyDomainValue() {
