@@ -484,12 +484,24 @@ mod tests {
             crate::codec_signaling::configured_front_pair(&asc),
             crate::codec_signaling::frame_presentation_dto(dual).front_pair
         );
-        let mut reversed = asc.clone();
-        // 入力のタグ順に対応しないPCEを識別する。
-        reversed[6] ^= 0x80;
-        assert_ne!(
-            crate::codec_signaling::configured_front_pair(&asc),
-            crate::codec_signaling::configured_front_pair(&reversed)
+        // 同じタグ集合を逆順で指定した有効なPCEも異なる前方配置として返す。
+        let reversed = [0x11, 0x80, 0x04, 0xc8, 0, 0, 0x02, 0, 0];
+        assert_eq!(
+            crate::codec_signaling::configured_front_pair(&reversed),
+            Some(crate::codec_probe_dto::AacFrontPairDto {
+                frequency_index: 3,
+                first_sce_tag: 1,
+                second_sce_tag: 0,
+            })
+        );
+        let different_frequency = [0x12, 0, 0x05, 0x08, 0, 0, 0, 0x10, 0];
+        assert_eq!(
+            crate::codec_signaling::configured_front_pair(&different_frequency),
+            Some(crate::codec_probe_dto::AacFrontPairDto {
+                frequency_index: 4,
+                first_sce_tag: 0,
+                second_sce_tag: 1,
+            })
         );
         assert!(matches!(
             probe_adts_configuration(dual, Some(&asc), false),

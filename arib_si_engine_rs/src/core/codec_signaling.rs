@@ -1,3 +1,4 @@
+use crate::codec_probe_dto::{AacFramePresentationDto, AacFrontPairDto, AacProbeStatusDto};
 use serde::Serialize;
 
 /// PMT ES記述子から取得した放送事実。復号器の対応可否は含まない。
@@ -611,9 +612,12 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig> {
     Some(config)
 }
 
-pub fn configured_front_pair(asc: &[u8]) -> Option<i32> {
+pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
     let config = lc_asc_program_config(asc)?;
-    Some(front_pair_key(config.frequency_index, config.front_pair?))
+    Some(AacFrontPairDto::new(
+        config.frequency_index,
+        config.front_pair?,
+    ))
 }
 
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
@@ -688,10 +692,6 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     }
 }
 
-fn front_pair_key(frequency: u8, tags: [u8; 2]) -> i32 {
-    ((0x900 | (i32::from(frequency) << 4)) << 8) | (i32::from(tags[0]) << 4) | i32::from(tags[1])
-}
-
 /// 構文確認済みの固定モノラルまたは固定ステレオの判定を維持できるか照合する。
 pub fn matches_confirmed_fixed_adts(
     prefix: [u8; 8],
@@ -719,8 +719,7 @@ fn is_fixed_mono_or_stereo(configuration: u16) -> bool {
     matches!(adts_channel_configuration(configuration), 1 | 2)
 }
 
-pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFramePresentationDto {
-    use crate::codec_probe_dto::{AacFramePresentationDto, AacProbeStatusDto};
+pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     if frame.len() < 7 {
         return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending, None);
     }
@@ -745,7 +744,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> crate::codec_probe_dto::AacFrameP
                 let dual_mono = parsed.presentation == AacPresentation::DualMono;
                 let front_pair = dual_mono.then(|| {
                     let tags = parsed.first_elements.map(|(_, tag)| tag);
-                    front_pair_key((frame[2] >> 2) & 15, tags)
+                    AacFrontPairDto::new((frame[2] >> 2) & 15, tags)
                 });
                 // 構成0の2要素を、型とタグを各4ビットで並べた比較値にする。
                 let element_order = (adts_channel_configuration(configuration) == 0).then(|| {
@@ -916,7 +915,11 @@ mod tests {
         assert!(same_aac_decoder_configuration(DUAL_MONO_ASC, no_comment));
         assert_eq!(
             configured_front_pair(DUAL_MONO_ASC),
-            Some(front_pair_key(3, [0, 1]))
+            Some(AacFrontPairDto {
+                frequency_index: 3,
+                first_sce_tag: 0,
+                second_sce_tag: 1,
+            })
         );
     }
 

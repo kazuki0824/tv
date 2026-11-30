@@ -240,6 +240,25 @@ fn build_aac_adts_configuration<'local>(
     result
 }
 
+pub(super) fn aac_front_pair_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    value: Option<AacFrontPairDto>,
+) -> Result<JObject<'local>, SiJniFailure> {
+    match value {
+        Some(pair) => new_generated(
+            env,
+            "AacFrontPairDto",
+            "(III)V",
+            &[
+                JValue::Int(pair.frequency_index),
+                JValue::Int(pair.first_sce_tag),
+                JValue::Int(pair.second_sce_tag),
+            ],
+        ),
+        None => Ok(JObject::null()),
+    }
+}
+
 pub(super) fn aac_frame_to_java<'local>(
     env: &mut JNIEnv<'local>,
     value: &AacFramePresentationDto,
@@ -252,12 +271,12 @@ pub(super) fn aac_frame_to_java<'local>(
     let reason = optional_string_object(env, value.reason.as_deref())?;
     let configuration = boxed_int(env, value.configuration)?;
     let fact = boxed_bool(env, value.dual_mono)?;
-    let pair = boxed_int(env, value.front_pair)?;
+    let pair = aac_front_pair_to_java(env, value.front_pair)?;
     let element_order = boxed_int(env, value.element_order)?;
     let result = new_generated(
         env,
         "AacFramePresentationDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Integer;ZZ)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZ)V",
         &[
             JValue::Object(&status),
             JValue::Object(&reason),
