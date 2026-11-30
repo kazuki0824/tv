@@ -295,7 +295,7 @@ index 235129f..5854ecb 100644
 +    EXPECT_EQ(1, source.releases);
 +}
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..88c480d 100644
+index c770d0c..33390c9 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -20,6 +20,8 @@
@@ -353,7 +353,7 @@ index c770d0c..88c480d 100644
          int32_t tmpOutBufferSamples = mStreamInfo->frameSize * mStreamInfo->numChannels;
          if (tmpOutBufferSamples > mOutputDelayCompensated) {
              tmpOutBufferSamples = mOutputDelayCompensated;
-@@ -1089,20 +1097,70 @@ void C2SoftAacDec::drainDecoder() {
+@@ -1089,20 +1097,72 @@ void C2SoftAacDec::drainDecoder() {
  #define CHANNEL_OUT_LFE 0x20
  #define CHANNEL_OUT_BL  0x40
  #define CHANNEL_OUT_BR  0x80
@@ -378,8 +378,10 @@ index c770d0c..88c480d 100644
 +            {CHANNEL_OUT_FC}, {CHANNEL_OUT_FL, CHANNEL_OUT_FR},
 +            {CHANNEL_OUT_FC, CHANNEL_OUT_FL, CHANNEL_OUT_FR},
 +        };
-+        constexpr uint32_t backPositions[2][2] = {
++        // FDKの後方3chは左右のペアに後方中央のSCEが続く。
++        constexpr uint32_t backPositions[3][3] = {
 +            {CHANNEL_OUT_BC}, {CHANNEL_OUT_BL, CHANNEL_OUT_BR},
++            {CHANNEL_OUT_BL, CHANNEL_OUT_BR, CHANNEL_OUT_BC},
 +        };
 +        constexpr uint32_t sidePositions[] = {CHANNEL_OUT_SL, CHANNEL_OUT_SR};
 +        std::array<uint32_t, 4> positions{};
@@ -392,7 +394,7 @@ index c770d0c..88c480d 100644
 +                    if (fronts <= 3 && index < fronts) position = frontPositions[fronts - 1][index];
 +                    break;
 +                case ACT_BACK:
-+                    if (backs <= 2 && index < backs) position = backPositions[backs - 1][index];
++                    if (backs <= 3 && index < backs) position = backPositions[backs - 1][index];
 +                    break;
 +                case ACT_SIDE:
 +                    if (sides == 2 && index < sides) position = sidePositions[index];

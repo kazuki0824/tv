@@ -1398,16 +1398,21 @@ class PlaybackPipeline(
     private fun CaptionInput?.isCurrentSource(stream: AribElementaryStream): Boolean =
         this != null && isCurrent && stream.sameCaptionSource(this.stream)
 
-    internal fun refreshAudioChannelConfiguration(
-        generation: Long,
-        configuration: String?,
-    ): Boolean =
+    internal fun refreshAudioChannelConfiguration(selection: TunerController.AvStreamSelection): Boolean =
         runOnPlaybackExecutorBlocking {
-            if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking true
-            val decoder = audioDecoder ?: return@runOnPlaybackExecutorBlocking true
-            if (!decoder.canKeepChannelConfiguration(configuration)) return@runOnPlaybackExecutorBlocking false
-            decoder.channelConfiguration = configuration
-            activeSelection = activeSelection?.copy(audioChannelConfiguration = configuration)
+            if (released.get()) return@runOnPlaybackExecutorBlocking true
+            val current = activeSelection ?: return@runOnPlaybackExecutorBlocking true
+            // EITは出力世代ではなくサービスとESに属する。経路再生成後も同じ選択の現ownerへ反映する。
+            if (current.serviceKey != selection.serviceKey ||
+                current.audio?.elementaryPid != selection.audio?.elementaryPid
+            ) {
+                return@runOnPlaybackExecutorBlocking false
+            }
+            val configuration = selection.audioChannelConfiguration
+            val decoder = audioDecoder
+            if (decoder?.canKeepChannelConfiguration(configuration) == false) return@runOnPlaybackExecutorBlocking false
+            decoder?.channelConfiguration = configuration
+            activeSelection = current.copy(audioChannelConfiguration = configuration)
             true
         }
 
