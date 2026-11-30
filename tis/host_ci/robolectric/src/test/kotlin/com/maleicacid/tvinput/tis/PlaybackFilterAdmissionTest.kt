@@ -2207,6 +2207,7 @@ class PlaybackFilterAdmissionTest {
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
+        verifyUnsignaledAacProgramChangeRequiresMatchingElements()
         verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
 
@@ -2370,6 +2371,38 @@ class PlaybackFilterAdmissionTest {
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
             assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+        }
+    }
+
+    private fun verifyUnsignaledAacProgramChangeRequiresMatchingElements() {
+        val ordinary = aacBytes("fff94c00033ffca0988080040000206400019000000c800070")
+        val conflicting = aacBytes("fff94c00039ffca0988080040003ac1043226400019000000c800070")
+        val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
+        val steady = aacBytes("fff94c00025ffc206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(ordinary)
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            for (frame in listOf(ordinary, conflicting)) {
+                fixture.feedAac(frame)
+                repeat(3) { fixture.feedAac(steady) }
+                assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertEquals(0, Shadow.extract<NativeFilter>(filter).closes)
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+                assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            }
+            fixture.feedAac(raised)
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            repeat(3) { fixture.feedAac(steady) }
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
         }
     }
 
