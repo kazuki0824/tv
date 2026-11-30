@@ -885,7 +885,7 @@ class PlaybackPipeline(
             if (applied != true || switchGeneration != playbackGeneration) {
                 return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
             }
-            activeSelection = selection
+            activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
             onAudioPresentationChanged(playbackGeneration)
             return AudioSwitchResult(true, listOf("AUDIO_PID_UNCHANGED"))
         }
