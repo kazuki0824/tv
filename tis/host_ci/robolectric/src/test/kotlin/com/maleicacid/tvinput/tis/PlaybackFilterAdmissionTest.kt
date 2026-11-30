@@ -2550,9 +2550,11 @@ class PlaybackFilterAdmissionTest {
     private fun Fixture.applyAacPcmFormat(
         rate: Int,
         acceptDualMono: Boolean? = null,
+        channels: Int = 2,
+        channelMask: Int = AudioFormat.CHANNEL_OUT_STEREO,
     ) {
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, rate, 2)
-        format.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, rate, channels)
+        format.setInteger(MediaFormat.KEY_CHANNEL_MASK, channelMask)
         executor.callControl(5_000L) {
             val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
@@ -2644,13 +2646,15 @@ class PlaybackFilterAdmissionTest {
         codec: MediaCodec,
         generation: Long,
         inputSize: Int,
+        pcmFrameSize: Int = 4,
     ) {
         val nativeCodec = Shadow.extract<NativeCodec>(codec)
         assertEquals(inputSize, nativeCodec.lastInputSize)
         val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
-        Shadow.extract<NativeLinearBlock>(block).data = ByteArray(16)
+        val pcmSize = pcmFrameSize * 4
+        Shadow.extract<NativeLinearBlock>(block).data = ByteArray(pcmSize)
         nativeCodec.outputBlock = block
-        postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 16, 0L, 0) })
+        postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, pcmSize, 0L, 0) })
         val outputDelivered = CountDownLatch(1)
         ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { outputDelivered.countDown() }
         assertTrue(outputDelivered.await(5, TimeUnit.SECONDS))
@@ -3264,15 +3268,19 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
-    fun multichannelAacWithStereoPcmPublishesOnlyPhysicalTrack() {
+    fun multichannelAacPublishesOnlyPhysicalTrack() {
         registerAacDecoder()
         verifyAacStartupWithPhysicalTrack(
             withoutPce = aacBytes("fff84c000280043910206400019000000c800070"),
             asc = aacBytes("118004c40400200000"),
+            channels = 3,
+            channelMask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER,
         )
         verifyAacStartupWithPhysicalTrack(
             withoutPce = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0"),
             asc = aacBytes("118004c40400211000"),
+            channels = 4,
+            channelMask = AudioFormat.CHANNEL_OUT_QUAD,
         )
     }
 
@@ -3304,6 +3312,8 @@ class PlaybackFilterAdmissionTest {
         withoutPce: ByteArray,
         asc: ByteArray,
         failFrontPair: Boolean = false,
+        channels: Int = 2,
+        channelMask: Int = AudioFormat.CHANNEL_OUT_STEREO,
     ) {
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
@@ -3329,8 +3339,8 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             assertTrue(first.block === nativeCodec.lastInputBlock)
 
-            fixture.applyAacPcmFormat(48_000)
-            verifyAacDecodedOutput(fixture, codec, start.generation, withoutPce.size)
+            fixture.applyAacPcmFormat(48_000, channels = channels, channelMask = channelMask)
+            verifyAacDecodedOutput(fixture, codec, start.generation, withoutPce.size, pcmFrameSize = channels * 2)
             drainRouteAudioNotifications(session)
             assertFalse(fixture.selectAudio(session, sub))
             assertTrue(fixture.selectAudio(session, physical))
@@ -3339,7 +3349,20 @@ class PlaybackFilterAdmissionTest {
             assertEquals("選択:$physical", notifications.last())
             assertTrue(notifications.filter { it.startsWith("選択:") }.all { it == "選択:null" || it == "選択:$physical" })
             val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(channels, track.channelCount)
+            assertEquals(channelMask, track.format.channelMask)
             assertTrue(Shadow.extract<DualMonoAudioTrack>(track).modes.isEmpty())
+            if (failFrontPair) {
+                fixture.feedAac(withoutPce)
+                drainRouteAudioNotifications(session)
+                assertTrue(fixture.selectAudio(session, sub))
+                drainRouteAudioNotifications(session)
+                assertEquals("選択:$sub", notifications.last())
+                assertEquals(AudioTrack.DUAL_MONO_MODE_RR, Shadow.extract<DualMonoAudioTrack>(track).modes.last())
+                assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            }
             fixture.pipeline.stop()
             assertEquals(1, first.releases)
             assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(first.block)).recycles)

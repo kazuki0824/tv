@@ -294,3 +294,73 @@ index 235129f..5854ecb 100644
 +    }
 +    EXPECT_EQ(1, source.releases);
 +}
+diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
+index c770d0c..49839e1 100644
+--- a/media/codec2/components/aac/C2SoftAacDec.cpp
++++ b/media/codec2/components/aac/C2SoftAacDec.cpp
+@@ -260,2 +260,3 @@ public:
+     u_int32_t getMaxChannelCount() const { return mMaxChannelCount->value; }
++    uint32_t getChannelMask() const { return mChannelMask->value; }
+     int32_t getDrcOutputLoudness() const { return (mDrcOutputLoudness->value <= 0 ? -mDrcOutputLoudness->value * 4. + 0.5 : -1); }
+@@ -840,2 +841,3 @@ void C2SoftAacDec::process(
+              */
++            const uint32_t channelMask = outputChannelMask();
+             if (!mStreamInfo->sampleRate || !mStreamInfo->numChannels) {
+@@ -847,3 +849,4 @@ void C2SoftAacDec::process(
+             } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
+-                       (mStreamInfo->numChannels != prevNumChannels)) {
++                       (mStreamInfo->numChannels != prevNumChannels) ||
++                       (channelMask != mIntf->getChannelMask())) {
+                 ALOGI("Reconfiguring decoder: %d->%d Hz, %d->%d channels",
+@@ -854,4 +857,3 @@ void C2SoftAacDec::process(
+                 C2StreamChannelCountInfo::output channelCountInfo(0u, mStreamInfo->numChannels);
+-                C2StreamChannelMaskInfo::output channelMaskInfo(0u,
+-                        maskFromCount(mStreamInfo->numChannels));
++                C2StreamChannelMaskInfo::output channelMaskInfo(0u, channelMask);
+                 std::vector<std::unique_ptr<C2SettingResult>> failures;
+@@ -1091,2 +1093,3 @@ void C2SoftAacDec::drainDecoder() {
+ #define CHANNEL_OUT_BR  0x80
++#define CHANNEL_OUT_BC  0x400
+ #define CHANNEL_OUT_SL  0x800
+@@ -1095,4 +1098,11 @@ void C2SoftAacDec::drainDecoder() {
+-uint32_t C2SoftAacDec::maskFromCount(uint32_t channelCount) {
++uint32_t C2SoftAacDec::outputChannelMask() const {
+     // KEY_CHANNEL_MASK expects masks formatted according to Java android.media.AudioFormat
+     // where the two left-most bits are 0 for output channel mask
++    const int channelCount = mStreamInfo->numChannels;
++    const auto* types = mStreamInfo->pChannelType;
++    // 3/4chはチャンネル数だけでは配置が決まらない。FDKのWAV順の出力位置を使う。
++    if ((channelCount == 3 || channelCount == 4) &&
++            (types == nullptr || types[0] != ACT_FRONT || types[1] != ACT_FRONT)) {
++        return 0;
++    }
+     switch (channelCount) {
+@@ -1102,5 +1112,15 @@ uint32_t C2SoftAacDec::maskFromCount(uint32_t channelCount) {
+             return (CHANNEL_OUT_FL | CHANNEL_OUT_FR);
+-        case 4: // 4.0 = stereo with backs
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR);
++        case 3:
++            if (types[2] == ACT_BACK) return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_BC;
++            if (types[2] == ACT_FRONT) return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_FC;
++            return 0;
++        case 4:
++            if (types[3] != ACT_BACK) return 0;
++            if (types[2] == ACT_BACK) {
++                return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_BL | CHANNEL_OUT_BR;
++            }
++            if (types[2] == ACT_FRONT) {
++                return CHANNEL_OUT_FL | CHANNEL_OUT_FR | CHANNEL_OUT_FC | CHANNEL_OUT_BC;
++            }
++            return 0;
+         case 5: // 5.0
+diff --git a/media/codec2/components/aac/C2SoftAacDec.h b/media/codec2/components/aac/C2SoftAacDec.h
+index f85d45f..a679adb 100644
+--- a/media/codec2/components/aac/C2SoftAacDec.h
++++ b/media/codec2/components/aac/C2SoftAacDec.h
+@@ -104,4 +104,4 @@ private:
+     int32_t outputDelayRingBufferSpaceLeft();
+-    uint32_t maskFromCount(uint32_t channelCount);
++    uint32_t outputChannelMask() const;
+
+     C2_DO_NOT_COPY(C2SoftAacDec);
