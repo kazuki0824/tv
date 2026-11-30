@@ -371,7 +371,7 @@ class TisR51FixedPlanAcceptanceTest {
                     addRow(
                         arrayOf(
                             7L,
-                            99,
+                            record.eventId,
                             event.startTimeMillis,
                             event.startTimeMillis + event.durationMillis,
                             TvContentRating.UNRATED.flattenToString(),
