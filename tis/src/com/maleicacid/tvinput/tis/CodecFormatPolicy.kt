@@ -106,7 +106,7 @@ internal object CodecFormatPolicy {
                     previous.codecFacts.avc == next?.codecFacts?.avc
             )
 
-    // 構成の照合は、Codecの設定と出力PCMに使う入力値を直接比較する。
+    // Codecへ渡す実際の設定を比較する。出力PCMは設定済みのデコーダで照合する。
     @Suppress("MagicNumber", "ReturnCount")
     fun sameAudioConfiguration(
         previous: TunerController.AvStreamSelection,
@@ -114,12 +114,7 @@ internal object CodecFormatPolicy {
     ): Boolean {
         val first = previous.audio
         val second = next.audio
-        if (first?.streamType != second?.streamType ||
-            PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(previous.audioChannelConfiguration) !=
-            PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(next.audioChannelConfiguration)
-        ) {
-            return false
-        }
+        if (first?.streamType != second?.streamType) return false
         if (first?.streamType != 0x0f || second == null) return true
         val firstProfile = aacProfile(first.codecFacts.audioConfigHeader?.audioObjectType, first.codec)
         val secondProfile = aacProfile(second.codecFacts.audioConfigHeader?.audioObjectType, second.codec)

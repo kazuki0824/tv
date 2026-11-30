@@ -759,7 +759,9 @@ class MaleicacidLiveSession(
         val stateBeforeAttempt = playbackState
         val requiresCas = servicePolicy.requiresCas
         val protectedLinkage = requiresCas && casLinkageReady
-        if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, selection, requiresCas, protectedLinkage)) {
+        if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, selection, requiresCas, protectedLinkage) &&
+            keepPlaybackAudioChannelConfiguration(stateBeforeAttempt, selection)
+        ) {
             PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
@@ -801,6 +803,19 @@ class MaleicacidLiveSession(
         val started = next is PlaybackStartState.Started
         if (started && audioOnly) notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_AUDIO_ONLY)
         return started
+    }
+
+    private fun keepPlaybackAudioChannelConfiguration(
+        state: PlaybackStartState,
+        selection: TunerController.AvStreamSelection,
+    ): Boolean {
+        val previous = PlaybackStartTransitions.request(state)?.selection
+        return previous?.audioChannelConfiguration == selection.audioChannelConfiguration ||
+            (state !is PlaybackStartState.Started && state !is PlaybackStartState.WaitingFirstOutput) ||
+            tunerController.refreshAudioChannelConfiguration(
+                checkNotNull(PlaybackStartTransitions.pipelineGeneration(state)),
+                selection.audioChannelConfiguration,
+            )
     }
 
     private fun hasPlaybackInput(
