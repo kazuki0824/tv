@@ -2204,7 +2204,25 @@ class PlaybackFilterAdmissionTest {
             verifyAacRouteRestart(fixture, changed)
             val routed = fixture.pipeline.currentPlaybackGenerationForTest()
             assertTrue(routed > changed)
+
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val inherited = assertNotNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+            AacProbeBoundary.failNextInheritedMatch.set(true)
+            val pending = fixture.feedAac(noPce)
+            assertFalse(AacProbeBoundary.failNextInheritedMatch.get())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertTrue(inherited === ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+            assertEquals(0, pending.releases)
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any {
+                    it.msg.startsWith("PLAYBACK_AAC_PRESENTATION_FAILED ") && it.msg.contains("generation=$routed reason=JNI_INPUT")
+                },
+            )
+
             fixture.verifyRestartedAac(asc, pce, noPce, routed)
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            assertTrue(pending.block === Shadow.extract<NativeCodec>(codec).lastInputBlock)
         }
     }
 
@@ -5151,6 +5169,21 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
+        fun nativeMatchesInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+        ): Int {
+            if (failNextInheritedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "引継ぎASC照合の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeMatchesInheritedAacConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, frame),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+            )
+        }
+
+        @Implementation
         fun nativeMatchesObservedAacConfiguration(
             configuration: Int,
             elementOrder: Int,
@@ -5183,6 +5216,7 @@ class PlaybackFilterAdmissionTest {
             val presentationProbes = AtomicInteger()
             val fixedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
+            val failNextInheritedMatch = AtomicBoolean()
             val failNextObservedMatch = AtomicBoolean()
             val failNextConfiguredFrontPair = AtomicBoolean()
         }
