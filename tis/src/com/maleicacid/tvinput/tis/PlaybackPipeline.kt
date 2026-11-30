@@ -3314,10 +3314,7 @@ class PlaybackPipeline(
                         startupAacFormat = null
                         detected
                     } else {
-                        val matches =
-                            aacAsc(inherited)?.let { asc ->
-                                NativeAribSiParser.matchesInheritedAacConfiguration(bytes, asc)
-                            }
+                        val matches = aacAsc(inherited)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) }
                         if (matches != null) startupAacFormat = null
                         inherited.takeIf { matches == true }
                     }
@@ -3328,6 +3325,17 @@ class PlaybackPipeline(
                 }
             }
         }
+
+        private fun matchesInheritedAacConfiguration(
+            bytes: ByteArray,
+            asc: ByteArray,
+        ): Boolean? =
+            try {
+                NativeAribSiParser.matchesInheritedAacConfiguration(bytes, asc)
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                null
+            }
 
         override fun onDecoderConfigured(format: MediaFormat) {
             configuredAacAsc = if (kind == AudioCodecKind.AAC_ADTS) aacAsc(format) else null
