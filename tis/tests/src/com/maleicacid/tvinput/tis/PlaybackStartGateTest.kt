@@ -3,6 +3,9 @@
 
 package com.maleicacid.tvinput.tis
 
+import com.maleicacid.tvinput.aribsi.AribAvcSignaling
+import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import org.junit.Test
@@ -34,14 +37,14 @@ class PlaybackStartGateTest {
     }
 
     @Test fun requestedStartAndSwitchResultsCommitBeforeFailureNotification() {
-        val signature = signature(TsPid(0x101), TsPid(0x102))
+        val request = request(TsPid(0x101), TsPid(0x102))
         for (next in listOf(
-            PlaybackStartState.Failed(signature, null),
-            PlaybackStartState.Failed(signature, 9L),
-            PlaybackStartState.WaitingFirstOutput(signature, 9L),
-            PlaybackStartState.Started(signature, 9L),
+            PlaybackStartState.Failed(request, null),
+            PlaybackStartState.Failed(request, 9L),
+            PlaybackStartState.WaitingFirstOutput(request, 9L),
+            PlaybackStartState.Started(request, 9L),
         )) {
-            var state: PlaybackStartState = PlaybackStartState.Starting(signature)
+            var state: PlaybackStartState = PlaybackStartState.Starting(request)
             val calls = mutableListOf<String>()
             MaleicacidLiveSession.commitPlaybackStartResult(
                 next,
@@ -67,12 +70,12 @@ class PlaybackStartGateTest {
     @Test fun failedRestartResultCommitsSessionBeforeNotifyingUnavailable() {
         for (waiting in listOf(false, true)) {
             for (audioOnly in listOf(false, true)) {
-                val signature = signature(if (audioOnly) null else TsPid(0x101), TsPid(0x102))
+                val request = request(if (audioOnly) null else TsPid(0x101), TsPid(0x102))
                 var state: PlaybackStartState =
                     if (waiting) {
-                        PlaybackStartState.WaitingFirstOutput(signature, 7L)
+                        PlaybackStartState.WaitingFirstOutput(request, 7L)
                     } else {
-                        PlaybackStartState.Started(signature, 7L)
+                        PlaybackStartState.Started(request, 7L)
                     }
                 val calls = mutableListOf<String>()
                 val failure =
@@ -90,7 +93,7 @@ class PlaybackStartGateTest {
                         calls += "commit"
                     },
                     notifyUnavailable = {
-                        check(state == PlaybackStartState.Failed(signature, 9L))
+                        check(state == PlaybackStartState.Failed(request, 9L))
                         check(it == android.media.tv.TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN)
                         calls += "notify"
                     },
@@ -125,7 +128,7 @@ class PlaybackStartGateTest {
     @Suppress("NestedBlockDepth")
     @Test
     fun terminalCodecErrorsRetainCleanupAndNotifyOriginalGeneration() {
-        val signature = signature(TsPid(0x101), TsPid(0x102))
+        val request = request(TsPid(0x101), TsPid(0x102))
         for (waiting in listOf(false, true)) {
             for (isAudio in listOf(false, true)) {
                 val cleanup = ResourceCleanup()
@@ -136,9 +139,9 @@ class PlaybackStartGateTest {
                 var notifications = 0
                 var state: PlaybackStartState =
                     if (waiting) {
-                        PlaybackStartState.WaitingFirstOutput(signature, 7L)
+                        PlaybackStartState.WaitingFirstOutput(request, 7L)
                     } else {
-                        PlaybackStartState.Started(signature, 7L)
+                        PlaybackStartState.Started(request, 7L)
                     }
                 val execution =
                     runCatching {
@@ -157,7 +160,7 @@ class PlaybackStartGateTest {
                         }
                     }
                 check(execution.isSuccess && newPlayback == 0 && notifications == 1)
-                check(state == PlaybackStartState.Failed(signature, 7L))
+                check(state == PlaybackStartState.Failed(request, 7L))
                 check(owned && cleanup.hasPending)
                 reject = false
                 cleanup.retry()
@@ -173,74 +176,39 @@ class PlaybackStartGateTest {
     @Test
     fun samePidCodecConfigurationChangesRestartButDiagnosticsDoNot() {
         val video =
-            com.maleicacid.tvinput.aribsi.AribElementaryStream(
+            AribElementaryStream(
                 TsPid(0x101),
                 0x1b,
                 null,
                 null,
                 null,
                 codec = "AVC",
-                codecFacts =
-                    com.maleicacid.tvinput.aribsi
-                        .AribCodecFacts(
-                            avc =
-                                com.maleicacid.tvinput.aribsi
-                                    .AribAvcSignaling(100, 0, 40),
-                        ),
+                codecFacts = AribCodecFacts(avc = AribAvcSignaling(100, 0, 40)),
             )
         val audio =
             video.copy(
                 elementaryPid = TsPid(0x102),
                 streamType = 0x0f,
                 codec = "AAC",
-                codecFacts =
-                    com.maleicacid.tvinput.aribsi
-                        .AribCodecFacts(audioConfigHex = "1190"),
+                codecFacts = AribCodecFacts(audioConfigHex = "1190"),
             )
-        val original =
-            signature(
-                video.elementaryPid,
-                audio.elementaryPid,
-            ).copy(
-                videoConfiguration = DecoderConfigurationIdentity.from(video),
-                audioConfiguration = DecoderConfigurationIdentity.from(audio),
-            )
-        val state = PlaybackStartState.Started(original, 7L)
+        val selection = TunerController.AvStreamSelection(key, TsPid(0x100), video, audio)
+        val state = PlaybackStartState.Started(PlaybackStartRequest(selection, false, false), 7L)
         val videoChanged =
-            original.copy(
-                videoConfiguration =
-                    DecoderConfigurationIdentity.from(
-                        video.copy(
-                            codecFacts =
-                                video.codecFacts.copy(
-                                    avc =
-                                        com.maleicacid.tvinput.aribsi
-                                            .AribAvcSignaling(100, 0, 41),
-                                ),
-                        ),
-                    ),
-            )
-        val audioChanged =
-            original.copy(
-                audioConfiguration =
-                    DecoderConfigurationIdentity.from(
-                        audio.copy(codecFacts = audio.codecFacts.copy(audioConfigHex = "1210")),
-                    ),
-            )
-        for (changed in listOf(videoChanged, audioChanged)) {
-            check(PlaybackStartTransitions.shouldAttempt(state, changed))
+            selection.copy(video = video.copy(codecFacts = video.codecFacts.copy(avc = AribAvcSignaling(100, 0, 41))))
+        val audioChanged = selection.copy(audio = audio.copy(codecFacts = audio.codecFacts.copy(audioConfigHex = "1210")))
+        for (input in listOf(videoChanged, audioChanged)) {
+            val changed = PlaybackStartRequest(input, false, false)
+            check(shouldAttempt(state, changed))
             val restarted = PlaybackStartTransitions.afterSuccessfulRestart(changed, 8L, true)
             check(PlaybackStartTransitions.acceptsGeneration(restarted, 8L))
-            check(!PlaybackStartTransitions.shouldAttempt(restarted, changed))
+            check(!shouldAttempt(restarted, changed))
         }
         val diagnosticOnly =
-            original.copy(
-                videoConfiguration =
-                    DecoderConfigurationIdentity.from(
-                        video.copy(codecFacts = video.codecFacts.copy(rawDescriptorsHex = "changed", profileLevel = "diagnostic only")),
-                    ),
+            selection.copy(
+                video = video.copy(codecFacts = video.codecFacts.copy(rawDescriptorsHex = "changed", profileLevel = "diagnostic only")),
             )
-        check(!PlaybackStartTransitions.shouldAttempt(state, diagnosticOnly))
+        check(!shouldAttempt(state, PlaybackStartRequest(diagnosticOnly, false, false)))
     }
 
     @Test
@@ -259,88 +227,88 @@ class PlaybackStartGateTest {
         }
     }
 
-    @Test fun repeatedSectionUpdatesAfterFailedStartDoNotRetrySameSignature() {
-        val signature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
-        val state: PlaybackStartState = PlaybackStartState.Failed(signature, pipelineGeneration = null)
+    @Test fun repeatedSectionUpdatesAfterFailedStartDoNotRetrySameInput() {
+        val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
+        val state: PlaybackStartState = PlaybackStartState.Failed(request, pipelineGeneration = null)
 
-        check(!PlaybackStartTransitions.shouldAttempt(state, signature)) {
-            "失敗後に同一AV署名でPlaybackPipeline.start()を再実行してはなりません"
+        check(!shouldAttempt(state, request)) {
+            "失敗後に同じ再生入力でPlaybackPipeline.start()を再実行してはなりません"
         }
     }
 
-    @Test fun eitCatEcmEmmUpdatesWithSameSignatureStayNoopAfterStarted() {
-        val signature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
-        val state: PlaybackStartState = PlaybackStartState.Started(signature, pipelineGeneration = 7L)
+    @Test fun eitCatEcmEmmUpdatesWithSameInputStayNoopAfterStarted() {
+        val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
+        val state: PlaybackStartState = PlaybackStartState.Started(request, pipelineGeneration = 7L)
 
         repeat(5) {
-            check(!PlaybackStartTransitions.shouldAttempt(state, signature)) {
+            check(!shouldAttempt(state, request)) {
                 "metadataだけのsection更新で再生を再起動してはなりません"
             }
         }
     }
 
     @Test fun pmtPidChangeAllowsExactlyOneNewAttempt() {
-        val first = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
-        val changed = signature(videoPid = TsPid(0x0201), audioPid = TsPid(0x0202))
+        val first = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
+        val changed = request(videoPid = TsPid(0x0201), audioPid = TsPid(0x0202))
         var state: PlaybackStartState = PlaybackStartState.Started(first, pipelineGeneration = 7L)
 
-        check(PlaybackStartTransitions.shouldAttempt(state, changed))
+        check(shouldAttempt(state, changed))
         state = PlaybackStartState.Starting(changed)
-        check(!PlaybackStartTransitions.shouldAttempt(state, changed))
+        check(!shouldAttempt(state, changed))
         state = PlaybackStartState.Started(changed, pipelineGeneration = 8L)
-        check(!PlaybackStartTransitions.shouldAttempt(state, changed))
+        check(!shouldAttempt(state, changed))
     }
 
-    @Test fun surfaceReattachAllowsRetryingPreviouslyFailedSignature() {
-        val signature = signature(videoPid = TsPid(0x0101), audioPid = null)
-        var state: PlaybackStartState = PlaybackStartState.Failed(signature, pipelineGeneration = null)
+    @Test fun surfaceReattachAllowsRetryingPreviouslyFailedInput() {
+        val request = request(videoPid = TsPid(0x0101), audioPid = null)
+        var state: PlaybackStartState = PlaybackStartState.Failed(request, pipelineGeneration = null)
 
-        check(!PlaybackStartTransitions.shouldAttempt(state, signature))
+        check(!shouldAttempt(state, request))
         state = PlaybackStartTransitions.allowRetry(state)
-        check(PlaybackStartTransitions.shouldAttempt(state, signature)) {
+        check(shouldAttempt(state, request)) {
             "新しいSurfaceまたは外部条件変更では1回の再試行を許可する必要があります"
         }
     }
 
     @Test fun newTuneResetsUnifiedStateToIdle() {
-        val signature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
-        var state: PlaybackStartState = PlaybackStartState.Started(signature, pipelineGeneration = 7L)
+        val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
+        var state: PlaybackStartState = PlaybackStartState.Started(request, pipelineGeneration = 7L)
 
-        check(!PlaybackStartTransitions.shouldAttempt(state, signature))
+        check(!shouldAttempt(state, request))
         state = PlaybackStartState.Idle
-        check(PlaybackStartTransitions.shouldAttempt(state, signature))
+        check(shouldAttempt(state, request))
     }
 
     @Test fun audioSwitchUsesRestartedGenerationAndWaitsForNewFirstOutput() {
-        val signature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0202))
+        val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0202))
         val state =
             PlaybackStartTransitions.afterSuccessfulRestart(
-                signature,
+                request,
                 pipelineGeneration = 9L,
                 firstOutputPending = true,
             )
 
-        check(state == PlaybackStartState.WaitingFirstOutput(signature, pipelineGeneration = 9L))
+        check(state == PlaybackStartState.WaitingFirstOutput(request, pipelineGeneration = 9L))
     }
 
     @Test fun failedAudioSwitchDoesNotKeepOldStartedGeneration() {
-        val oldSignature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
-        val newSignature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0202))
-        val oldState = PlaybackStartState.Started(oldSignature, pipelineGeneration = 7L)
+        val oldInput = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
+        val newInput = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0202))
+        val oldState = PlaybackStartState.Started(oldInput, pipelineGeneration = 7L)
 
         check(
             PlaybackStartTransitions.afterRestartResult(
                 oldState,
-                newSignature,
+                newInput,
                 pipelineGeneration = 9L,
                 firstOutputPending = true,
                 started = false,
-            ) == PlaybackStartState.Failed(newSignature, pipelineGeneration = 9L),
+            ) == PlaybackStartState.Failed(newInput, pipelineGeneration = 9L),
         )
         check(
             PlaybackStartTransitions.afterRestartResult(
                 oldState,
-                newSignature,
+                newInput,
                 pipelineGeneration = -1L,
                 firstOutputPending = false,
                 started = false,
@@ -367,12 +335,12 @@ class PlaybackStartGateTest {
     }
 
     @Test fun audioOnlyFatalFailureStopsAdvertisingStartedGeneration() {
-        val signature = signature(videoPid = null, audioPid = TsPid(0x0102))
-        val started = PlaybackStartState.Started(signature, pipelineGeneration = 7L)
+        val request = request(videoPid = null, audioPid = TsPid(0x0102))
+        val started = PlaybackStartState.Started(request, pipelineGeneration = 7L)
 
         check(
             PlaybackStartTransitions.failCurrentGeneration(started, failedGeneration = 7L) ==
-                PlaybackStartState.Failed(signature, pipelineGeneration = 7L),
+                PlaybackStartState.Failed(request, pipelineGeneration = 7L),
         )
         check(PlaybackStartTransitions.acceptsGeneration(started, generation = 7L))
         check(!PlaybackStartTransitions.acceptsGeneration(started, generation = 6L)) {
@@ -420,18 +388,29 @@ class PlaybackStartGateTest {
         }
     }
 
-    private fun signature(
+    private fun shouldAttempt(
+        state: PlaybackStartState,
+        request: PlaybackStartRequest,
+    ): Boolean =
+        PlaybackStartTransitions.shouldAttempt(
+            state,
+            request.selection,
+            request.requiresCas,
+            request.casLinkageReady,
+        )
+
+    private fun request(
         videoPid: TsPid?,
         audioPid: TsPid?,
-    ): AvPlaybackSignature =
-        AvPlaybackSignature(
-            serviceKey = key,
-            pcrPid = TsPid(0x0100),
-            videoPid = videoPid,
-            videoStreamType = 0x1b,
-            audioPid = audioPid,
-            audioStreamType = audioPid?.let { 0x0f },
-            clear = true,
-            keyTokenAvailable = false,
+    ): PlaybackStartRequest =
+        PlaybackStartRequest(
+            TunerController.AvStreamSelection(
+                key,
+                TsPid(0x0100),
+                videoPid?.let { AribElementaryStream(it, 0x1b, null, null, null) },
+                audioPid?.let { AribElementaryStream(it, 0x0f, null, null, null) },
+            ),
+            requiresCas = false,
+            casLinkageReady = false,
         )
 }
