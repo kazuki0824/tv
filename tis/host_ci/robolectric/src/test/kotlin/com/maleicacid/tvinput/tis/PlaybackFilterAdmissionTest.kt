@@ -3786,7 +3786,7 @@ class PlaybackFilterAdmissionTest {
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
     fun sameModePidSwitchRetiresOldPcmBeforeCheckingNewLayout() {
-        // 構成0の実要素矛盾と、レビューで再現した固定ステレオヘッダの矛盾の両方を通す。
+        // 構成0の要素配置不一致と固定ステレオヘッダの不一致を検査する。
         verifySameModePidSwitchRetiresPcm(null)
         verifySameModePidSwitchRetiresPcm(null, headerMatchesPmtAsc = false)
     }

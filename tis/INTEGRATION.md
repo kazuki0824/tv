@@ -238,7 +238,7 @@ patchを適用した構成の実機ではprivate listenerのJava/JNI/native型�
 
 ## 通常PCM Mixerの主副音声patch統合
 
-LineageOS 22.1の`frameworks/av`（適用確認済みHEAD `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。対象は`AudioTrackShared`と`AudioFlinger`の通常Mixer用Trackである。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
+LineageOS 22.1の`frameworks/av`（適用対象リビジョン `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。対象は`AudioTrackShared`と`AudioFlinger`の通常Mixer用Trackである。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
 
 ```bash
 git -C frameworks/av apply --check \
@@ -247,7 +247,7 @@ git -C frameworks/av apply \
   "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch"
 ```
 
-製品ビルドでは[tools #27](https://github.com/kazuki0824/android_device_maleicacid_androidtv_tools/pull/27)の`patches/lineage-22.1/apply_patches.sh`が同じpatchを無条件に適用する。toolsの既定manifestはtvの#116ブランチを取得し、そこにはこのpatchがないため、その組合せのビルドはpatch適用段階で失敗する。tools #27を使うビルドではtv #241の`feat/aac-dual-mono-fallback`を選び、両方の差分を含むcheckoutを使う。
+製品ビルドでは、同梱patch本体を含むtvのリビジョンと、`patches/lineage-22.1/apply_patches.sh`の必須適用リストに同patchを登録したtoolsのリビジョンを組み合わせ、上記の`frameworks/av`を使う。tools側が要求するpatch本体がtvのcheckoutにない場合は、製品ビルドのpatch適用段階で失敗する。
 
 適用後は`libaudioflinger`と`MaleicacidTvInput`を再buildし、対象機器の通常ステレオPCM16/floatのMixer経路で主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。
 
