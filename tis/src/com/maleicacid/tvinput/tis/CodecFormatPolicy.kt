@@ -147,8 +147,6 @@ internal object CodecFormatPolicy {
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
             } ?: return null
-        val profile = aacProfile(config.audioObjectType, signaledCodec)
-        if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
         return MediaFormat
             .createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
@@ -156,9 +154,19 @@ internal object CodecFormatPolicy {
                 config.channelCount,
             ).apply {
                 setInteger(MediaFormat.KEY_IS_ADTS, 1)
-                setInteger(MediaFormat.KEY_PROFILE, profile)
-                setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
+                setAacProfile(aacProfile(config.audioObjectType, signaledCodec))
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.audioSpecificConfig))
             }
+    }
+
+    fun aacFormatWithProfile(
+        format: MediaFormat,
+        signaledCodec: String?,
+    ): MediaFormat = MediaFormat(format).apply { setAacProfile(aacProfile(null, signaledCodec)) }
+
+    private fun MediaFormat.setAacProfile(profile: Int) {
+        if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
+        setInteger(MediaFormat.KEY_PROFILE, profile)
+        setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
     }
 }

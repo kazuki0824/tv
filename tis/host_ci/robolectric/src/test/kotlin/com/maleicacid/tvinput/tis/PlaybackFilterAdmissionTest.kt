@@ -2204,6 +2204,8 @@ class PlaybackFilterAdmissionTest {
         verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
+        verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
 
     private fun verifyLatePmtAacConfiguration() {
@@ -2313,7 +2315,10 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun verifyAacProgramChangeDuringPmtWithdrawal(pceFirst: Boolean) {
+    private fun verifyAacProgramChangeDuringPmtWithdrawal(
+        pceFirst: Boolean,
+        failChangedPce: Boolean = false,
+    ) {
         val ordinary = aacBytes("fff94c00033ffca0988080040000206400019000000c800070")
         val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
         val steady = aacBytes("fff94c00025ffc206400019000000c800070")
@@ -2332,7 +2337,9 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
             fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
             val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            if (failChangedPce) AacProbeBoundary.failNext.set(true)
             if (pceFirst) fixture.feedAac(raised)
+            assertFalse(AacProbeBoundary.failNext.get())
             val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
             maybeStart.isAccessible = true
             assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
@@ -2346,6 +2353,56 @@ class PlaybackFilterAdmissionTest {
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
             fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x4000c)
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(0x4000c, track.format.channelMask)
+            val readvertised = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200003ac1043"))
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, readvertised)))
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            fixture.feedAac(steady)
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+            assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+        }
+    }
+
+    private fun verifyHeAacWithdrawalKeepsCoreProgramLayout() {
+        ShadowMediaCodecList.reset()
+        registerAacDecoder(includeHe = true)
+        val announced = "2b018802c20200100003ac1043"
+        val lc = "130005840400200003ac1043"
+        val raised = aacBytes("fff95800039ffca0b08080040003ac1043206400019000000c800070")
+        val steady = aacBytes("fff95800025ffc206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10, codec = "AAC-LC")
+            val signaled = audio.copy(codec = "HE-AAC", codecFacts = AribCodecFacts(audioConfigHex = announced))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+
+            fun profile(): Int {
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val format = ReflectionHelpers.getField<MediaFormat>(decoder, "configuredAacFormat")
+                return format.getInteger(MediaFormat.KEY_AAC_PROFILE)
+            }
+
+            fixture.feedAac(raised)
+            assertTrue(fixture.unavailable.isEmpty(), fixture.unavailable.toString())
+            assertContentEquals(aacBytes(announced), fixture.configuredAacAsc())
+            assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectHE, profile())
+            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            maybeStart.isAccessible = true
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(aacBytes(lc), fixture.configuredAacAsc())
+            assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectLC, profile())
+            fixture.applyAacPcmFormat(24_000, channels = 3, channelMask = 0x4000c)
             assertEquals(0x4000c, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
         }
     }
@@ -2605,16 +2662,14 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun registerAacDecoder() {
-        val lcProfile =
-            MediaCodecInfo.CodecProfileLevel().apply {
-                profile = MediaCodecInfo.CodecProfileLevel.AACObjectLC
-            }
+    private fun registerAacDecoder(includeHe: Boolean = false) {
+        val profiles = mutableListOf(MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        if (includeHe) profiles += MediaCodecInfo.CodecProfileLevel.AACObjectHE
         val capabilities =
             MediaCodecInfoBuilder.CodecCapabilitiesBuilder
                 .newBuilder()
                 .setMediaFormat(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48_000, 2))
-                .setProfileLevels(arrayOf(lcProfile))
+                .setProfileLevels(profiles.map { value -> MediaCodecInfo.CodecProfileLevel().apply { profile = value } }.toTypedArray())
                 .build()
         ShadowMediaCodecList.addCodec(
             MediaCodecInfoBuilder
