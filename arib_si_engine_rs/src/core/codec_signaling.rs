@@ -944,7 +944,9 @@ mod tests {
         ];
         let plain = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0];
         let sbr_off = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x00];
-        let sbr_ps_off = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x54, 0x80];
+        let sbr_ps_off = [
+            0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0, 0x56, 0xe5, 0x54, 0x80,
+        ];
         let expected = Some(AacFrontPairDto::new(3, [0, 1]));
         assert_eq!(frame_presentation_dto(&frame).front_pair, expected);
         for asc in [&plain[..], &sbr_off[..], &sbr_ps_off[..]] {
