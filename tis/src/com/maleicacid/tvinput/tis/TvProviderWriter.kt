@@ -308,8 +308,9 @@ class TvProviderWriter private constructor(
         val failures: List<Diagnostic>,
     )
 
+    // 同じ公開入力の索引・妥当性確認・行投影を一つの準備処理に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
+    @Suppress("LongMethod", "MaxLineLength")
     internal fun prepareProgramPublication(
         programs: List<ProgramRecord>,
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
@@ -322,7 +323,10 @@ class TvProviderWriter private constructor(
         val targetKeys = programsByService.keys + windowsByService.keys + verifiedEmptyServiceKeys
         val indexed =
             indexedChannels ?: when (val result = existingProgramChannels(targetKeys, programs)) {
-                is ExistingProgramChannelsResult.Success -> result
+                is ExistingProgramChannelsResult.Success -> {
+                    result
+                }
+
                 is ExistingProgramChannelsResult.Failure -> {
                     return PreparedProgramPublication(
                         emptyList(),

@@ -267,8 +267,21 @@ class TvProviderWriterProgramsTest {
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val (first, second) = seedPresentFollowing(writer)
         val other = second.copy(eventId = 12, title = "他TS番組", source = second.source.copy(tableId = 0x4f))
-        val blocked = writer.upsertProgramsForWindows(listOf(other), emptyList())
-        check(blocked.failures.isEmpty() && key !in blocked.succeededServiceKeys)
+        val coordinator = ProgramPublishCoordinator(writer)
+        val before = store.programWindowQueryCount
+        repeat(10) { index ->
+            val result = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, listOf(other), null)
+            check(result.failures.isEmpty() && result.changed == 0 && !result.hasCommittedTarget)
+            check(result.skippedUnchanged == if (index == 0) 0 else 1)
+        }
+        check(store.programWindowQueryCount == before + 1)
+        val boot = coordinator.publish(ChannelScanController.PublishMode.BOOT_EPG_SYNC, listOf(other), null)
+        check(boot.failures.isEmpty() && boot.changed == 0 && !boot.hasCommittedTarget)
+        check(store.programWindowQueryCount == before + 2)
+        coordinator.invalidateProviderState()
+        val reevaluated = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, listOf(other), null)
+        check(reevaluated.failures.isEmpty() && reevaluated.changed == 0)
+        check(store.programWindowQueryCount == before + 3)
         check(store.programs.size == 2)
         val replacement = other.copy(source = other.source.copy(tableId = 0x50))
         val window =
@@ -319,7 +332,9 @@ class TvProviderWriterProgramsTest {
                 true,
             )
         val result = writer.upsertProgramsForWindows(listOf(first, replacement, moved), listOf(window))
-        check(result.failures.isEmpty() && result.inserted == 1 && result.updated == 2) { result.toString() }
+        check(
+            result.failures.isEmpty() && result.inserted == 1 && result.updated == 1 && result.skippedUnchanged == 1,
+        ) { result.toString() }
         check(key in result.succeededServiceKeys) { result.toString() }
         check(
             store.programs.values
