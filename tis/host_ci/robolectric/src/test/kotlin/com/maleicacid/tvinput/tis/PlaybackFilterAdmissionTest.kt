@@ -2812,10 +2812,43 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes("118004c400000000"), fixture.configuredAacAsc())
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
         }
-        verifyMpeg4PmtWithdrawalDiscardsOldAsc(program, steady, asc)
+        verifyConfirmedMpeg4ExternalConfiguration(steady, asc)
+        verifyMpeg4PmtWithdrawalDiscardsOldAsc(aacBytes("fff14c8001dffc2064000190000e"), "1190", program, steady, asc)
+        verifyMpeg4PmtWithdrawalDiscardsOldAsc(
+            program,
+            "118004c40100200000",
+            aacBytes("fff15400033ffca0a88020040000206400019000060c800070"),
+            aacBytes("fff15400025ffc206400019000060c800070"),
+            aacBytes("128005440100200000"),
+        )
+    }
+
+    private fun verifyConfirmedMpeg4ExternalConfiguration(
+        steady: ByteArray,
+        asc: ByteArray,
+    ) {
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio)
+            val initial = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40100200000")))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(steady)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            val initialProbes = AacProbeBoundary.presentationProbes.get()
+            val initialChecks = AacProbeBoundary.confirmedAdtsChecks.get()
+            repeat(9) { fixture.feedAac(steady) }
+            assertEquals(initialProbes, AacProbeBoundary.presentationProbes.get())
+            assertEquals(initialChecks + 9, AacProbeBoundary.confirmedAdtsChecks.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertFalse(fixture.pipeline.refreshAudioConfig(selection))
+        }
     }
 
     private fun verifyMpeg4PmtWithdrawalDiscardsOldAsc(
+        first: ByteArray,
+        initialAsc: String,
         program: ByteArray,
         steady: ByteArray,
         asc: ByteArray,
@@ -2823,16 +2856,16 @@ class PlaybackFilterAdmissionTest {
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
-            val initial = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "1190")))
+            val initial = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = initialAsc)))
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
             assertTrue(started.startedAudio)
             val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
             ReflectionHelpers.setField(ReflectionHelpers.getField<TunerController>(session, "tunerController"), "tuneAccepted", true)
             AacProbeBoundary.failNext.set(true)
-            fixture.feedAac(aacBytes("fff14c8001dffc2064000190000e"))
+            fixture.feedAac(first)
             assertFalse(AacProbeBoundary.failNext.get())
-            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            assertContentEquals(aacBytes(initialAsc), fixture.configuredAacAsc())
             val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
             AacProbeBoundary.failNext.set(true)
             fixture.feedAac(steady)
@@ -3463,7 +3496,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(delivered.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertEquals(2, ReflectionHelpers.getField<Collection<Int>>(oldDecoder, "availableInputIndexes").size)
-            fixture.feedAac(undecidableProtectedAac(withoutPce, configuredAsc))
+            fixture.feedAac(undecidableProtectedAac(initial, configuredAsc))
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             val firstBlock = checkNotNull(nativeCodec.lastInputBlock)
             assertEquals(1, ReflectionHelpers.getField<Collection<Int>>(oldDecoder, "availableInputIndexes").size)

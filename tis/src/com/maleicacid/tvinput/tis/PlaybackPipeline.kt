@@ -3223,7 +3223,9 @@ class PlaybackPipeline(
             val observed = receivedAacFrame ?: return false
             val configuration = observed.configuration ?: return false
             val verifiedMpeg4Program =
-                configuration.mpegId == 0 && configuration.channelConfiguration == 0 && verifiedAacInputFormat != null
+                configuration.mpegId == 0 &&
+                    configuration.channelConfiguration == 0 &&
+                    (verifiedAacInputFormat != null || stream.codecFacts.audioConfigHex != null)
             if (!observed.fixedAdtsConfiguration && !verifiedMpeg4Program) return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
@@ -3266,8 +3268,8 @@ class PlaybackPipeline(
                     )
                 if (!current()) return
                 if (configuration == null) {
-                    // 固定ADTSから生成した2バイトのASCだけ、明示PCEなしのヘッダで失効させる。
-                    val verified = verifiedAacInputFormat?.let(::aacAsc)?.takeIf { it.size == Short.SIZE_BYTES }
+                    // 周波数や固定構成の不一致は、現入力に先頭PCEがなくても確定できる。
+                    val verified = verifiedAacInputFormat?.let(::aacAsc)
                     if (verified != null && matchesInheritedAacConfiguration(bytes, verified) == false) {
                         verifiedAacInputFormat = null
                     }
