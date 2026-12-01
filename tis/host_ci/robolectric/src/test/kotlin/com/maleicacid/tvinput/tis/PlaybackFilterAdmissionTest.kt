@@ -3060,11 +3060,15 @@ class PlaybackFilterAdmissionTest {
                     initial = program48,
                 )
             }
+            verifySplitRejectedAdts(program48, stereoMixdown, program32, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(twoBlocksWithMonoPce, programMono, withoutPceMono, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(sameRateMixdown, programMono, withoutPceMono, failPcePresentation)
         }
         verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failNextPresentation = true)
+        verifySplitRejectedAdts(program48, stereoMixdown, program32, failPresentation = false, packFollowingFrame = true)
+        verifyPendingAacHeaderMismatches(program48, program32)
+        verifySplitMultiBlockAdts()
     }
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
@@ -3081,6 +3085,124 @@ class PlaybackFilterAdmissionTest {
                 failPresentation,
                 initial = aacBytes("fff14c00033ffca0988020040000206400019000060c800070"),
             )
+        }
+    }
+
+    private fun verifySplitRejectedAdts(
+        initial: ByteArray,
+        rejected: ByteArray,
+        next: ByteArray,
+        failPresentation: Boolean,
+        packFollowingFrame: Boolean = false,
+    ) {
+        val initialConfig = assertNotNull(NativeAribSiParser.probeAacConfiguration(initial, null, completeFrameOnly = true))
+        val newAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(next, null, completeFrameOnly = true)).audioSpecificConfig
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            fixture.feedAac(initial)
+            val mask = if (initialConfig.channelCount == 3) 0x2c else AudioFormat.CHANNEL_OUT_STEREO
+            fixture.applyAacPcmFormat(48_000, channels = initialConfig.channelCount, channelMask = mask)
+            AacProbeBoundary.failNext.set(failPresentation)
+            assertEquals(1, fixture.feedAac(rejected).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            for (cuts in listOf(listOf(3), listOf(10), listOf(3, 10))) {
+                val fragments =
+                    (listOf(0) + cuts + rejected.size).zipWithNext().map { (start, end) ->
+                        fixture.feedAac(rejected.copyOfRange(start, end))
+                    }
+                assertTrue(fragments.all { it.releases == 1 })
+                assertNull(fixture.configuredAacAsc())
+                assertEquals(0, Shadow.extract<NativeFilter>(filter).closes)
+            }
+            val first = fixture.feedAac(if (packFollowingFrame) rejected + next else next)
+            assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(newAsc, fixture.configuredAacAsc())
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val queued = CountDownLatch(1)
+            native.onInputQueue = { queued.countDown() }
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertTrue(first.block === native.lastInputBlock)
+            assertEquals(if (packFollowingFrame) rejected.size else 0, native.lastInputOffset)
+        }
+    }
+
+    private fun verifySplitMultiBlockAdts() {
+        val initial = aacBytes("fff14c8001dffc2064000190000e")
+        val multi32 = aacBytes("fff1548002bffd2064000190000e2064000190000e")
+        val next32 = aacBytes("fff1548001dffc2064000190000e")
+        val multiMono = aacBytes("fff14c4001fffd0118200701182007")
+        val nextMono = aacBytes("fff14c40017ffc01182007")
+        for (failPresentation in listOf(false, true)) {
+            verifySplitRejectedAdts(initial, multi32, next32, failPresentation, packFollowingFrame = true)
+            verifySplitRejectedAdts(initial, multiMono, nextMono, failPresentation, packFollowingFrame = true)
+        }
+    }
+
+    private fun verifyPendingAacHeaderMismatches(
+        program48: ByteArray,
+        program32: ByteArray,
+    ) {
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        for (failPresentation in listOf(false, true)) {
+            verifyPendingAacInputs(stereo48, stereo32, program32, failPresentation)
+            verifyPendingAacInputs(stereo32, stereo48, program48, failPresentation)
+            verifyPendingAacInputs(mono48, stereo48, program48, failPresentation)
+        }
+        verifyPendingAacInputs(stereo48, stereo48, program48, failPresentation = false, expectRejection = false)
+    }
+
+    private fun verifyPendingAacInputs(
+        first: ByteArray,
+        next: ByteArray,
+        program: ByteArray,
+        failPresentation: Boolean,
+        expectRejection: Boolean = true,
+    ) {
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(program, null, completeFrameOnly = true)).audioSpecificConfig
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            assertTrue(fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection).startedAudio)
+            AacProbeBoundary.failNext.set(failPresentation)
+            val early = fixture.feedAac(first)
+            assertFalse(AacProbeBoundary.failNext.get())
+            val compatible = fixture.feedAac(next)
+            assertNull(fixture.configuredAacAsc())
+            val evidence = fixture.feedAac(program)
+            assertContentEquals(expected, fixture.configuredAacAsc())
+            assertEquals(if (expectRejection) 1 else 0, early.releases)
+            val expectedBlocks =
+                if (expectRejection) {
+                    listOf(
+                        compatible.block,
+                        evidence.block,
+                    )
+                } else {
+                    listOf(early.block, compatible.block, evidence.block)
+                }
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val queued = CountDownLatch(expectedBlocks.size)
+            val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+            native.onInputQueue = {
+                submitted.add(native.lastInputBlock)
+                queued.countDown()
+            }
+            repeat(expectedBlocks.size) { postCodecCallback(codec, 1, it, null) }
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertEquals(expectedBlocks, submitted)
         }
     }
 
