@@ -127,13 +127,12 @@ internal class EpgPublicationPolicy {
         val texts = mutableListOf<AribExtendedEventText>()
         val items = mutableListOf<AribExtendedItem>()
         val seenLanguages = mutableSetOf<String>()
-        for (candidate in candidates) {
-            val descriptors = candidate.descriptors
+        for ((_, candidateTexts, candidateItems) in candidates.asSequence().map(AribEvent::descriptors)) {
             // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
-            texts += descriptors.extendedTexts.filterNot { it.languageCode in seenLanguages }
-            items += descriptors.extendedItems.filterNot { it.languageCode in seenLanguages }
-            descriptors.extendedTexts.mapTo(seenLanguages) { it.languageCode }
-            descriptors.extendedItems.mapTo(seenLanguages) { it.languageCode }
+            texts += candidateTexts.filterNot { it.languageCode in seenLanguages }
+            items += candidateItems.filterNot { it.languageCode in seenLanguages }
+            candidateTexts.mapTo(seenLanguages) { it.languageCode }
+            candidateItems.mapTo(seenLanguages) { it.languageCode }
         }
         val shortLanguage =
             basic.descriptors.shortEvents
