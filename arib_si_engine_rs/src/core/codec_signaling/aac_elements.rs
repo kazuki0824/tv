@@ -46,7 +46,8 @@ impl AdtsHeader {
 pub(super) fn read_adts_header(frame: &[u8]) -> Option<AdtsHeader> {
     let h = frame.get(..7)?;
     let length = ((h[3] as usize & 3) << 11) | ((h[4] as usize) << 3) | (h[5] as usize >> 5);
-    let payload = adts_payload_offset(h[1]);
+    let raw_data_blocks = h[6] & 3;
+    let payload = adts_payload_offset(h[1], raw_data_blocks);
     let frequency = (h[2] >> 2) & 15;
     if h[0] != 255 || h[1] & 0xf6 != 0xf0 || length < payload || frequency >= 13 {
         return None;
@@ -54,7 +55,7 @@ pub(super) fn read_adts_header(frame: &[u8]) -> Option<AdtsHeader> {
     Some(AdtsHeader {
         length,
         payload,
-        raw_data_blocks: h[6] & 3,
+        raw_data_blocks,
         configuration: AdtsConfigurationDto {
             mpeg_id: i32::from((h[1] >> 3) & 1),
             profile: i32::from(h[2] >> 6),
@@ -68,9 +69,10 @@ pub(super) fn adts_frame_header(frame: &[u8]) -> Option<AdtsHeader> {
     read_adts_header(frame).filter(|header| header.length > header.payload)
 }
 
-pub(super) fn adts_payload_offset(sync_low: u8) -> usize {
+pub(super) fn adts_payload_offset(sync_low: u8, raw_data_blocks: u8) -> usize {
     if sync_low & 1 == 0 {
-        9
+        // CRC付きの複数ブロックでは、ヘッダCRCの前に16ビットの位置情報が並ぶ。
+        9 + 2 * usize::from(raw_data_blocks)
     } else {
         7
     }

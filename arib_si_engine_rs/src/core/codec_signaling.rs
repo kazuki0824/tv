@@ -455,8 +455,8 @@ pub fn probe_adts_configuration_with_observed_layout(
         if complete_frame_only
             && (header.length != bytes.len()
                 || header.length == header.payload
-                || header.raw_data_blocks != 0
-                || (header.configuration.channel_configuration == 0
+                // 先頭PCEを検出した複数ブロックは、構成変更の兆候として下の未対応判定へ渡す。
+                || ((header.raw_data_blocks != 0 || header.configuration.channel_configuration == 0)
                     && !header.starts_with_program_config(bytes)))
         {
             return AacConfigurationProbe::Pending;
@@ -881,7 +881,8 @@ pub fn matches_confirmed_adts(
     frame_length: usize,
     confirmed_configuration: AdtsConfigurationDto,
 ) -> bool {
-    let payload_start = if aac_elements::adts_payload_offset(prefix[1]) == 7 {
+    let raw_data_blocks = prefix[6] & 3;
+    let payload_start = if aac_elements::adts_payload_offset(prefix[1], raw_data_blocks) == 7 {
         prefix[7]
     } else {
         protected_payload_start
@@ -890,7 +891,7 @@ pub fn matches_confirmed_adts(
     (is_fixed_adts_configuration(confirmed_configuration)
         || (confirmed_configuration.mpeg_id == 0
             && confirmed_configuration.channel_configuration == 0))
-        && prefix[6] & 3 == 0
+        && raw_data_blocks == 0
         && payload_start >> 5 != 5
         && aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
             header.length == frame_length && header.configuration == confirmed_configuration
@@ -1118,6 +1119,42 @@ mod tests {
             };
             assert_eq!(configuration.sampling_frequency, rate);
         }
+    }
+
+    #[test]
+    fn recovery_distinguishes_leading_pce_in_multi_block_adts() {
+        let recover = |frame: &[u8]| {
+            probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
+        };
+        let unprotected = [
+            0xff, 0xf1, 0x4c, 0, 2, 0xdf, 0xfd, 0xa0, 0x98, 0x80, 0, 0, 0, 0, 1, 0x18, 0x20, 7, 1,
+            0x18, 0x20, 7,
+        ];
+        let protected = [
+            0xff, 0xf0, 0x4c, 0, 3, 0xdf, 0xfd, 0, 13, 0, 0, 0xa0, 0x98, 0x80, 0, 0, 0, 0, 1, 0x18,
+            0x20, 7, 0, 0, 1, 0x18, 0x20, 7, 0, 0,
+        ];
+        // ヘッダCRCの上位ビットがPCEと同じでも、先頭raw data blockの音声要素を採る。
+        let without_program = [
+            0xff, 0xf0, 0x4c, 0, 2, 0xff, 0xfd, 0, 6, 0xa0, 0, 1, 0x18, 0x20, 7, 0, 0, 1, 0x18,
+            0x20, 7, 0, 0,
+        ];
+        for with_program in [unprotected.as_slice(), protected.as_slice()] {
+            assert!(frame_presentation_dto(with_program).has_program_config);
+            assert!(matches!(
+                recover(with_program),
+                AacConfigurationProbe::Invalid { .. }
+            ));
+            assert!(matches!(
+                recover(&with_program[..with_program.len() - 1]),
+                AacConfigurationProbe::Pending
+            ));
+        }
+        assert!(!frame_presentation_dto(&without_program).has_program_config);
+        assert!(matches!(
+            recover(&without_program),
+            AacConfigurationProbe::Pending
+        ));
     }
 
     #[test]
