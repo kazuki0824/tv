@@ -2394,11 +2394,23 @@ class PlaybackFilterAdmissionTest {
     @Test
     fun confirmedFixedStereoKeepsPresentationWithoutProbingEachFrame() {
         registerAacDecoder()
-        val protected = aacBytes("fff84c8002000433b42064000190000e")
-        val unprotected = aacBytes("fff94c8001c0042064000190000e")
-        val malformed = protected.copyOf().also { it[it.lastIndex] = 0 }
-        val leadingPce = malformed.copyOf().also { it[9] = 0xa0.toByte() }
+        val mpeg2 = aacBytes("fff84c8002000433b42064000190000e")
+        val unprotectedMpeg2 = aacBytes("fff94c8001c0042064000190000e")
+        val mpeg4 = aacBytes("fff14c8001c0042064000190000e")
+        verifyConfirmedFixedStereo(mpeg2, unprotectedMpeg2, payloadOffset = 9, dualMono = false)
+        verifyConfirmedFixedStereo(mpeg4, mpeg4, payloadOffset = 7, dualMono = null)
+    }
+
+    private fun verifyConfirmedFixedStereo(
+        frame: ByteArray,
+        unprotected: ByteArray,
+        payloadOffset: Int,
+        dualMono: Boolean?,
+    ) {
+        val malformed = frame.copyOf().also { it[it.lastIndex] = 0 }
+        val leadingPce = malformed.copyOf().also { it[payloadOffset] = 0xa0.toByte() }
         assertNull(NativeAribSiParser.adtsPresentation(malformed).dualMono)
+        assertFalse(NativeAribSiParser.adtsPresentation(malformed).fixedAdtsConfiguration)
         assertTrue(NativeAribSiParser.adtsPresentation(leadingPce).hasProgramConfig)
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
@@ -2410,17 +2422,19 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             assertNull(ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
             val beforeConfirmation = AacProbeBoundary.presentationProbes.get()
-            fixture.feedAac(protected)
+            fixture.feedAac(frame)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
-            assertEquals(false, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
-            fixture.feedAac(protected)
+            assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            val fixedChecks = AacProbeBoundary.fixedAdtsChecks.get()
+            fixture.feedAac(frame)
             fixture.feedAac(unprotected, offset = 3)
             fixture.feedAac(malformed)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
-            assertEquals(false, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertEquals(fixedChecks + 3, AacProbeBoundary.fixedAdtsChecks.get())
+            assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
 
             fixture.feedAac(leadingPce)
-            fixture.feedAac(protected.copyOf(12))
+            fixture.feedAac(frame.copyOf(12))
             assertEquals(beforeConfirmation + 3, AacProbeBoundary.presentationProbes.get())
             assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
