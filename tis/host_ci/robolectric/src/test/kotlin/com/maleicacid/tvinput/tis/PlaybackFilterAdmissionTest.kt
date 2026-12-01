@@ -2202,8 +2202,27 @@ class PlaybackFilterAdmissionTest {
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
         verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
-        verifyWithdrawnPmtFixedAac7(failPresentationProbe = false)
-        verifyWithdrawnPmtFixedAac7(failPresentationProbe = true)
+        for (failPresentationProbe in listOf(false, true)) {
+            verifyWithdrawnPmtFixedAac(
+                "1190",
+                "fff14c8001bffc211004608c1c",
+                "fff14c80027ffd211004608c1c211004608c1c",
+                failPresentationProbe,
+            )
+            verifyWithdrawnPmtFixedAac(
+                "11b0",
+                "fff14d80035ffc011820010880230460231004608c0c230000e0",
+                "fff14d8005bffd011820010880230460231004608c0c230000e0011820010880230460231004608c0c230000e0",
+                failPresentationProbe,
+            )
+            verifyWithdrawnPmtFixedAac(
+                "11b8",
+                "fff14dc003fffc011820010880230460231004608c04a2008c11818460001c",
+                "fff14dc006fffd011820010880230460231004608c04a2008c11818460001c" +
+                    "011820010880230460231004608c04a2008c11818460001c",
+                failPresentationProbe,
+            )
+        }
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
@@ -2215,17 +2234,28 @@ class PlaybackFilterAdmissionTest {
         verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
 
-    private fun verifyWithdrawnPmtFixedAac7(failPresentationProbe: Boolean) {
-        val frame = aacBytes("fff14dc003fffc011820010880230460231004608c04a2008c11818460001c")
-        val asc = "11b8"
+    private fun verifyWithdrawnPmtFixedAac(
+        asc: String,
+        singleBlock: String,
+        twoBlocks: String,
+        failPresentationProbe: Boolean,
+    ) {
+        val frame = aacBytes(singleBlock)
+        val multiBlock = aacBytes(twoBlocks)
         val format = assertNotNull(NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true))
-        assertEquals(8, format.channelCount)
         assertContentEquals(aacBytes(asc), format.audioSpecificConfig)
         val observed = NativeAribSiParser.adtsPresentation(frame)
         assertNull(observed.dualMono)
         assertTrue(observed.fixedAdtsConfiguration)
-        val mpeg2 = frame.copyOf().also { it[1] = 0xf9.toByte() }
-        assertFalse(NativeAribSiParser.adtsPresentation(mpeg2).fixedAdtsConfiguration)
+        val multiObservation = NativeAribSiParser.adtsPresentation(multiBlock)
+        assertEquals(observed.configuration, multiObservation.configuration)
+        assertFalse(multiObservation.fixedAdtsConfiguration)
+        assertFalse(multiObservation.hasProgramConfig)
+        if (asc == "11b8") {
+            assertEquals(8, format.channelCount)
+            val mpeg2 = frame.copyOf().also { it[1] = 0xf9.toByte() }
+            assertFalse(NativeAribSiParser.adtsPresentation(mpeg2).fixedAdtsConfiguration)
+        }
 
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
@@ -2239,15 +2269,14 @@ class PlaybackFilterAdmissionTest {
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             ReflectionHelpers.setField(controller, "tuneAccepted", true)
             AacProbeBoundary.failNext.set(failPresentationProbe)
-            fixture.feedAac(frame)
+            repeat(4) { fixture.feedAac(frame) }
             assertFalse(AacProbeBoundary.failNext.get())
+            fixture.feedAac(multiBlock)
             assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
             val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             fixture.feedAac(frame)
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             assertEquals(audio, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio)
@@ -2255,6 +2284,12 @@ class PlaybackFilterAdmissionTest {
             assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
             assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
             assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            if (asc == "1190") {
+                val changed = aacBytes("fff1548001dffc2064000190000e")
+                repeat(2) { fixture.feedAac(changed) }
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+                assertContentEquals(aacBytes("1290"), fixture.configuredAacAsc())
+            }
         }
     }
 
@@ -2279,10 +2314,8 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
             val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, signaled)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, signaled)))
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             assertEquals(signaled, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio)
             assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
@@ -2293,7 +2326,7 @@ class PlaybackFilterAdmissionTest {
 
             val changedAsc = "118004c40400200003ac1043"
             val changed = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = changedAsc))
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, changed)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, changed)))
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
             assertTrue(filter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
             fixture.feedAac(frame)
@@ -2341,9 +2374,7 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             fixture.feedAac(steady)
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
@@ -2394,9 +2425,7 @@ class PlaybackFilterAdmissionTest {
             if (failChangedPce) AacProbeBoundary.failNext.set(true)
             if (pceFirst) fixture.feedAac(second)
             assertFalse(AacProbeBoundary.failNext.get())
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             assertEquals(!pceFirst, started.generation == fixture.pipeline.currentPlaybackGenerationForTest())
             if (!pceFirst) fixture.feedAac(second)
 
@@ -2411,9 +2440,9 @@ class PlaybackFilterAdmissionTest {
             assertEquals(expectedMask, track.format.channelMask)
             if (conflictingPce) return@use
             val readvertised = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200003ac1043"))
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, readvertised)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, readvertised)))
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             fixture.feedAac(steady)
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
@@ -2610,9 +2639,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(fixture.unavailable.isEmpty(), fixture.unavailable.toString())
             assertContentEquals(aacBytes(announced), fixture.configuredAacAsc())
             assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectHE, profile())
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
             repeat(3) { fixture.feedAac(steady) }
             assertContentEquals(aacBytes(lc), fixture.configuredAacAsc())
@@ -3113,9 +3140,7 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(steady)
             assertFalse(AacProbeBoundary.failNext.get())
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
-            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-            maybeStart.isAccessible = true
-            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
             assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
             repeat(3) { fixture.feedAac(steady) }
@@ -4768,18 +4793,14 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(frame)
             if (withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
             val trackBeforeEit = ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack")
-            val maybeStart =
-                MaleicacidLiveSession::class.java
-                    .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
-                    .apply { isAccessible = true }
-            assertEquals(true, maybeStart.invoke(session, service))
+            assertEquals(true, invokeMaybeStartPlayback(session, service))
             assertEquals("2/1", request.selection.audioChannelConfiguration)
             val restartHandler =
                 MaleicacidLiveSession::class.java
                     .getDeclaredMethod("handlePlaybackGenerationRestart", PlaybackPipeline.PlaybackGenerationRestart::class.java)
                     .apply { isAccessible = true }
             restartHandler.invoke(session, restart)
-            assertEquals(true, maybeStart.invoke(session, service))
+            assertEquals(true, invokeMaybeStartPlayback(session, service))
             if (!withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = null)
             val output = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
             assertEquals(mask, output.format.channelMask)
@@ -4787,6 +4808,15 @@ class PlaybackFilterAdmissionTest {
             assertEquals(restart.result.generation, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
+
+    private fun invokeMaybeStartPlayback(
+        session: MaleicacidLiveSession,
+        service: AribService,
+    ): Boolean =
+        MaleicacidLiveSession::class.java
+            .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            .apply { isAccessible = true }
+            .invoke(session, service) as Boolean
 
     private fun installAudioLayoutEvent(
         session: MaleicacidLiveSession,
