@@ -3069,6 +3069,7 @@ class PlaybackFilterAdmissionTest {
         verifySplitRejectedAdts(program48, stereoMixdown, program32, failPresentation = false, packFollowingFrame = true)
         verifyPendingAacHeaderMismatches(program48, program32)
         verifySplitMultiBlockAdts()
+        verifyAacStartupRangeRejections(program48, program32, stereoMixdown)
     }
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
@@ -3203,6 +3204,119 @@ class PlaybackFilterAdmissionTest {
             repeat(expectedBlocks.size) { postCodecCallback(codec, 1, it, null) }
             assertTrue(queued.await(5, TimeUnit.SECONDS))
             assertEquals(expectedBlocks, submitted)
+        }
+    }
+
+    private fun verifyAacStartupRangeRejections(
+        program48: ByteArray,
+        program32: ByteArray,
+        mixdown: ByteArray,
+    ) {
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        val multi32 = aacBytes("fff15400049ffda0a88020040000206400019000060c800070206400019000060c800070")
+        for (failPresentation in listOf(false, true)) {
+            for (rejected in listOf(mixdown, multi32)) {
+                val finalStart = stereo32.size + rejected.size
+                verifyAacStartupRanges(stereo32 + rejected + program32, finalStart, stereo32.indices, program32, failPresentation)
+                verifyAacStartupRanges(
+                    rejected + stereo32 + rejected + program32,
+                    rejected.size + finalStart,
+                    rejected.size until rejected.size + stereo32.size,
+                    program32,
+                    failPresentation,
+                )
+            }
+            for ((incompatible, compatible, program) in listOf(
+                Triple(stereo48, stereo32, program32),
+                Triple(stereo32, stereo48, program48),
+                Triple(mono48, stereo48, program48),
+            )) {
+                verifyAacStartupRanges(incompatible + compatible + program, incompatible.size, IntRange.EMPTY, program, failPresentation)
+                verifyAacStartupRanges(incompatible + program, incompatible.size, IntRange.EMPTY, program, failPresentation)
+                verifyAacStartupRanges(
+                    compatible + incompatible + program,
+                    compatible.size + incompatible.size,
+                    compatible.indices,
+                    program,
+                    failPresentation,
+                )
+            }
+        }
+    }
+
+    private fun verifyAacStartupRanges(
+        bytes: ByteArray,
+        suffixStart: Int,
+        prefix: IntRange,
+        program: ByteArray,
+        failPresentation: Boolean,
+    ) {
+        val partitions = listOf(emptyList(), listOf(3), listOf(suffixStart), listOf(3, suffixStart - 2))
+        for (cuts in partitions) {
+            val chunks = (listOf(0) + cuts + bytes.size).zipWithNext()
+            val kept = listOf(prefix, suffixStart until bytes.size)
+            verifyAacStartupChunks(bytes, chunks, kept, program, failPresentation)
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyAacStartupChunks(
+        bytes: ByteArray,
+        chunks: List<Pair<Int, Int>>,
+        kept: List<IntRange>,
+        program: ByteArray,
+        failPresentation: Boolean,
+    ) {
+        val expectedAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(program, null, completeFrameOnly = true))
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            AacProbeBoundary.failNext.set(failPresentation)
+            val eventOffset = 2
+            val events = chunks.map { (start, end) -> fixture.feedAac(bytes.copyOfRange(start, end), offset = eventOffset) }
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(expectedAsc.audioSpecificConfig, fixture.configuredAacAsc())
+            val expected =
+                chunks.flatMapIndexed { index, (start, end) ->
+                    kept.mapNotNull { range ->
+                        val first = maxOf(start, range.first)
+                        val last = minOf(end, range.last + 1)
+                        if (first < last) Triple(events[index].block, first - start + eventOffset, last - first) else null
+                    }
+                }
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val queued = CountDownLatch(expected.size)
+            val submitted = mutableListOf<Triple<MediaCodec.LinearBlock?, Int, Int>>()
+            native.onInputQueue = {
+                submitted.add(Triple(native.lastInputBlock, native.lastInputOffset, native.lastInputSize))
+                queued.countDown()
+            }
+            repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertEquals(expected, submitted)
+            val returned = mutableSetOf<Int>()
+            for (index in expected.indices.reversed()) {
+                postCodecCallback(codec, 1, index, null)
+                val delivered = CountDownLatch(1)
+                ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+                assertTrue(delivered.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                returned.add(index)
+                for (event in events) {
+                    val finalReturn = expected.indices.none { it !in returned && expected[it].first === event.block }
+                    assertEquals(if (finalReturn) 1 else 0, event.releases)
+                    assertEquals(if (finalReturn) 1 else 0, Shadow.extract<NativeLinearBlock>(event.block).recycles)
+                }
+            }
         }
     }
 
