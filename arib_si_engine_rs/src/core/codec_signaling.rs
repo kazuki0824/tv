@@ -904,32 +904,42 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         );
     }
     let configuration = header.configuration;
-    let (dual_mono, front_pair, element_order, has_program_config) =
-        match aac_elements::parse_frame_with_header(frame, &header) {
-            Some(parsed) => {
-                let dual_mono = parsed.presentation == AacPresentation::DualMono;
-                let front_pair = dual_mono.then(|| {
-                    let tags = parsed.first_elements.map(|(_, tag)| tag);
-                    AacFrontPairDto::new(configuration.sampling_frequency_index as u8, tags)
-                });
-                // 構成0の2要素を、型とタグを各4ビットで並べた比較値にする。
-                let element_order = (configuration.channel_configuration == 0).then(|| {
-                    i32::from(u16::from_be_bytes(
-                        parsed.first_elements.map(|(kind, tag)| (kind << 4) | tag),
-                    ))
-                });
-                (
-                    Some(dual_mono),
-                    front_pair,
-                    element_order,
-                    parsed.has_program_config,
-                )
-            }
-            None => {
-                // 主副を確定できなくても、先頭PCEがあれば構成probeに照合を委ねる。
-                (None, None, None, header.starts_with_program_config(frame))
-            }
-        };
+    let fixed = is_fixed_adts_configuration(configuration);
+    let parsed = if fixed {
+        aac_elements::parse_lc_frame_with_header(frame, &header)
+            .filter(|parsed| parsed.program_config_matches)
+    } else {
+        aac_elements::parse_frame_with_header(frame, &header)
+    };
+    let fixed_adts_configuration = fixed
+        && parsed
+            .as_ref()
+            .is_some_and(|parsed| !parsed.has_program_config);
+    let (dual_mono, front_pair, element_order, has_program_config) = match parsed {
+        Some(parsed) => {
+            let dual_mono = parsed.presentation == AacPresentation::DualMono;
+            let front_pair = dual_mono.then(|| {
+                let tags = parsed.first_elements.map(|(_, tag)| tag);
+                AacFrontPairDto::new(configuration.sampling_frequency_index as u8, tags)
+            });
+            // 構成0の2要素を、型とタグを各4ビットで並べた比較値にする。
+            let element_order = (configuration.channel_configuration == 0).then(|| {
+                i32::from(u16::from_be_bytes(
+                    parsed.first_elements.map(|(kind, tag)| (kind << 4) | tag),
+                ))
+            });
+            (
+                (configuration.mpeg_id == 1).then_some(dual_mono),
+                front_pair,
+                element_order,
+                parsed.has_program_config,
+            )
+        }
+        None => {
+            // 主副を確定できなくても、先頭PCEがあれば構成probeに照合を委ねる。
+            (None, None, None, header.starts_with_program_config(frame))
+        }
+    };
     AacFramePresentationDto {
         status: AacProbeStatusDto::Ready,
         reason: None,
@@ -938,9 +948,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         front_pair,
         element_order,
         has_program_config,
-        fixed_adts_configuration: dual_mono == Some(false)
-            && !has_program_config
-            && is_fixed_adts_configuration(configuration),
+        fixed_adts_configuration,
     }
 }
 
@@ -1086,6 +1094,11 @@ mod tests {
             let result = frame_presentation_dto(&mono);
             assert_eq!(result.dual_mono, in_scope.then_some(false), "{rate} Hz");
             assert_eq!(result.fixed_adts_configuration, in_scope, "{rate} Hz");
+            let mut mpeg4 = mono;
+            mpeg4[1] = 0xf1;
+            let result = frame_presentation_dto(&mpeg4);
+            assert_eq!(result.dual_mono, None, "{rate} Hz");
+            assert!(result.fixed_adts_configuration, "{rate} Hz");
             let AacConfigurationProbe::Ready { configuration } =
                 probe_adts_configuration(&mono, None, false)
             else {
