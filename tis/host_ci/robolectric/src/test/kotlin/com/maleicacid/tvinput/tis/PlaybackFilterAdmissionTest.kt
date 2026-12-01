@@ -2772,7 +2772,7 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
     fun confirmedFixedStereoKeepsPresentationWithoutProbingEachFrame() {
         registerAacDecoder()
@@ -2786,6 +2786,63 @@ class PlaybackFilterAdmissionTest {
         for (pidChanged in listOf(false, true)) {
             verifyMpeg4HeaderMismatchWaitsForPce(pidChanged, failPresentation = false)
             verifyMpeg4HeaderMismatchWaitsForPce(pidChanged, failPresentation = true)
+        }
+        verifySameHeaderMpeg4PidSwitch(matches = true)
+        verifySameHeaderMpeg4PidSwitch(matches = false)
+    }
+
+    private fun verifySameHeaderMpeg4PidSwitch(matches: Boolean) {
+        val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val steady = aacBytes("fff14c00025ffc206400019000060c800070")
+        val mono = aacBytes("fff14c00017ffc01182007")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(program)
+            assertContentEquals(aacBytes("118004c40100200000"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x2c)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            val next = selection.copy(audio = requireNotNull(selection.audio).copy(elementaryPid = TsPid(0x111)))
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            val unknown = steady.copyOf().apply { fill(0, fromIndex = 7) }
+            fixture.feedAac(unknown)
+            assertFalse(ReflectionHelpers.getField(decoder, "configuredAacMatchesInput"))
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            repeat(2) { postCodecCallback(codec, 1, it, null) }
+            val delivered = CountDownLatch(1)
+            ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            val beforeEvidence = nativeCodec.lastInputBlock
+
+            val evidence = fixture.feedAac(if (matches) steady else mono)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            if (matches) {
+                assertEquals(start.generation, generation)
+                assertTrue(ReflectionHelpers.getField(decoder, "configuredAacMatchesInput"))
+                val probes = AacProbeBoundary.presentationProbes.get()
+                val checks = AacProbeBoundary.confirmedAdtsChecks.get()
+                repeat(3) { fixture.feedAac(steady) }
+                assertEquals(probes, AacProbeBoundary.presentationProbes.get())
+                assertEquals(checks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
+                verifyAacRouteRestart(fixture, generation)
+                val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+                assertTrue(routed > generation)
+                fixture.verifyRestartedAac(aacBytes("118004c40100200000"), program, steady, routed)
+            } else {
+                assertTrue(generation > start.generation)
+                assertEquals(1, evidence.releases)
+                repeat(2) { fixture.feedAac(mono) }
+                assertTrue(beforeEvidence === nativeCodec.lastInputBlock)
+                assertNull(fixture.configuredAacAsc())
+                fixture.feedAac(aacBytes("fff14c00025ffca098800000000001182007"))
+                assertContentEquals(aacBytes("118004c400000000"), fixture.configuredAacAsc())
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
         }
     }
 
