@@ -755,10 +755,10 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
     let header = aac_elements::adts_frame_header(frame)?;
     let adts = header.configuration;
-    if header.length != frame.len() || header.raw_data_blocks != 0 || adts.profile != 1 {
+    if header.length != frame.len() || adts.profile != 1 {
         return None;
     }
-    // 配置の確認には音声要素が必要だが、周波数・構成番号の不一致はヘッダで確定できる。
+    // ブロック数によらず、周波数・構成番号の不一致はヘッダで確定できる。
     if matches_aac_layout(
         adts.sampling_frequency_index as u8,
         adts.channel_configuration as u8,
@@ -769,6 +769,7 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
     {
         return Some(false);
     }
+    // 一致の確定には、単一ブロックの音声要素を検証する。
     let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
     if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
         if let Some(config) = lc_asc_program_config(asc) {
@@ -1407,6 +1408,45 @@ mod tests {
         };
         assert_eq!(configuration.audio_specific_config_hex, hex(DUAL_MONO_ASC));
         assert_eq!(configuration.channel_count, 2);
+    }
+
+    #[test]
+    fn inherited_aac_rejects_header_mismatch_before_scanning_blocks() {
+        let stereo_asc = [0x11, 0x90];
+        let mut stereo = [
+            0xff, 0xf1, 0x4c, 0x80, 0x02, 0x7f, 0xfd, 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c, 0x21,
+            0x10, 0x04, 0x60, 0x8c, 0x1c,
+        ];
+        assert_eq!(
+            matches_inherited_aac_configuration(&stereo, &stereo_asc),
+            None
+        );
+        stereo[2] = 0x54;
+        assert_eq!(
+            matches_inherited_aac_configuration(&stereo, &stereo_asc),
+            Some(false)
+        );
+        assert_eq!(
+            matches_inherited_aac_configuration(&stereo, &[0x12, 0x90]),
+            None
+        );
+        assert_eq!(
+            matches_inherited_aac_configuration(&stereo[..18], &stereo_asc),
+            None
+        );
+
+        let mono = [
+            0xff, 0xf1, 0x4c, 0x40, 0x01, 0xff, 0xfd, 0x01, 0x18, 0x20, 0x07, 0x01, 0x18, 0x20,
+            0x07,
+        ];
+        assert_eq!(
+            matches_inherited_aac_configuration(&mono, &stereo_asc),
+            Some(false)
+        );
+        assert_eq!(
+            matches_inherited_aac_configuration(&mono, &[0x11, 0x88]),
+            None
+        );
     }
 
     #[test]
