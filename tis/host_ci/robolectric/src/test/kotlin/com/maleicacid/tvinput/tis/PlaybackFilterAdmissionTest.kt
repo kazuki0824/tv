@@ -3092,6 +3092,38 @@ class PlaybackFilterAdmissionTest {
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             assertTrue(pending.block === Shadow.extract<NativeCodec>(codec).lastInputBlock)
         }
+        val pce21 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val steady21 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val twoBlocks = aacBytes("fff14c0003bffd206400019000060c800070206400019000060c800070")
+        verifyUndecidableAacKeepsRouteRestartCandidate(pce21, steady21, twoBlocks)
+        verifyUndecidableAacKeepsRouteRestartCandidate(pce21, steady21, steady21.copyOf(steady21.size - 1))
+    }
+
+    private fun verifyUndecidableAacKeepsRouteRestartCandidate(
+        pce: ByteArray,
+        steady: ByteArray,
+        undecidable: ByteArray,
+    ) {
+        val asc = aacBytes("118004c40100200000")
+        assertNull(NativeAribSiParser.matchesInheritedAacConfiguration(undecidable, asc))
+        assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(steady, asc))
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(pce)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x2c)
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(undecidable)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            verifyAacRouteRestart(fixture, started.generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > started.generation)
+            fixture.verifyRestartedAac(asc, pce, steady, routed)
+        }
     }
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])

@@ -3079,7 +3079,7 @@ class PlaybackPipeline(
                 } else {
                     null
                 }
-            configuredAacMatchesInput = matches == true
+            if (matches != null) configuredAacMatchesInput = matches
             return matches
         }
 
