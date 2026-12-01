@@ -36,6 +36,7 @@ import com.maleicacid.tvinput.aribsi.NativeSiException
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
+import com.maleicacid.tvinput.aribsi.generated.AdtsConfigurationDto
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
@@ -3222,11 +3223,7 @@ class PlaybackPipeline(
         ): Boolean {
             val observed = receivedAacFrame ?: return false
             val configuration = observed.configuration ?: return false
-            val verifiedMpeg4Program =
-                configuration.mpegId == 0 &&
-                    configuration.channelConfiguration == 0 &&
-                    (verifiedAacInputFormat != null || stream.codecFacts.audioConfigHex != null)
-            if (!observed.fixedAdtsConfiguration && !verifiedMpeg4Program) return false
+            if (!observed.fixedAdtsConfiguration && !hasConfirmedMpeg4Program(configuration)) return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
@@ -3236,6 +3233,12 @@ class PlaybackPipeline(
                 sample.size,
                 configuration,
             )
+        }
+
+        private fun hasConfirmedMpeg4Program(configuration: AdtsConfigurationDto): Boolean {
+            val hasPmtAsc = stream.codecFacts.audioConfigHex != null
+            val confirmed = configuredAacMatchesInput || verifiedAacInputFormat != null || hasPmtAsc
+            return configuration.mpegId == 0 && configuration.channelConfiguration == 0 && confirmed
         }
 
         private fun reportAacPresentationFailure(error: NativeSiException) {
@@ -3287,10 +3290,12 @@ class PlaybackPipeline(
             bytes: ByteArray,
             configured: ByteArray?,
         ) {
-            if (configured != null && matchesInheritedAacConfiguration(bytes, configured) == false) {
+            val matches = configured?.let { matchesInheritedAacConfiguration(bytes, it) }
+            if (matches == false) {
                 restartAfterUnsignaledAacMismatch(null)
                 return
             }
+            if (matches == true) configuredAacMatchesInput = true
             // PMTの指定解除に備え、現在のCodecと異なる確認済み候補も失効を確認する。
             val verified = verifiedAacInputFormat?.let(::aacAsc) ?: return
             if (!verified.contentEquals(configured) && matchesInheritedAacConfiguration(bytes, verified) == false) {
@@ -3325,9 +3330,11 @@ class PlaybackPipeline(
             val pair = if (value.dualMono == null && sameConfiguration) receivedFrontPair else value.frontPair
             val order = value.elementOrder ?: receivedAacElementOrder.takeIf { sameConfiguration }
             val samePresentation = sameConfiguration && aacDualMono == fact && receivedFrontPair == pair
-            // ADTSの規格フィールドと主副が同じでも、判定できた音声要素の配置が変われば照合する。
-            val recheckConfiguration = !sameConfiguration || value.hasProgramConfig || order != receivedAacElementOrder
-            if (recheckConfiguration && updateInBandAacConfiguration(bytes, value, current)) return
+            if (shouldCheckAacConfiguration(sameConfiguration, value, order) &&
+                updateInBandAacConfiguration(bytes, value, current)
+            ) {
+                return
+            }
             val recoveredFrontPair = retryConfiguredFrontPair(value)
             receivedAacElementOrder = order
             receivedAacFrame = value
@@ -3340,6 +3347,22 @@ class PlaybackPipeline(
 
         private fun retryConfiguredFrontPair(value: AacFramePresentationDto): Boolean =
             configuredFrontPairNeedsRetry && value.frontPair != null && updateConfiguredFrontPair()
+
+        // 規格フィールドが同じ場合も、新しいPCE・要素順・切替先の未確認配置を照合する。
+        private fun shouldCheckAacConfiguration(
+            sameConfiguration: Boolean,
+            observed: AacFramePresentationDto,
+            elementOrder: Int?,
+        ): Boolean =
+            !sameConfiguration || observed.hasProgramConfig || elementOrder != receivedAacElementOrder ||
+                needsMpeg4ProgramConfirmation(checkNotNull(observed.configuration))
+
+        private fun needsMpeg4ProgramConfirmation(configuration: AdtsConfigurationDto): Boolean =
+            configuration.mpegId == 0 &&
+                configuration.channelConfiguration == 0 &&
+                !configuredAacMatchesInput &&
+                configuredAacAsc != null &&
+                stream.codecFacts.audioConfigHex == null
 
         // 実入力のPCEは、PMT指定で再生成しない間も後の指定解除に備えて確認する。
         @Suppress("ReturnCount")
@@ -3398,7 +3421,13 @@ class PlaybackPipeline(
             configured: ByteArray,
         ): Boolean {
             if (observed.hasProgramConfig) return false
-            val matches = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured) ?: return false
+            val observedMatch = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured)
+            val matches =
+                observedMatch ?: if (needsMpeg4ProgramConfirmation(checkNotNull(observed.configuration))) {
+                    matchesInheritedAacConfiguration(frame, configured) ?: return false
+                } else {
+                    return false
+                }
             configuredAacMatchesInput = matches
             if (matches) return false
             val replacement =
