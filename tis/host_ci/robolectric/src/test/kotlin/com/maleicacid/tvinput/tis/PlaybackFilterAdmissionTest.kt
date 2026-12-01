@@ -2796,7 +2796,7 @@ class PlaybackFilterAdmissionTest {
         val fixed = aacBytes("fff14c8001dffc2064000190000e")
         val changed = aacBytes("fff15400025ffc206400019000060c800070")
         val program = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
-        Fixture().use { fixture ->
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
