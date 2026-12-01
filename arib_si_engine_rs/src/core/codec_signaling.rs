@@ -441,22 +441,23 @@ pub fn probe_adts_configuration_with_observed_layout(
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
     observation: Option<(AdtsConfigurationDto, u16)>,
-    complete_program_frame_only: bool,
+    complete_frame_only: bool,
 ) -> AacConfigurationProbe {
     let mut cursor = 0usize;
     while let Some(header) = bytes.get(cursor..).and_then(|tail| tail.get(..7)) {
         let Some(header) = aac_elements::read_adts_header(header) else {
-            if complete_program_frame_only {
+            if complete_frame_only {
                 return AacConfigurationProbe::Pending;
             }
             cursor += 1;
             continue;
         };
-        if complete_program_frame_only
+        if complete_frame_only
             && (header.length != bytes.len()
+                || header.length == header.payload
                 || header.raw_data_blocks != 0
-                || header.configuration.channel_configuration != 0
-                || !header.starts_with_program_config(bytes))
+                || (header.configuration.channel_configuration == 0
+                    && !header.starts_with_program_config(bytes)))
         {
             return AacConfigurationProbe::Pending;
         }
@@ -597,7 +598,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                 };
             }
             if pce.element_heights.is_none() {
-                if complete_program_frame_only {
+                if complete_frame_only {
                     return AacConfigurationProbe::Invalid {
                         reason: "PCEの高さ拡張が不正です",
                     };
@@ -621,13 +622,13 @@ pub fn probe_adts_configuration_with_observed_layout(
                     }
                     parsed.map(|parsed| {
                         parsed.program_config_matches
-                            && (!complete_program_frame_only
+                            && (!complete_frame_only
                                 || header.configuration.mpeg_id == 0
                                 || parsed.supported_arib_layout)
                     })
                 })
             };
-            if complete_program_frame_only && checked != Some(true) {
+            if complete_frame_only && checked != Some(true) {
                 return AacConfigurationProbe::Invalid {
                     reason: "PCEとADTSの音声要素を照合できません",
                 };
@@ -1116,6 +1117,23 @@ mod tests {
         let recover = |frame: &[u8]| {
             probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
         };
+        let fixed = [
+            0xff, 0xf1, 0x54, 0x80, 1, 0xdf, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 0x0e,
+        ];
+        assert!(matches!(
+            recover(&fixed),
+            AacConfigurationProbe::Ready { configuration }
+                if configuration.audio_specific_config_hex == "1290"
+        ));
+        assert!(matches!(
+            recover(&fixed[..fixed.len() - 1]),
+            AacConfigurationProbe::Pending
+        ));
+        let header_only = [0xff, 0xf1, 0x54, 0x80, 0, 0xff, 0xfc];
+        assert!(matches!(
+            recover(&header_only),
+            AacConfigurationProbe::Pending
+        ));
         let verified_program = [
             0xff, 0xf9, 0x4c, 0, 3, 0x9f, 0xfc, 0xa0, 0x98, 0x80, 0x80, 4, 0, 3, 0xac, 0x10, 0x43,
             0x20, 0x64, 0, 1, 0x90, 0, 0, 0x0c, 0x80, 0, 0x70,
