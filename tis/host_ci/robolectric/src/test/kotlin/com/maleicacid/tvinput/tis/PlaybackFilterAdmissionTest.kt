@@ -3305,13 +3305,68 @@ class PlaybackFilterAdmissionTest {
         )) {
             val packed = first + changed
             for (cut in listOf(0, 3, first.size + 3, first.size + 10)) {
-                val events = if (cut == 0) listOf(packed) else listOf(packed.copyOfRange(0, cut), packed.copyOfRange(cut, packed.size))
-                verifyPackedAacStartup(events, first, changed, continuation, first.size)
+                verifyPackedAacStartup(splitPackedAac(packed, cut), first, changed, first.size) { fixture ->
+                    repeat(2) { fixture.feedAac(continuation) }
+                }
             }
         }
-        verifyPackedAacStartup(listOf(program48 + program48), program48, program48, stereo48, 2 * program48.size)
-        verifyPackedAacStartup(listOf(program48 + program32 + programMono), program48, programMono, mono48, program48.size)
-        verifyPackedAacStartup(listOf(program48 + program32), program48, program32, stereo32, oldBytes = 0)
+        verifyPackedAacStartup(listOf(program48 + program48), program48, program48, 2 * program48.size) { }
+        verifyPackedAacStartup(listOf(program48 + program32 + programMono), program48, programMono, program48.size) { fixture ->
+            repeat(2) { fixture.feedAac(mono48) }
+        }
+        verifyPackedAacStartup(listOf(program48 + program32), program48, program32, oldBytes = 0) { fixture ->
+            repeat(2) { fixture.feedAac(stereo32) }
+        }
+        verifyPackedAacWithoutChangePce(program48, program32, programMono)
+    }
+
+    private fun splitPackedAac(
+        bytes: ByteArray,
+        cut: Int,
+    ): List<ByteArray> = if (cut == 0) listOf(bytes) else listOf(bytes.copyOfRange(0, cut), bytes.copyOfRange(cut, bytes.size))
+
+    private fun verifyPackedAacWithoutChangePce(
+        program48: ByteArray,
+        program32: ByteArray,
+        programMono: ByteArray,
+    ) {
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        for ((first, noPce, recovery) in listOf(
+            Triple(program48, stereo32, program32),
+            Triple(program32, stereo48, program48),
+            Triple(program48, mono48, programMono),
+        )) {
+            val packed = first + noPce
+            for (cut in listOf(0, 3, first.size + 3, first.size + 10)) {
+                verifyPackedAacStartup(splitPackedAac(packed, cut), first, recovery, first.size) { fixture ->
+                    assertNull(fixture.configuredAacAsc())
+                    fixture.feedAac(noPce)
+                    assertNull(fixture.configuredAacAsc())
+                    fixture.feedAac(recovery)
+                }
+            }
+            verifyPackedAacStartup(listOf(packed + recovery), first, recovery, first.size) { fixture ->
+                fixture.feedAac(noPce)
+            }
+        }
+        val compatible = program48 + stereo48
+        verifyPackedAacStartup(listOf(compatible), program48, program48, compatible.size) { }
+        verifyPackedAacStartup(listOf(program48 + stereo32), program48, program32, oldBytes = 0) { fixture ->
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(stereo32)
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(program32)
+        }
+
+        val inferable = aacBytes("fff84c000280043910206400019000000c800070")
+        val equivalentPce = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        verifyPackedAacStartup(listOf(programMono + inferable), programMono, equivalentPce, programMono.size) { fixture ->
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertNotNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+            fixture.feedAac(inferable)
+        }
     }
 
     @Suppress("LongMethod")
@@ -3319,8 +3374,8 @@ class PlaybackFilterAdmissionTest {
         events: List<ByteArray>,
         first: ByteArray,
         changed: ByteArray,
-        continuation: ByteArray,
         oldBytes: Int,
+        feedContinuation: (Fixture) -> Unit,
     ) {
         val firstAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(first, null, completeFrameOnly = true)).audioSpecificConfig
         val nextAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null, completeFrameOnly = true)).audioSpecificConfig
@@ -3337,7 +3392,7 @@ class PlaybackFilterAdmissionTest {
             val native = Shadow.extract<NativeCodec>(codec)
             if (oldBytes == 0) {
                 // 旧indexが届く前に次のイベントが来ても、変更PCEを待ち直す必要はない。
-                assertEquals(1, fixture.feedAac(continuation).releases)
+                assertEquals(1, fixture.feedAac(first).releases)
                 assertNull(native.lastInputBlock)
             }
             val expectedSizes =
@@ -3364,7 +3419,7 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(initialFilter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
                 assertTrue(samples.all { it.releases == 1 })
             }
-            repeat(2) { fixture.feedAac(continuation) }
+            feedContinuation(fixture)
             assertContentEquals(nextAsc, fixture.configuredAacAsc())
         }
     }
