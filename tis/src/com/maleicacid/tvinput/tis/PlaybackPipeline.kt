@@ -3387,15 +3387,17 @@ class PlaybackPipeline(
                     inBandAacFormat(frame, observed)
                 } catch (_: UnsupportedCodecFormat) {
                     if (!observed.hasProgramConfig) return false
-                    if (current()) {
-                        verifiedAacInputFormat = null
-                        // 棄却したPCEのヘッダを、設定済みASCで確認したヘッダとして残さない。
-                        invalidateAacPresentation()
-                    }
-                    return true
+                    null
                 }
             if (!current()) return false
-            if (observed.hasProgramConfig) verifiedAacInputFormat = format
+            if (observed.hasProgramConfig) {
+                verifiedAacInputFormat = format
+                if (format == null) {
+                    // 構成を確認できなかったPCEのヘッダを、継続照合の基準にしない。
+                    invalidateAacPresentation()
+                    return true
+                }
+            }
             return when {
                 configured == null -> false
                 format == null -> checkUnsignaledAacConfiguration(frame, observed, current, configured)
