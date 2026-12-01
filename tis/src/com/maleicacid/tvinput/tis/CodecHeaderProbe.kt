@@ -42,7 +42,7 @@ internal class CodecHeaderProbe(
     private val adts = ByteArrayOutputStream()
     private var adtsFrameLength = 0
 
-    fun hasPartialAdtsFrame(): Boolean = adts.size() != 0
+    val partialAdtsBytes: Int get() = adts.size()
 
     fun reset() {
         recentCount = 0
