@@ -761,14 +761,14 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
     if header.length != frame.len() || header.raw_data_blocks != 0 || adts.profile != 1 {
         return None;
     }
-    if asc.len() == 2
-        && matches_aac_layout(
-            adts.sampling_frequency_index as u8,
-            adts.channel_configuration as u8,
-            None,
-            false,
-            asc,
-        ) == Some(false)
+    // 配置の確認には音声要素が必要だが、周波数・構成番号の不一致はヘッダで確定できる。
+    if matches_aac_layout(
+        adts.sampling_frequency_index as u8,
+        adts.channel_configuration as u8,
+        None,
+        false,
+        asc,
+    ) == Some(false)
     {
         return Some(false);
     }
@@ -1421,6 +1421,15 @@ mod tests {
         assert_eq!(
             matches_inherited_aac_configuration(&mpeg4_without_pce[..17], &stereo_asc),
             None
+        );
+        let mut different_rate = mpeg4_without_pce;
+        different_rate[2] = 0x54;
+        assert_eq!(
+            matches_inherited_aac_configuration(
+                &different_rate,
+                &[0x11, 0x80, 4, 0xc4, 1, 0, 0x20, 0, 0]
+            ),
+            Some(false)
         );
         assert_eq!(
             matches_inherited_aac_configuration(&stereo, &stereo_asc),
