@@ -1949,6 +1949,25 @@ class TisR51FixedPlanAcceptanceTest {
                 .single()
                 .text == "English",
         )
+
+        val japanese = AribExtendedEventText("jpn", "日本語の詳細")
+        val basicWithDetails =
+            basic.copy(descriptors = basic.descriptors.copy(extendedTexts = listOf(japanese)))
+        val combined =
+            EpgPublicationPolicy()
+                .project(
+                    SiDiscoveryProfile.BS,
+                    3,
+                    listOf(detail, basicWithDetails),
+                    listOf(instance, instance.copy(tableId = 0x58)),
+                ).events
+                .single()
+        check(combined.extendedDescription == japanese.text)
+        check(
+            combined.descriptors.extendedTexts
+                .map { it.languageCode }
+                .toSet() == setOf("jpn", "eng"),
+        )
     }
 
     @Test fun partialSchedulePublishesFutureEventsWithoutExtendingPfDeletionAuthority() {

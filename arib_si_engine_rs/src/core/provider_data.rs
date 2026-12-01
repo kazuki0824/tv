@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PROVIDER_SCHEMA_VERSION: i64 = 1;
 const PROGRAM_SCHEMA_NAME: &str = "maleicacid.tv.program";
@@ -686,6 +686,24 @@ pub fn build_program_provider_data(
         }
         let mut previous_description = None;
         if update_only_extended {
+            let updated_languages: BTreeSet<&str> = data
+                .extended_texts
+                .iter()
+                .map(|text| text.language_code.as_str())
+                .chain(
+                    data.extended_items
+                        .iter()
+                        .map(|item| item.language_code.as_str()),
+                )
+                .collect();
+            previous
+                .extended_texts
+                .retain(|text| !updated_languages.contains(text.language_code.as_str()));
+            previous
+                .extended_items
+                .retain(|item| !updated_languages.contains(item.language_code.as_str()));
+            data.extended_texts.extend(previous.extended_texts);
+            data.extended_items.extend(previous.extended_items);
             previous.extended_texts = data.extended_texts;
             previous.extended_items = data.extended_items;
             data = previous;
@@ -1843,6 +1861,44 @@ mod provider_data_tests {
         assert_eq!(facts["shortLanguage"], "eng");
         assert_eq!(facts["previous"]["shortLanguage"], "jpn");
         assert_eq!(facts["extendedItems"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn detail_update_replaces_only_received_languages() {
+        let mut initial = minimal_program_request_value();
+        initial["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+        ]);
+        initial["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","text":"日本語の詳細"},
+            {"parseStatus":"OK","languageCode":"eng","text":"Previous English details"}
+        ]);
+        initial["extendedItems"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","description":"出演","text":"出演者"},
+            {"parseStatus":"OK","languageCode":"eng","description":"Cast","text":"Previous cast"}
+        ]);
+        let previous = build_program_provider_data(&initial.to_string(), None);
+        assert!(previous.success, "{previous:?}");
+
+        let mut update = minimal_program_request_value();
+        update["updateOnlyExtended"] = serde_json::json!(true);
+        update["source"]["tableId"] = serde_json::json!(0x58);
+        update["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","text":"English details"}
+        ]);
+        let result =
+            build_program_provider_data(&update.to_string(), Some(previous.json.as_bytes()));
+        assert!(result.success, "{result:?}");
+        let stored: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+        assert_eq!(stored["extendedTexts"][0]["text"], "English details");
+        assert_eq!(stored["extendedTexts"][1]["text"], "日本語の詳細");
+        assert_eq!(stored["extendedTexts"].as_array().unwrap().len(), 2);
+        assert_eq!(stored["extendedItems"].as_array().unwrap().len(), 1);
+        assert_eq!(stored["extendedItems"][0]["languageCode"], "jpn");
+        let facts = result.description_merge.unwrap();
+        assert_eq!(facts["shortLanguage"], "jpn");
+        assert_eq!(facts["extendedTexts"], stored["extendedTexts"]);
+        assert_eq!(facts["extendedItems"], stored["extendedItems"]);
     }
 
     #[test]

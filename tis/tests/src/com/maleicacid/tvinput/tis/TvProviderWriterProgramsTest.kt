@@ -167,7 +167,13 @@ class TvProviderWriterProgramsTest {
         val englishTexts = listOf(AribExtendedEventText("eng", "English"))
         val english = detail.copy(descriptors = detail.descriptors.copy(extendedTexts = englishTexts))
         check(writer.upsertProgramsForWindows(listOf(english), emptyList()).updated == 1)
-        check(description() == "映像: HD")
+        check(description() == "出演者の詳細\n映像: HD")
+        val languageCandidates =
+            store.programs.values
+                .single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "first" }
+                .getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(languageCandidates.utf8Contains("出演者の詳細"))
+        check(languageCandidates.utf8Contains("English"))
         check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
         check(description() == "出演者の詳細\n映像: HD")
         verifyLongDescriptionSurvivesBlobLimit(writer, store, first)
