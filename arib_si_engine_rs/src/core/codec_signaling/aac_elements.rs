@@ -100,26 +100,27 @@ pub(super) fn parse_lc_frame_with_header(
     inspect_lc_frame(frame, header).0
 }
 
-/// 音声要素のタグ矛盾は、それより後ろの構文が破損していても確定できる。
+/// 音声要素で確定したPCEとの矛盾を、構文未判定とは区別する。
 pub(super) fn inspect_lc_frame(
     frame: &[u8],
     header: &AdtsHeader,
 ) -> (Option<ParsedAacFrame>, bool) {
-    let mut tag_mismatch = false;
-    let parsed = scan_lc_frame(frame, header, &mut tag_mismatch);
-    (parsed, tag_mismatch)
+    let mut program_mismatch = false;
+    let parsed = scan_lc_frame(frame, header, &mut program_mismatch);
+    (parsed, program_mismatch)
 }
 
 fn scan_lc_frame(
     frame: &[u8],
     header: &AdtsHeader,
-    tag_mismatch: &mut bool,
+    program_mismatch: &mut bool,
 ) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
+    let mpeg4 = header.configuration.mpeg_id == 0;
     if header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
-        || (header.configuration.mpeg_id == 1 && !(3..=8).contains(&frequency))
+        || (!mpeg4 && !(3..=8).contains(&frequency))
         || header.length != frame.len()
         || header.raw_data_blocks != 0
     {
@@ -146,18 +147,28 @@ fn scan_lc_frame(
                 {
                     return None;
                 }
-                audio_elements += 1;
-                let instance = bits.read_unique_element_tag(&mut tags[element])?;
-                if configuration == 0
-                    && pce
-                        .as_ref()
-                        .is_some_and(|program| program.element_tags[element] & (1 << instance) == 0)
-                {
-                    *tag_mismatch = true;
+                let tag = bits.read(4)? as u8;
+                let tag_bit = 1 << tag;
+                let duplicate = tags[element] & tag_bit != 0;
+                let element_ref = (element as u8, tag);
+                let program = pce.as_ref().filter(|_| configuration == 0);
+                if program.is_some_and(|program| {
+                    duplicate
+                        || program.element_tags[element] & tag_bit == 0
+                        || program
+                            .arib_element_order
+                            .is_some_and(|order| order.get(audio_elements) != Some(&element_ref))
+                }) {
+                    *program_mismatch = true;
                     return None;
                 }
+                if duplicate {
+                    return None;
+                }
+                tags[element] |= tag_bit;
+                audio_elements += 1;
                 if let Some(slot) = next_element.next() {
-                    *slot = (element as u8, instance);
+                    *slot = element_ref;
                 }
                 let shared = if element == 1 && bits.read(1)? != 0 {
                     let window = Window::read(&mut bits, frequency)?;
@@ -174,6 +185,7 @@ fn scan_lc_frame(
                     channel(
                         &mut bits,
                         frequency,
+                        mpeg4,
                         shared.as_ref(),
                         index == 1 && shared.is_some(),
                     )?;
@@ -213,6 +225,14 @@ fn scan_lc_frame(
             7 => break,
             _ => return None,
         }
+    }
+    if configuration == 0
+        && pce
+            .as_ref()
+            .is_some_and(|program| program.element_tags != tags)
+    {
+        *program_mismatch = true;
+        return None;
     }
     bits.align()?;
     if bits.offset != bits.bytes.len() * 8
@@ -336,6 +356,7 @@ impl Window {
 fn channel(
     bits: &mut AudioConfigBits<'_>,
     frequency: u8,
+    mpeg4: bool,
     shared: Option<&Window>,
     intensity_allowed: bool,
 ) -> Option<()> {
@@ -354,7 +375,7 @@ fn channel(
         let mut band = 0;
         while band < window.bands {
             let book = bits.read(4)? as usize;
-            if matches!(book, 12 | 13) || (book >= 14 && !intensity_allowed) {
+            if book == 12 || (book == 13 && !mpeg4) || (book >= 14 && !intensity_allowed) {
                 return None;
             }
             let mut length = 0;
@@ -376,8 +397,13 @@ fn channel(
         }
     }
     let mut scale = gain;
+    let mut first_noise_band = true;
     for &book in &books {
-        if book != 0 {
+        if book == 13 && first_noise_band {
+            // MPEG-4 AAC PNSはチャンネルの最初の帯域だけ9ビットの値を持つ。
+            bits.skip(9)?;
+            first_noise_band = false;
+        } else if book != 0 {
             let delta = bits.symbol(0)? as i32 - 60;
             if book <= 11 {
                 scale += delta;
@@ -548,6 +574,24 @@ mod tests {
                 (AacConfigurationProbe::Pending, None) => {}
                 _ => panic!("帯域内PCEの構成照合結果が異なります"),
             }
+        }
+        let mut reversed_without_end = reversed[..reversed.len() - 1].to_vec();
+        reversed_without_end[5] = 0x60;
+        let mut duplicated = ordered;
+        duplicated[21] = 0x06;
+        let missing = [
+            0xff, 0xf9, 0x4c, 0, 2, 0x5f, 0xfc, 0xa0, 0x98, 0x80, 0x80, 4, 0, 3, 0xac, 0x10, 0x43,
+            0xe0,
+        ];
+        for invalid in [
+            &reversed_without_end,
+            duplicated.as_slice(),
+            missing.as_slice(),
+        ] {
+            assert!(matches!(
+                probe_adts_configuration(invalid, None, true),
+                AacConfigurationProbe::Pending
+            ));
         }
     }
 
