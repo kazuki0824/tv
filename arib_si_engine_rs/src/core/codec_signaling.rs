@@ -615,8 +615,8 @@ pub fn probe_adts_configuration_with_observed_layout(
                 Some(true)
             } else {
                 bytes.get(cursor..frame_end).and_then(|frame| {
-                    let (parsed, tag_mismatch) = aac_elements::inspect_lc_frame(frame, &header);
-                    if tag_mismatch {
+                    let (parsed, program_mismatch) = aac_elements::inspect_lc_frame(frame, &header);
+                    if program_mismatch {
                         return Some(false);
                     }
                     parsed.map(|parsed| {
@@ -632,7 +632,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                     reason: "PCEとADTSの音声要素を照合できません",
                 };
             }
-            // 構成待ちでは、完全な音声要素と矛盾するPCEを飛ばして次の入力を確認する。
+            // 構成待ちでは、音声要素と矛盾するPCEを飛ばして次の入力を確認する。
             if checked == Some(false) {
                 cursor = frame_end;
                 continue;
@@ -990,7 +990,8 @@ mod tests {
     use super::*;
 
     const DUAL_MONO_ADTS: &[u8] = &[
-        0xff, 0xf1, 0x4c, 0, 2, 0x1f, 0xfc, 0xa0, 0x99, 0, 0, 0, 2, 1, 0xab, 0xe0,
+        0xff, 0xf1, 0x4c, 0, 0x02, 0xff, 0xfc, 0xa0, 0x99, 0, 0, 0, 0x02, 0x01, 0xab, 0, 0, 0, 0,
+        0x10, 0, 0, 0x38,
     ];
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
 
