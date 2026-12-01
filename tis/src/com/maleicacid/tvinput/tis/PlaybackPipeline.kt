@@ -1086,6 +1086,7 @@ class PlaybackPipeline(
                             }
                             enqueuePlaybackFilterEvents(events, { reportCapacityLoss(filter) }, isAudio = isAudio) {
                                 var nextEvent = 0
+                                var packedAacContinuation = false
                                 runCatching {
                                     try {
                                         while (nextEvent < events.size) {
@@ -1116,6 +1117,10 @@ class PlaybackPipeline(
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.VALID_SAMPLE, isAudio)
                                                 val target = (if (isAudio) targetAudioDecoder else targetVideoDecoder) ?: continue
+                                                if (target is AudioDecoderPipeline && target.consumePackedAacContinuation(sample)) {
+                                                    packedAacContinuation = true
+                                                    continue
+                                                }
                                                 // queueは受理・拒否とも入力を所有し、自身の失敗時にも解放を保持する。
                                                 if (isAudio && targetAudioDecoder?.allowsInput(sample, ::inputIsCurrent) == false) continue
                                                 if (!inputIsCurrent()) continue
@@ -1127,6 +1132,9 @@ class PlaybackPipeline(
                                                     if (pending != null) releaseMediaSample(pending) else releaseMediaEvent(event)
                                                 }
                                             }
+                                        }
+                                        if (packedAacContinuation && inputIsCurrent()) {
+                                            targetAudioDecoder?.finishPackedAacContinuation()
                                         }
                                     } finally {
                                         // 途中失敗でも未処理分を回収する。処理済み・decoder所有分には触れない。
@@ -1948,7 +1956,7 @@ class PlaybackPipeline(
 
         protected var codec: MediaCodec? = null
         private var decoderReleased = false
-        private val configurationProbe by lazy { CodecHeaderProbe(configurationProbeKind) }
+        protected val configurationProbe by lazy { CodecHeaderProbe(configurationProbeKind) }
         private val pendingSamples = java.util.ArrayDeque<MediaSample>()
         private var startupAacInputEnd = 0L
         private var startupAacProbeEnd = 0L
@@ -2149,8 +2157,8 @@ class PlaybackPipeline(
             }
             val input = mapped.slice()
             startupAacFormatWaiting?.let { waiting ->
-                val completed = configurationProbe.find(input) { true }
-                if (completed || !configurationProbe.hasPartialAdtsFrame()) startupAacFormatWaiting = null
+                configurationProbe.find(input) { false }
+                if (!configurationProbe.hasPartialAdtsFrame()) startupAacFormatWaiting = null
                 return waiting.takeIf { startupAacFormatWaiting == null }
             }
             var format: MediaFormat? = null
@@ -2911,6 +2919,7 @@ class PlaybackPipeline(
 
         fun invalidateAudioInput() {
             startupAacFormat = null
+            if (packedAacChange != null) configurationProbe.reset()
             packedAacChange = null
             aacInputCurrent = null
             invalidateAacInputConfiguration()
@@ -2967,8 +2976,6 @@ class PlaybackPipeline(
             current: () -> Boolean,
         ): Boolean {
             if (kind != AudioCodecKind.AAC_ADTS) return true
-            // 旧Codecの入力indexがまだ届かない場合も、別イベントの構成変更と同じ時点で切り替える。
-            if (restartForPackedAacChange()) return false
             val mapped = mapAacSample(sample) ?: return true
             // 構成用の単一ブロックを既存の起動期限内で待つ。
             if (!hasConfiguredCodec() && completeAdtsLcBlockCount(mapped) > 1) return false
@@ -3493,15 +3500,36 @@ class PlaybackPipeline(
             get() = kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
         override fun onPendingInputDrained() {
-            restartForPackedAacChange()
+            finishPackedAacContinuation()
         }
 
-        private fun restartForPackedAacChange(): Boolean {
-            val change = packedAacChange ?: return false
-            packedAacChange = null
-            val restart = inspectStartupAacTail
-            if (restart) restartAfterUnsignaledAacMismatch(change.format)
-            return restart
+        fun consumePackedAacContinuation(sample: MediaSample): Boolean {
+            var change = packedAacChange ?: return false
+            val inspect = inspectStartupAacTail
+            if (inspect) {
+                // 旧Filterの入力は通常どおり返却し、切替前に到着済みの構成だけを引き継ぐ。
+                val input = sample.block.map().duplicate()
+                input.position(sample.offset)
+                input.limit(sample.offset + sample.size)
+                configurationProbe.find(input) { frame ->
+                    val asc = change.format?.let(::aacAsc)
+                    packedAacConfigurationChange(frame, asc)?.let { change = it }
+                    false
+                }
+                packedAacChange = change
+            } else {
+                configurationProbe.reset()
+                packedAacChange = null
+            }
+            return inspect
+        }
+
+        fun finishPackedAacContinuation() {
+            val change = packedAacChange ?: return
+            if (!configurationProbe.hasPartialAdtsFrame()) {
+                packedAacChange = null
+                if (inspectStartupAacTail) restartAfterUnsignaledAacMismatch(change.format)
+            }
         }
 
         @Suppress("ReturnCount")
