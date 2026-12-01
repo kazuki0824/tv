@@ -30,7 +30,6 @@ impl AacFrontPairDto {
 #[serde(rename_all = "camelCase")]
 pub struct AacFramePresentationDto {
     pub status: AacProbeStatusDto,
-    pub reason: Option<String>,
     pub configuration: Option<AdtsConfigurationDto>,
     pub dual_mono: Option<bool>,
     pub front_pair: Option<AacFrontPairDto>,
@@ -69,10 +68,9 @@ impl AdtsConfigurationDto {
 }
 
 impl AacFramePresentationDto {
-    pub fn unresolved(status: AacProbeStatusDto, reason: Option<&str>) -> Self {
+    pub fn unresolved(status: AacProbeStatusDto) -> Self {
         Self {
             status,
-            reason: reason.map(str::to_owned),
             configuration: None,
             dual_mono: None,
             front_pair: None,
