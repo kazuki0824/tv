@@ -2514,21 +2514,21 @@ class PlaybackFilterAdmissionTest {
         val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
         val withoutPce32 = aacBytes("fff15400025ffc206400019000060c800070")
         val conflictingRate = aacBytes("fff15400033ffca0988020040000206400019000060c800070")
-        val pendingPce = program32.copyOf().also { it[6] = 0xfd.toByte() }
+        val twoBlockHeaderWithPce32 = program32.copyOf().also { it[6] = 0xfd.toByte() }
         val programMono = aacBytes("fff14c00025ffca098800000000001182007")
         val withoutPceMono = aacBytes("fff14c00017ffc01182007")
         val conflictingMono = aacBytes("fff14c00025ffca0a880000000001182007")
-        assertFailsWith<IllegalArgumentException> {
-            NativeAribSiParser.probeAacConfiguration(conflictingRate, null, completeFrameOnly = true)
+        val twoBlocksWithMonoPce = aacBytes("fff14c0002dffda09880000000000118200701182007")
+        for (unconfirmed in listOf(conflictingRate, conflictingMono, twoBlockHeaderWithPce32, twoBlocksWithMonoPce)) {
+            assertFailsWith<IllegalArgumentException> {
+                NativeAribSiParser.probeAacConfiguration(unconfirmed, null, completeFrameOnly = true)
+            }
         }
-        assertFailsWith<IllegalArgumentException> {
-            NativeAribSiParser.probeAacConfiguration(conflictingMono, null, completeFrameOnly = true)
-        }
-        assertNull(NativeAribSiParser.probeAacConfiguration(pendingPce, null, completeFrameOnly = true))
         for (failPcePresentation in listOf(false, true)) {
             verifyMpeg4InputAfterUnconfirmedPce(conflictingRate, program32, withoutPce32, failPcePresentation)
-            verifyMpeg4InputAfterUnconfirmedPce(pendingPce, program32, withoutPce32, failPcePresentation)
+            verifyMpeg4InputAfterUnconfirmedPce(twoBlockHeaderWithPce32, program32, withoutPce32, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failPcePresentation)
+            verifyMpeg4InputAfterUnconfirmedPce(twoBlocksWithMonoPce, programMono, withoutPceMono, failPcePresentation)
         }
         verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failNextPresentation = true)
     }
