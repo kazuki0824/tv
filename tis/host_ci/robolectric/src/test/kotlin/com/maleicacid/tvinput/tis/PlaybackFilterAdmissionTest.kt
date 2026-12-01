@@ -2399,6 +2399,40 @@ class PlaybackFilterAdmissionTest {
         val mpeg4 = aacBytes("fff14c8001c0042064000190000e")
         verifyConfirmedFixedStereo(mpeg2, unprotectedMpeg2, payloadOffset = 9, dualMono = false)
         verifyConfirmedFixedStereo(mpeg4, mpeg4, payloadOffset = 7, dualMono = null)
+        verifyFixedRateChangeWithFailedPresentation()
+    }
+
+    private fun verifyFixedRateChangeWithFailedPresentation() {
+        val initial = aacBytes("fff14c8001dffc2064000190000e")
+        val changed = aacBytes("fff1548001dffc2064000190000e")
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            repeat(2) { fixture.feedAac(initial) }
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(changed.copyOf(changed.size - 1))
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(changed)
+            assertFalse(AacProbeBoundary.failNext.get())
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            repeat(3) {
+                AacProbeBoundary.failNext.set(true)
+                fixture.feedAac(changed)
+                assertFalse(AacProbeBoundary.failNext.get())
+                assertContentEquals(aacBytes("1290"), fixture.configuredAacAsc())
+                assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
+        }
     }
 
     private fun verifyConfirmedFixedStereo(
@@ -5885,7 +5919,7 @@ class PlaybackFilterAdmissionTest {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
             observedElementOrder: Int,
-            completeProgramFrameOnly: Boolean,
+            completeFrameOnly: Boolean,
         ): AacConfigurationProbeDto {
             if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
                 throw NativeSiException("JNI_INPUT", "新ASC合成の障害注入")
@@ -5902,7 +5936,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeProgramFrameOnly),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeFrameOnly),
             )
         }
 

@@ -2848,7 +2848,7 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
-                    recoverAacProgramConfig(bytes, current)
+                    recoverAacConfiguration(bytes, current)
                 }
             }
         }
@@ -2886,9 +2886,9 @@ class PlaybackPipeline(
             )
         }
 
-        // 主副の構文判定と独立した構成probeで、同じ完全フレームの先頭PCEを回収する。
+        // 主副の判定に失敗しても、同じ完全フレームの固定ヘッダまたは照合済みPCEから構成を取得する。
         @Suppress("ReturnCount")
-        private fun recoverAacProgramConfig(
+        private fun recoverAacConfiguration(
             bytes: ByteArray,
             current: () -> Boolean,
         ) {
@@ -2897,7 +2897,7 @@ class PlaybackPipeline(
                     NativeAribSiParser.probeAacConfiguration(
                         bytes,
                         null,
-                        completeProgramFrameOnly = true,
+                        completeFrameOnly = true,
                     ) ?: return
                 if (!current()) return
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
@@ -2905,7 +2905,7 @@ class PlaybackPipeline(
                 val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (_: IllegalArgumentException) {
-                // 完全な先頭PCEを持つ入力で構成が不正なら、現入力の候補を失効させる。
+                // 完全な入力で構成が不正なら、現入力の候補を失効させる。
                 if (current()) verifiedAacInputFormat = null
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
