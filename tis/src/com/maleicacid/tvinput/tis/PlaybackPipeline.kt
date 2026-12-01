@@ -2775,11 +2775,15 @@ class PlaybackPipeline(
 
         fun invalidateAudioInput() {
             startupAacFormat = null
-            configuredAacMatchesInput = false
             aacInputCurrent = null
-            verifiedAacInputFormat = null
+            invalidateAacInputConfiguration()
             clearReceivedAacPresentation()
             onAudioPresentationChanged(generation)
+        }
+
+        private fun invalidateAacInputConfiguration() {
+            configuredAacMatchesInput = false
+            verifiedAacInputFormat = null
         }
 
         private fun clearReceivedAacPresentation() {
@@ -2876,7 +2880,7 @@ class PlaybackPipeline(
 
         private fun hasConfirmedMpeg4Program(configuration: AdtsConfigurationDto): Boolean {
             val hasPmtAsc = stream.codecFacts.audioConfigHex != null
-            val confirmed = configuredAacMatchesInput || verifiedAacInputFormat != null || hasPmtAsc
+            val confirmed = configuredAacMatchesInput || hasPmtAsc
             return configuration.mpegId == 0 && configuration.channelConfiguration == 0 && confirmed
         }
 
@@ -2923,7 +2927,7 @@ class PlaybackPipeline(
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (_: IllegalArgumentException) {
                 // 完全な入力で構成が不正なら、現入力の候補を失効させる。
-                if (current()) verifiedAacInputFormat = null
+                if (current()) invalidateAacInputConfiguration()
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
             }
@@ -2933,12 +2937,10 @@ class PlaybackPipeline(
             bytes: ByteArray,
             configured: ByteArray?,
         ) {
-            val matches = configured?.let { matchesInheritedAacConfiguration(bytes, it) }
-            if (matches == false) {
+            if (configured != null && confirmAacInputConfiguration(bytes, configured) == false) {
                 restartAfterUnsignaledAacMismatch(null)
                 return
             }
-            if (matches == true) configuredAacMatchesInput = true
             // PMTの指定解除に備え、現在のCodecと異なる確認済み候補も失効を確認する。
             val verified = verifiedAacInputFormat?.let(::aacAsc) ?: return
             if (!verified.contentEquals(configured) && matchesInheritedAacConfiguration(bytes, verified) == false) {
@@ -3030,12 +3032,13 @@ class PlaybackPipeline(
                 }
             if (!current()) return false
             if (observed.hasProgramConfig) {
-                verifiedAacInputFormat = format
                 if (format == null) {
                     // 構成を確認できなかったPCEのヘッダを、継続照合の基準にしない。
+                    invalidateAacInputConfiguration()
                     invalidateAacPresentation()
                     return true
                 }
+                verifiedAacInputFormat = format
             }
             return when {
                 configured == null -> false
@@ -3062,6 +3065,24 @@ class PlaybackPipeline(
             return changed && restartPlaybackWithAacFormat(generation, format)
         }
 
+        // 主副の観測と回復の双方で、旧ASCと現入力の一致を同じ基準で更新する。
+        private fun confirmAacInputConfiguration(
+            frame: ByteArray,
+            configured: ByteArray,
+            observed: AacFramePresentationDto? = null,
+        ): Boolean? {
+            val observedMatch = observed?.let { NativeAribSiParser.matchesObservedAacConfiguration(it, configured) }
+            val header = observed?.configuration
+            val matches =
+                observedMatch ?: if (header == null || needsMpeg4ProgramConfirmation(header)) {
+                    matchesInheritedAacConfiguration(frame, configured)
+                } else {
+                    null
+                }
+            configuredAacMatchesInput = matches == true
+            return matches
+        }
+
         // 不一致が確定したら、配置を合成できなくても旧Codecへの投入を止める。
         @Suppress("ReturnCount")
         private fun checkUnsignaledAacConfiguration(
@@ -3071,15 +3092,7 @@ class PlaybackPipeline(
             configured: ByteArray,
         ): Boolean {
             if (observed.hasProgramConfig) return false
-            val observedMatch = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured)
-            val matches =
-                observedMatch ?: if (needsMpeg4ProgramConfirmation(checkNotNull(observed.configuration))) {
-                    matchesInheritedAacConfiguration(frame, configured) ?: return false
-                } else {
-                    return false
-                }
-            configuredAacMatchesInput = matches
-            if (matches) return false
+            if (confirmAacInputConfiguration(frame, configured, observed) != false) return false
             val replacement =
                 if (observed.elementOrder == null) {
                     null
