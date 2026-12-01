@@ -1820,6 +1820,8 @@ class PlaybackFilterAdmissionTest {
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
         verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
+        verifyWithdrawnPmtFixedAac7(failPresentationProbe = false)
+        verifyWithdrawnPmtFixedAac7(failPresentationProbe = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
@@ -1829,6 +1831,49 @@ class PlaybackFilterAdmissionTest {
         verifyAacStartupSkipsKnownPceMismatch()
         verifyAacChangeFromFixedHeaderOrMpeg4Program()
         verifyHeAacWithdrawalKeepsCoreProgramLayout()
+    }
+
+    private fun verifyWithdrawnPmtFixedAac7(failPresentationProbe: Boolean) {
+        val frame = aacBytes("fff14dc003fffc011820010880230460231004608c04a2008c11818460001c")
+        val asc = "11b8"
+        val format = assertNotNull(NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true))
+        assertEquals(8, format.channelCount)
+        assertContentEquals(aacBytes(asc), format.audioSpecificConfig)
+        val observed = NativeAribSiParser.adtsPresentation(frame)
+        assertNull(observed.dualMono)
+        assertTrue(observed.fixedAdtsConfiguration)
+        val mpeg2 = frame.copyOf().also { it[1] = 0xf9.toByte() }
+        assertFalse(NativeAribSiParser.adtsPresentation(mpeg2).fixedAdtsConfiguration)
+
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            AacProbeBoundary.failNext.set(failPresentationProbe)
+            fixture.feedAac(frame)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            maybeStart.isAccessible = true
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            fixture.feedAac(frame)
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(audio, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio)
+            assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
+            assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+        }
     }
 
     private fun verifyLatePmtAacConfiguration() {
@@ -3665,7 +3710,7 @@ class PlaybackFilterAdmissionTest {
         assertEquals(AacProbeStatusDto.Pending, NativeAribSiParser.adtsPresentation(dual.copyOf(12)).status)
         val tooLarge = NativeAribSiParser.adtsPresentation(ByteArray(8192))
         assertEquals(AacProbeStatusDto.Invalid, tooLarge.status)
-        assertTrue(!tooLarge.reason.isNullOrEmpty())
+        assertNull(tooLarge.configuration)
         assertEquals(AacProbeStatusDto.Invalid, NativeAribSiParser.adtsPresentation(ByteArray(8)).status)
         val native = NativeAribSiParser::class.java.getDeclaredMethod("probeDualMono", ByteArray::class.java)
         native.isAccessible = true

@@ -966,10 +966,9 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_pro
         Ok(bytes) => {
             maleicacid_arib_si_engine_core::codec_signaling::frame_presentation_dto(&bytes)
         }
-        Err(CodecInputFailure::TooLarge) => AacFramePresentationDto::unresolved(
-            AacProbeStatusDto::Invalid,
-            Some("ADTS入力が8191 byteを超えています"),
-        ),
+        Err(CodecInputFailure::TooLarge) => {
+            AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid)
+        }
         Err(CodecInputFailure::Jni(error)) => {
             return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
                 as jobject

@@ -464,10 +464,7 @@ pub fn probe_adts_configuration_with_observed_layout(
         let header_size = header.payload;
         let object_type = header.configuration.profile as u8 + 1;
         let frequency_index = header.configuration.sampling_frequency_index as u8;
-        let Some(frequency) = audio_frequency(frequency_index) else {
-            cursor += 1;
-            continue;
-        };
+        let frequency = header.sampling_frequency;
         let configuration = header.configuration.channel_configuration as u8;
         if object_type != 2 || header.raw_data_blocks != 0 {
             return AacConfigurationProbe::Invalid {
@@ -900,26 +897,21 @@ pub fn matches_confirmed_adts(
 
 fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
     (1..=6).contains(&configuration.channel_configuration)
+        || (configuration.mpeg_id == 0 && configuration.channel_configuration == 7)
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     if frame.len() < 7 {
-        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending, None);
+        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending);
     }
     let Some(header) = aac_elements::adts_frame_header(frame) else {
-        return AacFramePresentationDto::unresolved(
-            AacProbeStatusDto::Invalid,
-            Some("ADTSヘッダが不正です"),
-        );
+        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid);
     };
     if frame.len() < header.length {
-        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending, None);
+        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Pending);
     }
     if frame.len() != header.length {
-        return AacFramePresentationDto::unresolved(
-            AacProbeStatusDto::Invalid,
-            Some("ADTSの宣言長が入力と一致しません"),
-        );
+        return AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid);
     }
     let configuration = header.configuration;
     let fixed = is_fixed_adts_configuration(configuration);
@@ -960,7 +952,6 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     };
     AacFramePresentationDto {
         status: AacProbeStatusDto::Ready,
-        reason: None,
         configuration: Some(configuration),
         dual_mono,
         front_pair,
