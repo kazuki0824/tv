@@ -1076,7 +1076,7 @@ class PlaybackPipeline(
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.VALID_SAMPLE, isAudio)
                                                 val target = (if (isAudio) targetAudioDecoder else targetVideoDecoder) ?: continue
                                                 // queueは受理・拒否とも入力を所有し、自身の失敗時にも解放を保持する。
-                                                if (isAudio) targetAudioDecoder?.observeAac(sample, ::inputIsCurrent)
+                                                if (isAudio && targetAudioDecoder?.allowsInput(sample, ::inputIsCurrent) == false) continue
                                                 if (!inputIsCurrent()) continue
                                                 decoderOwnsEvent = true
                                                 target.queue(sample)
@@ -2820,22 +2820,33 @@ class PlaybackPipeline(
 
         // ADTSの固定ヘッダ長と13ビットのフレーム長に収まる現入力だけを検査する。
         @Suppress("ReturnCount", "MagicNumber")
-        fun observeAac(
+        fun allowsInput(
             sample: MediaSample,
             current: () -> Boolean,
-        ) {
-            if (kind != AudioCodecKind.AAC_ADTS || sample.size !in 7..8191) return
-            val mapped = runCatching { sample.block.map().duplicate() }.getOrNull() ?: return
-            if (sample.offset > mapped.limit() - sample.size) return
+        ): Boolean {
+            if (kind != AudioCodecKind.AAC_ADTS || sample.size !in 7..8191) return true
+            val mapped = runCatching { sample.block.map().duplicate() }.getOrNull() ?: return true
+            if (sample.offset > mapped.limit() - sample.size) return true
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
-            if (canKeepAacConfiguration(mapped, sample, current)) return
+            // 構成を確定できないイベントは返却し、既存の起動期限内で単一ブロックを待つ。
+            if (!hasConfiguredCodec() && isCompleteMultiblockAdtsLc(mapped)) return false
+            if (canKeepAacConfiguration(mapped, sample, current)) return true
             val bytes =
                 runCatching {
                     val bytes = ByteArray(sample.size)
                     mapped.get(bytes)
                     bytes
-                }.getOrNull() ?: return
+                }.getOrNull() ?: return true
+            observeAac(sample, bytes, current)
+            return true
+        }
+
+        private fun observeAac(
+            sample: MediaSample,
+            bytes: ByteArray,
+            current: () -> Boolean,
+        ) {
             aacInputCurrent = current
             try {
                 val value = NativeAribSiParser.adtsPresentation(bytes)
@@ -2852,6 +2863,10 @@ class PlaybackPipeline(
                 }
             }
         }
+
+        private fun isCompleteMultiblockAdtsLc(frame: ByteBuffer): Boolean =
+            frame.remaining() >= Long.SIZE_BYTES &&
+                NativeAribSiParser.isCompleteMultiblockAdtsLc(frame.getLong(frame.position()), frame.remaining())
 
         @Suppress("MagicNumber", "ReturnCount")
         private fun canKeepAacConfiguration(
@@ -2904,6 +2919,7 @@ class PlaybackPipeline(
             bytes: ByteArray,
             current: () -> Boolean,
         ) {
+            val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
             try {
                 val configuration =
                     NativeAribSiParser.probeAacConfiguration(
@@ -2912,7 +2928,6 @@ class PlaybackPipeline(
                         completeFrameOnly = true,
                     )
                 if (!current()) return
-                val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configuration == null) {
                     checkAacConfigurationWithoutFormat(bytes, configured)
                     return
@@ -2921,10 +2936,22 @@ class PlaybackPipeline(
                 verifiedAacInputFormat = format
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (_: IllegalArgumentException) {
-                // 完全な入力で構成が不正なら、現入力の候補を失効させる。
-                if (current()) invalidateAacInputConfiguration()
+                if (current()) {
+                    invalidateAacInputConfiguration()
+                    checkRejectedMultiblockAacConfiguration(bytes, configured)
+                }
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
+            }
+        }
+
+        private fun checkRejectedMultiblockAacConfiguration(
+            bytes: ByteArray,
+            configured: ByteArray?,
+        ) {
+            // 複数ブロックでは先頭PCEを検証できなくても、固定ヘッダの不一致を使える。
+            if (configured != null && isCompleteMultiblockAdtsLc(ByteBuffer.wrap(bytes))) {
+                checkAacConfigurationWithoutFormat(bytes, configured)
             }
         }
 
@@ -3038,6 +3065,7 @@ class PlaybackPipeline(
                     // 構成を確認できなかった観測を、継続照合の基準にしない。
                     invalidateAacInputConfiguration()
                     invalidateAacPresentation()
+                    checkRejectedMultiblockAacConfiguration(frame, configured)
                     return true
                 }
                 verifiedAacInputFormat = format
