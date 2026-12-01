@@ -3275,7 +3275,7 @@ class PlaybackPipeline(
                 if (!current()) return
                 val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configuration == null) {
-                    checkConfigurationAfterRecovery(bytes, configured)
+                    checkAacConfigurationWithoutFormat(bytes, configured)
                     return
                 }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
@@ -3289,7 +3289,7 @@ class PlaybackPipeline(
             }
         }
 
-        private fun checkConfigurationAfterRecovery(
+        private fun checkAacConfigurationWithoutFormat(
             bytes: ByteArray,
             configured: ByteArray?,
         ) {
@@ -3385,7 +3385,10 @@ class PlaybackPipeline(
                 } catch (_: UnsupportedCodecFormat) {
                     if (!observed.hasProgramConfig) {
                         // 採用できなかったヘッダを次回の継続照合に使わない。
-                        if (current()) invalidateAacPresentation()
+                        if (current()) {
+                            invalidateAacPresentation()
+                            checkAacConfigurationWithoutFormat(frame, configured)
+                        }
                         return true
                     }
                     null
