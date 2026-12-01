@@ -3267,23 +3267,34 @@ class PlaybackPipeline(
                         completeFrameOnly = true,
                     )
                 if (!current()) return
+                val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configuration == null) {
-                    // 周波数や固定構成の不一致は、現入力に先頭PCEがなくても確定できる。
-                    val verified = verifiedAacInputFormat?.let(::aacAsc)
-                    if (verified != null && matchesInheritedAacConfiguration(bytes, verified) == false) {
-                        verifiedAacInputFormat = null
-                    }
+                    checkConfigurationAfterRecovery(bytes, configured)
                     return
                 }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
-                val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (_: IllegalArgumentException) {
                 // 完全な入力で構成が不正なら、現入力の候補を失効させる。
                 if (current()) verifiedAacInputFormat = null
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
+            }
+        }
+
+        private fun checkConfigurationAfterRecovery(
+            bytes: ByteArray,
+            configured: ByteArray?,
+        ) {
+            if (configured != null && matchesInheritedAacConfiguration(bytes, configured) == false) {
+                restartAfterUnsignaledAacMismatch(null)
+                return
+            }
+            // PMTの指定解除に備え、現在のCodecと異なる確認済み候補も失効を確認する。
+            val verified = verifiedAacInputFormat?.let(::aacAsc) ?: return
+            if (!verified.contentEquals(configured) && matchesInheritedAacConfiguration(bytes, verified) == false) {
+                verifiedAacInputFormat = null
             }
         }
 
@@ -3355,7 +3366,7 @@ class PlaybackPipeline(
             if (observed.hasProgramConfig) verifiedAacInputFormat = format
             return when {
                 configured == null -> false
-                format == null -> restartWithInferredAacFormat(frame, observed, current, configured)
+                format == null -> checkUnsignaledAacConfiguration(frame, observed, current, configured)
                 else -> restartForDetectedAacFormat(format, configured)
             }
         }
@@ -3378,38 +3389,47 @@ class PlaybackPipeline(
             return changed && restartPlaybackWithAacFormat(generation, format)
         }
 
-        // 不一致を確定した現入力だけから合成し、同じ構成のPCE由来設定は維持する。
+        // 不一致が確定したら、配置を合成できなくても旧Codecへの投入を止める。
         @Suppress("ReturnCount")
-        private fun restartWithInferredAacFormat(
+        private fun checkUnsignaledAacConfiguration(
             frame: ByteArray,
             observed: AacFramePresentationDto,
             current: () -> Boolean,
             configured: ByteArray,
         ): Boolean {
-            if (observed.hasProgramConfig || observed.elementOrder == null) return false
+            if (observed.hasProgramConfig) return false
             val matches = NativeAribSiParser.matchesObservedAacConfiguration(observed, configured) ?: return false
             configuredAacMatchesInput = matches
             if (matches) return false
             val replacement =
-                try {
-                    CodecFormatPolicy.adtsAudioFormat(
-                        frame,
-                        stream.codecFacts,
-                        stream.codec,
-                        inferMissingPceLayout = true,
-                        observed = observed,
-                    )
-                } catch (_: UnsupportedCodecFormat) {
+                if (observed.elementOrder == null) {
                     null
-                } catch (error: NativeSiException) {
-                    logAacPresentationFailure(error)
-                    null
+                } else {
+                    try {
+                        CodecFormatPolicy.adtsAudioFormat(
+                            frame,
+                            stream.codecFacts,
+                            stream.codec,
+                            inferMissingPceLayout = true,
+                            observed = observed,
+                        )
+                    } catch (_: UnsupportedCodecFormat) {
+                        null
+                    } catch (error: NativeSiException) {
+                        logAacPresentationFailure(error)
+                        null
+                    }
                 }
             if (!current()) return false
+            restartAfterUnsignaledAacMismatch(replacement)
+            return true
+        }
+
+        private fun restartAfterUnsignaledAacMismatch(replacement: MediaFormat?) {
+            configuredAacMatchesInput = false
             if (!restartPlaybackWithAacFormat(generation, replacement)) {
                 stopAfterCompressedInputLoss(generation, "AAC_CONFIGURATION_MISMATCH")
             }
-            return true
         }
 
         fun presentationOutput(
