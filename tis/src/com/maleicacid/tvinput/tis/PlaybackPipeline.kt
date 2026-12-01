@@ -3190,8 +3190,8 @@ class PlaybackPipeline(
             if (sample.offset > mapped.limit() - sample.size) return true
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
-            // 構成を確定できないイベントは返却し、既存の起動期限内で単一ブロックを待つ。
-            if (!hasConfiguredCodec() && isCompleteMultiblockAdtsLc(mapped)) return false
+            // 構成用の単一ブロックを既存の起動期限内で待つ。
+            if (!hasConfiguredCodec() && completeAdtsLcBlockCount(mapped) > 1) return false
             if (canKeepAacConfiguration(mapped, sample, current)) return true
             val bytes =
                 runCatching {
@@ -3199,35 +3199,44 @@ class PlaybackPipeline(
                     mapped.get(bytes)
                     bytes
                 }.getOrNull() ?: return true
-            observeAac(sample, bytes, current)
-            return true
+            return observeAac(sample, bytes, current)
         }
 
         private fun observeAac(
             sample: MediaSample,
             bytes: ByteArray,
             current: () -> Boolean,
-        ) {
+        ): Boolean {
             aacInputCurrent = current
-            try {
+            return try {
                 val value = NativeAribSiParser.adtsPresentation(bytes)
                 if (current() && value.status == AacProbeStatusDto.Ready) {
                     if (!hasConfiguredCodec() && value.dualMono != null && !value.hasProgramConfig) {
                         sample.startupAacLayout = value
                     }
                     updateAacPresentation(bytes, value, current)
+                } else {
+                    true
                 }
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
                     recoverAacConfiguration(bytes, current)
+                } else {
+                    true
                 }
             }
         }
 
-        private fun isCompleteMultiblockAdtsLc(frame: ByteBuffer): Boolean =
-            frame.remaining() >= Long.SIZE_BYTES &&
-                NativeAribSiParser.isCompleteMultiblockAdtsLc(frame.getLong(frame.position()), frame.remaining())
+        private fun completeAdtsLcBlockCount(frame: ByteBuffer): Int {
+            if (frame.remaining() < Long.SIZE_BYTES) return 0
+            return NativeAribSiParser.completeAdtsLcBlockCount(frame.getLong(frame.position()), frame.remaining())
+        }
+
+        // 外部ASCのない起動中は、構成を採用できない完全な単一ブロックを返却する。
+        private fun allowsRejectedAac(bytes: ByteArray): Boolean =
+            hasConfiguredCodec() || stream.codecFacts.audioConfigHex != null ||
+                completeAdtsLcBlockCount(ByteBuffer.wrap(bytes)) != 1
 
         @Suppress("MagicNumber", "ReturnCount")
         private fun canKeepAacConfiguration(
@@ -3279,7 +3288,7 @@ class PlaybackPipeline(
         private fun recoverAacConfiguration(
             bytes: ByteArray,
             current: () -> Boolean,
-        ) {
+        ): Boolean {
             val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
             try {
                 val configuration =
@@ -3288,10 +3297,10 @@ class PlaybackPipeline(
                         null,
                         completeFrameOnly = true,
                     )
-                if (!current()) return
+                if (!current()) return true
                 if (configuration == null) {
                     checkAacConfigurationWithoutFormat(bytes, configured)
-                    return
+                    return true
                 }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
@@ -3299,20 +3308,22 @@ class PlaybackPipeline(
             } catch (_: IllegalArgumentException) {
                 if (current()) {
                     invalidateAacInputConfiguration()
-                    checkRejectedMultiblockAacConfiguration(bytes, configured)
+                    retireAacOnHeaderMismatch(bytes, configured)
+                    return allowsRejectedAac(bytes)
                 }
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
             }
+            return true
         }
 
-        private fun checkRejectedMultiblockAacConfiguration(
+        private fun retireAacOnHeaderMismatch(
             bytes: ByteArray,
             configured: ByteArray?,
         ) {
-            // 複数ブロックでは先頭PCEを検証できなくても、固定ヘッダの不一致を使える。
-            if (configured != null && isCompleteMultiblockAdtsLc(ByteBuffer.wrap(bytes))) {
-                checkAacConfigurationWithoutFormat(bytes, configured)
+            // 先頭PCEを採用できなくても、完全なヘッダの不一致は確定できる。
+            if (configured != null && matchesInheritedAacConfiguration(bytes, configured, headerOnly = true) == false) {
+                restartAfterUnsignaledAacMismatch(null)
             }
         }
 
@@ -3350,7 +3361,7 @@ class PlaybackPipeline(
             bytes: ByteArray,
             value: AacFramePresentationDto,
             current: () -> Boolean,
-        ) {
+        ): Boolean {
             val configuration = checkNotNull(value.configuration)
             val sameConfiguration =
                 receivedAacFrame?.configuration == configuration && aacInputCurrent?.invoke() == true
@@ -3361,16 +3372,18 @@ class PlaybackPipeline(
             if (shouldCheckAacConfiguration(sameConfiguration, value, order) &&
                 updateInBandAacConfiguration(bytes, value, current)
             ) {
-                return
+                return !value.hasProgramConfig || allowsRejectedAac(bytes)
             }
             val recoveredFrontPair = retryConfiguredFrontPair(value)
             receivedAacElementOrder = order
             receivedAacFrame = value
-            if (samePresentation && !recoveredFrontPair) return
-            receivedFrontPair = pair
-            aacDualMono = fact
-            reconcilePresentation()
-            onAudioPresentationChanged(generation)
+            if (!samePresentation || recoveredFrontPair) {
+                receivedFrontPair = pair
+                aacDualMono = fact
+                reconcilePresentation()
+                onAudioPresentationChanged(generation)
+            }
+            return true
         }
 
         private fun retryConfiguredFrontPair(value: AacFramePresentationDto): Boolean =
@@ -3426,7 +3439,7 @@ class PlaybackPipeline(
                     // 構成を確認できなかった観測を、継続照合の基準にしない。
                     invalidateAacInputConfiguration()
                     invalidateAacPresentation()
-                    checkRejectedMultiblockAacConfiguration(frame, configured)
+                    retireAacOnHeaderMismatch(frame, configured)
                     return true
                 }
                 verifiedAacInputFormat = format
@@ -3628,9 +3641,10 @@ class PlaybackPipeline(
         private fun matchesInheritedAacConfiguration(
             bytes: ByteArray,
             asc: ByteArray,
+            headerOnly: Boolean = false,
         ): Boolean? =
             try {
-                NativeAribSiParser.matchesInheritedAacConfiguration(bytes, asc)
+                NativeAribSiParser.matchesInheritedAacConfiguration(bytes, asc, headerOnly)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 null

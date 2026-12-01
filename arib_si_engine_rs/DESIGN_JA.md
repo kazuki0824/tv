@@ -381,7 +381,7 @@ Java VMが例外を保持している場合（メモリー不足など）は、�
 
 ADTSヘッダは起動probe・構文走査・固定構成の確認で共通に読み、周波数インデックスの妥当性と実周波数を同じ表引きで確定する。ADTSのMPEG ID・profile・sampling frequency index・channel configurationを `AdtsConfigurationDto` の各フィールドで渡す。継続照合に必要な同一性はこの4フィールドを直接比較する。
 
-完全なAAC-LCの複数ブロックかどうかは、同じヘッダ解釈を使い、先頭8 bytesと実入力長で判定する。この判定は構成待ちのMediaEventと未検証PCE付きフレームの扱いに用い、音声要素やASCの確定には使わない。
+同じヘッダ解釈を使い、先頭8 bytesと実入力長から完全なAAC-LCフレームのブロック数を返す。対象外は0とする。先頭PCEを採用できない場合は、完全なフレームのヘッダだけを既存ASCと照合し、周波数または構成番号の不一致だけを確定できる。一致の確定には引き続き構文照合が必要になる。
 
 `AacFramePresentationDto.fixedAdtsConfiguration` は、PCEのないMPEG-2 AAC-LC固定構成1〜6とMPEG-4 AAC-LC固定構成1〜7で、音声要素を構文解析で確認できた場合だけ真とする。MPEG-4の固定構成確定時も主副は未判定とする。確認済みの固定構成と、明示PCEまたは外部ASCで構成済みのMPEG-4 AAC-LCの構成0の継続照合は、先頭の数byteと実入力長を受ける。共通のADTSヘッダ解釈で宣言長・ADTSの規格フィールドの一致、単一raw data block、先頭PCEの不在を確かめる。結果は既存の確認を保持できるかの真偽値であり、新しいpayloadの構文判定は返さない。
 

@@ -957,18 +957,20 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeIsCompleteMultiblockAdtsLc(
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeCompleteAdtsLcBlockCount(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     prefix: jlong,
     frame_length: jint,
-) -> jboolean {
-    jboolean::from(usize::try_from(frame_length).is_ok_and(|length| {
-        maleicacid_arib_si_engine_core::codec_signaling::is_complete_multiblock_adts_lc(
-            prefix.to_be_bytes(),
-            length,
+) -> jint {
+    usize::try_from(frame_length).map_or(0, |length| {
+        i32::from(
+            maleicacid_arib_si_engine_core::codec_signaling::complete_adts_lc_block_count(
+                prefix.to_be_bytes(),
+                length,
+            ),
         )
-    }))
+    })
 }
 
 #[no_mangle]
@@ -1047,15 +1049,19 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _class: JClass<'_>,
     first: JByteArray<'_>,
     second: JByteArray<'_>,
+    header_only: jboolean,
 ) -> jint {
+    use maleicacid_arib_si_engine_core::codec_signaling;
     let first = bounded_codec_bytes(&mut env, &first, 8191);
     let second = bounded_codec_bytes(&mut env, &second, 512);
     match (first, second) {
         (Ok(first), Ok(second)) => {
-            maleicacid_arib_si_engine_core::codec_signaling::matches_inherited_aac_configuration(
-                &first, &second,
-            )
-            .map_or(-1, i32::from)
+            let matches = if header_only != 0 {
+                codec_signaling::has_adts_lc_header_mismatch(&first, &second).then_some(false)
+            } else {
+                codec_signaling::matches_inherited_aac_configuration(&first, &second)
+            };
+            matches.map_or(-1, i32::from)
         }
         (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
             throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
