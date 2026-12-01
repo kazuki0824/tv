@@ -2782,6 +2782,20 @@ class PlaybackFilterAdmissionTest {
         verifyConfirmedFixedStereo(mpeg2, unprotectedMpeg2, payloadOffset = 9, dualMono = false)
         verifyConfirmedFixedStereo(mpeg4, mpeg4, payloadOffset = 7, dualMono = null)
         verifyFixedRateChangeWithFailedPresentation()
+        for (failPresentation in listOf(false, true)) {
+            verifyFixedChangeAfterMultiBlockAdts(
+                aacBytes("fff1548002bffd2064000190000e2064000190000e"),
+                aacBytes("fff1548001dffc2064000190000e"),
+                aacBytes("1290"),
+                failPresentation,
+            )
+            verifyFixedChangeAfterMultiBlockAdts(
+                aacBytes("fff14c4001fffd0118200701182007"),
+                aacBytes("fff14c40017ffc01182007"),
+                aacBytes("1188"),
+                failPresentation,
+            )
+        }
         verifyConfirmedMpeg4ProgramConfiguration()
         for (pidChanged in listOf(false, true)) {
             verifyMpeg4HeaderMismatchWaitsForPce(pidChanged, failPresentation = false)
@@ -3096,6 +3110,51 @@ class PlaybackFilterAdmissionTest {
                 assertContentEquals(aacBytes("1290"), fixture.configuredAacAsc())
                 assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             }
+        }
+    }
+
+    private fun verifyFixedChangeAfterMultiBlockAdts(
+        multiBlock: ByteArray,
+        singleBlock: ByteArray,
+        newAsc: ByteArray,
+        failPresentation: Boolean,
+    ) {
+        val initial = aacBytes("fff14c8001dffc2064000190000e")
+        val multiBlockObservation = NativeAribSiParser.adtsPresentation(multiBlock)
+        assertFalse(multiBlockObservation.hasProgramConfig)
+        assertFalse(multiBlockObservation.fixedAdtsConfiguration)
+        assertEquals(NativeAribSiParser.adtsPresentation(singleBlock).configuration, multiBlockObservation.configuration)
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(initial)
+            val initialAsc = aacBytes("1190")
+            assertContentEquals(initialAsc, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
+            nativeCodec.onInputQueue = { queuedBlocks.add(nativeCodec.lastInputBlock) }
+            repeat(5) { postCodecCallback(codec, 1, it, null) }
+            val delivered = CountDownLatch(1)
+            ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+
+            AacProbeBoundary.failNext.set(failPresentation)
+            fixture.feedAac(multiBlock)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(initialAsc, fixture.configuredAacAsc())
+
+            val changed = List(3) { fixture.feedAac(singleBlock) }
+            assertTrue(changed.none { it.block in queuedBlocks })
+            assertEquals(1, changed.first().releases)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            assertContentEquals(newAsc, fixture.configuredAacAsc())
         }
     }
 

@@ -3388,7 +3388,11 @@ class PlaybackPipeline(
                 try {
                     inBandAacFormat(frame, observed)
                 } catch (_: UnsupportedCodecFormat) {
-                    if (!observed.hasProgramConfig) return false
+                    if (!observed.hasProgramConfig) {
+                        // 採用できなかったヘッダを次回の継続照合に使わない。
+                        if (current()) invalidateAacPresentation()
+                        return true
+                    }
                     null
                 }
             if (!current()) return false
