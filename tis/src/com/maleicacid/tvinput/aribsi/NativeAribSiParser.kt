@@ -392,13 +392,15 @@ class NativeAribSiParser : AutoCloseable {
         private external fun nativeMatchesInheritedAacConfiguration(
             frame: ByteArray,
             asc: ByteArray,
+            headerOnly: Boolean,
         ): Int
 
         internal fun matchesInheritedAacConfiguration(
             frame: ByteArray,
             asc: ByteArray,
+            headerOnly: Boolean = false,
         ): Boolean? =
-            when (nativeMatchesInheritedAacConfiguration(frame, asc)) {
+            when (nativeMatchesInheritedAacConfiguration(frame, asc, headerOnly)) {
                 0 -> false
                 1 -> true
                 else -> null
@@ -437,15 +439,15 @@ class NativeAribSiParser : AutoCloseable {
         }
 
         @JvmStatic
-        private external fun nativeIsCompleteMultiblockAdtsLc(
+        private external fun nativeCompleteAdtsLcBlockCount(
             prefix: Long,
             frameLength: Int,
-        ): Boolean
+        ): Int
 
-        internal fun isCompleteMultiblockAdtsLc(
+        internal fun completeAdtsLcBlockCount(
             prefix: Long,
             frameLength: Int,
-        ): Boolean = nativeIsCompleteMultiblockAdtsLc(prefix, frameLength)
+        ): Int = nativeCompleteAdtsLcBlockCount(prefix, frameLength)
 
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 
