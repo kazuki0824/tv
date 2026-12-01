@@ -2507,6 +2507,62 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun rejectedMpeg4PceDoesNotConfirmItsAdtsHeader() {
+        registerAacDecoder()
+        verifyMpeg4HeaderAfterRejectedPce(failPresentation = false)
+        verifyMpeg4HeaderAfterRejectedPce(failPresentation = true)
+    }
+
+    private fun verifyMpeg4HeaderAfterRejectedPce(failPresentation: Boolean) {
+        val program48 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        val withoutPce32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val conflictingPce = aacBytes("fff15400033ffca0988020040000206400019000060c800070")
+        val asc48 = aacBytes("118004c40100200000")
+        assertEquals(
+            NativeAribSiParser.adtsPresentation(withoutPce32).configuration,
+            NativeAribSiParser.adtsPresentation(conflictingPce).configuration,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            NativeAribSiParser.probeAacConfiguration(conflictingPce, null, completeFrameOnly = true)
+        }
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(program48)
+            assertContentEquals(asc48, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x2c)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
+            nativeCodec.onInputQueue = { queuedBlocks.add(nativeCodec.lastInputBlock) }
+            repeat(5) { postCodecCallback(codec, 1, it, null) }
+            val delivered = CountDownLatch(1)
+            ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+
+            AacProbeBoundary.failNext.set(failPresentation)
+            fixture.feedAac(conflictingPce)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertContentEquals(asc48, fixture.configuredAacAsc())
+            val changed = List(3) { fixture.feedAac(withoutPce32) }
+            assertTrue(changed.none { it.block in queuedBlocks })
+            assertEquals(1, changed.first().releases)
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(program32)
+            assertContentEquals(aacBytes("128005440100200000"), fixture.configuredAacAsc())
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
     private fun verifyConfirmedMpeg4ProgramConfiguration() {
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val steady = aacBytes("fff14c00025ffc206400019000060c800070")

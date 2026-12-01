@@ -2882,6 +2882,10 @@ class PlaybackPipeline(
 
         private fun reportAacPresentationFailure(error: NativeSiException) {
             logAacPresentationFailure(error)
+            invalidateAacPresentation()
+        }
+
+        private fun invalidateAacPresentation() {
             clearReceivedAacPresentation()
             reconcilePresentation()
             onAudioPresentationChanged(generation)
@@ -3021,8 +3025,13 @@ class PlaybackPipeline(
                 try {
                     inBandAacFormat(frame, observed)
                 } catch (_: UnsupportedCodecFormat) {
-                    if (observed.hasProgramConfig) verifiedAacInputFormat = null
-                    return false
+                    if (!observed.hasProgramConfig) return false
+                    if (current()) {
+                        verifiedAacInputFormat = null
+                        // 棄却したPCEのヘッダを、設定済みASCで確認したヘッダとして残さない。
+                        invalidateAacPresentation()
+                    }
+                    return true
                 }
             if (!current()) return false
             if (observed.hasProgramConfig) verifiedAacInputFormat = format
