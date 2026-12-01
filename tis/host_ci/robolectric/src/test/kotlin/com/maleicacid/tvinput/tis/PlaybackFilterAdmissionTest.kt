@@ -2208,6 +2208,7 @@ class PlaybackFilterAdmissionTest {
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
         verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
         verifyUnsignaledAacProgramChangeRequiresMatchingElements()
+        verifyAacStartupSkipsKnownPceMismatch()
         verifyAacChangeFromFixedHeaderOrMpeg4Program()
         verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
@@ -2428,6 +2429,37 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    private fun verifyAacStartupSkipsKnownPceMismatch() {
+        val reversedWithoutEnd = aacBytes("fff94c0003dffca0988080042203ac104322640001900002064000190000")
+        val duplicated = aacBytes("fff94c0003fffca0988080042203ac104320640001900002064000190000e0")
+        val missing = aacBytes("fff94c00025ffca0988080040003ac1043e0")
+        val steady = aacBytes("fff94c0002bffc20640001900002264000190000e0")
+        val ordinaryAsc = aacBytes("118004c40400211000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            for (frame in listOf(reversedWithoutEnd, duplicated, missing)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(ordinaryAsc, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 4, channelMask = 0xcc)
+            verifyAacRouteRestart(fixture, started.generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > started.generation)
+            for (frame in listOf(reversedWithoutEnd, duplicated, missing)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(ordinaryAsc, fixture.configuredAacAsc())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
     private fun verifyAacChangeFromFixedHeaderOrMpeg4Program() {
         val stereo = "fff84c8002000433b42064000190000e"
         val ordinary = "fff94c00033ffca0988080040000206400019000000c800070"
@@ -2452,6 +2484,12 @@ class PlaybackFilterAdmissionTest {
 
     private fun verifyMpeg4AacProgramChanges(ordinary: String) {
         verifyAacConfigurationChange(ordinary, "fff14c00025ffca098800000000001182007", "fff14c00017ffc01182007", "118004c400000000")
+        verifyAacConfigurationChange(
+            ordinary,
+            "fff14c0002bffca098800000000000c800b43001c0",
+            "fff14c0001dffc00c801345000e0",
+            "118004c400000000",
+        )
         verifyAacConfigurationChange(
             ordinary,
             "fff14c0002bffca09880000400002064000190000e",

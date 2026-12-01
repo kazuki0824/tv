@@ -8,7 +8,7 @@ import org.junit.Test
 class PlaybackPtsAndBudgetContractTest {
     @Test fun pceBootstrapsDualMonoThroughTheSharedNativeParser() {
         fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-        val adts = bytes("fff14c00021ffca0990000000201abe0")
+        val adts = bytes("fff14c0002fffca0990000000201ab0000000010000038")
         val format =
             requireNotNull(
                 CodecFormatPolicy.adtsAudioFormat(
