@@ -896,6 +896,15 @@ pub fn matches_confirmed_adts(
         })
 }
 
+/// 宣言長まで届いたAAC-LCの複数ブロックを、既存のADTSヘッダ解釈で識別する。
+pub fn is_complete_multiblock_adts_lc(prefix: [u8; 8], frame_length: usize) -> bool {
+    aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
+        header.length == frame_length
+            && header.configuration.profile == 1
+            && header.raw_data_blocks != 0
+    })
+}
+
 fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
     (1..=6).contains(&configuration.channel_configuration)
         || (configuration.mpeg_id == 0 && configuration.channel_configuration == 7)
@@ -1132,6 +1141,12 @@ mod tests {
             0x20, 7, 0, 0,
         ];
         for with_program in [unprotected.as_slice(), protected.as_slice()] {
+            let prefix = with_program[..8].try_into().unwrap();
+            assert!(is_complete_multiblock_adts_lc(prefix, with_program.len()));
+            assert!(!is_complete_multiblock_adts_lc(
+                prefix,
+                with_program.len() - 1
+            ));
             assert!(frame_presentation_dto(with_program).has_program_config);
             assert!(matches!(
                 recover(with_program),
@@ -1143,6 +1158,16 @@ mod tests {
             ));
         }
         assert!(!frame_presentation_dto(&without_program).has_program_config);
+        assert!(is_complete_multiblock_adts_lc(
+            without_program[..8].try_into().unwrap(),
+            without_program.len()
+        ));
+        let mut without_multiple_blocks: [u8; 8] = without_program[..8].try_into().unwrap();
+        without_multiple_blocks[6] &= !3;
+        assert!(!is_complete_multiblock_adts_lc(
+            without_multiple_blocks,
+            without_program.len()
+        ));
         assert!(matches!(
             recover(&without_program),
             AacConfigurationProbe::Pending
