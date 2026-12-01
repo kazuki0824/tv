@@ -1820,6 +1820,19 @@ class PlaybackFilterAdmissionTest {
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
         verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
+        verifyMultiBlockAacAtPmtWithdrawal()
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
+        verifyUnsignaledAacProgramChangeRequiresMatchingElements()
+        verifyAacStartupSkipsKnownPceMismatch()
+        verifyAacChangeFromFixedHeaderOrMpeg4Program()
+        verifyHeAacWithdrawalKeepsCoreProgramLayout()
+    }
+
+    private fun verifyMultiBlockAacAtPmtWithdrawal() {
         for (failPresentationProbe in listOf(false, true)) {
             verifyWithdrawnPmtFixedAac(
                 "1190",
@@ -1840,16 +1853,19 @@ class PlaybackFilterAdmissionTest {
                     "011820010880230460231004608c04a2008c11818460001c",
                 failPresentationProbe,
             )
+            verifyChangedAacHeaderAtPmtWithdrawal(
+                "fff15480027ffd211004608c1c211004608c1c",
+                "fff1548001bffc211004608c1c",
+                "1290",
+                failPresentationProbe,
+            )
+            verifyChangedAacHeaderAtPmtWithdrawal(
+                "fff14c4001fffd0118200701182007",
+                "fff14c40017ffc01182007",
+                "1188",
+                failPresentationProbe,
+            )
         }
-        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
-        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
-        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
-        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
-        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
-        verifyUnsignaledAacProgramChangeRequiresMatchingElements()
-        verifyAacStartupSkipsKnownPceMismatch()
-        verifyAacChangeFromFixedHeaderOrMpeg4Program()
-        verifyHeAacWithdrawalKeepsCoreProgramLayout()
     }
 
     private fun verifyWithdrawnPmtFixedAac(
@@ -1908,6 +1924,46 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
                 assertContentEquals(aacBytes("1290"), fixture.configuredAacAsc())
             }
+        }
+    }
+
+    private fun verifyChangedAacHeaderAtPmtWithdrawal(
+        twoBlocks: String,
+        singleBlock: String,
+        newAsc: String,
+        failPresentationProbe: Boolean,
+    ) {
+        val initialAsc = "1190"
+        val frame = aacBytes("fff14c8001bffc211004608c1c")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = initialAsc))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            repeat(4) { fixture.feedAac(frame) }
+            assertContentEquals(aacBytes(initialAsc), fixture.configuredAacAsc())
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+
+            AacProbeBoundary.failNext.set(failPresentationProbe)
+            fixture.feedAac(aacBytes(twoBlocks))
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes(initialAsc), fixture.configuredAacAsc())
+
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(aacBytes(singleBlock))
+            assertContentEquals(aacBytes(newAsc), fixture.configuredAacAsc())
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
 
@@ -2833,15 +2889,16 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
 
             AacProbeBoundary.failNext.set(failPresentation)
-            fixture.feedAac(multiBlock)
+            val changedHeader = fixture.feedAac(multiBlock)
             assertFalse(AacProbeBoundary.failNext.get())
-            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
-            assertContentEquals(initialAsc, fixture.configuredAacAsc())
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, changedHeader.releases)
+            assertNull(fixture.configuredAacAsc())
 
             val changed = List(3) { fixture.feedAac(singleBlock) }
             assertTrue(changed.none { it.block in queuedBlocks })
-            assertEquals(1, changed.first().releases)
-            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(newAsc, fixture.configuredAacAsc())
         }
     }
