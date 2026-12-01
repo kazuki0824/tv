@@ -3190,7 +3190,7 @@ class PlaybackPipeline(
             if (sample.offset > mapped.limit() - sample.size) return
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
-            if (canKeepFixedAdts(mapped, sample, current)) return
+            if (canKeepAacConfiguration(mapped, sample, current)) return
             val bytes =
                 runCatching {
                     val bytes = ByteArray(sample.size)
@@ -3215,16 +3215,20 @@ class PlaybackPipeline(
         }
 
         @Suppress("MagicNumber", "ReturnCount")
-        private fun canKeepFixedAdts(
+        private fun canKeepAacConfiguration(
             mapped: ByteBuffer,
             sample: MediaSample,
             current: () -> Boolean,
         ): Boolean {
-            val configuration = receivedAacFrame?.takeIf { it.fixedAdtsConfiguration }?.configuration ?: return false
+            val observed = receivedAacFrame ?: return false
+            val configuration = observed.configuration ?: return false
+            val verifiedMpeg4Program =
+                configuration.mpegId == 0 && configuration.channelConfiguration == 0 && verifiedAacInputFormat != null
+            if (!observed.fixedAdtsConfiguration && !verifiedMpeg4Program) return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
-            return NativeAribSiParser.matchesConfirmedFixedAdts(
+            return NativeAribSiParser.matchesConfirmedAdts(
                 mapped.getLong(sample.offset),
                 protectedPayloadStart,
                 sample.size,
@@ -3259,8 +3263,16 @@ class PlaybackPipeline(
                         bytes,
                         null,
                         completeFrameOnly = true,
-                    ) ?: return
+                    )
                 if (!current()) return
+                if (configuration == null) {
+                    // 固定ADTSから生成した2バイトのASCだけ、明示PCEなしのヘッダで失効させる。
+                    val verified = verifiedAacInputFormat?.let(::aacAsc)?.takeIf { it.size == Short.SIZE_BYTES }
+                    if (verified != null && matchesInheritedAacConfiguration(bytes, verified) == false) {
+                        verifiedAacInputFormat = null
+                    }
+                    return
+                }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
                 val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }

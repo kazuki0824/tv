@@ -757,8 +757,22 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
     let header = aac_elements::adts_frame_header(frame)?;
-    let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
     let adts = header.configuration;
+    if header.length != frame.len() || header.raw_data_blocks != 0 || adts.profile != 1 {
+        return None;
+    }
+    if asc.len() == 2
+        && matches_aac_layout(
+            adts.sampling_frequency_index as u8,
+            adts.channel_configuration as u8,
+            None,
+            false,
+            asc,
+        ) == Some(false)
+    {
+        return Some(false);
+    }
+    let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
     if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
         if let Some(config) = lc_asc_program_config(asc) {
             return Some(
@@ -860,8 +874,8 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     }
 }
 
-/// 構文確認済みの固定ADTS構成の判定を維持できるか照合する。
-pub fn matches_confirmed_fixed_adts(
+/// 確認済みの固定ADTS構成、または明示PCEを持つMPEG-4構成を維持できるか照合する。
+pub fn matches_confirmed_adts(
     prefix: [u8; 8],
     protected_payload_start: u8,
     frame_length: usize,
@@ -873,7 +887,9 @@ pub fn matches_confirmed_fixed_adts(
         protected_payload_start
     };
     // 先頭PCEは、全体を判定できない場合でも既存の構成照合に渡す。
-    is_fixed_adts_configuration(confirmed_configuration)
+    (is_fixed_adts_configuration(confirmed_configuration)
+        || (confirmed_configuration.mpeg_id == 0
+            && confirmed_configuration.channel_configuration == 0))
         && prefix[6] & 3 == 0
         && payload_start >> 5 != 5
         && aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
@@ -1046,25 +1062,20 @@ mod tests {
         let header = aac_elements::adts_frame_header(&protected).unwrap();
         let length = header.length;
         let configuration = header.configuration;
-        assert!(matches_confirmed_fixed_adts(
+        assert!(matches_confirmed_adts(
             protected,
             0x20,
             length,
             configuration
         ));
-        assert!(matches_confirmed_fixed_adts(
-            unprotected,
-            0,
-            14,
-            configuration
-        ));
-        assert!(!matches_confirmed_fixed_adts(
+        assert!(matches_confirmed_adts(unprotected, 0, 14, configuration));
+        assert!(!matches_confirmed_adts(
             protected,
             0x20,
             length - 1,
             configuration
         ));
-        assert!(!matches_confirmed_fixed_adts(
+        assert!(!matches_confirmed_adts(
             protected,
             0xa0,
             length,
@@ -1073,7 +1084,7 @@ mod tests {
         for (index, byte) in [(2, 0x54), (3, 0), (6, 5)] {
             let mut changed = protected;
             changed[index] = byte;
-            assert!(!matches_confirmed_fixed_adts(
+            assert!(!matches_confirmed_adts(
                 changed,
                 0x20,
                 length,
@@ -1398,6 +1409,17 @@ mod tests {
         );
         assert_eq!(
             matches_inherited_aac_configuration(&frame[..22], &stereo_asc),
+            None
+        );
+        let mpeg4_without_pce = [
+            0xff, 0xf1, 0x4c, 0, 2, 0x5f, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 6, 0x0c, 0x80, 0, 0x70,
+        ];
+        assert_eq!(
+            matches_inherited_aac_configuration(&mpeg4_without_pce, &stereo_asc),
+            Some(false)
+        );
+        assert_eq!(
+            matches_inherited_aac_configuration(&mpeg4_without_pce[..17], &stereo_asc),
             None
         );
         assert_eq!(
