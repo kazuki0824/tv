@@ -977,6 +977,8 @@ ISO/IEC 14496-2 Visual、JPEG 2000、auxiliary video、SVC、MVC、3D additional
 
 ### audio codec
 
+再生中は、先頭PCEを照合できない複数ブロックでも、完全なAAC-LCのヘッダと設定済みASCの不一致が確定した時点で、外部ASC指定のない旧Codecへの投入を止める。Codec構成待ちでは、単体で完全な複数ブロックADTSと確定したMediaEventをその場で返す。同じFilterと既存の起動期限で次の単一ブロックを待ち、取得できた構成から再生を開始する。製品のMPEG-2 AAC送出条件は[ARIB STD-B32 第2部 §5.2.2(2)](https://www.arib.or.jp/english/html/overview/doc/6-STD-B32v3_11-2p3-E1.pdf#page=60) のADTS 1フレームにつき1 raw_data_blockに従う。
+
 下表のcodec認識と実再生の適合証拠を区別する。現行HALの有限audio extractorはADTSとMPEG audioのframe境界・時刻を処理し、LATM/LOASの抽出・時刻付与を実証した経路ではない。LATM/LOASというsignalingやAIDL enumを認識すること、または端末にdecoderが存在することだけで、その形式の再生対応を宣言しない。再生の証明には形式ごとにHALの境界・PTS、TISの構成とblock入力、実decoder/AudioTrack出力まで対応する証拠が必要である。ADTS/ASC/PCEのhost試験を含め、現在の証拠だけでは機器別の再生適合は未検証とする。
 
 ADTSの構成は有限header probeから読み、LCのobject type、周波数index、channel_configurationを検査する。ASCとADTS/PCEの構文解析は`arib_si_engine_rs`のstatelessな共通部品`codec_signaling`へ集約し、TISで構文処理を複製しない。JNIへ渡すstartup入力は既存AAC probe予算の64 KiB以内、PMTのASCは記述子のsize欄の255 bytes以内とし、構成不正と構成待ちを区別する。PMTにASCがある場合はADTSの周波数・channel_configurationを照合し、元のASC bytesを`csd-0`へ渡す。HE-AACの明示SBRは拡張周波数を使い、放送profileをMediaCodec能力照合へ渡す。ASC先頭がAOT=2であることだけを根拠に後続の暗黙SBR/PSが無いとは断定しない。

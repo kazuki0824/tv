@@ -2911,13 +2911,13 @@ class PlaybackFilterAdmissionTest {
         verifyConfirmedFixedStereo(mpeg4, mpeg4, payloadOffset = 7, dualMono = null)
         verifyFixedRateChangeWithFailedPresentation()
         for (failPresentation in listOf(false, true)) {
-            verifyFixedChangeAfterMultiBlockAdts(
+            verifyAacReconfigurationAfterMultiBlockAdts(
                 aacBytes("fff1548002bffd2064000190000e2064000190000e"),
                 aacBytes("fff1548001dffc2064000190000e"),
                 aacBytes("1290"),
                 failPresentation,
             )
-            verifyFixedChangeAfterMultiBlockAdts(
+            verifyAacReconfigurationAfterMultiBlockAdts(
                 aacBytes("fff14c4001fffd0118200701182007"),
                 aacBytes("fff14c40017ffc01182007"),
                 aacBytes("1188"),
@@ -3050,11 +3050,27 @@ class PlaybackFilterAdmissionTest {
         }
         for (failPcePresentation in listOf(false, true)) {
             verifyMpeg4InputAfterUnconfirmedPce(conflictingRate, program32, withoutPce32, failPcePresentation)
-            verifyMpeg4InputAfterUnconfirmedPce(twoBlockHeaderWithPce32, program32, withoutPce32, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failPcePresentation)
             verifyMpeg4InputAfterUnconfirmedPce(twoBlocksWithMonoPce, programMono, withoutPceMono, failPcePresentation)
         }
         verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failNextPresentation = true)
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun multiBlockPceRetiresOldCodecOnHeaderMismatch() {
+        registerAacDecoder()
+        val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        val twoBlocks32 = aacBytes("fff15400049ffda0a88020040000206400019000060c800070206400019000060c800070")
+        for (failPresentation in listOf(false, true)) {
+            verifyAacReconfigurationAfterMultiBlockAdts(
+                twoBlocks32,
+                program32,
+                aacBytes("128005440100200000"),
+                failPresentation,
+                initial = aacBytes("fff14c00033ffca0988020040000206400019000060c800070"),
+            )
+        }
     }
 
     private fun verifyMpeg4InputAfterUnconfirmedPce(
@@ -3239,15 +3255,16 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun verifyFixedChangeAfterMultiBlockAdts(
+    private fun verifyAacReconfigurationAfterMultiBlockAdts(
         multiBlock: ByteArray,
         singleBlock: ByteArray,
         newAsc: ByteArray,
         failPresentation: Boolean,
+        initial: ByteArray = aacBytes("fff14c8001dffc2064000190000e"),
     ) {
-        val initial = aacBytes("fff14c8001dffc2064000190000e")
+        val initialFormat = NativeAribSiParser.probeAacConfiguration(initial, null, completeFrameOnly = true)
+        val initialAsc = assertNotNull(initialFormat).audioSpecificConfig
         val multiBlockObservation = NativeAribSiParser.adtsPresentation(multiBlock)
-        assertFalse(multiBlockObservation.hasProgramConfig)
         assertFalse(multiBlockObservation.fixedAdtsConfiguration)
         assertEquals(NativeAribSiParser.adtsPresentation(singleBlock).configuration, multiBlockObservation.configuration)
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
@@ -3256,9 +3273,12 @@ class PlaybackFilterAdmissionTest {
             val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
             assertTrue(started.startedAudio)
             fixture.feedAac(initial)
-            val initialAsc = aacBytes("1190")
             assertContentEquals(initialAsc, fixture.configuredAacAsc())
-            fixture.applyAacPcmFormat(48_000)
+            if (multiBlockObservation.hasProgramConfig) {
+                fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x2c)
+            } else {
+                fixture.applyAacPcmFormat(48_000)
+            }
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             val nativeCodec = Shadow.extract<NativeCodec>(codec)
@@ -3278,10 +3298,26 @@ class PlaybackFilterAdmissionTest {
             assertEquals(1, changedHeader.releases)
             assertNull(fixture.configuredAacAsc())
 
-            val changed = List(3) { fixture.feedAac(singleBlock) }
-            assertTrue(changed.none { it.block in queuedBlocks })
+            val replacementFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val waiting = List(2) { fixture.feedAac(multiBlock) }
+            assertTrue(waiting.all { it.releases == 1 })
+            assertEquals(0, Shadow.extract<NativeFilter>(replacementFilter).closes)
+            assertTrue(replacementFilter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertNull(fixture.configuredAacAsc())
+
+            val firstSingleBlock = fixture.feedAac(singleBlock)
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
             assertContentEquals(newAsc, fixture.configuredAacAsc())
+            val replacementDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val replacementCodec = ReflectionHelpers.getField<MediaCodec>(replacementDecoder, "codec")
+            val replacementNativeCodec = Shadow.extract<NativeCodec>(replacementCodec)
+            val queued = CountDownLatch(1)
+            replacementNativeCodec.onInputQueue = { queued.countDown() }
+            postCodecCallback(replacementCodec, 1, 0, null)
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertTrue(firstSingleBlock.block === replacementNativeCodec.lastInputBlock)
+            assertTrue((listOf(changedHeader, firstSingleBlock) + waiting).none { it.block in queuedBlocks })
         }
     }
 
