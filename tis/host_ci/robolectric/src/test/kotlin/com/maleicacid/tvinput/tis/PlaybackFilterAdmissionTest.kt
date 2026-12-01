@@ -3315,9 +3315,12 @@ class PlaybackFilterAdmissionTest {
             repeat(2) { fixture.feedAac(mono48) }
         }
         verifyPackedAacStartup(listOf(program48 + program32), program48, program32, oldBytes = 0) { fixture ->
+            assertEquals(1, fixture.feedAac(stereo32).releases)
             repeat(2) { fixture.feedAac(stereo32) }
         }
         verifyPackedAacWithoutChangePce(program48, program32, programMono)
+        verifyConsecutiveSplitAacStartup(program48, program32, programMono)
+        verifyAacPceBeforeInputSlot(program48, program32, programMono)
     }
 
     private fun splitPackedAac(
@@ -3354,6 +3357,7 @@ class PlaybackFilterAdmissionTest {
         val compatible = program48 + stereo48
         verifyPackedAacStartup(listOf(compatible), program48, program48, compatible.size) { }
         verifyPackedAacStartup(listOf(program48 + stereo32), program48, program32, oldBytes = 0) { fixture ->
+            assertEquals(1, fixture.feedAac(stereo32).releases)
             assertNull(fixture.configuredAacAsc())
             fixture.feedAac(stereo32)
             assertNull(fixture.configuredAacAsc())
@@ -3366,6 +3370,116 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             assertNotNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
             fixture.feedAac(inferable)
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyConsecutiveSplitAacStartup(
+        program48: ByteArray,
+        program32: ByteArray,
+        programMono: ByteArray,
+    ) {
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        val fixed48 = aacBytes("fff14c8001dffc2064000190000e")
+        val fixed32 = aacBytes("fff1548001dffc2064000190000e")
+        val fixedMono = aacBytes("fff14c40017ffc01182007")
+        val mix32 = aacBytes("fff15400035ffca0a8802010400000206400019000060c800070")
+        val mix48 = aacBytes("fff14c00035ffca098802010400000206400019000060c800070")
+        val multi32 = aacBytes("fff15400049ffda0a88020040000206400019000060c800070206400019000060c800070")
+        val multiFixed48 = aacBytes("fff14c8002bffd2064000190000e2064000190000e")
+        val multiFixed32 = aacBytes("fff1548002bffd2064000190000e2064000190000e")
+        val multiFixedMono = aacBytes("fff14c4001fffd0118200701182007")
+        for ((first, compatible, next) in listOf(
+            Triple(program48, stereo48, program32 to stereo32),
+            Triple(program32, stereo32, program48 to stereo48),
+            Triple(program48, stereo48, programMono to mono48),
+            Triple(fixed48, fixed48, fixed32 to fixed32),
+            Triple(fixed32, fixed32, fixed48 to fixed48),
+            Triple(fixed48, fixed48, fixedMono to fixedMono),
+        )) {
+            val (changed, continuation) = next
+            val events = splitConsecutiveAac(first, compatible, changed)
+            verifyPackedAacStartup(events, first, changed, first.size + compatible.size) { fixture ->
+                fixture.feedAac(continuation)
+            }
+        }
+        for ((first, compatible, next) in listOf(
+            Triple(program48, stereo48, stereo32 to program32),
+            Triple(program32, stereo32, stereo48 to program48),
+            Triple(program48, stereo48, mono48 to programMono),
+            Triple(program48, stereo48, mix32 to program32),
+            Triple(program32, stereo32, mix48 to program48),
+            Triple(program48, stereo48, multi32 to program32),
+            Triple(fixed48, fixed48, multiFixed32 to fixed32),
+            Triple(fixed32, fixed32, multiFixed48 to fixed48),
+            Triple(fixed48, fixed48, multiFixedMono to fixedMono),
+        )) {
+            val (rejected, recovery) = next
+            val events = splitConsecutiveAac(first, compatible, rejected)
+            verifyPackedAacStartup(events, first, recovery, first.size + compatible.size) { fixture ->
+                assertNull(fixture.configuredAacAsc())
+                fixture.feedAac(recovery)
+            }
+        }
+        val matching = splitConsecutiveAac(program48, stereo48, stereo48)
+        verifyPackedAacStartup(matching, program48, program48, matching.sumOf { it.size }) { }
+    }
+
+    private fun splitConsecutiveAac(
+        first: ByteArray,
+        middle: ByteArray,
+        last: ByteArray,
+    ): List<ByteArray> =
+        listOf(
+            first + middle.copyOfRange(0, 3),
+            middle.copyOfRange(3, middle.size) + last.copyOfRange(0, 3),
+            last.copyOfRange(3, last.size),
+        )
+
+    private fun verifyAacPceBeforeInputSlot(
+        program48: ByteArray,
+        program32: ByteArray,
+        programMono: ByteArray,
+    ) {
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        val mono32 = aacBytes("fff15400017ffc01182007")
+        val programMono32 = aacBytes("fff15400025ffca0a8800000000001182007")
+        val mix32 = aacBytes("fff15400035ffca0a8802010400000206400019000060c800070")
+        val mix48 = aacBytes("fff14c00035ffca098802010400000206400019000060c800070")
+        for ((first, changes, continuation) in listOf(
+            Triple(program48, stereo32 to program32, stereo32),
+            Triple(program32, stereo48 to program48, stereo48),
+            Triple(program48, mix32 to program32, stereo32),
+            Triple(program32, mix48 to program48, stereo48),
+            Triple(program48, program32 to program48, stereo48),
+            Triple(program32, program48 to program32, stereo32),
+            Triple(program32, program48 to programMono, mono48),
+            Triple(program48, program32 to programMono32, mono32),
+            Triple(program32, programMono to program48, stereo48),
+            Triple(program48, programMono32 to program32, stereo32),
+            Triple(program48, program32 to program32, stereo32),
+        )) {
+            val (middle, last) = changes
+            for (cut in listOf(0, 3)) {
+                verifyPackedAacStartup(listOf(first + middle), first, last, oldBytes = 0) { fixture ->
+                    val configured = fixture.configuredAacAsc()
+                    for ((index, fragment) in splitPackedAac(last, cut).withIndex()) {
+                        assertEquals(1, fixture.feedAac(fragment).releases)
+                        if (cut != 0 && index == 0) assertContentEquals(configured, fixture.configuredAacAsc())
+                    }
+                    assertNull(fixture.configuredAacAsc())
+                    repeat(3) { fixture.feedAac(continuation) }
+                }
+            }
+        }
+        verifyPackedAacStartup(listOf(program48 + stereo32), program48, programMono32, oldBytes = 0) { fixture ->
+            val events = fixture.feedAacFrames(listOf(program32) + splitPackedAac(programMono32, 3), offset = 0)
+            assertTrue(events.all { it.releases == 1 })
+            fixture.feedAac(mono32)
         }
     }
 
@@ -3391,19 +3505,15 @@ class PlaybackFilterAdmissionTest {
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             val native = Shadow.extract<NativeCodec>(codec)
             if (oldBytes == 0) {
-                // 旧indexが届く前に次のイベントが来ても、変更PCEを待ち直す必要はない。
-                assertEquals(1, fixture.feedAac(first).releases)
+                feedContinuation(fixture)
                 assertNull(native.lastInputBlock)
             }
-            val expectedSizes =
-                when {
-                    oldBytes == 0 -> emptyList()
-                    events.first().size < oldBytes && events.size > 1 -> listOf(events.first().size, oldBytes - events.first().size)
-                    else -> listOf(oldBytes)
-                }
+            var remaining = oldBytes
+            val expectedSizes = events.map { minOf(it.size, remaining).also { size -> remaining -= size } }.filter { it > 0 }
             val submitted = mutableListOf<Int>()
             val queued = CountDownLatch(expectedSizes.size)
             native.onInputQueue = {
+                assertEquals(2, native.lastInputOffset)
                 submitted.add(native.lastInputSize)
                 queued.countDown()
             }
@@ -3411,7 +3521,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(queued.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertEquals(expectedSizes, submitted)
-            if (firstAsc.contentEquals(nextAsc)) {
+            if (oldBytes == events.sumOf { it.size }) {
                 assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertTrue(initialFilter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
             } else {
@@ -3419,7 +3529,7 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(initialFilter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
                 assertTrue(samples.all { it.releases == 1 })
             }
-            feedContinuation(fixture)
+            if (oldBytes != 0) feedContinuation(fixture)
             assertContentEquals(nextAsc, fixture.configuredAacAsc())
         }
     }
@@ -4486,14 +4596,23 @@ class PlaybackFilterAdmissionTest {
     private fun Fixture.feedAac(
         frame: ByteArray,
         offset: Int = 0,
-    ): NativeMediaEvent {
-        val event = mediaEvent(frame.size.toLong(), offset = offset.toLong())
-        val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
-        Shadow.extract<NativeLinearBlock>(block).data = if (offset == 0) frame else ByteArray(offset) + frame
-        val nativeEvent = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
-        deliver(ReflectionHelpers.getField(pipeline, "audioFilter"), event)
+    ): NativeMediaEvent = feedAacFrames(listOf(frame), offset).single()
+
+    private fun Fixture.feedAacFrames(
+        frames: List<ByteArray>,
+        offset: Int,
+    ): List<NativeMediaEvent> {
+        val events =
+            frames.map { frame ->
+                val event = mediaEvent(frame.size.toLong(), offset = offset.toLong())
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = if (offset == 0) frame else ByteArray(offset) + frame
+                Shadow.extract<NativeMediaEvent>(event).block = block
+                event
+            }
+        deliver(ReflectionHelpers.getField(pipeline, "audioFilter"), events.toTypedArray())
         drain()
-        return nativeEvent
+        return events.map { Shadow.extract<NativeMediaEvent>(it) }
     }
 
     private fun Fixture.applyAacPcmFormat(
