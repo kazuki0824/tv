@@ -753,20 +753,10 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
 pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
-    let header = aac_elements::adts_frame_header(frame)?;
+    let header = complete_adts_lc_header(frame, frame.len())?;
     let adts = header.configuration;
-    if header.length != frame.len() || adts.profile != 1 {
-        return None;
-    }
     // ブロック数によらず、周波数・構成番号の不一致はヘッダで確定できる。
-    if matches_aac_layout(
-        adts.sampling_frequency_index as u8,
-        adts.channel_configuration as u8,
-        None,
-        false,
-        asc,
-    ) == Some(false)
-    {
+    if adts_lc_header_mismatches_asc(adts, asc) {
         return Some(false);
     }
     // 一致の確定には、単一ブロックの音声要素を検証する。
@@ -794,6 +784,22 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
         parsed.has_program_config,
         asc,
     )
+}
+
+/// PCEを採用できない場合にも、完全なAAC-LCのヘッダで確定した不一致だけを返す。
+pub fn has_adts_lc_header_mismatch(frame: &[u8], asc: &[u8]) -> bool {
+    complete_adts_lc_header(frame, frame.len())
+        .is_some_and(|header| adts_lc_header_mismatches_asc(header.configuration, asc))
+}
+
+fn adts_lc_header_mismatches_asc(adts: AdtsConfigurationDto, asc: &[u8]) -> bool {
+    matches_aac_layout(
+        adts.sampling_frequency_index as u8,
+        adts.channel_configuration as u8,
+        None,
+        false,
+        asc,
+    ) == Some(false)
 }
 
 /// 完全に構文確認済みのPCEなしADTSを、最終的に採用したASCと照合する。
@@ -896,13 +902,14 @@ pub fn matches_confirmed_adts(
         })
 }
 
-/// 宣言長まで届いたAAC-LCの複数ブロックを、既存のADTSヘッダ解釈で識別する。
-pub fn is_complete_multiblock_adts_lc(prefix: [u8; 8], frame_length: usize) -> bool {
-    aac_elements::adts_frame_header(&prefix).is_some_and(|header| {
-        header.length == frame_length
-            && header.configuration.profile == 1
-            && header.raw_data_blocks != 0
-    })
+fn complete_adts_lc_header(prefix: &[u8], frame_length: usize) -> Option<aac_elements::AdtsHeader> {
+    aac_elements::adts_frame_header(prefix)
+        .filter(|header| header.length == frame_length && header.configuration.profile == 1)
+}
+
+/// 宣言長まで届いたAAC-LCのブロック数を返す。対象外の入力は0とする。
+pub fn complete_adts_lc_block_count(prefix: [u8; 8], frame_length: usize) -> u8 {
+    complete_adts_lc_header(&prefix, frame_length).map_or(0, |header| header.raw_data_blocks + 1)
 }
 
 fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
@@ -1142,11 +1149,11 @@ mod tests {
         ];
         for with_program in [unprotected.as_slice(), protected.as_slice()] {
             let prefix = with_program[..8].try_into().unwrap();
-            assert!(is_complete_multiblock_adts_lc(prefix, with_program.len()));
-            assert!(!is_complete_multiblock_adts_lc(
-                prefix,
-                with_program.len() - 1
-            ));
+            assert_eq!(complete_adts_lc_block_count(prefix, with_program.len()), 2);
+            assert_eq!(
+                complete_adts_lc_block_count(prefix, with_program.len() - 1),
+                0
+            );
             assert!(frame_presentation_dto(with_program).has_program_config);
             assert!(matches!(
                 recover(with_program),
@@ -1158,16 +1165,17 @@ mod tests {
             ));
         }
         assert!(!frame_presentation_dto(&without_program).has_program_config);
-        assert!(is_complete_multiblock_adts_lc(
-            without_program[..8].try_into().unwrap(),
-            without_program.len()
-        ));
+        let prefix: [u8; 8] = without_program[..8].try_into().unwrap();
+        assert_eq!(
+            complete_adts_lc_block_count(prefix, without_program.len()),
+            2
+        );
         let mut without_multiple_blocks: [u8; 8] = without_program[..8].try_into().unwrap();
         without_multiple_blocks[6] &= !3;
-        assert!(!is_complete_multiblock_adts_lc(
-            without_multiple_blocks,
-            without_program.len()
-        ));
+        assert_eq!(
+            complete_adts_lc_block_count(without_multiple_blocks, without_program.len()),
+            1
+        );
         assert!(matches!(
             recover(&without_program),
             AacConfigurationProbe::Pending
@@ -1182,6 +1190,22 @@ mod tests {
         let recover = |frame: &[u8]| {
             probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
         };
+        let rejected_pce = [
+            0xff, 0xf1, 0x54, 0, 3, 0x5f, 0xfc, 0xa0, 0xa8, 0x80, 0x20, 0x10, 0x40, 0, 0, 0x20,
+            0x64, 0, 1, 0x90, 0, 6, 0x0c, 0x80, 0, 0x70,
+        ];
+        let asc_48 = [0x11, 0x80, 0x04, 0xc4, 0x01, 0, 0x20, 0, 0];
+        let asc_32 = [0x12, 0x80, 0x05, 0x44, 0x01, 0, 0x20, 0, 0];
+        assert!(matches!(
+            recover(&rejected_pce),
+            AacConfigurationProbe::Invalid { .. }
+        ));
+        assert!(has_adts_lc_header_mismatch(&rejected_pce, &asc_48));
+        assert!(!has_adts_lc_header_mismatch(&rejected_pce, &asc_32));
+        assert!(!has_adts_lc_header_mismatch(
+            &rejected_pce[..rejected_pce.len() - 1],
+            &asc_48
+        ));
         let fixed = [
             0xff, 0xf1, 0x54, 0x80, 1, 0xdf, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 0x0e,
         ];

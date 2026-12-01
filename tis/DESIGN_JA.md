@@ -977,7 +977,7 @@ ISO/IEC 14496-2 Visual、JPEG 2000、auxiliary video、SVC、MVC、3D additional
 
 ### audio codec
 
-再生中は、先頭PCEを照合できない複数ブロックでも、完全なAAC-LCのヘッダと設定済みASCの不一致が確定した時点で、外部ASC指定のない旧Codecへの投入を止める。Codec構成待ちでは、単体で完全な複数ブロックADTSと確定したMediaEventをその場で返す。同じFilterと既存の起動期限で次の単一ブロックを待ち、取得できた構成から再生を開始する。製品のMPEG-2 AAC送出条件は[ARIB STD-B32 第2部 §5.2.2(2)](https://www.arib.or.jp/english/html/overview/doc/6-STD-B32v3_11-2p3-E1.pdf#page=60) のADTS 1フレームにつき1 raw_data_blockに従う。
+再生中は、先頭PCEを採用できない場合も、完全なAAC-LCのヘッダと設定済みASCの周波数または構成番号が不一致なら、外部ASC指定のない旧Codecへの投入をそのフレームから止める。Codec構成待ちでは、単体で完全な複数ブロックADTSのMediaEventと、外部ASCがなく先頭PCEを採用できない完全な単一ブロックのMediaEventをその場で返す。同じFilterと既存の起動期限で次の構成可能な単一ブロックを待つ。製品のMPEG-2 AAC送出条件は[ARIB STD-B32 第2部 §5.2.2(2)](https://www.arib.or.jp/english/html/overview/doc/6-STD-B32v3_11-2p3-E1.pdf#page=60) のADTS 1フレームにつき1 raw_data_blockに従う。
 
 下表のcodec認識と実再生の適合証拠を区別する。現行HALの有限audio extractorはADTSとMPEG audioのframe境界・時刻を処理し、LATM/LOASの抽出・時刻付与を実証した経路ではない。LATM/LOASというsignalingやAIDL enumを認識すること、または端末にdecoderが存在することだけで、その形式の再生対応を宣言しない。再生の証明には形式ごとにHALの境界・PTS、TISの構成とblock入力、実decoder/AudioTrack出力まで対応する証拠が必要である。ADTS/ASC/PCEのhost試験を含め、現在の証拠だけでは機器別の再生適合は未検証とする。
 
