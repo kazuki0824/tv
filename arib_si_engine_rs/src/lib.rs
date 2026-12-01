@@ -944,7 +944,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         return jboolean::from(false);
     };
     jboolean::from(
-        maleicacid_arib_si_engine_core::codec_signaling::matches_confirmed_fixed_adts(
+        maleicacid_arib_si_engine_core::codec_signaling::matches_confirmed_adts(
             prefix.to_be_bytes(),
             payload_start,
             length,

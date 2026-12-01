@@ -2400,6 +2400,72 @@ class PlaybackFilterAdmissionTest {
         verifyConfirmedFixedStereo(mpeg2, unprotectedMpeg2, payloadOffset = 9, dualMono = false)
         verifyConfirmedFixedStereo(mpeg4, mpeg4, payloadOffset = 7, dualMono = null)
         verifyFixedRateChangeWithFailedPresentation()
+        verifyConfirmedMpeg4ProgramConfiguration()
+    }
+
+    private fun verifyConfirmedMpeg4ProgramConfiguration() {
+        val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val steady = aacBytes("fff14c00025ffc206400019000060c800070")
+        val asc = aacBytes("118004c40100200000")
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(program)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            val initialProbes = AacProbeBoundary.presentationProbes.get()
+            val initialChecks = AacProbeBoundary.confirmedAdtsChecks.get()
+            repeat(9) { fixture.feedAac(steady) }
+            assertEquals(initialProbes, AacProbeBoundary.presentationProbes.get())
+            assertEquals(initialChecks + 9, AacProbeBoundary.confirmedAdtsChecks.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+
+            val mono = aacBytes("fff14c0002bffca098800000000000c800b43001c0")
+            fixture.feedAac(mono)
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(initialProbes + 1, AacProbeBoundary.presentationProbes.get())
+            fixture.feedAac(aacBytes("fff14c0001dffc00c800b43001c0"))
+            assertContentEquals(aacBytes("118004c400000000"), fixture.configuredAacAsc())
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+        verifyMpeg4PmtWithdrawalDiscardsOldAsc(program, steady, asc)
+    }
+
+    private fun verifyMpeg4PmtWithdrawalDiscardsOldAsc(
+        program: ByteArray,
+        steady: ByteArray,
+        asc: ByteArray,
+    ) {
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val initial = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "1190")))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            ReflectionHelpers.setField(ReflectionHelpers.getField<TunerController>(session, "tunerController"), "tuneAccepted", true)
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(aacBytes("fff14c8001dffc2064000190000e"))
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(steady)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            val maybeStart = MaleicacidLiveSession::class.java.getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            maybeStart.isAccessible = true
+            assertEquals(true, maybeStart.invoke(session, installAudioLayoutEvent(session, audio)))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            repeat(3) { fixture.feedAac(steady) }
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(program)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+        }
     }
 
     private fun verifyFixedRateChangeWithFailedPresentation() {
@@ -2459,12 +2525,12 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(frame)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
             assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
-            val fixedChecks = AacProbeBoundary.fixedAdtsChecks.get()
+            val fixedChecks = AacProbeBoundary.confirmedAdtsChecks.get()
             fixture.feedAac(frame)
             fixture.feedAac(unprotected, offset = 3)
             fixture.feedAac(malformed)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
-            assertEquals(fixedChecks + 3, AacProbeBoundary.fixedAdtsChecks.get())
+            assertEquals(fixedChecks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
             assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
 
             fixture.feedAac(leadingPce)
@@ -2491,22 +2557,22 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes("1188"), fixture.configuredAacAsc())
 
             val probes = AacProbeBoundary.presentationProbes.get()
-            val fixedAdtsChecks = AacProbeBoundary.fixedAdtsChecks.get()
+            val confirmedAdtsChecks = AacProbeBoundary.confirmedAdtsChecks.get()
             repeat(3) { fixture.feedAac(mono) }
             assertEquals(probes, AacProbeBoundary.presentationProbes.get())
-            assertEquals(fixedAdtsChecks + 3, AacProbeBoundary.fixedAdtsChecks.get())
+            assertEquals(confirmedAdtsChecks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
             assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
 
             fixture.feedAac(stereo)
             assertEquals(probes + 1, AacProbeBoundary.presentationProbes.get())
-            assertEquals(fixedAdtsChecks + 4, AacProbeBoundary.fixedAdtsChecks.get())
+            assertEquals(confirmedAdtsChecks + 4, AacProbeBoundary.confirmedAdtsChecks.get())
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > start.generation)
             fixture.feedAac(stereo)
             assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
             val probesAfterSwitch = AacProbeBoundary.presentationProbes.get()
             fixture.feedAac(stereo)
             assertEquals(probesAfterSwitch, AacProbeBoundary.presentationProbes.get())
-            assertEquals(fixedAdtsChecks + 5, AacProbeBoundary.fixedAdtsChecks.get())
+            assertEquals(confirmedAdtsChecks + 5, AacProbeBoundary.confirmedAdtsChecks.get())
         }
         verifyFixedSurroundHeaderChecks()
     }
@@ -2534,10 +2600,10 @@ class PlaybackFilterAdmissionTest {
                 }
                 assertContentEquals(byteArrayOf(0x11, (0x98 + 8 * index).toByte()), fixture.configuredAacAsc())
                 val probes = AacProbeBoundary.presentationProbes.get()
-                val checks = AacProbeBoundary.fixedAdtsChecks.get()
+                val checks = AacProbeBoundary.confirmedAdtsChecks.get()
                 repeat(3) { fixture.feedAac(frame) }
                 assertEquals(probes, AacProbeBoundary.presentationProbes.get())
-                assertEquals(checks + 3, AacProbeBoundary.fixedAdtsChecks.get())
+                assertEquals(checks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
             }
         }
     }
@@ -5963,7 +6029,7 @@ class PlaybackFilterAdmissionTest {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
         ): Boolean {
-            fixedAdtsChecks.incrementAndGet()
+            confirmedAdtsChecks.incrementAndGet()
             return Shadow.directlyOn(
                 parser,
                 NativeAribSiParser.Companion::class.java,
@@ -6026,7 +6092,7 @@ class PlaybackFilterAdmissionTest {
         companion object {
             val failNext = AtomicBoolean()
             val presentationProbes = AtomicInteger()
-            val fixedAdtsChecks = AtomicInteger()
+            val confirmedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
             val failNextInheritedMatch = AtomicBoolean()
             val failNextObservedMatch = AtomicBoolean()

@@ -454,7 +454,7 @@ class NativeAribSiParser : AutoCloseable {
             channelConfiguration: Int,
         ): Boolean
 
-        internal fun matchesConfirmedFixedAdts(
+        internal fun matchesConfirmedAdts(
             prefix: Long,
             protectedPayloadStart: Int,
             frameLength: Int,
