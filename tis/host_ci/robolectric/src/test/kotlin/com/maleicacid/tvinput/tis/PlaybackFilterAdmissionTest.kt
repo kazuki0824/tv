@@ -2894,32 +2894,43 @@ class PlaybackFilterAdmissionTest {
     fun unconfirmedMpeg4PceDoesNotConfirmItsAdtsHeader() {
         registerAacDecoder()
         val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
-        val conflictingPce = aacBytes("fff15400033ffca0988020040000206400019000060c800070")
+        val withoutPce32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val conflictingRate = aacBytes("fff15400033ffca0988020040000206400019000060c800070")
         val pendingPce = program32.copyOf().also { it[6] = 0xfd.toByte() }
+        val programMono = aacBytes("fff14c00025ffca098800000000001182007")
+        val withoutPceMono = aacBytes("fff14c00017ffc01182007")
+        val conflictingMono = aacBytes("fff14c00025ffca0a880000000001182007")
         assertFailsWith<IllegalArgumentException> {
-            NativeAribSiParser.probeAacConfiguration(conflictingPce, null, completeFrameOnly = true)
+            NativeAribSiParser.probeAacConfiguration(conflictingRate, null, completeFrameOnly = true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            NativeAribSiParser.probeAacConfiguration(conflictingMono, null, completeFrameOnly = true)
         }
         assertNull(NativeAribSiParser.probeAacConfiguration(pendingPce, null, completeFrameOnly = true))
-        for (unconfirmedPce in listOf(conflictingPce, pendingPce)) {
-            verifyMpeg4HeaderAfterUnconfirmedPce(unconfirmedPce, program32, failPresentation = false)
-            verifyMpeg4HeaderAfterUnconfirmedPce(unconfirmedPce, program32, failPresentation = true)
+        for (failPcePresentation in listOf(false, true)) {
+            verifyMpeg4InputAfterUnconfirmedPce(conflictingRate, program32, withoutPce32, failPcePresentation)
+            verifyMpeg4InputAfterUnconfirmedPce(pendingPce, program32, withoutPce32, failPcePresentation)
+            verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failPcePresentation)
         }
+        verifyMpeg4InputAfterUnconfirmedPce(conflictingMono, programMono, withoutPceMono, failNextPresentation = true)
     }
 
-    private fun verifyMpeg4HeaderAfterUnconfirmedPce(
+    private fun verifyMpeg4InputAfterUnconfirmedPce(
         unconfirmedPce: ByteArray,
-        program32: ByteArray,
-        failPresentation: Boolean,
+        confirmedPce: ByteArray,
+        withoutPce: ByteArray,
+        failPcePresentation: Boolean = false,
+        failNextPresentation: Boolean = false,
     ) {
         val program48 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
-        val withoutPce32 = aacBytes("fff15400025ffc206400019000060c800070")
         val asc48 = aacBytes("118004c40100200000")
         val observed = NativeAribSiParser.adtsPresentation(unconfirmedPce)
         assertTrue(observed.hasProgramConfig)
         assertEquals(
-            NativeAribSiParser.adtsPresentation(withoutPce32).configuration,
+            NativeAribSiParser.adtsPresentation(withoutPce).configuration,
             observed.configuration,
         )
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(confirmedPce, null, completeFrameOnly = true))
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -2939,18 +2950,20 @@ class PlaybackFilterAdmissionTest {
             assertTrue(delivered.await(5, TimeUnit.SECONDS))
             fixture.drain()
 
-            AacProbeBoundary.failNext.set(failPresentation)
+            AacProbeBoundary.failNext.set(failPcePresentation)
             fixture.feedAac(unconfirmedPce)
             assertFalse(AacProbeBoundary.failNext.get())
             assertContentEquals(asc48, fixture.configuredAacAsc())
-            val changed = List(3) { fixture.feedAac(withoutPce32) }
+            AacProbeBoundary.failNext.set(failNextPresentation)
+            val changed = List(3) { fixture.feedAac(withoutPce) }
+            assertFalse(AacProbeBoundary.failNext.get())
             assertTrue(changed.none { it.block in queuedBlocks })
             assertEquals(1, changed.first().releases)
             val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
             assertTrue(restarted > started.generation)
             assertNull(fixture.configuredAacAsc())
-            fixture.feedAac(program32)
-            assertContentEquals(aacBytes("128005440100200000"), fixture.configuredAacAsc())
+            fixture.feedAac(confirmedPce)
+            assertContentEquals(expected.audioSpecificConfig, fixture.configuredAacAsc())
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
