@@ -3456,7 +3456,6 @@ class PlaybackPipeline(
             current: () -> Boolean,
             configured: ByteArray,
         ): Boolean {
-            if (observed.hasProgramConfig) return false
             if (confirmAacInputConfiguration(frame, configured, observed) != false) return false
             val replacement =
                 if (observed.elementOrder == null) {

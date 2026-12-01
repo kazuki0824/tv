@@ -1,6 +1,7 @@
 //! AAC LCの構文要素を終端まで読む。ADTS伝送CRCの照合や係数・PCMの展開は行わない。
 use super::{
-    aac_tables::*, parse_program_config, AdtsConfigurationDto, AudioConfigBits, ProgramConfig,
+    aac_tables::*, audio_frequency, parse_program_config, AdtsConfigurationDto, AudioConfigBits,
+    ProgramConfig,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub(super) struct AdtsHeader {
     pub(super) length: usize,
     pub(super) payload: usize,
     pub(super) raw_data_blocks: u8,
+    pub(super) sampling_frequency: u32,
     pub(super) configuration: AdtsConfigurationDto,
 }
 
@@ -49,13 +51,14 @@ pub(super) fn read_adts_header(frame: &[u8]) -> Option<AdtsHeader> {
     let raw_data_blocks = h[6] & 3;
     let payload = adts_payload_offset(h[1], raw_data_blocks);
     let frequency = (h[2] >> 2) & 15;
-    if h[0] != 255 || h[1] & 0xf6 != 0xf0 || length < payload || frequency >= 13 {
+    if h[0] != 255 || h[1] & 0xf6 != 0xf0 || length < payload {
         return None;
     }
     Some(AdtsHeader {
         length,
         payload,
         raw_data_blocks,
+        sampling_frequency: audio_frequency(frequency)?,
         configuration: AdtsConfigurationDto {
             mpeg_id: i32::from((h[1] >> 3) & 1),
             profile: i32::from(h[2] >> 6),
@@ -440,7 +443,7 @@ fn channel(
             for _ in 0..filters {
                 bits.skip(if window.short { 4 } else { 6 })?;
                 let order = bits.read(if window.short { 3 } else { 5 })?;
-                if order > if window.short { 7 } else { 12 } {
+                if !window.short && order > 12 {
                     return None;
                 }
                 if order > 0 {

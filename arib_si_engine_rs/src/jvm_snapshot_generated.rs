@@ -268,7 +268,6 @@ pub(super) fn aac_frame_to_java<'local>(
         "AacProbeStatusDto",
         aac_probe_status_variant(&value.status),
     )?;
-    let reason = optional_string_object(env, value.reason.as_deref())?;
     let configuration = match value.configuration {
         Some(configuration) => new_generated(
             env,
@@ -289,10 +288,9 @@ pub(super) fn aac_frame_to_java<'local>(
     let result = new_generated(
         env,
         "AacFramePresentationDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZ)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZ)V",
         &[
             JValue::Object(&status),
-            JValue::Object(&reason),
             JValue::Object(&configuration),
             JValue::Object(&fact),
             JValue::Object(&pair),
@@ -301,7 +299,7 @@ pub(super) fn aac_frame_to_java<'local>(
             JValue::Bool(u8::from(value.fixed_adts_configuration)),
         ],
     );
-    for object in [status, reason, configuration, fact, pair, element_order] {
+    for object in [status, configuration, fact, pair, element_order] {
         if !object.is_null() {
             jni_result(env.delete_local_ref(object))?;
         }
