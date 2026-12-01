@@ -2749,14 +2749,9 @@ class PlaybackPipeline(
             val configured = configuredAacAsc?.takeIf { hasConfiguredCodec() } ?: return false
             if (asc != null) return NativeAribSiParser.sameSignaledAacDecoderConfiguration(configured, asc)
             if (aacInputCurrent?.invoke() != true) return false
+            val verified = verifiedAacInputFormat?.let(::aacAsc) ?: return false
             return try {
-                val programAsc = verifiedAacInputFormat?.let(::aacAsc)
-                val fixed = receivedAacFrame?.takeIf { it.fixedAdtsConfiguration }
-                when {
-                    programAsc != null -> NativeAribSiParser.sameAacDecoderConfiguration(programAsc, configured)
-                    fixed != null -> NativeAribSiParser.matchesObservedAacConfiguration(fixed, configured) == true
-                    else -> false
-                }
+                NativeAribSiParser.sameAacDecoderConfiguration(verified, configured)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
@@ -3000,6 +2995,7 @@ class PlaybackPipeline(
             elementOrder: Int?,
         ): Boolean =
             !sameConfiguration || observed.hasProgramConfig || elementOrder != receivedAacElementOrder ||
+                (observed.fixedAdtsConfiguration && verifiedAacInputFormat == null) ||
                 needsMpeg4ProgramConfirmation(checkNotNull(observed.configuration))
 
         private fun needsMpeg4ProgramConfirmation(configuration: AdtsConfigurationDto): Boolean =
@@ -3009,7 +3005,7 @@ class PlaybackPipeline(
                 configuredAacAsc != null &&
                 stream.codecFacts.audioConfigHex == null
 
-        // 実入力のPCEは、PMT指定で再生成しない間も後の指定解除に備えて確認する。
+        // PMT指定中も、固定構成とPCEの確認結果を指定解除に備えて保持する。
         @Suppress("ReturnCount")
         private fun updateInBandAacConfiguration(
             frame: ByteArray,
@@ -3019,10 +3015,9 @@ class PlaybackPipeline(
             if (audioDecoder !== this) return false
             val facts = stream.codecFacts
             val configured = configuredAacAsc.takeIf { facts.audioConfigHex == null }
-            if (!observed.hasProgramConfig) {
-                discardIncompatibleVerifiedAacFormat(observed)
-                if (configured == null) return false
-            }
+            val canVerifyFormat = observed.hasProgramConfig || observed.fixedAdtsConfiguration
+            discardIncompatibleVerifiedAacFormat(observed)
+            if (configured == null && !canVerifyFormat) return false
             val format =
                 try {
                     inBandAacFormat(frame, observed)
@@ -3035,9 +3030,9 @@ class PlaybackPipeline(
                     null
                 }
             if (!current()) return false
-            if (observed.hasProgramConfig) {
+            if (canVerifyFormat) {
                 if (format == null) {
-                    // 構成を確認できなかったPCEのヘッダを、継続照合の基準にしない。
+                    // 構成を確認できなかった観測を、継続照合の基準にしない。
                     invalidateAacInputConfiguration()
                     invalidateAacPresentation()
                     return true
@@ -3052,8 +3047,9 @@ class PlaybackPipeline(
         }
 
         private fun discardIncompatibleVerifiedAacFormat(observed: AacFramePresentationDto) {
-            val programAsc = verifiedAacInputFormat?.let(::aacAsc) ?: return
-            if (NativeAribSiParser.matchesObservedAacConfiguration(observed, programAsc) == false) {
+            if (observed.hasProgramConfig) return
+            val verifiedAsc = verifiedAacInputFormat?.let(::aacAsc) ?: return
+            if (NativeAribSiParser.matchesObservedAacConfiguration(observed, verifiedAsc) == false) {
                 verifiedAacInputFormat = null
             }
         }

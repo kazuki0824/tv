@@ -1,3 +1,7 @@
+# 2026-12-01 PMTのASC解除まで確認済みの固定ADTS構成を保持（#241）
+
+- 同一Filterの固定ADTSで確認したASCを保持し、同じヘッダのPCEなし2ブロックADTSを挟んでも、PMTのASC指定解除で既存のFilter・Codec・再生世代を維持する。
+
 # 2026-12-01 MPEG-4 AAC固定構成7でPMTのASC指定解除後もCodecを維持（#241）
 
 - 固定構成7の現入力を既存のASC照合に使う。設定済みのASCと一致する場合、PMTのASC指定を解除しても現行のFilter・Codec・再生世代を維持する。
