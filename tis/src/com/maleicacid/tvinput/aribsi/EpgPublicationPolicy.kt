@@ -108,37 +108,48 @@ internal class EpgPublicationPolicy {
             selected
                 .filter(::hasExtended)
                 .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                .associateBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
+                .asReversed()
+                .groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
         return basics.map { basic ->
-            val detail = details[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)]
-            if (detail == null || detail === basic) {
+            val candidates = details[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)]
+            if (candidates == null || candidates.singleOrNull() === basic) {
                 basic
             } else {
-                basic.copy(
-                    extendedDescription =
-                        if (detail.descriptors.extendedTexts.isEmpty()) {
-                            detail.extendedDescription.takeIf { basic.descriptors.shortEvents.isEmpty() }.orEmpty()
-                        } else {
-                            val language =
-                                basic.descriptors.shortEvents
-                                    .firstOrNull()
-                                    ?.languageCode
-                                    ?: detail.descriptors.extendedTexts
-                                        .first()
-                                        .languageCode
-                            detail.descriptors.extendedTexts
-                                .firstOrNull { it.languageCode == language }
-                                ?.text
-                                .orEmpty()
-                        },
-                    descriptors =
-                        basic.descriptors.copy(
-                            extendedItems = detail.descriptors.extendedItems,
-                            extendedTexts = detail.descriptors.extendedTexts,
-                        ),
-                )
+                mergeExtendedLanguages(basic, candidates)
             }
         }
+    }
+
+    private fun mergeExtendedLanguages(
+        basic: AribEvent,
+        candidates: List<AribEvent>,
+    ): AribEvent {
+        val texts = mutableListOf<AribExtendedEventText>()
+        val items = mutableListOf<AribExtendedItem>()
+        val seenLanguages = mutableSetOf<String>()
+        for (candidate in candidates) {
+            val descriptors = candidate.descriptors
+            // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
+            texts += descriptors.extendedTexts.filterNot { it.languageCode in seenLanguages }
+            items += descriptors.extendedItems.filterNot { it.languageCode in seenLanguages }
+            descriptors.extendedTexts.mapTo(seenLanguages) { it.languageCode }
+            descriptors.extendedItems.mapTo(seenLanguages) { it.languageCode }
+        }
+        val shortLanguage =
+            basic.descriptors.shortEvents
+                .firstOrNull()
+                ?.languageCode
+        val language = shortLanguage ?: texts.firstOrNull()?.languageCode
+        val description =
+            if (texts.isEmpty() && shortLanguage == null) {
+                candidates.first().extendedDescription
+            } else {
+                texts.firstOrNull { it.languageCode == language }?.text.orEmpty()
+            }
+        return basic.copy(
+            extendedDescription = description,
+            descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
+        )
     }
 
     private fun safeEvents(

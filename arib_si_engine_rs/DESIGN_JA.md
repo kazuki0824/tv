@@ -404,6 +404,8 @@ ProviderDataResult {
 }
 ```
 
+詳細だけの後着更新では、今回受信した言語の拡張本文・項目を置き換え、受信していない言語は既存BLOBから保持する。
+
 番組の既存行と新着候補を統合した成功時だけ、表示候補として必要な構造化factを`descriptionMerge`に返せる。現在の短形式の先頭言語、切詰め前の拡張本文・項目、成分記述のテキスト・ジャンル名・freeCAを含む。基本情報だけを更新する場合は、旧BLOBの短形式・拡張本文・項目の各先頭言語、成分記述のテキスト・ジャンル名・freeCA、および切詰めの有無も返す。TISがこのfactから言語を選択して標準列を組み立てる。保存用schemaにこの応答を含めず、標準列の表示文字列はJNIで受け渡さない。
 
 build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersion`を対象schema version、`truncated`と`diagnosticsDroppedCount`を実処理結果、`errorCode/errorMessage`を空文字とする。UTF-8/JSON/schema/値域/32 KiB上限などの失敗時は`success=false`、`bytes=""`、`truncated=false`、`diagnosticsDroppedCount=0`とし、安定した非空`errorCode`と診断用の非空`errorMessage`を返す。失敗を`{}`、成功形の空bytes、panic、JNI nullへ丸めない。Kotlinは`success=false`を保存可能データとして扱わず、`errorCode/errorMessage`をprovider書込み失敗診断へ渡す。field追加・削除・意味変更はJNI契約変更としてRust/Kotlin/設計を同時更新する。
