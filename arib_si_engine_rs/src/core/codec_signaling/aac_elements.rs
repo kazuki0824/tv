@@ -117,8 +117,16 @@ pub(super) fn inspect_lc_frame(
         header,
         &mut program_mismatch,
         &mut structural_disproof,
+        false,
     );
     (parsed, program_mismatch, structural_disproof)
+}
+
+pub(super) fn disproves_partial_lc_frame(frame: &[u8], header: &AdtsHeader) -> bool {
+    let mut program_mismatch = false;
+    let mut structural_disproof = false;
+    let _ = scan_lc_frame(frame, header, &mut program_mismatch, &mut structural_disproof, true);
+    structural_disproof
 }
 
 fn scan_lc_frame(
@@ -126,6 +134,7 @@ fn scan_lc_frame(
     header: &AdtsHeader,
     program_mismatch: &mut bool,
     structural_disproof: &mut bool,
+    allow_partial: bool,
 ) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
@@ -133,7 +142,7 @@ fn scan_lc_frame(
     if header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
         || (!mpeg4 && !(3..=8).contains(&frequency))
-        || header.length != frame.len()
+        || (header.length != frame.len() && !allow_partial)
         || header.raw_data_blocks != 0
     {
         return None;
@@ -142,6 +151,7 @@ fn scan_lc_frame(
         bytes: frame.get(header.payload..)?,
         offset: 0,
     };
+    let declared_bits = (header.length - header.payload) * 8;
     let mut tags = [0u16; 4];
     let mut first_elements = [(0, 0); 2];
     let mut next_element = first_elements.iter_mut();
@@ -152,7 +162,7 @@ fn scan_lc_frame(
     let mut pce: Option<ProgramConfig<'_>> = None;
     loop {
         let Some(element) = bits.read(3) else {
-            *structural_disproof = true;
+            *structural_disproof = frame.len() >= header.length;
             return None;
         };
         let element = element as usize;
@@ -209,8 +219,8 @@ fn scan_lc_frame(
                 }
             }
             4 => {
-                if skip_ancillary(&mut bits, 4, structural_disproof).is_none() {
-                    *structural_disproof = true;
+                if skip_ancillary(&mut bits, 4, declared_bits, structural_disproof).is_none() {
+                    *structural_disproof |= frame.len() >= header.length;
                     return None;
                 }
             }
@@ -226,8 +236,8 @@ fn scan_lc_frame(
                 pce = Some(parsed);
             }
             6 => {
-                if skip_ancillary(&mut bits, 6, structural_disproof).is_none() {
-                    *structural_disproof = true;
+                if skip_ancillary(&mut bits, 6, declared_bits, structural_disproof).is_none() {
+                    *structural_disproof |= frame.len() >= header.length;
                     return None;
                 }
             }
@@ -236,7 +246,7 @@ fn scan_lc_frame(
         }
     }
     bits.align()?;
-    if bits.offset != bits.bytes.len() * 8 {
+    if bits.offset != declared_bits {
         *structural_disproof = true;
         return None;
     }
@@ -293,9 +303,9 @@ fn scan_lc_frame(
 fn skip_ancillary(
     bits: &mut AudioConfigBits<'_>,
     element: u32,
+    declared_bits: usize,
     structural_disproof: &mut bool,
 ) -> Option<()> {
-    let declared_bits = bits.bytes.len() * 8;
     let end = ancillary_end(bits, element, declared_bits, structural_disproof)?;
     bits.skip(end.checked_sub(bits.offset)?)
 }
@@ -356,7 +366,9 @@ pub(super) fn disproves_tail_after_pce(
         match bits.read(3) {
             Some(element @ (4 | 6)) => {
                 let mut structural_disproof = false;
-                let Some(end) = ancillary_end(&mut bits, element, declared_bits, &mut structural_disproof) else {
+                let Some(end) =
+                    ancillary_end(&mut bits, element, declared_bits, &mut structural_disproof)
+                else {
                     return structural_disproof;
                 };
                 if bits.skip(end - bits.offset).is_none() {
