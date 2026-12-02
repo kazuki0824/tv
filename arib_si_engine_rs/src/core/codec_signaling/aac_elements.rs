@@ -125,7 +125,13 @@ pub(super) fn inspect_lc_frame(
 pub(super) fn disproves_partial_lc_frame(frame: &[u8], header: &AdtsHeader) -> bool {
     let mut program_mismatch = false;
     let mut structural_disproof = false;
-    let _ = scan_lc_frame(frame, header, &mut program_mismatch, &mut structural_disproof, true);
+    let _ = scan_lc_frame(
+        frame,
+        header,
+        &mut program_mismatch,
+        &mut structural_disproof,
+        true,
+    );
     structural_disproof
 }
 
