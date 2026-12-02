@@ -235,7 +235,7 @@ internal class CodecHeaderProbe(
     }
 
     // 不完全ヘッダの各境界から、その場で未取得を返す。
-    @Suppress("ReturnCount")
+    @Suppress("ReturnCount", "CyclomaticComplexMethod")
     private fun scanAdts(
         byte: Int,
         resync: Boolean = true,
