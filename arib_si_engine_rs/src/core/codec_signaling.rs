@@ -294,13 +294,6 @@ impl ProgramConfig<'_> {
 
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
 fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramConfig<'a>> {
-    read_program_config(bits, false)
-}
-
-fn read_program_config<'a>(
-    bits: &mut AudioConfigBits<'a>,
-    allow_truncated_comment: bool,
-) -> Option<ProgramConfig<'a>> {
     let fields_start = bits.offset;
     bits.read(4)?;
     let object_type = bits.read(2)? as u8 + 1;
@@ -343,10 +336,7 @@ fn read_program_config<'a>(
     let comment_start = bits.offset / 8;
     let comment_count = bits.read(8)? as usize;
     let comment_end = comment_start.checked_add(1 + comment_count)?;
-    let comment = bits.bytes.get(comment_start + 1..comment_end);
-    if comment.is_none() && !allow_truncated_comment {
-        return None;
-    }
+    let comment = bits.bytes.get(comment_start + 1..comment_end)?;
     bits.offset = comment_end * 8;
     let front_pair = (front == 2 && side + back + lfe == 0 && element_tags[0].count_ones() == 2)
         .then(|| first_elements.map(|(_, tag)| tag));
@@ -364,33 +354,7 @@ fn read_program_config<'a>(
         fields_start,
         fields_end,
         comment_range: comment_start..comment_end,
-        element_heights: comment
-            .and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
-    })
-}
-
-/// 独立した同期候補より前に読めたPCEフィールドから、宣言されたコメント範囲を確認する。
-pub fn adts_pce_comment_contains(bytes: &[u8], offset: usize) -> bool {
-    let Some(header) = aac_elements::adts_frame_header(bytes) else {
-        return false;
-    };
-    let Some(payload) = bytes.get(header.payload..offset) else {
-        return false;
-    };
-    let mut bits = AudioConfigBits {
-        bytes: payload,
-        offset: 0,
-    };
-    if header.configuration.profile != 1 || header.raw_data_blocks != 0 || bits.read(3) != Some(5) {
-        return false;
-    }
-    read_program_config(&mut bits, true).is_some_and(|pce| {
-        let comment_start = header.payload + pce.comment_range.start + 1;
-        let comment_end = header.payload + pce.comment_range.end;
-        pce.object_type == 2
-            && i32::from(pce.frequency_index) == header.configuration.sampling_frequency_index
-            && comment_end < header.length
-            && (comment_start..comment_end).contains(&offset)
+        element_heights: pce_element_heights(comment, (front + side + back) as usize),
     })
 }
 
@@ -1064,18 +1028,6 @@ mod tests {
         0x10, 0, 0, 0x38,
     ];
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
-
-    #[test]
-    fn adts_pce_comment_range_is_known_before_its_payload_arrives() {
-        assert!(!adts_pce_comment_contains(&DUAL_MONO_ADTS[..9], 9));
-        assert!(!adts_pce_comment_contains(&DUAL_MONO_ADTS[..13], 13));
-        assert!(adts_pce_comment_contains(&DUAL_MONO_ADTS[..14], 14));
-        assert!(!adts_pce_comment_contains(&DUAL_MONO_ADTS[..15], 15));
-
-        let mut inconsistent = DUAL_MONO_ADTS[..14].to_vec();
-        inconsistent[2] = 0x54;
-        assert!(!adts_pce_comment_contains(&inconsistent, 14));
-    }
 
     #[test]
     fn adts_configuration_keeps_the_four_header_fields() {
