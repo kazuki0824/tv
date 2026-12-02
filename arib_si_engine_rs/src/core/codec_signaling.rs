@@ -364,7 +364,8 @@ fn read_program_config<'a>(
         fields_start,
         fields_end,
         comment_range: comment_start..comment_end,
-        element_heights: comment.and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
+        element_heights: comment
+            .and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
     })
 }
 
@@ -474,7 +475,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                 .is_some_and(|pce| header.payload + pce.comment_range.end > header.length)
             {
                 return AacConfigurationProbe::Invalid {
-                    reason: "ADTSのPCEが不正です",
+                    reason: "PCEコメント長がADTS宣言長を超えます",
                 };
             }
         }
@@ -1062,7 +1063,7 @@ mod tests {
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
             AacConfigurationProbe::Invalid {
-                reason: "ADTSのPCEが不正です"
+                reason: "PCEコメント長がADTS宣言長を超えます"
             }
         ));
         assert!(matches!(
