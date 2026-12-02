@@ -294,6 +294,13 @@ impl ProgramConfig<'_> {
 
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
 fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramConfig<'a>> {
+    read_program_config(bits, false)
+}
+
+fn read_program_config<'a>(
+    bits: &mut AudioConfigBits<'a>,
+    allow_truncated_comment: bool,
+) -> Option<ProgramConfig<'a>> {
     let fields_start = bits.offset;
     bits.read(4)?;
     let object_type = bits.read(2)? as u8 + 1;
@@ -336,7 +343,10 @@ fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramCon
     let comment_start = bits.offset / 8;
     let comment_count = bits.read(8)? as usize;
     let comment_end = comment_start.checked_add(1 + comment_count)?;
-    let comment = bits.bytes.get(comment_start + 1..comment_end)?;
+    let comment = bits.bytes.get(comment_start + 1..comment_end);
+    if comment.is_none() && !allow_truncated_comment {
+        return None;
+    }
     bits.offset = comment_end * 8;
     let front_pair = (front == 2 && side + back + lfe == 0 && element_tags[0].count_ones() == 2)
         .then(|| first_elements.map(|(_, tag)| tag));
@@ -354,7 +364,7 @@ fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramCon
         fields_start,
         fields_end,
         comment_range: comment_start..comment_end,
-        element_heights: pce_element_heights(comment, (front + side + back) as usize),
+        element_heights: comment.and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
     })
 }
 
@@ -452,6 +462,22 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
+        if header.configuration.channel_configuration == 0
+            && header.starts_with_program_config(&bytes[cursor..])
+        {
+            let payload = &bytes[cursor + header.payload..];
+            let mut bits = AudioConfigBits {
+                bytes: payload,
+                offset: 3,
+            };
+            if read_program_config(&mut bits, true)
+                .is_some_and(|pce| header.payload + pce.comment_range.end > header.length)
+            {
+                return AacConfigurationProbe::Invalid {
+                    reason: "ADTSのPCEが不正です",
+                };
+            }
+        }
         if complete_frame_only
             && (header.length != bytes.len()
                 || header.length == header.payload
@@ -1028,6 +1054,28 @@ mod tests {
         0x10, 0, 0, 0x38,
     ];
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
+
+    #[test]
+    fn partial_pce_comment_cannot_exceed_adts_frame() {
+        let mut impossible = DUAL_MONO_ADTS[..13].to_vec();
+        impossible.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
+            AacConfigurationProbe::Invalid {
+                reason: "ADTSのPCEが不正です"
+            }
+        ));
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(
+                &DUAL_MONO_ADTS[..14],
+                None,
+                false,
+                None,
+                true
+            ),
+            AacConfigurationProbe::Pending
+        ));
+    }
 
     #[test]
     fn adts_configuration_keeps_the_four_header_fields() {

@@ -2461,10 +2461,14 @@ class PlaybackPipeline(
             val carried = audio.readInheritedAdtsPrefix(input)
             val carriedEnd = sample.startupAacOffset + input.position()
             // 元のフレームを確定する前に、その内部の同期語を独立ADTSとして採用しない。
-            if (audio.hasInheritedAdtsPrefix()) return null
+            if (audio.hasInheritedAdtsPrefix()) {
+                if (!audio.isInheritedAdtsPrefixDisproved()) return null
+                audio.clearInheritedAdtsPrefix()
+                configurationProbe.reset()
+                return pendingSamples.toList().firstNotNullOfOrNull { scanStartupHeader(it) }
+            }
             val confirmedContinuation =
-                carried != null && audio.isCompleteAdtsLcFrame(carried) &&
-                    !(audio.isInheritedAdtsDisproved(carried) && startsWithStartupAdts())
+                carried != null && audio.isCompleteAdtsLcFrame(carried) && !audio.isInheritedAdtsDisproved(carried)
             // 後続の探索前に、完成したフレームによる旧ASCの失効を反映する。
             if (confirmedContinuation) audio.applyInheritedAdtsConfiguration(checkNotNull(carried))
             audio.clearInheritedAdtsPrefix()
@@ -2484,20 +2488,6 @@ class PlaybackPipeline(
             mapped.position(sample.offset + skip)
             mapped.limit(sample.offset + sample.size)
             return mapped.slice()
-        }
-
-        @Suppress("MagicNumber")
-        private fun startsWithStartupAdts(): Boolean {
-            var first = -1
-            for (sample in pendingSamples) {
-                val input = startupHeaderInput(sample, skipThrough = 0L)
-                while (input.hasRemaining()) {
-                    val byte = input.get().toInt() and 0xff
-                    if (first != -1) return first == 0xff && byte and 0xf6 == 0xf0
-                    first = byte
-                }
-            }
-            return false
         }
 
         private fun scanStartupHeader(
@@ -3345,12 +3335,15 @@ class PlaybackPipeline(
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
 
+        fun isInheritedAdtsPrefixDisproved(): Boolean =
+            inheritedAdtsPrefix?.adtsPrefixSnapshot()?.let(::isInheritedAdtsDisproved) == true
+
         fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
             try {
                 NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true)
                 false
-            } catch (_: IllegalArgumentException) {
-                true
+            } catch (error: IllegalArgumentException) {
+                error.message == "ADTSのPCEが不正です" || error.message == "PCEのprofileまたは周波数がADTSと不一致です"
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
