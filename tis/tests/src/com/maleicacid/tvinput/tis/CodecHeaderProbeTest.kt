@@ -83,8 +83,14 @@ class CodecHeaderProbeTest {
         val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AAC_ADTS)
         val frame =
             byteArrayOf(
-                0xff.toByte(), 0xf1.toByte(), 0x50, 0x80.toByte(),
-                1, 0x1f, 0xfc.toByte(), 0xe0.toByte(),
+                0xff.toByte(),
+                0xf1.toByte(),
+                0x50,
+                0x80.toByte(),
+                1,
+                0x1f,
+                0xfc.toByte(),
+                0xe0.toByte(),
             )
         val found = capture(probe, frame.copyOfRange(0, 3), frame.copyOfRange(3, 6))
         check(found.isEmpty())
@@ -97,8 +103,14 @@ class CodecHeaderProbeTest {
     fun invalidAdtsLengthKeepsOverlappingSyncByte() {
         val frame =
             byteArrayOf(
-                0xff.toByte(), 0xf1.toByte(), 0x50, 0x80.toByte(),
-                1, 0x1f, 0xfc.toByte(), 0xe0.toByte(),
+                0xff.toByte(),
+                0xf1.toByte(),
+                0x50,
+                0x80.toByte(),
+                1,
+                0x1f,
+                0xfc.toByte(),
+                0xe0.toByte(),
             )
         for (partial in listOf("fff14c0000e0", "fff04c0001e0", "fff04c0000e0")) {
             val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AAC_ADTS)
