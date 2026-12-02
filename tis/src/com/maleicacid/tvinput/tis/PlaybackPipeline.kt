@@ -3336,7 +3336,10 @@ class PlaybackPipeline(
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
 
-        fun isInheritedAdtsPrefixDisproved(): Boolean = inheritedAdtsPrefix?.adtsPrefixSnapshot()?.let(::isInheritedAdtsDisproved) == true
+        fun isInheritedAdtsPrefixDisproved(): Boolean {
+            val prefix = inheritedAdtsPrefix?.adtsPrefixSnapshot() ?: return false
+            return isInheritedAdtsDisproved(prefix)
+        }
 
         fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
             try {
