@@ -3331,16 +3331,17 @@ class PlaybackPipeline(
 
         private fun hasAdtsContinuationEvidence(frame: ByteArray): Boolean {
             val observed = observeStartupHeader(frame)
-            if (observed?.elementOrder != null || observed?.fixedAdtsConfiguration == true) return true
-            return try {
-                observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0 &&
-                    NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true) != null
-            } catch (_: IllegalArgumentException) {
-                false
-            } catch (error: NativeSiException) {
-                logAacPresentationFailure(error)
-                false
-            }
+            val hasObservedLayout = observed?.elementOrder != null || observed?.fixedAdtsConfiguration == true
+            return hasObservedLayout ||
+                try {
+                    observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0 &&
+                        NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true) != null
+                } catch (_: IllegalArgumentException) {
+                    false
+                } catch (error: NativeSiException) {
+                    logAacPresentationFailure(error)
+                    false
+                }
         }
 
         fun aacFormatForRestart(): MediaFormat? =
@@ -3928,16 +3929,16 @@ class PlaybackPipeline(
             }
             val matches = aacAsc(inherited)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) }
             if (matches != null) startupAacFormat = null
-            return when {
-                matches == true -> {
+            return when (matches) {
+                true -> {
                     inherited.also { verifiedAacInputFormat = it }
                 }
 
-                matches == false -> {
+                false -> {
                     inferUnsignaledAacFormat(bytes, observed ?: observeStartupHeader(bytes))
                 }
 
-                else -> {
+                null -> {
                     null
                 }
             }
