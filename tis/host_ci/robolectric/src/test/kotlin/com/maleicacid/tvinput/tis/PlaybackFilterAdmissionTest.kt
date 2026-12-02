@@ -3362,6 +3362,13 @@ class PlaybackFilterAdmissionTest {
         }
         val longPce = withPceComment(initial, ByteArray(200) { 0x41 })
         for (old in listOf(initial, longPce)) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + old.copyOf(8))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(changed)
+                assertContentEquals(expected, fixture.configuredAacAsc())
+            }
             for (leading in listOf(byteArrayOf(), byteArrayOf(0xe0.toByte()))) {
                 withAacStartup { fixture, generation ->
                     fixture.feedAac(initial + changed)

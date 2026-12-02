@@ -467,6 +467,20 @@ pub fn probe_adts_configuration_with_observed_layout(
             && header.starts_with_program_config(&bytes[cursor..])
         {
             let payload = &bytes[cursor + header.payload..];
+            let mut pce_header = AudioConfigBits {
+                bytes: payload,
+                offset: 3,
+            };
+            let _ = pce_header.read(4);
+            let _ = pce_header.read(2);
+            if pce_header
+                .read(4)
+                .is_some_and(|index| audio_frequency(index as u8).is_none())
+            {
+                return AacConfigurationProbe::Invalid {
+                    reason: "PCEの周波数indexが予約値です",
+                };
+            }
             let mut bits = AudioConfigBits {
                 bytes: payload,
                 offset: 3,
@@ -1075,6 +1089,18 @@ mod tests {
                 true
             ),
             AacConfigurationProbe::Pending
+        ));
+    }
+
+    #[test]
+    fn partial_pce_reserved_frequency_disproves_inherited_frame() {
+        let mut impossible = DUAL_MONO_ADTS[..8].to_vec();
+        impossible.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
+            AacConfigurationProbe::Invalid {
+                reason: "PCEの周波数indexが予約値です"
+            }
         ));
     }
 

@@ -3346,7 +3346,8 @@ class PlaybackPipeline(
                 NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true)
                 false
             } catch (error: IllegalArgumentException) {
-                error.message == "PCEコメント長がADTS宣言長を超えます"
+                error.message == "PCEコメント長がADTS宣言長を超えます" ||
+                    error.message == "PCEの周波数indexが予約値です"
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
