@@ -112,7 +112,12 @@ pub(super) fn inspect_lc_frame(
 ) -> (Option<ParsedAacFrame>, bool, bool) {
     let mut program_mismatch = false;
     let mut structural_disproof = false;
-    let parsed = scan_lc_frame(frame, header, &mut program_mismatch, &mut structural_disproof);
+    let parsed = scan_lc_frame(
+        frame,
+        header,
+        &mut program_mismatch,
+        &mut structural_disproof,
+    );
     (parsed, program_mismatch, structural_disproof)
 }
 
@@ -239,9 +244,7 @@ fn scan_lc_frame(
         *structural_disproof = true;
         return None;
     }
-    if channels == 0
-        || fixed_order.is_some_and(|order| audio_elements != order.len())
-    {
+    if channels == 0 || fixed_order.is_some_and(|order| audio_elements != order.len()) {
         return None;
     }
     let sce = tags[0].count_ones();
@@ -337,11 +340,10 @@ pub(super) fn disproves_tail_after_pce(
                 }
             }
             Some(7) => {
-                return header.raw_data_blocks == 0
-                    && bits.offset.div_ceil(8) * 8 != declared_bits
+                return header.raw_data_blocks == 0 && bits.offset.div_ceil(8) * 8 != declared_bits
             }
             Some(_) => return false,
-            None => return true,
+            None => return frame.len() >= header.length,
         }
     }
 }

@@ -536,10 +536,9 @@ pub fn probe_adts_configuration_with_observed_layout(
                     &bytes[cursor..],
                     &header,
                     pce.comment_range.end,
-                )
-                    || bytes.get(cursor..cursor + header.length).is_some_and(|frame| {
-                        aac_elements::inspect_lc_frame(frame, &header).2
-                    })
+                ) || bytes
+                    .get(cursor..cursor + header.length)
+                    .is_some_and(|frame| aac_elements::inspect_lc_frame(frame, &header).2)
                 {
                     return AacConfigurationProbe::Disproved {
                         reason: "PCEコメント後の補助要素または終端がADTS宣言長と矛盾します",
