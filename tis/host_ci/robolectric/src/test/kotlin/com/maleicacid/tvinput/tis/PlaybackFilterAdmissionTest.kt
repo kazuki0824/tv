@@ -3022,10 +3022,12 @@ class PlaybackFilterAdmissionTest {
                 assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut oldLength=${old.size}")
             }
         }
+        val conflictingFrequency = ((initial[8].toInt() and 0x87) or (changed[8].toInt() and 0x78)).toByte()
+        val conflictingProfile = (initial[8].toInt() and 0x7f).toByte()
         val contradictoryPceHeads =
             listOf(
-                byteArrayOf(0xa8.toByte(), 0xe0.toByte()),
-                byteArrayOf(0x18, 0xe0.toByte()),
+                byteArrayOf(conflictingFrequency, 0xe0.toByte()),
+                byteArrayOf(conflictingProfile, 0xe0.toByte()),
             )
         for (headerTail in contradictoryPceHeads) {
             withAacStartup { fixture, generation ->
