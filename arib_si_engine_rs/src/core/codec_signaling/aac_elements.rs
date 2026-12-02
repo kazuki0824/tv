@@ -290,7 +290,11 @@ fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
 }
 
 /// 完成済み旧フレームのPCEコメント後に確定した長さ・単一ブロック終端の矛盾のみ返す。
-pub(super) fn disproves_tail_after_pce(frame: &[u8], header: &AdtsHeader, comment_end: usize) -> bool {
+pub(super) fn disproves_tail_after_pce(
+    frame: &[u8],
+    header: &AdtsHeader,
+    comment_end: usize,
+) -> bool {
     let Some(payload) = frame.get(header.payload..header.length) else {
         return false;
     };
