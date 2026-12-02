@@ -44,6 +44,15 @@ internal class CodecHeaderProbe(
 
     val partialAdtsBytes: Int get() = adts.size()
 
+    /** 受信済みのADTSだけを続け、次の同期語は探索しない。 */
+    fun finishAdtsPrefix(input: ByteBuffer): ByteArray? {
+        var frame: ByteArray? = null
+        while (input.hasRemaining() && partialAdtsBytes != 0) {
+            frame = scanAdts(input.get().toInt() and 0xff)
+        }
+        return frame
+    }
+
     fun reset() {
         recentCount = 0
         zeroRun = 0
