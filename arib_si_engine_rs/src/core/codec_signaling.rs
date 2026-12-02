@@ -543,12 +543,23 @@ pub fn probe_adts_configuration_with_observed_layout(
                     };
                 }
                 if complete_frame_only && supplied_asc.is_none() && observation.is_none() {
+                    if bytes.len() < cursor + header.length
+                        && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
+                    {
+                        return AacConfigurationProbe::Disproved {
+                            reason: "受信済み音声要素の後の補助要素長がADTS宣言長と矛盾します",
+                        };
+                    }
                     inspected = bytes
                         .get(cursor..cursor + header.length)
                         .map(|frame| aac_elements::inspect_lc_frame(frame, &header));
-                    if inspected.as_ref().is_some_and(|(_, _, disproved)| *disproved) {
+                    if inspected
+                        .as_ref()
+                        .is_some_and(|(_, _, disproved)| *disproved)
+                    {
                         return AacConfigurationProbe::Disproved {
-                            reason: "PCE後の音声要素を読んだ後、補助要素または終端が宣言長と矛盾します",
+                            reason:
+                                "PCE後の音声要素を読んだ後、補助要素または終端が宣言長と矛盾します",
                         };
                     }
                 }
@@ -1245,8 +1256,7 @@ mod tests {
         ));
         let mut too_short_for_extended = DUAL_MONO_ADTS[..14].to_vec();
         too_short_for_extended[4] = (225 >> 3) as u8;
-        too_short_for_extended[5] =
-            (too_short_for_extended[5] & 0x1f) | (225 << 5) as u8;
+        too_short_for_extended[5] = (too_short_for_extended[5] & 0x1f) | (225 << 5) as u8;
         too_short_for_extended[13] = 40;
         too_short_for_extended.resize(54, 0x41);
         too_short_for_extended.extend_from_slice(&[0x80, 0xff]);
@@ -1285,6 +1295,12 @@ mod tests {
         frame.extend_from_slice(&[0x20, 0x3f, 0xc4, 0x38]);
         frame[4] = (26 >> 3) as u8;
         frame[5] = (frame[5] & 0x1f) | (26 << 5) as u8;
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        frame[4] = (268 >> 3) as u8;
+        frame[5] = (frame[5] & 0x1f) | (268 << 5) as u8;
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
             AacConfigurationProbe::Disproved { .. }
