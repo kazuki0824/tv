@@ -197,18 +197,7 @@ fn scan_lc_frame(
                     channels += 1;
                 }
             }
-            4 => {
-                bits.skip(4)?;
-                let align = bits.read(1)? != 0;
-                let mut size = bits.read(8)?;
-                if size == 255 {
-                    size += bits.read(8)?;
-                }
-                if align {
-                    bits.align()?;
-                }
-                bits.skip(size as usize * 8)?;
-            }
+            4 => skip_ancillary(&mut bits, 4)?,
             5 => {
                 // ISO/IEC 13818-7 §8.5.2.2。対応する単一PCEは他の構文要素に先行する。
                 if bits.offset != 3 {
@@ -220,13 +209,7 @@ fn scan_lc_frame(
                 }
                 pce = Some(parsed);
             }
-            6 => {
-                let mut count = bits.read(4)?;
-                if count == 15 {
-                    count = 14 + bits.read(8)?;
-                }
-                bits.skip(count as usize * 8)?;
-            }
+            6 => skip_ancillary(&mut bits, 6)?,
             7 => break,
             _ => return None,
         }
@@ -283,6 +266,53 @@ fn scan_lc_frame(
         }),
         supported_arib_layout,
     })
+}
+
+fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
+    if element == 4 {
+        bits.skip(4)?;
+        let align = bits.read(1)? != 0;
+        let mut size = bits.read(8)?;
+        if size == 255 {
+            size += bits.read(8)?;
+        }
+        if align {
+            bits.align()?;
+        }
+        bits.skip(size as usize * 8)
+    } else {
+        let mut count = bits.read(4)?;
+        if count == 15 {
+            count = 14 + bits.read(8)?;
+        }
+        bits.skip(count as usize * 8)
+    }
+}
+
+/// 完成済み旧フレームのPCEコメント後に確定した長さ・単一ブロック終端の矛盾のみ返す。
+pub(super) fn disproves_tail_after_pce(frame: &[u8], header: &AdtsHeader, comment_end: usize) -> bool {
+    let Some(payload) = frame.get(header.payload..header.length) else {
+        return false;
+    };
+    let mut bits = AudioConfigBits {
+        bytes: payload,
+        offset: comment_end * 8,
+    };
+    loop {
+        match bits.read(3) {
+            Some(element @ (4 | 6)) => {
+                if skip_ancillary(&mut bits, element).is_none() {
+                    return true;
+                }
+            }
+            Some(7) => {
+                return header.raw_data_blocks == 0
+                    && (bits.align().is_none() || bits.offset != payload.len() * 8)
+            }
+            Some(_) => return false,
+            None => return true,
+        }
+    }
 }
 
 impl AudioConfigBits<'_> {
