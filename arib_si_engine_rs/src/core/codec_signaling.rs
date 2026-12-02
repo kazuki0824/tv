@@ -535,7 +535,11 @@ pub fn probe_adts_configuration_with_observed_layout(
                 if bytes
                     .get(cursor..cursor + header.length)
                     .is_some_and(|frame| {
-                        aac_elements::disproves_tail_after_pce(frame, &header, pce.comment_range.end)
+                        aac_elements::disproves_tail_after_pce(
+                            frame,
+                            &header,
+                            pce.comment_range.end,
+                        )
                     })
                 {
                     return AacConfigurationProbe::Disproved {
@@ -1178,12 +1182,17 @@ mod tests {
         let mut duplicate = DUAL_MONO_ADTS.to_vec();
         duplicate[12] = 0;
         assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&duplicate[..13], None, false, None, true),
+            probe_adts_configuration_with_observed_layout(
+                &duplicate[..13],
+                None,
+                false,
+                None,
+                true
+            ),
             AacConfigurationProbe::Disproved { .. }
         ));
         let mut coupling = vec![
-            0xff, 0xf1, 0x4c, 0, 0x1c, 0x5f, 0xfc, 0xa0, 0x99, 0, 0, 0x40, 0x02, 0x30,
-            0xff,
+            0xff, 0xf1, 0x4c, 0, 0x1c, 0x5f, 0xfc, 0xa0, 0x99, 0, 0, 0x40, 0x02, 0x30, 0xff,
         ];
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&coupling, None, false, None, true),
@@ -1799,7 +1808,7 @@ mod tests {
         duplicate[12] = 0;
         assert!(matches!(
             probe_adts_configuration(&duplicate, None, false),
-            AacConfigurationProbe::Invalid { .. }
+            AacConfigurationProbe::Disproved { .. }
         ));
         let mut truncated = DUAL_MONO_ADTS[..13].to_vec();
         truncated[4] = 1;
