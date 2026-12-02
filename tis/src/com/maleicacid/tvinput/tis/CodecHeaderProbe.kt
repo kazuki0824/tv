@@ -48,7 +48,12 @@ internal class CodecHeaderProbe(
     fun finishAdtsPrefix(input: ByteBuffer): ByteArray? {
         var frame: ByteArray? = null
         while (input.hasRemaining() && partialAdtsBytes != 0) {
-            frame = scanAdts(input.get().toInt() and 0xff)
+            val byte = input.get().toInt() and 0xff
+            if (partialAdtsBytes == 1 && !isAdtsSync(0xff, byte)) {
+                adts.reset()
+            } else {
+                frame = scanAdts(byte)
+            }
         }
         return frame
     }
@@ -242,7 +247,7 @@ internal class CodecHeaderProbe(
             if (byte == 0xff) adts.write(byte)
             return null
         }
-        if (size == 1 && byte and 0xf0 != 0xf0) {
+        if (size == 1 && !isAdtsSync(0xff, byte)) {
             adts.reset()
             if (byte == 0xff) adts.write(byte)
             return null
@@ -269,14 +274,24 @@ internal class CodecHeaderProbe(
         return frame
     }
 
-    private companion object {
+    companion object {
+        fun isAdtsSync(
+            sync: Byte,
+            flags: Byte,
+        ): Boolean = isAdtsSync(sync.toInt() and 0xff, flags.toInt() and 0xff)
+
+        private fun isAdtsSync(
+            sync: Int,
+            flags: Int,
+        ): Boolean = sync == 0xff && flags and 0xf6 == 0xf0
+
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
-        const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
+        private const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
 
         // NAL header 2byte + first_slice/IRAP flagとPPS ID（最大15bit）。AUは保存しない。
         const val HEVC_SLICE_PREFIX_BYTES = 4
 
         // ADTSフレーム長は13bit。
-        const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1
+        private const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1
     }
 }
