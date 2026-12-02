@@ -3108,8 +3108,12 @@ class PlaybackFilterAdmissionTest {
         verifyCommentAdtsWithSplitOrPackedSuffix(program32, program48, stereo32, stereo48)
         verifyCommentLengthByteDoesNotStartIndependentAdts(program48, program32, stereo48, stereo32)
         verifyCommentLengthByteDoesNotStartIndependentAdts(program32, program48, stereo32, stereo48)
+        verifyCommentLengthByteDoesNotStartIndependentAdts(program48, programMono48, stereo48, mono48)
+        verifyCommentLengthByteDoesNotStartIndependentAdts(programMono48, program48, mono48, stereo48)
         verifyDsePayloadDoesNotStartIndependentAdts(program48, program32, stereo48, stereo32)
         verifyDsePayloadDoesNotStartIndependentAdts(program32, program48, stereo32, stereo48)
+        verifyDsePayloadDoesNotStartIndependentAdts(program48, programMono48, stereo48, mono48)
+        verifyDsePayloadDoesNotStartIndependentAdts(programMono48, program48, mono48, stereo48)
         verifyIndependentAdtsAfterDisprovedPrefix(program48, program32, stereo48, stereo32)
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo48, stereo32)
@@ -3281,13 +3285,19 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Suppress("MagicNumber")
-    private fun withDsePayload(frame: ByteArray, payload: ByteArray): ByteArray =
-        (frame.copyOfRange(0, 14) + byteArrayOf(0x81.toByte(), payload.size.toByte()) + payload +
-            frame.copyOfRange(14, frame.size)).apply {
+    private fun withDsePayload(
+        frame: ByteArray,
+        payload: ByteArray,
+    ): ByteArray {
+        val result =
+            frame.copyOfRange(0, 14) + byteArrayOf(0x81.toByte(), payload.size.toByte()) + payload +
+                frame.copyOfRange(14, frame.size)
+        return result.apply {
             this[3] = ((this[3].toInt() and 0xfc) or (size ushr 11)).toByte()
             this[4] = (size ushr 3).toByte()
             this[5] = ((this[5].toInt() and 0x1f) or (size shl 5)).toByte()
         }
+    }
 
     @Suppress("MagicNumber")
     private fun ByteArray.atAdtsFrequency(index: Int): ByteArray =
@@ -3334,20 +3344,20 @@ class PlaybackFilterAdmissionTest {
         beforeSwitch: ByteArray,
     ) {
         val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
-        for (cut in listOf(8, 13)) {
-            for (fragmented in listOf(false, true)) {
-                withAacStartup { fixture, generation ->
-                    fixture.feedAac(initial + changed)
-                    fixture.feedAac(beforeSwitch + initial.copyOf(cut))
-                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
-                    if (fragmented) {
-                        splitPackedAac(changed, 3).forEach { fixture.feedAac(it) }
-                    } else {
-                        fixture.feedAac(changed)
-                    }
-                    fixture.feedAac(compatible)
-                    assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut fragmented=$fragmented")
+        // 13byte目まで旧PCEが成立し、次のFFをコメント長と読むと宣言長を超える。
+        val cut = 13
+        for (fragmented in listOf(false, true)) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + initial.copyOf(cut))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                if (fragmented) {
+                    splitPackedAac(changed, 3).forEach { fixture.feedAac(it) }
+                } else {
+                    fixture.feedAac(changed)
                 }
+                fixture.feedAac(compatible)
+                assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut fragmented=$fragmented")
             }
         }
     }
