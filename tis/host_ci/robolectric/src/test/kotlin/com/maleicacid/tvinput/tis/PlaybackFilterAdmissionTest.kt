@@ -2997,7 +2997,43 @@ class PlaybackFilterAdmissionTest {
                 }
             }
         }
+        val exactComment = withAdtsLength(initial, 269)
+        val mixdown =
+            withAdtsLength(
+                aacBytes("fff15400035ffca0a8802010400000206400019000060c800070")
+                    .atAdtsFrequency((initial[2].toInt() ushr 2) and 0x0f),
+                225,
+            )
+        for ((old, cut) in listOf(exactComment to 13, mixdown to 14)) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + old.copyOf(cut))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(changed)
+                assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut oldLength=${old.size}")
+            }
+        }
+        for (headerTail in listOf(
+            byteArrayOf(0xa8.toByte(), 0xe0.toByte()),
+            byteArrayOf(0x18, 0xe0.toByte()),
+        )) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + initial.copyOf(8))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(headerTail + changed)
+                assertContentEquals(expected, fixture.configuredAacAsc(), "oldPceTail=${headerTail[0]}")
+            }
+        }
     }
+
+    @Suppress("MagicNumber")
+    private fun withAdtsLength(frame: ByteArray, length: Int): ByteArray =
+        frame.copyOf().apply {
+            this[3] = ((this[3].toInt() and 0xfc) or (length ushr 11)).toByte()
+            this[4] = (length ushr 3).toByte()
+            this[5] = ((this[5].toInt() and 0x1f) or (length shl 5)).toByte()
+        }
 
     private fun verifyIndependentAdtsAfterInvalidLength(
         initial: ByteArray,
