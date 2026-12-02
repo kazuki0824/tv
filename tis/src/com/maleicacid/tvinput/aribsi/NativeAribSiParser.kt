@@ -383,6 +383,9 @@ class NativeAribSiParser : AutoCloseable {
             }
         }
 
+        internal fun inheritedAdtsDisproved(frame: ByteArray): Boolean =
+            nativeProbeAacConfiguration(frame, null, false, -1, -1, -1, -1, -1, true).disproved
+
         @JvmStatic private external fun configuredFrontPair(asc: ByteArray): AacFrontPairDto?
 
         internal fun frontPairForDecoder(asc: ByteArray): AacFrontPairDto? = configuredFrontPair(asc)

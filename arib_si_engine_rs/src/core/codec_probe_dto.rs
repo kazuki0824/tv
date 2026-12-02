@@ -98,6 +98,7 @@ pub struct AacConfigurationProbeDto {
     pub status: AacProbeStatusDto,
     pub reason: Option<String>,
     pub configuration: Option<AacAdtsConfigurationDto>,
+    pub disproved: bool,
 }
 
 impl From<AacAdtsConfiguration> for AacAdtsConfigurationDto {
@@ -122,16 +123,25 @@ impl From<AacConfigurationProbe> for AacConfigurationProbeDto {
                 status: AacProbeStatusDto::Pending,
                 reason: None,
                 configuration: None,
+                disproved: false,
             },
             AacConfigurationProbe::Invalid { reason } => Self {
                 status: AacProbeStatusDto::Invalid,
                 reason: Some(reason.to_string()),
                 configuration: None,
+                disproved: false,
+            },
+            AacConfigurationProbe::Disproved { reason } => Self {
+                status: AacProbeStatusDto::Invalid,
+                reason: Some(reason.to_string()),
+                configuration: None,
+                disproved: true,
             },
             AacConfigurationProbe::Ready { configuration } => Self {
                 status: AacProbeStatusDto::Ready,
                 reason: None,
                 configuration: Some(configuration.into()),
+                disproved: false,
             },
         }
     }
@@ -149,6 +159,7 @@ mod tests {
                 status: AacProbeStatusDto::Pending,
                 reason: None,
                 configuration: None,
+                disproved: false,
             }
         );
 
@@ -157,6 +168,13 @@ mod tests {
         assert_eq!(invalid.status, AacProbeStatusDto::Invalid);
         assert_eq!(invalid.reason.as_deref(), Some("invalid"));
         assert!(invalid.configuration.is_none());
+        assert!(!invalid.disproved);
+
+        let disproved = AacConfigurationProbeDto::from(AacConfigurationProbe::Disproved {
+            reason: "structural",
+        });
+        assert_eq!(disproved.status, AacProbeStatusDto::Invalid);
+        assert!(disproved.disproved);
 
         let ready = AacConfigurationProbeDto::from(AacConfigurationProbe::Ready {
             configuration: AacAdtsConfiguration {

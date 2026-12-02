@@ -3343,11 +3343,7 @@ class PlaybackPipeline(
 
         fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
             try {
-                NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true)
-                false
-            } catch (error: IllegalArgumentException) {
-                error.message == "PCEコメント長がADTS宣言長を超えます" ||
-                    error.message == "PCEの周波数indexが予約値です"
+                NativeAribSiParser.inheritedAdtsDisproved(frame)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false

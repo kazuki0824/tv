@@ -294,12 +294,13 @@ impl ProgramConfig<'_> {
 
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
 fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramConfig<'a>> {
-    read_program_config(bits, false)
+    read_program_config(bits, false, false)
 }
 
 fn read_program_config<'a>(
     bits: &mut AudioConfigBits<'a>,
     allow_truncated_comment: bool,
+    allow_mixdown: bool,
 ) -> Option<ProgramConfig<'a>> {
     let fields_start = bits.offset;
     bits.read(4)?;
@@ -311,8 +312,22 @@ fn read_program_config<'a>(
     let back = bits.read(4)?;
     let lfe = bits.read(2)?;
     let associated = bits.read(3)?;
-    if bits.read(4)? != 0 || bits.read(1)? != 0 || bits.read(1)? != 0 {
+    if bits.read(4)? != 0 {
         return None;
+    }
+    let mono_mixdown = bits.read(1)? != 0;
+    if mono_mixdown {
+        if !allow_mixdown {
+            return None;
+        }
+        bits.read(4)?;
+    }
+    let stereo_mixdown = bits.read(1)? != 0;
+    if stereo_mixdown {
+        if !allow_mixdown {
+            return None;
+        }
+        bits.read(4)?;
     }
     if bits.read(1)? != 0 {
         bits.read(3)?;
@@ -417,6 +432,7 @@ fn pce_element_heights(comment: &[u8], element_count: usize) -> Option<ProgramEl
 pub enum AacConfigurationProbe {
     Pending,
     Invalid { reason: &'static str },
+    Disproved { reason: &'static str },
     Ready { configuration: AacAdtsConfiguration },
 }
 
@@ -472,25 +488,36 @@ pub fn probe_adts_configuration_with_observed_layout(
                 offset: 3,
             };
             let _ = pce_header.read(4);
-            let _ = pce_header.read(2);
-            if pce_header
-                .read(4)
-                .is_some_and(|index| audio_frequency(index as u8).is_none())
+            let pce_object_type = pce_header.read(2).map(|value| value as u8 + 1);
+            let pce_frequency_index = pce_header.read(4).map(|value| value as u8);
+            if pce_object_type.is_some_and(|value| value != header.configuration.profile as u8 + 1)
+                || pce_frequency_index.is_some_and(|value| {
+                    audio_frequency(value).is_none()
+                        || value != header.configuration.sampling_frequency_index as u8
+                })
             {
-                return AacConfigurationProbe::Invalid {
-                    reason: "PCEの周波数indexが予約値です",
+                return AacConfigurationProbe::Disproved {
+                    reason: "PCEのprofileまたは周波数がADTSと不一致です",
                 };
             }
             let mut bits = AudioConfigBits {
                 bytes: payload,
                 offset: 3,
             };
-            if read_program_config(&mut bits, true)
-                .is_some_and(|pce| header.payload + pce.comment_range.end > header.length)
-            {
-                return AacConfigurationProbe::Invalid {
-                    reason: "PCEコメント長がADTS宣言長を超えます",
-                };
+            if let Some(pce) = read_program_config(&mut bits, true, true) {
+                let end = header.payload + pce.comment_range.end;
+                if end >= header.length {
+                    return AacConfigurationProbe::Disproved {
+                        reason: "PCEコメントの後に音声要素の領域がありません",
+                    };
+                }
+                if end + 1 == header.length
+                    && bytes.get(cursor + end).is_some_and(|byte| byte >> 5 != 7)
+                {
+                    return AacConfigurationProbe::Disproved {
+                        reason: "PCEコメント後の音声要素が不完全です",
+                    };
+                }
             }
         }
         if complete_frame_only
@@ -1076,8 +1103,8 @@ mod tests {
         impossible.push(0xff);
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
-            AacConfigurationProbe::Invalid {
-                reason: "PCEコメント長がADTS宣言長を超えます"
+            AacConfigurationProbe::Disproved {
+                reason: "PCEコメントの後に音声要素の領域がありません"
             }
         ));
         assert!(matches!(
@@ -1090,6 +1117,35 @@ mod tests {
             ),
             AacConfigurationProbe::Pending
         ));
+        let mut exact_end = DUAL_MONO_ADTS[..13].to_vec();
+        exact_end[4] = (269 >> 3) as u8;
+        exact_end[5] = (exact_end[5] & 0x1f) | (269 << 5) as u8;
+        exact_end.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&exact_end, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        let mut one_byte_tail = exact_end;
+        one_byte_tail[4] = (270 >> 3) as u8;
+        one_byte_tail[5] = (one_byte_tail[5] & 0x1f) | (270 << 5) as u8;
+        one_byte_tail.resize(270, 0x41);
+        one_byte_tail[269] = 0x80;
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&one_byte_tail, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+    }
+
+    #[test]
+    fn mixdown_pce_still_exposes_impossible_comment_length() {
+        let mut prefix = vec![
+            0xff, 0xf1, 0x54, 0, 0x1c, 0x3f, 0xfc, 0xa0, 0xa8, 0x80, 0x20, 0x10, 0x40, 0,
+        ];
+        prefix.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&prefix, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
     }
 
     #[test]
@@ -1098,10 +1154,22 @@ mod tests {
         impossible.push(0xff);
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
-            AacConfigurationProbe::Invalid {
-                reason: "PCEの周波数indexが予約値です"
+            AacConfigurationProbe::Disproved {
+                reason: "PCEのprofileまたは周波数がADTSと不一致です"
             }
         ));
+    }
+
+    #[test]
+    fn partial_pce_profile_or_valid_frequency_mismatch_disproves_inherited_frame() {
+        for suffix in [[0xa8, 0xe0], [0x18, 0xe0], [0x28, 0xe0]] {
+            let mut impossible = DUAL_MONO_ADTS[..8].to_vec();
+            impossible.extend_from_slice(&suffix);
+            assert!(matches!(
+                probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
+                AacConfigurationProbe::Disproved { .. }
+            ));
+        }
     }
 
     #[test]
