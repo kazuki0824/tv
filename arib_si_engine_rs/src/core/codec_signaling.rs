@@ -532,14 +532,13 @@ pub fn probe_adts_configuration_with_observed_layout(
                         reason: "PCEコメント後の音声要素が不完全です",
                     };
                 }
-                if bytes
-                    .get(cursor..cursor + header.length)
-                    .is_some_and(|frame| {
-                        aac_elements::disproves_tail_after_pce(
-                            frame,
-                            &header,
-                            pce.comment_range.end,
-                        )
+                if aac_elements::disproves_tail_after_pce(
+                    &bytes[cursor..],
+                    &header,
+                    pce.comment_range.end,
+                )
+                    || bytes.get(cursor..cursor + header.length).is_some_and(|frame| {
+                        aac_elements::inspect_lc_frame(frame, &header).2
                     })
                 {
                     return AacConfigurationProbe::Disproved {
@@ -709,7 +708,8 @@ pub fn probe_adts_configuration_with_observed_layout(
                 Some(true)
             } else {
                 bytes.get(cursor..frame_end).and_then(|frame| {
-                    let (parsed, program_mismatch) = aac_elements::inspect_lc_frame(frame, &header);
+                    let (parsed, program_mismatch, _) =
+                        aac_elements::inspect_lc_frame(frame, &header);
                     if program_mismatch {
                         return Some(false);
                     }
@@ -1221,6 +1221,32 @@ mod tests {
                 AacConfigurationProbe::Disproved { .. }
             ));
         }
+    }
+
+    #[test]
+    fn incomplete_pce_tail_disproves_known_dse_length() {
+        let mut prefix = DUAL_MONO_ADTS[..14].to_vec();
+        prefix[4] = (268 >> 3) as u8;
+        prefix[5] = (prefix[5] & 0x1f) | (268 << 5) as u8;
+        prefix[13] = 40;
+        prefix.resize(54, 0x41);
+        prefix.extend_from_slice(&[0x80, 0xff, 0x10]);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&prefix, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+    }
+
+    #[test]
+    fn parsed_audio_followed_by_dse_overrun_disproves_complete_frame() {
+        let mut frame = DUAL_MONO_ADTS[..22].to_vec();
+        frame.extend_from_slice(&[0x20, 0x3f, 0xc4, 0x38]);
+        frame[4] = (26 >> 3) as u8;
+        frame[5] = (frame[5] & 0x1f) | (26 << 5) as u8;
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
     }
 
     #[test]
