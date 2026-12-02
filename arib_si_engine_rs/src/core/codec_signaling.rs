@@ -1722,12 +1722,12 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_or_truncated_complete_pce_is_invalid() {
+    fn conflicting_or_truncated_complete_pce_is_rejected() {
         let mut malformed = DUAL_MONO_ADTS.to_vec();
         malformed[8] ^= 0x08;
         assert!(matches!(
             probe_adts_configuration(&malformed, None, false),
-            AacConfigurationProbe::Invalid { .. }
+            AacConfigurationProbe::Disproved { .. }
         ));
         let mut duplicate = DUAL_MONO_ADTS.to_vec();
         duplicate[12] = 0;

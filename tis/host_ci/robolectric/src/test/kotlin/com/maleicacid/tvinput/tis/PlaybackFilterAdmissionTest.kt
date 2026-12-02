@@ -3379,6 +3379,15 @@ class PlaybackFilterAdmissionTest {
                 }
             }
         }
+        verifyIndependentAdtsAfterPartialPceContradictions(initial, changed, beforeSwitch, expected)
+    }
+
+    private fun verifyIndependentAdtsAfterPartialPceContradictions(
+        initial: ByteArray,
+        changed: ByteArray,
+        beforeSwitch: ByteArray,
+        expected: ByteArray,
+    ) {
         val exactComment = withAdtsLength(initial, 269)
         val mixdown =
             withAdtsLength(
@@ -3395,10 +3404,12 @@ class PlaybackFilterAdmissionTest {
                 assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut oldLength=${old.size}")
             }
         }
-        for (headerTail in listOf(
-            byteArrayOf(0xa8.toByte(), 0xe0.toByte()),
-            byteArrayOf(0x18, 0xe0.toByte()),
-        )) {
+        val contradictoryPceHeads =
+            listOf(
+                byteArrayOf(0xa8.toByte(), 0xe0.toByte()),
+                byteArrayOf(0x18, 0xe0.toByte()),
+            )
+        for (headerTail in contradictoryPceHeads) {
             withAacStartup { fixture, generation ->
                 fixture.feedAac(initial + changed)
                 fixture.feedAac(beforeSwitch + initial.copyOf(8))
@@ -3410,7 +3421,10 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Suppress("MagicNumber")
-    private fun withAdtsLength(frame: ByteArray, length: Int): ByteArray =
+    private fun withAdtsLength(
+        frame: ByteArray,
+        length: Int,
+    ): ByteArray =
         frame.copyOf().apply {
             this[3] = ((this[3].toInt() and 0xfc) or (length ushr 11)).toByte()
             this[4] = (length ushr 3).toByte()
