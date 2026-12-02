@@ -151,7 +151,11 @@ fn scan_lc_frame(
     let mut audio_elements = 0;
     let mut pce: Option<ProgramConfig<'_>> = None;
     loop {
-        let element = bits.read(3)? as usize;
+        let Some(element) = bits.read(3) else {
+            *structural_disproof = true;
+            return None;
+        };
+        let element = element as usize;
         match element {
             0 | 1 | 3 => {
                 if fixed_order
@@ -205,7 +209,7 @@ fn scan_lc_frame(
                 }
             }
             4 => {
-                if skip_ancillary(&mut bits, 4).is_none() {
+                if skip_ancillary(&mut bits, 4, structural_disproof).is_none() {
                     *structural_disproof = true;
                     return None;
                 }
@@ -222,7 +226,7 @@ fn scan_lc_frame(
                 pce = Some(parsed);
             }
             6 => {
-                if skip_ancillary(&mut bits, 6).is_none() {
+                if skip_ancillary(&mut bits, 6, structural_disproof).is_none() {
                     *structural_disproof = true;
                     return None;
                 }
@@ -231,17 +235,17 @@ fn scan_lc_frame(
             _ => return None,
         }
     }
+    bits.align()?;
+    if bits.offset != bits.bytes.len() * 8 {
+        *structural_disproof = true;
+        return None;
+    }
     if configuration == 0
         && pce
             .as_ref()
             .is_some_and(|program| program.element_tags != tags)
     {
         *program_mismatch = true;
-        return None;
-    }
-    bits.align()?;
-    if bits.offset != bits.bytes.len() * 8 {
-        *structural_disproof = true;
         return None;
     }
     if channels == 0 || fixed_order.is_some_and(|order| audio_elements != order.len()) {
@@ -286,29 +290,51 @@ fn scan_lc_frame(
     })
 }
 
-fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
-    let end = ancillary_end(bits, element)?;
+fn skip_ancillary(
+    bits: &mut AudioConfigBits<'_>,
+    element: u32,
+    structural_disproof: &mut bool,
+) -> Option<()> {
+    let declared_bits = bits.bytes.len() * 8;
+    let end = ancillary_end(bits, element, declared_bits, structural_disproof)?;
     bits.skip(end.checked_sub(bits.offset)?)
 }
 
-fn ancillary_end(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<usize> {
+fn ancillary_end(
+    bits: &mut AudioConfigBits<'_>,
+    element: u32,
+    declared_bits: usize,
+    structural_disproof: &mut bool,
+) -> Option<usize> {
     if element == 4 {
         bits.skip(4)?;
         let align = bits.read(1)? != 0;
         let mut size = bits.read(8)?;
         if size == 255 {
+            if bits.offset + 8 + 255 * 8 + 3 > declared_bits {
+                *structural_disproof = true;
+                return None;
+            }
             size += bits.read(8)?;
         }
         if align {
             bits.align()?;
         }
-        bits.offset.checked_add(size as usize * 8)
+        let end = bits.offset.checked_add(size as usize * 8)?;
+        *structural_disproof = end + 3 > declared_bits;
+        (!*structural_disproof).then_some(end)
     } else {
         let mut count = bits.read(4)?;
         if count == 15 {
+            if bits.offset + 8 + 14 * 8 + 3 > declared_bits {
+                *structural_disproof = true;
+                return None;
+            }
             count = 14 + bits.read(8)?;
         }
-        bits.offset.checked_add(count as usize * 8)
+        let end = bits.offset.checked_add(count as usize * 8)?;
+        *structural_disproof = end + 3 > declared_bits;
+        (!*structural_disproof).then_some(end)
     }
 }
 
@@ -329,12 +355,10 @@ pub(super) fn disproves_tail_after_pce(
     loop {
         match bits.read(3) {
             Some(element @ (4 | 6)) => {
-                let Some(end) = ancillary_end(&mut bits, element) else {
-                    return false;
+                let mut structural_disproof = false;
+                let Some(end) = ancillary_end(&mut bits, element, declared_bits, &mut structural_disproof) else {
+                    return structural_disproof;
                 };
-                if end > declared_bits {
-                    return true;
-                }
                 if bits.skip(end - bits.offset).is_none() {
                     return false;
                 }
