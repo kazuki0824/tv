@@ -2173,6 +2173,7 @@ class PlaybackPipeline(
             }
         }
 
+        @Suppress("ReturnCount")
         private fun probeStartupAdtsBoundary(
             sample: MediaSample,
             audio: AudioDecoderPipeline,
@@ -2989,15 +2990,14 @@ class PlaybackPipeline(
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
 
-        fun isInheritedAdtsPrefixDisproved(): Boolean =
-            inheritedAdtsPrefix?.adtsPrefixSnapshot()?.let(::isInheritedAdtsDisproved) == true
+        fun isInheritedAdtsPrefixDisproved(): Boolean = inheritedAdtsPrefix?.adtsPrefixSnapshot()?.let(::isInheritedAdtsDisproved) == true
 
         fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
             try {
                 NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true)
                 false
             } catch (error: IllegalArgumentException) {
-                error.message == "ADTSのPCEが不正です" || error.message == "PCEのprofileまたは周波数がADTSと不一致です"
+                error.message == "PCEコメント長がADTS宣言長を超えます"
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
