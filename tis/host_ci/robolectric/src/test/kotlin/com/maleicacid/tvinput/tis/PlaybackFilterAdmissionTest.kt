@@ -3108,6 +3108,8 @@ class PlaybackFilterAdmissionTest {
         verifyCommentAdtsWithSplitOrPackedSuffix(program32, program48, stereo32, stereo48)
         verifyCommentLengthByteDoesNotStartIndependentAdts(program48, program32, stereo48, stereo32)
         verifyCommentLengthByteDoesNotStartIndependentAdts(program32, program48, stereo32, stereo48)
+        verifyDsePayloadDoesNotStartIndependentAdts(program48, program32, stereo48, stereo32)
+        verifyDsePayloadDoesNotStartIndependentAdts(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterDisprovedPrefix(program48, program32, stereo48, stereo32)
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo48, stereo32)
@@ -3251,11 +3253,41 @@ class PlaybackFilterAdmissionTest {
                         fixture.feedAac(outer.copyOfRange(cut, outer.size))
                     }
                     fixture.feedAac(compatible)
-                    assertContentEquals(expected, fixture.configuredAacAsc())
+                    assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut splitInner=$splitInner")
                 }
             }
         }
     }
+
+    private fun verifyDsePayloadDoesNotStartIndependentAdts(
+        initial: ByteArray,
+        embedded: ByteArray,
+        compatible: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val outer = withDsePayload(initial, embedded)
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(outer, null, completeFrameOnly = true)).audioSpecificConfig
+        val embeddedEnd = 16 + embedded.size
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(initial + embedded)
+            fixture.feedAac(beforeSwitch + outer.copyOf(9))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            fixture.feedAac(outer.copyOfRange(9, embeddedEnd))
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(outer.copyOfRange(embeddedEnd, outer.size))
+            fixture.feedAac(compatible)
+            assertContentEquals(expected, fixture.configuredAacAsc())
+        }
+    }
+
+    @Suppress("MagicNumber")
+    private fun withDsePayload(frame: ByteArray, payload: ByteArray): ByteArray =
+        (frame.copyOfRange(0, 14) + byteArrayOf(0x81.toByte(), payload.size.toByte()) + payload +
+            frame.copyOfRange(14, frame.size)).apply {
+            this[3] = ((this[3].toInt() and 0xfc) or (size ushr 11)).toByte()
+            this[4] = (size ushr 3).toByte()
+            this[5] = ((this[5].toInt() and 0x1f) or (size shl 5)).toByte()
+        }
 
     @Suppress("MagicNumber")
     private fun ByteArray.atAdtsFrequency(index: Int): ByteArray =
@@ -3314,7 +3346,7 @@ class PlaybackFilterAdmissionTest {
                         fixture.feedAac(changed)
                     }
                     fixture.feedAac(compatible)
-                    assertContentEquals(expected, fixture.configuredAacAsc())
+                    assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut fragmented=$fragmented")
                 }
             }
         }

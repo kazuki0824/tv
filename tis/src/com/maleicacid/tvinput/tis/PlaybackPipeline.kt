@@ -2486,6 +2486,7 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
+        @Suppress("MagicNumber")
         private fun startsWithStartupAdts(): Boolean {
             var first = -1
             for (sample in pendingSamples) {
