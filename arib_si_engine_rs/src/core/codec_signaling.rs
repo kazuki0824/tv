@@ -294,13 +294,15 @@ impl ProgramConfig<'_> {
 
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
 fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramConfig<'a>> {
-    read_program_config(bits, false, false)
+    let mut duplicate_tag = false;
+    read_program_config(bits, false, false, &mut duplicate_tag)
 }
 
 fn read_program_config<'a>(
     bits: &mut AudioConfigBits<'a>,
     allow_truncated_comment: bool,
     allow_mixdown: bool,
+    duplicate_tag: &mut bool,
 ) -> Option<ProgramConfig<'a>> {
     let fields_start = bits.offset;
     bits.read(4)?;
@@ -312,7 +314,8 @@ fn read_program_config<'a>(
     let back = bits.read(4)?;
     let lfe = bits.read(2)?;
     let associated = bits.read(3)?;
-    if bits.read(4)? != 0 {
+    let coupling = bits.read(4)?;
+    if coupling != 0 && !allow_mixdown {
         return None;
     }
     let mono_mixdown = bits.read(1)? != 0;
@@ -337,18 +340,22 @@ fn read_program_config<'a>(
     let mut first_elements = [(0, 0); 2];
     for index in 0..front + side + back {
         let pair = bits.read(1)? as usize;
-        let tag = bits.read_unique_element_tag(&mut element_tags[pair])?;
+        let tag = bits.read_unique_element_tag(&mut element_tags[pair], duplicate_tag)?;
         if let Some(slot) = first_elements.get_mut(index as usize) {
             *slot = (pair as u8, tag);
         }
         channel_count += if pair == 1 { 2 } else { 1 };
     }
     for _ in 0..lfe {
-        bits.read_unique_element_tag(&mut element_tags[3])?;
+        bits.read_unique_element_tag(&mut element_tags[3], duplicate_tag)?;
         channel_count += 1;
     }
     for _ in 0..associated {
         bits.read(4)?;
+    }
+    for _ in 0..coupling {
+        bits.read(1)?;
+        bits.read_unique_element_tag(&mut element_tags[2], duplicate_tag)?;
     }
     if channel_count == 0 {
         return None;
@@ -504,7 +511,14 @@ pub fn probe_adts_configuration_with_observed_layout(
                 bytes: payload,
                 offset: 3,
             };
-            if let Some(pce) = read_program_config(&mut bits, true, true) {
+            let mut duplicate_tag = false;
+            let pce = read_program_config(&mut bits, true, true, &mut duplicate_tag);
+            if duplicate_tag {
+                return AacConfigurationProbe::Disproved {
+                    reason: "PCEの同種音声要素タグが重複しています",
+                };
+            }
+            if let Some(pce) = pce {
                 let end = header.payload + pce.comment_range.end;
                 if end >= header.length {
                     return AacConfigurationProbe::Disproved {
@@ -516,6 +530,16 @@ pub fn probe_adts_configuration_with_observed_layout(
                 {
                     return AacConfigurationProbe::Disproved {
                         reason: "PCEコメント後の音声要素が不完全です",
+                    };
+                }
+                if bytes
+                    .get(cursor..cursor + header.length)
+                    .is_some_and(|frame| {
+                        aac_elements::disproves_tail_after_pce(frame, &header, pce.comment_range.end)
+                    })
+                {
+                    return AacConfigurationProbe::Disproved {
+                        reason: "PCEコメント後の補助要素または終端がADTS宣言長と矛盾します",
                     };
                 }
             }
@@ -1060,10 +1084,11 @@ impl AudioConfigBits<'_> {
         }
         Some(value)
     }
-    fn read_unique_element_tag(&mut self, tags: &mut u16) -> Option<u8> {
+    fn read_unique_element_tag(&mut self, tags: &mut u16, duplicate_tag: &mut bool) -> Option<u8> {
         let tag = self.read(4)? as u8;
         let bit = 1 << tag;
         if *tags & bit != 0 {
+            *duplicate_tag = true;
             return None;
         }
         *tags |= bit;
@@ -1146,6 +1171,47 @@ mod tests {
             probe_adts_configuration_with_observed_layout(&prefix, None, false, None, true),
             AacConfigurationProbe::Disproved { .. }
         ));
+    }
+
+    #[test]
+    fn coupling_and_duplicate_tags_disprove_only_known_pce_contradictions() {
+        let mut duplicate = DUAL_MONO_ADTS.to_vec();
+        duplicate[12] = 0;
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&duplicate[..13], None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        let mut coupling = vec![
+            0xff, 0xf1, 0x4c, 0, 0x1c, 0x5f, 0xfc, 0xa0, 0x99, 0, 0, 0x40, 0x02, 0x30,
+            0xff,
+        ];
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&coupling, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        coupling.pop();
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&coupling, None, false, None, true),
+            AacConfigurationProbe::Pending
+        ));
+    }
+
+    #[test]
+    fn complete_pce_tail_disproves_ancillary_overrun_and_extra_bytes_after_end() {
+        let mut prefix = DUAL_MONO_ADTS[..14].to_vec();
+        prefix[4] = (225 >> 3) as u8;
+        prefix[5] = (prefix[5] & 0x1f) | (225 << 5) as u8;
+        prefix[13] = 200;
+        prefix.resize(214, 0x41);
+        for first in [0x81, 0xdc, 0xe0] {
+            let mut frame = prefix.clone();
+            frame.push(first);
+            frame.resize(225, 0x41);
+            assert!(matches!(
+                probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
+                AacConfigurationProbe::Disproved { .. }
+            ));
+        }
     }
 
     #[test]
