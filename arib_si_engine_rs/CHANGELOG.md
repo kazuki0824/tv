@@ -1,6 +1,6 @@
 # 2026-12-02 未完成PCEの宣言長矛盾を既存probeで判定（#241）
 
-- 構成probeが受信済みPCEのprofile・周波数と旧ADTSヘッダの矛盾、coupling・mixdownを含むコメント長、同種要素タグ重複、コメント後のDSE・FIL長や単一raw block終端とADTS宣言長の矛盾を型付きで返す。構成未対応のmixdown等とは区別する。
+- 構成probeが受信済みPCEのprofile・周波数と旧ADTSヘッダの矛盾、coupling・mixdownを含むコメント長、同種要素タグ重複、未完成時も受信済みのDSE・FIL長がADTS宣言長を超える矛盾、完成時には通常音声後の補助要素長や単一raw block終端の余剰を型付きで返す。構成未対応のmixdown等とは区別する。
 
 # 2026-12-02 AAC継続判定の重複したコメント範囲JNIを削除（#241）
 
