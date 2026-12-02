@@ -2697,6 +2697,107 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun startupAacPrefixAcrossFilterChangeIsUsedOnlyForConfiguration() {
+        registerAacDecoder()
+        val program48 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        val stereo48 = aacBytes("fff14c00025ffc206400019000060c800070")
+        val stereo32 = aacBytes("fff15400025ffc206400019000060c800070")
+        val mono48 = aacBytes("fff14c00017ffc01182007")
+        val programMono48 = aacBytes("fff14c00025ffca098800000000001182007")
+        val rejected32 = aacBytes("fff15400035ffca0a8802010400000206400019000060c800070")
+        val cases =
+            listOf(
+                Triple(program48 + program32, stereo32, program48 to stereo48),
+                Triple(program32 + program48, stereo48, program32 to stereo32),
+                Triple(program32 + program48, stereo48, programMono48 to mono48),
+                Triple(program48 + stereo32, stereo32, program32 to stereo32),
+                Triple(program48 + rejected32, stereo32, program32 to stereo32),
+            ) +
+                broadcastAac48WithoutPce().map { frame ->
+                    Triple(program48 + program32, stereo32, frame to frame.asMpeg4Adts())
+                }
+        for ((packed, beforeSwitch, newFrames) in cases) {
+            val (evidence, afterSwitch) = newFrames
+            val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true))
+            for (cut in 1 until evidence.size) {
+                val (head, tail) = splitPackedAac(evidence, cut)
+                withAacStartup { fixture, generation ->
+                    val initial = fixture.feedAac(packed)
+                    val oldFilterEvents = if (cut == 9) listOf(beforeSwitch, head) else listOf(beforeSwitch + head)
+                    assertTrue(fixture.feedAacFrames(oldFilterEvents, offset = 2).all { it.releases == 1 })
+                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                    assertEquals(1, initial.releases)
+                    val suffix = fixture.feedAac(tail)
+                    assertNull(fixture.configuredAacAsc())
+                    fixture.feedAac(afterSwitch)
+                    assertContentEquals(expected.audioSpecificConfig, fixture.configuredAacAsc())
+                    assertEquals(1, suffix.releases)
+                }
+            }
+        }
+
+        // 新Filterの先頭に独立したADTSがある場合は、旧側の断片と接続しない。
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(program48 + program32)
+            fixture.feedAac(stereo32 + program48.copyOf(9))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            splitPackedAac(stereo32, 3).forEach { fixture.feedAac(it) }
+            val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(program32, null))
+            assertContentEquals(expected.audioSpecificConfig, fixture.configuredAacAsc())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun firstAacFrameAfterFilterChangeCanReplaceInheritedAsc() {
+        registerAacDecoder()
+        val program48 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        for ((first, middle) in listOf(program48 to program32, program32 to program48)) {
+            val continuation = aacBytes("fff14c00025ffc206400019000060c800070").apply { this[2] = middle[2] }
+            for (evidence48 in broadcastAac48WithoutPce()) {
+                val evidence32 = evidence48.copyOf().apply { this[2] = program32[2] }
+                verifyFirstAacFrameAfterSwitch(first + middle, continuation, evidence48)
+                verifyFirstAacFrameAfterSwitch(first + middle, continuation, evidence32)
+            }
+        }
+    }
+
+    private fun verifyFirstAacFrameAfterSwitch(
+        packed: ByteArray,
+        beforeSwitch: ByteArray,
+        evidence: ByteArray,
+    ) {
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true))
+        val steady = evidence.asMpeg4Adts()
+        assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(steady, expected.audioSpecificConfig))
+        assertNull(NativeAribSiParser.probeAacConfiguration(steady, null, inferMissingPceLayout = true))
+        val (head, tail) = splitPackedAac(evidence, 3)
+        val eventsByCut = (0 until evidence.size).map { cut -> splitPackedAac(evidence, cut) }
+        for (events in eventsByCut + listOf(listOf(evidence + steady), listOf(head, tail + steady))) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(packed)
+                fixture.feedAac(beforeSwitch)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                events.forEach { fixture.feedAac(it) }
+                repeat(3) { fixture.feedAac(steady) }
+                assertContentEquals(expected.audioSpecificConfig, fixture.configuredAacAsc())
+            }
+        }
+    }
+
+    private fun ByteArray.asMpeg4Adts(): ByteArray = copyOf().apply { this[1] = (this[1].toInt() and 0xf7).toByte() }
+
+    private fun broadcastAac48WithoutPce(): List<ByteArray> =
+        listOf(
+            aacBytes("fff94c00025ffc0000000010000020004ab8"),
+            aacBytes("fff94c00024004206400019000000c800070"),
+            aacBytes("fff94c0002a00420640001900002264000190000e0"),
+        )
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun multiBlockPceRetiresOldCodecOnHeaderMismatch() {
         registerAacDecoder()
         val program32 = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
@@ -3021,12 +3122,7 @@ class PlaybackFilterAdmissionTest {
         program48: ByteArray,
         program32: ByteArray,
     ) {
-        val broadcast =
-            listOf(
-                aacBytes("fff94c00025ffc0000000010000020004ab8"),
-                aacBytes("fff94c00024004206400019000000c800070"),
-                aacBytes("fff94c0002a00420640001900002264000190000e0"),
-            )
+        val broadcast = broadcastAac48WithoutPce()
         val unknown =
             listOf(
                 aacBytes("fff14c00025ffc206400019000060c800070") to
@@ -3037,7 +3133,7 @@ class PlaybackFilterAdmissionTest {
         for ((index, initial) in listOf(program32, program48).withIndex()) {
             for (input48 in broadcast) {
                 val evidence = input48.copyOf().apply { if (index == 1) this[2] = 0x54 }
-                val steady = evidence.copyOf().apply { this[1] = (this[1].toInt() and 0xf7).toByte() }
+                val steady = evidence.asMpeg4Adts()
                 val asc =
                     assertNotNull(
                         NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true),
