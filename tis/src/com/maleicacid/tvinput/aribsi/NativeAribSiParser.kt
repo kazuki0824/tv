@@ -482,6 +482,17 @@ class NativeAribSiParser : AutoCloseable {
             frameLength: Int,
         ): Int = nativeCompleteAdtsLcBlockCount(prefix, frameLength)
 
+        @JvmStatic
+        private external fun nativeAdtsPceCommentContains(
+            prefix: ByteArray,
+            offset: Int,
+        ): Boolean
+
+        internal fun adtsPceCommentContains(
+            prefix: ByteArray,
+            offset: Int,
+        ): Boolean = nativeAdtsPceCommentContains(prefix, offset)
+
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 
         internal fun adtsPresentation(frame: ByteArray): AacFramePresentationDto =
