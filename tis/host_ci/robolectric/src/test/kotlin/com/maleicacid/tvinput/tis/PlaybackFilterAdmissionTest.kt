@@ -2734,8 +2734,8 @@ class PlaybackFilterAdmissionTest {
         verifyDsePayloadDoesNotStartIndependentAdts(programMono48, program48, mono48, stereo48)
         verifyIndependentAdtsAfterDisprovedPrefix(program48, program32, stereo48, stereo32)
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
-        verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo48, stereo32)
-        verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo32, stereo48)
+        verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo32)
+        verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo48)
         verifyIndependentAdtsAfterInvalidLength(program48, program32, stereo48)
         verifyIndependentAdtsAfterInvalidLength(program32, program48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
@@ -2958,7 +2958,6 @@ class PlaybackFilterAdmissionTest {
     private fun verifyIndependentAdtsAfterInvalidInheritedPce(
         initial: ByteArray,
         changed: ByteArray,
-        compatible: ByteArray,
         beforeSwitch: ByteArray,
     ) {
         val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
@@ -2974,8 +2973,21 @@ class PlaybackFilterAdmissionTest {
                 } else {
                     fixture.feedAac(changed)
                 }
-                fixture.feedAac(compatible)
                 assertContentEquals(expected, fixture.configuredAacAsc(), "cut=$cut fragmented=$fragmented")
+                fixture.feedAac(beforeSwitch)
+                assertContentEquals(expected, fixture.configuredAacAsc())
+            }
+        }
+        val longPce = withPceComment(initial, ByteArray(200) { 0x41 })
+        for (old in listOf(initial, longPce)) {
+            for (leading in listOf(byteArrayOf(), byteArrayOf(0xe0.toByte()))) {
+                withAacStartup { fixture, generation ->
+                    fixture.feedAac(initial + changed)
+                    fixture.feedAac(beforeSwitch + old.copyOf(cut))
+                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                    fixture.feedAac(leading + changed)
+                    assertContentEquals(expected, fixture.configuredAacAsc())
+                }
             }
         }
     }
