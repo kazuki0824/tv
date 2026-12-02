@@ -109,16 +109,18 @@ pub(super) fn parse_lc_frame_with_header(
 pub(super) fn inspect_lc_frame(
     frame: &[u8],
     header: &AdtsHeader,
-) -> (Option<ParsedAacFrame>, bool) {
+) -> (Option<ParsedAacFrame>, bool, bool) {
     let mut program_mismatch = false;
-    let parsed = scan_lc_frame(frame, header, &mut program_mismatch);
-    (parsed, program_mismatch)
+    let mut structural_disproof = false;
+    let parsed = scan_lc_frame(frame, header, &mut program_mismatch, &mut structural_disproof);
+    (parsed, program_mismatch, structural_disproof)
 }
 
 fn scan_lc_frame(
     frame: &[u8],
     header: &AdtsHeader,
     program_mismatch: &mut bool,
+    structural_disproof: &mut bool,
 ) -> Option<ParsedAacFrame> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
@@ -197,7 +199,12 @@ fn scan_lc_frame(
                     channels += 1;
                 }
             }
-            4 => skip_ancillary(&mut bits, 4)?,
+            4 => {
+                if skip_ancillary(&mut bits, 4).is_none() {
+                    *structural_disproof = true;
+                    return None;
+                }
+            }
             5 => {
                 // ISO/IEC 13818-7 §8.5.2.2。対応する単一PCEは他の構文要素に先行する。
                 if bits.offset != 3 {
@@ -209,7 +216,12 @@ fn scan_lc_frame(
                 }
                 pce = Some(parsed);
             }
-            6 => skip_ancillary(&mut bits, 6)?,
+            6 => {
+                if skip_ancillary(&mut bits, 6).is_none() {
+                    *structural_disproof = true;
+                    return None;
+                }
+            }
             7 => break,
             _ => return None,
         }
@@ -223,8 +235,11 @@ fn scan_lc_frame(
         return None;
     }
     bits.align()?;
-    if bits.offset != bits.bytes.len() * 8
-        || channels == 0
+    if bits.offset != bits.bytes.len() * 8 {
+        *structural_disproof = true;
+        return None;
+    }
+    if channels == 0
         || fixed_order.is_some_and(|order| audio_elements != order.len())
     {
         return None;
@@ -269,6 +284,11 @@ fn scan_lc_frame(
 }
 
 fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
+    let end = ancillary_end(bits, element)?;
+    bits.skip(end.checked_sub(bits.offset)?)
+}
+
+fn ancillary_end(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<usize> {
     if element == 4 {
         bits.skip(4)?;
         let align = bits.read(1)? != 0;
@@ -279,13 +299,13 @@ fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
         if align {
             bits.align()?;
         }
-        bits.skip(size as usize * 8)
+        bits.offset.checked_add(size as usize * 8)
     } else {
         let mut count = bits.read(4)?;
         if count == 15 {
             count = 14 + bits.read(8)?;
         }
-        bits.skip(count as usize * 8)
+        bits.offset.checked_add(count as usize * 8)
     }
 }
 
@@ -295,9 +315,10 @@ pub(super) fn disproves_tail_after_pce(
     header: &AdtsHeader,
     comment_end: usize,
 ) -> bool {
-    let Some(payload) = frame.get(header.payload..header.length) else {
+    let Some(payload) = frame.get(header.payload..frame.len().min(header.length)) else {
         return false;
     };
+    let declared_bits = (header.length - header.payload) * 8;
     let mut bits = AudioConfigBits {
         bytes: payload,
         offset: comment_end * 8,
@@ -305,13 +326,19 @@ pub(super) fn disproves_tail_after_pce(
     loop {
         match bits.read(3) {
             Some(element @ (4 | 6)) => {
-                if skip_ancillary(&mut bits, element).is_none() {
+                let Some(end) = ancillary_end(&mut bits, element) else {
+                    return false;
+                };
+                if end > declared_bits {
                     return true;
+                }
+                if bits.skip(end - bits.offset).is_none() {
+                    return false;
                 }
             }
             Some(7) => {
                 return header.raw_data_blocks == 0
-                    && (bits.align().is_none() || bits.offset != payload.len() * 8)
+                    && bits.offset.div_ceil(8) * 8 != declared_bits
             }
             Some(_) => return false,
             None => return true,
