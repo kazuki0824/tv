@@ -2463,7 +2463,8 @@ class PlaybackPipeline(
             // 元のフレームを確定する前に、その内部の同期語を独立ADTSとして採用しない。
             if (audio.hasInheritedAdtsPrefix()) return null
             val confirmedContinuation =
-                carried != null && audio.isCompleteAdtsLcFrame(carried) && !audio.isInheritedAdtsDisproved(carried)
+                carried != null && audio.isCompleteAdtsLcFrame(carried) &&
+                    !(audio.isInheritedAdtsDisproved(carried) && startsWithStartupAdts())
             // 後続の探索前に、完成したフレームによる旧ASCの失効を反映する。
             if (confirmedContinuation) audio.applyInheritedAdtsConfiguration(checkNotNull(carried))
             audio.clearInheritedAdtsPrefix()
@@ -2483,6 +2484,19 @@ class PlaybackPipeline(
             mapped.position(sample.offset + skip)
             mapped.limit(sample.offset + sample.size)
             return mapped.slice()
+        }
+
+        private fun startsWithStartupAdts(): Boolean {
+            var first = -1
+            for (sample in pendingSamples) {
+                val input = startupHeaderInput(sample, skipThrough = 0L)
+                while (input.hasRemaining()) {
+                    val byte = input.get().toInt() and 0xff
+                    if (first != -1) return first == 0xff && byte and 0xf6 == 0xf0
+                    first = byte
+                }
+            }
+            return false
         }
 
         private fun scanStartupHeader(
