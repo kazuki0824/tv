@@ -2981,8 +2981,7 @@ class PlaybackPipeline(
             inheritedAdtsPrefix = null
         }
 
-        fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean =
-            completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
+        fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
 
         fun applyInheritedAdtsConfiguration(frame: ByteArray) {
             if (!isCompleteAdtsLcFrame(frame)) return
