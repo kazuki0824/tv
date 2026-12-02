@@ -971,24 +971,6 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeAdtsPceCommentContains(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    prefix: JByteArray<'_>,
-    offset: jint,
-) -> jboolean {
-    let (Ok(bytes), Ok(offset)) = (
-        bounded_codec_bytes(&mut env, &prefix, 8191),
-        usize::try_from(offset),
-    ) else {
-        return jboolean::from(false);
-    };
-    jboolean::from(
-        maleicacid_arib_si_engine_core::codec_signaling::adts_pce_comment_contains(&bytes, offset),
-    )
-}
-
-#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_probeDualMono(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,

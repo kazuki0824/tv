@@ -27,8 +27,6 @@ internal class CodecHeaderProbe(
 
     val partialAdtsBytes: Int get() = adts.size()
 
-    fun adtsPrefixSnapshot(): ByteArray = adts.toByteArray()
-
     /** 受信済みのADTSだけを続け、次の同期語は探索しない。 */
     fun finishAdtsPrefix(input: ByteBuffer): ByteArray? {
         var frame: ByteArray? = null
