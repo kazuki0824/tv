@@ -2728,6 +2728,8 @@ class PlaybackFilterAdmissionTest {
         verifyCommentLengthByteDoesNotStartIndependentAdts(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterDisprovedPrefix(program48, program32, stereo48, stereo32)
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
+        verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo48, stereo32)
+        verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo32, stereo48)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program32, program48, stereo32, stereo48)
         verifyAdtsBoundaryChangesAtSameRate(program48, programMono48, stereo48, mono48)
@@ -2897,6 +2899,31 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(initial)
             // 同じバイト列は旧PCEコメントの続きにもなり得るため、ここでは採用しない。
             assertNull(fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyIndependentAdtsAfterInvalidInheritedPce(
+        initial: ByteArray,
+        changed: ByteArray,
+        compatible: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
+        for (cut in listOf(8, 13)) {
+            for (fragmented in listOf(false, true)) {
+                withAacStartup { fixture, generation ->
+                    fixture.feedAac(initial + changed)
+                    fixture.feedAac(beforeSwitch + initial.copyOf(cut))
+                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                    if (fragmented) {
+                        splitPackedAac(changed, 3).forEach { fixture.feedAac(it) }
+                    } else {
+                        fixture.feedAac(changed)
+                    }
+                    fixture.feedAac(compatible)
+                    assertContentEquals(expected, fixture.configuredAacAsc())
+                }
+            }
         }
     }
 

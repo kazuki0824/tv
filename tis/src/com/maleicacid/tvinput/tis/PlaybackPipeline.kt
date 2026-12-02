@@ -2182,9 +2182,10 @@ class PlaybackPipeline(
             val carriedEnd = sample.startupAacOffset + input.position()
             // 元のフレームを確定する前に、その内部の同期語を独立ADTSとして採用しない。
             if (audio.hasInheritedAdtsPrefix()) return null
-            val confirmedContinuation = carried != null && audio.isCompleteAdtsLcFrame(carried)
+            val confirmedContinuation =
+                carried != null && audio.isCompleteAdtsLcFrame(carried) && !audio.isInheritedAdtsDisproved(carried)
             // 後続の探索前に、完成したフレームによる旧ASCの失効を反映する。
-            if (carried != null) audio.applyInheritedAdtsConfiguration(carried)
+            if (confirmedContinuation) audio.applyInheritedAdtsConfiguration(checkNotNull(carried))
             audio.clearInheritedAdtsPrefix()
             val skipThrough = if (confirmedContinuation) carriedEnd else 0L
             if (skipThrough > 0L) discardStartupFrame(0, skipThrough)
@@ -2982,6 +2983,17 @@ class PlaybackPipeline(
         }
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
+
+        fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
+            try {
+                NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                false
+            }
 
         fun applyInheritedAdtsConfiguration(frame: ByteArray) {
             if (!isCompleteAdtsLcFrame(frame)) return
