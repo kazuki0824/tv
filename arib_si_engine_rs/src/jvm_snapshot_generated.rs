@@ -324,11 +324,12 @@ pub(super) fn aac_probe_to_java<'local>(
     let result = new_generated(
         env,
         "AacConfigurationProbeDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;Z)V",
         &[
             JValue::Object(&status),
             JValue::Object(&reason),
             JValue::Object(&configuration),
+            JValue::Bool(u8::from(value.disproved)),
         ],
     );
     for object in [status, reason, configuration] {
