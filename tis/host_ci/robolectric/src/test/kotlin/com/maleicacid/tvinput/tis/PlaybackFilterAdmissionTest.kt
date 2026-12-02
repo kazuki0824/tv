@@ -2719,6 +2719,29 @@ class PlaybackFilterAdmissionTest {
                 broadcastAac48WithoutPce().map { frame ->
                     Triple(program48 + program32, stereo32, frame to frame.asMpeg4Adts())
                 }
+        verifyAdtsContinuationSplits(cases)
+        verifyRejectedAacAtFilterBoundary(program48, program32, stereo48, stereo32)
+        verifyRejectedAacAtFilterBoundary(program32, program48, stereo32, stereo48)
+        verifyCommentAdtsWithSplitOrPackedSuffix(program48, program32, stereo48, stereo32)
+        verifyCommentAdtsWithSplitOrPackedSuffix(program32, program48, stereo32, stereo48)
+        verifyIndependentAdtsAfterStalePrefix(program48, program32, stereo48, stereo32)
+        verifyIndependentAdtsAfterStalePrefix(program32, program48, stereo32, stereo48)
+        verifyAdtsBoundaryChangesAtSameRate(program48, programMono48, stereo48, mono48)
+        verifyCommentAdtsWithSplitOrPackedSuffix(
+            program48.atAdtsFrequency(4),
+            program32.atAdtsFrequency(6),
+            stereo48.atAdtsFrequency(4),
+            stereo32.atAdtsFrequency(6),
+        )
+        verifyCommentAdtsWithSplitOrPackedSuffix(
+            program32.atAdtsFrequency(6),
+            program48.atAdtsFrequency(4),
+            stereo32.atAdtsFrequency(6),
+            stereo48.atAdtsFrequency(4),
+        )
+    }
+
+    private fun verifyAdtsContinuationSplits(cases: List<Triple<ByteArray, ByteArray, Pair<ByteArray, ByteArray>>>) {
         for ((packed, beforeSwitch, newFrames) in cases) {
             val (evidence, afterSwitch) = newFrames
             val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true))
@@ -2738,20 +2761,30 @@ class PlaybackFilterAdmissionTest {
                 }
             }
         }
+    }
 
-        // 新Filterの先頭に独立したADTSがある場合は、旧側の断片と接続しない。
-        withAacStartup { fixture, generation ->
-            fixture.feedAac(program48 + program32)
-            fixture.feedAac(stereo32 + program48.copyOf(9))
-            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
-            splitPackedAac(stereo32, 3).forEach { fixture.feedAac(it) }
-            val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(program32, null))
-            assertContentEquals(expected.audioSpecificConfig, fixture.configuredAacAsc())
+    private fun verifyAdtsBoundaryChangesAtSameRate(
+        program: ByteArray,
+        mono: ByteArray,
+        programAudio: ByteArray,
+        monoAudio: ByteArray,
+    ) {
+        for (index in listOf(3, 5)) {
+            val stereo = program.atAdtsFrequency(index)
+            val single = mono.atAdtsFrequency(index)
+            val stereoSound = programAudio.atAdtsFrequency(index)
+            val monoSound = monoAudio.atAdtsFrequency(index)
+            verifyIndependentAdtsAfterStalePrefix(stereo, single, stereoSound, monoSound)
+            verifyIndependentAdtsAfterStalePrefix(single, stereo, monoSound, stereoSound)
         }
-        verifyRejectedAacAtFilterBoundary(program48, program32, stereo48, stereo32)
-        verifyRejectedAacAtFilterBoundary(program32, program48, stereo32, stereo48)
-        verifyCommentAdtsWithSplitOrPackedSuffix(program48, program32, stereo48, stereo32)
-        verifyCommentAdtsWithSplitOrPackedSuffix(program32, program48, stereo32, stereo48)
+        for (index in listOf(3, 4, 5, 6)) {
+            val stereo = program.atAdtsFrequency(index)
+            val single = mono.atAdtsFrequency(index)
+            val stereoSound = programAudio.atAdtsFrequency(index)
+            val monoSound = monoAudio.atAdtsFrequency(index)
+            verifyCommentAdtsWithSplitOrPackedSuffix(stereo, single, stereoSound, monoSound)
+            verifyCommentAdtsWithSplitOrPackedSuffix(single, stereo, monoSound, stereoSound)
+        }
     }
 
     private fun verifyCommentAdtsWithSplitOrPackedSuffix(
@@ -2760,17 +2793,86 @@ class PlaybackFilterAdmissionTest {
         compatible: ByteArray,
         beforeSwitch: ByteArray,
     ) {
-        val evidence = withPceComment(initial, changed)
+        val evidence = withPceComment(initial, changed + "remainder".encodeToByteArray())
         val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null)).audioSpecificConfig
-        val (head, tail) = splitPackedAac(evidence, 3)
-        val split = splitPackedAac(tail, 4)
-        for (events in listOf(split + listOf(compatible), listOf(tail + compatible))) {
+        val (head, tail) = splitPackedAac(evidence, 14)
+        val split = splitPackedAac(tail, changed.size)
+        for (events in listOf(listOf(tail, compatible), split + listOf(compatible), listOf(tail + compatible))) {
             withAacStartup { fixture, generation ->
                 fixture.feedAac(initial + changed)
                 fixture.feedAac(beforeSwitch + head)
                 assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                AacProbeBoundary.failNext.set(true)
                 events.forEach { fixture.feedAac(it) }
+                assertFalse(AacProbeBoundary.failNext.get())
                 assertContentEquals(expected, fixture.configuredAacAsc())
+            }
+        }
+    }
+
+    @Suppress("MagicNumber")
+    private fun ByteArray.atAdtsFrequency(index: Int): ByteArray =
+        copyOf().apply {
+            this[2] = ((this[2].toInt() and 0xc3) or (index shl 2)).toByte()
+            if (this[7].toInt() and 0xe0 == 0xa0) {
+                this[8] = ((this[8].toInt() and 0x87) or (index shl 3)).toByte()
+            }
+        }
+
+    private fun verifyIndependentAdtsAfterStalePrefix(
+        initial: ByteArray,
+        changed: ByteArray,
+        compatible: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val longPce = withPceComment(initial, ByteArray(200) { 0x41 })
+        val packed = initial + changed
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(initial, null)).audioSpecificConfig
+        for (stale in listOf(initial, compatible, longPce)) {
+            for (leading in 0..3) {
+                val input = ByteArray(leading) { 0x70 } + initial
+                val fragmented = input.map { byteArrayOf(it) }
+                for (events in listOf(listOf(input), fragmented, listOf(input + compatible))) {
+                    withAacStartup { fixture, generation ->
+                        fixture.feedAac(packed)
+                        fixture.feedAac(beforeSwitch + stale.copyOf(9))
+                        assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                        events.forEach { fixture.feedAac(it) }
+                        assertContentEquals(expected, fixture.configuredAacAsc())
+                    }
+                }
+            }
+        }
+        // 独立したPCEなし入力は、合成なしで照合できる旧ASCから起動する。
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(packed)
+            fixture.feedAac(beforeSwitch + initial.copyOf(9))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            splitPackedAac(beforeSwitch, 3).forEach { fixture.feedAac(it) }
+            val inherited = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null))
+            assertContentEquals(inherited.audioSpecificConfig, fixture.configuredAacAsc())
+        }
+        verifyIndependentBroadcastAdts(packed, beforeSwitch + longPce.copyOf(9), initial)
+    }
+
+    private fun verifyIndependentBroadcastAdts(
+        packed: ByteArray,
+        beforeSwitch: ByteArray,
+        initial: ByteArray,
+    ) {
+        val original = assertNotNull(NativeAribSiParser.adtsPresentation(initial).configuration)
+        for (broadcast in broadcastAac48WithoutPce()) {
+            val evidence = broadcast.atAdtsFrequency(original.samplingFrequencyIndex)
+            val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true))
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(packed)
+                fixture.feedAac(beforeSwitch)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                // 端数の同期語らしい2バイトが、新ヘッダの開始位置を隠さないことを確認する。
+                val input = byteArrayOf(0xff.toByte(), 0xf1.toByte()) + evidence
+                input.forEach { fixture.feedAac(byteArrayOf(it)) }
+                val actual = assertNotNull(fixture.configuredAacAsc())
+                assertTrue(NativeAribSiParser.sameAacDecoderConfiguration(expected.audioSpecificConfig, actual))
             }
         }
     }

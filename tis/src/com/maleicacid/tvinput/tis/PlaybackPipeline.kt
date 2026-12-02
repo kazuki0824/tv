@@ -2167,25 +2167,55 @@ class PlaybackPipeline(
             if (configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS) locateStartupAacSample(sample)
             val audio = this as? AudioDecoderPipeline
             return if (audio?.hasInheritedAdtsPrefix() == true) {
-                // 継続の境界が確定するまでは既存の起動保留列に置き、断片内の同期語を探索しない。
-                val input = startupHeaderInput(sample, skipThrough = 0L)
-                val end =
-                    audio.finishInheritedAdtsPrefix(input, sample.startupAacOffset, ::startsWithAdtsSync)
-                        ?: return null
-                if (end > 0L) discardStartupFrame(0, end)
-                pendingSamples.toList().firstNotNullOfOrNull { scanStartupHeader(it, end) }
+                probeStartupAdtsBoundary(sample, audio)
             } else {
                 scanStartupHeader(sample)
             }
         }
 
-        private fun startsWithAdtsSync(): Boolean {
-            val first = pendingSamples.firstOrNull() ?: return false
-            val start = startupHeaderInput(first, skipThrough = 0L)
-            val next = pendingSamples.elementAtOrNull(1)
-            val sync = start.get()
-            val flags = if (start.hasRemaining()) start.get() else next?.let { startupHeaderInput(it, 0L).get() }
-            return flags != null && CodecHeaderProbe.isAdtsSync(sync, flags)
+        private fun probeStartupAdtsBoundary(
+            sample: MediaSample,
+            audio: AudioDecoderPipeline,
+        ): MediaFormat? {
+            val input = startupHeaderInput(sample, skipThrough = 0L)
+            val carried = audio.readInheritedAdtsPrefix(input)
+            val carriedEnd = sample.startupAacOffset + input.position()
+            val skipThrough =
+                if (carried != null && audio.hasAdtsContinuationEvidence(carried)) {
+                    audio.applyInheritedAdtsConfiguration(carried)
+                    carriedEnd
+                } else {
+                    val independent = findIndependentStartupAdts(sample, audio, carried, carriedEnd)
+                    if (independent == null && audio.hasInheritedAdtsPrefix()) return null
+                    if (independent == null && carried != null && configurationProbe.partialAdtsBytes == 0) {
+                        audio.applyInheritedAdtsConfiguration(carried)
+                    }
+                    independent ?: 0L
+                }
+            audio.clearInheritedAdtsPrefix()
+            if (skipThrough > 0L) discardStartupFrame(0, skipThrough)
+            // 判定した境界から既存の構成・投入経路に戻す。保留列と予算は共用する。
+            configurationProbe.reset()
+            return pendingSamples.toList().firstNotNullOfOrNull { scanStartupHeader(it, skipThrough) }
+        }
+
+        private fun findIndependentStartupAdts(
+            sample: MediaSample,
+            audio: AudioDecoderPipeline,
+            carried: ByteArray?,
+            carriedEnd: Long,
+        ): Long? {
+            val input = startupHeaderInput(sample, skipThrough = 0L)
+            var boundary: Long? = null
+            configurationProbe.find(input) { candidate ->
+                val start = sample.startupAacOffset + input.position() - candidate.size
+                val independent =
+                    !audio.isWithinInheritedPceComment(carried, carriedEnd, start) &&
+                        audio.hasIndependentAdtsEvidence(candidate)
+                if (independent) boundary = start
+                independent
+            }
+            return boundary
         }
 
         private fun startupHeaderInput(
@@ -2965,38 +2995,58 @@ class PlaybackPipeline(
 
         fun hasInheritedAdtsPrefix(): Boolean = inheritedAdtsPrefix != null
 
-        // 継続不成立なら保留列の先頭から通常同期し、成立した範囲は構成判定にだけ使う。
-        @Suppress("ReturnCount")
-        fun finishInheritedAdtsPrefix(
-            input: ByteBuffer,
-            offset: Long,
-            startsWithAdtsSync: () -> Boolean,
-        ): Long? {
-            val probe = inheritedAdtsPrefix ?: return 0L
+        fun readInheritedAdtsPrefix(input: ByteBuffer): ByteArray? {
+            val probe = inheritedAdtsPrefix ?: return null
             val frame = probe.finishAdtsPrefix(input)
-            if (probe.partialAdtsBytes != 0) return null
-            inheritedAdtsPrefix = null
-            if (frame == null || completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 0) return 0L
-            if (startsWithAdtsSync() && !hasAdtsContinuationEvidence(frame)) return 0L
-            val change = packedAacConfigurationChange(frame, startupAacFormat?.let(::aacAsc))
-            if (change != null) startupAacFormat = change.format
-            return offset + input.position()
+            if (probe.partialAdtsBytes == 0) clearInheritedAdtsPrefix()
+            return frame
         }
 
-        private fun hasAdtsContinuationEvidence(frame: ByteArray): Boolean {
+        fun clearInheritedAdtsPrefix() {
+            inheritedAdtsPrefix = null
+        }
+
+        fun isWithinInheritedPceComment(
+            carried: ByteArray?,
+            carriedEnd: Long,
+            start: Long,
+        ): Boolean {
+            val prefix = if (start < carriedEnd) carried ?: inheritedAdtsPrefix?.adtsPrefixSnapshot() else null
+            return prefix?.let {
+                val offset = (start - carriedEnd + it.size).toInt()
+                NativeAribSiParser.adtsPceCommentContains(it, offset)
+            } == true
+        }
+
+        fun applyInheritedAdtsConfiguration(frame: ByteArray) {
+            if (completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 0) return
+            val change = packedAacConfigurationChange(frame, startupAacFormat?.let(::aacAsc))
+            if (change != null) startupAacFormat = change.format
+        }
+
+        fun hasIndependentAdtsEvidence(frame: ByteArray): Boolean =
+            hasAdtsContinuationEvidence(frame) ||
+                startupAacFormat?.let(::aacAsc)?.let { matchesInheritedAacConfiguration(frame, it) } == true
+
+        fun hasAdtsContinuationEvidence(frame: ByteArray): Boolean {
+            if (completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 0) return false
             val observed = observeStartupHeader(frame)
             val hasObservedLayout = observed?.elementOrder != null || observed?.fixedAdtsConfiguration == true
-            return hasObservedLayout ||
-                try {
-                    observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0 &&
-                        NativeAribSiParser.probeAacConfiguration(frame, null, completeFrameOnly = true) != null
-                } catch (_: IllegalArgumentException) {
-                    false
-                } catch (error: NativeSiException) {
-                    logAacPresentationFailure(error)
-                    false
-                }
+            return hasObservedLayout || hasConfirmedAdtsPce(frame)
         }
+
+        private fun hasConfirmedAdtsPce(frame: ByteArray): Boolean =
+            try {
+                // MPEG-4の構成用PCEは主副判定とは独立に照合する。
+                NativeAribSiParser
+                    .probeAacConfiguration(frame, null, completeFrameOnly = true)
+                    ?.channelConfiguration == 0
+            } catch (_: IllegalArgumentException) {
+                false
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                false
+            }
 
         fun aacFormatForRestart(): MediaFormat? =
             configuredAacFormat.takeIf {
