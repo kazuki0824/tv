@@ -2182,7 +2182,7 @@ class PlaybackPipeline(
             val carriedEnd = sample.startupAacOffset + input.position()
             // 元のフレームを確定する前に、その内部の同期語を独立ADTSとして採用しない。
             if (audio.hasInheritedAdtsPrefix()) return null
-            val confirmedContinuation = carried != null && completeAdtsLcBlockCount(ByteBuffer.wrap(carried)) != 0
+            val confirmedContinuation = carried != null && audio.isCompleteAdtsLcFrame(carried)
             // 後続の探索前に、完成したフレームによる旧ASCの失効を反映する。
             if (carried != null) audio.applyInheritedAdtsConfiguration(carried)
             audio.clearInheritedAdtsPrefix()
@@ -2981,8 +2981,11 @@ class PlaybackPipeline(
             inheritedAdtsPrefix = null
         }
 
+        fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean =
+            completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
+
         fun applyInheritedAdtsConfiguration(frame: ByteArray) {
-            if (completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 0) return
+            if (!isCompleteAdtsLcFrame(frame)) return
             val change = packedAacConfigurationChange(frame, startupAacFormat?.let(::aacAsc))
             if (change != null) startupAacFormat = change.format
         }
