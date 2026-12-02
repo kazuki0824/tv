@@ -2730,6 +2730,8 @@ class PlaybackFilterAdmissionTest {
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo48, stereo32)
         verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo32, stereo48)
+        verifyIndependentAdtsAfterInvalidLength(program48, program32, stereo48)
+        verifyIndependentAdtsAfterInvalidLength(program32, program48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program32, program48, stereo32, stereo48)
         verifyAdtsBoundaryChangesAtSameRate(program48, programMono48, stereo48, mono48)
@@ -2852,14 +2854,23 @@ class PlaybackFilterAdmissionTest {
         embedded.copyOfRange(1, embedded.size).copyInto(comment)
         val outer = withPceComment(initial, comment)
         val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(outer, null)).audioSpecificConfig
+        val embeddedEnd = 13 + embedded.size
         for (cut in listOf(13, 14, 30)) {
-            withAacStartup { fixture, generation ->
-                fixture.feedAac(initial + embedded)
-                fixture.feedAac(beforeSwitch + outer.copyOf(cut))
-                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
-                fixture.feedAac(outer.copyOfRange(cut, outer.size))
-                fixture.feedAac(compatible)
-                assertContentEquals(expected, fixture.configuredAacAsc())
+            for (splitInner in listOf(false, true)) {
+                withAacStartup { fixture, generation ->
+                    fixture.feedAac(initial + embedded)
+                    fixture.feedAac(beforeSwitch + outer.copyOf(cut))
+                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                    if (splitInner) {
+                        fixture.feedAac(outer.copyOfRange(cut, embeddedEnd))
+                        assertNull(fixture.configuredAacAsc())
+                        fixture.feedAac(outer.copyOfRange(embeddedEnd, outer.size))
+                    } else {
+                        fixture.feedAac(outer.copyOfRange(cut, outer.size))
+                    }
+                    fixture.feedAac(compatible)
+                    assertContentEquals(expected, fixture.configuredAacAsc())
+                }
             }
         }
     }
@@ -2923,6 +2934,24 @@ class PlaybackFilterAdmissionTest {
                     fixture.feedAac(compatible)
                     assertContentEquals(expected, fixture.configuredAacAsc())
                 }
+            }
+        }
+    }
+
+    private fun verifyIndependentAdtsAfterInvalidLength(
+        initial: ByteArray,
+        changed: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
+        for (partial in listOf("fff14c0000e0", "fff04c0001e0", "fff04c0000e0")) {
+            val prefix = aacBytes(partial)
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + byteArrayOf(0xff.toByte()))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(prefix + changed)
+                assertContentEquals(expected, fixture.configuredAacAsc())
             }
         }
     }
