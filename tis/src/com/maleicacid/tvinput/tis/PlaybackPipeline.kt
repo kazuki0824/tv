@@ -315,7 +315,6 @@ class PlaybackPipeline(
         val presentationTimeUs: Long,
         val isAudio: Boolean,
     ) {
-        var startupAacOffset: Long = 0
         var startupAacLayout: AacFramePresentationDto? = null
     }
 
@@ -2185,8 +2184,7 @@ class PlaybackPipeline(
 
         protected val configurationProbe by lazy { CodecHeaderProbe(configurationProbeKind) }
         private val pendingSamples = java.util.ArrayDeque<MediaSample>()
-        private var startupAacInputEnd = 0L
-        private var startupAacProbeEnd = 0L
+        private var startupAacSelectedSample: MediaSample? = null
         private val availableInputIndexes = java.util.ArrayDeque<Int>()
 
         // Codec callbackがowner実行中に到着しても既存の入力index返却を先に消費する。
@@ -2392,7 +2390,6 @@ class PlaybackPipeline(
 
         private fun probeHeader(sample: MediaSample): MediaFormat? {
             if (configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS) {
-                locateStartupAacSample(sample)
                 return scanStartupAac(sample)
             }
             return scanStartupHeader(sample)
@@ -2408,7 +2405,7 @@ class PlaybackPipeline(
         @Suppress("ReturnCount", "MagicNumber")
         private fun scanStartupAac(sample: MediaSample): MediaFormat? {
             if (sample.size !in 7..8191) {
-                discardStartupFrame(sample.startupAacOffset, sample.startupAacOffset + sample.size)
+                discardStartupFrame(sample)
                 onSampleRejected("STARTUP_AAC_INVALID_EVENT_SIZE size=${sample.size}")
                 return null
             }
@@ -2419,18 +2416,17 @@ class PlaybackPipeline(
                     (sample.startupAacLayout ?: NativeAribSiParser.adtsPresentation(bytes)).status ==
                     AacProbeStatusDto.Ready
             if (!complete) {
-                discardStartupFrame(sample.startupAacOffset, sample.startupAacOffset + sample.size)
+                discardStartupFrame(sample)
                 onSampleRejected("STARTUP_AAC_INCOMPLETE_EVENT size=${sample.size}")
                 return null
             }
-            val end = sample.startupAacOffset + sample.size
             return try {
-                formatFromBufferedHeader(bytes, assembled = false, sample.startupAacLayout).also { format ->
-                    if (format != null) startupAacProbeEnd = end
+                formatFromBufferedHeader(bytes, sample.startupAacLayout).also { format ->
+                    if (format != null) startupAacSelectedSample = sample
                 }
             } catch (error: UnsupportedCodecFormat) {
                 if (!canDiscardStartupCandidate(bytes, error)) throw error
-                discardStartupFrame(sample.startupAacOffset, end)
+                discardStartupFrame(sample)
                 onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
                 null
             }
@@ -2440,39 +2436,16 @@ class PlaybackPipeline(
             val input = startupHeaderInput(sample)
             var format: MediaFormat? = null
             configurationProbe.find(input) { candidate ->
-                val assembled = candidate.size != sample.size || input.hasRemaining()
-                format =
-                    try {
-                        formatFromBufferedHeader(candidate, assembled, null)
-                    } catch (error: UnsupportedCodecFormat) {
-                        if (!canDiscardStartupCandidate(candidate, error)) throw error
-                        onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${candidate.size}")
-                        null
-                    }
+                format = formatFromBufferedHeader(candidate, null)
                 format != null
             }
             return format
         }
 
-        private fun locateStartupAacSample(sample: MediaSample) {
-            sample.startupAacOffset = startupAacInputEnd
-            startupAacInputEnd += sample.size
-        }
-
-        private fun discardStartupFrame(
-            start: Long,
-            end: Long,
-        ) {
-            val pending = pendingSamples.descendingIterator()
-            while (pending.hasNext()) {
-                val sample = pending.next()
-                val sampleStart = sample.startupAacOffset
-                if (sampleStart + sample.size <= start) break
-                if (sampleStart < end) {
-                    pending.remove()
-                    releaseMediaSample(sample)
-                    dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
-                }
+        private fun discardStartupFrame(sample: MediaSample) {
+            if (pendingSamples.remove(sample)) {
+                releaseMediaSample(sample)
+                dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
             }
         }
 
@@ -2627,7 +2600,6 @@ class PlaybackPipeline(
                 queueNativeInput(submission)
                 consumeInputSubmission(stopping = false)
             }
-            if (pendingSamples.isEmpty()) onPendingInputDrained()
         }
 
         // Future完了まではworkerだけがsubmissionの結果を書き、decoder状態はownerに残す。
@@ -2729,7 +2701,6 @@ class PlaybackPipeline(
 
         protected abstract fun formatFromBufferedHeader(
             bytes: ByteArray,
-            assembled: Boolean,
             observed: AacFramePresentationDto?,
         ): MediaFormat?
 
@@ -2744,27 +2715,25 @@ class PlaybackPipeline(
 
         protected open fun onDecoderConfigured(format: MediaFormat) = Unit
 
-        protected open fun onPendingInputDrained() = Unit
-
         protected open val inspectStartupAacTail: Boolean get() = false
 
         protected fun reconcileStartupAacFrames(mismatch: (ByteArray, AacFramePresentationDto?, Boolean) -> Boolean) {
-            val mismatches = mutableListOf<LongRange>()
-            for (sample in pendingSamples) {
+            val pending = pendingSamples.iterator()
+            while (pending.hasNext()) {
+                val sample = pending.next()
                 val frame = ByteArray(sample.size)
                 startupHeaderInput(sample).get(frame)
-                val end = sample.startupAacOffset + sample.size
                 val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
                 if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) continue
-                if (mismatch(frame, observed, end == startupAacProbeEnd)) {
-                    mismatches.add(sample.startupAacOffset until end)
+                if (mismatch(frame, observed, sample === startupAacSelectedSample)) {
+                    pending.remove()
+                    releaseMediaSample(sample)
+                    dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+                    onSampleRejected("STARTUP_AAC_CONFIGURATION_MISMATCH size=${sample.size}")
                 }
             }
-            for (range in mismatches) {
-                discardStartupFrame(range.first, range.last + 1)
-                onSampleRejected("STARTUP_AAC_CONFIGURATION_MISMATCH size=${range.last - range.first + 1}")
-            }
+            startupAacSelectedSample = null
         }
 
         protected open fun onOutputFormatChanged(format: MediaFormat) = Unit
@@ -2825,8 +2794,7 @@ class PlaybackPipeline(
             clearPending()
             if (codec == null || inspectStartupAacTail) {
                 configurationProbe.reset()
-                startupAacInputEnd = 0
-                startupAacProbeEnd = 0
+                startupAacSelectedSample = null
             }
             backpressureStartedAtMs = null
             // input index、codec、初回出力状態、時刻基準は同じ再生世代に保持する。
@@ -3022,7 +2990,6 @@ class PlaybackPipeline(
 
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
-            assembled: Boolean,
             observed: AacFramePresentationDto?,
         ): MediaFormat? =
             when (kind) {
@@ -3313,11 +3280,9 @@ class PlaybackPipeline(
             aacInputCurrent = current
             return try {
                 val value = NativeAribSiParser.adtsPresentation(bytes)
-                if (current() && value.status == AacProbeStatusDto.Ready) {
-                    if (!hasConfiguredCodec()) {
-                        sample.startupAacLayout = value
-                    }
-                    updateAacPresentation(bytes, value, current)
+                if (current()) {
+                    if (!hasConfiguredCodec()) sample.startupAacLayout = value
+                    if (value.status == AacProbeStatusDto.Ready) updateAacPresentation(bytes, value, current) else true
                 } else {
                     true
                 }
@@ -3726,7 +3691,6 @@ class PlaybackPipeline(
 
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
-            assembled: Boolean,
             observed: AacFramePresentationDto?,
         ): MediaFormat? =
             when (kind) {

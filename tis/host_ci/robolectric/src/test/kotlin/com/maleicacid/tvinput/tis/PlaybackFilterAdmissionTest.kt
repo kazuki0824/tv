@@ -3193,6 +3193,7 @@ class PlaybackFilterAdmissionTest {
                 native.onInputQueue = { queued.countDown() }
                 postCodecCallback(codec, 1, 0, null)
                 assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertTrue(native.lastInputBlock === block)
                 assertEquals(2, native.lastInputOffset)
                 assertEquals(frame.size, native.lastInputSize)
                 assertEquals(0, first.releases)
@@ -3208,9 +3209,15 @@ class PlaybackFilterAdmissionTest {
                 nextNative.onInputQueue = { nextQueued.countDown() }
                 postCodecCallback(nextCodec, 1, 0, null)
                 assertTrue(nextQueued.await(5, TimeUnit.SECONDS))
+                assertTrue(nextNative.lastInputBlock === next.block)
                 assertEquals(2, nextNative.lastInputOffset)
                 assertEquals(changed.size, nextNative.lastInputSize)
                 assertEquals(0, next.releases)
+                val nextReleased = CountDownLatch(1)
+                next.onRelease = { nextReleased.countDown() }
+                postCodecCallback(nextCodec, 1, 0, null)
+                assertTrue(nextReleased.await(5, TimeUnit.SECONDS))
+                assertEquals(1, next.releases)
             }
         }
     }
@@ -3225,6 +3232,20 @@ class PlaybackFilterAdmissionTest {
             val failure = fixture.unavailable.single()
             assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, failure.reason)
             assertTrue(failure.detail.contains("ADTSのobject typeが未対応"))
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun incompleteAacEventReusesPendingObservation() {
+        registerAacDecoder()
+        val partial = aacBytes("fff84c8002000433b4")
+        withAacStartup { fixture, _ ->
+            val before = AacProbeBoundary.presentationProbes.get()
+            assertEquals(1, fixture.feedAac(partial).releases)
+            assertEquals(before + 1, AacProbeBoundary.presentationProbes.get())
+            assertTrue(fixture.unavailable.isEmpty())
+            assertNull(fixture.configuredAacAsc())
         }
     }
 
