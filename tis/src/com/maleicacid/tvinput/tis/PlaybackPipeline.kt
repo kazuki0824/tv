@@ -3537,7 +3537,7 @@ class PlaybackPipeline(
             saved: AacFramePresentationDto?,
             selected: Boolean,
         ): Boolean {
-            if (selected && saved == null && stream.codecFacts.audioConfigHex != null) {
+            if (stream.codecFacts.audioConfigHex != null && (saved == null || saved.hasProgramConfig)) {
                 matchesInheritedAacConfiguration(frame, asc)?.let { return !it }
             }
             val observed = saved ?: observeStartupHeader(frame)

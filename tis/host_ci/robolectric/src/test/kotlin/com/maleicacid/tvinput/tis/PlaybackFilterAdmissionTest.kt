@@ -3191,7 +3191,7 @@ class PlaybackFilterAdmissionTest {
                 AacProbeBoundary.failNextInferredConfiguration.set(pmtAsc != null)
                 try {
                     val held = fixture.feedAac(heldFrame)
-                    assertEquals(if (pmtAsc == null) 0 else 1, held.releases)
+                    assertEquals(0, held.releases)
                     val selected = fixture.feedAac(pce22)
                     assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
                     assertEquals(
