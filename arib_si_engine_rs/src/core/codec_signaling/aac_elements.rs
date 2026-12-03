@@ -328,7 +328,11 @@ fn ancillary_end(
         let mut size = bits.read(8)?;
         if size == 255 {
             let extension_end = bits.offset + 8;
-            let alignment = if align { (8 - extension_end % 8) % 8 } else { 0 };
+            let alignment = if align {
+                (8 - extension_end % 8) % 8
+            } else {
+                0
+            };
             if extension_end + alignment + 255 * 8 + 3 > declared_bits {
                 *structural_disproof = true;
                 return None;
