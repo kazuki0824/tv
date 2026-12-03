@@ -2736,6 +2736,8 @@ class PlaybackFilterAdmissionTest {
         verifyIndependentAdtsAfterDisprovedPrefix(program32, program48, stereo32, stereo48)
         verifyIndependentAdtsAfterInvalidInheritedPce(program48, program32, stereo32)
         verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo48)
+        verifyIndependentAdtsAfterOldHeaderEnd(program48, program32, stereo48)
+        verifyIndependentAdtsAfterOldHeaderEnd(program32, program48, stereo32)
         verifyIndependentAdtsAfterInvalidLength(program48, program32, stereo48)
         verifyIndependentAdtsAfterInvalidLength(program32, program48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
@@ -2998,6 +3000,26 @@ class PlaybackFilterAdmissionTest {
             }
         }
         verifyIndependentAdtsAfterPartialPceContradictions(initial, changed, beforeSwitch, expected)
+    }
+
+    private fun verifyIndependentAdtsAfterOldHeaderEnd(
+        old: ByteArray,
+        changed: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
+        assertTrue(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(7) + changed.copyOf(1)))
+        assertFalse(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(8)))
+        for (cut in listOf(1, changed.size)) {
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(old + changed)
+                fixture.feedAac(beforeSwitch + old.copyOf(7))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(changed.copyOf(cut))
+                if (cut < changed.size) fixture.feedAac(changed.copyOfRange(cut, changed.size))
+                assertContentEquals(expected, fixture.configuredAacAsc(), "oldHeader=${old[2]} cut=$cut")
+            }
+        }
     }
 
     private fun verifyIndependentAdtsAfterPartialPceContradictions(
@@ -3943,6 +3965,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
         }
         verifyConfirmedMpeg4ExternalConfiguration(steady, asc)
+        verifyPmtAscRecoversAfterCorruptStartupPce(program, asc)
         verifyMpeg4PmtWithdrawalDiscardsOldAsc(aacBytes("fff14c8001dffc2064000190000e"), "1190", program, steady, asc)
         verifyMpeg4PmtWithdrawalDiscardsOldAsc(
             program,
@@ -3973,6 +3996,31 @@ class PlaybackFilterAdmissionTest {
             assertEquals(initialChecks + 9, AacProbeBoundary.confirmedAdtsChecks.get())
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             assertFalse(fixture.pipeline.refreshAudioConfig(selection))
+        }
+    }
+
+    private fun verifyPmtAscRecoversAfterCorruptStartupPce(
+        program: ByteArray,
+        asc: ByteArray,
+    ) {
+        val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
+        assertTrue(NativeAribSiParser.inheritedAdtsDisproved(corrupt))
+        assertFailsWith<IllegalArgumentException> {
+            NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
+        }
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio)
+            val signaled = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40100200000")))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), signaled)
+            assertTrue(started.startedAudio)
+            val rejected = fixture.feedAac(corrupt)
+            assertEquals(1, rejected.releases)
+            assertNull(fixture.configuredAacAsc())
+            fixture.feedAac(program)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
 
