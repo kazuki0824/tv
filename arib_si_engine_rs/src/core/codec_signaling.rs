@@ -490,7 +490,9 @@ pub fn probe_adts_configuration_with_observed_layout(
             && supplied_asc.is_none()
             && observation.is_none()
             && (bytes.len() < cursor + header.length
-                || bytes.get(cursor + header.payload).is_some_and(|byte| byte >> 5 == 7))
+                || bytes
+                    .get(cursor + header.payload)
+                    .is_some_and(|byte| byte >> 5 == 7))
             && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
         {
             return AacConfigurationProbe::Disproved {
