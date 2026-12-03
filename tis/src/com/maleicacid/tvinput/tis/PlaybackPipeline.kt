@@ -2405,6 +2405,7 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
+        @Suppress("ReturnCount", "MagicNumber")
         private fun scanStartupAac(sample: MediaSample): MediaFormat? {
             if (sample.size !in 7..8191) {
                 discardStartupFrame(sample.startupAacOffset, sample.startupAacOffset + sample.size)
@@ -2415,7 +2416,8 @@ class PlaybackPipeline(
             startupHeaderInput(sample).get(bytes)
             val complete =
                 (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes) ||
-                    (sample.startupAacLayout ?: NativeAribSiParser.adtsPresentation(bytes)).status == AacProbeStatusDto.Ready
+                    (sample.startupAacLayout ?: NativeAribSiParser.adtsPresentation(bytes)).status ==
+                    AacProbeStatusDto.Ready
             if (!complete) {
                 discardStartupFrame(sample.startupAacOffset, sample.startupAacOffset + sample.size)
                 onSampleRejected("STARTUP_AAC_INCOMPLETE_EVENT size=${sample.size}")
