@@ -3970,7 +3970,9 @@ class PlaybackPipeline(
             if (kind != AudioCodecKind.AAC_ADTS || error.cause !is IllegalArgumentException) return false
             invalidateMismatchedStartupAsc(bytes)
             val blocks = completeAdtsLcBlockCount(ByteBuffer.wrap(bytes))
-            return blocks > 1 || (blocks == 1 && stream.codecFacts.audioConfigHex == null)
+            // PMT ASCがあっても、ADTSの構文自体が矛盾するフレームだけを棄却して次を待つ。
+            return blocks > 1 ||
+                (blocks == 1 && (stream.codecFacts.audioConfigHex == null || isInheritedAdtsDisproved(bytes)))
         }
 
         private fun matchesInheritedAacConfiguration(

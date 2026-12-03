@@ -264,10 +264,16 @@ internal class CodecHeaderProbe(
                     ((header[5].toInt() and 0xe0) ushr 5)
             val rawBlocks = header[6].toInt() and 0x03
             val headerSize = if (header[1].toInt() and 1 != 0) 7 else 9 + 2 * rawBlocks
-            // raw_data_blockに最低1byte必要。末尾のFFは次の同期語の先頭にもなる。
+            // raw_data_blockに最低1byte必要。無効ヘッダの末尾は次の同期語と重なり得る。
             if (length !in (headerSize + 1)..MAX_ADTS_FRAME_BYTES) {
                 adts.reset()
-                if (resync && byte == 0xff) adts.write(byte)
+                if (resync) {
+                    if (header[5] == 0xff.toByte() && header[6].toInt() and 0xf6 == 0xf0) {
+                        adts.write(header, 5, 2)
+                    } else if (byte == 0xff) {
+                        adts.write(byte)
+                    }
+                }
                 return null
             }
             adtsFrameLength = length
