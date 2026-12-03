@@ -413,11 +413,12 @@ class NativeAribSiParser : AutoCloseable {
         internal fun sameAacCoreConfiguration(
             first: ByteArray,
             second: ByteArray,
-        ): Boolean? = when (nativeSameAacCoreConfiguration(first, second)) {
-            0 -> false
-            1 -> true
-            else -> null
-        }
+        ): Boolean? =
+            when (nativeSameAacCoreConfiguration(first, second)) {
+                0 -> false
+                1 -> true
+                else -> null
+            }
 
         internal fun sameSignaledAacDecoderConfiguration(
             first: String,
