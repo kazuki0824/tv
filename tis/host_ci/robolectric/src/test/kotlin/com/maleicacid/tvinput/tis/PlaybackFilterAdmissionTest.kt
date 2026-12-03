@@ -3018,9 +3018,13 @@ class PlaybackFilterAdmissionTest {
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val original = fixture.audioSelection().copy(video = null)
             val selection =
-                if (pmtAsc == null) original else original.copy(
-                    audio = checkNotNull(original.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = pmtAsc)),
-                )
+                if (pmtAsc == null) {
+                    original
+                } else {
+                    original.copy(
+                        audio = checkNotNull(original.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = pmtAsc)),
+                    )
+                }
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
             assertTrue(start.startedAudio)
