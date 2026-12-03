@@ -45,6 +45,10 @@
 
 - p/f otherと自他TSのscheduleにおける未取得CAS根拠の保存形式を設計書に明記した。p/f actual、受信済み根拠の破損、根拠を欠くCAS必須番組は引き続き失敗になることを既存のRust境界試験で検査する。
 
+# 2026-12-03 旧ADTSの単一ブロック終端と明示ASC照合（#241）
+
+- 旧FilterのADTSヘッダ直後に`ID_END`が確定した場合も宣言長との矛盾を構成probeの既存判定で返す。PMTの明示ASCを先にADTSヘッダと照合し、PCE構文の破損とASC自体の不一致を区別する。
+
 # 2026-12-02 未完成PCEの宣言長矛盾を既存probeで判定（#241）
 
 - 構成probeが受信済みPCEのprofile・周波数と旧ADTSヘッダの矛盾、coupling・mixdownを含むコメント長、同種要素タグ重複、通常音声後も含めた受信済みDSE・FIL長と必須ID_ENDの収容不能、完成時の単一raw block終端の余剰を型付きで返す。構成未対応のmixdown等とは区別する。

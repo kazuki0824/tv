@@ -486,6 +486,51 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
+        if complete_frame_only
+            && supplied_asc.is_none()
+            && observation.is_none()
+            && bytes.len() < cursor + header.length
+            && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
+        {
+            return AacConfigurationProbe::Disproved {
+                reason: "受信済み音声要素の終端がADTS宣言長と矛盾します",
+            };
+        }
+        // PMTの明示ASCがADTSヘッダと矛盾する場合は、PCEの破損で隠さず拒否する。
+        let supplied_config = if let Some(asc) = supplied_asc {
+            let Some(parsed) = parse_asc_header(asc) else {
+                return AacConfigurationProbe::Invalid {
+                    reason: "AudioSpecificConfigが不正です",
+                };
+            };
+            if !matches!(parsed.audio_object_type, 2 | 5 | 29)
+                || parsed
+                    .core_audio_object_type
+                    .unwrap_or(parsed.audio_object_type)
+                    != 2
+                || parsed.sampling_frequency != header.sampling_frequency
+                || parsed.channel_configuration != header.configuration.channel_configuration as u8
+            {
+                return AacConfigurationProbe::Invalid {
+                    reason: "AudioSpecificConfigとADTSが不一致です",
+                };
+            }
+            let Some(channel_count) = parsed.channel_count else {
+                return AacConfigurationProbe::Invalid {
+                    reason: "AudioSpecificConfigのPCEまたはchannel構成が不正です",
+                };
+            };
+            Some(AacAdtsConfiguration {
+                audio_object_type: parsed.audio_object_type,
+                sampling_frequency: header.sampling_frequency,
+                extension_sampling_frequency: parsed.extension_sampling_frequency,
+                channel_configuration: header.configuration.channel_configuration as u8,
+                channel_count,
+                audio_specific_config_hex: hex(asc),
+            })
+        } else {
+            None
+        };
         let mut inspected = None;
         if header.configuration.channel_configuration == 0
             && header.starts_with_program_config(&bytes[cursor..])
@@ -543,13 +588,6 @@ pub fn probe_adts_configuration_with_observed_layout(
                     };
                 }
                 if complete_frame_only && supplied_asc.is_none() && observation.is_none() {
-                    if bytes.len() < cursor + header.length
-                        && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
-                    {
-                        return AacConfigurationProbe::Disproved {
-                            reason: "受信済み音声要素の後の補助要素長がADTS宣言長と矛盾します",
-                        };
-                    }
                     inspected = bytes
                         .get(cursor..cursor + header.length)
                         .map(|frame| aac_elements::inspect_lc_frame(frame, &header));
@@ -588,38 +626,9 @@ pub fn probe_adts_configuration_with_observed_layout(
         if cursor + header_size > bytes.len() {
             return AacConfigurationProbe::Pending;
         }
-        if let Some(asc) = supplied_asc {
-            let Some(parsed) = parse_asc_header(asc) else {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigが不正です",
-                };
-            };
-            if !matches!(parsed.audio_object_type, 2 | 5 | 29)
-                || parsed
-                    .core_audio_object_type
-                    .unwrap_or(parsed.audio_object_type)
-                    != 2
-                || parsed.sampling_frequency != frequency
-                || parsed.channel_configuration != configuration
-            {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigとADTSが不一致です",
-                };
-            }
-            let Some(channel_count) = parsed.channel_count else {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigのPCEまたはchannel構成が不正です",
-                };
-            };
+        if let Some(configuration) = supplied_config {
             return AacConfigurationProbe::Ready {
-                configuration: AacAdtsConfiguration {
-                    audio_object_type: parsed.audio_object_type,
-                    sampling_frequency: frequency,
-                    extension_sampling_frequency: parsed.extension_sampling_frequency,
-                    channel_configuration: configuration,
-                    channel_count,
-                    audio_specific_config_hex: hex(asc),
-                },
+                configuration,
             };
         }
         let prefix = [
@@ -1329,6 +1338,49 @@ mod tests {
                 AacConfigurationProbe::Disproved { .. }
             ));
         }
+    }
+
+    #[test]
+    fn single_block_end_after_inherited_header_disproves_old_length() {
+        let old = [
+            0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0,
+            0, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+        ];
+        let mut split = old[..7].to_vec();
+        split.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&old, None, false, None, true),
+            AacConfigurationProbe::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_asc_preserves_header_check_and_rejects_corrupt_pce() {
+        let mut frame = [
+            0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0,
+            0, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+        ];
+        let asc = [0x11, 0x80, 0x04, 0xc4, 0x01, 0, 0x20, 0, 0];
+        assert!(matches!(
+            probe_adts_configuration(&frame, Some(&asc), false),
+            AacConfigurationProbe::Ready { .. }
+        ));
+        frame[8] = 0xa8;
+        assert!(matches!(
+            probe_adts_configuration(&frame, Some(&asc), false),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        let different_rate = [0x12, 0x80, 0x05, 0x44, 0x01, 0, 0x20, 0, 0];
+        assert!(matches!(
+            probe_adts_configuration(&frame, Some(&different_rate), false),
+            AacConfigurationProbe::Invalid {
+                reason: "AudioSpecificConfigとADTSが不一致です"
+            }
+        ));
     }
 
     #[test]
