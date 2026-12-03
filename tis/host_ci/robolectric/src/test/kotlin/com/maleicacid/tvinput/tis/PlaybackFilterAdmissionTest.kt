@@ -3969,7 +3969,7 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
-    fun pendingAacMatchJniFailurePreservesInputOrderAndPlayback() = verifyPendingAacAfterRoute(failMatch = true)
+    fun pendingAacObservedMatchJniFailureUsesIndependentFrameCheck() = verifyPendingAacAfterRoute(failMatch = true)
 
     private fun verifyPendingAacAfterRoute(failMatch: Boolean) {
         registerAacDecoder()
@@ -4011,9 +4011,8 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
 
             val compatible = listOf(undecidable.block, configured.block)
-            val expected = if (failMatch) listOf(mismatched.block) + compatible else compatible
-            assertEquals(expected, queuedBlocks)
-            assertEquals(if (failMatch) 0 else 1, mismatched.releases)
+            assertEquals(compatible, queuedBlocks)
+            assertEquals(1, mismatched.releases)
             assertEquals(0, undecidable.releases)
             assertEquals(0, configured.releases)
             fixture.applyAacPcmFormat(48_000)

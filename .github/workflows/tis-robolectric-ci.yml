@@ -128,7 +128,7 @@ jobs:
                   "inBandAacConfigurationChangeReconfiguresThroughNewFilter",
                   "aacPceIsNotRequiredAfterPcmChangeOrRouteChangeFollowingJniFailure",
                   "routedAacDiscardsOnlyIncompatiblePendingFrames",
-                  "pendingAacMatchJniFailurePreservesInputOrderAndPlayback",
+                  "pendingAacObservedMatchJniFailureUsesIndependentFrameCheck",
                   "routeRestartInfersAacLayoutAfterInheritedAscMismatch",
                   "dualMonoKeepsPceAscWhenFramesOmitPce",
                   "latestEitModeIsUsedByPlaybackRestart",
