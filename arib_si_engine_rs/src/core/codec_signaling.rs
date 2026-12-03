@@ -489,7 +489,8 @@ pub fn probe_adts_configuration_with_observed_layout(
         if complete_frame_only
             && supplied_asc.is_none()
             && observation.is_none()
-            && bytes.len() < cursor + header.length
+            && (bytes.len() < cursor + header.length
+                || bytes.get(cursor + header.payload).is_some_and(|byte| byte >> 5 == 7))
             && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
         {
             return AacConfigurationProbe::Disproved {
@@ -1346,6 +1347,14 @@ mod tests {
         ];
         let mut split = old[..7].to_vec();
         split.push(0xff);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        let mut changed = old;
+        changed[2] = 0x54;
+        changed[8] = 0xa8;
+        split.extend_from_slice(&changed[1..18]);
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
             AacConfigurationProbe::Disproved { .. }
