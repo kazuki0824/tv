@@ -3728,13 +3728,22 @@ class PlaybackPipeline(
         ): MediaFormat? {
             val inherited = startupAacFormat
             val detected =
-                CodecFormatPolicy.adtsAudioFormat(
-                    bytes,
-                    stream.codecFacts,
-                    stream.codec,
-                    inferMissingPceLayout = inherited == null,
-                    observed = observed,
-                )
+                try {
+                    CodecFormatPolicy.adtsAudioFormat(
+                        bytes,
+                        stream.codecFacts,
+                        stream.codec,
+                        inferMissingPceLayout = inherited == null,
+                        observed = observed,
+                    )
+                } catch (error: NativeSiException) {
+                    logAacPresentationFailure(error)
+                    verifiedAacInputFormat
+                        ?.takeIf { verified ->
+                            inherited == null &&
+                                aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true
+                        }
+                }
             if (detected != null || inherited == null) {
                 startupAacFormat = null
                 return detected
