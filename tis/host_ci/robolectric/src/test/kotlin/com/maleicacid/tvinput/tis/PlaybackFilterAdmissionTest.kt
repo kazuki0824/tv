@@ -2767,7 +2767,7 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
-    @Suppress("MagicNumber")
+    @Suppress("MagicNumber", "LongMethod")
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
 
