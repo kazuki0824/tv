@@ -7271,6 +7271,7 @@ class PlaybackFilterAdmissionTest {
             val confirmedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
             val failNextInheritedMatch = AtomicBoolean()
+
             @Volatile var inheritedMatchTarget: ByteArray? = null
             val inheritedMatchTargetCalls = AtomicInteger()
             val failNextObservedMatch = AtomicBoolean()

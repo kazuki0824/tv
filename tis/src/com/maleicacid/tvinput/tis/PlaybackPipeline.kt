@@ -2135,7 +2135,12 @@ class PlaybackPipeline(
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
             val savedError = sample.startupAacConfigurationError
-            if (savedError != null && canDiscardStartupCandidate(bytes, UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError))) {
+            if (savedError != null &&
+                canDiscardStartupCandidate(
+                    bytes,
+                    UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
+                )
+            ) {
                 discardStartupFrame(sample)
                 onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
                 return null
@@ -2460,10 +2465,11 @@ class PlaybackPipeline(
                 sample.startupAacLayout = null
                 val savedError = sample.startupAacConfigurationError
                 val knownRejected =
-                    savedError != null && canDiscardStartupCandidate(
-                        frame,
-                        UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
-                    )
+                    savedError != null &&
+                        canDiscardStartupCandidate(
+                            frame,
+                            UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
+                        )
                 if (knownRejected || !(this as AudioDecoderPipeline).isSingleAdtsLcBlock(frame)) {
                     pending.remove()
                     releaseMediaSample(sample)
