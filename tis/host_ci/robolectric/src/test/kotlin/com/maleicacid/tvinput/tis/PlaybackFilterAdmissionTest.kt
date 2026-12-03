@@ -3152,9 +3152,11 @@ class PlaybackFilterAdmissionTest {
     @Suppress("MagicNumber")
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
+
         fun protectedAdts(source: ByteArray): ByteArray {
             val result = aacBytes("fff84c000280043910") + source.copyOfRange(7, source.size)
-            result[3] = ((result[3].toInt() and 0xfc) or (result.size ushr 11)).toByte()
+            result[2] = source[2]
+            result[3] = ((source[3].toInt() and 0xfc) or (result.size ushr 11)).toByte()
             result[4] = (result.size ushr 3).toByte()
             result[5] = ((result[5].toInt() and 0x1f) or (result.size shl 5)).toByte()
             return result
