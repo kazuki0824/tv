@@ -492,7 +492,7 @@ pub fn probe_adts_configuration_with_observed_layout(
             && observation.is_none()
             && header.length > header.payload
             && bytes.len() >= cursor + header.length;
-        let inspected = inspect_complete.then(|| {
+        let mut inspected = inspect_complete.then(|| {
             aac_elements::inspect_lc_frame(&bytes[cursor..cursor + header.length], &header)
         });
         let structural_disproof = if let Some((_, _, disproved)) = inspected.as_ref() {
