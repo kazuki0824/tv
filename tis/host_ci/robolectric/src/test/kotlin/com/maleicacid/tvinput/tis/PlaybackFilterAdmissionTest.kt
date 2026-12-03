@@ -3194,7 +3194,13 @@ class PlaybackFilterAdmissionTest {
                     assertEquals(0, held.releases)
                     val selected = fixture.feedAac(pce22)
                     assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
-                    assertEquals(1, held.releases)
+                    assertEquals(
+                        1,
+                        held.releases,
+                        "held=${heldFrame.joinToString("") { "%02x".format(it) }} pmt=$pmtAsc " +
+                            "match=${NativeAribSiParser.matchesInheritedAacConfiguration(heldFrame, aacBytes("118004c40400211000"))} " +
+                            "recheck=${AacProbeBoundary.recheckCount.get()}",
+                    )
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
                     val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
                     val native = Shadow.extract<NativeCodec>(codec)
