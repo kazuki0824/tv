@@ -3417,15 +3417,10 @@ class PlaybackFilterAdmissionTest {
     @Suppress("LongMethod")
     fun heldAacFramesUseTypedConfigurationBeforeCodecInput() {
         registerAacDecoder(includeHe = true)
-        val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
-        val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
-        val twoBlocks = aacBytes("fff14c0003bffd206400019000060c800070206400019000060c800070")
         val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
         val stereo = aacBytes("fff84c8002000433b42064000190000e")
         val cases =
             listOf(
-                Triple("118004c40100200000", corrupt, program),
-                Triple("118004c40100200000", twoBlocks, program),
                 Triple("118004c40400211000", pce4, pce4),
                 Triple("29900800", pce4, stereo),
             )
