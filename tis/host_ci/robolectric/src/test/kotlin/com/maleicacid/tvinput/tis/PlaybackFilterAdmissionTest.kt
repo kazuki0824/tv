@@ -3560,7 +3560,7 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
-    fun failedPresentationObservationsStillRejectHeldAacMismatch() {
+    fun failedPresentationObservationsRejectSelectedAndHeldAacMismatch() {
         registerAacDecoder()
         val mono = aacBytes("fff14c00017ffc01182007")
         val pce21 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
@@ -3573,7 +3573,7 @@ class PlaybackFilterAdmissionTest {
                 AacProbeBoundary.failNextInferredConfiguration.set(pmtAsc != null)
                 try {
                     val held = fixture.feedAac(heldFrame)
-                    assertEquals(0, held.releases)
+                    assertEquals(if (pmtAsc == null) 0 else 1, held.releases)
                     val selected = fixture.feedAac(pce22)
                     assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
                     assertEquals(
