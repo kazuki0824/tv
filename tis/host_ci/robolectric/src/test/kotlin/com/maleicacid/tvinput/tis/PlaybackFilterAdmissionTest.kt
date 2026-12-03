@@ -2698,6 +2698,7 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    @Suppress("LongMethod")
     fun startupAacPrefixAcrossFilterChangeIsUsedOnlyForConfiguration() {
         registerAacDecoder()
         val program48 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
@@ -4027,12 +4028,14 @@ class PlaybackFilterAdmissionTest {
     ) {
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
         assertTrue(NativeAribSiParser.inheritedAdtsDisproved(corrupt))
-        assertFalse(assertFailsWith<AacConfigurationProbeException> {
+        val mismatch = assertFailsWith<AacConfigurationProbeException> {
             NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
-        }.disproved)
-        assertTrue(assertFailsWith<AacConfigurationProbeException> {
+        }
+        assertFalse(mismatch.disproved)
+        val malformed = assertFailsWith<AacConfigurationProbeException> {
             NativeAribSiParser.probeAacConfiguration(corrupt, "118004c40100200000")
-        }.disproved)
+        }
+        assertTrue(malformed.disproved)
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val audio = requireNotNull(selection.audio)
@@ -4528,8 +4531,10 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun Fixture.configuredAacAsc(): ByteArray? =
-        ReflectionHelpers.getField(ReflectionHelpers.getField<Any>(pipeline, "audioDecoder"), "configuredAacAsc")
+    private fun Fixture.configuredAacAsc(): ByteArray? {
+        val decoder = ReflectionHelpers.getField<Any?>(pipeline, "audioDecoder") ?: return null
+        return ReflectionHelpers.getField(decoder, "configuredAacAsc")
+    }
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
