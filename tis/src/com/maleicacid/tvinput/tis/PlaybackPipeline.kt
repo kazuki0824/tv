@@ -3865,11 +3865,7 @@ class PlaybackPipeline(
         ): Boolean {
             val observed = saved ?: observeStartupHeader(frame)
             if (!selected) typedStartupAacMismatch(frame, asc, observed)?.let { return it }
-            if (observed == null) {
-                // 構成を決めた帯域内PCEは照合対象のASCそのものなのでそのまま使う。
-                return !(selected && inspectStartupAacTail) &&
-                    matchesInheritedAacConfiguration(frame, asc, headerOnly = selected) == false
-            }
+            if (observed == null) return false
             return try {
                 val configuration = observed.configuration ?: return false
                 if (observed.status != AacProbeStatusDto.Ready || configuration.profile != ADTS_LC_PROFILE) return false
@@ -3904,6 +3900,11 @@ class PlaybackPipeline(
                     logAacPresentationFailure(error)
                     return null
                 } ?: return null
+            val layout = observed ?: observeStartupHeader(frame)
+            if (layout?.hasProgramConfig == false) {
+                return matchesInheritedAacConfiguration(frame, asc)?.not()
+            }
+            if (layout == null) return null
             val candidateAsc = aacAsc(candidate) ?: return true
             return try {
                 !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)

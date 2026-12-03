@@ -3460,6 +3460,46 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun heldAacWithoutPceUsesFrameLayoutAgainstSelectedAsc() {
+        registerAacDecoder()
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        val raised = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        for ((pmtAsc, selectedFrame, compatible) in listOf(
+            Triple(null, raised, true),
+            Triple("118004c40400211000", pce22, false),
+        )) {
+            withAacStartup(pmtAsc) { fixture, _ ->
+                AacProbeBoundary.failNextInferredConfiguration.set(true)
+                try {
+                    val held = fixture.feedAac(noPce21)
+                    assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                    assertEquals(0, held.releases)
+                    val selected = fixture.feedAac(selectedFrame)
+                    assertEquals(if (compatible) 0 else 1, held.releases)
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val expected = if (compatible) listOf(held.block, selected.block) else listOf(selected.block)
+                    val queued = CountDownLatch(expected.size)
+                    val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                    native.onInputQueue = {
+                        submitted.add(native.lastInputBlock)
+                        queued.countDown()
+                    }
+                    repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
+                    assertTrue(queued.await(5, TimeUnit.SECONDS))
+                    assertEquals(expected, submitted)
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                }
+            }
+        }
+    }
+
     private fun withAacStartup(
         pmtAsc: String? = null,
         test: (Fixture, Long) -> Unit,
