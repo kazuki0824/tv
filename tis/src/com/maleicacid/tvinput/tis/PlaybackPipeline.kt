@@ -3952,9 +3952,12 @@ class PlaybackPipeline(
             selected: Boolean,
             verified: MediaFormat?,
         ): Boolean {
-            if (!selected || observed != null || verified != null) return false
-            return stream.codecFacts.audioConfigHex != null && !startsWithAacProgramConfig(frame)
+            val unverified = observed == null && verified == null
+            return selected && unverified && hasSignaledNonPceAac(frame)
         }
+
+        private fun hasSignaledNonPceAac(frame: ByteArray): Boolean =
+            stream.codecFacts.audioConfigHex != null && !startsWithAacProgramConfig(frame)
 
         @Suppress("ReturnCount")
         private fun recoveredSelectedAacMismatch(
