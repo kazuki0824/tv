@@ -2960,7 +2960,11 @@ class PlaybackPipeline(
                 val value = NativeAribSiParser.adtsPresentation(bytes)
                 if (current()) {
                     if (!hasConfiguredCodec()) sample.startupAacLayout = value
-                    if (value.status == AacProbeStatusDto.Ready) observeReadyAac(sample, bytes, value, current) else true
+                    if (value.status == AacProbeStatusDto.Ready) {
+                        observeReadyAac(sample, bytes, value, current)
+                    } else {
+                        true
+                    }
                 } else {
                     true
                 }
@@ -3505,7 +3509,7 @@ class PlaybackPipeline(
         override val inspectStartupAacTail: Boolean
             get() = kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
-        @Suppress("ReturnCount")
+        @Suppress("ReturnCount", "CyclomaticComplexMethod")
         private fun startupAacInputMismatch(
             frame: ByteArray,
             asc: ByteArray,
