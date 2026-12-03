@@ -316,6 +316,16 @@ fn skip_ancillary(
     bits.skip(end.checked_sub(bits.offset)?)
 }
 
+// 未着の下位ビットを0とした最小値。field境界までの既知bitだけで矛盾を確定する。
+fn minimum_partial_field(bits: &AudioConfigBits<'_>, width: usize) -> usize {
+    let known = (bits.bytes.len() * 8).saturating_sub(bits.offset).min(width);
+    let mut prefix = AudioConfigBits {
+        bytes: bits.bytes,
+        offset: bits.offset,
+    };
+    (prefix.read(known).unwrap_or(0) as usize) << (width - known)
+}
+
 fn ancillary_end(
     bits: &mut AudioConfigBits<'_>,
     element: u32,
@@ -325,15 +335,18 @@ fn ancillary_end(
     if element == 4 {
         bits.skip(4)?;
         let align = bits.read(1)? != 0;
+        let count_end = bits.offset + 8;
+        let alignment = if align { (8 - count_end % 8) % 8 } else { 0 };
+        if count_end + alignment + minimum_partial_field(bits, 8) * 8 + 3 > declared_bits {
+            *structural_disproof = true;
+            return None;
+        }
         let mut size = bits.read(8)?;
         if size == 255 {
             let extension_end = bits.offset + 8;
-            let alignment = if align {
-                (8 - extension_end % 8) % 8
-            } else {
-                0
-            };
-            if extension_end + alignment + 255 * 8 + 3 > declared_bits {
+            if extension_end + alignment + (255 + minimum_partial_field(bits, 8)) * 8 + 3
+                > declared_bits
+            {
                 *structural_disproof = true;
                 return None;
             }
@@ -346,14 +359,15 @@ fn ancillary_end(
         *structural_disproof = end + 3 > declared_bits;
         (!*structural_disproof).then_some(end)
     } else {
+        let count_end = bits.offset + 4;
+        let minimum_count = minimum_partial_field(bits, 4).min(14);
+        if count_end + minimum_count * 8 + 3 > declared_bits {
+            *structural_disproof = true;
+            return None;
+        }
         let mut count = bits.read(4)?;
         if count == 15 {
-            let known_bits = (bits.bytes.len() * 8 - bits.offset).min(8);
-            let mut extension = AudioConfigBits {
-                bytes: bits.bytes,
-                offset: bits.offset,
-            };
-            let minimum_extra = (extension.read(known_bits)? as usize) << (8 - known_bits);
+            let minimum_extra = minimum_partial_field(bits, 8);
             if bits.offset + 8 + (14 + minimum_extra) * 8 + 3 > declared_bits {
                 *structural_disproof = true;
                 return None;

@@ -489,10 +489,6 @@ pub fn probe_adts_configuration_with_observed_layout(
         if complete_frame_only
             && supplied_asc.is_none()
             && observation.is_none()
-            && (bytes.len() < cursor + header.length
-                || bytes
-                    .get(cursor + header.payload)
-                    .is_some_and(|byte| matches!(byte >> 5, 4 | 6 | 7)))
             && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
         {
             return AacConfigurationProbe::Disproved {
@@ -620,6 +616,11 @@ pub fn probe_adts_configuration_with_observed_layout(
         let frequency_index = header.configuration.sampling_frequency_index as u8;
         let frequency = header.sampling_frequency;
         let configuration = header.configuration.channel_configuration as u8;
+        if header.raw_data_blocks != 0 && supplied_config.is_some() {
+            return AacConfigurationProbe::Disproved {
+                reason: "明示ASCと一致しますが複数raw data blockの起動フレームは未対応です",
+            };
+        }
         if object_type != 2 || header.raw_data_blocks != 0 {
             return AacConfigurationProbe::Invalid {
                 reason: "ADTSのobject typeまたはraw data block数が未対応です",
@@ -1395,6 +1396,39 @@ mod tests {
     }
 
     #[test]
+    fn audio_first_end_disproves_completed_inherited_frame() {
+        for (old, split_at) in [
+            ("fff14c00037ffc206400019000060c8000408000800400000000e0", 20),
+            ("fff14c00029ffc011820040800800400000000e0", 13),
+        ] {
+            let old = (0..old.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&old[index..index + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            for (first, second) in [(0x4c, 0x54), (0x54, 0x4c)] {
+                let mut original = old.clone();
+                original[2] = first;
+                let mut split = original[..split_at].to_vec();
+                let changed = [0xff, 0xf1, second, 0, 0x03, 0x3f, 0xfc, 0xa0];
+                split.push(changed[0]);
+                assert!(matches!(
+                    probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+                    AacConfigurationProbe::Disproved { .. }
+                ));
+                split.extend_from_slice(&changed[1..]);
+                assert!(matches!(
+                    probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+                    AacConfigurationProbe::Disproved { .. }
+                ));
+                assert!(!matches!(
+                    probe_adts_configuration_with_observed_layout(&original, None, false, None, true),
+                    AacConfigurationProbe::Disproved { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn partial_dse_and_fil_extensions_disprove_only_when_end_cannot_fit() {
         let program = [
             0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
@@ -1410,6 +1444,12 @@ mod tests {
             (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], true),
             (302, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], false),
             (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xe0][..], false),
+            (302, &[0xc1, 0x83, 0x06, 0x08, 0x0f, 0xff][..], true),
+            (302, &[0xc1, 0x83, 0x06, 0x08, 0x0f, 0xf0][..], false),
+            (64, &[0xc1, 0x83, 0x06, 0x08, 0x0f][..], true),
+            (64, &[0xc1, 0x83, 0x06, 0x08, 0x00][..], false),
+            (48, &[0xc1, 0x83, 0x06, 0x0d][..], true),
+            (48, &[0xc1, 0x83, 0x06, 0x00][..], false),
             (64, &[0xdf][..], true),
             (64, &[0xde][..], false),
         ] {
@@ -1450,6 +1490,18 @@ mod tests {
             AacConfigurationProbe::Invalid {
                 reason: "AudioSpecificConfigとADTSが不一致です"
             }
+        ));
+        let two_blocks = [
+            0xff, 0xf1, 0x4c, 0, 0x03, 0xbf, 0xfd, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06,
+            0x0c, 0x80, 0, 0x70, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+        ];
+        assert!(matches!(
+            probe_adts_configuration(&two_blocks, Some(&asc), false),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        assert!(matches!(
+            probe_adts_configuration(&two_blocks, Some(&different_rate), false),
+            AacConfigurationProbe::Invalid { .. }
         ));
     }
 
