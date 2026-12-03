@@ -3071,13 +3071,6 @@ class PlaybackFilterAdmissionTest {
 
     private fun ByteArray.asMpeg4Adts(): ByteArray = copyOf().apply { this[1] = (this[1].toInt() and 0xf7).toByte() }
 
-    private fun broadcastAac48WithoutPce(): List<ByteArray> =
-        listOf(
-            aacBytes("fff94c00025ffc0000000010000020004ab8"),
-            aacBytes("fff94c00024004206400019000000c800070"),
-            aacBytes("fff94c0002a00420640001900002264000190000e0"),
-        )
-
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
     fun multiBlockPceRetiresOldCodecOnHeaderMismatch() {
@@ -3156,10 +3149,19 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    @Suppress("MagicNumber")
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
-        val frame = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val changed = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        // PCEのcomment内のADTS同期語は新しいAUではない。HALの元イベント全域を優先する。
+        val frame =
+            (program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
+                program.copyOfRange(14, program.size)).apply {
+                this[3] = ((this[3].toInt() and 0xfc) or (size ushr 11)).toByte()
+                this[4] = (size ushr 3).toByte()
+                this[5] = ((this[5].toInt() and 0x1f) or (size shl 5)).toByte()
+            }
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -3171,6 +3173,8 @@ class PlaybackFilterAdmissionTest {
             val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
             deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
             fixture.drain()
+            val initialAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(program, null)).audioSpecificConfig
+            assertContentEquals(initialAsc, fixture.configuredAacAsc())
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
             val native = Shadow.extract<NativeCodec>(codec)
