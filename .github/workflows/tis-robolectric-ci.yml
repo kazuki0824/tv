@@ -123,7 +123,7 @@ jobs:
                   "heldAacWithoutPceUsesFrameLayoutAgainstSelectedAsc",
                   "startupRecoveryKeepsConfigurationConfirmedOnItsOwnPce",
                   "startupRejectsDisprovedRecoveryInputBeforeCodecConfiguration",
-                  "failedPresentationObservationsStillRejectHeldAacMismatch",
+                  "failedPresentationObservationsRejectSelectedAndHeldAacMismatch",
                   "confirmedFixedMonoSkipsDetailedParsingUntilStereoSwitch",
                   "inBandAacConfigurationChangeReconfiguresThroughNewFilter",
                   "aacPceIsNotRequiredAfterPcmChangeOrRouteChangeFollowingJniFailure",
