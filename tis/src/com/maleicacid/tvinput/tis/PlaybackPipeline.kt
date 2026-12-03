@@ -3933,8 +3933,10 @@ class PlaybackPipeline(
                 val confirmed = observedMatch.takeIf { candidate != null || it == false }
                 return (confirmed ?: matchesInheritedAacConfiguration(frame, asc))?.not()
             }
+            if (layout?.hasProgramConfig != true) {
+                return matchesInheritedAacConfiguration(frame, asc)?.not()
+            }
             if (candidate == null) return null
-            if (layout == null) return null
             val candidateAsc = aacAsc(candidate) ?: return true
             return try {
                 !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)
