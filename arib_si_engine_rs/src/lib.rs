@@ -1041,6 +1041,30 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameAacCoreConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    first: JByteArray<'_>,
+    second: JByteArray<'_>,
+) -> jint {
+    let first = bounded_codec_bytes(&mut env, &first, 512);
+    let second = bounded_codec_bytes(&mut env, &second, 512);
+    match (first, second) {
+        (Ok(first), Ok(second)) => {
+            maleicacid_arib_si_engine_core::codec_signaling::same_aac_core_configuration(
+                &first, &second,
+            )
+            .map_or(-1, i32::from)
+        }
+        (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
+            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
+            -1
+        }
+        _ => -1,
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeMatchesInheritedAacConfiguration(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
