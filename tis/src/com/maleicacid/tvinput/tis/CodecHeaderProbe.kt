@@ -150,6 +150,5 @@ internal class CodecHeaderProbe(
     private companion object {
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
         const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
-
     }
 }

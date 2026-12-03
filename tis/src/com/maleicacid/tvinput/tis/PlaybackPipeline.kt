@@ -2102,8 +2102,6 @@ class PlaybackPipeline(
                 // 過去のHAL固定event枠を代替する3件制限は設けない。
                 val format = probeHeader(sample) ?: return
                 codec = createBlockModelDecoder(format)
-            } else if (inspectStartupAacTail) {
-                scanStartupAacTail(sample)
             }
             drainPendingInput()
         }
@@ -2180,15 +2178,6 @@ class PlaybackPipeline(
         private fun locateStartupAacSample(sample: MediaSample) {
             sample.startupAacOffset = startupAacInputEnd
             startupAacInputEnd += sample.size
-        }
-
-        private fun scanStartupAacTail(sample: MediaSample) {
-            locateStartupAacSample(sample)
-            val bytes = ByteArray(sample.size)
-            startupHeaderInput(sample).get(bytes)
-            if ((this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes) && acceptStartupAacChange(bytes)) {
-                discardStartupFrame(sample.startupAacOffset, startupAacInputEnd)
-            }
         }
 
         private fun discardStartupFrame(
@@ -2479,14 +2468,16 @@ class PlaybackPipeline(
                 val frame = ByteArray(sample.size)
                 startupHeaderInput(sample).get(frame)
                 val end = sample.startupAacOffset + sample.size
-                if ((this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) {
-                    if (end > startupAacProbeEnd) {
-                        if (acceptStartupAacChange(frame) && transitionStart == null) transitionStart = sample.startupAacOffset
-                    } else if (mismatch(frame, sample.startupAacLayout, end == startupAacProbeEnd)) {
-                        mismatches.add(sample.startupAacOffset until end)
-                    }
-                }
+                val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
+                if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) continue
+                val afterSelected = end > startupAacProbeEnd
+                if (afterSelected && transitionStart == null && acceptStartupAacChange(frame)) {
+                    transitionStart = sample.startupAacOffset
+                }
+                if (!afterSelected && mismatch(frame, observed, end == startupAacProbeEnd)) {
+                    mismatches.add(sample.startupAacOffset until end)
+                }
             }
             for (range in mismatches) {
                 discardStartupFrame(range.first, range.last + 1)
