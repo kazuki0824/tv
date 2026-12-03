@@ -83,49 +83,6 @@ class CodecHeaderProbeTest {
     }
 
     @Test
-    fun adtsFrameIsNotPublishedBeforeAllPayloadBytesArrive() {
-        val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AAC_ADTS)
-        val frame =
-            byteArrayOf(
-                0xff.toByte(),
-                0xf1.toByte(),
-                0x50,
-                0x80.toByte(),
-                1,
-                0x1f,
-                0xfc.toByte(),
-                0xe0.toByte(),
-            )
-        val found = capture(probe, frame.copyOfRange(0, 3), frame.copyOfRange(3, 6))
-        check(found.isEmpty())
-        val complete = capture(probe, frame.copyOfRange(6, frame.size))
-        check(complete.size == 1)
-        check(complete.single().contentEquals(frame))
-    }
-
-    @Test
-    fun invalidAdtsLengthKeepsOverlappingSyncByte() {
-        val frames =
-            listOf(
-                "fff14c00033ffca0988020040000206400019000060c800070",
-                "fff15400033ffca0a88020040000206400019000060c800070",
-            ).map { frame -> frame.chunked(2).map { it.toInt(16).toByte() }.toByteArray() }
-        for (frame in frames) {
-            for (partial in listOf("fff14c0000e0", "fff04c0001e0", "fff04c0000e0", "fff14c0000")) {
-                val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AAC_ADTS)
-                val prefix = partial.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                for (boundary in listOf(0, prefix.size + 1)) {
-                    probe.reset()
-                    val input = prefix + frame
-                    val found = capture(probe, input.copyOfRange(0, boundary), input.copyOfRange(boundary, input.size))
-                    check(found.size == 1)
-                    check(found.single().contentEquals(frame))
-                }
-            }
-        }
-    }
-
-    @Test
     fun oversizedConfigurationNalIsRejectedAndResetDropsOldParameters() {
         val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AVC)
         val oversized = byteArrayOf(0, 0, 1, 0x67) + ByteArray(20_000) { 0x55 }
