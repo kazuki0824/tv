@@ -3540,7 +3540,7 @@ class PlaybackPipeline(
             selected: Boolean,
             verified: MediaFormat?,
         ): Boolean {
-            if (selected && stream.codecFacts.audioConfigHex != null && verified != null) {
+            if (selected && saved == null && stream.codecFacts.audioConfigHex != null && verified != null) {
                 val confirmed = aacAsc(verified)
                 if (confirmed != null) {
                     try {
