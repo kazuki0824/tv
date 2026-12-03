@@ -3880,6 +3880,51 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun completeAacEventsReachCodecAsWholeAccessUnits() {
+        registerAacDecoder()
+        val frame = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val changed = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            val event = mediaEvent(frame.size.toLong(), offset = 2)
+            val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+            Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + frame
+            val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
+            deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
+            fixture.drain()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val queued = CountDownLatch(1)
+            native.onInputQueue = { queued.countDown() }
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertEquals(2, native.lastInputOffset)
+            assertEquals(frame.size, native.lastInputSize)
+            assertEquals(0, first.releases)
+            returnCodecInputAndAwaitEventRelease(codec, event)
+            assertEquals(1, first.releases)
+            assertEquals(1, fixture.feedAac(changed).releases)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            val next = fixture.feedAac(changed, offset = 2)
+            val replacement = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val nextCodec = ReflectionHelpers.getField<MediaCodec>(replacement, "codec")
+            val nextNative = Shadow.extract<NativeCodec>(nextCodec)
+            val nextQueued = CountDownLatch(1)
+            nextNative.onInputQueue = { nextQueued.countDown() }
+            postCodecCallback(nextCodec, 1, 0, null)
+            assertTrue(nextQueued.await(5, TimeUnit.SECONDS))
+            assertEquals(2, nextNative.lastInputOffset)
+            assertEquals(changed.size, nextNative.lastInputSize)
+            assertEquals(0, next.releases)
+        }
+    }
+
     private fun splitPackedAac(
         bytes: ByteArray,
         cut: Int,
