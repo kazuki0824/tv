@@ -2858,12 +2858,24 @@ class PlaybackFilterAdmissionTest {
     fun incompleteAacEventReusesPendingObservation() {
         registerAacDecoder()
         val partial = aacBytes("fff84c8002000433b4")
+        for (failObservation in listOf(false, true)) {
+            withAacStartup { fixture, _ ->
+                val before = AacProbeBoundary.presentationProbes.get()
+                if (failObservation) AacProbeBoundary.failNext.set(true)
+                assertEquals(1, fixture.feedAac(partial).releases)
+                assertEquals(before + 1, AacProbeBoundary.presentationProbes.get())
+                assertTrue(fixture.unavailable.isEmpty())
+                assertNull(fixture.configuredAacAsc())
+            }
+        }
         withAacStartup { fixture, _ ->
-            val before = AacProbeBoundary.presentationProbes.get()
-            assertEquals(1, fixture.feedAac(partial).releases)
-            assertEquals(before + 1, AacProbeBoundary.presentationProbes.get())
+            val oversized = aacBytes("fff84c8002000433b42064000190000e00")
+            ShadowLog.clear()
+            assertEquals(1, fixture.feedAac(oversized).releases)
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any { it.msg.contains("STARTUP_AAC_INVALID_EVENT size=17") },
+            )
             assertTrue(fixture.unavailable.isEmpty())
-            assertNull(fixture.configuredAacAsc())
         }
     }
 
