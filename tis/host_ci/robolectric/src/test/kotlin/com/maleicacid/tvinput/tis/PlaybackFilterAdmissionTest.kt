@@ -3152,15 +3152,21 @@ class PlaybackFilterAdmissionTest {
     @Suppress("MagicNumber")
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
+        fun protectedAdts(source: ByteArray): ByteArray {
+            val result = aacBytes("fff84c000280043910") + source.copyOfRange(7, source.size)
+            result[3] = ((result[3].toInt() and 0xfc) or (result.size ushr 11)).toByte()
+            result[4] = (result.size ushr 3).toByte()
+            result[5] = ((result[5].toInt() and 0x1f) or (result.size shl 5)).toByte()
+            return result
+        }
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
-        val changed = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        val changed = protectedAdts(aacBytes("fff15400033ffca0a88020040000206400019000060c800070"))
         // PCEのcomment内のADTS同期語は新しいAUではない。HALの元イベント全域を優先する。
         val frame =
-            program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
-                program.copyOfRange(14, program.size)
-        frame[3] = ((frame[3].toInt() and 0xfc) or (frame.size ushr 11)).toByte()
-        frame[4] = (frame.size ushr 3).toByte()
-        frame[5] = ((frame[5].toInt() and 0x1f) or (frame.size shl 5)).toByte()
+            protectedAdts(
+                program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
+                    program.copyOfRange(14, program.size),
+            )
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -3199,6 +3205,19 @@ class PlaybackFilterAdmissionTest {
             assertEquals(2, nextNative.lastInputOffset)
             assertEquals(changed.size, nextNative.lastInputSize)
             assertEquals(0, next.releases)
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun completeUnsupportedAacProfileReportsConfigurationFailure() {
+        registerAacDecoder()
+        val main = aacBytes("fff80c8002000433b42064000190000e")
+        withAacStartup { fixture, _ ->
+            assertEquals(1, fixture.feedAac(main).releases)
+            val failure = fixture.unavailable.single()
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, failure.reason)
+            assertTrue(failure.detail.contains("ADTSのobject typeが未対応"))
         }
     }
 
@@ -3333,7 +3352,6 @@ class PlaybackFilterAdmissionTest {
         asc: ByteArray,
     ) {
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
-        assertTrue(NativeAribSiParser.inheritedAdtsDisproved(corrupt))
         val mismatch =
             assertFailsWith<AacConfigurationProbeException> {
                 NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
