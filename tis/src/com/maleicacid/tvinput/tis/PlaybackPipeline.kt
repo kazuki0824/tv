@@ -3886,16 +3886,7 @@ class PlaybackPipeline(
             selected: Boolean,
             verified: MediaFormat?,
         ): Boolean {
-            if (selected && saved == null && stream.codecFacts.audioConfigHex != null && verified != null) {
-                val confirmed = aacAsc(verified)
-                if (confirmed != null) {
-                    try {
-                        if (!NativeAribSiParser.sameAacDecoderConfiguration(confirmed, asc)) return true
-                    } catch (error: NativeSiException) {
-                        logAacPresentationFailure(error)
-                    }
-                }
-            }
+            if (recoveredSelectedAacMismatch(asc, saved, selected, verified)) return true
             if (!selected && saved == null && stream.codecFacts.audioConfigHex != null) {
                 matchesInheritedAacConfiguration(frame, asc)?.let { return !it }
             }
@@ -3909,6 +3900,22 @@ class PlaybackPipeline(
                 if (NativeAribSiParser.observedAacConfigurationMismatch(observed, asc)) return true
                 configuration.mpegId == 0 && configuration.channelConfiguration == 0 &&
                     matchesInheritedAacConfiguration(frame, asc) == false
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                false
+            }
+        }
+
+        private fun recoveredSelectedAacMismatch(
+            asc: ByteArray,
+            saved: AacFramePresentationDto?,
+            selected: Boolean,
+            verified: MediaFormat?,
+        ): Boolean {
+            if (!selected || saved != null || stream.codecFacts.audioConfigHex == null) return false
+            val confirmed = verified?.let(::aacAsc) ?: return false
+            return try {
+                !NativeAribSiParser.sameAacDecoderConfiguration(confirmed, asc)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
