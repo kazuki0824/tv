@@ -4410,13 +4410,15 @@ class PlaybackFilterAdmissionTest {
     ) {
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
         assertTrue(NativeAribSiParser.inheritedAdtsDisproved(corrupt))
-        val mismatch = assertFailsWith<AacConfigurationProbeException> {
-            NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
-        }
+        val mismatch =
+            assertFailsWith<AacConfigurationProbeException> {
+                NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
+            }
         assertFalse(mismatch.disproved)
-        val malformed = assertFailsWith<AacConfigurationProbeException> {
-            NativeAribSiParser.probeAacConfiguration(corrupt, "118004c40100200000")
-        }
+        val malformed =
+            assertFailsWith<AacConfigurationProbeException> {
+                NativeAribSiParser.probeAacConfiguration(corrupt, "118004c40100200000")
+            }
         assertTrue(malformed.disproved)
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
