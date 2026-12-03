@@ -263,6 +263,7 @@ class PlaybackPipeline(
         val isAudio: Boolean,
     ) {
         var startupAacLayout: AacFramePresentationDto? = null
+        var startupAacVerifiedFormat: MediaFormat? = null
         var startupAacObservationFailed = false
         var startupAacConfigurationError: IllegalArgumentException? = null
     }
@@ -2156,7 +2157,7 @@ class PlaybackPipeline(
                 return null
             }
             return try {
-                formatFromBufferedHeader(bytes, sample.startupAacLayout).also { format ->
+                formatFromBufferedHeader(bytes, sample.startupAacLayout, sample).also { format ->
                     if (format != null) startupAacSelectedSample = sample
                 }
             } catch (error: UnsupportedCodecFormat) {
@@ -2427,6 +2428,7 @@ class PlaybackPipeline(
         protected abstract fun formatFromBufferedHeader(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
+            sample: MediaSample? = null,
         ): MediaFormat?
 
         protected open fun canDiscardStartupCandidate(
@@ -2674,6 +2676,7 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
+            sample: MediaSample?,
         ): MediaFormat? =
             when (kind) {
                 VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
@@ -2957,7 +2960,16 @@ class PlaybackPipeline(
                 val value = NativeAribSiParser.adtsPresentation(bytes)
                 if (current()) {
                     if (!hasConfiguredCodec()) sample.startupAacLayout = value
-                    if (value.status == AacProbeStatusDto.Ready) updateAacPresentation(bytes, value, current) else true
+                    if (value.status == AacProbeStatusDto.Ready) {
+                        val previous = verifiedAacInputFormat
+                        val accepted = updateAacPresentation(bytes, value, current)
+                        if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
+                            sample.startupAacVerifiedFormat = verifiedAacInputFormat
+                        }
+                        accepted
+                    } else {
+                        true
+                    }
                 } else {
                     true
                 }
@@ -3370,10 +3382,11 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
+            sample: MediaSample?,
         ): MediaFormat? =
             when (kind) {
                 AudioCodecKind.AAC_ADTS -> {
-                    startupFormatFromAdts(bytes, observed)
+                    startupFormatFromAdts(bytes, observed, sample)
                 }
 
                 AudioCodecKind.MPEG1, AudioCodecKind.MPEG2 -> {
@@ -3384,6 +3397,7 @@ class PlaybackPipeline(
         private fun startupFormatFromAdts(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
+            sample: MediaSample?,
         ): MediaFormat? {
             val inherited = startupAacFormat
             val detected =
@@ -3397,10 +3411,11 @@ class PlaybackPipeline(
                     )
                 } catch (error: NativeSiException) {
                     logAacPresentationFailure(error)
-                    verifiedAacInputFormat
+                    (sample?.startupAacVerifiedFormat ?: verifiedAacInputFormat)
                         ?.takeIf { verified ->
                             inherited == null && stream.codecFacts.audioConfigHex == null &&
-                                aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true
+                                (sample?.startupAacVerifiedFormat === verified ||
+                                    aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true)
                         }
                 }
             if (detected != null || inherited == null) {
@@ -3485,6 +3500,31 @@ class PlaybackPipeline(
             selected: Boolean,
         ): Boolean {
             val observed = saved ?: observeStartupHeader(frame)
+            if (!selected) {
+                val candidate =
+                    try {
+                        CodecFormatPolicy.adtsAudioFormat(
+                            frame,
+                            stream.codecFacts,
+                            stream.codec,
+                            inferMissingPceLayout = stream.codecFacts.audioConfigHex == null,
+                            observed = observed,
+                        )
+                    } catch (_: UnsupportedCodecFormat) {
+                        return true
+                    } catch (error: NativeSiException) {
+                        logAacPresentationFailure(error)
+                        null
+                    }
+                if (candidate != null) {
+                    val candidateAsc = aacAsc(candidate) ?: return true
+                    try {
+                        return !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)
+                    } catch (error: NativeSiException) {
+                        logAacPresentationFailure(error)
+                    }
+                }
+            }
             if (observed == null) {
                 // 構成を決めた帯域内PCEは照合対象のASCそのものなのでそのまま使う。
                 return !(selected && inspectStartupAacTail) &&
@@ -3493,9 +3533,7 @@ class PlaybackPipeline(
             return try {
                 val configuration = observed.configuration ?: return false
                 if (observed.status != AacProbeStatusDto.Ready || configuration.profile != ADTS_LC_PROFILE) return false
-                if (observed.hasProgramConfig) {
-                    return !selected && matchesInheritedAacConfiguration(frame, asc) == false
-                }
+                if (observed.hasProgramConfig) return false
                 if (NativeAribSiParser.observedAacConfigurationMismatch(observed, asc)) return true
                 configuration.mpegId == 0 && configuration.channelConfiguration == 0 &&
                     matchesInheritedAacConfiguration(frame, asc) == false
