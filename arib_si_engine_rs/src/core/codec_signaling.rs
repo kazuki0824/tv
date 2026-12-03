@@ -489,6 +489,7 @@ pub fn probe_adts_configuration_with_observed_layout(
         if complete_frame_only
             && supplied_asc.is_none()
             && observation.is_none()
+            && bytes.len() > cursor + header.payload
             && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
         {
             return AacConfigurationProbe::Disproved {
@@ -1421,7 +1422,9 @@ mod tests {
                     AacConfigurationProbe::Disproved { .. }
                 ));
                 assert!(!matches!(
-                    probe_adts_configuration_with_observed_layout(&original, None, false, None, true),
+                    probe_adts_configuration_with_observed_layout(
+                        &original, None, false, None, true
+                    ),
                     AacConfigurationProbe::Disproved { .. }
                 ));
             }
@@ -1492,8 +1495,8 @@ mod tests {
             }
         ));
         let two_blocks = [
-            0xff, 0xf1, 0x4c, 0, 0x03, 0xbf, 0xfd, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06,
-            0x0c, 0x80, 0, 0x70, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+            0xff, 0xf1, 0x4c, 0, 0x03, 0xbf, 0xfd, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80,
+            0, 0x70, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
         ];
         assert!(matches!(
             probe_adts_configuration(&two_blocks, Some(&asc), false),

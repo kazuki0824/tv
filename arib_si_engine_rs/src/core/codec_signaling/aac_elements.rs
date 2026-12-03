@@ -318,7 +318,9 @@ fn skip_ancillary(
 
 // 未着の下位ビットを0とした最小値。field境界までの既知bitだけで矛盾を確定する。
 fn minimum_partial_field(bits: &AudioConfigBits<'_>, width: usize) -> usize {
-    let known = (bits.bytes.len() * 8).saturating_sub(bits.offset).min(width);
+    let known = (bits.bytes.len() * 8)
+        .saturating_sub(bits.offset)
+        .min(width);
     let mut prefix = AudioConfigBits {
         bytes: bits.bytes,
         offset: bits.offset,
