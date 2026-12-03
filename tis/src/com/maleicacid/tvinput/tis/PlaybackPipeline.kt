@@ -316,6 +316,7 @@ class PlaybackPipeline(
         val isAudio: Boolean,
     ) {
         var startupAacLayout: AacFramePresentationDto? = null
+        var startupAacConfigurationPending = false
     }
 
     // 不一致を確定しても、新しいASCを決められるとは限らない。
@@ -2411,13 +2412,16 @@ class PlaybackPipeline(
             }
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
+            val observation =
+                sample.startupAacLayout
+                    ?: if (sample.startupAacConfigurationPending) null else NativeAribSiParser.adtsPresentation(bytes)
             val complete =
                 (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes) ||
-                    (sample.startupAacLayout ?: NativeAribSiParser.adtsPresentation(bytes)).status ==
-                    AacProbeStatusDto.Ready
+                    observation?.status == AacProbeStatusDto.Ready
             if (!complete) {
                 discardStartupFrame(sample)
-                onSampleRejected("STARTUP_AAC_INCOMPLETE_EVENT size=${sample.size}")
+                val reason = if (observation?.status == AacProbeStatusDto.Invalid) "INVALID" else "INCOMPLETE"
+                onSampleRejected("STARTUP_AAC_${reason}_EVENT size=${sample.size}")
                 return null
             }
             return try {
@@ -2443,10 +2447,10 @@ class PlaybackPipeline(
         }
 
         private fun discardStartupFrame(sample: MediaSample) {
-            if (pendingSamples.remove(sample)) {
-                releaseMediaSample(sample)
-                dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
-            }
+            check(pendingSamples.peekLast() === sample)
+            pendingSamples.removeLast()
+            releaseMediaSample(sample)
+            dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
         }
 
         // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
@@ -3289,7 +3293,7 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
-                    recoverAacConfiguration(bytes, current)
+                    recoverAacConfiguration(sample, bytes, current)
                 } else {
                     true
                 }
@@ -3362,6 +3366,7 @@ class PlaybackPipeline(
         // 主副の判定に失敗しても、同じ完全フレームの固定ヘッダまたは照合済みPCEから構成を取得する。
         @Suppress("ReturnCount")
         private fun recoverAacConfiguration(
+            sample: MediaSample,
             bytes: ByteArray,
             current: () -> Boolean,
         ): Boolean {
@@ -3375,6 +3380,7 @@ class PlaybackPipeline(
                     )
                 if (!current()) return true
                 if (configuration == null) {
+                    if (!hasConfiguredCodec()) sample.startupAacConfigurationPending = true
                     checkAacConfigurationWithoutFormat(bytes, configured)
                     return true
                 }
