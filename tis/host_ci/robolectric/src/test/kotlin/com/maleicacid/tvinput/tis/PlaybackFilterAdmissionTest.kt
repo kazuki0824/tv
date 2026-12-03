@@ -4431,6 +4431,7 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Suppress("LongMethod")
     private fun verifyPmtAscRecoversAfterCorruptStartupPce(
         program: ByteArray,
         asc: ByteArray,
