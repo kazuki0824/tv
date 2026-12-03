@@ -2404,7 +2404,7 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
-        @Suppress("ReturnCount", "MagicNumber")
+        @Suppress("ReturnCount", "MagicNumber", "CyclomaticComplexMethod")
         private fun scanStartupAac(sample: MediaSample): MediaFormat? {
             if (sample.size !in 7..8191) {
                 discardStartupFrame(sample)
@@ -2416,9 +2416,15 @@ class PlaybackPipeline(
             val completeLc = (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes)
             val observation =
                 sample.startupAacLayout
-                    ?: if (completeLc || sample.startupAacObservationFailed) null else NativeAribSiParser.adtsPresentation(bytes)
+                    ?: if (completeLc || sample.startupAacObservationFailed) {
+                        null
+                    } else {
+                        NativeAribSiParser.adtsPresentation(bytes)
+                    }
             if (!completeLc && observation?.status != AacProbeStatusDto.Ready) {
-                sample.startupAacConfigurationError?.let { throw UnsupportedCodecFormat(it.message ?: "AAC構成が不正です", it) }
+                sample.startupAacConfigurationError?.let { error ->
+                    throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+                }
                 discardStartupFrame(sample)
                 val reason =
                     when (observation?.status) {
