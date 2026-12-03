@@ -492,7 +492,7 @@ pub fn probe_adts_configuration_with_observed_layout(
             && (bytes.len() < cursor + header.length
                 || bytes
                     .get(cursor + header.payload)
-                    .is_some_and(|byte| byte >> 5 == 7))
+                    .is_some_and(|byte| matches!(byte >> 5, 4 | 6 | 7)))
             && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
         {
             return AacConfigurationProbe::Disproved {
@@ -1365,6 +1365,67 @@ mod tests {
             probe_adts_configuration_with_observed_layout(&old, None, false, None, true),
             AacConfigurationProbe::Ready { .. }
         ));
+    }
+
+    #[test]
+    fn empty_dse_then_end_disproves_completed_inherited_frame() {
+        let old = [
+            0xff, 0xf1, 0x4c, 0, 0x02, 0x9f, 0xfc, 0x80, 0, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06,
+            0x0c, 0x80, 0, 0x70,
+        ];
+        let new = [
+            0xff, 0xf1, 0x54, 0, 0x03, 0x3f, 0xfc, 0xa0, 0xa8, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
+            0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+        ];
+        let mut split = old[..9].to_vec();
+        split.push(new[0]);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        split.extend_from_slice(&new[1..11]);
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+        assert!(!matches!(
+            probe_adts_configuration_with_observed_layout(&old, None, false, None, true),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+    }
+
+    #[test]
+    fn partial_dse_and_fil_extensions_disprove_only_when_end_cannot_fit() {
+        let program = [
+            0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
+            0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
+        ];
+        let mut new = program;
+        new[2] = 0x54;
+        new[8] = 0xa8;
+        let mut prefix = program[..14].to_vec();
+        prefix[13] = 25;
+        prefix.extend_from_slice(&new);
+        for (length, suffix, disproved) in [
+            (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], true),
+            (302, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], false),
+            (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xe0][..], false),
+            (64, &[0xdf][..], true),
+            (64, &[0xde][..], false),
+        ] {
+            let mut frame = prefix.clone();
+            frame[4] = (length >> 3) as u8;
+            frame[5] = (frame[5] & 0x1f) | (length << 5) as u8;
+            frame.extend_from_slice(suffix);
+            assert_eq!(
+                matches!(
+                    probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
+                    AacConfigurationProbe::Disproved { .. }
+                ),
+                disproved,
+                "length={length} suffix={suffix:?}"
+            );
+        }
     }
 
     #[test]

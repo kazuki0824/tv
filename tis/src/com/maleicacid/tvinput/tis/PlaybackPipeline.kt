@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AacConfigurationProbeException
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
@@ -3623,9 +3624,11 @@ class PlaybackPipeline(
             if (kind != AudioCodecKind.AAC_ADTS || error.cause !is IllegalArgumentException) return false
             invalidateMismatchedStartupAsc(bytes)
             val blocks = completeAdtsLcBlockCount(ByteBuffer.wrap(bytes))
-            // PMT ASCがあっても、ADTSの構文自体が矛盾するフレームだけを棄却して次を待つ。
-            return blocks > 1 ||
-                (blocks == 1 && (stream.codecFacts.audioConfigHex == null || isInheritedAdtsDisproved(bytes)))
+            // 明示ASCの不一致は構文破損と別。最初のprobeの型付き判定をそのまま用いる。
+            if (stream.codecFacts.audioConfigHex != null) {
+                return blocks == 1 && (error.cause as? AacConfigurationProbeException)?.disproved == true
+            }
+            return blocks > 0
         }
 
         private fun matchesInheritedAacConfiguration(

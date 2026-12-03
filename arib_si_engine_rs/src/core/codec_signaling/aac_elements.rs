@@ -327,7 +327,9 @@ fn ancillary_end(
         let align = bits.read(1)? != 0;
         let mut size = bits.read(8)?;
         if size == 255 {
-            if bits.offset + 8 + 255 * 8 + 3 > declared_bits {
+            let extension_end = bits.offset + 8;
+            let alignment = if align { (8 - extension_end % 8) % 8 } else { 0 };
+            if extension_end + alignment + 255 * 8 + 3 > declared_bits {
                 *structural_disproof = true;
                 return None;
             }
@@ -342,7 +344,13 @@ fn ancillary_end(
     } else {
         let mut count = bits.read(4)?;
         if count == 15 {
-            if bits.offset + 8 + 14 * 8 + 3 > declared_bits {
+            let known_bits = (bits.bytes.len() * 8 - bits.offset).min(8);
+            let mut extension = AudioConfigBits {
+                bytes: bits.bytes,
+                offset: bits.offset,
+            };
+            let minimum_extra = (extension.read(known_bits)? as usize) << (8 - known_bits);
+            if bits.offset + 8 + (14 + minimum_extra) * 8 + 3 > declared_bits {
                 *structural_disproof = true;
                 return None;
             }
@@ -613,6 +621,30 @@ mod tests {
     use crate::codec_signaling::{
         frame_presentation_dto, probe_adts_configuration, AacConfigurationProbe,
     };
+
+    #[test]
+    fn incomplete_ancillary_extensions_use_known_minimum_length() {
+        // DSEの拡張長が未着でも、整列後の255バイトとID_ENDが既に入らない。
+        for (bytes, disproved) in [([0, 0xff, 0x80], true), ([0, 0x7f, 0x80], false)] {
+            let mut bits = AudioConfigBits {
+                bytes: &bytes,
+                offset: 4,
+            };
+            let mut structural = false;
+            assert!(ancillary_end(&mut bits, 4, 2072, &mut structural).is_none());
+            assert_eq!(structural, disproved);
+        }
+        // FILの拡張長の先頭ビットだけでも、最小142バイトを確定できる。
+        for (bytes, disproved) in [([0xf8], true), ([0xf0], false)] {
+            let mut bits = AudioConfigBits {
+                bytes: &bytes,
+                offset: 0,
+            };
+            let mut structural = false;
+            assert!(ancillary_end(&mut bits, 6, 512, &mut structural).is_none());
+            assert_eq!(structural, disproved);
+        }
+    }
 
     #[test]
     fn program_config_must_precede_other_syntax_elements() {
