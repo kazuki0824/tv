@@ -267,12 +267,10 @@ internal class CodecHeaderProbe(
             // raw_data_blockに最低1byte必要。無効ヘッダの末尾は次の同期語と重なり得る。
             if (length !in (headerSize + 1)..MAX_ADTS_FRAME_BYTES) {
                 adts.reset()
-                if (resync) {
-                    if (header[5] == 0xff.toByte() && header[6].toInt() and 0xf6 == 0xf0) {
-                        adts.write(header, 5, 2)
-                    } else if (byte == 0xff) {
-                        adts.write(byte)
-                    }
+                if (resync && header[5] == 0xff.toByte() && header[6].toInt() and 0xf6 == 0xf0) {
+                    adts.write(header, 5, 2)
+                } else if (resync && byte == 0xff) {
+                    adts.write(byte)
                 }
                 return null
             }
