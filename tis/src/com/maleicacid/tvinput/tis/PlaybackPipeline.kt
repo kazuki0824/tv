@@ -2414,6 +2414,12 @@ class PlaybackPipeline(
             }
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
+            val savedError = sample.startupAacConfigurationError
+            if (savedError != null && canDiscardStartupCandidate(bytes, UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError))) {
+                discardStartupFrame(sample)
+                onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
+                return null
+            }
             val completeLc = (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes)
             val observation =
                 sample.startupAacLayout
@@ -2742,7 +2748,13 @@ class PlaybackPipeline(
                 startupHeaderInput(sample).get(frame)
                 val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
-                if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) {
+                val savedError = sample.startupAacConfigurationError
+                val knownRejected =
+                    savedError != null && canDiscardStartupCandidate(
+                        frame,
+                        UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
+                    )
+                if (knownRejected || !(this as AudioDecoderPipeline).isSingleAdtsLcBlock(frame)) {
                     pending.remove()
                     releaseMediaSample(sample)
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
@@ -3176,6 +3188,8 @@ class PlaybackPipeline(
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
 
+        fun isSingleAdtsLcBlock(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 1
+
         fun aacFormatForRestart(): MediaFormat? =
             configuredAacFormat.takeIf {
                 stream.codecFacts.audioConfigHex == null &&
@@ -3424,6 +3438,7 @@ class PlaybackPipeline(
                 }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
+                if (!hasConfiguredCodec()) sample.startupAacVerifiedFormat = format
                 if (configured != null) restartForDetectedAacFormat(format, configured)
             } catch (error: IllegalArgumentException) {
                 if (current()) {
@@ -3885,6 +3900,7 @@ class PlaybackPipeline(
             asc: ByteArray,
             observed: AacFramePresentationDto?,
         ): Boolean? {
+            val layout = observed ?: observeStartupHeader(frame)
             val candidate =
                 try {
                     CodecFormatPolicy.adtsAudioFormat(
@@ -3892,18 +3908,26 @@ class PlaybackPipeline(
                         stream.codecFacts,
                         stream.codec,
                         inferMissingPceLayout = stream.codecFacts.audioConfigHex == null,
-                        observed = observed,
+                        observed = layout,
                     )
                 } catch (_: UnsupportedCodecFormat) {
                     return true
                 } catch (error: NativeSiException) {
                     logAacPresentationFailure(error)
                     return null
-                } ?: return null
-            val layout = observed ?: observeStartupHeader(frame)
-            if (layout?.hasProgramConfig == false) {
-                return matchesInheritedAacConfiguration(frame, asc)?.not()
+                }
+            if (layout?.status == AacProbeStatusDto.Ready && !layout.hasProgramConfig && layout.configuration != null) {
+                val observedMatch =
+                    try {
+                        NativeAribSiParser.matchesObservedAacConfiguration(layout, asc)
+                    } catch (error: NativeSiException) {
+                        logAacPresentationFailure(error)
+                        null
+                    }
+                val confirmed = observedMatch.takeIf { candidate != null || it == false }
+                return (confirmed ?: matchesInheritedAacConfiguration(frame, asc))?.not()
             }
+            if (candidate == null) return null
             if (layout == null) return null
             val candidateAsc = aacAsc(candidate) ?: return true
             return try {
