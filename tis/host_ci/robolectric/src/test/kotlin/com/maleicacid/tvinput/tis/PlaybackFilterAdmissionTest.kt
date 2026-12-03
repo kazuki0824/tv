@@ -36,6 +36,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AacConfigurationProbeException
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
@@ -3120,6 +3121,8 @@ class PlaybackFilterAdmissionTest {
         verifyIndependentAdtsAfterInvalidInheritedPce(program32, program48, stereo48)
         verifyIndependentAdtsAfterOldHeaderEnd(program48, program32, stereo48)
         verifyIndependentAdtsAfterOldHeaderEnd(program32, program48, stereo32)
+        verifyIndependentAdtsAfterEmptyDse(program48, program32, stereo48)
+        verifyIndependentAdtsAfterEmptyDse(program32, program48, stereo32)
         verifyIndependentAdtsAfterInvalidLength(program48, program32, stereo48)
         verifyIndependentAdtsAfterInvalidLength(program32, program48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
@@ -3401,6 +3404,25 @@ class PlaybackFilterAdmissionTest {
                 if (cut < changed.size) fixture.feedAac(changed.copyOfRange(cut, changed.size))
                 assertContentEquals(expected, fixture.configuredAacAsc(), "oldHeader=${old[2]} cut=$cut")
             }
+        }
+    }
+
+    private fun verifyIndependentAdtsAfterEmptyDse(
+        initial: ByteArray,
+        changed: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val old = aacBytes("fff14c00029ffc8000206400019000060c800070").atAdtsFrequency((initial[2].toInt() ushr 2) and 0x0f)
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
+        assertTrue(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(9) + changed.copyOf(1)))
+        assertTrue(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(9) + changed.copyOf(11)))
+        assertFalse(NativeAribSiParser.inheritedAdtsDisproved(old))
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(initial + changed)
+            fixture.feedAac(beforeSwitch + old.copyOf(9))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            fixture.feedAac(changed)
+            assertContentEquals(expected, fixture.configuredAacAsc())
         }
     }
 
@@ -4387,9 +4409,12 @@ class PlaybackFilterAdmissionTest {
     ) {
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
         assertTrue(NativeAribSiParser.inheritedAdtsDisproved(corrupt))
-        assertFailsWith<IllegalArgumentException> {
+        assertFalse(assertFailsWith<AacConfigurationProbeException> {
             NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
-        }
+        }.disproved)
+        assertTrue(assertFailsWith<AacConfigurationProbeException> {
+            NativeAribSiParser.probeAacConfiguration(corrupt, "118004c40100200000")
+        }.disproved)
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val audio = requireNotNull(selection.audio)
@@ -4400,9 +4425,23 @@ class PlaybackFilterAdmissionTest {
             val rejected = fixture.feedAac(corrupt)
             assertEquals(1, rejected.releases)
             assertNull(fixture.configuredAacAsc())
+            assertTrue(fixture.unavailable.isEmpty())
             fixture.feedAac(program)
             assertContentEquals(asc, fixture.configuredAacAsc())
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+        val twoBlocks = aacBytes("fff14c0003bffd206400019000060c800070206400019000060c800070")
+        for (frame in listOf(program, corrupt, twoBlocks)) {
+            Fixture().use { fixture ->
+                val selection = fixture.audioSelection().copy(video = null)
+                val audio = requireNotNull(selection.audio)
+                val signaled = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "128005440100200000")))
+                val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+                assertTrue(fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), signaled).startedAudio)
+                fixture.feedAac(frame)
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, fixture.unavailable.single().reason)
+                assertNull(fixture.configuredAacAsc())
+            }
         }
     }
 

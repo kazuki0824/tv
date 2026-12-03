@@ -30,6 +30,11 @@ class NativeSiException(
     val reason: NativeSiFailureReason = NativeSiFailureReason.valueOf(reasonCode)
 }
 
+class AacConfigurationProbeException(
+    message: String,
+    val disproved: Boolean,
+) : IllegalArgumentException(message)
+
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
 @Suppress("LargeClass", "TooManyFunctions")
@@ -366,7 +371,7 @@ class NativeAribSiParser : AutoCloseable {
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Invalid -> {
-                    throw IllegalArgumentException(checkNotNull(result.reason))
+                    throw AacConfigurationProbeException(checkNotNull(result.reason), result.disproved)
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Ready -> {
