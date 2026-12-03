@@ -4463,6 +4463,12 @@ class PlaybackFilterAdmissionTest {
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
         }
         val twoBlocks = aacBytes("fff14c0003bffd206400019000060c800070206400019000060c800070")
+        val unsupported =
+            assertFailsWith<AacConfigurationProbeException> {
+                NativeAribSiParser.probeAacConfiguration(twoBlocks, "118004c40100200000")
+            }
+        assertFalse(unsupported.disproved)
+        assertTrue(unsupported.unsupportedFrame)
         Fixture().use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val audio = requireNotNull(selection.audio)

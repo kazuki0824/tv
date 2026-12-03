@@ -33,6 +33,7 @@ class NativeSiException(
 class AacConfigurationProbeException(
     message: String,
     val disproved: Boolean,
+    val unsupportedFrame: Boolean,
 ) : IllegalArgumentException(message)
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
@@ -371,7 +372,7 @@ class NativeAribSiParser : AutoCloseable {
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Invalid -> {
-                    throw AacConfigurationProbeException(checkNotNull(result.reason), result.disproved)
+                    throw AacConfigurationProbeException(checkNotNull(result.reason), result.disproved, result.unsupportedFrame)
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Ready -> {

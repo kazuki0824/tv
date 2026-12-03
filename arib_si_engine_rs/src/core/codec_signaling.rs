@@ -440,6 +440,7 @@ pub enum AacConfigurationProbe {
     Pending,
     Invalid { reason: &'static str },
     Disproved { reason: &'static str },
+    UnsupportedFrame { reason: &'static str },
     Ready { configuration: AacAdtsConfiguration },
 }
 
@@ -486,12 +487,24 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
-        if complete_frame_only
+        let inspect_complete = complete_frame_only
             && supplied_asc.is_none()
             && observation.is_none()
-            && bytes.len() > cursor + header.payload
-            && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
-        {
+            && header.length > header.payload
+            && bytes.len() >= cursor + header.length;
+        let inspected = inspect_complete.then(|| {
+            aac_elements::inspect_lc_frame(&bytes[cursor..cursor + header.length], &header)
+        });
+        let structural_disproof = if let Some((_, _, disproved)) = inspected.as_ref() {
+            *disproved
+        } else {
+            complete_frame_only
+                && supplied_asc.is_none()
+                && observation.is_none()
+                && bytes.len() > cursor + header.payload
+                && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
+        };
+        if structural_disproof {
             return AacConfigurationProbe::Disproved {
                 reason: "受信済み音声要素の終端がADTS宣言長と矛盾します",
             };
@@ -531,7 +544,6 @@ pub fn probe_adts_configuration_with_observed_layout(
         } else {
             None
         };
-        let mut inspected = None;
         if header.configuration.channel_configuration == 0
             && header.starts_with_program_config(&bytes[cursor..])
         {
@@ -587,20 +599,6 @@ pub fn probe_adts_configuration_with_observed_layout(
                         reason: "PCEコメント後の補助要素または終端がADTS宣言長と矛盾します",
                     };
                 }
-                if complete_frame_only && supplied_asc.is_none() && observation.is_none() {
-                    inspected = bytes
-                        .get(cursor..cursor + header.length)
-                        .map(|frame| aac_elements::inspect_lc_frame(frame, &header));
-                    if inspected
-                        .as_ref()
-                        .is_some_and(|(_, _, disproved)| *disproved)
-                    {
-                        return AacConfigurationProbe::Disproved {
-                            reason:
-                                "PCE後の音声要素を読んだ後、補助要素または終端が宣言長と矛盾します",
-                        };
-                    }
-                }
             }
         }
         if complete_frame_only
@@ -617,14 +615,20 @@ pub fn probe_adts_configuration_with_observed_layout(
         let frequency_index = header.configuration.sampling_frequency_index as u8;
         let frequency = header.sampling_frequency;
         let configuration = header.configuration.channel_configuration as u8;
-        if header.raw_data_blocks != 0 && supplied_config.is_some() {
-            return AacConfigurationProbe::Disproved {
-                reason: "明示ASCと一致しますが複数raw data blockの起動フレームは未対応です",
+        if object_type != 2 {
+            return AacConfigurationProbe::Invalid {
+                reason: "ADTSのobject typeが未対応です",
             };
         }
-        if object_type != 2 || header.raw_data_blocks != 0 {
-            return AacConfigurationProbe::Invalid {
-                reason: "ADTSのobject typeまたはraw data block数が未対応です",
+        if header.raw_data_blocks != 0 {
+            return if supplied_config.is_some() {
+                AacConfigurationProbe::UnsupportedFrame {
+                    reason: "明示ASCと一致しますが複数raw data blockの起動フレームは未対応です",
+                }
+            } else {
+                AacConfigurationProbe::Invalid {
+                    reason: "ADTSのraw data block数が未対応です",
+                }
             };
         }
         let frame_end = cursor + header.length;
@@ -1500,12 +1504,20 @@ mod tests {
         ];
         assert!(matches!(
             probe_adts_configuration(&two_blocks, Some(&asc), false),
-            AacConfigurationProbe::Disproved { .. }
+            AacConfigurationProbe::UnsupportedFrame { .. }
         ));
         assert!(matches!(
             probe_adts_configuration(&two_blocks, Some(&different_rate), false),
             AacConfigurationProbe::Invalid { .. }
         ));
+        for profile in [0x0c, 0x8c] {
+            let mut non_lc = two_blocks;
+            non_lc[2] = profile;
+            assert!(matches!(
+                probe_adts_configuration(&non_lc, Some(&asc), false),
+                AacConfigurationProbe::Invalid { .. }
+            ));
+        }
     }
 
     #[test]
