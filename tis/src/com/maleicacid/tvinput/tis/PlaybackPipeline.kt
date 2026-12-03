@@ -3463,7 +3463,7 @@ class PlaybackPipeline(
             }
             val mapped = mapAacSample(sample) ?: return true
             // 構成用の単一ブロックを既存の起動期限内で待つ。
-            if (!hasConfiguredCodec() && completeAdtsLcBlockCount(mapped) > 1) {
+            if (!hasConfiguredCodec() && stream.codecFacts.audioConfigHex == null && completeAdtsLcBlockCount(mapped) > 1) {
                 invalidateMismatchedStartupAsc(copyAacSample(mapped))
                 return false
             }
