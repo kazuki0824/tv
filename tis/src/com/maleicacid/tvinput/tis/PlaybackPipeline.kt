@@ -3395,10 +3395,9 @@ class PlaybackPipeline(
 
         private fun startupFormatFromAdts(
             bytes: ByteArray,
-            saved: AacFramePresentationDto?,
+            observed: AacFramePresentationDto?,
         ): MediaFormat? {
             val inherited = startupAacFormat
-            val observed = saved
             val detected =
                 CodecFormatPolicy.adtsAudioFormat(
                     bytes,
