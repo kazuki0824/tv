@@ -2960,16 +2960,7 @@ class PlaybackPipeline(
                 val value = NativeAribSiParser.adtsPresentation(bytes)
                 if (current()) {
                     if (!hasConfiguredCodec()) sample.startupAacLayout = value
-                    if (value.status == AacProbeStatusDto.Ready) {
-                        val previous = verifiedAacInputFormat
-                        val accepted = updateAacPresentation(bytes, value, current)
-                        if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
-                            sample.startupAacVerifiedFormat = verifiedAacInputFormat
-                        }
-                        accepted
-                    } else {
-                        true
-                    }
+                    if (value.status == AacProbeStatusDto.Ready) observeReadyAac(sample, bytes, value, current) else true
                 } else {
                     true
                 }
@@ -2982,6 +2973,20 @@ class PlaybackPipeline(
                     true
                 }
             }
+        }
+
+        private fun observeReadyAac(
+            sample: MediaSample,
+            bytes: ByteArray,
+            value: AacFramePresentationDto,
+            current: () -> Boolean,
+        ): Boolean {
+            val previous = verifiedAacInputFormat
+            val accepted = updateAacPresentation(bytes, value, current)
+            if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
+                sample.startupAacVerifiedFormat = verifiedAacInputFormat
+            }
+            return accepted
         }
 
         private fun completeAdtsLcBlockCount(frame: ByteBuffer): Int {
@@ -3411,12 +3416,7 @@ class PlaybackPipeline(
                     )
                 } catch (error: NativeSiException) {
                     logAacPresentationFailure(error)
-                    (sample?.startupAacVerifiedFormat ?: verifiedAacInputFormat)
-                        ?.takeIf { verified ->
-                            inherited == null && stream.codecFacts.audioConfigHex == null &&
-                                (sample?.startupAacVerifiedFormat === verified ||
-                                    aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true)
-                        }
+                    verifiedStartupAacFormat(sample, bytes, inherited)
                 }
             if (detected != null || inherited == null) {
                 startupAacFormat = null
@@ -3438,6 +3438,19 @@ class PlaybackPipeline(
                 }
             }
         }
+
+        private fun verifiedStartupAacFormat(
+            sample: MediaSample?,
+            bytes: ByteArray,
+            inherited: MediaFormat?,
+        ): MediaFormat? =
+            if (inherited != null || stream.codecFacts.audioConfigHex != null) {
+                null
+            } else {
+                sample?.startupAacVerifiedFormat ?: verifiedAacInputFormat?.takeIf { verified ->
+                    aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true
+                }
+            }
 
         private fun observeStartupHeader(bytes: ByteArray): AacFramePresentationDto? =
             try {
@@ -3500,31 +3513,7 @@ class PlaybackPipeline(
             selected: Boolean,
         ): Boolean {
             val observed = saved ?: observeStartupHeader(frame)
-            if (!selected) {
-                val candidate =
-                    try {
-                        CodecFormatPolicy.adtsAudioFormat(
-                            frame,
-                            stream.codecFacts,
-                            stream.codec,
-                            inferMissingPceLayout = stream.codecFacts.audioConfigHex == null,
-                            observed = observed,
-                        )
-                    } catch (_: UnsupportedCodecFormat) {
-                        return true
-                    } catch (error: NativeSiException) {
-                        logAacPresentationFailure(error)
-                        null
-                    }
-                if (candidate != null) {
-                    val candidateAsc = aacAsc(candidate) ?: return true
-                    try {
-                        return !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)
-                    } catch (error: NativeSiException) {
-                        logAacPresentationFailure(error)
-                    }
-                }
-            }
+            if (!selected) typedStartupAacMismatch(frame, asc, observed)?.let { return it }
             if (observed == null) {
                 // 構成を決めた帯域内PCEは照合対象のASCそのものなのでそのまま使う。
                 return !(selected && inspectStartupAacTail) &&
@@ -3540,6 +3529,36 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
+            }
+        }
+
+        @Suppress("ReturnCount")
+        private fun typedStartupAacMismatch(
+            frame: ByteArray,
+            asc: ByteArray,
+            observed: AacFramePresentationDto?,
+        ): Boolean? {
+            val candidate =
+                try {
+                    CodecFormatPolicy.adtsAudioFormat(
+                        frame,
+                        stream.codecFacts,
+                        stream.codec,
+                        inferMissingPceLayout = stream.codecFacts.audioConfigHex == null,
+                        observed = observed,
+                    )
+                } catch (_: UnsupportedCodecFormat) {
+                    return true
+                } catch (error: NativeSiException) {
+                    logAacPresentationFailure(error)
+                    return null
+                } ?: return null
+            val candidateAsc = aacAsc(candidate) ?: return true
+            return try {
+                !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                null
             }
         }
 
