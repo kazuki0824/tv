@@ -2740,7 +2740,13 @@ class PlaybackPipeline(
                 startupHeaderInput(sample).get(frame)
                 val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
-                if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) continue
+                if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) {
+                    pending.remove()
+                    releaseMediaSample(sample)
+                    dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+                    onSampleRejected("STARTUP_AAC_UNSUPPORTED_EVENT size=${sample.size}")
+                    continue
+                }
                 if (mismatch(frame, observed, sample === startupAacSelectedSample)) {
                     pending.remove()
                     releaseMediaSample(sample)
@@ -3740,7 +3746,7 @@ class PlaybackPipeline(
                     logAacPresentationFailure(error)
                     verifiedAacInputFormat
                         ?.takeIf { verified ->
-                            inherited == null &&
+                            inherited == null && stream.codecFacts.audioConfigHex == null &&
                                 aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true
                         }
                 }
@@ -3834,7 +3840,9 @@ class PlaybackPipeline(
             return try {
                 val configuration = observed.configuration ?: return false
                 if (observed.status != AacProbeStatusDto.Ready || configuration.profile != ADTS_LC_PROFILE) return false
-                if (observed.hasProgramConfig) return false
+                if (observed.hasProgramConfig) {
+                    return !selected && matchesInheritedAacConfiguration(frame, asc) == false
+                }
                 if (NativeAribSiParser.observedAacConfigurationMismatch(observed, asc)) return true
                 configuration.mpegId == 0 && configuration.channelConfiguration == 0 &&
                     matchesInheritedAacConfiguration(frame, asc) == false
