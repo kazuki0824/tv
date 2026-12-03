@@ -2774,12 +2774,11 @@ class PlaybackFilterAdmissionTest {
         val changed = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
         // PCEのcomment内のADTS同期語は新しいAUではない。HALの元イベント全域を優先する。
         val frame =
-            (program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
-                program.copyOfRange(14, program.size)).apply {
-                this[3] = ((this[3].toInt() and 0xfc) or (size ushr 11)).toByte()
-                this[4] = (size ushr 3).toByte()
-                this[5] = ((this[5].toInt() and 0x1f) or (size shl 5)).toByte()
-            }
+            program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
+                program.copyOfRange(14, program.size)
+        frame[3] = ((frame[3].toInt() and 0xfc) or (frame.size ushr 11)).toByte()
+        frame[4] = (frame.size ushr 3).toByte()
+        frame[5] = ((frame[5].toInt() and 0x1f) or (frame.size shl 5)).toByte()
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -2791,7 +2790,7 @@ class PlaybackFilterAdmissionTest {
             val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
             deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
             fixture.drain()
-            val initialAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(program, null)).audioSpecificConfig
+            val initialAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(frame, null)).audioSpecificConfig
             assertContentEquals(initialAsc, fixture.configuredAacAsc())
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
