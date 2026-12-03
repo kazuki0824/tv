@@ -1014,7 +1014,11 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
     fn core(bytes: &[u8]) -> Option<(AudioSpecificConfigHeader, Option<ProgramConfig<'_>>)> {
         let mut bits = AudioConfigBits { bytes, offset: 0 };
         let header = read_asc_header(&mut bits)?;
-        if header.core_audio_object_type.unwrap_or(header.audio_object_type) != 2 {
+        if header
+            .core_audio_object_type
+            .unwrap_or(header.audio_object_type)
+            != 2
+        {
             return None;
         }
         let program = (header.channel_configuration == 0)
@@ -1024,7 +1028,9 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
     }
     let (a, a_program) = core(first)?;
     let (b, b_program) = core(second)?;
-    if a.sampling_frequency != b.sampling_frequency || a.channel_configuration != b.channel_configuration {
+    if a.sampling_frequency != b.sampling_frequency
+        || a.channel_configuration != b.channel_configuration
+    {
         return Some(false);
     }
     if a.channel_configuration != 0 {
