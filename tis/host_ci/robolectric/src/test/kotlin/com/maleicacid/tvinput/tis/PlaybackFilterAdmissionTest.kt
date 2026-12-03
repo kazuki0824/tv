@@ -2771,61 +2771,65 @@ class PlaybackFilterAdmissionTest {
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
 
-        fun protectedAdts(source: ByteArray): ByteArray {
-            val result = aacBytes("fff84c000280043910") + source.copyOfRange(7, source.size)
-            result[2] = source[2]
-            result[3] = ((source[3].toInt() and 0xfc) or (result.size ushr 11)).toByte()
-            result[4] = (result.size ushr 3).toByte()
-            result[5] = ((result[5].toInt() and 0x1f) or (result.size shl 5)).toByte()
-            return result
-        }
-
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
-        val changed = protectedAdts(aacBytes("fff15400033ffca0a88020040000206400019000060c800070"))
-        // PCEのcomment内のADTS同期語は新しいAUではない。HALの元イベント全域を優先する。
-        val frame =
-            protectedAdts(
-                program.copyOfRange(0, 13) + byteArrayOf(changed.size.toByte()) + changed +
-                    program.copyOfRange(14, program.size),
-            )
-        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
-            val selection = fixture.audioSelection().copy(video = null)
-            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
-            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
-            assertTrue(started.startedAudio)
-            val event = mediaEvent(frame.size.toLong(), offset = 2)
-            val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
-            Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + frame
-            val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
-            deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
-            fixture.drain()
-            val initialAsc = assertNotNull(NativeAribSiParser.probeAacConfiguration(frame, null)).audioSpecificConfig
-            assertContentEquals(initialAsc, fixture.configuredAacAsc())
-            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
-            val native = Shadow.extract<NativeCodec>(codec)
-            val queued = CountDownLatch(1)
-            native.onInputQueue = { queued.countDown() }
-            postCodecCallback(codec, 1, 0, null)
-            assertTrue(queued.await(5, TimeUnit.SECONDS))
-            assertEquals(2, native.lastInputOffset)
-            assertEquals(frame.size, native.lastInputSize)
-            assertEquals(0, first.releases)
-            returnCodecInputAndAwaitEventRelease(codec, event)
-            assertEquals(1, first.releases)
-            assertEquals(1, fixture.feedAac(changed).releases)
-            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
-            val next = fixture.feedAac(changed, offset = 2)
-            val replacement = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            val nextCodec = ReflectionHelpers.getField<MediaCodec>(replacement, "codec")
-            val nextNative = Shadow.extract<NativeCodec>(nextCodec)
-            val nextQueued = CountDownLatch(1)
-            nextNative.onInputQueue = { nextQueued.countDown() }
-            postCodecCallback(nextCodec, 1, 0, null)
-            assertTrue(nextQueued.await(5, TimeUnit.SECONDS))
-            assertEquals(2, nextNative.lastInputOffset)
-            assertEquals(changed.size, nextNative.lastInputSize)
-            assertEquals(0, next.releases)
+        val changedInComment = aacBytes("fff15400033ffca0a88020040000206400019000060c800070")
+        // PCEのcomment内の同期語を独立AUと扱わず、製品HALの保護付きAUも全域を渡す。
+        val commented =
+            program.copyOfRange(0, 13) + byteArrayOf(changedInComment.size.toByte()) + changedInComment +
+                program.copyOfRange(14, program.size)
+        commented[3] = ((commented[3].toInt() and 0xfc) or (commented.size ushr 11)).toByte()
+        commented[4] = (commented.size ushr 3).toByte()
+        commented[5] = ((commented[5].toInt() and 0x1f) or (commented.size shl 5)).toByte()
+        val oldProductAu = aacBytes("fff84c000220045e5700c8000016400038")
+        val newProductAu = aacBytes("fff84c8002000433b42064000190000e")
+        for ((frame, changed) in listOf(commented to changedInComment, oldProductAu to newProductAu)) {
+            Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+                val selection = fixture.audioSelection().copy(video = null)
+                val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+                val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+                assertTrue(started.startedAudio)
+                val event = mediaEvent(frame.size.toLong(), offset = 2)
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + frame
+                val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
+                deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
+                fixture.drain()
+                val initialAsc =
+                    assertNotNull(
+                        NativeAribSiParser.probeAacConfiguration(
+                            frame,
+                            null,
+                            inferMissingPceLayout = true,
+                            observed = NativeAribSiParser.adtsPresentation(frame),
+                        ),
+                    ).audioSpecificConfig
+                assertContentEquals(initialAsc, fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(1)
+                native.onInputQueue = { queued.countDown() }
+                postCodecCallback(codec, 1, 0, null)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertEquals(2, native.lastInputOffset)
+                assertEquals(frame.size, native.lastInputSize)
+                assertEquals(0, first.releases)
+                returnCodecInputAndAwaitEventRelease(codec, event)
+                assertEquals(1, first.releases)
+                assertEquals(1, fixture.feedAac(changed).releases)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+                val next = fixture.feedAac(changed, offset = 2)
+                val replacement = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val nextCodec = ReflectionHelpers.getField<MediaCodec>(replacement, "codec")
+                val nextNative = Shadow.extract<NativeCodec>(nextCodec)
+                val nextQueued = CountDownLatch(1)
+                nextNative.onInputQueue = { nextQueued.countDown() }
+                postCodecCallback(nextCodec, 1, 0, null)
+                assertTrue(nextQueued.await(5, TimeUnit.SECONDS))
+                assertEquals(2, nextNative.lastInputOffset)
+                assertEquals(changed.size, nextNative.lastInputSize)
+                assertEquals(0, next.releases)
+            }
         }
     }
 
