@@ -2745,9 +2745,8 @@ class PlaybackPipeline(
 
         protected open val inspectStartupAacTail: Boolean get() = false
 
-        protected fun reconcileStartupAacFrames(
-            mismatch: (ByteArray, AacFramePresentationDto?, Boolean, MediaFormat?) -> Boolean,
-        ) {
+        @Suppress("MaxLineLength")
+        protected fun reconcileStartupAacFrames(mismatch: (ByteArray, AacFramePresentationDto?, Boolean, MediaFormat?) -> Boolean) {
             val pending = pendingSamples.iterator()
             while (pending.hasNext()) {
                 val sample = pending.next()
