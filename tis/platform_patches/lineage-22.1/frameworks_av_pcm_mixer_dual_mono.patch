@@ -14,6 +14,17 @@ index e3b79b2..a7fdbdf 100644
          front = cblk->u.mStreaming.mFront;
 +        buffer->mFlushGeneration = mFlush;
      } else {
+diff --git a/media/libaudioprocessing/include/media/BufferProviders.h b/media/libaudioprocessing/include/media/BufferProviders.h
+--- a/media/libaudioprocessing/include/media/BufferProviders.h
++++ b/media/libaudioprocessing/include/media/BufferProviders.h
+@@ -94,5 +94,7 @@ private:
+     AudioBufferProvider::Buffer mBuffer;
+     const size_t         mLocalBufferFrameCount;
+     void                *mLocalBufferData;
+     size_t               mConsumed;
++public:
++    bool hasLocalBuffer() const { return mLocalBufferData != nullptr; }
+ };
 diff --git a/services/audioflinger/IAfTrack.h b/services/audioflinger/IAfTrack.h
 index ee834d6..54794b1 100644
 --- a/services/audioflinger/IAfTrack.h
@@ -126,13 +137,17 @@ index a692773..9b41923 100644
 +};
 +
  using ::android::aidl_utils::binderStatusFromStatusT;
-@@ -861,2 +909,9 @@ Track::Track(
+@@ -861,2 +909,13 @@ Track::Track(
  
 +    // 内部Trackには既存のBufferProviderを使い、PatchTrackのpeerへの返却を保つ。
 +    if (isExternalTrack() && !isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
 +            && channelMask == AUDIO_CHANNEL_OUT_STEREO
 +            && (format == AUDIO_FORMAT_PCM_16_BIT || format == AUDIO_FORMAT_PCM_FLOAT)) {
-+        mDualMonoBufferProvider = std::make_unique<DualMonoBufferProvider>(format);
++        auto provider = std::make_unique<DualMonoBufferProvider>(format);
++        // CopyBufferProviderの内部確保に失敗したTrackは元のPCM providerを使う。
++        if (provider->hasLocalBuffer()) {
++            mDualMonoBufferProvider = std::move(provider);
++        }
 +    }
 +
      populateUsageAndContentTypeFromStreamType();

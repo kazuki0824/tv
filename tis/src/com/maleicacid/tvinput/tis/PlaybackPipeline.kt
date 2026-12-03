@@ -315,49 +315,13 @@ class PlaybackPipeline(
         val presentationTimeUs: Long,
         val isAudio: Boolean,
     ) {
-        // owner上の保留入力とCodecに渡した各範囲が、元イベントのFramework参照を共有する。
-        private var references = 1
-        private var original: MediaSample? = null
         var startupAacOffset: Long = 0
-        var startupAacRanges: ArrayDeque<IntRange>? = null
         var startupAacLayout: AacFramePresentationDto? = null
-
-        fun validAacRanges(): List<IntRange> = startupAacRanges ?: listOf(offset until offset + size)
-
-        fun takeAacRange(
-            range: IntRange,
-            hasRemaining: Boolean,
-        ): MediaSample {
-            if (hasRemaining) references++
-            return copy(offset = range.first, size = range.last - range.first + 1).also { it.original = this }
-        }
-
-        fun releaseReference(): Boolean {
-            val sample = original ?: this
-            check(sample.references > 0)
-            return --sample.references == 0
-        }
-
-        fun retainAacOutside(
-            start: Long,
-            end: Long,
-        ): Boolean {
-            val from = offset + (maxOf(start, startupAacOffset) - startupAacOffset).toInt()
-            val to = offset + (minOf(end, startupAacOffset + size) - startupAacOffset).toInt()
-            val kept = ArrayDeque<IntRange>()
-            for (range in validAacRanges()) {
-                if (range.first < from) kept.addLast(range.first..minOf(range.last, from - 1))
-                if (range.last >= to) kept.addLast(maxOf(range.first, to)..range.last)
-            }
-            startupAacRanges = kept
-            return kept.isNotEmpty()
-        }
     }
 
     // 不一致を確定しても、新しいASCを決められるとは限らない。
     private data class AacStartup(
         val format: MediaFormat?,
-        val adtsPrefix: CodecHeaderProbe? = null,
     )
 
     private data class AvailabilityArm(
@@ -1263,7 +1227,7 @@ class PlaybackPipeline(
                                             }
                                         }
                                         if (packedAacContinuation && inputIsCurrent()) {
-                                            targetAudioDecoder?.finishPackedAacContinuation(completeFrameSeen = true)
+                                            targetAudioDecoder?.finishPackedAacContinuation()
                                         }
                                     } finally {
                                         // 途中失敗でも未処理分を回収する。処理済み・decoder所有分には触れない。
@@ -2108,7 +2072,6 @@ class PlaybackPipeline(
     }
 
     private fun releaseMediaSample(sample: MediaSample) {
-        if (!sample.releaseReference()) return
         // eventとLinearBlockのFramework/native参照は別々に存在するため、両方を明示返却する。
         SectionFilterPolicy.completeCleanup(
             { releaseMediaEvent(sample.event) },
@@ -2235,10 +2198,6 @@ class PlaybackPipeline(
         private val pendingSamples = java.util.ArrayDeque<MediaSample>()
         private var startupAacInputEnd = 0L
         private var startupAacProbeEnd = 0L
-        private var startupAacFramingStarted = false
-
-        // 末尾ADTSが未完成なら、この位置より前の保留範囲だけを投入できる。
-        private var startupAacReadyEnd: Long? = null
         private val availableInputIndexes = java.util.ArrayDeque<Int>()
 
         // Codec callbackがowner実行中に到着しても既存の入力index返却を先に消費する。
@@ -2424,7 +2383,7 @@ class PlaybackPipeline(
                     return
                 }
                 codec = createBlockModelDecoder(format)
-            } else if (hasStartupAacTail()) {
+            } else if (inspectStartupAacTail) {
                 scanStartupAacTail(sample)
             }
             drainPendingInput()
@@ -2445,86 +2404,58 @@ class PlaybackPipeline(
         }
 
         private fun probeHeader(sample: MediaSample): MediaFormat? {
-            if (configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS) locateStartupAacSample(sample)
-            val audio = this as? AudioDecoderPipeline
-            return if (audio?.hasInheritedAdtsPrefix() == true) {
-                probeStartupAdtsBoundary(sample, audio)
-            } else {
-                scanStartupHeader(sample)
+            if (configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS) {
+                locateStartupAacSample(sample)
+                return scanStartupAac(sample)
             }
+            return scanStartupHeader(sample)
         }
 
-        @Suppress("ReturnCount")
-        private fun probeStartupAdtsBoundary(
-            sample: MediaSample,
-            audio: AudioDecoderPipeline,
-        ): MediaFormat? {
-            val input = startupHeaderInput(sample, skipThrough = 0L)
-            val carried = audio.readInheritedAdtsPrefix(input)
-            val carriedEnd = sample.startupAacOffset + input.position()
-            // 元のフレームを確定する前に、その内部の同期語を独立ADTSとして採用しない。
-            if (audio.hasInheritedAdtsPrefix()) {
-                if (!audio.isInheritedAdtsPrefixDisproved()) return null
-                audio.clearInheritedAdtsPrefix()
-                configurationProbe.reset()
-                return pendingSamples.toList().firstNotNullOfOrNull { scanStartupHeader(it) }
-            }
-            val confirmedContinuation =
-                carried != null && audio.isCompleteAdtsLcFrame(carried) && !audio.isInheritedAdtsDisproved(carried)
-            // 後続の探索前に、完成したフレームによる旧ASCの失効を反映する。
-            if (confirmedContinuation) audio.applyInheritedAdtsConfiguration(checkNotNull(carried))
-            audio.clearInheritedAdtsPrefix()
-            val skipThrough = if (confirmedContinuation) carriedEnd else 0L
-            if (skipThrough > 0L) discardStartupFrame(0, skipThrough)
-            // 判定した境界から既存の構成・投入経路に戻す。保留列と予算は共用する。
-            configurationProbe.reset()
-            return pendingSamples.toList().firstNotNullOfOrNull { scanStartupHeader(it, skipThrough) }
-        }
-
-        private fun startupHeaderInput(
-            sample: MediaSample,
-            skipThrough: Long,
-        ): ByteBuffer {
+        private fun startupHeaderInput(sample: MediaSample): ByteBuffer {
             val mapped = sample.block.map().duplicate()
-            val skip = (skipThrough - sample.startupAacOffset).coerceIn(0L, sample.size.toLong()).toInt()
-            mapped.position(sample.offset + skip)
+            mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
             return mapped.slice()
         }
 
-        private fun scanStartupHeader(
-            sample: MediaSample,
-            skipThrough: Long = 0L,
-        ): MediaFormat? {
-            val input = startupHeaderInput(sample, skipThrough)
-            val origin = maxOf(sample.startupAacOffset, skipThrough)
-            val aac = configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS
+        private fun scanStartupAac(sample: MediaSample): MediaFormat? {
+            val bytes = ByteArray(sample.size)
+            startupHeaderInput(sample).get(bytes)
+            if (!(this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes)) {
+                discardStartupFrame(sample.startupAacOffset, sample.startupAacOffset + sample.size)
+                onSampleRejected("STARTUP_AAC_INCOMPLETE_EVENT size=${sample.size}")
+                return null
+            }
+            val end = sample.startupAacOffset + sample.size
+            return try {
+                formatFromBufferedHeader(bytes, assembled = false, sample.startupAacLayout).also { format ->
+                    if (format != null) startupAacProbeEnd = end
+                }
+            } catch (error: UnsupportedCodecFormat) {
+                if (!canDiscardStartupCandidate(bytes, error)) throw error
+                discardStartupFrame(sample.startupAacOffset, end)
+                onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
+                null
+            }
+        }
+
+        private fun scanStartupHeader(sample: MediaSample): MediaFormat? {
+            val input = startupHeaderInput(sample)
             var format: MediaFormat? = null
             configurationProbe.find(input) { candidate ->
                 val assembled = candidate.size != sample.size || input.hasRemaining()
-                val end = origin + input.position()
-                if (inspectStartupAacTail && !startupAacFramingStarted) {
-                    // 再生成後は途中から届いた旧フレームの残りを入力に含めない。
-                    val start = end - candidate.size
-                    if (start > 0L) discardStartupFrame(0, start)
-                    startupAacFramingStarted = true
-                }
                 format =
                     try {
-                        formatFromBufferedHeader(candidate, assembled)
+                        formatFromBufferedHeader(candidate, assembled, null)
                     } catch (error: UnsupportedCodecFormat) {
                         if (!canDiscardStartupCandidate(candidate, error)) throw error
-                        discardStartupFrame(end - candidate.size, end)
                         onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${candidate.size}")
                         null
                     }
-                if (aac && format != null) startupAacProbeEnd = end
                 format != null
             }
             return format
         }
-
-        protected fun hasStartupAacTail(): Boolean = startupAacReadyEnd != null
 
         private fun locateStartupAacSample(sample: MediaSample) {
             sample.startupAacOffset = startupAacInputEnd
@@ -2533,23 +2464,11 @@ class PlaybackPipeline(
 
         private fun scanStartupAacTail(sample: MediaSample) {
             locateStartupAacSample(sample)
-            val mapped = sample.block.map().duplicate()
-            mapped.position(sample.offset)
-            mapped.limit(sample.offset + sample.size)
-            var transitionStart: Long? = null
-            configurationProbe.find(mapped) { frame ->
-                if (acceptStartupAacChange(frame) && transitionStart == null) {
-                    transitionStart = sample.startupAacOffset + mapped.position() - sample.offset - frame.size
-                }
-                false
+            val bytes = ByteArray(sample.size)
+            startupHeaderInput(sample).get(bytes)
+            if ((this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes) && acceptStartupAacChange(bytes)) {
+                discardStartupFrame(sample.startupAacOffset, startupAacInputEnd)
             }
-            trimStartupAacTail(transitionStart)
-        }
-
-        private fun trimStartupAacTail(transitionStart: Long?) {
-            val partial = configurationProbe.partialAdtsBytes
-            startupAacReadyEnd = (startupAacInputEnd - partial).takeIf { transitionStart == null && partial != 0 }
-            transitionStart?.let { discardStartupFrame(it, startupAacInputEnd) }
         }
 
         private fun discardStartupFrame(
@@ -2561,7 +2480,7 @@ class PlaybackPipeline(
                 val sample = pending.next()
                 val sampleStart = sample.startupAacOffset
                 if (sampleStart + sample.size <= start) break
-                if (sampleStart < end && !sample.retainAacOutside(start, end)) {
+                if (sampleStart < end) {
                     pending.remove()
                     releaseMediaSample(sample)
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
@@ -2700,7 +2619,7 @@ class PlaybackPipeline(
             val decoder = codec
             if (decoder == null || inputStopping.get() || inputSubmission != null) return
             while (pendingSamples.isNotEmpty() && availableInputIndexes.isNotEmpty()) {
-                val sample = takePendingInput() ?: break
+                val sample = pendingSamples.removeFirst()
                 val inputIndex = availableInputIndexes.removeFirst()
                 val submission = InputSubmission(decoder, inputIndex, sample)
                 inputSubmission = submission
@@ -2721,26 +2640,6 @@ class PlaybackPipeline(
                 consumeInputSubmission(stopping = false)
             }
             if (pendingSamples.isEmpty()) onPendingInputDrained()
-        }
-
-        private fun takePendingInput(): MediaSample? {
-            val sample = pendingSamples.first
-            val readyBytes =
-                startupAacReadyEnd?.let { (it - sample.startupAacOffset).coerceIn(0L, sample.size.toLong()).toInt() }
-                    ?: sample.size
-            val ranges = sample.startupAacRanges
-            if (ranges == null && readyBytes == sample.size) return pendingSamples.removeFirst()
-            val range = ranges?.first() ?: (sample.offset until sample.offset + sample.size)
-            val end = minOf(range.last + 1, sample.offset + readyBytes)
-            return if (end <= range.first) {
-                null
-            } else {
-                val remaining = ranges ?: ArrayDeque<IntRange>().also { sample.startupAacRanges = it }
-                ranges?.removeFirst()
-                if (end <= range.last) remaining.addFirst(end..range.last)
-                if (remaining.isEmpty()) pendingSamples.removeFirst()
-                sample.takeAacRange(range.first until end, hasRemaining = remaining.isNotEmpty())
-            }
         }
 
         // Future完了まではworkerだけがsubmissionの結果を書き、decoder状態はownerに残す。
@@ -2843,6 +2742,7 @@ class PlaybackPipeline(
         protected abstract fun formatFromBufferedHeader(
             bytes: ByteArray,
             assembled: Boolean,
+            observed: AacFramePresentationDto?,
         ): MediaFormat?
 
         protected open fun canDiscardStartupCandidate(
@@ -2863,34 +2763,17 @@ class PlaybackPipeline(
         protected open fun acceptStartupAacChange(frame: ByteArray): Boolean = false
 
         protected fun reconcileStartupAacFrames(mismatch: (ByteArray, AacFramePresentationDto?, Boolean) -> Boolean) {
-            // 棄却済みの穴を跨がず、構成決定までの候補と同じ入力に続く構成変更を照合する。
-            configurationProbe.reset()
-            var previousEnd = 0L
             val mismatches = mutableListOf<LongRange>()
             var transitionStart: Long? = null
             for (sample in pendingSamples) {
-                val mapped = sample.block.map().duplicate()
-                val origin = sample.startupAacOffset - sample.offset
-                for (range in sample.validAacRanges()) {
-                    val start = origin + range.first
-                    if (start != previousEnd) configurationProbe.reset()
-                    previousEnd = origin + range.last + 1
-                    mapped.limit((previousEnd - origin).toInt())
-                    mapped.position(range.first)
-                    configurationProbe.find(mapped) { frame ->
-                        val end = origin + mapped.position()
-                        if (end > startupAacProbeEnd) {
-                            if (acceptStartupAacChange(frame) && transitionStart == null) {
-                                transitionStart = end - frame.size
-                            }
-                        } else {
-                            val wholeEvent = frame.size == sample.size && end == sample.startupAacOffset + sample.size
-                            val observed = sample.startupAacLayout.takeIf { wholeEvent }
-                            if (mismatch(frame, observed, end == startupAacProbeEnd)) {
-                                mismatches.add(end - frame.size until end)
-                            }
-                        }
-                        false
+                val frame = ByteArray(sample.size)
+                startupHeaderInput(sample).get(frame)
+                val end = sample.startupAacOffset + sample.size
+                if ((this as AudioDecoderPipeline).isCompleteAdtsLcFrame(frame)) {
+                    if (end > startupAacProbeEnd) {
+                        if (acceptStartupAacChange(frame) && transitionStart == null) transitionStart = sample.startupAacOffset
+                    } else if (mismatch(frame, sample.startupAacLayout, end == startupAacProbeEnd)) {
+                        mismatches.add(sample.startupAacOffset until end)
                     }
                 }
                 sample.startupAacLayout = null
@@ -2899,7 +2782,7 @@ class PlaybackPipeline(
                 discardStartupFrame(range.first, range.last + 1)
                 onSampleRejected("STARTUP_AAC_CONFIGURATION_MISMATCH size=${range.last - range.first + 1}")
             }
-            if (inspectStartupAacTail) trimStartupAacTail(transitionStart) else configurationProbe.reset()
+            transitionStart?.let { discardStartupFrame(it, startupAacInputEnd) }
         }
 
         protected open fun onOutputFormatChanged(format: MediaFormat) = Unit
@@ -2958,12 +2841,10 @@ class PlaybackPipeline(
 
         fun discardPendingInput() {
             clearPending()
-            if (codec == null || hasStartupAacTail()) {
+            if (codec == null || inspectStartupAacTail) {
                 configurationProbe.reset()
                 startupAacInputEnd = 0
                 startupAacProbeEnd = 0
-                startupAacFramingStarted = false
-                startupAacReadyEnd = null
             }
             backpressureStartedAtMs = null
             // input index、codec、初回出力状態、時刻基準は同じ再生世代に保持する。
@@ -3160,6 +3041,7 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
             assembled: Boolean,
+            observed: AacFramePresentationDto?,
         ): MediaFormat? =
             when (kind) {
                 VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
@@ -3306,7 +3188,6 @@ class PlaybackPipeline(
         private var aacInputCurrent: (() -> Boolean)? = null
         private var independentStereo = false
         private var startupAacFormat: MediaFormat? = null
-        private var inheritedAdtsPrefix: CodecHeaderProbe? = null
         private var packedAacChange: AacStartup? = null
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
@@ -3319,42 +3200,9 @@ class PlaybackPipeline(
 
         fun setStartupAac(startup: AacStartup?) {
             startupAacFormat = startup?.format
-            inheritedAdtsPrefix = startup?.adtsPrefix
-        }
-
-        fun hasInheritedAdtsPrefix(): Boolean = inheritedAdtsPrefix != null
-
-        fun readInheritedAdtsPrefix(input: ByteBuffer): ByteArray? {
-            val probe = inheritedAdtsPrefix ?: return null
-            val frame = probe.finishAdtsPrefix(input)
-            if (probe.partialAdtsBytes == 0) clearInheritedAdtsPrefix()
-            return frame
-        }
-
-        fun clearInheritedAdtsPrefix() {
-            inheritedAdtsPrefix = null
         }
 
         fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
-
-        fun isInheritedAdtsPrefixDisproved(): Boolean {
-            val prefix = inheritedAdtsPrefix?.adtsPrefixSnapshot() ?: return false
-            return isInheritedAdtsDisproved(prefix)
-        }
-
-        fun isInheritedAdtsDisproved(frame: ByteArray): Boolean =
-            try {
-                NativeAribSiParser.inheritedAdtsDisproved(frame)
-            } catch (error: NativeSiException) {
-                logAacPresentationFailure(error)
-                false
-            }
-
-        fun applyInheritedAdtsConfiguration(frame: ByteArray) {
-            if (!isCompleteAdtsLcFrame(frame)) return
-            val change = packedAacConfigurationChange(frame, startupAacFormat?.let(::aacAsc))
-            if (change != null) startupAacFormat = change.format
-        }
 
         fun aacFormatForRestart(): MediaFormat? =
             configuredAacFormat.takeIf {
@@ -3391,16 +3239,12 @@ class PlaybackPipeline(
                 (this.stream.codecFacts.audioConfigHex != null || configuredAacMatchesInput)
             this.stream = stream
             if (!inspectStartupAacTail) {
-                inheritedAdtsPrefix = null
-                if (packedAacChange != null) configurationProbe.reset()
                 packedAacChange = null
             }
         }
 
         fun invalidateAudioInput() {
             startupAacFormat = null
-            inheritedAdtsPrefix = null
-            if (packedAacChange != null) configurationProbe.reset()
             packedAacChange = null
             aacInputCurrent = null
             invalidateAacInputConfiguration()
@@ -3457,10 +3301,6 @@ class PlaybackPipeline(
             current: () -> Boolean,
         ): Boolean {
             if (kind != AudioCodecKind.AAC_ADTS) return true
-            if (hasStartupAacTail() || hasInheritedAdtsPrefix()) {
-                aacInputCurrent = current
-                return true
-            }
             val mapped = mapAacSample(sample) ?: return true
             // 構成用の単一ブロックを既存の起動期限内で待つ。
             if (!hasConfiguredCodec() &&
@@ -3911,10 +3751,11 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(
             bytes: ByteArray,
             assembled: Boolean,
+            observed: AacFramePresentationDto?,
         ): MediaFormat? =
             when (kind) {
                 AudioCodecKind.AAC_ADTS -> {
-                    startupFormatFromAdts(bytes, assembled)
+                    startupFormatFromAdts(bytes, assembled, observed)
                 }
 
                 AudioCodecKind.MPEG1, AudioCodecKind.MPEG2 -> {
@@ -3926,10 +3767,11 @@ class PlaybackPipeline(
         private fun startupFormatFromAdts(
             bytes: ByteArray,
             assembled: Boolean,
+            saved: AacFramePresentationDto?,
         ): MediaFormat? {
             val inherited = startupAacFormat
-            val needsObservation = assembled && stream.codecFacts.audioConfigHex == null
-            val observed = if (needsObservation) observeStartupHeader(bytes) else null
+            val needsObservation = saved == null && assembled && stream.codecFacts.audioConfigHex == null
+            val observed = saved ?: if (needsObservation) observeStartupHeader(bytes) else null
             val detected =
                 CodecFormatPolicy.adtsAudioFormat(
                     bytes,
@@ -4013,7 +3855,7 @@ class PlaybackPipeline(
             get() = kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
         override fun onPendingInputDrained() {
-            finishPackedAacContinuation(completeFrameSeen = false)
+            finishPackedAacContinuation()
         }
 
         fun holdsPackedAacChange(): Boolean = packedAacChange != null
@@ -4028,26 +3870,19 @@ class PlaybackPipeline(
         }
 
         fun inspectPackedAacContinuation(sample: MediaSample): Boolean {
-            // 旧Filterの入力は通常どおり返却し、切替前に到着済みの構成だけを引き継ぐ。
+            val frame = ByteArray(sample.size)
             val input = sample.block.map().duplicate()
             input.position(sample.offset)
-            input.limit(sample.offset + sample.size)
-            var completed = false
-            configurationProbe.find(input) { frame ->
-                acceptStartupAacChange(frame)
-                completed = true
-                false
-            }
-            return completed || configurationProbe.partialAdtsBytes == 0
+            input.get(frame)
+            if (!isCompleteAdtsLcFrame(frame)) return false
+            acceptStartupAacChange(frame)
+            return true
         }
 
-        fun finishPackedAacContinuation(completeFrameSeen: Boolean) {
+        fun finishPackedAacContinuation() {
             val change = packedAacChange ?: return
-            val prefix = configurationProbe.takeIf { it.partialAdtsBytes != 0 }
-            if (completeFrameSeen || prefix == null) {
-                packedAacChange = null
-                if (inspectStartupAacTail) restartAfterUnsignaledAacMismatch(change.copy(adtsPrefix = prefix))
-            }
+            packedAacChange = null
+            if (inspectStartupAacTail) restartAfterUnsignaledAacMismatch(change)
         }
 
         @Suppress("ReturnCount")
