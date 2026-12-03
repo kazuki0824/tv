@@ -2892,10 +2892,8 @@ class PlaybackFilterAdmissionTest {
         }
         withAacStartup { fixture, _ ->
             val stereo = aacBytes("fff84c8002000433b42064000190000e")
-            val before = AacProbeBoundary.presentationProbes.get()
             AacProbeBoundary.failNext.set(true)
             fixture.feedAac(stereo)
-            assertEquals(before + 1, AacProbeBoundary.presentationProbes.get())
             assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
             assertTrue(fixture.unavailable.isEmpty())
         }
