@@ -3884,6 +3884,7 @@ class PlaybackPipeline(
             saved: AacFramePresentationDto?,
             selected: Boolean,
         ): Boolean {
+            if (selected) matchesInheritedAacConfiguration(frame, asc)?.let { return !it }
             val observed = saved ?: observeStartupHeader(frame)
             if (!selected) typedStartupAacMismatch(frame, asc, observed)?.let { return it }
             if (observed == null) return false
