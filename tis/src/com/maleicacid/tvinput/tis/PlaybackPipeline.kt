@@ -3936,7 +3936,7 @@ class PlaybackPipeline(
             if (layout?.hasProgramConfig != true) {
                 return matchesInheritedAacConfiguration(frame, asc)?.not()
             }
-            if (candidate == null) return null
+            if (candidate == null) return matchesInheritedAacConfiguration(frame, asc)?.not()
             val candidateAsc = aacAsc(candidate) ?: return true
             return try {
                 !NativeAribSiParser.sameAacDecoderConfiguration(candidateAsc, asc)
