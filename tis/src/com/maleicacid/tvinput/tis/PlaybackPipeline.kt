@@ -3629,7 +3629,7 @@ class PlaybackPipeline(
             val blocks = completeAdtsLcBlockCount(ByteBuffer.wrap(bytes))
             // 明示ASCの不一致は構文破損と別。最初のprobeの型付き判定をそのまま用いる。
             return if (stream.codecFacts.audioConfigHex != null) {
-                blocks == 1 && (error.cause as? AacConfigurationProbeException)?.disproved == true
+                blocks > 0 && (error.cause as? AacConfigurationProbeException)?.disproved == true
             } else {
                 blocks > 0
             }

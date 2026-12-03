@@ -2742,6 +2742,8 @@ class PlaybackFilterAdmissionTest {
         verifyIndependentAdtsAfterOldHeaderEnd(program32, program48, stereo32)
         verifyIndependentAdtsAfterEmptyDse(program48, program32, stereo48)
         verifyIndependentAdtsAfterEmptyDse(program32, program48, stereo32)
+        verifyIndependentAdtsAfterAudioEnd(program48, program32, stereo48)
+        verifyIndependentAdtsAfterAudioEnd(program32, program48, stereo32)
         verifyIndependentAdtsAfterInvalidLength(program48, program32, stereo48)
         verifyIndependentAdtsAfterInvalidLength(program32, program48, stereo32)
         verifyCompletedMismatchBeforeTrailingFrame(program48, program32, stereo48, stereo32)
@@ -3042,6 +3044,31 @@ class PlaybackFilterAdmissionTest {
             assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
             fixture.feedAac(changed)
             assertContentEquals(expected, fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyIndependentAdtsAfterAudioEnd(
+        initial: ByteArray,
+        changed: ByteArray,
+        beforeSwitch: ByteArray,
+    ) {
+        val frequency = (initial[2].toInt() ushr 2) and 0x0f
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(changed, null)).audioSpecificConfig
+        for ((frame, cut) in listOf(
+            aacBytes("fff14c00037ffc206400019000060c8000408000800400000000e0") to 20,
+            aacBytes("fff14c00029ffc011820040800800400000000e0") to 13,
+        )) {
+            val old = frame.atAdtsFrequency(frequency)
+            assertTrue(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(cut) + changed.copyOf(1)))
+            assertTrue(NativeAribSiParser.inheritedAdtsDisproved(old.copyOf(cut) + changed.copyOf(7)))
+            assertFalse(NativeAribSiParser.inheritedAdtsDisproved(old))
+            withAacStartup { fixture, generation ->
+                fixture.feedAac(initial + changed)
+                fixture.feedAac(beforeSwitch + old.copyOf(cut))
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(changed)
+                assertContentEquals(expected, fixture.configuredAacAsc())
+            }
         }
     }
 
@@ -4054,6 +4081,19 @@ class PlaybackFilterAdmissionTest {
             assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
         }
         val twoBlocks = aacBytes("fff14c0003bffd206400019000060c800070206400019000060c800070")
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio)
+            val signaled = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40100200000")))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), signaled)
+            assertTrue(started.startedAudio)
+            assertEquals(1, fixture.feedAac(twoBlocks).releases)
+            assertTrue(fixture.unavailable.isEmpty())
+            fixture.feedAac(program)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
         for (frame in listOf(program, corrupt, twoBlocks)) {
             Fixture().use { fixture ->
                 val selection = fixture.audioSelection().copy(video = null)
