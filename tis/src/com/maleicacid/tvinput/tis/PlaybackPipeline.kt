@@ -3559,6 +3559,7 @@ class PlaybackPipeline(
             }
         }
 
+        @Suppress("ReturnCount")
         private fun recoveredSelectedAacMismatch(
             asc: ByteArray,
             saved: AacFramePresentationDto?,
