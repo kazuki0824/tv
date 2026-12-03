@@ -1009,6 +1009,40 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     }
 }
 
+/// ADTSで確認できるLCコアだけを比較し、PMTが指定したSBR/出力周波数は保持する。
+pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> {
+    fn core(bytes: &[u8]) -> Option<(AudioSpecificConfigHeader, Option<ProgramConfig<'_>>)> {
+        let mut bits = AudioConfigBits { bytes, offset: 0 };
+        let header = read_asc_header(&mut bits)?;
+        if header.core_audio_object_type.unwrap_or(header.audio_object_type) != 2 {
+            return None;
+        }
+        let program = (header.channel_configuration == 0)
+            .then(|| read_asc_program_config(&mut bits, &header))
+            .flatten();
+        Some((header, program))
+    }
+    let (a, a_program) = core(first)?;
+    let (b, b_program) = core(second)?;
+    if a.sampling_frequency != b.sampling_frequency || a.channel_configuration != b.channel_configuration {
+        return Some(false);
+    }
+    if a.channel_configuration != 0 {
+        return Some(true);
+    }
+    let (a, b) = (a_program?, b_program?);
+    Some(
+        a.frequency_index == b.frequency_index
+            && a.object_type == b.object_type
+            && a.element_tags == b.element_tags
+            && a.arib_element_order == b.arib_element_order
+            && a.element_heights
+                .as_ref()
+                .zip(b.element_heights.as_ref())
+                .is_some_and(|(first, second)| first.values().eq(second.values())),
+    )
+}
+
 /// 確認済みの固定ADTS構成、または明示PCEを持つMPEG-4構成を維持できるか照合する。
 pub fn matches_confirmed_adts(
     prefix: [u8; 8],
@@ -1160,6 +1194,25 @@ mod tests {
         0x10, 0, 0, 0x38,
     ];
     const DUAL_MONO_ASC: &[u8] = &[0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 1, 0xab];
+
+    #[test]
+    fn compares_confirmed_lc_core_without_discarding_signaled_sbr() {
+        assert_eq!(
+            same_aac_core_configuration(&[0x11, 0x90], &[0x29, 0x90, 0x08, 0x00]),
+            Some(true)
+        );
+        assert_eq!(
+            same_aac_core_configuration(&[0x11, 0x90], &[0x11, 0x88]),
+            Some(false)
+        );
+        let horizontal = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 0];
+        let raised = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 3, 0xac, 0x10, 0x43];
+        assert_eq!(
+            same_aac_core_configuration(&horizontal, &raised),
+            Some(false)
+        );
+        assert_eq!(same_aac_core_configuration(&raised, &raised), Some(true));
+    }
 
     #[test]
     fn partial_pce_comment_cannot_exceed_adts_frame() {
