@@ -263,7 +263,8 @@ class PlaybackPipeline(
         val isAudio: Boolean,
     ) {
         var startupAacLayout: AacFramePresentationDto? = null
-        var startupAacConfigurationPending = false
+        var startupAacObservationFailed = false
+        var startupAacConfigurationError: IllegalArgumentException? = null
     }
 
     // 不一致を確定しても、新しいASCを決められるとは限らない。
@@ -2132,15 +2133,19 @@ class PlaybackPipeline(
             }
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
+            val completeLc = (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes)
             val observation =
                 sample.startupAacLayout
-                    ?: if (sample.startupAacConfigurationPending) null else NativeAribSiParser.adtsPresentation(bytes)
-            val complete =
-                (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes) ||
-                    observation?.status == AacProbeStatusDto.Ready
-            if (!complete) {
+                    ?: if (completeLc || sample.startupAacObservationFailed) null else NativeAribSiParser.adtsPresentation(bytes)
+            if (!completeLc && observation?.status != AacProbeStatusDto.Ready) {
+                sample.startupAacConfigurationError?.let { throw UnsupportedCodecFormat(it.message ?: "AAC構成が不正です", it) }
                 discardStartupFrame(sample)
-                val reason = if (observation?.status == AacProbeStatusDto.Invalid) "INVALID" else "INCOMPLETE"
+                val reason =
+                    when (observation?.status) {
+                        AacProbeStatusDto.Invalid -> "INVALID"
+                        AacProbeStatusDto.Pending -> "INCOMPLETE"
+                        else -> "UNDETERMINED"
+                    }
                 onSampleRejected("STARTUP_AAC_${reason}_EVENT size=${sample.size}")
                 return null
             }
@@ -2947,6 +2952,7 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
+                    if (!hasConfiguredCodec()) sample.startupAacObservationFailed = true
                     recoverAacConfiguration(sample, bytes, current)
                 } else {
                     true
@@ -3034,15 +3040,15 @@ class PlaybackPipeline(
                     )
                 if (!current()) return true
                 if (configuration == null) {
-                    if (!hasConfiguredCodec()) sample.startupAacConfigurationPending = true
                     checkAacConfigurationWithoutFormat(bytes, configured)
                     return true
                 }
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
                 if (configured != null) restartForDetectedAacFormat(format, configured)
-            } catch (_: IllegalArgumentException) {
+            } catch (error: IllegalArgumentException) {
                 if (current()) {
+                    if (!hasConfiguredCodec()) sample.startupAacConfigurationError = error
                     invalidateAacInputConfiguration()
                     retireAacOnHeaderMismatch(bytes, configured)
                     return allowsRejectedAac(bytes)

@@ -2845,11 +2845,14 @@ class PlaybackFilterAdmissionTest {
     fun completeUnsupportedAacProfileReportsConfigurationFailure() {
         registerAacDecoder()
         val main = aacBytes("fff80c8002000433b42064000190000e")
-        withAacStartup { fixture, _ ->
-            assertEquals(1, fixture.feedAac(main).releases)
-            val failure = fixture.unavailable.single()
-            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, failure.reason)
-            assertTrue(failure.detail.contains("ADTSのobject typeが未対応"))
+        for (failObservation in listOf(false, true)) {
+            withAacStartup { fixture, _ ->
+                if (failObservation) AacProbeBoundary.failNext.set(true)
+                assertEquals(1, fixture.feedAac(main).releases)
+                val failure = fixture.unavailable.single()
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, failure.reason)
+                assertTrue(failure.detail.contains("ADTSのobject typeが未対応"))
+            }
         }
     }
 
@@ -2875,6 +2878,25 @@ class PlaybackFilterAdmissionTest {
             assertTrue(
                 ShadowLog.getLogsForTag(LogTags.TIS).any { it.msg.contains("STARTUP_AAC_INVALID_EVENT size=17") },
             )
+            assertTrue(fixture.unavailable.isEmpty())
+        }
+        withAacStartup { fixture, _ ->
+            val oversized = aacBytes("fff84c8002000433b42064000190000e00")
+            AacProbeBoundary.failNext.set(true)
+            ShadowLog.clear()
+            assertEquals(1, fixture.feedAac(oversized).releases)
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any { it.msg.contains("STARTUP_AAC_UNDETERMINED_EVENT size=17") },
+            )
+            assertTrue(fixture.unavailable.isEmpty())
+        }
+        withAacStartup { fixture, _ ->
+            val stereo = aacBytes("fff84c8002000433b42064000190000e")
+            val before = AacProbeBoundary.presentationProbes.get()
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(stereo)
+            assertEquals(before + 1, AacProbeBoundary.presentationProbes.get())
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
             assertTrue(fixture.unavailable.isEmpty())
         }
     }
