@@ -3159,6 +3159,7 @@ class PlaybackFilterAdmissionTest {
             result[5] = ((result[5].toInt() and 0x1f) or (result.size shl 5)).toByte()
             return result
         }
+
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val changed = protectedAdts(aacBytes("fff15400033ffca0a88020040000206400019000060c800070"))
         // PCEのcomment内のADTS同期語は新しいAUではない。HALの元イベント全域を優先する。
