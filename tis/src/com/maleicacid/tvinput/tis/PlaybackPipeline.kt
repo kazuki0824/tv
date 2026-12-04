@@ -3947,12 +3947,13 @@ class PlaybackPipeline(
                 if (confirmed != null) return false
                 val input =
                     try {
-                        val format = CodecFormatPolicy.adtsAudioFormat(
-                            frame,
-                            stream.codecFacts.copy(audioConfigHex = null),
-                            stream.codec,
-                            observed = observed,
-                        )
+                        val format =
+                            CodecFormatPolicy.adtsAudioFormat(
+                                frame,
+                                stream.codecFacts.copy(audioConfigHex = null),
+                                stream.codec,
+                                observed = observed,
+                            )
                         format?.let(::aacAsc)
                     } catch (error: NativeSiException) {
                         logAacPresentationFailure(error)
