@@ -872,7 +872,10 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
 }
 
 fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
-    let mut bits = AudioConfigBits { bytes: asc, offset: 0 };
+    let mut bits = AudioConfigBits {
+        bytes: asc,
+        offset: 0,
+    };
     let header = read_asc_header(&mut bits)?;
     read_asc_program_config(&mut bits, &header)
 }
@@ -887,8 +890,14 @@ fn same_program_fields(
     if length != second.fields_end - second.fields_start {
         return false;
     }
-    let mut left = AudioConfigBits { bytes: a, offset: first.fields_start };
-    let mut right = AudioConfigBits { bytes: b, offset: second.fields_start };
+    let mut left = AudioConfigBits {
+        bytes: a,
+        offset: first.fields_start,
+    };
+    let mut right = AudioConfigBits {
+        bytes: b,
+        offset: second.fields_start,
+    };
     (0..length).all(|_| left.read(1) == right.read(1))
 }
 
@@ -1242,10 +1251,17 @@ mod tests {
         let back = [0x11, 0x80, 0x04, 0xc8, 0x05, 0x00, 0x01, 0x08, 0x80, 0x00];
         assert_eq!(same_aac_core_configuration(&side, &back), Some(false));
         assert_eq!(same_aac_core_configuration(&side, &side), Some(true));
-        let he = [0x2b, 0x01, 0x88, 0x02, 0xc2, 0x02, 0x00, 0x10, 0x00, 0x03, 0xac, 0x10, 0x43];
-        let lc = [0x13, 0x00, 0x05, 0x84, 0x04, 0x00, 0x20, 0x00, 0x03, 0xac, 0x10, 0x43];
+        let he = [
+            0x2b, 0x01, 0x88, 0x02, 0xc2, 0x02, 0x00, 0x10, 0x00, 0x03, 0xac, 0x10, 0x43,
+        ];
+        let lc = [
+            0x13, 0x00, 0x05, 0x84, 0x04, 0x00, 0x20, 0x00, 0x03, 0xac, 0x10, 0x43,
+        ];
         assert_eq!(same_aac_core_configuration(&he, &lc), Some(true));
-        assert_eq!(matches_observed_aac_configuration(6, 0, Some(0x1011), &he), Some(false));
+        assert_eq!(
+            matches_observed_aac_configuration(6, 0, Some(0x1011), &he),
+            Some(false)
+        );
     }
 
     #[test]
