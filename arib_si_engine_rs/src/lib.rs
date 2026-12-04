@@ -1049,6 +1049,32 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameEffectiveAacDecoderConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    configured: JByteArray<'_>,
+    submitted: JByteArray<'_>,
+    requested: JByteArray<'_>,
+) -> jboolean {
+    let compared = (|| {
+        let configured = bounded_codec_bytes(&mut env, &configured, 512)?;
+        let submitted = bounded_codec_bytes(&mut env, &submitted, 512)?;
+        let requested = bounded_codec_bytes(&mut env, &requested, 512)?;
+        Ok(maleicacid_arib_si_engine_core::codec_signaling::same_effective_aac_decoder_configuration(
+            &configured, &submitted, &requested,
+        ))
+    })();
+    match compared {
+        Ok(matches) => jboolean::from(matches),
+        Err(CodecInputFailure::Jni(error)) => {
+            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameAacCoreConfiguration(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -1084,7 +1110,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     let matches = bounded_codec_bytes(&mut env, &second, 512).and_then(|asc| {
         if header_only == 0 {
             let frame = bounded_codec_bytes(&mut env, &first, 8191)?;
-            return Ok(codec_signaling::matches_inherited_aac_configuration(
+            return Ok(codec_signaling::check_inherited_aac_configuration(
                 &frame, &asc,
             ));
         }
@@ -1098,10 +1124,16 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         env.get_byte_array_region(&first, 0, &mut prefix)
             .map_err(CodecInputFailure::Jni)?;
         let prefix = prefix.map(|byte| byte as u8);
-        Ok(codec_signaling::has_adts_lc_header_mismatch(&prefix, length, &asc).then_some(false))
+        Ok(
+            if codec_signaling::has_adts_lc_header_mismatch(&prefix, length, &asc) {
+                0
+            } else {
+                -1
+            },
+        )
     });
     match matches {
-        Ok(result) => result.map_or(-1, i32::from),
+        Ok(result) => result,
         Err(CodecInputFailure::Jni(error)) => {
             throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
             0
