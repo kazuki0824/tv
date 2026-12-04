@@ -4044,55 +4044,68 @@ class PlaybackPipeline(
             sample: MediaSample?,
         ): MediaFormat? {
             val candidate = startupAacFormat
-            val detected =
-                try {
-                    CodecFormatPolicy.adtsAudioFormat(
-                        bytes,
-                        stream.codecFacts,
-                        stream.codec,
-                        inferMissingPceLayout = candidate == null,
-                        observed = observed,
-                    )
-                } catch (error: NativeSiException) {
-                    logAacPresentationFailure(error)
-                    val signaledError =
-                        stream.codecFacts.audioConfigHex?.let { signaledStartupHeaderError(bytes, it, observed) }
-                    if (signaledError != null) {
-                        throw UnsupportedCodecFormat(signaledError.message ?: "AAC構成が不正です", signaledError)
-                    }
-                    verifiedStartupAacFormat(sample, bytes, candidate)
-                }
-            val inherited = candidate?.let { inheritedAacWithSubmittedMixdown(it) }
-            if (candidate != null && inherited == null) return null
-            if (detected != null || inherited == null) {
-                val format = reuseSignedAacMixdown(detected, inherited)
-                if (format != null) setStartupAac(null, null)
-                return format
-            }
-            val matches = aacAsc(inherited)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) }
-            if (matches != null) setStartupAac(null, null)
-            return when (matches) {
-                true -> {
-                    inherited.also { verifiedAacInputFormat = it }
-                }
-
-                false -> {
-                    inferUnsignaledAacFormat(bytes, observed ?: observeStartupHeader(bytes))
-                }
-
-                null -> {
+            val detected = detectStartupAacFormat(bytes, observed, sample, candidate)
+            val inherited = candidate?.let(::inheritedAacWithSubmittedMixdown)
+            return when {
+                candidate != null && inherited == null -> {
                     null
+                }
+
+                inherited == null -> {
+                    detected
+                }
+
+                detected != null -> {
+                    reuseSignedAacMixdown(detected, inherited)?.also { setStartupAac(null, null) }
+                }
+
+                else -> {
+                    val matches = aacAsc(inherited)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) }
+                    if (matches != null) setStartupAac(null, null)
+                    when (matches) {
+                        true -> inherited.also { verifiedAacInputFormat = it }
+                        false -> inferUnsignaledAacFormat(bytes, observed ?: observeStartupHeader(bytes))
+                        null -> null
+                    }
                 }
             }
         }
 
+        private fun detectStartupAacFormat(
+            bytes: ByteArray,
+            observed: AacFramePresentationDto?,
+            sample: MediaSample?,
+            inherited: MediaFormat?,
+        ): MediaFormat? =
+            try {
+                CodecFormatPolicy.adtsAudioFormat(
+                    bytes,
+                    stream.codecFacts,
+                    stream.codec,
+                    inferMissingPceLayout = inherited == null,
+                    observed = observed,
+                )
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                val signaledError =
+                    stream.codecFacts.audioConfigHex?.let { signaledStartupHeaderError(bytes, it, observed) }
+                if (signaledError != null) {
+                    throw UnsupportedCodecFormat(signaledError.message ?: "AAC構成が不正です", signaledError)
+                }
+                verifiedStartupAacFormat(sample, bytes, inherited)
+            }
+
         // 合成に失敗しても、投入済み係数と元のASCを保ち、次の起動入力で再照合する。
         private fun inheritedAacWithSubmittedMixdown(format: MediaFormat): MediaFormat? {
-            val submitted = startupSubmittedAacAsc ?: return format
-            val configured = aacAsc(format) ?: return format
+            val submitted = startupSubmittedAacAsc
+            val configured = submitted?.let { aacAsc(format) }
+            if (submitted == null || configured == null) return format
             return try {
                 val asc = NativeAribSiParser.aacAscWithSubmittedMixdown(configured, submitted)
-                val inherited = asc?.let { MediaFormat(format).apply { setByteBuffer("csd-0", ByteBuffer.wrap(it)) } } ?: format
+                val inherited =
+                    asc?.let {
+                        MediaFormat(format).apply { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                    } ?: format
                 setStartupAac(inherited, null)
                 inherited
             } catch (error: NativeSiException) {
