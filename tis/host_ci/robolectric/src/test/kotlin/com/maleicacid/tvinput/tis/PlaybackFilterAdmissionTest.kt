@@ -1820,6 +1820,7 @@ class PlaybackFilterAdmissionTest {
         }
         verifyLatePmtAacConfiguration()
         verifyPmtPceWithEmptyGaExtensionStarts()
+        verifyWithdrawnPmtKeepsPendingMixdown()
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false, restart = true)
@@ -2038,6 +2039,29 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    private fun verifyWithdrawnPmtKeepsPendingMixdown() {
+        val original = "118004c8050040211000"
+        val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
+        val next = aacBytes("fff14c0004bffca09900a00a04220000000000010000000000001100000000000300000038")
+        for (switchAudio in listOf(false, true)) {
+            withAacStartup(original) { fixture, generation ->
+                val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+                val audio = requireNotNull(selection.audio)
+                val withdrawn = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts()))
+                val firstSample = fixture.feedAac(first)
+                val nextSample = fixture.feedAac(next)
+                assertContentEquals(aacBytes(original), fixture.configuredAacAsc())
+                if (switchAudio) {
+                    assertTrue(fixture.pipeline.switchAudio(fixture.tuner, withdrawn).switchedAudio)
+                } else {
+                    assertTrue(fixture.pipeline.refreshAudioConfig(withdrawn))
+                }
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertEquals(listOf(0, 0), listOf(firstSample.releases, nextSample.releases))
+            }
+        }
+    }
+
     private fun verifyLatePmtUsesSubmittedMixdown(
         initiallySignaled: Boolean,
         restart: Boolean = false,
@@ -2074,7 +2098,7 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             assertEquals(listOf(originalSample.block, updatedSample.block), submitted)
             if (restart) {
-                fixture.verifyRepeatedAacMixdownRestart(generation, aacBytes(updated))
+                fixture.verifyRepeatedAacMixdownRestart(generation, aacBytes(updated), initiallySignaled)
                 return@withAacStartup
             }
             if (!initiallySignaled) assertFalse(fixture.pipeline.refreshAudioConfig(withPmt(original)))
@@ -2095,14 +2119,33 @@ class PlaybackFilterAdmissionTest {
     private fun Fixture.verifyRepeatedAacMixdownRestart(
         generation: Long,
         updated: ByteArray,
+        initiallySignaled: Boolean,
     ) {
         var previousGeneration = generation
-        repeat(2) {
+        repeat(2) { restart ->
             applyAacPcmFormat(48_000, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
             applyAacPcmFormat(44_100, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
             val recreated = pipeline.currentPlaybackGenerationForTest()
             assertTrue(recreated > previousGeneration)
-            feedAac(aacBytes("fff14c00039ffc000000010000000000001100000000000300000038"))
+            val first = aacBytes("fff14c00039ffc000000010000000000001100000000000300000038")
+            val fault =
+                when {
+                    restart == 0 -> AacProbeBoundary.failNextMixdownSynthesis
+                    initiallySignaled -> AacProbeBoundary.failNextMixdownComparison
+                    else -> null
+                }
+            fault?.let {
+                try {
+                    it.set(true)
+                    val pending = feedAac(first)
+                    assertFalse(it.get())
+                    assertNull(configuredAacAsc())
+                    assertEquals(0, pending.releases)
+                } finally {
+                    it.set(false)
+                }
+            }
+            feedAac(first)
             assertContentEquals(updated, configuredAacAsc())
             val restartedDecoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
             val restartedCodec = ReflectionHelpers.getField<MediaCodec>(restartedDecoder, "codec")
@@ -7523,6 +7566,38 @@ class PlaybackFilterAdmissionTest {
         @RealObject private lateinit var parser: NativeAribSiParser.Companion
 
         @Implementation
+        fun nativeAacAscWithSubmittedMixdown(
+            configured: ByteArray,
+            submitted: ByteArray,
+        ): ByteArray? {
+            if (failNextMixdownSynthesis.getAndSet(false)) throw NativeSiException("JNI_INPUT", "AAC係数合成の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeAacAscWithSubmittedMixdown",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, configured),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, submitted),
+            )
+        }
+
+        @Implementation
+        fun nativeSameAacDecoderConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+            inBandPce: Boolean,
+        ): Boolean {
+            if (failNextMixdownComparison.getAndSet(false)) throw NativeSiException("JNI_INPUT", "AAC係数照合の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeSameAacDecoderConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, first),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, second),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inBandPce),
+            )
+        }
+
+        @Implementation
         @Suppress("LongParameterList")
         fun nativeProbeAacConfiguration(
             adts: ByteArray,
@@ -7651,6 +7726,8 @@ class PlaybackFilterAdmissionTest {
         }
 
         companion object {
+            val failNextMixdownSynthesis = AtomicBoolean()
+            val failNextMixdownComparison = AtomicBoolean()
             val failNext = AtomicBoolean()
             val failNextRecovery = AtomicBoolean()
 
