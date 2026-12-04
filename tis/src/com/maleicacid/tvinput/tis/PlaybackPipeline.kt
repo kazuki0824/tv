@@ -3238,7 +3238,7 @@ class PlaybackPipeline(
                 if (asc == null) {
                     // 撤回されたPMTは係数を指定しない。未投入のPCEは既存の投入順で反映する。
                     val verified = verifiedAacInputFormat?.takeIf { currentInput }?.let(::aacAsc) ?: return false
-                    NativeAribSiParser.sameAacDecoderConfiguration(configured, verified, inBandPce = true)
+                    sameInBandAacConfiguration(configured, verified)
                 } else {
                     val requested = NativeAribSiParser.signaledAacAsc(asc)
                     NativeAribSiParser.sameEffectiveAacDecoderConfiguration(configured, submitted, requested)
@@ -3267,7 +3267,8 @@ class PlaybackPipeline(
             // 受信しただけのPCEを、Codecに適用済みの構成として扱わない。
             val format = sample.verifiedAacFormat.takeIf { sample.verifiedAacInputCurrent?.invoke() == true }
             sample.verifiedAacInputCurrent = null
-            format?.let(::aacAsc)?.let { submittedAacAsc = it }
+            val asc = format?.let(::aacAsc) ?: return
+            submittedAacAsc = asc.takeUnless { it.contentEquals(configuredAacAsc) }
         }
 
         fun updateAacSignaling(
@@ -3482,11 +3483,8 @@ class PlaybackPipeline(
             )
         }
 
-        private fun hasConfirmedMpeg4Program(configuration: AdtsConfigurationDto): Boolean {
-            val hasPmtAsc = stream.codecFacts.audioConfigHex != null
-            val confirmed = configuredAacMatchesInput || hasPmtAsc
-            return configuration.mpegId == 0 && configuration.channelConfiguration == 0 && confirmed
-        }
+        private fun hasConfirmedMpeg4Program(configuration: AdtsConfigurationDto): Boolean =
+            configuration.mpegId == 0 && configuration.channelConfiguration == 0 && configuredAacMatchesInput
 
         private fun reportAacPresentationFailure(error: NativeSiException) {
             logAacPresentationFailure(error)
@@ -3882,14 +3880,19 @@ class PlaybackPipeline(
             if (matches == false) verifiedAacInputFormat = null
         }
 
+        private fun sameInBandAacConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+        ): Boolean =
+            first.contentEquals(second) ||
+                NativeAribSiParser.sameAacDecoderConfiguration(first, second, inBandPce = true)
+
         private fun restartForDetectedAacFormat(
             format: MediaFormat,
             configured: ByteArray,
         ): Boolean {
             val asc = aacAsc(format) ?: return false
-            val changed =
-                !asc.contentEquals(configured) &&
-                    !NativeAribSiParser.sameAacDecoderConfiguration(configured, asc, inBandPce = true)
+            val changed = !sameInBandAacConfiguration(configured, asc)
             configuredAacMatchesInput = !changed
             return changed && restartPlaybackWithAacFormat(generation, format)
         }
@@ -4123,7 +4126,7 @@ class PlaybackPipeline(
             val detectedAsc = aacAsc(detected) ?: return detected
             val inheritedAsc = aacAsc(inherited) ?: return detected
             return try {
-                if (NativeAribSiParser.sameAacDecoderConfiguration(detectedAsc, inheritedAsc, inBandPce = true)) {
+                if (sameInBandAacConfiguration(detectedAsc, inheritedAsc)) {
                     inherited
                 } else {
                     detected

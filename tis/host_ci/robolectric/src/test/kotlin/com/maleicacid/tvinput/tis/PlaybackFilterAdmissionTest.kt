@@ -2203,6 +2203,7 @@ class PlaybackFilterAdmissionTest {
         verifyLatePmtAacConfiguration()
         verifyPmtPceWithEmptyGaExtensionStarts()
         verifyWithdrawnPmtKeepsPendingMixdown()
+        verifyEqualSubmittedAacKeepsConfiguredAsc()
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false, restart = true)
@@ -2425,21 +2426,63 @@ class PlaybackFilterAdmissionTest {
         val original = "118004c8050040211000"
         val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
         val next = aacBytes("fff14c0004bffca09900a00a04220000000000010000000000001100000000000300000038")
-        for (switchAudio in listOf(false, true)) {
+        for ((switchAudio, sameAsc) in listOf(false to false, true to false, false to true, true to true)) {
             withAacStartup(original) { fixture, generation ->
                 val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
                 val audio = requireNotNull(selection.audio)
                 val withdrawn = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts()))
                 val firstSample = fixture.feedAac(first)
-                val nextSample = fixture.feedAac(next)
+                val nextSample = fixture.feedAac(if (sameAsc) first else next)
                 assertContentEquals(aacBytes(original), fixture.configuredAacAsc())
-                if (switchAudio) {
-                    assertTrue(fixture.pipeline.switchAudio(fixture.tuner, withdrawn).switchedAudio)
-                } else {
-                    assertTrue(fixture.pipeline.refreshAudioConfig(withdrawn))
+                AacProbeBoundary.failNextMixdownComparison.set(sameAsc)
+                try {
+                    if (switchAudio) {
+                        assertTrue(fixture.pipeline.switchAudio(fixture.tuner, withdrawn).switchedAudio)
+                    } else {
+                        assertTrue(fixture.pipeline.refreshAudioConfig(withdrawn))
+                    }
+                    assertEquals(sameAsc, AacProbeBoundary.failNextMixdownComparison.get())
+                } finally {
+                    AacProbeBoundary.failNextMixdownComparison.set(false)
                 }
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertEquals(listOf(0, 0), listOf(firstSample.releases, nextSample.releases))
+            }
+        }
+    }
+
+    private fun verifyEqualSubmittedAacKeepsConfiguredAsc() {
+        val asc = "118004c8050040211000"
+        val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
+        val next = aacBytes("fff14c0004bffca09900a00a04220000000000010000000000001100000000000300000038")
+        withAacStartup(asc) { fixture, generation ->
+            for ((index, frame) in listOf(first, next, first).withIndex()) {
+                fixture.feedAac(frame)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val queued = CountDownLatch(1)
+                Shadow.extract<NativeCodec>(codec).onInputQueue = { queued.countDown() }
+                postCodecCallback(codec, 1, index, null)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                val completed = CountDownLatch(1)
+                ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler").post { completed.countDown() }
+                assertTrue(completed.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                assertEquals(index == 1, ReflectionHelpers.getField<ByteArray?>(decoder, "submittedAacAsc") != null)
+            }
+            fixture.applyAacPcmFormat(48_000, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+            fixture.applyAacPcmFormat(44_100, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            AacProbeBoundary.failNextMixdownSynthesis.set(true)
+            AacProbeBoundary.failNextMixdownComparison.set(true)
+            try {
+                fixture.feedAac(aacBytes("fff14c00039ffc000000010000000000001100000000000300000038"))
+                assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                assertTrue(AacProbeBoundary.failNextMixdownSynthesis.get())
+                assertTrue(AacProbeBoundary.failNextMixdownComparison.get())
+            } finally {
+                AacProbeBoundary.failNextMixdownSynthesis.set(false)
+                AacProbeBoundary.failNextMixdownComparison.set(false)
             }
         }
     }
