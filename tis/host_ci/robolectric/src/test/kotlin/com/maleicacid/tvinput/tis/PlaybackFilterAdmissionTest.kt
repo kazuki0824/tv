@@ -2434,7 +2434,7 @@ class PlaybackFilterAdmissionTest {
                 val firstSample = fixture.feedAac(first)
                 val nextSample = fixture.feedAac(if (sameAsc) first else next)
                 assertContentEquals(aacBytes(original), fixture.configuredAacAsc())
-                AacProbeBoundary.failNextMixdownComparison.set(sameAsc)
+                AacProbeBoundary.failNextMixdownComparison.set(true)
                 try {
                     if (switchAudio) {
                         assertTrue(fixture.pipeline.switchAudio(fixture.tuner, withdrawn).switchedAudio)
@@ -2447,8 +2447,44 @@ class PlaybackFilterAdmissionTest {
                 }
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertEquals(listOf(0, 0), listOf(firstSample.releases, nextSample.releases))
+                fixture.verifyPendingWithdrawalSubmissions(listOf(firstSample.block, nextSample.block), retry = !sameAsc)
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
             }
         }
+    }
+
+    private fun Fixture.verifyPendingWithdrawalSubmissions(
+        expected: List<MediaCodec.LinearBlock?>,
+        retry: Boolean,
+    ) {
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+        val native = Shadow.extract<NativeCodec>(codec)
+        val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+        val queued = CountDownLatch(expected.size)
+        native.onInputQueue = {
+            submitted.add(native.lastInputBlock)
+            queued.countDown()
+        }
+        if (retry) {
+            AacProbeBoundary.failMixdownComparisons.set(2)
+            try {
+                postCodecCallback(codec, 1, 0, null)
+                val completed = CountDownLatch(1)
+                ReflectionHelpers.getField<Handler>(pipeline, "codecCallbackHandler").post { completed.countDown() }
+                assertTrue(completed.await(5, TimeUnit.SECONDS))
+                drain()
+                assertEquals(0, AacProbeBoundary.failMixdownComparisons.get())
+                assertTrue(submitted.isEmpty())
+            } finally {
+                AacProbeBoundary.failMixdownComparisons.set(0)
+            }
+        } else {
+            postCodecCallback(codec, 1, 0, null)
+        }
+        postCodecCallback(codec, 1, 1, null)
+        assertTrue(queued.await(5, TimeUnit.SECONDS))
+        assertEquals(expected, submitted)
     }
 
     private fun verifyEqualSubmittedAacKeepsConfiguredAsc() {
@@ -8591,7 +8627,9 @@ class PlaybackFilterAdmissionTest {
             second: ByteArray,
             inBandPce: Boolean,
         ): Boolean {
-            if (failNextMixdownComparison.getAndSet(false)) throw NativeSiException("JNI_INPUT", "AAC係数照合の障害注入")
+            if (failNextMixdownComparison.getAndSet(false) || failMixdownComparisons.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) {
+                throw NativeSiException("JNI_INPUT", "AAC係数照合の障害注入")
+            }
             return Shadow.directlyOn(
                 parser,
                 NativeAribSiParser.Companion::class.java,
@@ -8733,6 +8771,7 @@ class PlaybackFilterAdmissionTest {
         companion object {
             val failNextMixdownSynthesis = AtomicBoolean()
             val failNextMixdownComparison = AtomicBoolean()
+            val failMixdownComparisons = AtomicInteger()
             val failNext = AtomicBoolean()
             val failNextRecovery = AtomicBoolean()
 
