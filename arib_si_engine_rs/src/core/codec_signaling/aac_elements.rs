@@ -1,8 +1,5 @@
 //! AAC LCの構文要素を終端まで読む。ADTS伝送CRCの照合や係数・PCMの展開は行わない。
-use super::{
-    aac_tables::*, audio_frequency, parse_program_config, AdtsConfigurationDto, AudioConfigBits,
-    ProgramConfig,
-};
+use super::{aac_tables::*, audio_frequency, AdtsConfigurationDto, AudioConfigBits, ProgramConfig};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AacPresentation {
@@ -238,8 +235,16 @@ fn scan_lc_frame<'a>(
                 if bits.offset != 3 {
                     return None;
                 }
-                let parsed = parse_program_config(&mut bits)?;
-                if parsed.object_type != 2 || parsed.frequency_index != frequency {
+                let mut duplicate_tag = false;
+                let parsed =
+                    super::read_program_config(&mut bits, false, false, &mut duplicate_tag);
+                *structural_disproof |= duplicate_tag;
+                let parsed = parsed?;
+                if parsed.object_type != 2
+                    || parsed.frequency_index != frequency
+                    || parsed.comment_range.end * 8 >= declared_bits
+                {
+                    *structural_disproof = true;
                     return None;
                 }
                 pce = Some(parsed);
