@@ -1155,11 +1155,12 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     frequency_index: jint,
     channel_configuration: jint,
     observed_element_order: jint,
+    verified_program_config: jboolean,
     complete_frame_only: jboolean,
 ) -> jobject {
     use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
     use maleicacid_arib_si_engine_core::codec_signaling::{
-        probe_adts_configuration_with_observed_layout, AacConfigurationProbe,
+        probe_adts_configuration_with_observed_layout, AacConfigurationProbe, AacProbeObservation,
     };
     let complete_frame_only = complete_frame_only != 0;
     let maximum = if complete_frame_only { 8191 } else { 64 * 1024 };
@@ -1177,7 +1178,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
                 frequency_index,
                 channel_configuration,
             )
-            .zip(u16::try_from(observed_element_order).ok());
+            .map(|configuration| AacProbeObservation {
+                configuration,
+                element_order: u16::try_from(observed_element_order).ok(),
+                verified_program_config: verified_program_config != 0,
+            });
             probe_adts_configuration_with_observed_layout(
                 &input,
                 config.as_deref(),

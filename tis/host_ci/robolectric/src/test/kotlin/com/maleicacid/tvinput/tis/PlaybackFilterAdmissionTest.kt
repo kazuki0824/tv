@@ -1818,6 +1818,9 @@ class PlaybackFilterAdmissionTest {
             assertTrue(shouldAttempt(fixedAac, input("1190", "HE-AAC")))
         }
         verifyLatePmtAacConfiguration()
+        verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false)
+        verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true)
+        verifyUnsignaledAacChecksCompleteLayout()
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
         verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
@@ -2008,6 +2011,64 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes(changedAsc), fixture.configuredAacAsc())
             fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x4000c)
             assertEquals(0x4000c, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
+        }
+    }
+
+    private fun verifyLatePmtUsesSubmittedMixdown(initiallySignaled: Boolean) {
+        val original = "118004c8050040211000"
+        val updated = "118004c8050050211000"
+        val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
+        val next = aacBytes("fff14c0004bffca09900a00a04220000000000010000000000001100000000000300000038")
+        withAacStartup(original.takeIf { initiallySignaled }) { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val audio = requireNotNull(selection.audio)
+
+            fun withPmt(asc: String?) = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc)))
+
+            val originalSample = fixture.feedAac(first)
+            val updatedSample = fixture.feedAac(next)
+            assertContentEquals(aacBytes(original), fixture.configuredAacAsc())
+            assertFalse(fixture.pipeline.refreshAudioConfig(withPmt(updated)))
+
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+            val queued = CountDownLatch(2)
+            native.onInputQueue = {
+                submitted.add(native.lastInputBlock)
+                queued.countDown()
+            }
+            repeat(2) { postCodecCallback(codec, 1, it, null) }
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            val completed = CountDownLatch(1)
+            ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler").post { completed.countDown() }
+            assertTrue(completed.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertEquals(listOf(originalSample.block, updatedSample.block), submitted)
+            if (!initiallySignaled) assertFalse(fixture.pipeline.refreshAudioConfig(withPmt(original)))
+            val pending = fixture.feedAac(next)
+            assertTrue(fixture.pipeline.refreshAudioConfig(withPmt(updated)))
+            assertEquals(
+                withPmt(updated).audio,
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio,
+            )
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, withPmt(null)).switchedAudio)
+            assertTrue(fixture.pipeline.refreshAudioConfig(withPmt(updated)))
+            assertTrue(fixture.pipeline.refreshAudioConfig(withPmt(null)))
+            assertEquals(0, pending.releases)
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun verifyUnsignaledAacChecksCompleteLayout() {
+        val surround = aacBytes("fff14c00049ffca09900a000211000000000010000000000001100000000000300000038")
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(surround)
+            assertContentEquals(aacBytes("118004c8050001088000"), fixture.configuredAacAsc())
+            assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
         }
     }
 
@@ -3317,9 +3378,19 @@ class PlaybackFilterAdmissionTest {
             try {
                 assertEquals(1, fixture.feedAac(pce21).releases)
                 assertFalse(AacProbeBoundary.failNext.get())
+                AacProbeBoundary.failNext.set(true)
+                AacProbeBoundary.failNextRecovery.set(true)
+                assertEquals(1, fixture.feedAac(noPce21).releases)
+                assertFalse(AacProbeBoundary.failNextRecovery.get())
             } finally {
                 AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextRecovery.set(false)
             }
+            val duplicated = aacBytes("fff94c0003fffca0988080042203ac104320640001900002064000190000e0")
+            assertEquals(1, fixture.feedAac(duplicated).releases)
+            AacProbeBoundary.failNext.set(true)
+            assertEquals(1, fixture.feedAac(duplicated).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
             assertEquals(0, first.releases)
             assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
             assertTrue(fixture.unavailable.isEmpty())
@@ -3366,10 +3437,12 @@ class PlaybackFilterAdmissionTest {
         registerAacDecoder()
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
-        for (frame in listOf(program, corrupt)) {
+        val trailingByte = (program + byteArrayOf(0)).apply { this[5] = (this[5].toInt() + 32).toByte() }
+        for (frame in listOf(program, corrupt, trailingByte)) {
             withAacStartup("128005440100200000") { fixture, _ ->
                 AacProbeBoundary.failNext.set(frame === corrupt)
-                AacProbeBoundary.failNextSignaledConfiguration.set(true)
+                AacProbeBoundary.failNextSignaledConfiguration.set(frame !== trailingByte)
+                AacProbeBoundary.failNextInheritedMatch.set(frame === trailingByte)
                 try {
                     fixture.feedAac(frame)
                     assertEquals(
@@ -3380,6 +3453,7 @@ class PlaybackFilterAdmissionTest {
                 } finally {
                     AacProbeBoundary.failNext.set(false)
                     AacProbeBoundary.failNextSignaledConfiguration.set(false)
+                    AacProbeBoundary.failNextInheritedMatch.set(false)
                 }
             }
         }
@@ -3987,9 +4061,9 @@ class PlaybackFilterAdmissionTest {
                     assertTrue(undecidable.hasProgramConfig)
                     assertNull(undecidable.dualMono)
                     assertFailsWith<IllegalArgumentException> { NativeAribSiParser.probeAacConfiguration(invalidPce3, null) }
-                    feed(filter, invalidPce3)
+                    assertEquals(1, feed(filter, invalidPce3).releases)
                     val same = feed(filter, noPce4)
-                    supplyCodecInputs(codec, 2)
+                    supplyCodecInputs(codec, 1)
                     assertTrue(oldCodec.lastInputBlock === same.block)
                     assertEquals(previousGeneration, fixture.pipeline.currentPlaybackGenerationForTest())
                 }
@@ -7352,14 +7426,17 @@ class PlaybackFilterAdmissionTest {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
             observedElementOrder: Int,
+            verifiedProgramConfig: Boolean,
             completeFrameOnly: Boolean,
         ): AacConfigurationProbeDto {
-            if (asc != null && failNextSignaledConfiguration.getAndSet(false)) {
-                throw NativeSiException("JNI_INPUT", "明示ASC照合の障害注入")
-            }
-            if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
-                throw NativeSiException("JNI_INPUT", "新ASC合成の障害注入")
-            }
+            val failure =
+                when {
+                    completeFrameOnly && failNextRecovery.getAndSet(false) -> "構成回復の障害注入"
+                    asc != null && failNextSignaledConfiguration.getAndSet(false) -> "明示ASC照合の障害注入"
+                    inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false) -> "新ASC合成の障害注入"
+                    else -> null
+                }
+            if (failure != null) throw NativeSiException("JNI_INPUT", failure)
             return Shadow.directlyOn(
                 parser,
                 NativeAribSiParser.Companion::class.java,
@@ -7372,6 +7449,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, verifiedProgramConfig),
                 ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeFrameOnly),
             )
         }
@@ -7467,6 +7545,7 @@ class PlaybackFilterAdmissionTest {
 
         companion object {
             val failNext = AtomicBoolean()
+            val failNextRecovery = AtomicBoolean()
 
             @Volatile var failRecheck: ByteArray? = null
             val recheckCount = AtomicInteger()

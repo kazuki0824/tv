@@ -263,9 +263,10 @@ class PlaybackPipeline(
         val isAudio: Boolean,
     ) {
         var startupAacLayout: AacFramePresentationDto? = null
-        var startupAacVerifiedFormat: MediaFormat? = null
+        var verifiedAacFormat: MediaFormat? = null
+        var verifiedAacInputCurrent: (() -> Boolean)? = null
         var startupAacObservationFailed = false
-        var startupAacConfigurationError: IllegalArgumentException? = null
+        var aacConfigurationError: IllegalArgumentException? = null
     }
 
     // 不一致を確定しても、新しいASCを決められるとは限らない。
@@ -899,15 +900,16 @@ class PlaybackPipeline(
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && CodecFormatPolicy.sameVideoConfiguration(previous.video, selection.video)
+        val samePid = previousAudio?.elementaryPid == audio.elementaryPid
         val sameAudioFormat =
             previous != null &&
                 CodecFormatPolicy.sameAudioConfiguration(previous, selection) { asc ->
-                    asc != null && audioDecoder?.matchesConfiguredAac(asc) == true
+                    sameVideoClock && audioDecoder?.matchesConfiguredAac(asc, sameInput = samePid) == true
                 }
         val sameAudioGraph =
             sameVideoClock && sameAudioFormat &&
-                audioDecoder?.canKeepChannelConfiguration(selection.audioChannelConfiguration) == true
-        val samePid = previousAudio?.elementaryPid == audio.elementaryPid
+                audioDecoder?.canKeepChannelConfiguration(selection.audioChannelConfiguration) == true &&
+                (samePid || audioDecoder?.canReuseAacOnNewInput() == true)
         if (sameAudioGraph && samePid && audioFilter != null) {
             val switchGeneration = playbackGeneration
             val applied =
@@ -1232,7 +1234,7 @@ class PlaybackPipeline(
             }
             val updatedAudio =
                 selection.audio?.takeIf {
-                    (current.audio?.codecFacts?.audioConfigHex == null) != (it.codecFacts.audioConfigHex == null)
+                    current.audio?.codecFacts?.audioConfigHex != it.codecFacts.audioConfigHex
                 }
             if (updatedAudio != null) decoder?.updateAacSignaling(updatedAudio, sameInput = true)
             decoder?.channelConfiguration = configuration
@@ -1709,7 +1711,12 @@ class PlaybackPipeline(
     }
 
     private fun onCompressedInputQueued(sample: MediaSample) {
-        if (sample.isAudio) audioInputQueued = true else videoInputQueued = true
+        if (sample.isAudio) {
+            audioInputQueued = true
+            audioDecoder?.onAacInputQueued(sample)
+        } else {
+            videoInputQueued = true
+        }
         maybeStartMediaSync()
     }
 
@@ -2133,7 +2140,7 @@ class PlaybackPipeline(
             }
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
-            val savedError = sample.startupAacConfigurationError
+            val savedError = sample.aacConfigurationError
             if (savedError is AacConfigurationProbeException && !savedError.disproved && !savedError.unsupportedFrame) {
                 throw UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError)
             }
@@ -2156,7 +2163,7 @@ class PlaybackPipeline(
                         NativeAribSiParser.adtsPresentation(bytes)
                     }
             if (!completeLc && observation?.status != AacProbeStatusDto.Ready) {
-                sample.startupAacConfigurationError?.let { error ->
+                sample.aacConfigurationError?.let { error ->
                     throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
                 }
                 discardStartupFrame(sample)
@@ -2464,7 +2471,7 @@ class PlaybackPipeline(
                 startupHeaderInput(sample).get(frame)
                 val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
-                val savedError = sample.startupAacConfigurationError
+                val savedError = sample.aacConfigurationError
                 val knownRejected =
                     savedError != null &&
                         canDiscardStartupCandidate(
@@ -2478,7 +2485,7 @@ class PlaybackPipeline(
                     onSampleRejected("STARTUP_AAC_UNSUPPORTED_EVENT size=${sample.size}")
                     continue
                 }
-                if (mismatch(frame, observed, sample.startupAacVerifiedFormat)) {
+                if (mismatch(frame, observed, sample.verifiedAacFormat)) {
                     pending.remove()
                     releaseMediaSample(sample)
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
@@ -2834,6 +2841,7 @@ class PlaybackPipeline(
         private var startupAacFormat: MediaFormat? = null
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
+        private var submittedAacAsc: ByteArray? = null
         private var configuredAacMatchesInput = false
         private var configuredFrontPair: AacFrontPairDto? = null
         private var configuredFrontPairNeedsRetry = false
@@ -2862,17 +2870,44 @@ class PlaybackPipeline(
 
         // ASCの指定解除は、同じ入力で構成を確認した場合だけ引き継ぐ。
         @Suppress("ReturnCount")
-        fun matchesConfiguredAac(asc: String?): Boolean {
+        fun matchesConfiguredAac(
+            asc: String?,
+            sameInput: Boolean = true,
+        ): Boolean {
             val configured = configuredAacAsc?.takeIf { hasConfiguredCodec() } ?: return false
-            if (asc != null) return NativeAribSiParser.sameSignaledAacDecoderConfiguration(configured, asc)
-            if (aacInputCurrent?.invoke() != true) return false
+            val currentInput = sameInput && aacInputCurrent?.invoke() == true
+            val submitted = submittedAacAsc.takeIf { currentInput }
+            if (asc != null) {
+                return NativeAribSiParser.sameSignaledAacDecoderConfiguration(submitted ?: configured, asc)
+            }
+            if (!currentInput) return false
             val verified = verifiedAacInputFormat?.let(::aacAsc) ?: return false
             return try {
-                NativeAribSiParser.sameAacDecoderConfiguration(verified, configured)
+                NativeAribSiParser.sameAacDecoderConfiguration(verified, submitted ?: configured)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 false
             }
+        }
+
+        // 新PIDへはCodec設定を再利用できる場合だけ引き継ぐ。旧PIDのPCEは新PIDの構成根拠にしない。
+        fun canReuseAacOnNewInput(): Boolean {
+            val submitted = submittedAacAsc
+            val configured = configuredAacAsc
+            if (submitted == null || configured == null) return true
+            return try {
+                NativeAribSiParser.sameAacDecoderConfiguration(submitted, configured)
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                false
+            }
+        }
+
+        fun onAacInputQueued(sample: MediaSample) {
+            // 受信しただけのPCEを、Codecに適用済みの構成として扱わない。
+            val format = sample.verifiedAacFormat.takeIf { sample.verifiedAacInputCurrent?.invoke() == true }
+            sample.verifiedAacInputCurrent = null
+            format?.let(::aacAsc)?.let { submittedAacAsc = it }
         }
 
         fun updateAacSignaling(
@@ -2888,6 +2923,7 @@ class PlaybackPipeline(
         fun invalidateAudioInput() {
             startupAacFormat = null
             aacInputCurrent = null
+            submittedAacAsc = null
             invalidateAacInputConfiguration()
             clearReceivedAacPresentation()
             onAudioPresentationChanged(generation)
@@ -2960,7 +2996,9 @@ class PlaybackPipeline(
                 configuredAacMatchesInput = false
                 return false
             }
-            return observeAac(sample, bytes, current)
+            return observeAac(sample, bytes, current).also { accepted ->
+                if (accepted && sample.verifiedAacFormat != null) sample.verifiedAacInputCurrent = current
+            }
         }
 
         @Suppress("ReturnCount", "MagicNumber")
@@ -3017,12 +3055,17 @@ class PlaybackPipeline(
             sample: MediaSample,
             frame: ByteArray,
         ): Boolean {
-            if (hasConfiguredCodec()) return false
+            if (hasConfiguredCodec()) {
+                rejectDisprovedAac(frame)
+                return false
+            }
             invalidateMismatchedStartupAsc(frame)
             // 完全ヘッダとPMTの矛盾は、起動所有者に渡して構成エラーとして通知する。
-            sample.startupAacConfigurationError =
-                stream.codecFacts.audioConfigHex?.let { signaledStartupHeaderError(frame, it) }
-            return sample.startupAacConfigurationError != null
+            sample.aacConfigurationError =
+                stream.codecFacts.audioConfigHex?.let { asc ->
+                    signaledStartupHeaderError(frame, asc, useConfigurationProbe = true)
+                }
+            return sample.aacConfigurationError != null
         }
 
         private fun observeReadyAac(
@@ -3033,8 +3076,8 @@ class PlaybackPipeline(
         ): Boolean {
             val previous = verifiedAacInputFormat
             val accepted = updateAacPresentation(sample, bytes, value, current)
-            if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
-                sample.startupAacVerifiedFormat = verifiedAacInputFormat
+            if (accepted && verifiedAacInputFormat !== previous) {
+                sample.verifiedAacFormat = verifiedAacInputFormat
             }
             return accepted
         }
@@ -3122,7 +3165,7 @@ class PlaybackPipeline(
                 if (configuration == null) return checkAacConfigurationWithoutFormat(bytes, configured)
                 val format = CodecFormatPolicy.aacAudioFormat(configuration, stream.codec)
                 verifiedAacInputFormat = format
-                if (!hasConfiguredCodec()) sample.startupAacVerifiedFormat = format
+                sample.verifiedAacFormat = format
                 if (configured != null) restartForDetectedAacFormat(format, configured)
                 val signaled = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex != null }
                 val input = aacAsc(format)
@@ -3133,19 +3176,31 @@ class PlaybackPipeline(
                     return mismatch != true
                 }
             } catch (error: IllegalArgumentException) {
-                if (current()) {
-                    if (!hasConfiguredCodec()) {
-                        sample.startupAacConfigurationError =
-                            preferSignaledAacError(bytes, error) ?: sample.startupAacConfigurationError
-                    }
-                    invalidateAacInputConfiguration()
-                    retireAacOnHeaderMismatch(bytes, configured)
-                    return allowsRejectedAac(bytes)
-                }
+                if (current()) return rejectRecoveredAac(sample, bytes, configured, error)
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
+                if (current()) return checkAacConfigurationWithoutFormat(bytes, configured)
             }
             return true
+        }
+
+        private fun rejectRecoveredAac(
+            sample: MediaSample,
+            bytes: ByteArray,
+            configured: ByteArray?,
+            error: IllegalArgumentException,
+        ): Boolean {
+            val running = hasConfiguredCodec()
+            if (!running) {
+                sample.aacConfigurationError = preferSignaledAacError(bytes, error) ?: sample.aacConfigurationError
+            }
+            if (running && error is AacConfigurationProbeException && error.disproved) {
+                rejectDisprovedAac(bytes)
+                return false
+            }
+            invalidateAacInputConfiguration()
+            retireAacOnHeaderMismatch(bytes, configured)
+            return allowsRejectedAac(bytes)
         }
 
         private fun preferSignaledAacError(
@@ -3167,6 +3222,7 @@ class PlaybackPipeline(
         private fun signaledStartupHeaderError(
             frame: ByteArray,
             asc: String,
+            useConfigurationProbe: Boolean = false,
         ): IllegalArgumentException? =
             try {
                 if (NativeAribSiParser.signaledAacHeaderMismatch(frame, asc)) {
@@ -3182,8 +3238,30 @@ class PlaybackPipeline(
                 invalid
             } catch (failure: NativeSiException) {
                 logAacPresentationFailure(failure)
+                if (useConfigurationProbe) confirmSignaledStartupError(frame, asc) else null
+            }
+
+        private fun confirmSignaledStartupError(
+            frame: ByteArray,
+            asc: String,
+        ): IllegalArgumentException? =
+            try {
+                NativeAribSiParser.probeAacConfiguration(frame, asc)
+                null
+            } catch (error: AacConfigurationProbeException) {
+                error.takeUnless { it.disproved || it.unsupportedFrame }
+            } catch (error: IllegalArgumentException) {
+                error
+            } catch (failure: NativeSiException) {
+                logAacPresentationFailure(failure)
                 null
             }
+
+        private fun rejectDisprovedAac(frame: ByteArray) {
+            invalidateAacInputConfiguration()
+            val configured = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex == null }
+            retireAacOnHeaderMismatch(frame, configured)
+        }
 
         private fun retireAacOnHeaderMismatch(
             bytes: ByteArray,
@@ -3204,16 +3282,15 @@ class PlaybackPipeline(
             bytes: ByteArray,
             configured: ByteArray?,
         ): Boolean {
-            if (configured != null && confirmAacInputConfiguration(bytes, configured) == false) {
+            val activeAsc = configuredAacAsc
+            val matches = activeAsc?.let { matchesInheritedAacConfiguration(bytes, it) }
+            discardIncompatibleVerifiedAacFormat(activeAsc, matches) { verified ->
+                matchesInheritedAacConfiguration(bytes, verified)
+            }
+            if (configured != null && matches == false) {
                 restartAfterUnsignaledAacMismatch(AacStartup(null))
-                return true
             }
-            val signaled = configuredAacAsc.takeIf { stream.codecFacts.audioConfigHex != null }
-            val matchesSignaled = signaled?.let { matchesInheritedAacConfiguration(bytes, it) }
-            discardIncompatibleVerifiedAacFormat(signaled, matchesSignaled) { verified ->
-                if (verified.contentEquals(configured)) null else matchesInheritedAacConfiguration(bytes, verified)
-            }
-            return matchesSignaled != false
+            return matches != false
         }
 
         private fun inBandAacFormat(
@@ -3244,6 +3321,11 @@ class PlaybackPipeline(
             val checkInBand = shouldCheckAacConfiguration(sameConfiguration, value, order)
             val configurationChanged = checkInBand && updateInBandAacConfiguration(sample, bytes, value, current)
             return when {
+                (sample.aacConfigurationError as? AacConfigurationProbeException)?.disproved == true &&
+                    hasConfiguredCodec() -> {
+                    false
+                }
+
                 signaledAacInputMismatch(bytes, value, configurationChanged, checkInBand) -> {
                     acceptAacPresentation(value, order, sameConfiguration)
                     false
@@ -3321,14 +3403,10 @@ class PlaybackPipeline(
         ): Boolean =
             !sameConfiguration || observed.hasProgramConfig || elementOrder != receivedAacElementOrder ||
                 (observed.fixedAdtsConfiguration && verifiedAacInputFormat == null) ||
-                needsMpeg4ProgramConfirmation(checkNotNull(observed.configuration))
-
-        private fun needsMpeg4ProgramConfirmation(configuration: AdtsConfigurationDto): Boolean =
-            configuration.mpegId == 0 &&
-                configuration.channelConfiguration == 0 &&
-                !configuredAacMatchesInput &&
-                configuredAacAsc != null &&
-                stream.codecFacts.audioConfigHex == null
+                (
+                    observed.elementOrder == null &&
+                        configuredAacAsc != null && observed.configuration?.channelConfiguration == 0
+                )
 
         // PMT指定中も、固定構成とPCEの確認結果を指定解除に備えて保持する。
         @Suppress("ReturnCount")
@@ -3342,22 +3420,17 @@ class PlaybackPipeline(
             val facts = stream.codecFacts
             val configured = configuredAacAsc.takeIf { facts.audioConfigHex == null }
             val canVerifyFormat = observed.hasProgramConfig || observed.fixedAdtsConfiguration
-            discardUnsignaledAacCandidate(observed)
-            if (configured == null && !canVerifyFormat) return false
+            if (configured == null && !canVerifyFormat) {
+                if (facts.audioConfigHex == null) {
+                    discardIncompatibleVerifiedAacFormat(null, null) { observedAacMismatch(observed, it)?.not() }
+                }
+                return false
+            }
             val format =
                 try {
                     inBandAacFormat(frame, observed)
                 } catch (error: UnsupportedCodecFormat) {
-                    rememberStartupAacError(sample, frame, error, current())
-                    if (!observed.hasProgramConfig) {
-                        // 採用できなかったヘッダを次回の継続照合に使わない。
-                        if (current()) {
-                            invalidateAacPresentation()
-                            checkAacConfigurationWithoutFormat(frame, configured)
-                        }
-                        return true
-                    }
-                    null
+                    return handleInBandAacFailure(sample, frame, configured, error, current())
                 }
             if (!current()) return false
             if (canVerifyFormat) {
@@ -3377,24 +3450,26 @@ class PlaybackPipeline(
             }
         }
 
-        private fun rememberStartupAacError(
+        private fun handleInBandAacFailure(
             sample: MediaSample,
             frame: ByteArray,
+            configured: ByteArray?,
             error: UnsupportedCodecFormat,
             current: Boolean,
-        ) {
-            if (!current || hasConfiguredCodec()) return
-            (error.cause as? IllegalArgumentException)?.let {
-                sample.startupAacConfigurationError =
-                    preferSignaledAacError(frame, it) ?: sample.startupAacConfigurationError
+        ): Boolean {
+            if (!current) return false
+            val cause = error.cause as? IllegalArgumentException
+            val failure = cause?.let { if (hasConfiguredCodec()) it else preferSignaledAacError(frame, it) }
+            if (failure != null) sample.aacConfigurationError = failure
+            val disproved = failure is AacConfigurationProbeException && failure.disproved
+            if (disproved) {
+                rejectDisprovedAac(frame)
+            } else {
+                invalidateAacInputConfiguration()
+                invalidateAacPresentation()
+                retireAacOnHeaderMismatch(frame, configured)
             }
-        }
-
-        private fun discardUnsignaledAacCandidate(observed: AacFramePresentationDto) {
-            if (stream.codecFacts.audioConfigHex != null || observed.hasProgramConfig) return
-            discardIncompatibleVerifiedAacFormat(null, null) { verified ->
-                observedAacMismatch(observed, verified)?.not()
-            }
+            return !disproved
         }
 
         private fun discardIncompatibleVerifiedAacFormat(
@@ -3419,24 +3494,6 @@ class PlaybackPipeline(
             return changed && restartPlaybackWithAacFormat(generation, AacStartup(format))
         }
 
-        // 主副の観測と回復の双方で、旧ASCと現入力の一致を同じ基準で更新する。
-        private fun confirmAacInputConfiguration(
-            frame: ByteArray,
-            configured: ByteArray,
-            observed: AacFramePresentationDto? = null,
-        ): Boolean? {
-            val observedMatch = observed?.let { NativeAribSiParser.matchesObservedAacConfiguration(it, configured) }
-            val header = observed?.configuration
-            val matches =
-                observedMatch ?: if (header == null || needsMpeg4ProgramConfirmation(header)) {
-                    matchesInheritedAacConfiguration(frame, configured)
-                } else {
-                    null
-                }
-            if (matches != null) configuredAacMatchesInput = matches
-            return matches
-        }
-
         // 不一致が確定したら、配置を合成できなくても旧Codecへの投入を止める。
         @Suppress("ReturnCount")
         private fun checkUnsignaledAacConfiguration(
@@ -3445,7 +3502,13 @@ class PlaybackPipeline(
             current: () -> Boolean,
             configured: ByteArray,
         ): Boolean {
-            if (confirmAacInputConfiguration(frame, configured, observed) != false) return false
+            val matches =
+                observedAacMismatch(observed, configured)?.not() ?: matchesInheritedAacConfiguration(frame, configured)
+            discardIncompatibleVerifiedAacFormat(configured, matches) { verified ->
+                observedAacMismatch(observed, verified)?.not() ?: matchesInheritedAacConfiguration(frame, verified)
+            }
+            if (matches != null) configuredAacMatchesInput = matches
+            if (matches != false) return false
             val replacement = observed.takeIf { it.elementOrder != null }?.let { inferUnsignaledAacFormat(frame, it) }
             if (!current()) return false
             restartAfterUnsignaledAacMismatch(AacStartup(replacement))
@@ -3624,7 +3687,7 @@ class PlaybackPipeline(
             if (inherited != null || stream.codecFacts.audioConfigHex != null) {
                 null
             } else {
-                sample?.startupAacVerifiedFormat ?: verifiedAacInputFormat?.takeIf { verified ->
+                sample?.verifiedAacFormat ?: verifiedAacInputFormat?.takeIf { verified ->
                     aacAsc(verified)?.let { asc -> matchesInheritedAacConfiguration(bytes, asc) } == true
                 }
             }

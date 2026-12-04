@@ -8,5 +8,6 @@ data class AacFramePresentationDto(
     val frontPair: AacFrontPairDto?,
     val elementOrder: Int?,
     val hasProgramConfig: Boolean,
-    val fixedAdtsConfiguration: Boolean
+    val fixedAdtsConfiguration: Boolean,
+    val verifiedProgramConfig: Boolean
 )

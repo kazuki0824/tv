@@ -36,6 +36,7 @@ pub struct AacFramePresentationDto {
     pub element_order: Option<i32>,
     pub has_program_config: bool,
     pub fixed_adts_configuration: bool,
+    pub verified_program_config: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,6 +78,7 @@ impl AacFramePresentationDto {
             element_order: None,
             has_program_config: false,
             fixed_adts_configuration: false,
+            verified_program_config: false,
         }
     }
 }

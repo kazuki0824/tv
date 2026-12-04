@@ -331,6 +331,7 @@ class NativeAribSiParser : AutoCloseable {
                     adtsConfiguration?.samplingFrequencyIndex ?: -1,
                     adtsConfiguration?.channelConfiguration ?: -1,
                     observed?.elementOrder ?: -1,
+                    observed?.verifiedProgramConfig == true,
                     completeFrameOnly,
                 )
             return when (result.status) {
@@ -522,6 +523,7 @@ class NativeAribSiParser : AutoCloseable {
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
             observedElementOrder: Int,
+            verifiedProgramConfig: Boolean,
             completeFrameOnly: Boolean,
         ): com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 
