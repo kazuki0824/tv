@@ -3230,8 +3230,7 @@ class PlaybackPipeline(
             if (!sameInput) return configuredAacFormat.takeIf { configuredAacMatchesInput }
 
             // 旧Filterで確認した構成を候補にし、新Filterでの照合までは確定しない。
-            val withdrawal = pendingAacWithdrawal
-            if (withdrawal == null) return configuredAacFormat.takeIf { confirmedAacForOutputRestart }
+            val withdrawal = pendingAacWithdrawal ?: return configuredAacFormat.takeIf { confirmedAacForOutputRestart }
             val observed = verifiedAacInputFormat ?: withdrawal
             val configured = configuredAacAsc ?: return null
             val inBand = aacAsc(observed) ?: return null
@@ -4021,12 +4020,10 @@ class PlaybackPipeline(
             if (audioTrack == null) return
             val received = receivedAacFrame
             val fact = eitDualMono ?: received?.dualMono.takeIf { aacInputCurrent?.invoke() == true }
+            val observedLayout = if (aacInputCurrent?.invoke() == true) received else null
             val matchesLayout =
-                if (aacInputCurrent?.invoke() == true && received?.dualMono != null) {
-                    received.frontPair == configuredFrontPair && received.dualMono == true
-                } else {
-                    stream.codecFacts.audioConfigHex != null
-                }
+                observedLayout?.dualMono?.let { it && observedLayout.frontPair == configuredFrontPair }
+                    ?: (stream.codecFacts.audioConfigHex != null)
             val available =
                 independentStereo && configuredFrontPair != null && matchesLayout &&
                     fact == true && !(aacInputCurrent?.invoke() == true && signaledAacContradicted)
