@@ -736,7 +736,7 @@ mod tests {
                 (AacConfigurationProbe::Ready { configuration }, Some(asc)) => {
                     assert_eq!(configuration.audio_specific_config_hex, asc);
                 }
-                (AacConfigurationProbe::Pending, None) => {}
+                (AacConfigurationProbe::Disproved { .. }, None) => {}
                 _ => panic!("帯域内PCEの構成照合結果が異なります"),
             }
         }
@@ -755,7 +755,7 @@ mod tests {
         ] {
             assert!(matches!(
                 probe_adts_configuration(invalid, None, true),
-                AacConfigurationProbe::Pending
+                AacConfigurationProbe::Disproved { .. }
             ));
         }
     }
