@@ -440,7 +440,8 @@ class NativeAribSiParser : AutoCloseable {
         internal fun inspectInheritedAacConfiguration(
             frame: ByteArray,
             asc: ByteArray,
-        ): AacConfigurationMatchDto = nativeMatchesInheritedAacConfiguration(frame, asc, false)
+            headerOnly: Boolean = false,
+        ): AacConfigurationMatchDto = nativeMatchesInheritedAacConfiguration(frame, asc, headerOnly)
 
         internal fun observedAacHeaderMismatch(
             frame: AacFramePresentationDto,
@@ -459,7 +460,7 @@ class NativeAribSiParser : AutoCloseable {
             frame: ByteArray,
             asc: ByteArray,
             headerOnly: Boolean = false,
-        ): Boolean? = nativeMatchesInheritedAacConfiguration(frame, asc, headerOnly).matches
+        ): Boolean? = inspectInheritedAacConfiguration(frame, asc, headerOnly).matches
 
         internal fun signaledAacHeaderMismatch(
             frame: ByteArray,
