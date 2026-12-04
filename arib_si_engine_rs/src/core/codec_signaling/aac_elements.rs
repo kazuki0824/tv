@@ -80,11 +80,7 @@ pub(super) fn adts_payload_offset(sync_low: u8, raw_data_blocks: u8) -> usize {
 
 #[cfg(test)]
 fn adts_presentation(frame: &[u8]) -> Option<AacPresentation> {
-    parse_frame(frame).map(|parsed| parsed.presentation)
-}
-
-pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame<'_>> {
-    parse_frame_with_header(frame, &read_adts_header(frame)?)
+    parse_frame_with_header(frame, &read_adts_header(frame)?).map(|parsed| parsed.presentation)
 }
 
 pub(super) fn parse_frame_with_header<'a>(
