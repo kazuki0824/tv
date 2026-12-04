@@ -679,9 +679,8 @@ pub fn probe_adts_configuration_with_observed_layout(
             (object_type << 3) | (frequency_index >> 1),
             ((frequency_index & 1) << 7) | (configuration << 3),
         ];
-        let (channel_count, config_bytes) = if let Some(count) =
-            channel_count_for_configuration(configuration)
-        {
+        let fixed_channels = channel_count_for_configuration(configuration);
+        let (channel_count, config_bytes) = if let Some(count) = fixed_channels {
             (count, prefix.to_vec())
         } else {
             let payload = &bytes[cursor + header_size..frame_end.min(bytes.len())];
@@ -694,9 +693,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                     return AacConfigurationProbe::Pending;
                 }
                 let first_elements = infer_missing_pce_layout
-                    .then(|| {
-                        configuration_elements_without_pce(bytes, cursor, frame_end, observation)
-                    })
+                    .then(|| elements_without_pce(bytes, cursor, &header, observation))
                     .flatten();
                 if let Some(first_elements) = first_elements {
                     // STD-B32 5.2.3(2): 2 SCEは両方前方、CPE→SCE/CPEは前方と後方。
@@ -824,27 +821,22 @@ pub fn probe_adts_configuration_with_observed_layout(
     AacConfigurationProbe::Pending
 }
 
-fn configuration_elements_without_pce(
+fn elements_without_pce(
     bytes: &[u8],
     cursor: usize,
-    frame_end: usize,
+    header: &aac_elements::AdtsHeader,
     observation: Option<AacProbeObservation>,
 ) -> Option<[(u8, u8); 2]> {
-    if let Some((configuration, order)) = observation.and_then(|observed| {
-        observed
-            .element_order
-            .map(|order| (observed.configuration, order))
-    }) {
-        if cursor == 0
-            && frame_end == bytes.len()
-            && aac_elements::adts_frame_header(bytes).is_some_and(|header| {
-                header.length == frame_end && header.configuration == configuration
-            })
+    let frame_end = cursor + header.length;
+    if cursor == 0 && frame_end == bytes.len() {
+        if let Some(order) = observation
+            .filter(|observed| observed.configuration == header.configuration)
+            .and_then(|observed| observed.element_order)
         {
             return Some(unpack_element_order(order));
         }
     }
-    let frame = aac_elements::parse_frame(&bytes[cursor..frame_end])?;
+    let frame = aac_elements::parse_frame_with_header(&bytes[cursor..frame_end], header)?;
     frame
         .program_config
         .is_none()
@@ -893,20 +885,14 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
         return None;
     }
     let config = read_asc_program_config(&mut bits, &header)?;
-    let extension_bytes = asc.len() - config.comment_range.end;
-    if extension_bytes == 0 {
-        return Some(config);
+    match semantic_asc_tail(asc, bits.offset)? {
+        AacSyncExtension::Absent
+        | AacSyncExtension::Signaled {
+            frequency: None,
+            ps: None,
+        } => Some(config),
+        AacSyncExtension::Signaled { .. } => None,
     }
-    if bits.read(11)? != 0x2b7 || bits.object_type()? != 5 || bits.read(1)? != 0 {
-        return None;
-    }
-    // SBR無効の後はゼロ埋め、またはPS無効の拡張に続くゼロ埋めだけを認める。
-    let valid_tail = match extension_bytes {
-        3 => bits.read(7)? == 0,
-        4 => bits.read(11)? == 0x548 && bits.read(1)? == 0 && bits.read(3)? == 0,
-        _ => false,
-    };
-    valid_tail.then_some(config)
 }
 
 fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
@@ -1155,8 +1141,14 @@ fn comparison_asc(
         return Some((header, 0, Some(program), bits.offset));
     }
     channel_count_for_configuration(header.channel_configuration)?;
-    let flags = bits.read(3)?;
-    (flags & 3 == 0).then_some((header, flags, None, bits.offset))
+    let flags = bits.read(2)?;
+    let delay = if flags & 1 != 0 { bits.read(14)? } else { 0 };
+    let extension = bits.read(1)?;
+    if extension != 0 && bits.read(1)? != 0 {
+        return None;
+    }
+    let settings = (flags << 15) | (delay << 1) | extension;
+    Some((header, settings, None, bits.offset))
 }
 
 fn same_asc_tail(first: &[u8], first_bit: usize, second: &[u8], second_bit: usize) -> bool {
@@ -1501,6 +1493,50 @@ mod tests {
         assert!(!same_aac_decoder_configuration(
             &[0x11, 0x94],
             &[0x17, 0x80, 0x5d, 0xc0, 0x10]
+        ));
+        for (indexed, explicit) in [
+            (
+                &[0x11, 0x91, 0x00][..],
+                &[0x17, 0x80, 0x5d, 0xc0, 0x11, 0x00][..],
+            ),
+            (
+                &[0x11, 0x92, 0x00, 0x78][..],
+                &[0x17, 0x80, 0x5d, 0xc0, 0x12, 0x00, 0x78][..],
+            ),
+            (
+                &[0x11, 0x92, 0x00, 0x7c][..],
+                &[0x17, 0x80, 0x5d, 0xc0, 0x12, 0x00, 0x7c][..],
+            ),
+            (
+                &[0x11, 0x96, 0x00, 0x7c][..],
+                &[0x17, 0x80, 0x5d, 0xc0, 0x16, 0x00, 0x7c][..],
+            ),
+            (
+                &[0x2b, 0x11, 0x8b, 0x00, 0x3e][..],
+                &[0x2f, 0x80, 0x2e, 0xe0, 0x11, 0x8b, 0x00, 0x3e][..],
+            ),
+            (
+                &[0x2b, 0x11, 0x8b, 0x00, 0x3e][..],
+                &[0x2b, 0x17, 0x80, 0x5d, 0xc0, 0x0b, 0x00, 0x3e][..],
+            ),
+            (
+                &[0x2b, 0x11, 0x8b, 0x00, 0x3e][..],
+                &[
+                    0x2f, 0x80, 0x2e, 0xe0, 0x17, 0x80, 0x5d, 0xc0, 0x0b, 0x00, 0x3e,
+                ][..],
+            ),
+        ] {
+            assert!(same_aac_decoder_configuration(indexed, explicit));
+            assert!(same_aac_decoder_configuration(explicit, indexed));
+            assert!(same_in_band_aac_decoder_configuration(indexed, explicit));
+        }
+        assert!(!same_aac_decoder_configuration(
+            &[0x11, 0x92, 0x00, 0x78],
+            &[0x11, 0x92, 0x00, 0x80]
+        ));
+        assert!(!same_aac_decoder_configuration(
+            &[0x11, 0x91],
+            &[0x17, 0x80, 0x5d, 0xc0, 0x11, 0x00]
         ));
         let pce_explicit = [
             0x17, 0x80, 0x5d, 0xc0, 0x00, 0x04, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00,
