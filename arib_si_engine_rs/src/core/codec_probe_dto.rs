@@ -2,6 +2,24 @@ use crate::codec_signaling::{AacAdtsConfiguration, AacConfigurationProbe};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AacConfigurationMatchDto {
+    Unknown,
+    Mismatch,
+    Match,
+    Corrupt,
+}
+
+impl From<Option<bool>> for AacConfigurationMatchDto {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Match,
+            Some(false) => Self::Mismatch,
+            None => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AacProbeStatusDto {
     Pending,
     Invalid,
