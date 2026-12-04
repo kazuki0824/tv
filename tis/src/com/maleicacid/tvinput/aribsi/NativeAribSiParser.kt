@@ -393,19 +393,9 @@ class NativeAribSiParser : AutoCloseable {
         internal fun sameSignaledAacDecoderConfiguration(
             first: String,
             second: String,
-        ): Boolean = compareSignaledAacDecoderConfiguration(second) { codecConfigBytes(first, MAX_SIGNALED_ASC_BYTES) }
-
-        internal fun sameSignaledAacDecoderConfiguration(
-            first: ByteArray,
-            second: String,
-        ): Boolean = compareSignaledAacDecoderConfiguration(second) { first }
-
-        private inline fun compareSignaledAacDecoderConfiguration(
-            second: String,
-            first: () -> ByteArray,
         ): Boolean =
             try {
-                sameAacDecoderConfiguration(first(), codecConfigBytes(second, MAX_SIGNALED_ASC_BYTES))
+                sameAacDecoderConfiguration(signaledAacAsc(first), signaledAacAsc(second))
             } catch (_: IllegalArgumentException) {
                 false
             } catch (error: NativeSiException) {
@@ -414,11 +404,55 @@ class NativeAribSiParser : AutoCloseable {
             }
 
         @JvmStatic
+        private external fun nativeSameEffectiveAacDecoderConfiguration(
+            configured: ByteArray,
+            submitted: ByteArray,
+            requested: ByteArray,
+        ): Boolean
+
+        internal fun sameEffectiveAacDecoderConfiguration(
+            configured: ByteArray,
+            submitted: ByteArray?,
+            requested: ByteArray,
+        ): Boolean =
+            if (submitted == null) {
+                sameAacDecoderConfiguration(configured, requested)
+            } else {
+                nativeSameEffectiveAacDecoderConfiguration(configured, submitted, requested)
+            }
+
+        internal fun signaledAacAsc(hex: String): ByteArray = codecConfigBytes(hex, MAX_SIGNALED_ASC_BYTES)
+
+        @JvmStatic
         private external fun nativeMatchesInheritedAacConfiguration(
             frame: ByteArray,
             asc: ByteArray,
             headerOnly: Boolean,
         ): Int
+
+        internal fun inspectInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+        ): AacInheritedMatch =
+            when (nativeMatchesInheritedAacConfiguration(frame, asc, false)) {
+                0 -> AacInheritedMatch.Mismatch
+                1 -> AacInheritedMatch.Match
+                2 -> AacInheritedMatch.Corrupt
+                else -> AacInheritedMatch.Unknown
+            }
+
+        internal fun observedAacHeaderMismatch(
+            frame: AacFramePresentationDto,
+            ascHex: String,
+        ): Boolean {
+            val configuration = frame.configuration ?: return false
+            return nativeMatchesObservedAacConfiguration(
+                configuration.samplingFrequencyIndex,
+                configuration.channelConfiguration,
+                -1,
+                signaledAacAsc(ascHex),
+            ) == 0
+        }
 
         internal fun matchesInheritedAacConfiguration(
             frame: ByteArray,
@@ -531,4 +565,13 @@ class NativeAribSiParser : AutoCloseable {
             System.loadLibrary("maleicacid_arib_si_engine_jni")
         }
     }
+}
+
+internal enum class AacInheritedMatch(
+    val matches: Boolean?,
+) {
+    Match(true),
+    Mismatch(false),
+    Corrupt(null),
+    Unknown(null),
 }
