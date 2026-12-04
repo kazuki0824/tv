@@ -3657,6 +3657,56 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun configuredPmtRejectsLaterIncompatiblePce() {
+        registerAacDecoder()
+        val pce21 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        withAacStartup("118004c40400211000") { fixture, _ ->
+            val first = fixture.feedAac(pce22)
+            assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+            val rejected = fixture.feedAac(pce21)
+            assertEquals(1, rejected.releases)
+            assertEquals(0, first.releases)
+            assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+            assertTrue(fixture.unavailable.isEmpty())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun heldPceRetainsItsOwnCoreAfterTransientProbeFailure() {
+        registerAacDecoder()
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        withAacStartup("118004c40400211000") { fixture, _ ->
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            try {
+                val held = fixture.feedAac(pce22)
+                assertEquals(0, held.releases)
+                val selected = fixture.feedAac(pce22)
+                assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+                assertEquals(0, held.releases)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(2)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = {
+                    submitted.add(native.lastInputBlock)
+                    queued.countDown()
+                }
+                repeat(2) { postCodecCallback(codec, 1, it, null) }
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertEquals(listOf(held.block, selected.block), submitted)
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextInferredConfiguration.set(false)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun heAacPmtKeepsConfirmedLcCoreOnPresentationFailure() {
         registerAacDecoder(includeHe = true)
         val asc = "29900800"
