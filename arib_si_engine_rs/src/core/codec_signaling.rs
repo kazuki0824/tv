@@ -871,6 +871,27 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
     valid_tail.then_some(config)
 }
 
+fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
+    let mut bits = AudioConfigBits { bytes: asc, offset: 0 };
+    let header = read_asc_header(&mut bits)?;
+    read_asc_program_config(&mut bits, &header)
+}
+
+fn same_program_fields(
+    first: &ProgramConfig<'_>,
+    a: &[u8],
+    second: &ProgramConfig<'_>,
+    b: &[u8],
+) -> bool {
+    let length = first.fields_end - first.fields_start;
+    if length != second.fields_end - second.fields_start {
+        return false;
+    }
+    let mut left = AudioConfigBits { bytes: a, offset: first.fields_start };
+    let mut right = AudioConfigBits { bytes: b, offset: second.fields_start };
+    (0..length).all(|_| left.read(1) == right.read(1))
+}
+
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
     let config = lc_asc_program_config(asc)?;
     if !config.is_horizontal() {
@@ -893,7 +914,7 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
     // 一致の確定には、単一ブロックの音声要素を検証する。
     let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
     if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
-        if let Some(config) = lc_asc_program_config(asc) {
+        if let Some(config) = core_asc_program_config(asc) {
             return Some(
                 !parsed.has_program_config
                     && adts.sampling_frequency_index == i32::from(config.frequency_index)
@@ -967,7 +988,7 @@ fn matches_aac_layout(
                 && audio_frequency(frequency_index)? == fixed.sampling_frequency,
         );
     }
-    let config = lc_asc_program_config(asc)?;
+    let config = core_asc_program_config(asc)?;
     if has_program_config || channel_configuration != 0 || frequency_index != config.frequency_index
     {
         return Some(false);
@@ -1040,8 +1061,7 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
     Some(
         a.frequency_index == b.frequency_index
             && a.object_type == b.object_type
-            && a.element_tags == b.element_tags
-            && a.arib_element_order == b.arib_element_order
+            && same_program_fields(&a, first, &b, second)
             && a.element_heights
                 .as_ref()
                 .zip(b.element_heights.as_ref())
@@ -1218,6 +1238,14 @@ mod tests {
             Some(false)
         );
         assert_eq!(same_aac_core_configuration(&raised, &raised), Some(true));
+        let side = [0x11, 0x80, 0x04, 0xc8, 0x41, 0x00, 0x01, 0x08, 0x80, 0x00];
+        let back = [0x11, 0x80, 0x04, 0xc8, 0x05, 0x00, 0x01, 0x08, 0x80, 0x00];
+        assert_eq!(same_aac_core_configuration(&side, &back), Some(false));
+        assert_eq!(same_aac_core_configuration(&side, &side), Some(true));
+        let he = [0x2b, 0x01, 0x88, 0x02, 0xc2, 0x02, 0x00, 0x10, 0x00, 0x03, 0xac, 0x10, 0x43];
+        let lc = [0x13, 0x00, 0x05, 0x84, 0x04, 0x00, 0x20, 0x00, 0x03, 0xac, 0x10, 0x43];
+        assert_eq!(same_aac_core_configuration(&he, &lc), Some(true));
+        assert_eq!(matches_observed_aac_configuration(6, 0, Some(0x1011), &he), Some(false));
     }
 
     #[test]
