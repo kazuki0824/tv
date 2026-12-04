@@ -2405,7 +2405,7 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
-        @Suppress("ReturnCount", "MagicNumber", "CyclomaticComplexMethod")
+        @Suppress("ReturnCount", "MagicNumber", "CyclomaticComplexMethod", "ThrowsCount")
         private fun scanStartupAac(sample: MediaSample): MediaFormat? {
             if (sample.size !in 7..8191) {
                 discardStartupFrame(sample)
@@ -3302,7 +3302,9 @@ class PlaybackPipeline(
                 invalidateMismatchedStartupAsc(copyAacSample(mapped))
                 return false
             }
-            val signaledAsc = configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
+            val signaledAsc = configuredAacAsc.takeIf {
+                hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null
+            }
             if (signaledAsc != null) {
                 val header = copyAacSample(mapped.duplicate()) ?: return true
                 if (hasAacHeaderMismatch(header, signaledAsc)) return false
@@ -3365,10 +3367,11 @@ class PlaybackPipeline(
             if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
                 sample.startupAacVerifiedFormat = verifiedAacInputFormat
             }
-            val signaledAsc = configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
-            if (accepted && current() && value.hasProgramConfig && signaledAsc != null &&
-                verifiedAacInputFormat !== previous
-            ) {
+            val signaledAsc = configuredAacAsc.takeIf {
+                hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null
+            }
+            val changedPce = value.hasProgramConfig && verifiedAacInputFormat !== previous
+            if (accepted && current() && changedPce && signaledAsc != null) {
                 val input = verifiedAacInputFormat?.let(::aacAsc)
                 if (input != null && confirmedCoreMismatch(input, signaledAsc) == true) return false
             }
@@ -3949,7 +3952,8 @@ class PlaybackPipeline(
                             stream.codecFacts.copy(audioConfigHex = null),
                             stream.codec,
                             observed = observed,
-                        )?.let(::aacAsc)
+                        )
+                            ?.let(::aacAsc)
                     } catch (error: NativeSiException) {
                         logAacPresentationFailure(error)
                         null
