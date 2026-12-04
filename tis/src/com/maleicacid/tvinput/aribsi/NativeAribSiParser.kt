@@ -364,12 +364,14 @@ class NativeAribSiParser : AutoCloseable {
         private external fun nativeSameAacDecoderConfiguration(
             first: ByteArray,
             second: ByteArray,
+            inBandPce: Boolean,
         ): Boolean
 
         internal fun sameAacDecoderConfiguration(
             first: ByteArray,
             second: ByteArray,
-        ): Boolean = nativeSameAacDecoderConfiguration(first, second)
+            inBandPce: Boolean = false,
+        ): Boolean = nativeSameAacDecoderConfiguration(first, second, inBandPce)
 
         @JvmStatic
         private external fun nativeSameAacCoreConfiguration(

@@ -282,6 +282,7 @@ struct ProgramConfig<'a> {
     fields_end: usize,
     channel_element_counts: [u8; 4],
     channel_element_start: usize,
+    mixdown_start: usize,
     comment_range: std::ops::Range<usize>,
     element_heights: Option<ProgramElementHeights<'a>>,
 }
@@ -320,6 +321,7 @@ fn read_program_config<'a>(
     if coupling != 0 && !allow_mixdown {
         return None;
     }
+    let mixdown_start = bits.offset;
     let mono_mixdown = bits.read(1)? != 0;
     if mono_mixdown {
         if !allow_mixdown {
@@ -390,6 +392,7 @@ fn read_program_config<'a>(
         fields_end,
         channel_element_counts: [front as u8, side as u8, back as u8, lfe as u8],
         channel_element_start,
+        mixdown_start,
         comment_range: comment_start..comment_end,
         element_heights: comment
             .and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
@@ -816,7 +819,10 @@ fn configuration_elements_without_pce(
         }
     }
     let frame = aac_elements::parse_frame(&bytes[cursor..frame_end])?;
-    (!frame.has_program_config).then_some(frame.first_elements)
+    frame
+        .program_config
+        .is_none()
+        .then_some(frame.first_elements)
 }
 
 fn unpack_element_order(order: u16) -> [(u8, u8); 2] {
@@ -894,17 +900,34 @@ fn same_program_channel_elements(
     if first.channel_element_counts != second.channel_element_counts {
         return false;
     }
-    let mut left = AudioConfigBits {
-        bytes: a,
-        offset: first.channel_element_start,
-    };
-    let mut right = AudioConfigBits {
-        bytes: b,
-        offset: second.channel_element_start,
-    };
     let [front, side, back, lfe] = first.channel_element_counts.map(usize::from);
     let element_bits = 5 * (front + side + back) + 4 * lfe;
-    (0..element_bits).all(|_| left.read(1) == right.read(1))
+    equal_config_bits(
+        a,
+        first.channel_element_start..first.channel_element_start + element_bits,
+        b,
+        second.channel_element_start..second.channel_element_start + element_bits,
+    )
+}
+
+fn equal_config_bits(
+    first: &[u8],
+    a: std::ops::Range<usize>,
+    second: &[u8],
+    b: std::ops::Range<usize>,
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut left = AudioConfigBits {
+        bytes: first,
+        offset: a.start,
+    };
+    let mut right = AudioConfigBits {
+        bytes: second,
+        offset: b.start,
+    };
+    a.into_iter().all(|_| left.read(1) == right.read(1))
 }
 
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
@@ -928,35 +951,35 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
     }
     // 一致の確定には、単一ブロックの音声要素を検証する。
     let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
-    if parsed.has_program_config {
+    if !parsed.program_config_matches {
         return None;
     }
-    if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
-        if let Some(config) = core_asc_program_config(asc) {
-            return Some(
-                adts.sampling_frequency_index == i32::from(config.frequency_index)
-                    && config.element_heights.is_some()
-                    && config.element_tags == parsed.element_tags
-                    && config
-                        .arib_element_order
-                        .map_or(true, |order| order == parsed.first_elements),
-            );
-        }
+    if adts.channel_configuration != 0 {
+        return matches_aac_layout(
+            adts.sampling_frequency_index as u8,
+            adts.channel_configuration as u8,
+            None,
+            asc,
+        );
     }
-    if !parsed.supported_arib_layout || !parsed.program_config_matches {
-        return None;
+    let config = core_asc_program_config(asc)?;
+    if let Some(program) = parsed.program_config {
+        let payload = frame.get(header.payload..)?;
+        return same_program_layout(&program, payload, &config, asc);
     }
-    matches_aac_layout(
-        adts.sampling_frequency_index as u8,
-        adts.channel_configuration as u8,
-        Some(parsed.first_elements),
-        asc,
-    )
+    if config.element_tags != parsed.element_tags {
+        return Some(false);
+    }
+    match config.arib_element_order {
+        Some(order) => Some(order == parsed.first_elements),
+        None if adts.mpeg_id == 0 && config.element_heights.is_some() => Some(true),
+        None => None,
+    }
 }
 
-/// PCEを採用できない場合にも、完全なAAC-LCのヘッダで確定した不一致だけを返す。
-pub fn has_adts_lc_header_mismatch(frame: &[u8], asc: &[u8]) -> bool {
-    complete_adts_lc_header(frame, frame.len())
+/// 完全なAAC-LCフレームの周波数・構成番号の確定した不一致を返す。
+pub fn has_adts_lc_header_mismatch(prefix: &[u8], frame_length: usize, asc: &[u8]) -> bool {
+    complete_adts_lc_header(prefix, frame_length)
         .is_some_and(|header| adts_lc_header_mismatches_asc(header.configuration, asc))
 }
 
@@ -1002,34 +1025,41 @@ fn matches_aac_layout(
     {
         return None;
     }
+    if channel_configuration != header.channel_configuration
+        || audio_frequency(frequency_index)? != header.sampling_frequency
+    {
+        return Some(false);
+    }
     if header.channel_configuration != 0 {
-        if bits.read(3)? != 0 {
-            return None;
-        }
         channel_count_for_configuration(header.channel_configuration)?;
-        return Some(
-            channel_configuration == header.channel_configuration
-                && audio_frequency(frequency_index)? == header.sampling_frequency,
-        );
+        return (bits.read(3)? == 0).then_some(true);
     }
     let config = read_asc_program_config(&mut bits, &header)?;
-    if channel_configuration != 0 || frequency_index != config.frequency_index {
-        return Some(false);
-    }
     let elements = elements?;
-    let configured_order = config.arib_element_order?;
     let mut tags = [0u16; 4];
     for (kind, tag) in elements {
-        *tags.get_mut(usize::from(kind))? |= 1 << tag;
+        let mask = config.element_tags.get(usize::from(kind))?;
+        let bit = 1 << tag;
+        if mask & bit == 0 {
+            return Some(false);
+        }
+        tags[usize::from(kind)] |= bit;
     }
-    if tags != config.element_tags {
-        return Some(false);
-    }
-    Some(elements == configured_order)
+    let configured_order = config.arib_element_order?;
+    Some(tags == config.element_tags && elements == configured_order)
 }
 
 /// ARIBのPCEテキストは無視し、FDKがPCM配置に使う高さ情報は照合する。
 pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
+    compare_aac_decoder_configuration(first, second, false)
+}
+
+/// 帯域内PCEは元のAUがデコーダへ到達するため、同じ配置なら係数もそのAUで更新できる。
+pub fn same_in_band_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
+    compare_aac_decoder_configuration(first, second, true)
+}
+
+fn compare_aac_decoder_configuration(first: &[u8], second: &[u8], in_band_pce: bool) -> bool {
     if first == second {
         return true;
     }
@@ -1043,12 +1073,16 @@ pub fn same_aac_decoder_configuration(first: &[u8], second: &[u8]) -> bool {
     }
     match (program_config(first), program_config(second)) {
         (Some(a), Some(b)) => {
-            first[..a.comment_range.start] == second[..b.comment_range.start]
+            equal_config_bits(first, 0..a.fields_start, second, 0..b.fields_start)
+                && same_program_layout(&a, first, &b, second) == Some(true)
+                && (in_band_pce
+                    || equal_config_bits(
+                        first,
+                        a.mixdown_start..a.channel_element_start,
+                        second,
+                        b.mixdown_start..b.channel_element_start,
+                    ))
                 && first[a.comment_range.end..] == second[b.comment_range.end..]
-                && a.element_heights
-                    .as_ref()
-                    .zip(b.element_heights.as_ref())
-                    .is_some_and(|(first, second)| first.values().eq(second.values()))
         }
         _ => false,
     }
@@ -1082,14 +1116,22 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
         return Some(true);
     }
     let (a, b) = (a_program?, b_program?);
+    same_program_layout(&a, first, &b, second)
+}
+
+fn same_program_layout(
+    first: &ProgramConfig<'_>,
+    a: &[u8],
+    second: &ProgramConfig<'_>,
+    b: &[u8],
+) -> Option<bool> {
+    let a_heights = first.element_heights.as_ref()?;
+    let b_heights = second.element_heights.as_ref()?;
     Some(
-        a.frequency_index == b.frequency_index
-            && a.object_type == b.object_type
-            && same_program_channel_elements(&a, first, &b, second)
-            && a.element_heights
-                .as_ref()
-                .zip(b.element_heights.as_ref())
-                .is_some_and(|(first, second)| first.values().eq(second.values())),
+        first.frequency_index == second.frequency_index
+            && first.object_type == second.object_type
+            && same_program_channel_elements(first, a, second, b)
+            && a_heights.values().eq(b_heights.values()),
     )
 }
 
@@ -1147,16 +1189,21 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     }
     let configuration = header.configuration;
     let fixed = is_fixed_adts_configuration(configuration);
-    let parsed = if fixed {
-        aac_elements::parse_lc_frame_with_header(frame, &header)
-            .filter(|parsed| parsed.program_config_matches)
-    } else {
-        aac_elements::parse_frame_with_header(frame, &header)
-    };
+    let (parsed, _, disproved) = aac_elements::inspect_lc_frame(frame, &header);
+    if disproved {
+        return AacFramePresentationDto {
+            configuration: Some(configuration),
+            ..AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid)
+        };
+    }
+    let parsed = parsed.filter(|parsed| {
+        parsed.program_config_matches
+            && (fixed || (configuration.mpeg_id == 1 && parsed.supported_arib_layout))
+    });
     let fixed_adts_configuration = fixed
         && parsed
             .as_ref()
-            .is_some_and(|parsed| !parsed.has_program_config);
+            .is_some_and(|parsed| parsed.program_config.is_none());
     let (dual_mono, front_pair, element_order, has_program_config) = match parsed {
         Some(parsed) => {
             let dual_mono = parsed.presentation == AacPresentation::DualMono;
@@ -1174,7 +1221,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
                 (configuration.mpeg_id == 1).then_some(dual_mono),
                 front_pair,
                 element_order,
-                parsed.has_program_config,
+                parsed.program_config.is_some(),
             )
         }
         None => {
@@ -1279,6 +1326,42 @@ mod tests {
             same_aac_core_configuration(&mono, &retagged_mono),
             Some(true)
         );
+        assert!(same_aac_decoder_configuration(&mono, &retagged_mono));
+        let mixdown = [0x11, 0x80, 0x04, 0xc4, 0x00, 0x00, 0x68, 0x00, 0x00];
+        assert_eq!(same_aac_core_configuration(&mono, &mixdown), Some(true));
+        assert!(!same_aac_decoder_configuration(&mono, &mixdown));
+        assert!(same_in_band_aac_decoder_configuration(&mono, &mixdown));
+        let mpeg4_pce21 = [
+            0xff, 0xf0, 0x4c, 0x00, 0x03, 0x60, 0x04, 0x79, 0x9f, 0xa0, 0x98, 0x80, 0x80, 0x04,
+            0x00, 0x00, 0x20, 0x64, 0x00, 0x01, 0x90, 0x00, 0x00, 0x0c, 0x80, 0x00, 0x70,
+        ];
+        let pce22 = [0x11, 0x80, 4, 0xc4, 4, 0, 0x21, 0x10, 0];
+        assert_eq!(
+            matches_inherited_aac_configuration(&mpeg4_pce21, &pce22),
+            Some(false)
+        );
+        let frame = [
+            0xff, 0xf8, 0x4c, 0, 2, 0x20, 4, 0x5e, 0x57, 0, 0xc8, 0, 0, 0x16, 0x40, 0, 0x38,
+        ];
+        assert_eq!(
+            matches_observed_aac_configuration(3, 0, Some(1), &mono),
+            Some(false)
+        );
+        assert_eq!(
+            matches_inherited_aac_configuration(&frame, &mono),
+            Some(false)
+        );
+        for asc in [&[0x11, 0x94][..], &[0x29, 0x90, 0x0a, 0][..]] {
+            assert_eq!(
+                matches_observed_aac_configuration(5, 2, None, asc),
+                Some(false)
+            );
+            assert_eq!(
+                matches_observed_aac_configuration(3, 1, None, asc),
+                Some(false)
+            );
+            assert_eq!(matches_observed_aac_configuration(3, 2, None, asc), None);
+        }
         let horizontal = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 0];
         let raised = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 3, 0xac, 0x10, 0x43];
         assert_eq!(
@@ -1833,10 +1916,19 @@ mod tests {
             recover(&rejected_pce),
             AacConfigurationProbe::Invalid { .. }
         ));
-        assert!(has_adts_lc_header_mismatch(&rejected_pce, &asc_48));
-        assert!(!has_adts_lc_header_mismatch(&rejected_pce, &asc_32));
+        assert!(has_adts_lc_header_mismatch(
+            &rejected_pce,
+            rejected_pce.len(),
+            &asc_48
+        ));
+        assert!(!has_adts_lc_header_mismatch(
+            &rejected_pce,
+            rejected_pce.len(),
+            &asc_32
+        ));
         assert!(!has_adts_lc_header_mismatch(
             &rejected_pce[..rejected_pce.len() - 1],
+            rejected_pce.len() - 1,
             &asc_48
         ));
         let fixed = [
@@ -2187,7 +2279,7 @@ mod tests {
         );
         assert_eq!(
             matches_inherited_aac_configuration(&frame, &[0x11, 0x92]),
-            None
+            Some(false)
         );
         assert_eq!(
             matches_inherited_aac_configuration(&frame, &asc),

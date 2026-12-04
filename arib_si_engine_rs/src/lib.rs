@@ -1023,15 +1023,20 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _class: JClass<'_>,
     first: JByteArray<'_>,
     second: JByteArray<'_>,
+    in_band_pce: jboolean,
 ) -> jboolean {
     let first = bounded_codec_bytes(&mut env, &first, 512);
     let second = bounded_codec_bytes(&mut env, &second, 512);
     match (first, second) {
-        (Ok(first), Ok(second)) => jboolean::from(
-            maleicacid_arib_si_engine_core::codec_signaling::same_aac_decoder_configuration(
-                &first, &second,
-            ),
-        ),
+        (Ok(first), Ok(second)) => {
+            use maleicacid_arib_si_engine_core::codec_signaling;
+            let compare = if in_band_pce == 0 {
+                codec_signaling::same_aac_decoder_configuration
+            } else {
+                codec_signaling::same_in_band_aac_decoder_configuration
+            };
+            jboolean::from(compare(&first, &second))
+        }
         (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
             throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
             0
@@ -1073,18 +1078,28 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     header_only: jboolean,
 ) -> jint {
     use maleicacid_arib_si_engine_core::codec_signaling;
-    let first = bounded_codec_bytes(&mut env, &first, 8191);
-    let second = bounded_codec_bytes(&mut env, &second, 512);
-    match (first, second) {
-        (Ok(first), Ok(second)) => {
-            let matches = if header_only != 0 {
-                codec_signaling::has_adts_lc_header_mismatch(&first, &second).then_some(false)
-            } else {
-                codec_signaling::matches_inherited_aac_configuration(&first, &second)
-            };
-            matches.map_or(-1, i32::from)
+    let matches = bounded_codec_bytes(&mut env, &second, 512).and_then(|asc| {
+        if header_only == 0 {
+            let frame = bounded_codec_bytes(&mut env, &first, 8191)?;
+            return Ok(codec_signaling::matches_inherited_aac_configuration(
+                &frame, &asc,
+            ));
         }
-        (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
+        let length = env
+            .get_array_length(&first)
+            .map_err(CodecInputFailure::Jni)? as usize;
+        if !(7..=8191).contains(&length) {
+            return Err(CodecInputFailure::TooLarge);
+        }
+        let mut prefix = [0i8; 7];
+        env.get_byte_array_region(&first, 0, &mut prefix)
+            .map_err(CodecInputFailure::Jni)?;
+        let prefix = prefix.map(|byte| byte as u8);
+        Ok(codec_signaling::has_adts_lc_header_mismatch(&prefix, length, &asc).then_some(false))
+    });
+    match matches {
+        Ok(result) => result.map_or(-1, i32::from),
+        Err(CodecInputFailure::Jni(error)) => {
             throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
             0
         }
