@@ -205,6 +205,19 @@ fn ca_source_variant(value: &CaMetadataSourceDto) -> &'static str {
     }
 }
 
+pub(super) fn build_aac_configuration_match<'local>(
+    env: &mut JNIEnv<'local>,
+    value: AacConfigurationMatchDto,
+) -> Result<JObject<'local>, SiJniFailure> {
+    let variant = match value {
+        AacConfigurationMatchDto::Unknown => "Unknown",
+        AacConfigurationMatchDto::Mismatch => "Mismatch",
+        AacConfigurationMatchDto::Match => "Match",
+        AacConfigurationMatchDto::Corrupt => "Corrupt",
+    };
+    generated_enum(env, "AacConfigurationMatchDto", variant)
+}
+
 fn aac_probe_status_variant(value: &AacProbeStatusDto) -> &'static str {
     match value {
         AacProbeStatusDto::Pending => "Pending",
