@@ -3707,6 +3707,29 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun failedPmtProbeDoesNotTurnConfirmedHeaderMismatchIntoCorruptFrameRejection() {
+        registerAacDecoder()
+        val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
+        val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
+        withAacStartup("128005440100200000") { fixture, _ ->
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextSignaledConfiguration.set(true)
+            try {
+                fixture.feedAac(corrupt)
+                assertEquals(
+                    PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                    fixture.unavailable.single().reason,
+                )
+                assertNull(fixture.configuredAacAsc())
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextSignaledConfiguration.set(false)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun heAacPmtKeepsConfirmedLcCoreOnPresentationFailure() {
         registerAacDecoder(includeHe = true)
         val asc = "29900800"
@@ -8254,6 +8277,9 @@ class PlaybackFilterAdmissionTest {
             observedElementOrder: Int,
             completeFrameOnly: Boolean,
         ): AacConfigurationProbeDto {
+            if (asc != null && failNextSignaledConfiguration.getAndSet(false)) {
+                throw NativeSiException("JNI_INPUT", "明示ASC照合の障害注入")
+            }
             if (inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false)) {
                 throw NativeSiException("JNI_INPUT", "新ASC合成の障害注入")
             }
@@ -8369,6 +8395,7 @@ class PlaybackFilterAdmissionTest {
             val presentationProbes = AtomicInteger()
             val confirmedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
+            val failNextSignaledConfiguration = AtomicBoolean()
             val failNextInheritedMatch = AtomicBoolean()
 
             @Volatile var inheritedMatchTarget: ByteArray? = null
