@@ -899,10 +899,15 @@ class PlaybackPipeline(
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && CodecFormatPolicy.sameVideoConfiguration(previous.video, selection.video)
         val samePid = previousAudio?.elementaryPid == audio.elementaryPid
+        var withdrawalPending = false
         val sameAudioFormat =
             previous != null &&
                 CodecFormatPolicy.sameAudioConfiguration(previous, selection) { asc ->
-                    sameVideoClock && audioDecoder?.matchesConfiguredAac(asc, sameInput = samePid) == true
+                    sameVideoClock && audioDecoder?.let { decoder ->
+                        val matches = decoder.matchesConfiguredAac(asc, sameInput = samePid)
+                        withdrawalPending = matches == null
+                        matches != false
+                    } == true
                 }
         val sameAudioGraph =
             sameVideoClock && sameAudioFormat &&
@@ -919,7 +924,7 @@ class PlaybackPipeline(
             if (applied != true || switchGeneration != playbackGeneration) {
                 return AudioSwitchResult(false, listOf("AUDIO_PID_MODE_FAILED"))
             }
-            audioDecoder?.updateAacSignaling(audio, sameInput = true)
+            audioDecoder?.updateAacSignaling(audio, sameInput = true, withdrawalPending = withdrawalPending)
             audioDecoder?.channelConfiguration = selection.audioChannelConfiguration
             activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
             onAudioPresentationChanged(playbackGeneration)
@@ -1223,9 +1228,14 @@ class PlaybackPipeline(
             }
             val configuration = selection.audioChannelConfiguration
             val decoder = audioDecoder
+            var withdrawalPending = false
             val sameConfiguration =
                 CodecFormatPolicy.sameAudioConfiguration(current, selection) { asc ->
-                    decoder?.matchesConfiguredAac(asc) == true
+                    decoder?.let {
+                        val matches = it.matchesConfiguredAac(asc)
+                        withdrawalPending = matches == null
+                        matches != false
+                    } == true
                 }
             if (!sameConfiguration || decoder?.canKeepChannelConfiguration(configuration) == false) {
                 return@runOnPlaybackExecutorBlocking false
@@ -1234,7 +1244,9 @@ class PlaybackPipeline(
                 selection.audio?.takeIf {
                     current.audio?.codecFacts?.audioConfigHex != it.codecFacts.audioConfigHex
                 }
-            if (updatedAudio != null) decoder?.updateAacSignaling(updatedAudio, sameInput = true)
+            if (updatedAudio != null) {
+                decoder?.updateAacSignaling(updatedAudio, sameInput = true, withdrawalPending = withdrawalPending)
+            }
             decoder?.channelConfiguration = configuration
             activeSelection =
                 current.copy(
@@ -2325,6 +2337,7 @@ class PlaybackPipeline(
             val decoder = codec
             if (decoder == null || inputStopping.get() || inputSubmission != null) return
             while (pendingSamples.isNotEmpty() && availableInputIndexes.isNotEmpty()) {
+                if (this is AudioDecoderPipeline && !resolvePendingAacWithdrawal()) break
                 val sample = pendingSamples.removeFirst()
                 val inputIndex = availableInputIndexes.removeFirst()
                 val submission = InputSubmission(decoder, inputIndex, sample)
@@ -2845,6 +2858,7 @@ class PlaybackPipeline(
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
         private var submittedAacAsc: ByteArray? = null
+        private var pendingAacWithdrawal = false
         private var configuredAacMatchesInput = false
         private var signaledAacContradicted = false
         private var configuredFrontPair: AacFrontPairDto? = null
@@ -2884,7 +2898,7 @@ class PlaybackPipeline(
         fun matchesConfiguredAac(
             asc: String?,
             sameInput: Boolean = true,
-        ): Boolean {
+        ): Boolean? {
             val configured = configuredAacAsc?.takeIf { hasConfiguredCodec() } ?: return false
             val currentInput = sameInput && aacInputCurrent?.invoke() == true
             val submitted = submittedAacAsc.takeIf { currentInput }
@@ -2892,7 +2906,7 @@ class PlaybackPipeline(
                 if (asc == null) {
                     // 撤回されたPMTは係数を指定しない。未投入のPCEは既存の投入順で反映する。
                     val verified = verifiedAacInputFormat?.takeIf { currentInput }?.let(::aacAsc) ?: return false
-                    sameInBandAacConfiguration(configured, verified)
+                    matchWithdrawnAacConfiguration(configured, verified)
                 } else {
                     val requested = NativeAribSiParser.signaledAacAsc(asc)
                     NativeAribSiParser.sameEffectiveAacDecoderConfiguration(configured, submitted, requested)
@@ -2903,6 +2917,33 @@ class PlaybackPipeline(
                 logAacPresentationFailure(error)
                 false
             }
+        }
+
+        private fun matchWithdrawnAacConfiguration(
+            configured: ByteArray,
+            verified: ByteArray,
+        ): Boolean? =
+            try {
+                sameInBandAacConfiguration(configured, verified)
+            } catch (error: NativeSiException) {
+                logAacPresentationFailure(error)
+                null
+            }
+
+        // 次の投入機会で再照合し、結果が確定するまで既存キューを消費しない。
+        @Suppress("ReturnCount")
+        fun resolvePendingAacWithdrawal(): Boolean {
+            if (!pendingAacWithdrawal) return true
+            val configured = configuredAacAsc ?: return false
+            val format = verifiedAacInputFormat?.takeIf { aacInputCurrent?.invoke() == true } ?: return false
+            val verified = aacAsc(format) ?: return false
+            val matches = matchWithdrawnAacConfiguration(configured, verified) ?: return false
+            pendingAacWithdrawal = false
+            configuredAacMatchesInput = matches
+            if (!matches) {
+                restartAfterUnsignaledAacMismatch(CodecFormatPolicy.aacFormatWithProfile(format, stream.codec))
+            }
+            return matches
         }
 
         // 新PIDの照合根拠にはPMTを使う。旧PIDのPCEはCodecに適用済みの係数の確認に限る。
@@ -2928,9 +2969,12 @@ class PlaybackPipeline(
         fun updateAacSignaling(
             stream: AribElementaryStream,
             sameInput: Boolean,
+            withdrawalPending: Boolean = false,
         ) {
+            val unsignaledCurrentInput = sameInput && stream.codecFacts.audioConfigHex == null
+            pendingAacWithdrawal = unsignaledCurrentInput && (withdrawalPending || pendingAacWithdrawal)
             configuredAacMatchesInput =
-                sameInput && stream.codecFacts.audioConfigHex == null &&
+                unsignaledCurrentInput && !pendingAacWithdrawal &&
                 (this.stream.codecFacts.audioConfigHex != null || configuredAacMatchesInput)
             this.stream = stream
         }
@@ -2939,6 +2983,7 @@ class PlaybackPipeline(
             setStartupAac(null, null)
             aacInputCurrent = null
             submittedAacAsc = null
+            pendingAacWithdrawal = false
             signaledAacContradicted = false
             invalidateAacInputConfiguration()
             clearReceivedAacPresentation()
