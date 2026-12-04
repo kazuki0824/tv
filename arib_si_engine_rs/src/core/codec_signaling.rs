@@ -1004,11 +1004,14 @@ pub fn check_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> AacConfigu
     if mismatch || disproved {
         return AacConfigurationMatchDto::Corrupt;
     }
-    if adts_lc_header_mismatches_asc(header.configuration, asc) {
+    let header_match = adts_lc_header_layout(header.configuration, asc);
+    if header_match == Some(false) {
         return AacConfigurationMatchDto::Mismatch;
     }
     parsed
-        .and_then(|parsed| matches_parsed_aac_configuration(frame, asc, &header, parsed))
+        .and_then(|parsed| {
+            matches_parsed_aac_configuration(frame, asc, &header, parsed, header_match)
+        })
         .into()
 }
 
@@ -1017,18 +1020,14 @@ fn matches_parsed_aac_configuration(
     asc: &[u8],
     header: &aac_elements::AdtsHeader,
     parsed: aac_elements::ParsedAacFrame<'_>,
+    header_match: Option<bool>,
 ) -> Option<bool> {
     let adts = header.configuration;
     if !parsed.program_config_matches {
         return None;
     }
     if adts.channel_configuration != 0 {
-        return matches_aac_layout(
-            adts.sampling_frequency_index as u8,
-            adts.channel_configuration as u8,
-            None,
-            asc,
-        );
+        return header_match;
     }
     let config = core_asc_program_config(asc)?;
     if let Some(program) = parsed.program_config {
@@ -1048,16 +1047,16 @@ fn matches_parsed_aac_configuration(
 /// 完全なAAC-LCフレームの周波数・構成番号の確定した不一致を返す。
 pub fn has_adts_lc_header_mismatch(prefix: &[u8], frame_length: usize, asc: &[u8]) -> bool {
     complete_adts_lc_header(prefix, frame_length)
-        .is_some_and(|header| adts_lc_header_mismatches_asc(header.configuration, asc))
+        .is_some_and(|header| adts_lc_header_layout(header.configuration, asc) == Some(false))
 }
 
-fn adts_lc_header_mismatches_asc(adts: AdtsConfigurationDto, asc: &[u8]) -> bool {
+fn adts_lc_header_layout(adts: AdtsConfigurationDto, asc: &[u8]) -> Option<bool> {
     matches_aac_layout(
         adts.sampling_frequency_index as u8,
         adts.channel_configuration as u8,
         None,
         asc,
-    ) == Some(false)
+    )
 }
 
 /// 完全に構文確認済みのPCEなしADTSを、最終的に採用したASCと照合する。
@@ -1251,14 +1250,9 @@ pub fn same_effective_aac_decoder_configuration(
 
 /// Codec再生成用ASCは外部の設定を保ち、投入済みPCEの係数だけを差し替える。
 pub fn aac_asc_with_submitted_mixdown(configured: &[u8], submitted: &[u8]) -> Option<Vec<u8>> {
-    let (configured_header, _, Some(output), _) = comparison_asc(configured)? else {
-        return None;
-    };
-    let (submitted_header, _, Some(input), _) = comparison_asc(submitted)? else {
-        return None;
-    };
-    if configured_header.sampling_frequency != submitted_header.sampling_frequency
-        || same_program_layout(&output, configured, &input, submitted) != Some(true)
+    let output = comparison_program_config(configured)?;
+    let input = comparison_program_config(submitted)?;
+    if same_program_layout(&output, configured, &input, submitted) != Some(true)
         || same_mixdown(configured, &output, submitted, &input)
     {
         return None;
@@ -1304,9 +1298,7 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
         {
             return None;
         }
-        let program = (header.channel_configuration == 0)
-            .then(|| read_asc_program_config(&mut bits, &header))
-            .flatten();
+        let program = read_asc_program_config(&mut bits, &header);
         Some((header, program))
     }
     let (a, a_program) = core(first)?;
