@@ -3305,7 +3305,11 @@ class PlaybackFilterAdmissionTest {
             assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
             val rejected = fixture.feedAac(pce21)
             assertEquals(1, rejected.releases)
+            val mpeg2Pce21 = aacBytes("fff94c00039ffca0988080040003ac1043206400019000000c800070")
+            assertEquals(1, fixture.feedAac(mpeg2Pce21).releases)
+            val matchesBeforeUnchangedInput = AacProbeBoundary.observedMatches.get()
             assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertEquals(1, AacProbeBoundary.observedMatches.get() - matchesBeforeUnchangedInput)
             AacProbeBoundary.failNext.set(true)
             assertEquals(1, fixture.feedAac(noPce21).releases)
             assertFalse(AacProbeBoundary.failNext.get())
@@ -7437,6 +7441,7 @@ class PlaybackFilterAdmissionTest {
             elementOrder: Int,
             asc: ByteArray,
         ): Int {
+            observedMatches.incrementAndGet()
             if (failNextObservedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "保留AAC照合の障害注入")
             return Shadow.directlyOn(
                 parser,
@@ -7466,6 +7471,7 @@ class PlaybackFilterAdmissionTest {
             @Volatile var failRecheck: ByteArray? = null
             val recheckCount = AtomicInteger()
             val presentationProbes = AtomicInteger()
+            val observedMatches = AtomicInteger()
             val confirmedAdtsChecks = AtomicInteger()
             val failNextInferredConfiguration = AtomicBoolean()
             val failNextSignaledConfiguration = AtomicBoolean()

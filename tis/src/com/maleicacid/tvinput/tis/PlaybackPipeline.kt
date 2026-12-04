@@ -3241,11 +3241,10 @@ class PlaybackPipeline(
             val sameConfiguration =
                 receivedAacFrame?.configuration == configuration && aacInputCurrent?.invoke() == true
             val order = value.elementOrder ?: receivedAacElementOrder.takeIf { sameConfiguration }
-            val configurationChanged =
-                shouldCheckAacConfiguration(sameConfiguration, value, order) &&
-                    updateInBandAacConfiguration(sample, bytes, value, current)
+            val checkInBand = shouldCheckAacConfiguration(sameConfiguration, value, order)
+            val configurationChanged = checkInBand && updateInBandAacConfiguration(sample, bytes, value, current)
             return when {
-                signaledAacInputMismatch(bytes, value, configurationChanged) -> {
+                signaledAacInputMismatch(bytes, value, configurationChanged, checkInBand) -> {
                     acceptAacPresentation(value, order, sameConfiguration)
                     false
                 }
@@ -3284,6 +3283,7 @@ class PlaybackPipeline(
             frame: ByteArray,
             observed: AacFramePresentationDto,
             configurationChanged: Boolean,
+            checkInBand: Boolean,
         ): Boolean {
             val signaled =
                 configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
@@ -3298,7 +3298,12 @@ class PlaybackPipeline(
                     ?: matchesInheritedAacConfiguration(frame, signaled)?.not()
             if (!observed.hasProgramConfig) {
                 discardIncompatibleVerifiedAacFormat(signaled, mismatch?.not()) { verified ->
-                    observedAacMismatch(observed, verified)?.not() ?: matchesInheritedAacConfiguration(frame, verified)
+                    if (checkInBand) {
+                        observedAacMismatch(observed, verified)?.not()
+                            ?: matchesInheritedAacConfiguration(frame, verified)
+                    } else {
+                        null
+                    }
                 }
             }
             configuredAacMatchesInput = mismatch == false
