@@ -2859,10 +2859,11 @@ class PlaybackPipeline(
 
         @Suppress("ReturnCount")
         fun aacFormatForRestart(sameInput: Boolean = true): MediaFormat? {
-            val signed = stream.codecFacts.audioConfigHex != null
             val format = configuredAacFormat ?: return null
-            val inherited = format.takeIf { !signed && configuredAacMatchesInput && aacInputCurrent?.invoke() == true }
-            if (!sameInput || aacInputCurrent?.invoke() != true) return inherited
+            val current = aacInputCurrent?.invoke() == true
+            val signed = stream.codecFacts.audioConfigHex != null
+            if (!sameInput || !current) return format.takeIf { !signed && current && configuredAacMatchesInput }
+            val inherited = format.takeIf { signed || configuredAacMatchesInput }
             val configured = configuredAacAsc ?: return inherited
             val submitted = submittedAacAsc ?: return inherited
             return try {
@@ -3822,11 +3823,12 @@ class PlaybackPipeline(
             configuredAacMatchesInput = configuredAacAsc != null && inspectStartupAacTail
             configuredAacAsc?.let { asc ->
                 reconcileStartupAacFrames { frame, observed, verified ->
-                    val mismatch = startupAacInputMismatch(frame, asc, observed, verified)
-                    if (stream.codecFacts.audioConfigHex != null && observed != null && observed === receivedAacFrame) {
-                        configuredAacMatchesInput = mismatch == false
+                    val result = startupAacInputMatch(frame, asc, observed, verified)
+                    val matches = result.matches
+                    if (stream.codecFacts.audioConfigHex != null && matches != null) {
+                        updateSignaledAacCompatibility(!matches)
                     }
-                    mismatch == true
+                    result == AacConfigurationMatchDto.Mismatch || result == AacConfigurationMatchDto.Corrupt
                 }
             }
             configuredAacFormat = format.takeIf { configuredAacAsc != null }
@@ -3839,17 +3841,19 @@ class PlaybackPipeline(
             get() = kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
         @Suppress("ReturnCount", "CyclomaticComplexMethod")
-        private fun startupAacInputMismatch(
+        private fun startupAacInputMatch(
             frame: ByteArray,
             asc: ByteArray,
             saved: AacFramePresentationDto?,
             verified: MediaFormat?,
-        ): Boolean? {
+        ): AacConfigurationMatchDto {
             val observed = saved ?: observeStartupHeader(frame)
             if (observed != null) checkHeldAacHeader(frame, observed)
-            if (observed?.status == AacProbeStatusDto.Invalid && observed.configuration != null) return true
+            if (observed?.status == AacProbeStatusDto.Invalid && observed.configuration != null) {
+                return AacConfigurationMatchDto.Corrupt
+            }
             val confirmed = verified?.let(::aacAsc)
-            confirmed?.let { confirmedCoreMismatch(it, asc) }?.let { return it }
+            confirmed?.let { confirmedCoreMismatch(it, asc) }?.let { return startupAacMatch(it) }
             val mayContainPce = observed == null || observed.hasProgramConfig
             if (mayContainPce && confirmed == null) {
                 // PMT付きprobeの候補ASCはPMT自身。PCEは元イベントから確認した値だけを使う。
@@ -3866,18 +3870,23 @@ class PlaybackPipeline(
                         logAacPresentationFailure(error)
                         null
                     } catch (error: UnsupportedCodecFormat) {
-                        if ((error.cause as? AacConfigurationProbeException)?.disproved == true) return true
+                        if ((error.cause as? AacConfigurationProbeException)?.disproved == true) {
+                            return AacConfigurationMatchDto.Corrupt
+                        }
                         null
                     }
-                input?.let { confirmedCoreMismatch(it, asc) }?.let { return it }
+                input?.let { confirmedCoreMismatch(it, asc) }?.let { return startupAacMatch(it) }
             }
-            if (observed == null) return rejectsStartupAac(frame, asc)
+            if (observed == null) return inspectInheritedAacConfiguration(frame, asc)
             if (mayContainPce) {
-                return observedAacMismatch(observed, asc)?.takeIf { it } ?: rejectsStartupAac(frame, asc)
+                return observedAacMismatch(observed, asc)?.takeIf { it }?.let(::startupAacMatch)
+                    ?: inspectInheritedAacConfiguration(frame, asc)
             }
-            val configuration = observed.configuration ?: return null
-            if (observed.status != AacProbeStatusDto.Ready || configuration.profile != ADTS_LC_PROFILE) return null
-            return observedAacMismatch(observed, asc) ?: rejectsStartupAac(frame, asc)
+            if (observed.status != AacProbeStatusDto.Ready || observed.configuration?.profile != ADTS_LC_PROFILE) {
+                return AacConfigurationMatchDto.Unknown
+            }
+            return observedAacMismatch(observed, asc)?.let(::startupAacMatch)
+                ?: inspectInheritedAacConfiguration(frame, asc)
         }
 
         fun checkHeldAacHeader(
@@ -3889,15 +3898,8 @@ class PlaybackPipeline(
             throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
         }
 
-        private fun rejectsStartupAac(
-            frame: ByteArray,
-            asc: ByteArray,
-        ): Boolean? =
-            when (inspectInheritedAacConfiguration(frame, asc)) {
-                AacConfigurationMatchDto.Mismatch, AacConfigurationMatchDto.Corrupt -> true
-                AacConfigurationMatchDto.Match -> false
-                AacConfigurationMatchDto.Unknown -> null
-            }
+        private fun startupAacMatch(mismatch: Boolean): AacConfigurationMatchDto =
+            if (mismatch) AacConfigurationMatchDto.Mismatch else AacConfigurationMatchDto.Match
 
         private fun observedAacMismatch(
             observed: AacFramePresentationDto,
