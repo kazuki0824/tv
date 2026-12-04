@@ -3306,7 +3306,10 @@ class PlaybackPipeline(
                 configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
             if (signaledAsc != null) {
                 val header = copyAacSample(mapped.duplicate()) ?: return true
-                if (hasAacHeaderMismatch(header, signaledAsc)) return false
+                if (hasAacHeaderMismatch(header, signaledAsc)) {
+                    observeAac(sample, header, current)
+                    return false
+                }
             }
             if (canKeepAacConfiguration(mapped, sample, current)) return true
             val bytes = copyAacSample(mapped) ?: return true
@@ -3974,7 +3977,7 @@ class PlaybackPipeline(
                 }
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
-                false
+                matchesInheritedAacConfiguration(frame, asc) == false
             }
         }
 
