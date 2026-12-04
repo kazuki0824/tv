@@ -820,9 +820,9 @@ class MaleicacidLiveSession(
         val active = state is PlaybackStartState.Started || state is PlaybackStartState.WaitingFirstOutput
         val previousAsc = previous.audio?.codecFacts?.audioConfigHex
         val nextAsc = selection.audio?.codecFacts?.audioConfigHex
-        val ascPresenceChanged = (previousAsc == null) != (nextAsc == null)
+        val ascChanged = !previousAsc.equals(nextAsc, ignoreCase = true)
         val channelConfigurationChanged = previous.audioChannelConfiguration != selection.audioChannelConfiguration
-        return if (active && (ascPresenceChanged || channelConfigurationChanged)) {
+        return if (active && (ascChanged || channelConfigurationChanged)) {
             tunerController.refreshAudioConfig(selection)
         } else {
             CodecFormatPolicy.sameAudioConfiguration(previous, selection)

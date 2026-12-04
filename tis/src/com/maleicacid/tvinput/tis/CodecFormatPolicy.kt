@@ -125,8 +125,11 @@ internal object CodecFormatPolicy {
         val secondAsc = second.codecFacts.audioConfigHex
         return when {
             firstAsc.equals(secondAsc, ignoreCase = true) -> true
-            firstAsc == null || secondAsc == null -> matchesConfiguredAac(secondAsc)
-            else -> NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc)
+
+            firstAsc != null && secondAsc != null &&
+                NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc) -> true
+
+            else -> matchesConfiguredAac(secondAsc)
         }
     }
 

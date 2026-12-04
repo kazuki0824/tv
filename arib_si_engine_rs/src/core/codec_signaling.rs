@@ -478,12 +478,20 @@ fn probe_adts_configuration(
     )
 }
 
+/// 同じ完全フレームについて確認済みのADTS規格フィールドと音声配置。
+#[derive(Clone, Copy)]
+pub struct AacProbeObservation {
+    pub configuration: AdtsConfigurationDto,
+    pub element_order: Option<u16>,
+    pub verified_program_config: bool,
+}
+
 /// observationは同じ完全フレームについて確認済みのADTS規格フィールドと要素順。
 pub fn probe_adts_configuration_with_observed_layout(
     bytes: &[u8],
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
-    observation: Option<(AdtsConfigurationDto, u16)>,
+    observation: Option<AacProbeObservation>,
     complete_frame_only: bool,
 ) -> AacConfigurationProbe {
     let mut cursor = 0usize;
@@ -495,6 +503,12 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
+        let verified_pce = observation.is_some_and(|observed| {
+            observed.verified_program_config
+                && cursor == 0
+                && header.length == bytes.len()
+                && observed.configuration == header.configuration
+        });
         let inspect_complete = complete_frame_only
             && supplied_asc.is_none()
             && observation.is_none()
@@ -503,6 +517,11 @@ pub fn probe_adts_configuration_with_observed_layout(
         let mut inspected = inspect_complete.then(|| {
             aac_elements::inspect_lc_frame(&bytes[cursor..cursor + header.length], &header)
         });
+        if inspected.as_ref().is_some_and(|(_, mismatch, _)| *mismatch) {
+            return AacConfigurationProbe::Disproved {
+                reason: "PCEの宣言と実際の音声要素が矛盾します",
+            };
+        }
         let structural_disproof = if let Some((_, _, disproved)) = inspected.as_ref() {
             *disproved
         } else {
@@ -644,6 +663,16 @@ pub fn probe_adts_configuration_with_observed_layout(
             return AacConfigurationProbe::Pending;
         }
         if let Some(configuration) = supplied_config {
+            if !verified_pce && header.starts_with_program_config(&bytes[cursor..]) {
+                if let Some(frame) = bytes.get(cursor..frame_end) {
+                    let (_, mismatch, disproved) = aac_elements::inspect_lc_frame(frame, &header);
+                    if mismatch || disproved {
+                        return AacConfigurationProbe::Disproved {
+                            reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
+                        };
+                    }
+                }
+            }
             return AacConfigurationProbe::Ready { configuration };
         }
         let prefix = [
@@ -740,39 +769,34 @@ pub fn probe_adts_configuration_with_observed_layout(
                 cursor = frame_end;
                 continue;
             }
-            let already_verified = observation.is_some_and(|(configuration, order)| {
-                cursor == 0
-                    && frame_end == bytes.len()
-                    && configuration == header.configuration
-                    && pce.arib_element_order == Some(unpack_element_order(order))
-            });
-            let checked = if already_verified {
+            let checked = if verified_pce {
                 Some(true)
-            } else {
-                bytes.get(cursor..frame_end).and_then(|frame| {
-                    let (parsed, program_mismatch, _) = inspected
-                        .take()
-                        .unwrap_or_else(|| aac_elements::inspect_lc_frame(frame, &header));
-                    if program_mismatch {
-                        return Some(false);
+            } else if let Some(frame) = bytes.get(cursor..frame_end) {
+                let (parsed, program_mismatch, disproved) = inspected
+                    .take()
+                    .unwrap_or_else(|| aac_elements::inspect_lc_frame(frame, &header));
+                if program_mismatch || disproved {
+                    if !complete_frame_only && frame_end < bytes.len() {
+                        cursor = frame_end;
+                        continue;
                     }
-                    parsed.map(|parsed| {
-                        parsed.program_config_matches
-                            && (!complete_frame_only
-                                || header.configuration.mpeg_id == 0
-                                || parsed.supported_arib_layout)
-                    })
+                    return AacConfigurationProbe::Disproved {
+                        reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
+                    };
+                }
+                parsed.map(|parsed| {
+                    parsed.program_config_matches
+                        && (!complete_frame_only
+                            || header.configuration.mpeg_id == 0
+                            || parsed.supported_arib_layout)
                 })
+            } else {
+                None
             };
             if complete_frame_only && checked != Some(true) {
                 return AacConfigurationProbe::Invalid {
                     reason: "PCEとADTSの音声要素を照合できません",
                 };
-            }
-            // 構成待ちでは、音声要素と矛盾するPCEを飛ばして次の入力を確認する。
-            if checked == Some(false) {
-                cursor = frame_end;
-                continue;
             }
             let mut config = prefix.to_vec();
             let mut output_bit = 16usize;
@@ -806,9 +830,13 @@ fn configuration_elements_without_pce(
     bytes: &[u8],
     cursor: usize,
     frame_end: usize,
-    observation: Option<(AdtsConfigurationDto, u16)>,
+    observation: Option<AacProbeObservation>,
 ) -> Option<[(u8, u8); 2]> {
-    if let Some((configuration, order)) = observation {
+    if let Some((configuration, order)) = observation.and_then(|observed| {
+        observed
+            .element_order
+            .map(|order| (observed.configuration, order))
+    }) {
         if cursor == 0
             && frame_end == bytes.len()
             && aac_elements::adts_frame_header(bytes).is_some_and(|header| {
@@ -1189,13 +1217,19 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     }
     let configuration = header.configuration;
     let fixed = is_fixed_adts_configuration(configuration);
-    let (parsed, _, disproved) = aac_elements::inspect_lc_frame(frame, &header);
-    if disproved {
+    let (parsed, program_mismatch, disproved) = aac_elements::inspect_lc_frame(frame, &header);
+    if program_mismatch || disproved {
         return AacFramePresentationDto {
             configuration: Some(configuration),
+            has_program_config: header.starts_with_program_config(frame),
             ..AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid)
         };
     }
+    let verified_program_config = parsed.as_ref().is_some_and(|parsed| {
+        parsed.program_config_matches
+            && parsed.program_config.is_some()
+            && (configuration.mpeg_id == 0 || parsed.supported_arib_layout)
+    });
     let parsed = parsed.filter(|parsed| {
         parsed.program_config_matches
             && (fixed || (configuration.mpeg_id == 1 && parsed.supported_arib_layout))
@@ -1237,6 +1271,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         element_order,
         has_program_config,
         fixed_adts_configuration,
+        verified_program_config,
     }
 }
 
@@ -1963,20 +1998,20 @@ mod tests {
         conflicting[17] = 0x22;
         assert!(matches!(
             recover(&conflicting),
-            AacConfigurationProbe::Invalid { .. }
+            AacConfigurationProbe::Disproved { .. }
         ));
         let mut invalid_height = verified_program;
         invalid_height[16] ^= 1;
         let mut conflicting_and_broken = conflicting;
         *conflicting_and_broken.last_mut().unwrap() = 0;
-        for invalid in [conflicting, conflicting_and_broken, invalid_height] {
+        for invalid in [conflicting, conflicting_and_broken] {
             assert!(matches!(
                 recover(&invalid),
-                AacConfigurationProbe::Invalid { .. }
+                AacConfigurationProbe::Disproved { .. }
             ));
             assert!(matches!(
                 probe_adts_configuration(&invalid, None, false),
-                AacConfigurationProbe::Pending
+                AacConfigurationProbe::Disproved { .. }
             ));
             assert!(matches!(
                 probe_adts_configuration(&[invalid, verified_program].concat(), None, false),
@@ -1986,6 +2021,10 @@ mod tests {
         }
         let mut reserved_frequency = DUAL_MONO_ADTS.to_vec();
         reserved_frequency[2] |= 0x3c;
+        assert!(matches!(
+            recover(&invalid_height),
+            AacConfigurationProbe::Invalid { .. }
+        ));
         let mut missing_pce = DUAL_MONO_ADTS.to_vec();
         missing_pce[7] = 0x00;
         for invalid in [
