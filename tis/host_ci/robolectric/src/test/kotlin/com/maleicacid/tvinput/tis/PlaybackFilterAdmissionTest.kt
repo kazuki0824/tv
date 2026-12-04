@@ -54,6 +54,7 @@ import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
+import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
 import com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
@@ -2202,6 +2203,8 @@ class PlaybackFilterAdmissionTest {
         verifyLatePmtAacConfiguration()
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true)
+        verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false, restart = true)
+        verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true, restart = true)
         verifyUnsignaledAacChecksCompleteLayout()
         verifyWithdrawnPmtAacConfiguration(programDefined = false)
         verifyWithdrawnPmtAacConfiguration(programDefined = true)
@@ -2384,6 +2387,13 @@ class PlaybackFilterAdmissionTest {
             )
             assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
 
+            val pending = fixture.feedAac(frame)
+            val explicitFrequency = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "17805dc00004c40400200000"))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, explicitFrequency)))
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audio = signaled)).switchedAudio)
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(0, pending.releases)
+
             val changedAsc = "118004c40400200003ac1043"
             val changed = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = changedAsc))
             assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, changed)))
@@ -2396,7 +2406,10 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun verifyLatePmtUsesSubmittedMixdown(initiallySignaled: Boolean) {
+    private fun verifyLatePmtUsesSubmittedMixdown(
+        initiallySignaled: Boolean,
+        restart: Boolean = false,
+    ) {
         val original = "118004c8050040211000"
         val updated = "118004c8050050211000"
         val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
@@ -2428,6 +2441,14 @@ class PlaybackFilterAdmissionTest {
             assertTrue(completed.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertEquals(listOf(originalSample.block, updatedSample.block), submitted)
+            if (restart) {
+                fixture.applyAacPcmFormat(48_000, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+                fixture.applyAacPcmFormat(44_100, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(aacBytes("fff14c00039ffc000000010000000000001100000000000300000038"))
+                assertContentEquals(aacBytes(updated), fixture.configuredAacAsc())
+                return@withAacStartup
+            }
             if (!initiallySignaled) assertFalse(fixture.pipeline.refreshAudioConfig(withPmt(original)))
             val pending = fixture.feedAac(next)
             assertTrue(fixture.pipeline.refreshAudioConfig(withPmt(updated)))
@@ -4822,7 +4843,11 @@ class PlaybackFilterAdmissionTest {
             fixture.feedAac(undecidableProtectedAac(noPce, asc))
             assertNull(
                 fixture.executor.callControl(5_000L) {
-                    ReflectionHelpers.callInstanceMethod<MediaFormat?>(decoder, "aacFormatForRestart")
+                    ReflectionHelpers.callInstanceMethod<MediaFormat?>(
+                        decoder,
+                        "aacFormatForRestart",
+                        ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                    )
                 },
             )
             assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(noPce, asc))
@@ -5013,11 +5038,17 @@ class PlaybackFilterAdmissionTest {
         assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
         assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
 
-        feedAac(aacBytes("fff84c8002000433b42064000190000e"))
-        assertEquals(false, output()?.selectable)
-        assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, modes.last())
-        feedAac(dualFrame)
-        assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
+        for (mismatch in listOf("fff84c8002000433b42064000190000e", "fff14c8001c0042064000190000e")) {
+            for (failObservation in listOf(false, true)) {
+                AacProbeBoundary.failNext.set(failObservation)
+                assertEquals(1, feedAac(aacBytes(mismatch)).releases)
+                assertFalse(AacProbeBoundary.failNext.get())
+                assertEquals(false, output()?.selectable)
+                assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, modes.last())
+                feedAac(dualFrame)
+                assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
+            }
+        }
     }
 
     private fun aacBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -8470,7 +8501,7 @@ class PlaybackFilterAdmissionTest {
             frame: ByteArray,
             asc: ByteArray,
             headerOnly: Boolean,
-        ): Int {
+        ): AacConfigurationMatchDto {
             if (inheritedMatchTarget?.contentEquals(frame) == true) inheritedMatchTargetCalls.incrementAndGet()
             if (failNextInheritedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "引継ぎASC照合の障害注入")
             return Shadow.directlyOn(
@@ -8489,7 +8520,7 @@ class PlaybackFilterAdmissionTest {
             channelConfiguration: Int,
             elementOrder: Int,
             asc: ByteArray,
-        ): Int {
+        ): AacConfigurationMatchDto {
             observedMatches.incrementAndGet()
             if (failNextObservedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "保留AAC照合の障害注入")
             return Shadow.directlyOn(

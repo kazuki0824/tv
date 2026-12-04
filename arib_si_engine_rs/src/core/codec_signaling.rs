@@ -800,14 +800,12 @@ pub fn probe_adts_configuration_with_observed_layout(
             }
             let mut config = prefix.to_vec();
             let mut output_bit = 16usize;
-            for source_bit in pce.fields_start..pce.fields_end {
-                if output_bit / 8 == config.len() {
-                    config.push(0);
-                }
-                let value = (payload[source_bit / 8] >> (7 - source_bit % 8)) & 1;
-                config[output_bit / 8] |= value << (7 - output_bit % 8);
-                output_bit += 1;
-            }
+            append_config_bits(
+                &mut config,
+                &mut output_bit,
+                payload,
+                pce.fields_start..pce.fields_end,
+            );
             // ASC基準のbyte alignment後、元のcomment長とbytesを保つ。
             config.extend_from_slice(&payload[pce.comment_range]);
             (pce.channel_count, config)
@@ -864,6 +862,7 @@ mod aac_elements;
 #[path = "codec_signaling/aac_tables.rs"]
 mod aac_tables;
 
+use crate::codec_probe_dto::AacConfigurationMatchDto;
 use aac_elements::AacPresentation;
 
 fn read_asc_program_config<'a>(
@@ -970,28 +969,20 @@ pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
 }
 
 /// PCE非再送時も、完全なraw data blockの周波数と要素の配置が既存ASCに一致することを確認する。
-pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
-    match check_inherited_aac_configuration(frame, asc) {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
-pub fn check_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> i32 {
+pub fn check_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> AacConfigurationMatchDto {
     let Some(header) = complete_adts_lc_header(frame, frame.len()) else {
-        return -1;
+        return AacConfigurationMatchDto::Unknown;
     };
     let (parsed, mismatch, disproved) = aac_elements::inspect_lc_frame(frame, &header);
     if mismatch || disproved {
-        return 2;
+        return AacConfigurationMatchDto::Corrupt;
     }
     if adts_lc_header_mismatches_asc(header.configuration, asc) {
-        return 0;
+        return AacConfigurationMatchDto::Mismatch;
     }
     parsed
         .and_then(|parsed| matches_parsed_aac_configuration(frame, asc, &header, parsed))
-        .map_or(-1, i32::from)
+        .into()
 }
 
 fn matches_parsed_aac_configuration(
@@ -1113,33 +1104,116 @@ fn compare_aac_decoder_configuration(first: &[u8], second: &[u8], in_band_pce: b
     if first == second {
         return true;
     }
-    match (
-        comparison_program_config(first),
-        comparison_program_config(second),
-    ) {
-        (Some(a), Some(b)) => {
-            equal_config_bits(first, 0..a.fields_start, second, 0..b.fields_start)
-                && same_program_layout(&a, first, &b, second) == Some(true)
-                && (in_band_pce
-                    || equal_config_bits(
-                        first,
-                        a.mixdown_start..a.channel_element_start,
-                        second,
-                        b.mixdown_start..b.channel_element_start,
-                    ))
-                && first[a.comment_range.end..] == second[b.comment_range.end..]
+    let Some((left, a_flags, a, a_tail)) = comparison_asc(first) else {
+        return false;
+    };
+    let Some((right, b_flags, b, b_tail)) = comparison_asc(second) else {
+        return false;
+    };
+    left == right
+        && a_flags == b_flags
+        && same_asc_tail(first, a_tail, second, b_tail)
+        && match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                same_program_layout(&a, first, &b, second) == Some(true)
+                    && (in_band_pce || same_mixdown(first, &a, second, &b))
+            }
+            _ => false,
         }
-        _ => false,
+}
+
+fn same_mixdown(first: &[u8], a: &ProgramConfig<'_>, second: &[u8], b: &ProgramConfig<'_>) -> bool {
+    equal_config_bits(
+        first,
+        a.mixdown_start..a.channel_element_start,
+        second,
+        b.mixdown_start..b.channel_element_start,
+    )
+}
+
+fn comparison_asc(
+    bytes: &[u8],
+) -> Option<(
+    AudioSpecificConfigHeader,
+    u32,
+    Option<ProgramConfig<'_>>,
+    usize,
+)> {
+    let mut bits = AudioConfigBits { bytes, offset: 0 };
+    let header = read_asc_header(&mut bits)?;
+    if !matches!(header.audio_object_type, 2 | 5)
+        || header
+            .core_audio_object_type
+            .unwrap_or(header.audio_object_type)
+            != 2
+    {
+        return None;
     }
+    if header.channel_configuration == 0 {
+        let program = read_asc_program_config(&mut bits, &header)?;
+        return Some((header, 0, Some(program), bits.offset));
+    }
+    channel_count_for_configuration(header.channel_configuration)?;
+    let flags = bits.read(3)?;
+    (flags & 3 == 0).then_some((header, flags, None, bits.offset))
+}
+
+fn same_asc_tail(first: &[u8], first_bit: usize, second: &[u8], second_bit: usize) -> bool {
+    let a = first_bit..first.len() * 8;
+    let b = second_bit..second.len() * 8;
+    if equal_config_bits(first, a, second, b) {
+        return true;
+    }
+    let first = semantic_asc_tail(first, first_bit);
+    first.is_some() && first == semantic_asc_tail(second, second_bit)
+}
+
+#[derive(PartialEq, Eq)]
+enum AacSyncExtension {
+    Absent,
+    Signaled {
+        frequency: Option<u32>,
+        ps: Option<bool>,
+    },
+}
+
+// 既知のSBR/PS同期拡張とバイト境界のゼロ埋めだけを正規化する。
+fn semantic_asc_tail(bytes: &[u8], offset: usize) -> Option<AacSyncExtension> {
+    let mut bits = AudioConfigBits { bytes, offset };
+    let remaining = |bits: &AudioConfigBits<'_>| bits.bytes.len() * 8 - bits.offset;
+    let padding = |bits: &mut AudioConfigBits<'_>| {
+        remaining(bits) < 8 && bits.read(remaining(bits)) == Some(0)
+    };
+    if padding(&mut bits) {
+        return Some(AacSyncExtension::Absent);
+    }
+    if bits.read(11)? != 0x2b7 || bits.object_type()? != 5 {
+        return None;
+    }
+    let frequency = if bits.read(1)? == 1 {
+        Some(bits.frequency()?)
+    } else {
+        None
+    };
+    let ps = if remaining(&bits) >= 12 {
+        if bits.read(11)? != 0x548 {
+            return None;
+        }
+        Some(bits.read(1)? != 0)
+    } else {
+        None
+    };
+    let ps = if frequency.is_none() && ps == Some(false) {
+        None
+    } else {
+        ps
+    };
+    padding(&mut bits).then_some(AacSyncExtension::Signaled { frequency, ps })
 }
 
 fn comparison_program_config(bytes: &[u8]) -> Option<ProgramConfig<'_>> {
-    let mut bits = AudioConfigBits { bytes, offset: 0 };
-    let header = read_asc_header(&mut bits)?;
-    if !matches!(header.audio_object_type, 2 | 5) {
-        return None;
-    }
-    read_asc_program_config(&mut bits, &header)
+    comparison_asc(bytes)?.2
 }
 
 /// 帯域内で更新できるPCEの係数だけを、外部設定に重ねて照合する。
@@ -1155,12 +1229,50 @@ pub fn same_effective_aac_decoder_configuration(
         return false;
     };
     same_in_band_aac_decoder_configuration(configured, requested)
-        && equal_config_bits(
-            submitted,
-            input.mixdown_start..input.channel_element_start,
-            requested,
-            output.mixdown_start..output.channel_element_start,
-        )
+        && same_mixdown(submitted, &input, requested, &output)
+}
+
+/// Codec再生成用ASCは外部の設定を保ち、投入済みPCEの係数だけを差し替える。
+pub fn aac_asc_with_submitted_mixdown(configured: &[u8], submitted: &[u8]) -> Option<Vec<u8>> {
+    let (configured_header, _, Some(output), _) = comparison_asc(configured)? else {
+        return None;
+    };
+    let (submitted_header, _, Some(input), _) = comparison_asc(submitted)? else {
+        return None;
+    };
+    if configured_header.sampling_frequency != submitted_header.sampling_frequency
+        || same_program_layout(&output, configured, &input, submitted) != Some(true)
+        || same_mixdown(configured, &output, submitted, &input)
+    {
+        return None;
+    }
+    let mut result = Vec::new();
+    let mut offset = 0;
+    for (source, range) in [
+        (configured, 0..output.mixdown_start),
+        (submitted, input.mixdown_start..input.channel_element_start),
+        (configured, output.channel_element_start..output.fields_end),
+    ] {
+        append_config_bits(&mut result, &mut offset, source, range);
+    }
+    result.extend_from_slice(&configured[output.comment_range.start..]);
+    Some(result)
+}
+
+fn append_config_bits(
+    destination: &mut Vec<u8>,
+    offset: &mut usize,
+    source: &[u8],
+    range: std::ops::Range<usize>,
+) {
+    for source_bit in range {
+        if *offset / 8 == destination.len() {
+            destination.push(0);
+        }
+        let value = (source[source_bit / 8] >> (7 - source_bit % 8)) & 1;
+        destination[*offset / 8] |= value << (7 - *offset % 8);
+        *offset += 1;
+    }
 }
 
 /// ADTSで確認できるLCコアだけを比較し、PMTが指定したSBR/出力周波数は保持する。
@@ -1368,10 +1480,51 @@ impl AudioConfigBits<'_> {
 mod tests {
     use super::*;
 
+    fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<bool> {
+        match check_inherited_aac_configuration(frame, asc) {
+            AacConfigurationMatchDto::Match => Some(true),
+            AacConfigurationMatchDto::Mismatch => Some(false),
+            AacConfigurationMatchDto::Corrupt | AacConfigurationMatchDto::Unknown => None,
+        }
+    }
+
     const DUAL_MONO_ADTS: &[u8] = &[
         0xff, 0xf1, 0x4c, 0, 0x02, 0xff, 0xfc, 0xa0, 0x99, 0, 0, 0, 0x02, 0x01, 0xab, 0, 0, 0, 0,
         0x10, 0, 0, 0x38,
     ];
+    #[test]
+    fn equivalent_frequency_encodings_keep_decoder_configuration() {
+        assert!(same_aac_decoder_configuration(
+            &[0x11, 0x90],
+            &[0x17, 0x80, 0x5d, 0xc0, 0x10]
+        ));
+        assert!(!same_aac_decoder_configuration(
+            &[0x11, 0x94],
+            &[0x17, 0x80, 0x5d, 0xc0, 0x10]
+        ));
+        let pce_explicit = [
+            0x17, 0x80, 0x5d, 0xc0, 0x00, 0x04, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00,
+        ];
+        let pce_indexed = [0x11, 0x80, 0x04, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00];
+        assert!(same_aac_decoder_configuration(&pce_indexed, &pce_explicit));
+        assert!(same_aac_decoder_configuration(&pce_explicit, &pce_indexed));
+        let he_indexed = [0x2b, 0x01, 0x88, 0x02, 0xc4, 0x00, 0x00, 0x00, 0x08, 0x00];
+        for explicit in [
+            &[
+                0x2f, 0x80, 0x2e, 0xe0, 0x01, 0x88, 0x02, 0xc4, 0x00, 0x00, 0x00, 0x08, 0x00,
+            ][..],
+            &[
+                0x2b, 0x07, 0x80, 0x5d, 0xc0, 0x08, 0x02, 0xc4, 0x00, 0x00, 0x00, 0x08, 0x00,
+            ][..],
+            &[
+                0x2f, 0x80, 0x2e, 0xe0, 0x07, 0x80, 0x5d, 0xc0, 0x08, 0x02, 0xc4, 0x00, 0x00, 0x00,
+                0x08, 0x00,
+            ][..],
+        ] {
+            assert!(same_aac_decoder_configuration(&he_indexed, explicit));
+        }
+    }
+
     #[test]
     fn effective_aac_tracks_pce_mixdown_without_replacing_external_decoder_settings() {
         let configured = [
@@ -1381,6 +1534,10 @@ mod tests {
             0x2b, 0x01, 0x88, 0x02, 0xc4, 0x02, 0x80, 0x28, 0x10, 0x88, 0x00, 0x00,
         ];
         let submitted = [0x13, 0x00, 0x05, 0x88, 0x05, 0x00, 0x50, 0x21, 0x10, 0x00];
+        assert_eq!(
+            aac_asc_with_submitted_mixdown(&configured, &submitted).as_deref(),
+            Some(requested.as_slice())
+        );
         assert!(same_effective_aac_decoder_configuration(
             &configured,
             &submitted,
@@ -1415,11 +1572,11 @@ mod tests {
         ];
         assert_eq!(
             check_inherited_aac_configuration(&bad_dse, DUAL_MONO_ASC),
-            2
+            AacConfigurationMatchDto::Corrupt
         );
         assert_eq!(
             check_inherited_aac_configuration(&bad_tags, DUAL_MONO_ASC),
-            2
+            AacConfigurationMatchDto::Corrupt
         );
     }
 
@@ -2277,9 +2434,9 @@ mod tests {
             assert_eq!(configured_front_pair(asc), expected);
             assert_eq!(matches_inherited_aac_configuration(&frame, asc), Some(true));
         }
-        // ASCを再利用する判定では、SBR・PSの明示と省略を区別する。
+        // SBR無効が明示されていればPS無効の有無は同じ設定になる。
         assert!(!same_aac_decoder_configuration(&plain, &sbr_off));
-        assert!(!same_aac_decoder_configuration(&sbr_off, &sbr_ps_off));
+        assert!(same_aac_decoder_configuration(&sbr_off, &sbr_ps_off));
         assert_eq!(configured_front_pair(&sbr_off[..11]), None);
         assert_eq!(configured_front_pair(&sbr_ps_off[..12]), None);
         for (index, byte) in [(9, 0x54), (10, 0xe6), (11, 0x80), (11, 0x01)] {
