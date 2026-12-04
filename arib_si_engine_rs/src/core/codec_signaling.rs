@@ -857,22 +857,63 @@ mod aac_tables;
 use crate::codec_probe_dto::AacConfigurationMatchDto;
 use aac_elements::AacPresentation;
 
-fn read_asc_program_config<'a>(
+#[derive(PartialEq, Eq)]
+struct AacGaSettings {
+    short_frame: bool,
+    core_coder_delay: Option<u16>,
+}
+
+fn read_aac_ga_config<'a>(
     bits: &mut AudioConfigBits<'a>,
     header: &AudioSpecificConfigHeader,
-) -> Option<ProgramConfig<'a>> {
+) -> Option<(AacGaSettings, Option<ProgramConfig<'a>>)> {
     if header
         .core_audio_object_type
         .unwrap_or(header.audio_object_type)
         != 2
-        || header.channel_configuration != 0
-        || bits.read(3)? != 0
     {
         return None;
     }
-    let config = parse_program_config(bits)?;
-    let frequency = audio_frequency(config.frequency_index)?;
-    (config.object_type == 2 && frequency == header.sampling_frequency).then_some(config)
+    let short_frame = bits.read(1)? != 0;
+    let core_coder_delay = if bits.read(1)? != 0 {
+        Some(bits.read(14)? as u16)
+    } else {
+        None
+    };
+    let has_extension = bits.read(1)? != 0;
+    let program = if header.channel_configuration == 0 {
+        let config = parse_program_config(bits)?;
+        if config.object_type != 2
+            || audio_frequency(config.frequency_index)? != header.sampling_frequency
+        {
+            return None;
+        }
+        Some(config)
+    } else {
+        channel_count_for_configuration(header.channel_configuration)?;
+        None
+    };
+    // LCの空のGA拡張は設定を追加しない。extensionFlag3はPCEの後にある。
+    if has_extension && bits.read(1)? != 0 {
+        return None;
+    }
+    Some((
+        AacGaSettings {
+            short_frame,
+            core_coder_delay,
+        },
+        program,
+    ))
+}
+
+fn read_asc_program_config<'a>(
+    bits: &mut AudioConfigBits<'a>,
+    header: &AudioSpecificConfigHeader,
+) -> Option<ProgramConfig<'a>> {
+    if header.channel_configuration != 0 {
+        return None;
+    }
+    read_aac_ga_config(bits, header)?.1
 }
 
 fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
@@ -1057,11 +1098,11 @@ fn matches_aac_layout(
     {
         return Some(false);
     }
-    if header.channel_configuration != 0 {
-        channel_count_for_configuration(header.channel_configuration)?;
-        return (bits.read(3)? == 0).then_some(true);
-    }
-    let config = read_asc_program_config(&mut bits, &header)?;
+    let (settings, program) = read_aac_ga_config(&mut bits, &header)?;
+    let Some(config) = program else {
+        // ADTSの固定配置ヘッダは短いフレームやコアデコーダ遅延を確認できない。
+        return (!settings.short_frame && settings.core_coder_delay.is_none()).then_some(true);
+    };
     let elements = elements?;
     let mut tags = [0u16; 4];
     for (kind, tag) in elements {
@@ -1090,14 +1131,14 @@ fn compare_aac_decoder_configuration(first: &[u8], second: &[u8], in_band_pce: b
     if first == second {
         return true;
     }
-    let Some((left, a_flags, a, a_tail)) = comparison_asc(first) else {
+    let Some((left, a_settings, a, a_tail)) = comparison_asc(first) else {
         return false;
     };
-    let Some((right, b_flags, b, b_tail)) = comparison_asc(second) else {
+    let Some((right, b_settings, b, b_tail)) = comparison_asc(second) else {
         return false;
     };
     left == right
-        && a_flags == b_flags
+        && a_settings == b_settings
         && same_asc_tail(first, a_tail, second, b_tail)
         && match (a, b) {
             (None, None) => true,
@@ -1122,33 +1163,17 @@ fn comparison_asc(
     bytes: &[u8],
 ) -> Option<(
     AudioSpecificConfigHeader,
-    u32,
+    AacGaSettings,
     Option<ProgramConfig<'_>>,
     usize,
 )> {
     let mut bits = AudioConfigBits { bytes, offset: 0 };
     let header = read_asc_header(&mut bits)?;
-    if !matches!(header.audio_object_type, 2 | 5)
-        || header
-            .core_audio_object_type
-            .unwrap_or(header.audio_object_type)
-            != 2
-    {
+    if !matches!(header.audio_object_type, 2 | 5) {
         return None;
     }
-    if header.channel_configuration == 0 {
-        let program = read_asc_program_config(&mut bits, &header)?;
-        return Some((header, 0, Some(program), bits.offset));
-    }
-    channel_count_for_configuration(header.channel_configuration)?;
-    let flags = bits.read(2)?;
-    let delay = if flags & 1 != 0 { bits.read(14)? } else { 0 };
-    let extension = bits.read(1)?;
-    if extension != 0 && bits.read(1)? != 0 {
-        return None;
-    }
-    let settings = (flags << 15) | (delay << 1) | extension;
-    Some((header, settings, None, bits.offset))
+    let (settings, program) = read_aac_ga_config(&mut bits, &header)?;
+    Some((header, settings, program, bits.offset))
 }
 
 fn same_asc_tail(first: &[u8], first_bit: usize, second: &[u8], second_bit: usize) -> bool {
@@ -1559,6 +1584,89 @@ mod tests {
         ] {
             assert!(same_aac_decoder_configuration(&he_indexed, explicit));
         }
+    }
+
+    #[test]
+    fn aac_empty_ga_extension_does_not_change_decoder_settings() {
+        for (plain, empty_extension) in [
+            (&[0x11, 0x90][..], &[0x11, 0x91, 0x00][..]),
+            (&[0x11, 0x96, 0x00, 0x78][..], &[0x11, 0x96, 0x00, 0x7c][..]),
+            (
+                &[0x2b, 0x11, 0x89, 0x00, 0x3c][..],
+                &[0x2b, 0x11, 0x89, 0x00, 0x3e][..],
+            ),
+            (
+                &[0x11, 0x90, 0x56, 0xe5, 0x00][..],
+                &[0x11, 0x91, 0x2b, 0x72, 0x80][..],
+            ),
+            (
+                &[
+                    0x11, 0x86, 0x00, 0x78, 0x13, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00,
+                ][..],
+                &[
+                    0x11, 0x86, 0x00, 0x7c, 0x13, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+                ][..],
+            ),
+            (
+                &[
+                    0x2b, 0x01, 0x89, 0x00, 0x3c, 0x0b, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00,
+                ][..],
+                &[
+                    0x2b, 0x01, 0x89, 0x00, 0x3e, 0x0b, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00,
+                ][..],
+            ),
+        ] {
+            assert!(same_aac_decoder_configuration(plain, empty_extension));
+            assert!(same_aac_decoder_configuration(empty_extension, plain));
+        }
+        for changed in [
+            &[0x11, 0x94][..],
+            &[0x11, 0x91][..],
+            &[0x11, 0x91, 0x80][..],
+        ] {
+            assert!(!same_aac_decoder_configuration(&[0x11, 0x90], changed));
+        }
+    }
+
+    #[test]
+    fn external_pce_with_ga_specific_fields_is_supported() {
+        let frame = [
+            0xff, 0xf8, 0x4c, 0x00, 0x02, 0x20, 0x04, 0x5e, 0x57, 0x00, 0xc8, 0x00, 0x00, 0x16,
+            0x40, 0x00, 0x38,
+        ];
+        for asc in [
+            &[0x11, 0x81, 0x04, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00][..],
+            &[
+                0x11, 0x82, 0x00, 0x78, 0x13, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00,
+            ][..],
+            &[
+                0x11, 0x82, 0x00, 0x7c, 0x13, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+            ][..],
+            &[0x11, 0x84, 0x04, 0xc8, 0x00, 0x00, 0x00, 0x10, 0x00][..],
+        ] {
+            assert_eq!(
+                parse_asc_header(asc).and_then(|header| header.channel_count),
+                Some(2)
+            );
+            assert!(configured_front_pair(asc).is_some());
+            assert!(matches!(
+                probe_adts_configuration(&frame, Some(asc), false),
+                AacConfigurationProbe::Ready { .. }
+            ));
+            assert_eq!(
+                check_inherited_aac_configuration(&frame, asc),
+                AacConfigurationMatchDto::Match
+            );
+        }
+        let unknown_extension = [0x11, 0x81, 0x04, 0xc8, 0, 0, 0, 0x10, 0, 0x80];
+        assert_eq!(
+            parse_asc_header(&unknown_extension).and_then(|header| header.channel_count),
+            None
+        );
+        assert_eq!(
+            parse_asc_header(&unknown_extension[..9]).and_then(|header| header.channel_count),
+            None
+        );
     }
 
     #[test]
