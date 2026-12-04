@@ -2894,13 +2894,13 @@ class PlaybackPipeline(
         fun canReuseAacOnNewInput(): Boolean {
             val submitted = submittedAacAsc
             val configured = configuredAacAsc
-            if (submitted == null || configured == null) return true
-            return try {
-                NativeAribSiParser.sameAacDecoderConfiguration(submitted, configured)
-            } catch (error: NativeSiException) {
-                logAacPresentationFailure(error)
-                false
-            }
+            return submitted == null || configured == null ||
+                try {
+                    NativeAribSiParser.sameAacDecoderConfiguration(submitted, configured)
+                } catch (error: NativeSiException) {
+                    logAacPresentationFailure(error)
+                    false
+                }
         }
 
         fun onAacInputQueued(sample: MediaSample) {
