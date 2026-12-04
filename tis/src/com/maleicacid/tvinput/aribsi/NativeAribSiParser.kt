@@ -436,11 +436,6 @@ class NativeAribSiParser : AutoCloseable {
             asc: ByteArray,
         ): Int
 
-        internal fun observedAacConfigurationMismatch(
-            frame: AacFramePresentationDto,
-            asc: ByteArray,
-        ): Boolean = matchesObservedAacConfiguration(frame, asc) == false
-
         internal fun matchesObservedAacConfiguration(
             frame: AacFramePresentationDto,
             asc: ByteArray,
