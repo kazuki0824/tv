@@ -280,6 +280,8 @@ struct ProgramConfig<'a> {
     channel_count: u8,
     fields_start: usize,
     fields_end: usize,
+    channel_element_counts: [u8; 4],
+    channel_element_start: usize,
     comment_range: std::ops::Range<usize>,
     element_heights: Option<ProgramElementHeights<'a>>,
 }
@@ -335,6 +337,7 @@ fn read_program_config<'a>(
     if bits.read(1)? != 0 {
         bits.read(3)?;
     }
+    let channel_element_start = bits.offset;
     let mut channel_count = 0u8;
     let mut element_tags = [0u16; 4];
     let mut first_elements = [(0, 0); 2];
@@ -385,6 +388,8 @@ fn read_program_config<'a>(
         channel_count,
         fields_start,
         fields_end,
+        channel_element_counts: [front as u8, side as u8, back as u8, lfe as u8],
+        channel_element_start,
         comment_range: comment_start..comment_end,
         element_heights: comment
             .and_then(|bytes| pce_element_heights(bytes, (front + side + back) as usize)),
@@ -880,25 +885,26 @@ fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
     read_asc_program_config(&mut bits, &header)
 }
 
-fn same_program_fields(
+fn same_program_channel_elements(
     first: &ProgramConfig<'_>,
     a: &[u8],
     second: &ProgramConfig<'_>,
     b: &[u8],
 ) -> bool {
-    let length = first.fields_end - first.fields_start;
-    if length != second.fields_end - second.fields_start {
+    if first.channel_element_counts != second.channel_element_counts {
         return false;
     }
     let mut left = AudioConfigBits {
         bytes: a,
-        offset: first.fields_start,
+        offset: first.channel_element_start,
     };
     let mut right = AudioConfigBits {
         bytes: b,
-        offset: second.fields_start,
+        offset: second.channel_element_start,
     };
-    (0..length).all(|_| left.read(1) == right.read(1))
+    let [front, side, back, lfe] = first.channel_element_counts.map(usize::from);
+    let element_bits = 5 * (front + side + back) + 4 * lfe;
+    (0..element_bits).all(|_| left.read(1) == right.read(1))
 }
 
 pub fn configured_front_pair(asc: &[u8]) -> Option<AacFrontPairDto> {
@@ -922,11 +928,13 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
     }
     // 一致の確定には、単一ブロックの音声要素を検証する。
     let parsed = aac_elements::parse_lc_frame_with_header(frame, &header)?;
+    if parsed.has_program_config {
+        return None;
+    }
     if adts.mpeg_id == 0 && adts.channel_configuration == 0 && parsed.program_config_matches {
         if let Some(config) = core_asc_program_config(asc) {
             return Some(
-                !parsed.has_program_config
-                    && adts.sampling_frequency_index == i32::from(config.frequency_index)
+                adts.sampling_frequency_index == i32::from(config.frequency_index)
                     && config.element_heights.is_some()
                     && config.element_tags == parsed.element_tags
                     && config
@@ -942,7 +950,6 @@ pub fn matches_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> Option<b
         adts.sampling_frequency_index as u8,
         adts.channel_configuration as u8,
         Some(parsed.first_elements),
-        parsed.has_program_config,
         asc,
     )
 }
@@ -958,7 +965,6 @@ fn adts_lc_header_mismatches_asc(adts: AdtsConfigurationDto, asc: &[u8]) -> bool
         adts.sampling_frequency_index as u8,
         adts.channel_configuration as u8,
         None,
-        false,
         asc,
     ) == Some(false)
 }
@@ -974,7 +980,6 @@ pub fn matches_observed_aac_configuration(
         frequency_index,
         channel_configuration,
         element_order.map(unpack_element_order),
-        false,
         asc,
     )
 }
@@ -983,26 +988,36 @@ fn matches_aac_layout(
     frequency_index: u8,
     channel_configuration: u8,
     elements: Option<[(u8, u8); 2]>,
-    has_program_config: bool,
     asc: &[u8],
 ) -> Option<bool> {
-    // ADTSの通常probeで生成する2バイトの固定構成AAC LC ASC。
-    if asc.len() == 2 && asc[1] & 0x07 == 0 {
-        let fixed = parse_asc_header(asc)?;
-        if fixed.audio_object_type != 2 || !(1..=7).contains(&fixed.channel_configuration) {
+    let mut bits = AudioConfigBits {
+        bytes: asc,
+        offset: 0,
+    };
+    let header = read_asc_header(&mut bits)?;
+    if header
+        .core_audio_object_type
+        .unwrap_or(header.audio_object_type)
+        != 2
+    {
+        return None;
+    }
+    if header.channel_configuration != 0 {
+        if bits.read(3)? != 0 {
             return None;
         }
+        channel_count_for_configuration(header.channel_configuration)?;
         return Some(
-            channel_configuration == fixed.channel_configuration
-                && audio_frequency(frequency_index)? == fixed.sampling_frequency,
+            channel_configuration == header.channel_configuration
+                && audio_frequency(frequency_index)? == header.sampling_frequency,
         );
     }
-    let config = core_asc_program_config(asc)?;
-    if has_program_config || channel_configuration != 0 || frequency_index != config.frequency_index
-    {
+    let config = read_asc_program_config(&mut bits, &header)?;
+    if channel_configuration != 0 || frequency_index != config.frequency_index {
         return Some(false);
     }
     let elements = elements?;
+    let configured_order = config.arib_element_order?;
     let mut tags = [0u16; 4];
     for (kind, tag) in elements {
         *tags.get_mut(usize::from(kind))? |= 1 << tag;
@@ -1010,7 +1025,7 @@ fn matches_aac_layout(
     if tags != config.element_tags {
         return Some(false);
     }
-    Some(elements == config.arib_element_order?)
+    Some(elements == configured_order)
 }
 
 /// ARIBのPCEテキストは無視し、FDKがPCM配置に使う高さ情報は照合する。
@@ -1070,7 +1085,7 @@ pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> 
     Some(
         a.frequency_index == b.frequency_index
             && a.object_type == b.object_type
-            && same_program_fields(&a, first, &b, second)
+            && same_program_channel_elements(&a, first, &b, second)
             && a.element_heights
                 .as_ref()
                 .zip(b.element_heights.as_ref())
@@ -1239,6 +1254,30 @@ mod tests {
         assert_eq!(
             same_aac_core_configuration(&[0x11, 0x90], &[0x11, 0x88]),
             Some(false)
+        );
+        for asc in [
+            &[0x11, 0x90][..],
+            &[0x11, 0x90, 0][..],
+            &[0x29, 0x90, 0x08, 0][..],
+        ] {
+            assert_eq!(
+                matches_observed_aac_configuration(3, 2, None, asc),
+                Some(true)
+            );
+            assert_eq!(
+                matches_observed_aac_configuration(5, 2, None, asc),
+                Some(false)
+            );
+            assert_eq!(
+                matches_observed_aac_configuration(3, 1, None, asc),
+                Some(false)
+            );
+        }
+        let mono = [0x11, 0x80, 0x04, 0xc4, 0, 0, 0, 0];
+        let retagged_mono = [0x11, 0x80, 0x14, 0xc4, 0, 0, 0, 0];
+        assert_eq!(
+            same_aac_core_configuration(&mono, &retagged_mono),
+            Some(true)
         );
         let horizontal = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 0];
         let raised = [0x11, 0x80, 4, 0xc4, 4, 0, 0x20, 0, 3, 0xac, 0x10, 0x43];

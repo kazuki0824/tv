@@ -428,6 +428,14 @@ class NativeAribSiParser : AutoCloseable {
                 else -> null
             }
 
+        internal fun signaledAacHeaderMismatch(
+            frame: ByteArray,
+            ascHex: String,
+        ): Boolean {
+            val asc = codecConfigBytes(ascHex, MAX_SIGNALED_ASC_BYTES)
+            return matchesInheritedAacConfiguration(frame, asc, headerOnly = true) == false
+        }
+
         @JvmStatic
         private external fun nativeMatchesObservedAacConfiguration(
             samplingFrequencyIndex: Int,
