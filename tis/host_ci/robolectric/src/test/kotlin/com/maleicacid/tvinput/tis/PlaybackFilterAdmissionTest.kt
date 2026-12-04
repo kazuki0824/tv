@@ -2203,6 +2203,8 @@ class PlaybackFilterAdmissionTest {
         verifyLatePmtAacConfiguration()
         verifyPmtPceWithEmptyGaExtensionStarts()
         verifyWithdrawnPmtKeepsPendingMixdown()
+        verifyAacOutputRestartDuringWithdrawal()
+        verifyCorruptAacHeaderRetiresOldGeneration()
         verifyEqualSubmittedAacKeepsConfiguredAsc()
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = false)
         verifyLatePmtUsesSubmittedMixdown(initiallySignaled = true)
@@ -2452,6 +2454,52 @@ class PlaybackFilterAdmissionTest {
                 fixture.verifyPendingWithdrawalSubmissions(expected, retry = !sameAsc)
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
             }
+        }
+    }
+
+    private fun verifyAacOutputRestartDuringWithdrawal() {
+        val original = "118004c8050040211000"
+        val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
+        val next = aacBytes("fff14c0004bffca09900a00a04220000000000010000000000001100000000000300000038")
+        withAacStartup(original) { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val audio = requireNotNull(selection.audio).copy(codecFacts = AribCodecFacts())
+            fixture.feedAac(first)
+            fixture.feedAac(next)
+            AacProbeBoundary.failNextMixdownComparison.set(true)
+            try {
+                assertTrue(fixture.pipeline.refreshAudioConfig(selection.copy(audio = audio)))
+                assertFalse(AacProbeBoundary.failNextMixdownComparison.get())
+            } finally {
+                AacProbeBoundary.failNextMixdownComparison.set(false)
+            }
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(1, fixture.feedAac(aacBytes("fff04c00018004fe7f80ffff")).releases)
+            fixture.applyAacPcmFormat(48_000, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+            fixture.applyAacPcmFormat(44_100, channels = 6, channelMask = AudioFormat.CHANNEL_OUT_5POINT1)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            fixture.feedAac(aacBytes("fff14c00039ffc000000010000000000001100000000000300000038"))
+            assertContentEquals(aacBytes(original), fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyCorruptAacHeaderRetiresOldGeneration() {
+        val first = aacBytes("fff14c0004bffca09900a00804220000000000010000000000001100000000000300000038")
+        withAacStartup { fixture, generation ->
+            val pending = fixture.feedAac(first)
+            // Payloadは破損していても完全なADTSヘッダは44.1 kHzを示す。
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextRecovery.set(true)
+            try {
+                assertEquals(1, fixture.feedAac(aacBytes("fff05000018004fe7f80ffff")).releases)
+                assertFalse(AacProbeBoundary.failNext.get())
+                assertFalse(AacProbeBoundary.failNextRecovery.get())
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextRecovery.set(false)
+            }
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            assertEquals(1, pending.releases)
         }
     }
 
@@ -4423,18 +4471,18 @@ class PlaybackFilterAdmissionTest {
 
             fixture.feedAac(malformed)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            assertNull(ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
             val beforeConfirmation = AacProbeBoundary.presentationProbes.get()
             fixture.feedAac(frame)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
-            assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertEquals(dualMono, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
             val fixedChecks = AacProbeBoundary.confirmedAdtsChecks.get()
             fixture.feedAac(frame)
             fixture.feedAac(unprotected, offset = 3)
             fixture.feedAac(malformed)
             assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
             assertEquals(fixedChecks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
-            assertEquals(dualMono, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertEquals(dualMono, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
 
             fixture.feedAac(leadingPce)
             fixture.feedAac(frame.copyOf(12))
@@ -5445,9 +5493,13 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(queued.await(5, TimeUnit.SECONDS))
                 fixture.drain()
                 assertTrue(nativeCodec.lastInputBlock === block)
-                if (index < 2) assertEquals(true, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+                if (index <
+                    2
+                ) {
+                    assertEquals(true, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+                }
             }
-            assertNull(ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
             assertTrue(fixture.unavailable.isEmpty())
             assertTrue(ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter") === filter)
         }
@@ -5882,7 +5934,7 @@ class PlaybackFilterAdmissionTest {
             AacProbeBoundary.failNext.set(true)
             feed(dualFrame)
             refresh()
-            assertNull(ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
             assertEquals(physical, selected.last())
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
             feed(dualFrame)
@@ -5891,7 +5943,7 @@ class PlaybackFilterAdmissionTest {
             nativeCodec.registeredName = "c2.test.aac.decoder"
             outputChanged()
             refresh()
-            assertEquals(true, ReflectionHelpers.getField<Boolean?>(decoder, "aacDualMono"))
+            assertEquals(true, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             assertEquals(physical, selected.last())
