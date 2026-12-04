@@ -2447,10 +2447,23 @@ class PlaybackFilterAdmissionTest {
                 }
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertEquals(listOf(0, 0), listOf(firstSample.releases, nextSample.releases))
-                fixture.verifyPendingWithdrawalSubmissions(listOf(firstSample.block, nextSample.block), retry = !sameAsc)
+                val pending = listOf(firstSample.block, nextSample.block)
+                val expected = if (sameAsc) pending else pending + fixture.feedAacAfterCorruptWithdrawal(switchAudio)
+                fixture.verifyPendingWithdrawalSubmissions(expected, retry = !sameAsc)
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
             }
         }
+    }
+
+    private fun Fixture.feedAacAfterCorruptWithdrawal(switchAudio: Boolean): MediaCodec.LinearBlock? {
+        val corrupt = if (switchAudio) "fff14c00025ffca0988080040003ac1043e0" else "fff04c00018004fe7f80ffff"
+        val rejected = feedAac(aacBytes(corrupt))
+        assertEquals(1, rejected.releases)
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        assertNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "verifiedAacInputFormat"))
+        val later = feedAac(aacBytes("fff14c00039ffc000000010000000000001100000000000300000038"))
+        assertEquals(0, later.releases)
+        return later.block
     }
 
     private fun Fixture.verifyPendingWithdrawalSubmissions(
@@ -2482,7 +2495,7 @@ class PlaybackFilterAdmissionTest {
         } else {
             postCodecCallback(codec, 1, 0, null)
         }
-        postCodecCallback(codec, 1, 1, null)
+        for (index in 1 until expected.size) postCodecCallback(codec, 1, index, null)
         assertTrue(queued.await(5, TimeUnit.SECONDS))
         assertEquals(expected, submitted)
     }

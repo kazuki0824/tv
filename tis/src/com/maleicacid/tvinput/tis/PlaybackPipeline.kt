@@ -3204,7 +3204,7 @@ class PlaybackPipeline(
         private var configuredAacAsc: ByteArray? = null
         private var configuredAacFormat: MediaFormat? = null
         private var submittedAacAsc: ByteArray? = null
-        private var pendingAacWithdrawal = false
+        private var pendingAacWithdrawal: MediaFormat? = null
         private var configuredAacMatchesInput = false
         private var signaledAacContradicted = false
         private var configuredFrontPair: AacFrontPairDto? = null
@@ -3279,12 +3279,13 @@ class PlaybackPipeline(
         // 次の投入機会で再照合し、結果が確定するまで既存キューを消費しない。
         @Suppress("ReturnCount")
         fun resolvePendingAacWithdrawal(): Boolean {
-            if (!pendingAacWithdrawal) return true
+            val deferred = pendingAacWithdrawal ?: return true
             val configured = configuredAacAsc ?: return false
-            val format = verifiedAacInputFormat?.takeIf { aacInputCurrent?.invoke() == true } ?: return false
+            if (aacInputCurrent?.invoke() != true) return false
+            val format = verifiedAacInputFormat ?: deferred
             val verified = aacAsc(format) ?: return false
             val matches = matchWithdrawnAacConfiguration(configured, verified) ?: return false
-            pendingAacWithdrawal = false
+            pendingAacWithdrawal = null
             configuredAacMatchesInput = matches
             if (!matches) {
                 restartAfterUnsignaledAacMismatch(CodecFormatPolicy.aacFormatWithProfile(format, stream.codec))
@@ -3318,9 +3319,14 @@ class PlaybackPipeline(
             withdrawalPending: Boolean = false,
         ) {
             val unsignaledCurrentInput = sameInput && stream.codecFacts.audioConfigHex == null
-            pendingAacWithdrawal = unsignaledCurrentInput && (withdrawalPending || pendingAacWithdrawal)
+            pendingAacWithdrawal =
+                when {
+                    !unsignaledCurrentInput -> null
+                    withdrawalPending -> verifiedAacInputFormat ?: pendingAacWithdrawal
+                    else -> pendingAacWithdrawal
+                }
             configuredAacMatchesInput =
-                unsignaledCurrentInput && !pendingAacWithdrawal &&
+                unsignaledCurrentInput && pendingAacWithdrawal == null &&
                 (this.stream.codecFacts.audioConfigHex != null || configuredAacMatchesInput)
             this.stream = stream
         }
@@ -3329,7 +3335,7 @@ class PlaybackPipeline(
             setStartupAac(null, null)
             aacInputCurrent = null
             submittedAacAsc = null
-            pendingAacWithdrawal = false
+            pendingAacWithdrawal = null
             signaledAacContradicted = false
             invalidateAacInputConfiguration()
             clearReceivedAacPresentation()
