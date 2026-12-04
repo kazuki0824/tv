@@ -2956,9 +2956,8 @@ class PlaybackPipeline(
                 invalidateMismatchedStartupAsc(copyAacSample(mapped))
                 return false
             }
-            val signaledAsc = configuredAacAsc.takeIf {
-                hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null
-            }
+            val signaledAsc =
+                configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
             if (signaledAsc != null) {
                 val header = copyAacSample(mapped.duplicate()) ?: return true
                 if (hasAacHeaderMismatch(header, signaledAsc)) return false
@@ -3021,13 +3020,14 @@ class PlaybackPipeline(
             if (!hasConfiguredCodec() && verifiedAacInputFormat !== previous) {
                 sample.startupAacVerifiedFormat = verifiedAacInputFormat
             }
-            val signaledAsc = configuredAacAsc.takeIf {
-                hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null
-            }
+            val signaledAsc =
+                configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
             val changedPce = value.hasProgramConfig && verifiedAacInputFormat !== previous
-            if (accepted && current() && changedPce && signaledAsc != null) {
+            if (accepted && current() && changedPce) {
                 val input = verifiedAacInputFormat?.let(::aacAsc)
-                if (input != null && confirmedCoreMismatch(input, signaledAsc) == true) return false
+                if (input != null && signaledAsc != null && confirmedCoreMismatch(input, signaledAsc) == true) {
+                    return false
+                }
             }
             return accepted
         }
@@ -3600,13 +3600,13 @@ class PlaybackPipeline(
                 if (confirmed != null) return false
                 val input =
                     try {
-                        CodecFormatPolicy.adtsAudioFormat(
+                        val format = CodecFormatPolicy.adtsAudioFormat(
                             frame,
                             stream.codecFacts.copy(audioConfigHex = null),
                             stream.codec,
                             observed = observed,
                         )
-                            ?.let(::aacAsc)
+                        format?.let(::aacAsc)
                     } catch (error: NativeSiException) {
                         logAacPresentationFailure(error)
                         null
