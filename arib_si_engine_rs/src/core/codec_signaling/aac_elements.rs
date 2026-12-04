@@ -10,11 +10,11 @@ pub(super) enum AacPresentation {
     Other,
 }
 
-pub(super) struct ParsedAacFrame {
+pub(super) struct ParsedAacFrame<'a> {
     pub(super) presentation: AacPresentation,
     pub(super) first_elements: [(u8, u8); 2],
     pub(super) element_tags: [u16; 4],
-    pub(super) has_program_config: bool,
+    pub(super) program_config: Option<ProgramConfig<'a>>,
     pub(super) program_config_matches: bool,
     pub(super) supported_arib_layout: bool,
 }
@@ -86,11 +86,14 @@ fn adts_presentation(frame: &[u8]) -> Option<AacPresentation> {
     parse_frame(frame).map(|parsed| parsed.presentation)
 }
 
-pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame> {
+pub(super) fn parse_frame(frame: &[u8]) -> Option<ParsedAacFrame<'_>> {
     parse_frame_with_header(frame, &read_adts_header(frame)?)
 }
 
-pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Option<ParsedAacFrame> {
+pub(super) fn parse_frame_with_header<'a>(
+    frame: &'a [u8],
+    header: &AdtsHeader,
+) -> Option<ParsedAacFrame<'a>> {
     if header.configuration.mpeg_id != 1 {
         return None;
     }
@@ -98,18 +101,18 @@ pub(super) fn parse_frame_with_header(frame: &[u8], header: &AdtsHeader) -> Opti
         .filter(|parsed| parsed.supported_arib_layout && parsed.program_config_matches)
 }
 
-pub(super) fn parse_lc_frame_with_header(
-    frame: &[u8],
+pub(super) fn parse_lc_frame_with_header<'a>(
+    frame: &'a [u8],
     header: &AdtsHeader,
-) -> Option<ParsedAacFrame> {
+) -> Option<ParsedAacFrame<'a>> {
     inspect_lc_frame(frame, header).0
 }
 
 /// 音声要素で確定したPCEとの矛盾を、構文未判定とは区別する。
-pub(super) fn inspect_lc_frame(
-    frame: &[u8],
+pub(super) fn inspect_lc_frame<'a>(
+    frame: &'a [u8],
     header: &AdtsHeader,
-) -> (Option<ParsedAacFrame>, bool, bool) {
+) -> (Option<ParsedAacFrame<'a>>, bool, bool) {
     let mut program_mismatch = false;
     let mut structural_disproof = false;
     let parsed = scan_lc_frame(
@@ -135,13 +138,13 @@ pub(super) fn disproves_partial_lc_frame(frame: &[u8], header: &AdtsHeader) -> b
     structural_disproof
 }
 
-fn scan_lc_frame(
-    frame: &[u8],
+fn scan_lc_frame<'a>(
+    frame: &'a [u8],
     header: &AdtsHeader,
     program_mismatch: &mut bool,
     structural_disproof: &mut bool,
     allow_partial: bool,
-) -> Option<ParsedAacFrame> {
+) -> Option<ParsedAacFrame<'a>> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
     let mpeg4 = header.configuration.mpeg_id == 0;
@@ -293,7 +296,6 @@ fn scan_lc_frame(
         },
         first_elements,
         element_tags: tags,
-        has_program_config: pce.is_some(),
         program_config_matches: pce.as_ref().map_or(true, |config| {
             config.element_tags == tags
                 && usize::from(config.channel_count) == channels
@@ -303,6 +305,7 @@ fn scan_lc_frame(
                 && config.element_heights.is_some()
         }),
         supported_arib_layout,
+        program_config: pce,
     })
 }
 

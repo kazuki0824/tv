@@ -3345,13 +3345,15 @@ class PlaybackFilterAdmissionTest {
                     fixture.feedAac(stereo)
                     assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
                     assertNull(fixture.configuredAacAsc())
-                    assertTrue(fixture.unavailable.isEmpty())
-                    fixture.feedAac(stereo)
-                    assertFalse(fixture.configuredAacAsc()?.contentEquals(aacBytes("1190")) == true)
                     if (pmtAsc == "29900800") {
+                        assertTrue(fixture.unavailable.isEmpty())
+                        fixture.feedAac(stereo)
                         assertContentEquals(aacBytes(pmtAsc), fixture.configuredAacAsc())
                     } else {
-                        assertNull(fixture.configuredAacAsc())
+                        assertEquals(
+                            PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                            fixture.unavailable.single().reason,
+                        )
                     }
                 } finally {
                     AacProbeBoundary.failNextInferredConfiguration.set(false)
@@ -3372,6 +3374,15 @@ class PlaybackFilterAdmissionTest {
                 AacProbeBoundary.failNextInferredConfiguration.set(true)
                 try {
                     val held = fixture.feedAac(frame)
+                    if (pmtAsc != null) {
+                        assertEquals(1, held.releases)
+                        assertEquals(
+                            PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                            fixture.unavailable.single().reason,
+                        )
+                        assertNull(fixture.configuredAacAsc())
+                        return@withAacStartup
+                    }
                     assertEquals(0, held.releases)
                     val accepted = fixture.feedAac(stereo)
                     assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
@@ -3418,11 +3429,11 @@ class PlaybackFilterAdmissionTest {
     fun heldAacFramesUseTypedConfigurationBeforeCodecInput() {
         registerAacDecoder(includeHe = true)
         val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
-        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        val pce21 = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val cases =
             listOf(
                 Triple("118004c40400211000", pce4, pce4),
-                Triple("29900800", pce4, stereo),
+                Triple("118004c40400211000", pce21, pce4),
             )
         for ((pmtAsc, heldFrame, nextFrame) in cases) {
             withAacStartup(pmtAsc) { fixture, _ ->
@@ -3433,7 +3444,7 @@ class PlaybackFilterAdmissionTest {
                     assertEquals(0, held.releases)
                     assertNull(fixture.configuredAacAsc())
                     val selected = fixture.feedAac(nextFrame)
-                    val compatible = heldFrame === pce4 && pmtAsc == "118004c40400211000"
+                    val compatible = heldFrame === pce4
                     assertEquals(if (compatible) 0 else 1, held.releases)
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
                     val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
@@ -3678,6 +3689,9 @@ class PlaybackFilterAdmissionTest {
             assertEquals(1, rejected.releases)
             assertEquals(1, fixture.feedAac(noPce21).releases)
             AacProbeBoundary.failNext.set(true)
+            assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
+            AacProbeBoundary.failNext.set(true)
             try {
                 assertEquals(1, fixture.feedAac(pce21).releases)
                 assertFalse(AacProbeBoundary.failNext.get())
@@ -3730,19 +3744,21 @@ class PlaybackFilterAdmissionTest {
         registerAacDecoder()
         val program = aacBytes("fff14c00033ffca0988020040000206400019000060c800070")
         val corrupt = program.copyOf().apply { this[8] = 0xa8.toByte() }
-        withAacStartup("128005440100200000") { fixture, _ ->
-            AacProbeBoundary.failNext.set(true)
-            AacProbeBoundary.failNextSignaledConfiguration.set(true)
-            try {
-                fixture.feedAac(corrupt)
-                assertEquals(
-                    PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
-                    fixture.unavailable.single().reason,
-                )
-                assertNull(fixture.configuredAacAsc())
-            } finally {
-                AacProbeBoundary.failNext.set(false)
-                AacProbeBoundary.failNextSignaledConfiguration.set(false)
+        for (frame in listOf(program, corrupt)) {
+            withAacStartup("128005440100200000") { fixture, _ ->
+                AacProbeBoundary.failNext.set(frame === corrupt)
+                AacProbeBoundary.failNextSignaledConfiguration.set(true)
+                try {
+                    fixture.feedAac(frame)
+                    assertEquals(
+                        PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                        fixture.unavailable.single().reason,
+                    )
+                    assertNull(fixture.configuredAacAsc())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                    AacProbeBoundary.failNextSignaledConfiguration.set(false)
+                }
             }
         }
     }
