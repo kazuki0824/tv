@@ -2309,10 +2309,7 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
-    @Test
-    fun fixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation() {
-        registerAacDecoder()
+    private fun verifyFixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation() {
         val stereo = aacBytes("fff84c8002000433b42064000190000e")
         val badEnd = aacBytes("fff84c8002200400002064000190000e00")
         val badDse = aacBytes("fff84c80018004000080ffff")
@@ -2867,6 +2864,7 @@ class PlaybackFilterAdmissionTest {
         registerAacDecoder()
         val mpeg2 = aacBytes("fff84c8002000433b42064000190000e")
         verifyConfirmedFixedStereo(mpeg2)
+        verifyFixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation()
         verifyFixedRateChangeWithFailedPresentation()
         verifyPmtAscRecoversAfterCorruptStartupPce()
     }
