@@ -1940,9 +1940,21 @@ class PlaybackPipeline(
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
             var format: MediaFormat? = null
-            configurationProbe.find(mapped.slice()) { candidate ->
+            val input = mapped.slice()
+            val original = if (discardsUndeterminedAacAtStartup()) input.asReadOnlyBuffer() else null
+            var reject = false
+            configurationProbe.find(input) { candidate ->
                 format = formatFromBufferedHeader(candidate)
+                reject =
+                    format == null && original != null &&
+                    !input.hasRemaining() && original == ByteBuffer.wrap(candidate)
                 format != null
+            }
+            if (reject) {
+                check(pendingSamples.removeLast() === sample)
+                releaseMediaSample(sample)
+                dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+                onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
             }
             return format
         }
@@ -2186,6 +2198,8 @@ class PlaybackPipeline(
         }
 
         protected abstract fun codecMime(): String
+
+        protected open fun discardsUndeterminedAacAtStartup(): Boolean = false
 
         protected abstract fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat?
 
@@ -2552,6 +2566,9 @@ class PlaybackPipeline(
         override fun codecMime(): String = kind.mime
 
         override fun decoderOutputSurface(): Surface? = null
+
+        override fun discardsUndeterminedAacAtStartup(): Boolean =
+            kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
         override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
             when (kind) {
