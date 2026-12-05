@@ -1927,6 +1927,44 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun fixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation() {
+        registerAacDecoder()
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        val badEnd = aacBytes("fff84c8002200400002064000190000e00")
+        val badDse = aacBytes("fff84c80018004000080ffff")
+        for (asc in listOf(null, "1190")) {
+            for (damaged in listOf(badEnd, badDse)) {
+                withAacStartup(asc) { fixture, generation ->
+                    val rejected = fixture.feedAac(damaged)
+                    assertEquals(1, rejected.releases)
+                    val prime = fixture.feedAac(stereo)
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val queued = mutableListOf<MediaCodec.LinearBlock?>()
+                    native.onInputQueue = { queued.add(native.lastInputBlock) }
+                    postCodecCallback(codec, 1, 0, null)
+                    fixture.drainCodecCallbacks()
+                    assertEquals(listOf(prime.block), queued)
+
+                    val uninspected = fixture.feedAac(damaged)
+                    val next = fixture.feedAac(stereo)
+                    postCodecCallback(codec, 1, 1, null)
+                    postCodecCallback(codec, 1, 2, null)
+                    fixture.drainCodecCallbacks()
+                    assertEquals(listOf(prime.block, uninspected.block, next.block), queued)
+                    assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                    fixture.pipeline.stop()
+                    for (event in listOf(rejected, prime, uninspected, next)) {
+                        assertEquals(1, event.releases)
+                    }
+                }
+            }
+        }
+    }
+
     private fun verifyCorruptAacHeaderRetiresOldGeneration() {
         val first = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
         withAacStartup { fixture, generation ->
@@ -3765,7 +3803,13 @@ class PlaybackFilterAdmissionTest {
                     },
                 )
             }
-            val resumed = fixture.verifyRecoveredSwitchedAudio(expectedAsc, nextPce ?: withoutPce, mismatched)
+            val resumed =
+                fixture.verifyRecoveredSwitchedAudio(
+                    expectedAsc,
+                    nextPce ?: withoutPce,
+                    mismatched,
+                    expectFirstInput = incompatibleCodec == null,
+                )
             for ((staleCodec, lastInput) in staleInputs) {
                 assertSame(lastInput, staleCodec.lastInputBlock)
             }
@@ -3788,9 +3832,9 @@ class PlaybackFilterAdmissionTest {
         expectedAsc: ByteArray,
         frame: ByteArray,
         first: NativeMediaEvent,
+        expectFirstInput: Boolean,
     ): NativeMediaEvent {
         val firstBlock = assertNotNull(first.block)
-        val firstRetained = first.releases == 0
         val sample = feedAac(frame)
         val generation = pipeline.currentPlaybackGenerationForTest()
         val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
@@ -3798,7 +3842,7 @@ class PlaybackFilterAdmissionTest {
         val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
         val configuredCodec = Shadow.extract<NativeCodec>(codec)
         val resumedBlock = assertNotNull(sample.block)
-        val expectedBlocks = listOfNotNull(firstBlock.takeIf { firstRetained }, resumedBlock)
+        val expectedBlocks = listOfNotNull(firstBlock.takeIf { expectFirstInput }, resumedBlock)
         val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
         configuredCodec.onInputQueue = { queuedBlocks.add(configuredCodec.lastInputBlock) }
         repeat(3) { postCodecCallback(codec, 1, it, null) }

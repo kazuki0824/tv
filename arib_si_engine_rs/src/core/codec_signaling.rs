@@ -448,7 +448,6 @@ pub enum AacConfigurationProbe {
     Pending,
     Invalid { reason: &'static str },
     Disproved { reason: &'static str },
-    UnsupportedFrame { reason: &'static str },
     Ready { configuration: AacAdtsConfiguration },
 }
 
@@ -503,6 +502,9 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
+        if header.length > bytes.len() - cursor {
+            return AacConfigurationProbe::Pending;
+        }
         let verified_pce = observation.is_some_and(|observed| {
             observed.verified_program_config
                 && cursor == 0
@@ -522,16 +524,10 @@ pub fn probe_adts_configuration_with_observed_layout(
                 reason: "PCEの宣言と実際の音声要素が矛盾します",
             };
         }
-        let structural_disproof = if let Some((_, _, disproved)) = inspected.as_ref() {
-            *disproved
-        } else {
-            complete_frame_only
-                && supplied_asc.is_none()
-                && observation.is_none()
-                && bytes.len() > cursor + header.payload
-                && aac_elements::disproves_partial_lc_frame(&bytes[cursor..], &header)
-        };
-        if structural_disproof {
+        if inspected
+            .as_ref()
+            .is_some_and(|(_, _, disproved)| *disproved)
+        {
             return AacConfigurationProbe::Disproved {
                 reason: "受信済み音声要素の終端がADTS宣言長と矛盾します",
             };
@@ -648,14 +644,8 @@ pub fn probe_adts_configuration_with_observed_layout(
             };
         }
         if header.raw_data_blocks != 0 {
-            return if supplied_config.is_some() {
-                AacConfigurationProbe::UnsupportedFrame {
-                    reason: "明示ASCと一致しますが複数raw data blockの起動フレームは未対応です",
-                }
-            } else {
-                AacConfigurationProbe::Invalid {
-                    reason: "ADTSのraw data block数が未対応です",
-                }
+            return AacConfigurationProbe::Invalid {
+                reason: "ADTSのraw data block数が未対応です",
             };
         }
         let frame_end = cursor + header.length;
@@ -1806,82 +1796,21 @@ mod tests {
     }
 
     #[test]
-    fn partial_pce_comment_cannot_exceed_adts_frame() {
-        let mut impossible = DUAL_MONO_ADTS[..13].to_vec();
-        impossible.push(0xff);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
-            AacConfigurationProbe::Disproved {
-                reason: "PCEコメントの後に音声要素の領域がありません"
-            }
-        ));
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(
-                &DUAL_MONO_ADTS[..14],
-                None,
-                false,
-                None,
-                true
-            ),
-            AacConfigurationProbe::Pending
-        ));
-        let mut exact_end = DUAL_MONO_ADTS[..13].to_vec();
-        exact_end[4] = (269 >> 3) as u8;
-        exact_end[5] = (exact_end[5] & 0x1f) | (269 << 5) as u8;
-        exact_end.push(0xff);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&exact_end, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        let mut one_byte_tail = exact_end;
-        one_byte_tail[4] = (270 >> 3) as u8;
-        one_byte_tail[5] = (one_byte_tail[5] & 0x1f) | (270 << 5) as u8;
-        one_byte_tail.resize(270, 0x41);
-        one_byte_tail[269] = 0x80;
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&one_byte_tail, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-    }
-
-    #[test]
-    fn mixdown_pce_still_exposes_impossible_comment_length() {
-        let mut prefix = vec![
-            0xff, 0xf1, 0x54, 0, 0x1c, 0x3f, 0xfc, 0xa0, 0xa8, 0x80, 0x20, 0x10, 0x40, 0,
-        ];
-        prefix.push(0xff);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&prefix, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-    }
-
-    #[test]
-    fn coupling_and_duplicate_tags_disprove_only_known_pce_contradictions() {
-        let mut duplicate = DUAL_MONO_ADTS.to_vec();
-        duplicate[12] = 0;
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(
-                &duplicate[..13],
-                None,
-                false,
-                None,
-                true
-            ),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        let mut coupling = vec![
-            0xff, 0xf1, 0x4c, 0, 0x1c, 0x5f, 0xfc, 0xa0, 0x99, 0, 0, 0x40, 0x02, 0x30, 0xff,
-        ];
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&coupling, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        coupling.pop();
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&coupling, None, false, None, true),
-            AacConfigurationProbe::Pending
-        ));
+    fn incomplete_adts_does_not_inspect_the_payload() {
+        let mut incomplete = DUAL_MONO_ADTS[..9].to_vec();
+        incomplete[8] = 0xff;
+        for complete_frame_only in [false, true] {
+            assert!(matches!(
+                probe_adts_configuration_with_observed_layout(
+                    &incomplete,
+                    None,
+                    false,
+                    None,
+                    complete_frame_only
+                ),
+                AacConfigurationProbe::Pending
+            ));
+        }
     }
 
     #[test]
@@ -1903,53 +1832,6 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_pce_tail_disproves_known_dse_length() {
-        let mut prefix = DUAL_MONO_ADTS[..14].to_vec();
-        prefix[4] = (268 >> 3) as u8;
-        prefix[5] = (prefix[5] & 0x1f) | (268 << 5) as u8;
-        prefix[13] = 40;
-        prefix.resize(54, 0x41);
-        prefix.extend_from_slice(&[0x80, 0xff, 0x10]);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&prefix, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        let mut too_short_for_extended = DUAL_MONO_ADTS[..14].to_vec();
-        too_short_for_extended[4] = (225 >> 3) as u8;
-        too_short_for_extended[5] = (too_short_for_extended[5] & 0x1f) | (225 << 5) as u8;
-        too_short_for_extended[13] = 40;
-        too_short_for_extended.resize(54, 0x41);
-        too_short_for_extended.extend_from_slice(&[0x80, 0xff]);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(
-                &too_short_for_extended,
-                None,
-                false,
-                None,
-                true
-            ),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-    }
-
-    #[test]
-    fn ancillary_length_must_leave_room_for_end_id() {
-        let mut prefix = DUAL_MONO_ADTS[..14].to_vec();
-        prefix[4] = (225 >> 3) as u8;
-        prefix[5] = (prefix[5] & 0x1f) | (225 << 5) as u8;
-        prefix[13] = 200;
-        prefix.resize(214, 0x41);
-        for header in [[0x80, 9], [0xd4, 0]] {
-            let mut frame = prefix.clone();
-            frame.extend_from_slice(&header);
-            assert!(matches!(
-                probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
-                AacConfigurationProbe::Disproved { .. }
-            ));
-        }
-    }
-
-    #[test]
     fn parsed_audio_followed_by_dse_overrun_disproves_complete_frame() {
         let mut frame = DUAL_MONO_ADTS[..22].to_vec();
         frame.extend_from_slice(&[0x20, 0x3f, 0xc4, 0x38]);
@@ -1963,160 +1845,8 @@ mod tests {
         frame[5] = (frame[5] & 0x1f) | (268 << 5) as u8;
         assert!(matches!(
             probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
+            AacConfigurationProbe::Pending
         ));
-    }
-
-    #[test]
-    fn partial_pce_reserved_frequency_disproves_inherited_frame() {
-        let mut impossible = DUAL_MONO_ADTS[..8].to_vec();
-        impossible.push(0xff);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
-            AacConfigurationProbe::Disproved {
-                reason: "PCEのprofileまたは周波数がADTSと不一致です"
-            }
-        ));
-    }
-
-    #[test]
-    fn partial_pce_profile_or_valid_frequency_mismatch_disproves_inherited_frame() {
-        for suffix in [[0xa8, 0xe0], [0x18, 0xe0], [0x28, 0xe0]] {
-            let mut impossible = DUAL_MONO_ADTS[..8].to_vec();
-            impossible.extend_from_slice(&suffix);
-            assert!(matches!(
-                probe_adts_configuration_with_observed_layout(&impossible, None, false, None, true),
-                AacConfigurationProbe::Disproved { .. }
-            ));
-        }
-    }
-
-    #[test]
-    fn single_block_end_after_inherited_header_disproves_old_length() {
-        let old = [
-            0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
-            0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
-        ];
-        let mut split = old[..7].to_vec();
-        split.push(0xff);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        let mut changed = old;
-        changed[2] = 0x54;
-        changed[8] = 0xa8;
-        split.extend_from_slice(&changed[1..18]);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&old, None, false, None, true),
-            AacConfigurationProbe::Ready { .. }
-        ));
-    }
-
-    #[test]
-    fn empty_dse_then_end_disproves_completed_inherited_frame() {
-        let old = [
-            0xff, 0xf1, 0x4c, 0, 0x02, 0x9f, 0xfc, 0x80, 0, 0x20, 0x64, 0, 0x01, 0x90, 0, 0x06,
-            0x0c, 0x80, 0, 0x70,
-        ];
-        let new = [
-            0xff, 0xf1, 0x54, 0, 0x03, 0x3f, 0xfc, 0xa0, 0xa8, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
-            0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
-        ];
-        let mut split = old[..9].to_vec();
-        split.push(new[0]);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        split.extend_from_slice(&new[1..11]);
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-        assert!(!matches!(
-            probe_adts_configuration_with_observed_layout(&old, None, false, None, true),
-            AacConfigurationProbe::Disproved { .. }
-        ));
-    }
-
-    #[test]
-    fn audio_first_end_disproves_completed_inherited_frame() {
-        for (old, split_at) in [
-            ("fff14c00037ffc206400019000060c8000408000800400000000e0", 20),
-            ("fff14c00029ffc011820040800800400000000e0", 13),
-        ] {
-            let old = (0..old.len())
-                .step_by(2)
-                .map(|index| u8::from_str_radix(&old[index..index + 2], 16).unwrap())
-                .collect::<Vec<_>>();
-            for (first, second) in [(0x4c, 0x54), (0x54, 0x4c)] {
-                let mut original = old.clone();
-                original[2] = first;
-                let mut split = original[..split_at].to_vec();
-                let changed = [0xff, 0xf1, second, 0, 0x03, 0x3f, 0xfc, 0xa0];
-                split.push(changed[0]);
-                assert!(matches!(
-                    probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-                    AacConfigurationProbe::Disproved { .. }
-                ));
-                split.extend_from_slice(&changed[1..]);
-                assert!(matches!(
-                    probe_adts_configuration_with_observed_layout(&split, None, false, None, true),
-                    AacConfigurationProbe::Disproved { .. }
-                ));
-                assert!(!matches!(
-                    probe_adts_configuration_with_observed_layout(
-                        &original, None, false, None, true
-                    ),
-                    AacConfigurationProbe::Disproved { .. }
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn partial_dse_and_fil_extensions_disprove_only_when_end_cannot_fit() {
-        let program = [
-            0xff, 0xf1, 0x4c, 0, 0x03, 0x3f, 0xfc, 0xa0, 0x98, 0x80, 0x20, 0x04, 0, 0, 0x20, 0x64,
-            0, 0x01, 0x90, 0, 0x06, 0x0c, 0x80, 0, 0x70,
-        ];
-        let mut new = program;
-        new[2] = 0x54;
-        new[8] = 0xa8;
-        let mut prefix = program[..14].to_vec();
-        prefix[13] = 25;
-        prefix.extend_from_slice(&new);
-        for (length, suffix, disproved) in [
-            (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], true),
-            (302, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xf0][..], false),
-            (301, &[0xc1, 0x83, 0x06, 0x08, 0x1f, 0xe0][..], false),
-            (302, &[0xc1, 0x83, 0x06, 0x08, 0x0f, 0xff][..], true),
-            (302, &[0xc1, 0x83, 0x06, 0x08, 0x0f, 0xf0][..], false),
-            (64, &[0xc1, 0x83, 0x06, 0x08, 0x0f][..], true),
-            (64, &[0xc1, 0x83, 0x06, 0x08, 0x00][..], false),
-            (48, &[0xc1, 0x83, 0x06, 0x0d][..], true),
-            (48, &[0xc1, 0x83, 0x06, 0x00][..], false),
-            (64, &[0xdf][..], true),
-            (64, &[0xde][..], false),
-        ] {
-            let mut frame = prefix.clone();
-            frame[4] = (length >> 3) as u8;
-            frame[5] = (frame[5] & 0x1f) | (length << 5) as u8;
-            frame.extend_from_slice(suffix);
-            assert_eq!(
-                matches!(
-                    probe_adts_configuration_with_observed_layout(&frame, None, false, None, true),
-                    AacConfigurationProbe::Disproved { .. }
-                ),
-                disproved,
-                "length={length} suffix={suffix:?}"
-            );
-        }
     }
 
     #[test]
@@ -2148,7 +1878,7 @@ mod tests {
         ];
         assert!(matches!(
             probe_adts_configuration(&two_blocks, Some(&asc), false),
-            AacConfigurationProbe::UnsupportedFrame { .. }
+            AacConfigurationProbe::Invalid { .. }
         ));
         assert!(matches!(
             probe_adts_configuration(&two_blocks, Some(&different_rate), false),

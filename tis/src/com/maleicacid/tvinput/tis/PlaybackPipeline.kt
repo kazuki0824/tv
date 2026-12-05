@@ -2145,7 +2145,7 @@ class PlaybackPipeline(
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
             val savedError = sample.aacConfigurationError
-            if (savedError is AacConfigurationProbeException && !savedError.disproved && !savedError.unsupportedFrame) {
+            if (savedError is AacConfigurationProbeException && !savedError.disproved) {
                 throw UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError)
             }
             if (savedError != null &&
@@ -3267,7 +3267,6 @@ class PlaybackPipeline(
             AacConfigurationProbeException(
                 "AudioSpecificConfigとADTSが不一致です",
                 disproved = false,
-                unsupportedFrame = false,
             )
 
         private fun observedSignaledHeaderError(
@@ -3295,7 +3294,7 @@ class PlaybackPipeline(
                 NativeAribSiParser.probeAacConfiguration(frame, asc)
                 null
             } catch (error: AacConfigurationProbeException) {
-                error.takeUnless { it.disproved || it.unsupportedFrame }
+                error.takeUnless { it.disproved }
             } catch (error: IllegalArgumentException) {
                 error
             } catch (failure: NativeSiException) {
@@ -3829,7 +3828,7 @@ class PlaybackPipeline(
             invalidateMismatchedStartupAsc(bytes)
             // 明示ASCの不一致は構文破損と別。最初のprobeの型付き判定をそのまま用いる。
             val cause = error.cause as? AacConfigurationProbeException
-            val rejected = cause?.let { it.disproved || it.unsupportedFrame } == true
+            val rejected = cause?.disproved == true
             return stream.codecFacts.audioConfigHex == null || rejected
         }
 
