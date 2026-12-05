@@ -2774,6 +2774,7 @@ class PlaybackFilterAdmissionTest {
     @Test
     fun startupRejectsDisprovedRecoveryInputBeforeCodecConfiguration() {
         registerAacDecoder()
+        verifyUndeterminedAacDoesNotFillStartupQueue()
         val program = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
         val extra = program + byteArrayOf(0)
         extra[3] = ((extra[3].toInt() and 0xfc) or (extra.size ushr 11)).toByte()
@@ -2793,6 +2794,33 @@ class PlaybackFilterAdmissionTest {
                 } finally {
                     AacProbeBoundary.failNext.set(false)
                 }
+            }
+        }
+    }
+
+    private fun verifyUndeterminedAacDoesNotFillStartupQueue() {
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val valid = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val inferred = aacBytes("fff84c000280043910206400019000000c800070")
+        for ((count, frame) in listOf(1 to valid, 95 to valid, 96 to valid, 96 to inferred)) {
+            withAacStartup { fixture, generation ->
+                val rejected = List(count) { fixture.feedAac(unknown) }
+                assertTrue(rejected.all { it.releases == 1 })
+                assertNull(fixture.configuredAacAsc())
+                val selected = fixture.feedAac(frame)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = { submitted.add(native.lastInputBlock) }
+                repeat(2) { postCodecCallback(codec, 1, it, null) }
+                fixture.drainCodecCallbacks()
+                assertEquals(listOf(selected.block), submitted)
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+                fixture.pipeline.stop()
+                assertTrue(rejected.all { it.releases == 1 })
+                assertEquals(1, selected.releases)
             }
         }
     }
