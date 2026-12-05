@@ -3622,6 +3622,109 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun initialAacProbesAtCapacityAfterTransientConfigurationFailures() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val conflictingHeader = aacBytes("fff84c8002000433b42064000190000e")
+        for (count in listOf(95, 96)) {
+            for (signaled in listOf(null, asc)) {
+                withAacStartup(signaled) { fixture, generation ->
+                    val held = fixture.holdAacAfterProbeFailures(count, dual, signaled != null)
+                    val valid = fixture.feedAac(dual)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    fixture.assertStartupAacSubmissions(held + valid)
+                    assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                    assertTrue(fixture.unavailable.isEmpty())
+                    fixture.pipeline.stop()
+                    assertTrue((held + valid).all { it.releases == 1 })
+                }
+            }
+            withAacStartup(asc) { fixture, _ ->
+                val held = fixture.holdAacAfterProbeFailures(count, dual, signaled = true)
+                val rejected = fixture.feedAac(conflictingHeader)
+                assertEquals(
+                    PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                    fixture.unavailable.single().reason,
+                )
+                assertEquals(1, rejected.releases)
+                assertTrue(held.all { it.releases == 1 })
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun routedAacReconcilesTriggerAtFullStartupQueue() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val conflicts =
+            listOf(
+                "fff84c00036004799fa0988080040000206400019000000c800070",
+                "fff84c000280043910206400019000000c800070",
+                "fff84c0003c00476f1a098808004220020640001900002264000190000e0",
+                "fff84c0002e004fe7f20640001900002264000190000e0",
+            ).map(::aacBytes)
+        for (count in listOf(95, 96)) {
+            for (conflict in conflicts) {
+                withAacStartup(asc) { fixture, generation ->
+                    fixture.feedAac(dual)
+                    fixture.applyAacPcmFormat(48_000)
+                    verifyAacRouteRestart(fixture, generation)
+                    val held = fixture.holdAacAfterProbeFailures(count, unknown, signaled = true)
+                    val rejected = fixture.feedAac(conflict)
+                    assertEquals(1, rejected.releases)
+                    val valid = fixture.feedAac(dual)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    fixture.assertStartupAacSubmissions(held + valid)
+                    assertTrue(fixture.unavailable.isEmpty())
+                    fixture.pipeline.stop()
+                    assertTrue((held + valid + rejected).all { it.releases == 1 })
+                }
+            }
+        }
+    }
+
+    private fun Fixture.holdAacAfterProbeFailures(
+        count: Int,
+        frame: ByteArray,
+        signaled: Boolean,
+    ): List<NativeMediaEvent> {
+        val failure =
+            if (signaled) {
+                AacProbeBoundary.failNextSignaledConfiguration
+            } else {
+                AacProbeBoundary.failNextInferredConfiguration
+            }
+        val events =
+            List(count) {
+                failure.set(true)
+                try {
+                    feedAac(frame).also { assertFalse(failure.get()) }
+                } finally {
+                    failure.set(false)
+                }
+            }
+        assertTrue(events.all { it.releases == 0 })
+        assertNull(configuredAacAsc())
+        return events
+    }
+
+    private fun Fixture.assertStartupAacSubmissions(accepted: List<NativeMediaEvent>) {
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+        val native = Shadow.extract<NativeCodec>(codec)
+        val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+        native.onInputQueue = { submitted.add(native.lastInputBlock) }
+        accepted.indices.forEach { postCodecCallback(codec, 1, it, null) }
+        drainCodecCallbacks()
+        assertEquals(accepted.map { it.block }, submitted)
+    }
+
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
     fun routeRestartInfersAacLayoutAfterInheritedAscMismatch() {
