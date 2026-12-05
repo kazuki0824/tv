@@ -2339,11 +2339,15 @@ class PlaybackPipeline(
             if (!renderSubmissions.remove(submission)) return
             val failure = submission.completed.getNow(null) ?: return
             Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
-            releaseDecoderOutput(resourceCleanup, submission.codec) {
-                submission.codec.releaseOutputBuffer(submission.index, false)
-            }
+            val discardFailure =
+                releaseDecoderOutput(resourceCleanup, submission.codec) {
+                    submission.codec.releaseOutputBuffer(submission.index, false)
+                }.exceptionOrNull() as? MediaCodec.CodecException
             if (!stopping && generation == playbackGeneration && codec === submission.codec) {
-                onDecoderFailure(failure)
+                // 描画後の返却拒否は元障害を上書きしない。ただし資源回収が判明した場合は再取得を予約しない。
+                onDecoderFailure(
+                    if (discardFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) discardFailure else failure,
+                )
             }
         }
 

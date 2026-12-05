@@ -2184,6 +2184,47 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
+    fun renderFailurePrioritizesReclaimDuringDiscard() {
+        // NO_INITは描画先の無効化、EACCESは返却済みindexの非描画返却に対応する。
+        val renderFailure = codecException(-19, 0)
+        val reclaimed = MediaCodec.CodecException.ERROR_RECLAIMED
+        for (discardCode in listOf(null, -13, reclaimed)) {
+            Fixture().use { fixture ->
+                ShadowMediaCodecList.reset()
+                fixture.decoder()
+                val codec = fixture.attachCodec()
+                val native = Shadow.extract<NativeCodec>(codec)
+                native.onOutputRelease = { throw renderFailure }
+                val discardFailure = discardCode?.let { codecException(it, 0) }
+                native.nextDiscardFailure = discardFailure
+                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+                // 描画workerの完了通知がownerへ投入された後に状態を検査する。
+                val nativeDone = CountDownLatch(1)
+                ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler").post { nativeDone.countDown() }
+                assertTrue(nativeDone.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val failure = fixture.unavailable.single()
+                val expected =
+                    if (discardCode == reclaimed) {
+                        PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+                    } else {
+                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
+                    }
+                assertEquals(expected, failure.reason)
+                assertEquals(7L, failure.generation)
+                assertEquals(
+                    if (discardCode == reclaimed) requireNotNull(discardFailure).diagnosticInfo else renderFailure.diagnosticInfo,
+                    failure.detail,
+                )
+                assertEquals(1, native.decoderReleases)
+                assertFalse(ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup").hasPending)
+            }
+        }
+    }
+
+    @Test
     fun consumedAudioOutputReturnsWithoutVideoNativeInputWait() {
         Fixture().use { fixture ->
             fixture.decoder()
