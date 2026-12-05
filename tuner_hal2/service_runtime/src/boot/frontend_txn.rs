@@ -571,6 +571,19 @@ impl<'a> FrontendTxn<'a> {
         kind: FrontendWorkerKind,
         allow_running_replacement: bool,
     ) -> Result<u64, HalError> {
+        // 稼働確認で終端結果を取得する場合があるため、取得済みの結果はその後で回収する。
+        if !allow_running_replacement
+            && self
+                .runtime
+                .frontend_workers
+                .running_generation(frontend_id, kind)
+                .is_some()
+        {
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "frontend worker is already running",
+            ));
+        }
         if let Some(FrontendWorkerStopOutcome::Completed {
             generation,
             result: Err(error),
@@ -588,18 +601,6 @@ impl<'a> FrontendTxn<'a> {
                     .runtime
                     .transact_mark_frontend_scan_session_backend_failed(frontend_id, generation)?,
             }
-        }
-        if !allow_running_replacement
-            && self
-                .runtime
-                .frontend_workers
-                .running_generation(frontend_id, kind)
-                .is_some()
-        {
-            return Err(HalError::invalid_state(
-                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
-                "frontend worker is already running",
-            ));
         }
         let runtime = self
             .runtime
