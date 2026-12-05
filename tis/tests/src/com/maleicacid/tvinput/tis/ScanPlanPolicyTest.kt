@@ -613,7 +613,7 @@ class ScanPlanPolicyTest {
         val cleanup = ResourceCleanup()
         var closeAttempts = 0
         check(
-            !cleanup.releaseOwned("tuner/CAS", null) {
+            !cleanup.release("tuner/CAS") {
                 closeAttempts++
                 error("Tuner.closeの解放未確定")
             },
