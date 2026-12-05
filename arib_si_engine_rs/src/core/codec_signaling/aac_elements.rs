@@ -149,7 +149,7 @@ fn scan_lc_frame<'a>(
     let mut pce: Option<ProgramConfig<'_>> = None;
     loop {
         let Some(element) = bits.read(3) else {
-            *structural_disproof = frame.len() >= header.length;
+            *structural_disproof = true;
             return None;
         };
         let element = element as usize;
@@ -204,9 +204,9 @@ fn scan_lc_frame<'a>(
                     channels += 1;
                 }
             }
-            4 => {
-                if skip_ancillary(&mut bits, 4, declared_bits, structural_disproof).is_none() {
-                    *structural_disproof |= frame.len() >= header.length;
+            4 | 6 => {
+                if skip_ancillary(&mut bits, element as u32).is_none() {
+                    *structural_disproof = true;
                     return None;
                 }
             }
@@ -228,12 +228,6 @@ fn scan_lc_frame<'a>(
                     return None;
                 }
                 pce = Some(parsed);
-            }
-            6 => {
-                if skip_ancillary(&mut bits, 6, declared_bits, structural_disproof).is_none() {
-                    *structural_disproof |= frame.len() >= header.length;
-                    return None;
-                }
             }
             7 => break,
             _ => return None,
@@ -294,80 +288,30 @@ fn scan_lc_frame<'a>(
     })
 }
 
-fn skip_ancillary(
-    bits: &mut AudioConfigBits<'_>,
-    element: u32,
-    declared_bits: usize,
-    structural_disproof: &mut bool,
-) -> Option<()> {
-    let end = ancillary_end(bits, element, declared_bits, structural_disproof)?;
-    bits.skip(end.checked_sub(bits.offset)?)
-}
-
-// 未着の下位ビットを0とした最小値。field境界までの既知bitだけで矛盾を確定する。
-fn minimum_partial_field(bits: &AudioConfigBits<'_>, width: usize) -> usize {
-    let known = (bits.bytes.len() * 8)
-        .saturating_sub(bits.offset)
-        .min(width);
-    let mut prefix = AudioConfigBits {
-        bytes: bits.bytes,
-        offset: bits.offset,
-    };
-    (prefix.read(known).unwrap_or(0) as usize) << (width - known)
-}
-
-fn ancillary_end(
-    bits: &mut AudioConfigBits<'_>,
-    element: u32,
-    declared_bits: usize,
-    structural_disproof: &mut bool,
-) -> Option<usize> {
-    if element == 4 {
+fn skip_ancillary(bits: &mut AudioConfigBits<'_>, element: u32) -> Option<()> {
+    let length = if element == 4 {
         bits.skip(4)?;
-        let align = bits.read(1)? != 0;
-        let count_end = bits.offset + 8;
-        let alignment = if align { (8 - count_end % 8) % 8 } else { 0 };
-        if count_end + alignment + minimum_partial_field(bits, 8) * 8 + 3 > declared_bits {
-            *structural_disproof = true;
-            return None;
-        }
+        let aligned = bits.read(1)? != 0;
         let mut size = bits.read(8)?;
         if size == 255 {
-            let extension_end = bits.offset + 8;
-            if extension_end + alignment + (255 + minimum_partial_field(bits, 8)) * 8 + 3
-                > declared_bits
-            {
-                *structural_disproof = true;
-                return None;
-            }
             size += bits.read(8)?;
         }
-        if align {
+        if aligned {
             bits.align()?;
         }
-        let end = bits.offset.checked_add(size as usize * 8)?;
-        *structural_disproof = end + 3 > declared_bits;
-        (!*structural_disproof).then_some(end)
+        size
     } else {
-        let count_end = bits.offset + 4;
-        let minimum_count = minimum_partial_field(bits, 4).min(14);
-        if count_end + minimum_count * 8 + 3 > declared_bits {
-            *structural_disproof = true;
-            return None;
+        match bits.read(4)? {
+            15 => 14 + bits.read(8)?,
+            size => size,
         }
-        let mut count = bits.read(4)?;
-        if count == 15 {
-            let minimum_extra = minimum_partial_field(bits, 8);
-            if bits.offset + 8 + (14 + minimum_extra) * 8 + 3 > declared_bits {
-                *structural_disproof = true;
-                return None;
-            }
-            count = 14 + bits.read(8)?;
-        }
-        let end = bits.offset.checked_add(count as usize * 8)?;
-        *structural_disproof = end + 3 > declared_bits;
-        (!*structural_disproof).then_some(end)
+    };
+    let payload_bits = length as usize * 8;
+    // 補助要素の後にID_ENDを含む次の要素IDが必要。
+    if bits.offset + payload_bits + 3 > bits.bytes.len() * 8 {
+        return None;
     }
+    bits.skip(payload_bits)
 }
 
 /// 完成済み旧フレームのPCEコメント後に確定した長さ・単一ブロック終端の矛盾のみ返す。
@@ -376,10 +320,8 @@ pub(super) fn disproves_tail_after_pce(
     header: &AdtsHeader,
     comment_end: usize,
 ) -> bool {
-    let Some(payload) = frame.get(header.payload..frame.len().min(header.length)) else {
-        return false;
-    };
-    let declared_bits = (header.length - header.payload) * 8;
+    let payload = &frame[header.payload..];
+    let declared_bits = payload.len() * 8;
     let mut bits = AudioConfigBits {
         bytes: payload,
         offset: comment_end * 8,
@@ -387,21 +329,15 @@ pub(super) fn disproves_tail_after_pce(
     loop {
         match bits.read(3) {
             Some(element @ (4 | 6)) => {
-                let mut structural_disproof = false;
-                let Some(end) =
-                    ancillary_end(&mut bits, element, declared_bits, &mut structural_disproof)
-                else {
-                    return structural_disproof;
-                };
-                if bits.skip(end - bits.offset).is_none() {
-                    return false;
+                if skip_ancillary(&mut bits, element).is_none() {
+                    return true;
                 }
             }
             Some(7) => {
                 return header.raw_data_blocks == 0 && bits.offset.div_ceil(8) * 8 != declared_bits
             }
             Some(_) => return false,
-            None => return frame.len() >= header.length,
+            None => return true,
         }
     }
 }
@@ -625,26 +561,20 @@ mod tests {
     };
 
     #[test]
-    fn incomplete_ancillary_extensions_use_known_minimum_length() {
-        // DSEの拡張長が未着でも、整列後の255バイトとID_ENDが既に入らない。
-        for (bytes, disproved) in [([0, 0xff, 0x80], true), ([0, 0x7f, 0x80], false)] {
+    fn ancillary_length_requires_a_complete_field_payload_and_end() {
+        for (element, body, offset, fits) in [
+            (4, &[0x00, 0x08, 0x00][..], 0, true),
+            (4, &[0x00, 0x08][..], 0, false),
+            (4, &[0, 0xff, 0x80][..], 4, false),
+            (6, &[0x10, 0x00][..], 0, true),
+            (6, &[0x10][..], 0, false),
+            (6, &[0xf0][..], 0, false),
+        ] {
             let mut bits = AudioConfigBits {
-                bytes: &bytes,
-                offset: 4,
+                bytes: body,
+                offset,
             };
-            let mut structural = false;
-            assert!(ancillary_end(&mut bits, 4, 2072, &mut structural).is_none());
-            assert_eq!(structural, disproved);
-        }
-        // FILの拡張長の先頭ビットだけでも、最小142バイトを確定できる。
-        for (bytes, disproved) in [([0xf8], true), ([0xf0], false)] {
-            let mut bits = AudioConfigBits {
-                bytes: &bytes,
-                offset: 0,
-            };
-            let mut structural = false;
-            assert!(ancillary_end(&mut bits, 6, 512, &mut structural).is_none());
-            assert_eq!(structural, disproved);
+            assert_eq!(skip_ancillary(&mut bits, element).is_some(), fits);
         }
     }
 
