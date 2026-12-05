@@ -1,0 +1,188 @@
+// 同じ固定TSを異なる物理候補へ入力する結合試験の具体値。
+@file:Suppress("MagicNumber")
+
+package com.maleicacid.tvinput.tis
+
+import android.content.Context
+import android.content.pm.ProviderInfo
+import android.media.tv.TvContract
+import android.media.tv.tuner.filter.Filter
+import androidx.test.core.app.ApplicationProvider
+import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.aribsi.SectionIngestController
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
+import com.maleicacid.tvinput.common.FrequencyHz
+import com.maleicacid.tvinput.common.TsPid
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.util.ReflectionHelpers
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [35],
+    shadows = [
+        TunerFrontendLeaseTransitionTest.NativeTuner::class,
+        TunerFrontendLeaseTransitionTest.NativeTrm::class,
+        TunerFrontendLeaseTransitionTest.NativeFilter::class,
+    ],
+)
+class RealTsConsecutiveScanTest {
+    @Test(timeout = 60000)
+    fun consecutiveCandidatesRegisterTheSameTransport() = scanPair(false)
+
+    @Test(timeout = 60000)
+    fun previousCandidateSdtCallbackResumesDuringNextCollection() = scanPair(true)
+
+    // 同一scanと旧callbackの寿命を一つのtry/finallyで管理する。
+    @Suppress("LongMethod", "NestedBlockDepth")
+    private fun scanPair(delayLastSdt: Boolean) {
+        val (expected, sections) = realTsSections()
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val provider = TvProviderVisibilityTransactionTest.VisibilityProvider()
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val first = TunerFrontendLeaseTransitionTest.terrestrial()
+        val second = first.copy(displayChannel = "14", frequencyHz = FrequencyHz(479_142_857L))
+        val worker = Executors.newFixedThreadPool(2)
+        val tuned = Semaphore(0)
+        val resume = CountDownLatch(1)
+        val boundary = TunerFrontendLeaseTransitionTest.NativeTuner
+        boundary.successfulTunes = true
+        boundary.onTuneRequest = { tuned.release() }
+        try {
+            AribSiEngine(context).use { engine ->
+                ChannelScanController(context, "real-ts-setup", engine, ScanPurpose.SETUP_SCAN).use { scan ->
+                    val tuner = ReflectionHelpers.getField<TunerController>(scan, "tunerController")
+                    val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+                    val ingest = ReflectionHelpers.getField<SectionIngestController>(scan, "ingestController")
+                    val job =
+                        worker.submit<ChannelScanController.ScanResult> {
+                            scan.startInitialScan(listOf(first, second))
+                        }
+                    try {
+                        advanceUntil("候補13の選局") { tuned.tryAcquire() }
+                        val generation = tuner.currentGeneration()
+                        val sdk = checkNotNull(boundary.current)
+                        val old = filters(tuner).getValue(TsPid(17)).single()
+                        val oldShadow = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(old)
+                        val lastSdt = sections.last { it.pid == 17 }
+                        val read = CountDownLatch(1)
+                        var pending: Future<*>? = null
+                        for (section in sections) {
+                            if (delayLastSdt && section === lastSdt) {
+                                oldShadow.afterRead = { bytes, count ->
+                                    assertEquals(lastSdt.bytes.size, count)
+                                    assertArrayEquals(lastSdt.bytes, bytes)
+                                    read.countDown()
+                                    check(resume.await(20, TimeUnit.SECONDS))
+                                }
+                                pending = worker.submit { deliver(sdk, old, section) }
+                                check(read.await(5, TimeUnit.SECONDS))
+                            } else {
+                                deliverIfOpen(tuner, owner, sdk, section)
+                            }
+                        }
+                        verifyRequiredSi(engine, first)
+                        advanceUntil("候補14の選局") { tuned.tryAcquire() }
+                        assertTrue(tuner.currentGeneration() > generation)
+                        assertEquals(1, oldShadow.closes)
+                        val rows = registeredChannels(context, first)
+                        val firstSdt = sections.first { it.pid == 17 }
+                        for (section in sections) {
+                            if (section === firstSdt) {
+                                assertTrue(engine.pmtPidsForSectionFilters().isNotEmpty())
+                                assertTrue(engine.serviceRegistrationSnapshot().actualTransports.isEmpty())
+                                val before = ingest.diagnostics()
+                                resume.countDown()
+                                pending?.get(5, TimeUnit.SECONDS)
+                                awaitIdle(owner)
+                                assertEquals("候補14へ旧SDTが混入", before, ingest.diagnostics())
+                                assertTrue(engine.serviceRegistrationSnapshot().actualTransports.isEmpty())
+                            }
+                            deliverIfOpen(tuner, owner, sdk, section)
+                            if (section === firstSdt) {
+                                val current = engine.serviceRegistrationSnapshot()
+                                assertTrue("候補14の現行SDT", current.actualTransports.isNotEmpty())
+                            }
+                        }
+                        verifyRequiredSi(engine, second)
+                        advanceUntil("候補14の公開") { job.isDone }
+                        val result = job.get()
+                        val completed = ChannelScanController.ScanTerminalOutcome.COMPLETED
+                        assertEquals(result.toString(), completed, result.terminal.outcome)
+                        assertEquals(result.toString(), 2, result.successfulCandidates)
+                        assertEquals(result.toString(), 6, result.published)
+                        assertEquals(rows, registeredChannels(context, second))
+                        provider.registeredRows(expected, "候補14の完了後")
+                        for (filter in sdk.filters) {
+                            val shadow = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter)
+                            assertEquals(1, shadow.closes)
+                        }
+                    } finally {
+                        resume.countDown()
+                        scan.cancelScan()
+                        job.get(10, TimeUnit.SECONDS)
+                    }
+                }
+            }
+        } finally {
+            resume.countDown()
+            worker.shutdownNow()
+            boundary.onTuneRequest = null
+            boundary.successfulTunes = false
+            provider.database.close()
+            check(worker.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun verifyRequiredSi(
+        engine: AribSiEngine,
+        candidate: ScanCandidate,
+    ) {
+        val status =
+            SiCollectionRequirements(ChannelScanController.PublishMode.SETUP_SCAN, SiDiscoveryProfile.ISDB_T)
+                .evaluate(engine.serviceRegistrationSnapshot())
+        assertTrue("候補${candidate.displayChannel} missing=${status.missing}", status.complete)
+    }
+
+    private fun registeredChannels(
+        context: Context,
+        candidate: ScanCandidate,
+    ): Map<Int, Long?> {
+        val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
+        assertEquals(candidate.displayChannel, 3, rows.size)
+        val ids = rows.associate { it.serviceKey.serviceId to it.tvProviderChannelId }
+        assertEquals(candidate.displayChannel, setOf(1048, 1049, 1432), ids.keys)
+        assertEquals(candidate.displayChannel, setOf(candidate.frequencyHz), rows.map { it.frequencyHz }.toSet())
+        return ids
+    }
+
+    private fun advanceUntil(
+        label: String,
+        condition: () -> Boolean,
+    ) {
+        val start = System.nanoTime()
+        var advanced = 0L
+        while (!condition()) {
+            check(advanced < 20000) { label }
+            Thread.sleep(20)
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(elapsed - advanced))
+            advanced = elapsed
+        }
+    }
+}

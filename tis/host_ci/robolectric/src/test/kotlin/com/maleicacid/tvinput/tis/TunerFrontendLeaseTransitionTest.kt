@@ -896,6 +896,9 @@ class TunerFrontendLeaseTransitionTest {
         var rejectClose = false
         private val pending = ArrayDeque<Byte>()
 
+        lateinit var configuration: FilterConfiguration
+            private set
+
         fun offer(bytes: ByteArray) = bytes.forEach(pending::addLast)
 
         @Implementation
@@ -904,7 +907,10 @@ class TunerFrontendLeaseTransitionTest {
             type: Int,
             subtype: Int,
             configuration: FilterConfiguration,
-        ): Int = Tuner.RESULT_SUCCESS
+        ): Int {
+            this.configuration = configuration
+            return Tuner.RESULT_SUCCESS
+        }
 
         @Implementation
         fun nativeStartFilter(): Int {
@@ -914,6 +920,28 @@ class TunerFrontendLeaseTransitionTest {
 
         @Implementation
         fun nativeStopFilter(): Int = Tuner.RESULT_SUCCESS
+
+        var afterRead: ((ByteArray, Int) -> Unit)? = null
+
+        @Implementation
+        fun read(
+            buffer: ByteArray,
+            offset: Long,
+            size: Long,
+        ): Int {
+            // SDKのreadがFilter lockを解放した後に限って、呼出元callbackの再開を遅延できる。
+            val count =
+                Shadow.directlyOn<Int, Filter>(
+                    actual,
+                    Filter::class.java,
+                    "read",
+                    ReflectionHelpers.ClassParameter.from(ByteArray::class.java, buffer),
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, offset),
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, size),
+                )
+            afterRead?.invoke(buffer, count)
+            return count
+        }
 
         @Implementation
         fun nativeRead(
