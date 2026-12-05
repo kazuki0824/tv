@@ -86,10 +86,7 @@ object TunerSelectionPolicy {
 
     fun isSuperimposeStream(stream: AribElementaryStream): Boolean = stream.isSuperimpose
 
-    // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
-    @Suppress("MagicNumber")
-    fun isCaptionStream(stream: AribElementaryStream): Boolean =
-        !stream.isSuperimpose && (stream.isCaption || stream.dataComponentId == 0x0012)
+    fun isCaptionStream(stream: AribElementaryStream): Boolean = !stream.isSuperimpose && stream.isCaption
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     @Suppress("MagicNumber")
