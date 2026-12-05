@@ -3801,13 +3801,8 @@ class PlaybackFilterAdmissionTest {
                     },
                 )
             }
-            val resumed =
-                fixture.verifyRecoveredSwitchedAudio(
-                    expectedAsc,
-                    nextPce ?: withoutPce,
-                    mismatched,
-                    expectFirstInput = incompatibleCodec == null,
-                )
+            val followUp = nextPce ?: withoutPce
+            val resumed = fixture.verifyRecoveredSwitchedAudio(expectedAsc, followUp, mismatched, incompatibleCodec == null)
             for ((staleCodec, lastInput) in staleInputs) {
                 assertSame(lastInput, staleCodec.lastInputBlock)
             }
