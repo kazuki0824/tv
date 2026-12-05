@@ -1424,25 +1424,35 @@ class PlaybackPipeline(
     ) {
         if (sync !== mediaSync || generation != playbackGeneration) return
         val wasOutstanding = outstandingAudioOutputs.containsKey(bufferId)
-        releaseAudioOutput(bufferId)
+        val error = releaseAudioOutput(bufferId)
+        if (error != null) {
+            handleCodecError(error, generation, isAudio = true)
+            return
+        }
         if (wasOutstanding && !outstandingAudioOutputs.containsKey(bufferId)) {
             dataPathProgress.record(PlaybackDataPathProgress.Stage.MEDIASYNC_AUDIO_CONSUMED, true)
         }
+        clearAudioBackpressureIfDrained()
+    }
+
+    private fun clearAudioBackpressureIfDrained() {
         if (outstandingAudioOutputs.isEmpty()) {
             audioOutputBackpressureStartedAtMs = null
         }
     }
 
-    private fun releaseAudioOutput(bufferId: Int) {
-        val output = outstandingAudioOutputs[bufferId] ?: return
-        if (!pendingAudioOutputReleases.add(bufferId)) return
-        resourceCleanup.releaseOwned("audio codec出力 bufferId=$bufferId index=${output.index}", output.codec) {
-            output.codec.releaseOutputBuffer(output.index, false)
-            if (outstandingAudioOutputs[bufferId] === output) {
-                outstandingAudioOutputs.remove(bufferId)
+    private fun releaseAudioOutput(bufferId: Int): MediaCodec.CodecException? {
+        val output = outstandingAudioOutputs[bufferId]
+        if (output == null || !pendingAudioOutputReleases.add(bufferId)) return null
+        val result =
+            resourceCleanup.releaseOwned("audio codec出力 bufferId=$bufferId index=${output.index}", output.codec) {
+                output.codec.releaseOutputBuffer(output.index, false)
+                if (outstandingAudioOutputs[bufferId] === output) {
+                    outstandingAudioOutputs.remove(bufferId)
+                }
+                pendingAudioOutputReleases.remove(bufferId)
             }
-            pendingAudioOutputReleases.remove(bufferId)
-        }
+        return result.exceptionOrNull() as? MediaCodec.CodecException
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1743,7 +1753,10 @@ class PlaybackPipeline(
     @Suppress("TooManyFunctions")
     private abstract inner class DecoderPipeline : AutoCloseable {
         protected fun releaseCurrentDecoderOutput(release: () -> Unit) {
-            check(releaseDecoderOutput(resourceCleanup, codec, release)) { "MediaCodec出力bufferの解放が未完了です" }
+            releaseDecoderOutput(resourceCleanup, codec, release).getOrElse { error ->
+                if (error is MediaCodec.CodecException) throw error
+                throw IllegalStateException("MediaCodec出力bufferの解放が未完了です", error)
+            }
         }
 
         protected var codec: MediaCodec? = null
@@ -2435,6 +2448,10 @@ class PlaybackPipeline(
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
         @Suppress("MaxLineLength")
         override fun onDecoderFailure(error: RuntimeException) {
+            if (error is MediaCodec.CodecException) {
+                handleCodecError(error, generation, isAudio = false)
+                return
+            }
             errorSink(
                 if (error is UnsupportedCodecFormat) {
                     PlaybackUnavailableReason.UNSUPPORTED_VIDEO_STREAM
@@ -2584,6 +2601,10 @@ class PlaybackPipeline(
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
         @Suppress("MaxLineLength")
         override fun onDecoderFailure(error: RuntimeException) {
+            if (error is MediaCodec.CodecException) {
+                handleCodecError(error, generation, isAudio = true)
+                return
+            }
             errorSink(
                 if (error is UnsupportedCodecFormat) {
                     PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM
@@ -2705,10 +2726,8 @@ class PlaybackPipeline(
                     )
                 }
             } catch (error: RuntimeException) {
-                releaseAudioOutput(bufferId)
-                if (outstandingAudioOutputs.isEmpty()) {
-                    audioOutputBackpressureStartedAtMs = null
-                }
+                releaseAudioOutput(bufferId)?.let { throw it }
+                clearAudioBackpressureIfDrained()
                 errorSink(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, error.message.orEmpty())
             }
         }
@@ -3686,9 +3705,7 @@ class PlaybackPipeline(
 
     private fun releaseOutstandingAudioOutputs() {
         outstandingAudioOutputs.keys.toList().forEach(::releaseAudioOutput)
-        if (outstandingAudioOutputs.isEmpty()) {
-            audioOutputBackpressureStartedAtMs = null
-        }
+        clearAudioBackpressureIfDrained()
     }
 
     private fun closeFilter(filter: Filter?) {
@@ -3798,14 +3815,7 @@ class PlaybackPipeline(
             cleanup: ResourceCleanup,
             owner: Any? = null,
             release: () -> Unit,
-        ): Boolean {
-            var completed = false
-            cleanup.releaseOwned("MediaCodec出力buffer", owner) {
-                release()
-                completed = true
-            }
-            return completed
-        }
+        ): Result<Unit> = cleanup.releaseOwned("MediaCodec出力buffer", owner, release)
 
         internal fun completeStopAfterResourceRelease(
             unregister: () -> Unit,

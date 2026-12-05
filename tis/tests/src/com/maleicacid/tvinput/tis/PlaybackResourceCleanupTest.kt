@@ -59,12 +59,12 @@ class PlaybackResourceCleanupTest {
                         }
                     },
                 ) {
-                    check(
+                    val result =
                         PlaybackPipeline.releaseDecoderOutput(cleanup) {
                             if (reject) error("output解放失敗")
                             owned = false
-                        },
-                    ) { "解放未完了" }
+                        }
+                    result.getOrThrow()
                 }
                 completed.countDown()
             }
@@ -94,14 +94,14 @@ class PlaybackResourceCleanupTest {
         }
         val failure =
             runCatching {
-                check(PlaybackPipeline.releaseDecoderOutput(cleanup, release = release)) { "解放未完了" }
+                PlaybackPipeline.releaseDecoderOutput(cleanup, release = release).getOrThrow()
             }.exceptionOrNull()
         check(failure is IllegalStateException && owned && cleanup.hasPending && calls == 1)
         reject = false
         cleanup.retry()
         cleanup.requireComplete()
         check(!owned && calls == 2)
-        check(PlaybackPipeline.releaseDecoderOutput(cleanup) { calls++ })
+        check(PlaybackPipeline.releaseDecoderOutput(cleanup) { calls++ }.isSuccess)
         check(calls == 3 && !cleanup.hasPending)
     }
 

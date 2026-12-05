@@ -11,6 +11,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaSync
 import android.media.tv.ITvInputManager
@@ -2140,6 +2141,53 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
+    fun reclaimedOutputReleaseOnlyNotifiesTheCurrentGeneration() {
+        checkReclaimedOutputRelease(consumedAudio = true, stale = false)
+        checkReclaimedOutputRelease(consumedAudio = false, stale = false)
+        checkReclaimedOutputRelease(consumedAudio = false, stale = true)
+    }
+
+    private fun checkReclaimedOutputRelease(
+        consumedAudio: Boolean,
+        stale: Boolean,
+    ) {
+        Fixture().use { fixture ->
+            val codec =
+                if (consumedAudio) {
+                    fixture.prepareConsumedAudioOutput()
+                } else {
+                    ShadowMediaCodecList.reset()
+                    fixture.decoder()
+                    fixture.attachCodec()
+                }
+            val native = Shadow.extract<NativeCodec>(codec)
+            native.nextDiscardFailure = codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
+            if (stale) {
+                fixture.executor.callControl(5_000L) { ReflectionHelpers.setField(fixture.pipeline, "playbackGeneration", 8L) }
+            }
+            if (consumedAudio) {
+                fixture.postAudioConsumed()
+            } else {
+                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 0, 0L, 0) })
+            }
+            assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            val cleanup = ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup")
+            if (stale) {
+                assertTrue(fixture.unavailable.isEmpty())
+                assertTrue(cleanup.hasPending)
+                fixture.pipeline.stop()
+            } else {
+                val failure = fixture.unavailable.single()
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED, failure.reason)
+                assertEquals(7L, failure.generation)
+            }
+            assertFalse(cleanup.hasPending)
+        }
+    }
+
+    @Test
     fun consumedAudioOutputReturnsWithoutVideoNativeInputWait() {
         Fixture().use { fixture ->
             fixture.decoder()
@@ -2293,8 +2341,99 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    // デコーダ選択を成功させ、MediaCodec生成が同期例外を返すAndroid境界だけを制御する。
+    @Implements(MediaCodecList::class)
+    class AvailableDecoder : ShadowMediaCodecList() {
+        @Implementation
+        fun findDecoderForFormat(format: MediaFormat): String = requireNotNull(format.getString(MediaFormat.KEY_MIME))
+    }
+
+    @Implements(MediaCodec::class)
+    class FailingDecoder private constructor() {
+        companion object {
+            lateinit var failure: MediaCodec.CodecException
+
+            @JvmStatic
+            @Implementation
+            @Suppress("UNUSED_PARAMETER")
+            fun createByCodecName(name: String): MediaCodec = throw failure
+        }
+    }
+
+    private fun codecException(
+        errorCode: Int,
+        actionCode: Int,
+    ): MediaCodec.CodecException =
+        ReflectionHelpers.callConstructor(
+            MediaCodec.CodecException::class.java,
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, errorCode),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, actionCode),
+            ReflectionHelpers.ClassParameter.from(String::class.java, "デコーダ障害の注入"),
+        )
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class, FailingDecoder::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun synchronousCodecCreationFailurePreservesRecoveryPolicy() {
+        for (audio in listOf(false, true)) {
+            // JNIのactionCodeは1が一時的、2が回復可能、0が終端。資源回収は既存Codecの入力で検査する。
+            for (action in listOf(1, 2, 0)) {
+                FailingDecoder.failure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, action)
+                val expected =
+                    when {
+                        action != 0 -> PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR
+                        audio -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
+                        else -> PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
+                    }
+                checkCodecCreationFailure(audio, expected)
+            }
+        }
+    }
+
+    private fun checkCodecCreationFailure(
+        audio: Boolean,
+        expected: PlaybackPipeline.PlaybackUnavailableReason,
+    ) {
+        Fixture().use { fixture ->
+            val original = fixture.audioSelection()
+            val selection = original.copy(video = original.video!!.copy(streamType = 2), audio = original.audio!!.copy(streamType = 3))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            fixture.codecTexture = SurfaceTexture(0)
+            fixture.codecSurface = Surface(fixture.codecTexture)
+            fixture.pipeline.setSurface(fixture.codecSurface)
+            val start = fixture.pipeline.start(fixture.tuner, channel, selection)
+            assertTrue(start.firstFramePending && start.startedAudio, start.toString())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, if (audio) "audioFilter" else "videoFilter")
+            val header =
+                if (audio) {
+                    byteArrayOf(0xff.toByte(), 0xfb.toByte(), 0x90.toByte(), 0x64)
+                } else {
+                    byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x78, 0x04, 0x38, 0x34)
+                }
+            val sample = mediaEvent(header.size.toLong())
+            val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+            Shadow.extract<NativeLinearBlock>(block).data = header
+            Shadow.extract<NativeMediaEvent>(sample).block = block
+            deliver(filter, sample)
+            fixture.drain()
+            val unavailable = fixture.unavailable.single()
+            assertEquals(expected, unavailable.reason)
+            assertEquals(start.generation, unavailable.generation)
+        }
+    }
+
     @Test
     fun failedNativeVideoInputReleasesSampleAndReportsDecoderFailure() {
+        checkFailedVideoInput(IllegalStateException("模擬native入力失敗"), PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR)
+        checkFailedVideoInput(
+            codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0),
+            PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+        )
+    }
+
+    private fun checkFailedVideoInput(
+        failure: RuntimeException,
+        expected: PlaybackPipeline.PlaybackUnavailableReason,
+    ) {
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
@@ -2303,14 +2442,14 @@ class PlaybackFilterAdmissionTest {
             Shadow.extract<NativeMediaEvent>(sample).onRelease = { released.countDown() }
             Shadow.extract<NativeCodec>(codec).onInputQueue = {
                 postCodecCallback(codec, 1, 0, null)
-                error("模擬native入力失敗")
+                throw failure
             }
             deliver(fixture.avFilter(false), sample)
             postCodecCallback(codec, 1, 0, null)
             assertTrue(released.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
-            assertEquals(listOf(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR), fixture.failures.map { it.first })
+            assertEquals(listOf(expected), fixture.unavailable.map { it.reason })
         }
     }
 
@@ -3245,6 +3384,7 @@ class PlaybackFilterAdmissionTest {
 
         var onInputQueue: () -> Unit = {}
         var onOutputRelease: () -> Unit = {}
+        var nextDiscardFailure: MediaCodec.CodecException? = null
 
         @Implementation
         protected override fun native_start() = Unit
@@ -3284,6 +3424,11 @@ class PlaybackFilterAdmissionTest {
             index: Int,
             render: Boolean,
         ) {
+            nextDiscardFailure?.let { failure ->
+                nextDiscardFailure = null
+                outputReleased.countDown()
+                throw failure
+            }
             releasedIndexes += index
             outputReleased.countDown()
         }
