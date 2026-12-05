@@ -334,7 +334,7 @@ pub(super) fn disproves_tail_after_pce(
                 }
             }
             Some(7) => {
-                return header.raw_data_blocks == 0 && bits.offset.div_ceil(8) * 8 != declared_bits
+                return bits.offset.div_ceil(8) * 8 != declared_bits
             }
             Some(_) => return false,
             None => return true,

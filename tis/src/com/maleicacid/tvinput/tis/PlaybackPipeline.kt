@@ -2435,7 +2435,6 @@ class PlaybackPipeline(
                 )
             ) {
                 discardStartupFrame(sample)
-                onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
                 return null
             }
             return try {
@@ -2443,7 +2442,6 @@ class PlaybackPipeline(
             } catch (error: UnsupportedCodecFormat) {
                 if (!canDiscardStartupCandidate(bytes, error)) throw error
                 discardStartupFrame(sample)
-                onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
                 null
             }
         }
@@ -2458,11 +2456,12 @@ class PlaybackPipeline(
             return format
         }
 
-        private fun discardStartupFrame(sample: MediaSample) {
+        protected fun discardStartupFrame(sample: MediaSample) {
             check(pendingSamples.peekLast() === sample)
             pendingSamples.removeLast()
             releaseMediaSample(sample)
             dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+            onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
         }
 
         // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
@@ -4090,13 +4089,20 @@ class PlaybackPipeline(
             inherited: MediaFormat?,
         ): MediaFormat? =
             try {
-                CodecFormatPolicy.adtsAudioFormat(
-                    bytes,
-                    stream.codecFacts,
-                    stream.codec,
-                    inferMissingPceLayout = inherited == null,
-                    observed = observed,
-                )
+                CodecFormatPolicy
+                    .adtsAudioFormat(
+                        bytes,
+                        stream.codecFacts,
+                        stream.codec,
+                        inferMissingPceLayout = inherited == null,
+                        observed = observed,
+                    ).also { format ->
+                        if (format == null && sample != null && inherited == null &&
+                            stream.codecFacts.audioConfigHex == null && observed?.status == AacProbeStatusDto.Ready
+                        ) {
+                            discardStartupFrame(sample)
+                        }
+                    }
             } catch (error: NativeSiException) {
                 logAacPresentationFailure(error)
                 val signaledError =
