@@ -1,16 +1,28 @@
 package com.maleicacid.tvinput.tis
 
-/** Session executor内で所有する、現在番組の一時解除。番組時刻をstable keyに含めない。 */
+import android.media.tv.TvContentRating
+import com.maleicacid.tvinput.common.ServiceKey
+
+/** Session executor内で所有する、現在番組の一時解除。 */
 internal class TemporaryContentUnblocks {
+    private data class ProgramIdentity(
+        val serviceKey: ServiceKey,
+        val eventId: Int,
+    )
+
     private data class Expiry(
         val utcMillis: Long,
         val elapsedMillis: Long,
     )
 
-    private var programIdentity: String? = null
-    private val grants = linkedMapOf<String, Expiry>()
+    private var programIdentity: ProgramIdentity? = null
+    private val grants = linkedMapOf<TvContentRating, Expiry>()
 
-    fun updateProgram(identity: String?) {
+    fun updateProgram(
+        serviceKey: ServiceKey?,
+        eventId: Int?,
+    ) {
+        val identity = if (serviceKey != null && eventId != null) ProgramIdentity(serviceKey, eventId) else null
         if (programIdentity != identity) grants.clear()
         programIdentity = identity
     }
@@ -18,7 +30,7 @@ internal class TemporaryContentUnblocks {
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
     fun grant(
-        key: String,
+        rating: TvContentRating,
         endTimeMillis: Long,
         nowUtcMillis: Long,
         nowElapsedMillis: Long,
@@ -32,17 +44,17 @@ internal class TemporaryContentUnblocks {
                 return false
             }
         // 同じ認証通知の再送や番組延長で既存の解除期限を延ばさない。
-        grants.putIfAbsent(key, Expiry(endTimeMillis, elapsedDeadline))
+        grants.putIfAbsent(rating, Expiry(endTimeMillis, elapsedDeadline))
         return true
     }
 
     fun contains(
-        key: String,
+        rating: TvContentRating,
         nowUtcMillis: Long,
         nowElapsedMillis: Long,
     ): Boolean {
         expire(nowUtcMillis, nowElapsedMillis)
-        return key in grants
+        return rating in grants
     }
 
     fun restrictEnd(

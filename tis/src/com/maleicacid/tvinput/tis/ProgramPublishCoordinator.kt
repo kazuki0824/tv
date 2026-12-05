@@ -63,18 +63,28 @@ class ProgramPublishCoordinator(
         const val PROGRAM_INSERT_FAILED = "PROGRAM_INSERT_FAILED"
         const val PROGRAM_UPDATE_FAILED = "PROGRAM_UPDATE_FAILED"
         const val OBSOLETE_DELETE_FAILED = "OBSOLETE_DELETE_FAILED"
-        const val SIGNATURE_BUILD_FAILED = "SIGNATURE_BUILD_FAILED"
+        const val PROGRAM_PREPARATION_FAILED = "PROGRAM_PREPARATION_FAILED"
         const val PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
     }
 
-    private val lastProgramSignatureByMode = linkedMapOf<ChannelScanController.PublishMode, String>()
+    private data class LivePublication(
+        val channelIds: Map<ServiceKey, Long>,
+        val programs: List<ProgramRecord>,
+        val windows: List<EpgUpdateWindow>,
+        val verifiedEmptyServiceKeys: Set<ServiceKey>,
+    )
+
+    private var lastLivePublication: LivePublication? = null
     private val dirtyWindows = linkedMapOf<DirtyWindowKey, DirtyWindow>()
-    private val droppedDirtyWindowCountByService = linkedMapOf<ServiceKey, Int>()
 
     fun reset() {
-        lastProgramSignatureByMode.clear()
+        invalidateProviderState()
         dirtyWindows.clear()
-        droppedDirtyWindowCountByService.clear()
+    }
+
+    // Provider変更は前回のライブ公開入力を失効させ、失敗済み区間の再試行義務は残す。
+    fun invalidateProviderState() {
+        lastLivePublication = null
     }
 
     fun publish(
@@ -118,25 +128,23 @@ class ProgramPublishCoordinator(
         if (noPublicationWork) {
             return ProgramPublishResult(0, 0, skippedUnchanged = 0)
         }
-        val existingServiceKeys =
-            if (mode == ChannelScanController.PublishMode.LIVE_TUNE_REFRESH ||
-                mode == ChannelScanController.PublishMode.BOOT_EPG_SYNC ||
-                mode == ChannelScanController.PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
-            ) {
-                when (val existingResult = tvProviderWriter.existingServiceKeysResult(allServiceKeys)) {
-                    is TvProviderWriter.ExistingServiceKeysResult.Success -> {
-                        existingResult.keys
+        val live = mode == ChannelScanController.PublishMode.LIVE_TUNE_REFRESH
+        val indexedChannelIds =
+            if (mode == ChannelScanController.PublishMode.SETUP_SCAN) {
+                null
+            } else {
+                when (val result = tvProviderWriter.existingProgramChannels(allServiceKeys)) {
+                    is TvProviderWriter.ExistingProgramChannelsResult.Success -> {
+                        result.channelIds
                     }
 
-                    is TvProviderWriter.ExistingServiceKeysResult.Failure -> {
+                    is TvProviderWriter.ExistingProgramChannelsResult.Failure -> {
                         enqueueRetryWindows(updateWindows, failureClass = FailureClass.REQUIRED_QUERY_FAILED)
-                        return ProgramPublishResult(0, 0, failures = existingResult.diagnostics)
+                        return ProgramPublishResult(0, 0, failures = result.diagnostics)
                     }
                 }
-            } else {
-                emptySet()
             }
-        val allowed = filterServiceKeysForMode(mode, allServiceKeys, existingServiceKeys, allowedServiceKeys)
+        val allowed = filterServiceKeysForMode(mode, allServiceKeys, indexedChannelIds.orEmpty().keys, allowedServiceKeys)
         val verifiedEmptyForAllowed = verifiedEmptyServiceKeys.intersect(allowed)
         val retryForAllowed = revalidateRetryWindows(allowed, updateWindows)
         val programs =
@@ -160,29 +168,31 @@ class ProgramPublishCoordinator(
                     verifiedEmptyForAllowed
             ).toSet()
 
+        val livePublication =
+            if (live) {
+                LivePublication(
+                    indexedChannelIds.orEmpty().filterKeys { it in allowed },
+                    programs,
+                    windows,
+                    verifiedEmptyForAllowed,
+                )
+            } else {
+                null
+            }
+        if (livePublication != null && dirtyWindows.isEmpty() && livePublication == lastLivePublication) {
+            return ProgramPublishResult(0, 0, skippedUnchanged = allServiceKeys.size)
+        }
         val publication =
-            runCatching { tvProviderWriter.prepareProgramPublication(programs, windows, verifiedEmptyForAllowed) }.getOrElse { error ->
-                enqueueRetryWindows(windows, failureClass = FailureClass.SIGNATURE_BUILD_FAILED)
+            runCatching {
+                tvProviderWriter.prepareProgramPublication(programs, windows, verifiedEmptyForAllowed, indexedChannelIds)
+            }.getOrElse { error ->
+                enqueueRetryWindows(windows, failureClass = FailureClass.PROGRAM_PREPARATION_FAILED)
                 return ProgramPublishResult(
                     0,
                     0,
-                    failures = listOf(TvProviderWriter.Diagnostic(null, "program-signature", error.message.orEmpty())),
+                    failures = listOf(TvProviderWriter.Diagnostic(null, "program-prepare", error.message.orEmpty())),
                 )
             }
-        val signature = publication.fingerprint
-        val publicationUnchanged =
-            retryForAllowed.isEmpty() && signature != null && mode != ChannelScanController.PublishMode.BOOT_EPG_SYNC &&
-                lastProgramSignatureByMode[mode] == signature
-        if (publicationUnchanged) {
-            return ProgramPublishResult(
-                0,
-                0,
-                skippedUnchanged = allServiceKeys.size,
-                eligibleTargetCount = eligibleTargetCount,
-                committedServiceCount = eligibleTargetServiceKeys.size,
-                committedServiceKeys = eligibleTargetServiceKeys,
-            )
-        }
         val result = tvProviderWriter.upsertPreparedPrograms(publication)
         val failedServiceKeys = result.failures.mapNotNull { it.serviceKey }.toSet()
         val failedWindows =
@@ -207,15 +217,13 @@ class ProgramPublishCoordinator(
                 }
             }
         removeRetryWindows(succeededWindows)
-        if (result.failures.isEmpty() && signature != null) {
-            lastProgramSignatureByMode[mode] = signature
-        } else {
-            enqueueFailedWindows(failedWindows, result.failures)
-        }
+        if (live) lastLivePublication = livePublication.takeIf { result.failures.isEmpty() }
+        if (result.failures.isNotEmpty()) enqueueFailedWindows(failedWindows, result.failures)
         return ProgramPublishResult(
             inserted = result.inserted,
             updated = result.updated,
             deleted = result.deleted,
+            skippedUnchanged = result.skippedUnchanged,
             failures = result.failures,
             eligibleTargetCount = eligibleTargetCount,
             committedServiceCount = committedEligibleServiceKeys.size,
@@ -267,7 +275,7 @@ class ProgramPublishCoordinator(
             "program-update" -> FailureClass.PROGRAM_UPDATE_FAILED
             "program-delete-obsolete" -> FailureClass.OBSOLETE_DELETE_FAILED
             "program-channel-query", "program-index-query", "channel-query" -> FailureClass.REQUIRED_QUERY_FAILED
-            "program-signature" -> FailureClass.SIGNATURE_BUILD_FAILED
+            "program-prepare" -> FailureClass.PROGRAM_PREPARATION_FAILED
             else -> FailureClass.PROVIDER_UNAVAILABLE
         }
 
@@ -302,8 +310,6 @@ class ProgramPublishCoordinator(
         while (dirtyWindows.size > MAX_DIRTY_WINDOWS) {
             val oldest = dirtyWindows.keys.firstOrNull() ?: return
             dirtyWindows.remove(oldest)
-            droppedDirtyWindowCountByService[oldest.serviceKey] =
-                (droppedDirtyWindowCountByService[oldest.serviceKey] ?: 0) + 1
         }
     }
 
@@ -321,20 +327,9 @@ class ProgramPublishCoordinator(
             )
         }
 
-    fun retryWindowCountForTest(): Int = dirtyWindows.size
-
-    fun retryFailureClassesForTest(): Set<String> = dirtyWindows.values.map { it.failureClass }.toSet()
-
-    fun retryNotBeforeMillisForTest(): List<Long> = dirtyWindows.values.map { it.notBeforeMs }
-
-    fun droppedRetryWindowCountForTest(serviceKey: ServiceKey): Int = droppedDirtyWindowCountByService[serviceKey] ?: 0
-
     companion object {
-        const val RETRY_COOLDOWN_MS_FOR_TEST: Long = 60_000L
-        const val MAX_DIRTY_WINDOWS_FOR_TEST: Int = 512
-
-        private const val RETRY_COOLDOWN_MS = RETRY_COOLDOWN_MS_FOR_TEST
-        private const val MAX_DIRTY_WINDOWS = MAX_DIRTY_WINDOWS_FOR_TEST
+        private const val RETRY_COOLDOWN_MS: Long = 60_000L
+        private const val MAX_DIRTY_WINDOWS: Int = 512
 
         fun filterServiceKeysForMode(
             mode: ChannelScanController.PublishMode,
@@ -363,26 +358,8 @@ class ProgramPublishCoordinator(
                 }
             }
 
-        fun programSignatureForTest(programs: List<ProgramRecord>): String =
-            programs
-                .sortedWith(
-                    compareBy<ProgramRecord> { it.serviceKey.originalNetworkId }
-                        .thenBy { it.serviceKey.transportStreamId }
-                        .thenBy { it.serviceKey.serviceId }
-                        .thenBy { it.stableIdentity }
-                        .thenBy { it.eventId },
-                ).joinToString("|") { program ->
-                    projectedProgramSignature(program)
-                }
-
-        fun programIdentityForTest(program: ProgramRecord): String = programIdentityForCoordinator(program)
-
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
         @Suppress("MaxLineLength")
         private fun programIdentityForCoordinator(program: ProgramRecord): String = ProviderDataBridge.buildProgramKey(program)
-
-        // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-        @Suppress("MaxLineLength")
-        private fun projectedProgramSignature(program: ProgramRecord): String = TvProviderWriter.signatureForProgramForTest(0L, program)
     }
 }
