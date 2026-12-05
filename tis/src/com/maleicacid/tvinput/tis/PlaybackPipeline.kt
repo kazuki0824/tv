@@ -3018,13 +3018,11 @@ class PlaybackPipeline(
             current: () -> Boolean,
         ): Boolean {
             if (kind != AudioCodecKind.AAC_ADTS) return true
-            val mapped = mapAacSample(sample) ?: return true
-            if (sample.size < Long.SIZE_BYTES ||
-                !NativeAribSiParser.isProductAdtsFrame(mapped.getLong(mapped.position()), mapped.remaining())
-            ) {
-                onSampleRejected("AAC_ADTS_OUTSIDE_HAL_CONTRACT size=${sample.size}")
+            if (sample.size !in Long.SIZE_BYTES..MAX_ADTS_EVENT_BYTES) {
+                onSampleRejected("AAC_ADTS_INVALID_EVENT_SIZE size=${sample.size}")
                 return false
             }
+            val mapped = mapAacSample(sample) ?: return true
             if (canKeepAacConfiguration(mapped, sample, current)) return true
             val bytes = copyAacSample(mapped) ?: return true
             val signaledAsc =
@@ -3039,7 +3037,7 @@ class PlaybackPipeline(
             }
         }
 
-        @Suppress("ReturnCount", "MagicNumber")
+        @Suppress("ReturnCount")
         private fun mapAacSample(sample: MediaSample): ByteBuffer? {
             val mapped = runCatching { sample.block.map().duplicate() }.getOrNull() ?: return null
             if (sample.offset > mapped.limit() - sample.size) return null
@@ -5341,6 +5339,7 @@ class PlaybackPipeline(
 
         private const val ADTS_LC_PROFILE = 1
         private const val MAX_AAC_ASC_BYTES = 512
+        private const val MAX_ADTS_EVENT_BYTES = (1 shl 13) - 1
         private const val DEFAULT_AUDIO_SAMPLE_RATE = 48_000
         private const val DEFAULT_AUDIO_CHANNEL_COUNT = 2
         private const val FIRST_FRAME_TIMEOUT_MS = 10_000L

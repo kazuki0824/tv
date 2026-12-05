@@ -491,17 +491,6 @@ class NativeAribSiParser : AutoCloseable {
             ).matches
         }
 
-        @JvmStatic
-        private external fun nativeIsProductAdtsFrame(
-            prefix: Long,
-            frameLength: Int,
-        ): Boolean
-
-        internal fun isProductAdtsFrame(
-            prefix: Long,
-            frameLength: Int,
-        ): Boolean = nativeIsProductAdtsFrame(prefix, frameLength)
-
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 
         internal fun adtsPresentation(frame: ByteArray): AacFramePresentationDto =
