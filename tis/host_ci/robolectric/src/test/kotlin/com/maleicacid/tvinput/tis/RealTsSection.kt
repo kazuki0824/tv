@@ -129,6 +129,7 @@ private fun readSections(
         val sections =
             (0 until count).map { sequence ->
                 assertEquals("配送順序", sequence, stream.readInt())
+                check(stream.readInt() in 0..expected.getInt("complete_packets"))
                 val pid = stream.readInt()
                 checkNotNull(TsPid.fromOrNull(pid))
                 val length = stream.readInt()
