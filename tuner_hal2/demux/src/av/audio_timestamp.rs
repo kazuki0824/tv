@@ -7,6 +7,7 @@ use crate::TsInputOrigin;
 const PTS_MODULUS: u128 = 1_u128 << 33;
 const PTS_CLOCK_HZ: u128 = 90_000;
 const MAX_AUDIO_HEADER_BYTES: usize = 7;
+const ADTS_CRC_HEADER_BYTES: usize = 9;
 const MAX_AUDIO_FRAME_BYTES: usize = (1usize << 13) - 1;
 const MAX_COLD_START_BYTES: usize = MAX_AUDIO_FRAME_BYTES * 2 + MAX_AUDIO_HEADER_BYTES;
 
@@ -444,17 +445,28 @@ impl AudioTimestampAssociation {
             return Ok(());
         }
 
-        outputs.push(AudioMediaFrame {
-            payload: frame.bytes,
-            metadata: AvMediaEventMetadata {
-                stream_id: frame.stream_id,
-                is_pts_present: frame.is_pts_present,
-                pts_90khz: Some(frame.frame_pts_90khz),
-                is_dts_present: frame.dts_90khz.is_some(),
-                dts_90khz: frame.dts_90khz,
-                is_pes_private_data: frame.is_pes_private_data,
-            },
-        });
+        // CRC欄で終わるADTSは配送しない。後続フレームの境界と時刻は維持する。
+        let empty_adts = expected_len == ADTS_CRC_HEADER_BYTES
+            && matches!(
+                self.anchor,
+                Some(AudioTimestampAnchor {
+                    signature: AudioFrameSignature::Adts { .. },
+                    ..
+                })
+            );
+        if !empty_adts {
+            outputs.push(AudioMediaFrame {
+                payload: frame.bytes,
+                metadata: AvMediaEventMetadata {
+                    stream_id: frame.stream_id,
+                    is_pts_present: frame.is_pts_present,
+                    pts_90khz: Some(frame.frame_pts_90khz),
+                    is_dts_present: frame.dts_90khz.is_some(),
+                    dts_90khz: frame.dts_90khz,
+                    is_pes_private_data: frame.is_pes_private_data,
+                },
+            });
+        }
         self.assembly = AudioFrameAssembly::Boundary;
         Ok(())
     }
@@ -636,7 +648,7 @@ fn parse_adts_frame_header(bytes: &[u8]) -> AudioFrameHeaderParse {
         | (usize::from(header[4]) << 3)
         | usize::from(header[5] >> 5);
     let buffer_fullness = (u16::from(header[5] & 0x1f) << 6) | u16::from(header[6] >> 2);
-    if !(9..=MAX_AUDIO_FRAME_BYTES).contains(&frame_len)
+    if !(ADTS_CRC_HEADER_BYTES..=MAX_AUDIO_FRAME_BYTES).contains(&frame_len)
         || buffer_fullness == 0x07ff
         || (header[6] & 0x03) != 0
     {
@@ -830,6 +842,28 @@ mod tests {
             .iter()
             .map(|frame| frame.metadata.pts_90khz.expect("frame PTS"))
             .collect()
+    }
+
+    #[test]
+    fn empty_protected_adts_is_never_delivered_with_following_audio() {
+        let mut association = AudioTimestampAssociation::default();
+        let audio = adts_frame(3, 4);
+        let mut payload = vec![0xff, 0xf8, 0x4c, 0x80, 0x01, 0x20, 0x04, 0, 0];
+        payload.extend_from_slice(&audio);
+        let first = association
+            .extract(
+                packet_with_alignment(payload.clone(), Some(90_000), true),
+                ORIGIN,
+            )
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].payload, audio);
+        assert_eq!(pts(&first), vec![91_920]);
+
+        let after_lock = association.extract(packet(payload, None), ORIGIN).unwrap();
+        assert_eq!(after_lock.len(), 1);
+        assert_eq!(after_lock[0].payload, audio);
+        assert_eq!(pts(&after_lock), vec![95_760]);
     }
 
     #[test]
