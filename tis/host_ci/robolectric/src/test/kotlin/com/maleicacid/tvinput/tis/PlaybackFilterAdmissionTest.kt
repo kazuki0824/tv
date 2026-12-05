@@ -3966,6 +3966,46 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
     @Test
+    fun routedAacCanConfigureWithFullStartupQueue() {
+        registerAacDecoder()
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val pce = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val inferred = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        for ((count, next) in listOf(1 to pce, 95 to pce, 96 to pce, 96 to inferred)) {
+            withAacStartup { fixture, original ->
+                fixture.feedAac(pce)
+                fixture.applyAacPcmFormat(48_000)
+                verifyAacRouteRestart(fixture, original)
+                val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+                val held = List(count) { fixture.feedAac(unknown) }
+                assertTrue(held.all { it.releases == 0 })
+                assertNull(fixture.configuredAacAsc())
+                if (count == 96) {
+                    assertEquals(1, fixture.feedAac(unknown).releases)
+                    assertNull(fixture.configuredAacAsc())
+                }
+
+                val valid = fixture.feedAac(next)
+                assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+                val native = Shadow.extract<NativeCodec>(codec)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = { submitted.add(native.lastInputBlock) }
+                val accepted = held + valid
+                accepted.indices.forEach { postCodecCallback(codec, 1, it, null) }
+                fixture.drainCodecCallbacks()
+                assertEquals(accepted.map { it.block }, submitted)
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+                fixture.pipeline.stop()
+                assertTrue(accepted.all { it.releases == 1 })
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
     fun routeRestartInfersAacLayoutAfterInheritedAscMismatch() {
         registerAacDecoder()
         val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
