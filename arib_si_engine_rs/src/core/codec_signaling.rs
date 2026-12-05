@@ -502,7 +502,9 @@ pub fn probe_adts_configuration_with_observed_layout(
             cursor += 1;
             continue;
         };
-        if header.length > bytes.len() - cursor {
+        let frame_end = cursor + header.length;
+        let complete = frame_end <= bytes.len();
+        if !complete && (complete_frame_only || header.configuration.channel_configuration == 0) {
             return AacConfigurationProbe::Pending;
         }
         let verified_pce = observation.is_some_and(|observed| {
@@ -515,10 +517,9 @@ pub fn probe_adts_configuration_with_observed_layout(
             && supplied_asc.is_none()
             && observation.is_none()
             && header.length > header.payload
-            && bytes.len() >= cursor + header.length;
-        let mut inspected = inspect_complete.then(|| {
-            aac_elements::inspect_lc_frame(&bytes[cursor..cursor + header.length], &header)
-        });
+            && complete;
+        let mut inspected = inspect_complete
+            .then(|| aac_elements::inspect_lc_frame(&bytes[cursor..frame_end], &header));
         if inspected.as_ref().is_some_and(|(_, mismatch, _)| *mismatch) {
             return AacConfigurationProbe::Disproved {
                 reason: "PCEの宣言と実際の音声要素が矛盾します",
@@ -648,19 +649,17 @@ pub fn probe_adts_configuration_with_observed_layout(
                 reason: "ADTSのraw data block数が未対応です",
             };
         }
-        let frame_end = cursor + header.length;
         if cursor + header_size > bytes.len() {
             return AacConfigurationProbe::Pending;
         }
         if let Some(configuration) = supplied_config {
-            if !verified_pce && header.starts_with_program_config(&bytes[cursor..]) {
-                if let Some(frame) = bytes.get(cursor..frame_end) {
-                    let (_, mismatch, disproved) = aac_elements::inspect_lc_frame(frame, &header);
-                    if mismatch || disproved {
-                        return AacConfigurationProbe::Disproved {
-                            reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
-                        };
-                    }
+            if complete && !verified_pce && header.starts_with_program_config(&bytes[cursor..]) {
+                let (_, mismatch, disproved) =
+                    aac_elements::inspect_lc_frame(&bytes[cursor..frame_end], &header);
+                if mismatch || disproved {
+                    return AacConfigurationProbe::Disproved {
+                        reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
+                    };
                 }
             }
             return AacConfigurationProbe::Ready { configuration };
@@ -1797,6 +1796,16 @@ mod tests {
 
     #[test]
     fn incomplete_adts_does_not_inspect_the_payload() {
+        // 固定構成の照会にはヘッダだけで足りる。本文を確認する入口は完成まで待つ。
+        let fixed = [0xff, 0xf1, 0x4d, 0xc0, 1, 0x3f, 0xfc];
+        assert!(matches!(
+            probe_adts_configuration(&fixed, None, false),
+            AacConfigurationProbe::Ready { .. }
+        ));
+        assert!(matches!(
+            probe_adts_configuration_with_observed_layout(&fixed, None, false, None, true),
+            AacConfigurationProbe::Pending
+        ));
         let mut incomplete = DUAL_MONO_ADTS[..9].to_vec();
         incomplete[8] = 0xff;
         for complete_frame_only in [false, true] {
