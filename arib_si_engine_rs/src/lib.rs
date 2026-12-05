@@ -954,20 +954,18 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeCompleteAdtsLcBlockCount(
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeIsProductAdtsFrame(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     prefix: jlong,
     frame_length: jint,
-) -> jint {
-    usize::try_from(frame_length).map_or(0, |length| {
-        i32::from(
-            maleicacid_arib_si_engine_core::codec_signaling::complete_adts_lc_block_count(
-                prefix.to_be_bytes(),
-                length,
-            ),
+) -> jboolean {
+    jboolean::from(usize::try_from(frame_length).is_ok_and(|length| {
+        maleicacid_arib_si_engine_core::codec_signaling::is_product_adts_frame(
+            prefix.to_be_bytes(),
+            length,
         )
-    })
+    }))
 }
 
 #[no_mangle]

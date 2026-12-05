@@ -492,15 +492,15 @@ class NativeAribSiParser : AutoCloseable {
         }
 
         @JvmStatic
-        private external fun nativeCompleteAdtsLcBlockCount(
+        private external fun nativeIsProductAdtsFrame(
             prefix: Long,
             frameLength: Int,
-        ): Int
+        ): Boolean
 
-        internal fun completeAdtsLcBlockCount(
+        internal fun isProductAdtsFrame(
             prefix: Long,
             frameLength: Int,
-        ): Int = nativeCompleteAdtsLcBlockCount(prefix, frameLength)
+        ): Boolean = nativeIsProductAdtsFrame(prefix, frameLength)
 
         @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
 

@@ -267,7 +267,6 @@ class PlaybackPipeline(
         var startupAacLayout: AacFramePresentationDto? = null
         var verifiedAacFormat: MediaFormat? = null
         var verifiedAacInputCurrent: (() -> Boolean)? = null
-        var startupAacObservationFailed = false
         var aacConfigurationError: IllegalArgumentException? = null
     }
 
@@ -2142,13 +2141,8 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
-        @Suppress("ReturnCount", "MagicNumber", "CyclomaticComplexMethod", "ThrowsCount")
+        @Suppress("ReturnCount", "ThrowsCount")
         private fun scanStartupAac(sample: MediaSample): MediaFormat? {
-            if (sample.size !in 7..8191) {
-                discardStartupFrame(sample)
-                onSampleRejected("STARTUP_AAC_INVALID_EVENT_SIZE size=${sample.size}")
-                return null
-            }
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
             val savedError = sample.aacConfigurationError
@@ -2163,28 +2157,6 @@ class PlaybackPipeline(
             ) {
                 discardStartupFrame(sample)
                 onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
-                return null
-            }
-            val completeLc = (this as AudioDecoderPipeline).isCompleteAdtsLcFrame(bytes)
-            val observation =
-                sample.startupAacLayout
-                    ?: if (completeLc || sample.startupAacObservationFailed) {
-                        null
-                    } else {
-                        NativeAribSiParser.adtsPresentation(bytes)
-                    }
-            if (!completeLc && observation?.status != AacProbeStatusDto.Ready) {
-                sample.aacConfigurationError?.let { error ->
-                    throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
-                }
-                discardStartupFrame(sample)
-                val reason =
-                    when (observation?.status) {
-                        AacProbeStatusDto.Invalid -> "INVALID"
-                        AacProbeStatusDto.Pending -> "INCOMPLETE"
-                        else -> "UNDETERMINED"
-                    }
-                onSampleRejected("STARTUP_AAC_${reason}_EVENT size=${sample.size}")
                 return null
             }
             return try {
@@ -2482,8 +2454,6 @@ class PlaybackPipeline(
                 val observed = sample.startupAacLayout
                 sample.startupAacLayout = null
                 val savedError = sample.aacConfigurationError
-                val singleBlock = (this as AudioDecoderPipeline).isSingleAdtsLcBlock(frame)
-                if (!singleBlock) checkHeldAacHeader(frame, observed)
                 val knownRejected =
                     savedError != null &&
                         canDiscardStartupCandidate(
@@ -2492,7 +2462,7 @@ class PlaybackPipeline(
                         )
                 val reason =
                     when {
-                        knownRejected || !singleBlock -> "STARTUP_AAC_UNSUPPORTED_EVENT"
+                        knownRejected -> "STARTUP_AAC_UNSUPPORTED_EVENT"
                         mismatch(frame, observed, sample.verifiedAacFormat) -> "STARTUP_AAC_CONFIGURATION_MISMATCH"
                         else -> continue
                     }
@@ -2873,10 +2843,6 @@ class PlaybackPipeline(
             startupSubmittedAacAsc = submitted.takeIf { startup != null }
         }
 
-        fun isCompleteAdtsLcFrame(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) != 0
-
-        fun isSingleAdtsLcBlock(frame: ByteArray): Boolean = completeAdtsLcBlockCount(ByteBuffer.wrap(frame)) == 1
-
         @Suppress("ReturnCount")
         fun aacFormatForRestart(sameInput: Boolean = true): MediaFormat? {
             if (aacInputCurrent?.invoke() != true) return null
@@ -3054,12 +3020,10 @@ class PlaybackPipeline(
         ): Boolean {
             if (kind != AudioCodecKind.AAC_ADTS) return true
             val mapped = mapAacSample(sample) ?: return true
-            // 構成用の単一ブロックを既存の起動期限内で待つ。
-            if (!hasConfiguredCodec() &&
-                stream.codecFacts.audioConfigHex == null &&
-                completeAdtsLcBlockCount(mapped) > 1
+            if (sample.size < Long.SIZE_BYTES ||
+                !NativeAribSiParser.isProductAdtsFrame(mapped.getLong(mapped.position()), mapped.remaining())
             ) {
-                invalidateMismatchedStartupAsc(copyAacSample(mapped))
+                onSampleRejected("AAC_ADTS_OUTSIDE_HAL_CONTRACT size=${sample.size}")
                 return false
             }
             if (canKeepAacConfiguration(mapped, sample, current)) return true
@@ -3078,7 +3042,6 @@ class PlaybackPipeline(
 
         @Suppress("ReturnCount", "MagicNumber")
         private fun mapAacSample(sample: MediaSample): ByteBuffer? {
-            if (sample.size !in 7..8191) return null
             val mapped = runCatching { sample.block.map().duplicate() }.getOrNull() ?: return null
             if (sample.offset > mapped.limit() - sample.size) return null
             mapped.position(sample.offset)
@@ -3118,7 +3081,6 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
-                    if (!hasConfiguredCodec()) sample.startupAacObservationFailed = true
                     recoverAacConfiguration(sample, bytes, current)
                 } else {
                     true
@@ -3157,16 +3119,9 @@ class PlaybackPipeline(
             return accepted
         }
 
-        private fun completeAdtsLcBlockCount(frame: ByteBuffer): Int {
-            if (frame.remaining() < Long.SIZE_BYTES) return 0
-            return NativeAribSiParser.completeAdtsLcBlockCount(frame.getLong(frame.position()), frame.remaining())
-        }
-
-        // 外部ASCのない起動中は、構成を採用できない完全な単一ブロックを返却する。
+        // 外部ASCのない起動中は、構成を採用できないイベントを返却する。
         private fun allowsRejectedAac(bytes: ByteArray): Boolean {
-            val rejected =
-                !hasConfiguredCodec() && stream.codecFacts.audioConfigHex == null &&
-                    completeAdtsLcBlockCount(ByteBuffer.wrap(bytes)) == 1
+            val rejected = !hasConfiguredCodec() && stream.codecFacts.audioConfigHex == null
             if (rejected) invalidateMismatchedStartupAsc(bytes)
             return !rejected
         }
@@ -3183,10 +3138,10 @@ class PlaybackPipeline(
         ): Boolean {
             val observed = receivedAacFrame ?: return false
             val configuration = observed.configuration ?: return false
-            if (!observed.fixedAdtsConfiguration && !hasConfirmedMpeg4Program(configuration)) return false
+            if (!observed.fixedAdtsConfiguration) return false
             if (configuredAacAsc == null || !hasConfiguredCodec()) return false
             if (stream.codecFacts.audioConfigHex != null && !configuredAacMatchesInput) return false
-            if (sample.size < Long.SIZE_BYTES || aacInputCurrent?.invoke() != true || !current()) return false
+            if (aacInputCurrent?.invoke() != true || !current()) return false
             val protectedPayloadStart = if (sample.size >= 10) mapped.get(sample.offset + 9).toInt() and 0xff else 0
             return NativeAribSiParser.matchesConfirmedAdts(
                 mapped.getLong(sample.offset),
@@ -3195,9 +3150,6 @@ class PlaybackPipeline(
                 configuration,
             )
         }
-
-        private fun hasConfirmedMpeg4Program(configuration: AdtsConfigurationDto): Boolean =
-            configuration.mpegId == 0 && configuration.channelConfiguration == 0 && configuredAacMatchesInput
 
         private fun reportAacPresentationFailure(error: NativeSiException) {
             logAacPresentationFailure(error)
@@ -3878,14 +3830,10 @@ class PlaybackPipeline(
         ): Boolean {
             if (kind != AudioCodecKind.AAC_ADTS || error.cause !is IllegalArgumentException) return false
             invalidateMismatchedStartupAsc(bytes)
-            val blocks = completeAdtsLcBlockCount(ByteBuffer.wrap(bytes))
             // 明示ASCの不一致は構文破損と別。最初のprobeの型付き判定をそのまま用いる。
-            return if (stream.codecFacts.audioConfigHex != null) {
-                val cause = error.cause as? AacConfigurationProbeException
-                blocks > 0 && cause != null && (cause.disproved || cause.unsupportedFrame)
-            } else {
-                blocks > 0
-            }
+            val cause = error.cause as? AacConfigurationProbeException
+            val rejected = cause?.let { it.disproved || it.unsupportedFrame } == true
+            return stream.codecFacts.audioConfigHex == null || rejected
         }
 
         private fun matchesInheritedAacConfiguration(
