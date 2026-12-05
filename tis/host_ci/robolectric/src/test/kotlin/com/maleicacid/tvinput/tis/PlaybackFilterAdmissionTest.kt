@@ -2207,7 +2207,7 @@ class PlaybackFilterAdmissionTest {
         val announced = "2b018802c20200100003ac1043"
         val lc = "130005840400200003ac1043"
         val raised = aacBytes("fff8580003c004b192a0b08080040003ac1043206400019000000c800070")
-        val steady = aacBytes("fff858000280040000206400019000000c800070")
+        val steady = aacBytes("fff858000280044084206400019000000c800070")
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
             val audio = requireNotNull(selection.audio).copy(componentTag = 0x10, codec = "AAC-LC")
@@ -2456,15 +2456,9 @@ class PlaybackFilterAdmissionTest {
     fun completeAacEventsReachCodecAsWholeAccessUnits() {
         registerAacDecoder()
 
-        val program = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
         val changedInComment = aacBytes("fff854800200047a042064000190000e")
-        // PCEのcomment内の同期語を独立AUと扱わず、製品HALの保護付きAUも全域を渡す。
-        val commented =
-            program.copyOfRange(0, 15) + byteArrayOf(changedInComment.size.toByte()) + changedInComment +
-                program.copyOfRange(16, program.size)
-        commented[3] = ((commented[3].toInt() and 0xfc) or (commented.size ushr 11)).toByte()
-        commented[4] = (commented.size ushr 3).toByte()
-        commented[5] = ((commented[5].toInt() and 0x1f) or (commented.size shl 5)).toByte()
+        // PCEのcommentには、CRCを含む32 kHzの完全なADTSフレームが入っている。
+        val commented = aacBytes("fff84c000560043111a0988080040010fff854800200047a042064000190000e206400019000000c800070")
         val oldProductAu = aacBytes("fff84c000220045e5700c8000016400038")
         val newProductAu = aacBytes("fff84c8002000433b42064000190000e")
         for ((frame, changed) in listOf(commented to changedInComment, oldProductAu to newProductAu)) {
@@ -2765,7 +2759,7 @@ class PlaybackFilterAdmissionTest {
     @Test
     fun failedPresentationObservationsRejectSelectedAndHeldAacMismatch() {
         registerAacDecoder()
-        val mono = aacBytes("fff84c0001a004000001182007")
+        val mono = aacBytes("fff84c0001a004c92701182007")
         val pce21 = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
         val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
         val badDse = aacBytes("fff84c00018004000080ffff")
@@ -2814,7 +2808,7 @@ class PlaybackFilterAdmissionTest {
         registerAacDecoder()
         val asc = "118004c40400211000"
         val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
-        val mono = aacBytes("fff84c0001a004000001182007")
+        val mono = aacBytes("fff84c0001a004c92701182007")
         for (frame in listOf(noPce21, mono)) {
             withAacStartup(asc) { fixture, _ ->
                 AacProbeBoundary.failNext.set(true)
