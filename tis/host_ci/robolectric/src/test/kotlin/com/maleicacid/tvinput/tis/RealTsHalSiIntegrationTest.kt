@@ -11,6 +11,7 @@ import android.content.pm.ProviderInfo
 import android.database.MatrixCursor
 import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.filter.SectionEvent
 import android.net.Uri
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
@@ -42,6 +43,7 @@ import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
+import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -1090,22 +1092,38 @@ class RealTsHalSiIntegrationTest {
         return outcome == ChannelScanController.SiCollectionOutcome.COMPLETE
     }
 
+    // 既存ownerの読み取り専用観測。長い型名を一式で示す。
+    @Suppress("MaxLineLength")
+    private fun filters(tuner: TunerController): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
+
     private fun handles(tuner: TunerController): Map<TsPid, TunerController.SectionFilterHandle> =
         ReflectionHelpers.getField(tuner, "sectionFilterHandles")
 
     private fun deliver(
         tuner: TunerController,
-        section: RealTsSection,
+        section: Section,
     ) {
         val filter = filters(tuner).getValue(TsPid(section.pid)).first()
-        deliver(checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current), filter, section)
+        Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(section.bytes)
+        val event =
+            ReflectionHelpers.callConstructor(
+                SectionEvent::class.java,
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, section.bytes[0].toInt() and 255),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, section.bytes.size.toLong()),
+            )
+        checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+            .filterCallbacks
+            .getValue(filter)
+            .onFilterEvent(filter, arrayOf(event))
     }
 
     private fun deliverStale(
         tuner: TunerController,
         filter: Filter,
         handle: TunerController.SectionFilterHandle,
-        section: RealTsSection,
+        section: Section,
     ) {
         // close前にread済みだったbytesの後着。製品にテスト入口を追加しない。
         val method = TunerController::class.java.declaredMethods.single { it.name.startsWith("deliverSectionRead") }
@@ -1116,7 +1134,7 @@ class RealTsHalSiIntegrationTest {
     private fun replay(
         tuner: TunerController,
         owner: ControllerSerialExecutor,
-        sections: List<RealTsSection>,
+        sections: List<Section>,
     ) {
         sections.forEach {
             deliver(tuner, it)
@@ -1224,7 +1242,7 @@ class RealTsHalSiIntegrationTest {
 
     private fun verifyIngest(
         engine: AribSiEngine,
-        sections: List<RealTsSection>,
+        sections: List<Section>,
     ) {
         val controller = SectionIngestController(engine)
         val ignored = mutableListOf<Pair<Int, Int>>()
@@ -1332,4 +1350,9 @@ class RealTsHalSiIntegrationTest {
             assertEquals(reference.getLong("duration_ms"), event.durationMillis)
         }
     }
+
+    private fun objects(array: JSONArray): List<JSONObject> = (0 until array.length()).map(array::getJSONObject)
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 }
