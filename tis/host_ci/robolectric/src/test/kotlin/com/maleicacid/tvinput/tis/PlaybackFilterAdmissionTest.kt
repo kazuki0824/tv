@@ -2153,14 +2153,10 @@ class PlaybackFilterAdmissionTest {
         stale: Boolean,
     ) {
         Fixture().use { fixture ->
-            val codec =
-                if (consumedAudio) {
-                    fixture.prepareConsumedAudioOutput()
-                } else {
-                    ShadowMediaCodecList.reset()
-                    fixture.decoder()
-                    fixture.attachCodec()
-                }
+            ShadowMediaCodecList.reset()
+            fixture.decoder()
+            val videoCodec = fixture.attachCodec()
+            val codec = if (consumedAudio) fixture.prepareConsumedAudioOutput() else videoCodec
             val native = Shadow.extract<NativeCodec>(codec)
             native.nextDiscardFailure = codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
             if (stale) {
