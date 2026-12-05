@@ -113,22 +113,8 @@ pub(super) fn inspect_lc_frame<'a>(
         header,
         &mut program_mismatch,
         &mut structural_disproof,
-        false,
     );
     (parsed, program_mismatch, structural_disproof)
-}
-
-pub(super) fn disproves_partial_lc_frame(frame: &[u8], header: &AdtsHeader) -> bool {
-    let mut program_mismatch = false;
-    let mut structural_disproof = false;
-    let _ = scan_lc_frame(
-        frame,
-        header,
-        &mut program_mismatch,
-        &mut structural_disproof,
-        true,
-    );
-    structural_disproof
 }
 
 fn scan_lc_frame<'a>(
@@ -136,7 +122,6 @@ fn scan_lc_frame<'a>(
     header: &AdtsHeader,
     program_mismatch: &mut bool,
     structural_disproof: &mut bool,
-    allow_partial: bool,
 ) -> Option<ParsedAacFrame<'a>> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
@@ -144,7 +129,7 @@ fn scan_lc_frame<'a>(
     if header.configuration.profile != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
         || (!mpeg4 && !(3..=8).contains(&frequency))
-        || (header.length != frame.len() && !allow_partial)
+        || header.length != frame.len()
         || header.raw_data_blocks != 0
     {
         return None;
@@ -213,7 +198,6 @@ fn scan_lc_frame<'a>(
                     channel(
                         &mut bits,
                         frequency,
-                        mpeg4,
                         shared.as_ref(),
                         index == 1 && shared.is_some(),
                     )?;
@@ -498,7 +482,6 @@ impl Window {
 fn channel(
     bits: &mut AudioConfigBits<'_>,
     frequency: u8,
-    mpeg4: bool,
     shared: Option<&Window>,
     intensity_allowed: bool,
 ) -> Option<()> {
@@ -517,7 +500,7 @@ fn channel(
         let mut band = 0;
         while band < window.bands {
             let book = bits.read(4)? as usize;
-            if book == 12 || (book == 13 && !mpeg4) || (book >= 14 && !intensity_allowed) {
+            if matches!(book, 12 | 13) || (book >= 14 && !intensity_allowed) {
                 return None;
             }
             let mut length = 0;
@@ -539,13 +522,8 @@ fn channel(
         }
     }
     let mut scale = gain;
-    let mut first_noise_band = true;
     for &book in &books {
-        if book == 13 && first_noise_band {
-            // MPEG-4 AAC PNSはチャンネルの最初の帯域だけ9ビットの値を持つ。
-            bits.skip(9)?;
-            first_noise_band = false;
-        } else if book != 0 {
+        if book != 0 {
             let delta = bits.symbol(0)? as i32 - 60;
             if book <= 11 {
                 scale += delta;

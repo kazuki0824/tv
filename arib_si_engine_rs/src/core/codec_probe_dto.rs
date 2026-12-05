@@ -119,7 +119,6 @@ pub struct AacConfigurationProbeDto {
     pub reason: Option<String>,
     pub configuration: Option<AacAdtsConfigurationDto>,
     pub disproved: bool,
-    pub unsupported_frame: bool,
 }
 
 impl From<AacAdtsConfiguration> for AacAdtsConfigurationDto {
@@ -145,35 +144,24 @@ impl From<AacConfigurationProbe> for AacConfigurationProbeDto {
                 reason: None,
                 configuration: None,
                 disproved: false,
-                unsupported_frame: false,
             },
             AacConfigurationProbe::Invalid { reason } => Self {
                 status: AacProbeStatusDto::Invalid,
                 reason: Some(reason.to_string()),
                 configuration: None,
                 disproved: false,
-                unsupported_frame: false,
             },
             AacConfigurationProbe::Disproved { reason } => Self {
                 status: AacProbeStatusDto::Invalid,
                 reason: Some(reason.to_string()),
                 configuration: None,
                 disproved: true,
-                unsupported_frame: false,
-            },
-            AacConfigurationProbe::UnsupportedFrame { reason } => Self {
-                status: AacProbeStatusDto::Invalid,
-                reason: Some(reason.to_string()),
-                configuration: None,
-                disproved: false,
-                unsupported_frame: true,
             },
             AacConfigurationProbe::Ready { configuration } => Self {
                 status: AacProbeStatusDto::Ready,
                 reason: None,
                 configuration: Some(configuration.into()),
                 disproved: false,
-                unsupported_frame: false,
             },
         }
     }
@@ -192,7 +180,6 @@ mod tests {
                 reason: None,
                 configuration: None,
                 disproved: false,
-                unsupported_frame: false,
             }
         );
 
@@ -202,21 +189,12 @@ mod tests {
         assert_eq!(invalid.reason.as_deref(), Some("invalid"));
         assert!(invalid.configuration.is_none());
         assert!(!invalid.disproved);
-        assert!(!invalid.unsupported_frame);
 
         let disproved = AacConfigurationProbeDto::from(AacConfigurationProbe::Disproved {
             reason: "structural",
         });
         assert_eq!(disproved.status, AacProbeStatusDto::Invalid);
         assert!(disproved.disproved);
-        assert!(!disproved.unsupported_frame);
-
-        let unsupported = AacConfigurationProbeDto::from(AacConfigurationProbe::UnsupportedFrame {
-            reason: "unsupported frame",
-        });
-        assert_eq!(unsupported.status, AacProbeStatusDto::Invalid);
-        assert!(!unsupported.disproved);
-        assert!(unsupported.unsupported_frame);
 
         let ready = AacConfigurationProbeDto::from(AacConfigurationProbe::Ready {
             configuration: AacAdtsConfiguration {

@@ -5,6 +5,5 @@ data class AacConfigurationProbeDto(
     val status: AacProbeStatusDto,
     val reason: String?,
     val configuration: AacAdtsConfigurationDto?,
-    val disproved: Boolean,
-    val unsupportedFrame: Boolean
+    val disproved: Boolean
 )
