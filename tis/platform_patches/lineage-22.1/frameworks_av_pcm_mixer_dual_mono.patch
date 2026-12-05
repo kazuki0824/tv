@@ -1,0 +1,569 @@
+diff --git a/include/private/media/AudioTrackShared.h b/include/private/media/AudioTrackShared.h
+index a1e1702..4b95b85 100644
+--- a/include/private/media/AudioTrackShared.h
++++ b/include/private/media/AudioTrackShared.h
+@@ -299,2 +299,3 @@ public:
+         size_t  mNonContig;             // number of additional non-contiguous frames available
++        int32_t mFlushGeneration;       // この取得で確認したストリーミング出力のflush世代
+     };
+diff --git a/media/libaudioclient/AudioTrackShared.cpp b/media/libaudioclient/AudioTrackShared.cpp
+index e3b79b2..a7fdbdf 100644
+--- a/media/libaudioclient/AudioTrackShared.cpp
++++ b/media/libaudioclient/AudioTrackShared.cpp
+@@ -838,2 +838,3 @@ status_t ServerProxy::obtainBuffer(Buffer* buffer, bool ackFlush)
+         front = cblk->u.mStreaming.mFront;
++        buffer->mFlushGeneration = mFlush;
+     } else {
+diff --git a/media/libaudioprocessing/include/media/BufferProviders.h b/media/libaudioprocessing/include/media/BufferProviders.h
+--- a/media/libaudioprocessing/include/media/BufferProviders.h
++++ b/media/libaudioprocessing/include/media/BufferProviders.h
+@@ -94,5 +94,7 @@ private:
+     AudioBufferProvider::Buffer mBuffer;
+     const size_t         mLocalBufferFrameCount;
+     void                *mLocalBufferData;
+     size_t               mConsumed;
++public:
++    bool hasLocalBuffer() const { return mLocalBufferData != nullptr; }
+ };
+diff --git a/services/audioflinger/IAfTrack.h b/services/audioflinger/IAfTrack.h
+index ee834d6..54794b1 100644
+--- a/services/audioflinger/IAfTrack.h
++++ b/services/audioflinger/IAfTrack.h
+@@ -313,2 +313,5 @@ public:
+     virtual status_t setDualMonoMode(audio_dual_mono_mode_t mode) = 0;
++    virtual AudioBufferProvider* dualMonoBufferProvider_l() = 0;
++    virtual bool isDualMonoFlushPending_l() const = 0;
++    virtual void resetDualMonoBufferProvider_l() = 0;
+     virtual status_t getAudioDescriptionMixLevel(float* leveldB) const = 0;
+diff --git a/services/audioflinger/PlaybackTracks.h b/services/audioflinger/PlaybackTracks.h
+index 84758a4..57bf0e5 100644
+--- a/services/audioflinger/PlaybackTracks.h
++++ b/services/audioflinger/PlaybackTracks.h
+@@ -29,2 +29,4 @@ namespace android {
+ 
++class DualMonoBufferProvider;
++
+ // Checks and monitors OP_PLAY_AUDIO
+@@ -135,2 +137,5 @@ public:
+     status_t setDualMonoMode(audio_dual_mono_mode_t mode) final;
++    AudioBufferProvider* dualMonoBufferProvider_l() final;
++    bool isDualMonoFlushPending_l() const final;
++    void resetDualMonoBufferProvider_l() final;
+     status_t getAudioDescriptionMixLevel(float* leveldB) const final;
+@@ -358,2 +363,5 @@ protected:
+     audio_dual_mono_mode_t mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
++    std::unique_ptr<DualMonoBufferProvider> mDualMonoBufferProvider;
++    bool mDualMonoFlushPending = false;
++    int32_t mDualMonoBorrowedFlush = 0;
+     float               mAudioDescriptionMixLevel = -std::numeric_limits<float>::infinity();
+diff --git a/services/audioflinger/Threads.cpp b/services/audioflinger/Threads.cpp
+index 3f0bd70..86a1abc 100644
+--- a/services/audioflinger/Threads.cpp
++++ b/services/audioflinger/Threads.cpp
+@@ -5685,2 +5685,10 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
+ 
++        if (track->isDualMonoFlushPending_l()) {
++            // ラッパーが借用したPCMの世代を調べる前に、下流のバッファを返す。
++            if (mAudioMixer->exists(track->id())) {
++                mAudioMixer->setBufferProvider(track->id(), nullptr);
++            }
++            track->resetDualMonoBufferProvider_l();
++        }
++
+         // process fast tracks
+@@ -6116,3 +6124,3 @@ PlaybackThread::mixer_state MixerThread::prepareTracks_l(
+             // XXX: these things DON'T need to be done each time
+-            mAudioMixer->setBufferProvider(trackId, track->asExtendedAudioBufferProvider());
++            mAudioMixer->setBufferProvider(trackId, track->dualMonoBufferProvider_l());
+             mAudioMixer->enable(trackId);
+diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
+index a692773..9b41923 100644
+--- a/services/audioflinger/Tracks.cpp
++++ b/services/audioflinger/Tracks.cpp
+@@ -32,2 +32,3 @@
+ #include <media/AudioValidator.h>
++#include <media/BufferProviders.h>
+ #include <media/RecordBufferConverter.h>
+@@ -41,2 +42,3 @@
+ 
++#include <cstring>
+ #include <linux/futex.h>
+@@ -70,2 +72,48 @@ namespace android {
+ 
++// 通常のMixerで、このトラックのステレオPCMだけを音量調整・混合前にコピーする。
++// 確保は制御スレッドで行い、Mixerのバッファ要求時には行わない。
++class DualMonoBufferProvider final : public CopyBufferProvider {
++public:
++    explicit DualMonoBufferProvider(audio_format_t format)
++            : CopyBufferProvider(audio_bytes_per_frame(2, format),
++                    audio_bytes_per_frame(2, format), 256), mFormat(format) {}
++
++    void setMode(audio_dual_mono_mode_t mode) { mMode = mode; }
++
++    void copyFrames(void* dst, const void* src, size_t frames) override {
++        if (mMode == AUDIO_DUAL_MONO_MODE_OFF) {
++            std::memcpy(dst, src, frames * mInputFrameSize);
++            return;
++        }
++        if (mFormat == AUDIO_FORMAT_PCM_16_BIT) {
++            const auto* input = static_cast<const int16_t*>(src);
++            auto* output = static_cast<int16_t*>(dst);
++            for (size_t i = 0; i < frames; ++i) {
++                const int16_t left = input[2 * i];
++                const int16_t right = input[2 * i + 1];
++                const int16_t sample = mMode == AUDIO_DUAL_MONO_MODE_LL ? left
++                        : mMode == AUDIO_DUAL_MONO_MODE_RR ? right
++                        : static_cast<int16_t>((static_cast<int32_t>(left) + right) / 2);
++                output[2 * i] = sample;
++                output[2 * i + 1] = sample;
++            }
++        } else {
++            const auto* input = static_cast<const float*>(src);
++            auto* output = static_cast<float*>(dst);
++            for (size_t i = 0; i < frames; ++i) {
++                const float left = input[2 * i];
++                const float right = input[2 * i + 1];
++                const float sample = mMode == AUDIO_DUAL_MONO_MODE_LL ? left
++                        : mMode == AUDIO_DUAL_MONO_MODE_RR ? right : left * 0.5f + right * 0.5f;
++                output[2 * i] = sample;
++                output[2 * i + 1] = sample;
++            }
++        }
++    }
++
++private:
++    const audio_format_t mFormat;
++    audio_dual_mono_mode_t mMode = AUDIO_DUAL_MONO_MODE_OFF;
++};
++
+ using ::android::aidl_utils::binderStatusFromStatusT;
+@@ -861,2 +909,13 @@ Track::Track(
+ 
++    // 内部Trackには既存のBufferProviderを使い、PatchTrackのpeerへの返却を保つ。
++    if (isExternalTrack() && !isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
++            && channelMask == AUDIO_CHANNEL_OUT_STEREO
++            && (format == AUDIO_FORMAT_PCM_16_BIT || format == AUDIO_FORMAT_PCM_FLOAT)) {
++        auto provider = std::make_unique<DualMonoBufferProvider>(format);
++        // CopyBufferProviderの内部確保に失敗したTrackは元のPCM providerを使う。
++        if (provider->hasLocalBuffer()) {
++            mDualMonoBufferProvider = std::move(provider);
++        }
++    }
++
+     populateUsageAndContentTypeFromStreamType();
+@@ -949,2 +1004,7 @@ Track::~Track()
+ {
++    // Trackのメンバーが破棄される前に、残るPCMの借用を返す。
++    if (mDualMonoBufferProvider != nullptr) {
++        mDualMonoBufferProvider->reset();
++    }
++
+     ALOGV("%s(%d)", __func__, mId);
+@@ -1152,2 +1212,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+     status_t status = mServerProxy->obtainBuffer(&buf);
++    if (mDualMonoBufferProvider != nullptr && buf.mFrameCount != 0) {
++        mDualMonoBorrowedFlush = buf.mFlushGeneration;
++    }
+     buffer->frameCount = buf.mFrameCount;
+@@ -1166,2 +1229,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
+ {
++    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
++            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
++        // 共有flushはBinderのflush到着より先にframesReady()で確認され得る。
++        // ラッパーが古い借用バッファを返す際に、新しい先頭位置を進めない。
++        buffer->raw = nullptr;
++        buffer->frameCount = 0;
++        return;
++    }
+     interceptBuffer(*buffer);
+@@ -1499,4 +1570,8 @@ void Track::flush()
+         // Requires FastTrack removal be BLOCK_UNTIL_ACKED
+-        if (!playbackThread->isTrackActive(this)) {
++        const bool isActive = playbackThread->isTrackActive(this);
++        if (!isActive) {
++            resetDualMonoBufferProvider_l();
+             (void)mServerProxy->flushBufferIfNeeded();
++        } else if (mDualMonoBufferProvider != nullptr) {
++            mDualMonoFlushPending = true;
+         }
+@@ -1962,2 +2037,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+     status_t status = INVALID_OPERATION;
++    if (mode == nullptr) return BAD_VALUE;
+     if (isOffloadedOrDirect()) {
+@@ -1971,2 +2047,10 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+         }
++    } else if (mDualMonoBufferProvider != nullptr) {
++        const sp<IAfThreadBase> thread = mThread.promote();
++        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
++            auto* const t = thread->asIAfPlaybackThread().get();
++            audio_utils::lock_guard lock(t->mutex());
++            *mode = mDualMonoMode;
++            status = NO_ERROR;
++        }
+     }
+@@ -1988,2 +2072,14 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+         }
++    } else if (mDualMonoBufferProvider != nullptr) {
++        if (mode != AUDIO_DUAL_MONO_MODE_OFF && mode != AUDIO_DUAL_MONO_MODE_LL
++                && mode != AUDIO_DUAL_MONO_MODE_RR && mode != AUDIO_DUAL_MONO_MODE_LR) {
++            return BAD_VALUE;
++        }
++        const sp<IAfThreadBase> thread = mThread.promote();
++        if (thread != nullptr && thread->type() == IAfThreadBase::MIXER) {
++            auto* const t = thread->asIAfPlaybackThread().get();
++            audio_utils::lock_guard lock(t->mutex());
++            mDualMonoMode = mode;
++            status = NO_ERROR;
++        }
+     }
+@@ -1992,2 +2088,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+ 
++AudioBufferProvider* Track::dualMonoBufferProvider_l()
++{
++    if (mDualMonoBufferProvider == nullptr) {
++        return asExtendedAudioBufferProvider();
++    }
++    mDualMonoBufferProvider->setMode(mDualMonoMode);
++    mDualMonoBufferProvider->setBufferProvider(asExtendedAudioBufferProvider());
++    return mDualMonoBufferProvider.get();
++}
++
++bool Track::isDualMonoFlushPending_l() const
++{
++    return mDualMonoFlushPending;
++}
++
++void Track::resetDualMonoBufferProvider_l()
++{
++    if (mDualMonoBufferProvider != nullptr &&
++            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
++        mDualMonoBufferProvider->reset();
++    }
++    mDualMonoFlushPending = false;
++}
++
+ status_t Track::getAudioDescriptionMixLevel(float* leveldB) const
+diff --git a/media/libaudioprocessing/tests/mixerops_tests.cpp b/media/libaudioprocessing/tests/mixerops_tests.cpp
+index 235129f..5854ecb 100644
+--- a/media/libaudioprocessing/tests/mixerops_tests.cpp
++++ b/media/libaudioprocessing/tests/mixerops_tests.cpp
+@@ -20,2 +20,4 @@
+ 
++#include <algorithm>
++#include <cstring>
+ #include <inttypes.h>
+@@ -24,2 +26,3 @@
+ #include <../AudioMixerOps.h>
++#include <media/BufferProviders.h>
+ #include <gtest/gtest.h>
+@@ -178 +181,52 @@ TEST(mixerops, channel_equivalence) {
+ }
++
++class BorrowedPcmSource final : public AudioBufferProvider {
++public:
++    status_t getNextBuffer(Buffer* buffer) override {
++        buffer->frameCount = std::min(buffer->frameCount, size_t{2});
++        if (buffer->frameCount == 0) {
++            buffer->raw = nullptr;
++            return NOT_ENOUGH_DATA;
++        }
++        buffer->raw = mSamples;
++        return OK;
++    }
++    void releaseBuffer(Buffer* buffer) override {
++        EXPECT_TRUE(mAlive);
++        ++releases;
++        buffer->raw = nullptr;
++        buffer->frameCount = 0;
++    }
++    void invalidate() { mAlive = false; }
++    int releases = 0;
++private:
++    int16_t mSamples[4] = {1, 2, 3, 4};
++    bool mAlive = true;
++};
++
++class BorrowedPcmCopy final : public CopyBufferProvider {
++public:
++    BorrowedPcmCopy() : CopyBufferProvider(sizeof(int16_t) * 2, sizeof(int16_t) * 2, 2) {}
++    void copyFrames(void* dst, const void* src, size_t frames) override {
++        std::memcpy(dst, src, frames * sizeof(int16_t) * 2);
++    }
++};
++
++TEST(mixerops, partial_copy_reset_returns_borrow_before_source_lifetime_ends) {
++    BorrowedPcmSource source;
++    {
++        BorrowedPcmCopy copy;
++        copy.setBufferProvider(&source);
++        AudioBufferProvider::Buffer buffer;
++        buffer.frameCount = 2;
++        ASSERT_EQ(OK, copy.getNextBuffer(&buffer));
++        ASSERT_EQ(2u, buffer.frameCount);
++        buffer.frameCount = 1;
++        copy.releaseBuffer(&buffer);
++        EXPECT_EQ(0, source.releases);
++        copy.reset();
++        EXPECT_EQ(1, source.releases);
++        source.invalidate();
++    }
++    EXPECT_EQ(1, source.releases);
++}
+diff --git a/media/codec2/components/aac/AacOutputChannelOrder.h b/media/codec2/components/aac/AacOutputChannelOrder.h
+new file mode 100644
+index 0000000..3c9794d
+--- /dev/null
++++ b/media/codec2/components/aac/AacOutputChannelOrder.h
+@@ -0,0 +1,134 @@
++/*
++ * Copyright (C) 2017 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iterator>
++
++#include "aacdecoder_lib.h"
++
++namespace android {
++
++inline uint32_t normalizeAacOutputChannels(const CStreamInfo& streamInfo, INT_PCM* pcm) {
++    // android.media.AudioFormatの出力位置ビット。
++    constexpr uint32_t CHANNEL_OUT_FL = 0x4;
++    constexpr uint32_t CHANNEL_OUT_FR = 0x8;
++    constexpr uint32_t CHANNEL_OUT_FC = 0x10;
++    constexpr uint32_t CHANNEL_OUT_LFE = 0x20;
++    constexpr uint32_t CHANNEL_OUT_BL = 0x40;
++    constexpr uint32_t CHANNEL_OUT_BR = 0x80;
++    constexpr uint32_t CHANNEL_OUT_FLC = 0x100;
++    constexpr uint32_t CHANNEL_OUT_FRC = 0x200;
++    constexpr uint32_t CHANNEL_OUT_BC = 0x400;
++    constexpr uint32_t CHANNEL_OUT_SL = 0x800;
++    constexpr uint32_t CHANNEL_OUT_SR = 0x1000;
++    constexpr uint32_t CHANNEL_OUT_TC = 0x2000;
++    constexpr uint32_t CHANNEL_OUT_TFL = 0x4000;
++    constexpr uint32_t CHANNEL_OUT_TFC = 0x8000;
++    constexpr uint32_t CHANNEL_OUT_TFR = 0x10000;
++    constexpr uint32_t CHANNEL_OUT_TBL = 0x20000;
++    constexpr uint32_t CHANNEL_OUT_TBC = 0x40000;
++    constexpr uint32_t CHANNEL_OUT_TBR = 0x80000;
++    constexpr uint32_t CHANNEL_OUT_TSL = 0x100000;
++    constexpr uint32_t CHANNEL_OUT_TSR = 0x200000;
++    constexpr uint32_t CHANNEL_OUT_BFL = 0x400000;
++    constexpr uint32_t CHANNEL_OUT_BFC = 0x800000;
++    constexpr uint32_t CHANNEL_OUT_BFR = 0x1000000;
++    constexpr uint32_t CHANNEL_OUT_LFE2 = 0x2000000;
++
++    const int channelCount = streamInfo.numChannels;
++    // 3/4chはFDKが返す同種内indexから位置を決め、PCMもAudioFormatのビット順に揃える。
++    if (channelCount == 3 || channelCount == 4) {
++        const auto* types = streamInfo.pChannelType;
++        const auto* indices = streamInfo.pChannelIndices;
++        if (types == nullptr || indices == nullptr) return 0;
++        // 同じ高さ・方向のチャンネル数とFDKのindexをAudioFormatの位置に写す。
++        // 前方は中央から外側、後方と上方側面は左右の後に中央が続く。
++        static constexpr struct {
++            AUDIO_CHANNEL_TYPE type;
++            uint32_t positions[4][4];
++        } channelGroups[] = {
++            {ACT_FRONT, {{CHANNEL_OUT_FC}, {CHANNEL_OUT_FL, CHANNEL_OUT_FR},
++                         {CHANNEL_OUT_FC, CHANNEL_OUT_FL, CHANNEL_OUT_FR},
++                         {CHANNEL_OUT_FLC, CHANNEL_OUT_FRC, CHANNEL_OUT_FL, CHANNEL_OUT_FR}}},
++            {ACT_SIDE, {{}, {CHANNEL_OUT_SL, CHANNEL_OUT_SR}}},
++            {ACT_BACK, {{CHANNEL_OUT_BC}, {CHANNEL_OUT_BL, CHANNEL_OUT_BR},
++                        {CHANNEL_OUT_BL, CHANNEL_OUT_BR, CHANNEL_OUT_BC}}},
++            {ACT_LFE, {{CHANNEL_OUT_LFE}, {CHANNEL_OUT_LFE, CHANNEL_OUT_LFE2}}},
++            {ACT_FRONT_TOP, {{CHANNEL_OUT_TFC}, {CHANNEL_OUT_TFL, CHANNEL_OUT_TFR},
++                             {CHANNEL_OUT_TFC, CHANNEL_OUT_TFL, CHANNEL_OUT_TFR}}},
++            {ACT_SIDE_TOP, {{CHANNEL_OUT_TC}, {CHANNEL_OUT_TSL, CHANNEL_OUT_TSR},
++                            {CHANNEL_OUT_TSL, CHANNEL_OUT_TSR, CHANNEL_OUT_TC}}},
++            {ACT_BACK_TOP, {{CHANNEL_OUT_TBC}, {CHANNEL_OUT_TBL, CHANNEL_OUT_TBR},
++                            {CHANNEL_OUT_TBL, CHANNEL_OUT_TBR, CHANNEL_OUT_TBC}}},
++            {ACT_FRONT_BOTTOM, {{CHANNEL_OUT_BFC}, {CHANNEL_OUT_BFL, CHANNEL_OUT_BFR},
++                                {CHANNEL_OUT_BFC, CHANNEL_OUT_BFL, CHANNEL_OUT_BFR}}},
++        };
++        std::array<uint32_t, 4> positions{};
++        uint32_t mask = 0;
++        for (int slot = 0; slot < channelCount; ++slot) {
++            const auto type = types[slot];
++            const auto count = std::count(types, types + channelCount, type);
++            const auto index = indices[slot];
++            const auto* group = std::find_if(std::begin(channelGroups), std::end(channelGroups),
++                                             [type](const auto& entry) { return entry.type == type; });
++            if (group == std::end(channelGroups) || index >= count) return 0;
++            const uint32_t position = group->positions[count - 1][index];
++            if (position == 0 || (mask & position) != 0) return 0;
++            positions[slot] = position;
++            mask |= position;
++        }
++        if (pcm != nullptr && !std::is_sorted(positions.begin(), positions.begin() + channelCount)) {
++            std::array<int, 4> source{0, 1, 2, 3};
++            std::sort(source.begin(), source.begin() + channelCount,
++                      [&](int first, int second) { return positions[first] < positions[second]; });
++            for (int frame = 0; frame < streamInfo.frameSize; ++frame, pcm += channelCount) {
++                std::array<INT_PCM, 4> original;
++                std::copy_n(pcm, channelCount, original.begin());
++                for (int slot = 0; slot < channelCount; ++slot) pcm[slot] = original[source[slot]];
++            }
++        }
++        return mask;
++    }
++    switch (channelCount) {
++        case 1: // mono is front left
++            return (CHANNEL_OUT_FL);
++        case 2: // stereo
++            return (CHANNEL_OUT_FL | CHANNEL_OUT_FR);
++        case 5: // 5.0
++            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
++                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR);
++        case 6: // 5.1 = 5.0 + LFE
++            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
++                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR
++                    | CHANNEL_OUT_LFE);
++        case 7: // 7.0 = 5.0 + Sides
++            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
++                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR
++                    | CHANNEL_OUT_SL | CHANNEL_OUT_SR);
++        case 8: // 7.1 = 7.0 + LFE
++            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
++                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR | CHANNEL_OUT_SL | CHANNEL_OUT_SR
++                    | CHANNEL_OUT_LFE);
++        default:
++            return 0;
++    }
++}
++
++} // namespace android
+diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
+index c770d0c..4de4db6 100644
+--- a/media/codec2/components/aac/C2SoftAacDec.cpp
++++ b/media/codec2/components/aac/C2SoftAacDec.cpp
+@@ -31,6 +31,7 @@
+ #include <C2PlatformSupport.h>
+ #include <SimpleC2Interface.h>
+
++#include "AacOutputChannelOrder.h"
+ #include "C2SoftAacDec.h"
+
+ #define FILEREAD_MAX_LAYERS 2
+@@ -258,6 +259,7 @@ public:
+     int32_t getDrcEffectType() const { return mDrcEffectType->value; }
+     int32_t getDrcAlbumMode() const { return mDrcAlbumMode->value; }
+     u_int32_t getMaxChannelCount() const { return mMaxChannelCount->value; }
++    uint32_t getChannelMask() const { return mChannelMask->value; }
+     int32_t getDrcOutputLoudness() const { return (mDrcOutputLoudness->value <= 0 ? -mDrcOutputLoudness->value * 4. + 0.5 : -1); }
+
+ private:
+@@ -792,6 +794,8 @@ void C2SoftAacDec::process(
+             size_t numOutBytes =
+                 mStreamInfo->frameSize * sizeof(int16_t) * mStreamInfo->numChannels;
+
++            const uint32_t channelMask = normalizeAacOutputChannels(
++                    *mStreamInfo, decoderErr == AAC_DEC_OK ? tmpOutBuffer : nullptr);
+             if (decoderErr == AAC_DEC_OK) {
+                 if (!outputDelayRingBufferPutSamples(tmpOutBuffer,
+                         mStreamInfo->frameSize * mStreamInfo->numChannels)) {
+@@ -845,15 +849,15 @@ void C2SoftAacDec::process(
+                     // mSignalledError = true;
+                 // }
+             } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
+-                       (mStreamInfo->numChannels != prevNumChannels)) {
++                       (mStreamInfo->numChannels != prevNumChannels) ||
++                       (channelMask != mIntf->getChannelMask())) {
+                 ALOGI("Reconfiguring decoder: %d->%d Hz, %d->%d channels",
+                       prevSampleRate, mStreamInfo->sampleRate,
+                       prevNumChannels, mStreamInfo->numChannels);
+
+                 C2StreamSampleRateInfo::output sampleRateInfo(0u, mStreamInfo->sampleRate);
+                 C2StreamChannelCountInfo::output channelCountInfo(0u, mStreamInfo->numChannels);
+-                C2StreamChannelMaskInfo::output channelMaskInfo(0u,
+-                        maskFromCount(mStreamInfo->numChannels));
++                C2StreamChannelMaskInfo::output channelMaskInfo(0u, channelMask);
+                 std::vector<std::unique_ptr<C2SettingResult>> failures;
+                 c2_status_t err = mIntf->config(
+                         { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
+@@ -1072,6 +1076,9 @@ void C2SoftAacDec::drainDecoder() {
+             ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
+         }
+
++        if (IS_OUTPUT_VALID(decoderErr)) {
++            normalizeAacOutputChannels(*mStreamInfo, tmpOutBuffer);
++        }
+         int32_t tmpOutBufferSamples = mStreamInfo->frameSize * mStreamInfo->numChannels;
+         if (tmpOutBufferSamples > mOutputDelayCompensated) {
+             tmpOutBufferSamples = mOutputDelayCompensated;
+@@ -1082,47 +1089,6 @@ void C2SoftAacDec::drainDecoder() {
+     }
+ }
+
+-// definitions based on android.media.AudioFormat.CHANNEL_OUT_*
+-#define CHANNEL_OUT_FL  0x4
+-#define CHANNEL_OUT_FR  0x8
+-#define CHANNEL_OUT_FC  0x10
+-#define CHANNEL_OUT_LFE 0x20
+-#define CHANNEL_OUT_BL  0x40
+-#define CHANNEL_OUT_BR  0x80
+-#define CHANNEL_OUT_SL  0x800
+-#define CHANNEL_OUT_SR  0x1000
+-
+-uint32_t C2SoftAacDec::maskFromCount(uint32_t channelCount) {
+-    // KEY_CHANNEL_MASK expects masks formatted according to Java android.media.AudioFormat
+-    // where the two left-most bits are 0 for output channel mask
+-    switch (channelCount) {
+-        case 1: // mono is front left
+-            return (CHANNEL_OUT_FL);
+-        case 2: // stereo
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FR);
+-        case 4: // 4.0 = stereo with backs
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR);
+-        case 5: // 5.0
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR);
+-        case 6: // 5.1 = 5.0 + LFE
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR
+-                    | CHANNEL_OUT_LFE);
+-        case 7: // 7.0 = 5.0 + Sides
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR
+-                    | CHANNEL_OUT_SL | CHANNEL_OUT_SR);
+-        case 8: // 7.1 = 7.0 + LFE
+-            return (CHANNEL_OUT_FL | CHANNEL_OUT_FC | CHANNEL_OUT_FR
+-                    | CHANNEL_OUT_BL | CHANNEL_OUT_BR | CHANNEL_OUT_SL | CHANNEL_OUT_SR
+-                    | CHANNEL_OUT_LFE);
+-        default:
+-            return 0;
+-    }
+-}
+-
+ class C2SoftAacDecFactory : public C2ComponentFactory {
+ public:
+     C2SoftAacDecFactory() : mHelper(std::static_pointer_cast<C2ReflectorHelper>(
+diff --git a/media/codec2/components/aac/C2SoftAacDec.h b/media/codec2/components/aac/C2SoftAacDec.h
+index f85d45f..2d6718d 100644
+--- a/media/codec2/components/aac/C2SoftAacDec.h
++++ b/media/codec2/components/aac/C2SoftAacDec.h
+@@ -102,7 +102,6 @@ private:
+     int32_t outputDelayRingBufferGetSamples(INT_PCM *samples, int numSamples);
+     int32_t outputDelayRingBufferSamplesAvailable();
+     int32_t outputDelayRingBufferSpaceLeft();
+-    uint32_t maskFromCount(uint32_t channelCount);
+
+     C2_DO_NOT_COPY(C2SoftAacDec);
+ };

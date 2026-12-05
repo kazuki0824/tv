@@ -205,6 +205,19 @@ fn ca_source_variant(value: &CaMetadataSourceDto) -> &'static str {
     }
 }
 
+pub(super) fn build_aac_configuration_match<'local>(
+    env: &mut JNIEnv<'local>,
+    value: AacConfigurationMatchDto,
+) -> Result<JObject<'local>, SiJniFailure> {
+    let variant = match value {
+        AacConfigurationMatchDto::Unknown => "Unknown",
+        AacConfigurationMatchDto::Mismatch => "Mismatch",
+        AacConfigurationMatchDto::Match => "Match",
+        AacConfigurationMatchDto::Corrupt => "Corrupt",
+    };
+    generated_enum(env, "AacConfigurationMatchDto", variant)
+}
+
 fn aac_probe_status_variant(value: &AacProbeStatusDto) -> &'static str {
     match value {
         AacProbeStatusDto::Pending => "Pending",
@@ -240,6 +253,74 @@ fn build_aac_adts_configuration<'local>(
     result
 }
 
+pub(super) fn aac_front_pair_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    value: Option<AacFrontPairDto>,
+) -> Result<JObject<'local>, SiJniFailure> {
+    match value {
+        Some(pair) => new_generated(
+            env,
+            "AacFrontPairDto",
+            "(III)V",
+            &[
+                JValue::Int(pair.frequency_index),
+                JValue::Int(pair.first_sce_tag),
+                JValue::Int(pair.second_sce_tag),
+            ],
+        ),
+        None => Ok(JObject::null()),
+    }
+}
+
+pub(super) fn aac_frame_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    value: &AacFramePresentationDto,
+) -> Result<JObject<'local>, SiJniFailure> {
+    let status = generated_enum(
+        env,
+        "AacProbeStatusDto",
+        aac_probe_status_variant(&value.status),
+    )?;
+    let configuration = match value.configuration {
+        Some(configuration) => new_generated(
+            env,
+            "AdtsConfigurationDto",
+            "(IIII)V",
+            &[
+                JValue::Int(configuration.mpeg_id),
+                JValue::Int(configuration.profile),
+                JValue::Int(configuration.sampling_frequency_index),
+                JValue::Int(configuration.channel_configuration),
+            ],
+        )?,
+        None => JObject::null(),
+    };
+    let fact = boxed_bool(env, value.dual_mono)?;
+    let pair = aac_front_pair_to_java(env, value.front_pair)?;
+    let element_order = boxed_int(env, value.element_order)?;
+    let result = new_generated(
+        env,
+        "AacFramePresentationDto",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZZ)V",
+        &[
+            JValue::Object(&status),
+            JValue::Object(&configuration),
+            JValue::Object(&fact),
+            JValue::Object(&pair),
+            JValue::Object(&element_order),
+            JValue::Bool(u8::from(value.has_program_config)),
+            JValue::Bool(u8::from(value.fixed_adts_configuration)),
+            JValue::Bool(u8::from(value.verified_program_config)),
+        ],
+    );
+    for object in [status, configuration, fact, pair, element_order] {
+        if !object.is_null() {
+            jni_result(env.delete_local_ref(object))?;
+        }
+    }
+    result
+}
+
 pub(super) fn aac_probe_to_java<'local>(
     env: &mut JNIEnv<'local>,
     value: &AacConfigurationProbeDto,
@@ -257,11 +338,12 @@ pub(super) fn aac_probe_to_java<'local>(
     let result = new_generated(
         env,
         "AacConfigurationProbeDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;Z)V",
         &[
             JValue::Object(&status),
             JValue::Object(&reason),
             JValue::Object(&configuration),
+            JValue::Bool(u8::from(value.disproved)),
         ],
     );
     for object in [status, reason, configuration] {

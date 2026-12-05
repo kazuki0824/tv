@@ -422,6 +422,16 @@ class TunerController(
         playbackPipeline.setCallbacks(onVideoAvailable, onVideoUnavailable)
     }
 
+    fun setOnAudioPresentationChanged(callback: (Long) -> Unit) {
+        playbackPipeline.setOnAudioPresentationChanged(callback)
+    }
+
+    fun audioPresentationOutput(
+        service: ServiceKey,
+        streams: List<AribElementaryStream>,
+        dualMonoFor: (Int?) -> Boolean?,
+    ) = playbackPipeline.audioPresentationOutput(service, streams, dualMonoFor)
+
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, PlaybackPipeline.VideoFormatInfo) -> Unit) {
         playbackPipeline.setOnVideoFormatDiscoveredCallback(callback)
     }
@@ -1979,6 +1989,8 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, subtitle, superimpose)
     }
 
+    internal fun refreshAudioConfig(next: AvStreamSelection): Boolean = playbackPipeline.refreshAudioConfig(next)
+
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
         val pid = stream.elementaryPid
@@ -2065,10 +2077,13 @@ class TunerController(
     }
 
     @Suppress("ReturnCount")
-    fun switchAudioTrack(selection: AvStreamSelection): PlaybackPipeline.AudioSwitchResult? {
+    fun switchAudioTrack(
+        selection: AvStreamSelection,
+        requirePresentation: Boolean,
+    ): PlaybackPipeline.AudioSwitchResult? {
         if (currentTune == null) return null
         val tunerInstance = tuner ?: return null
-        return playbackPipeline.switchAudio(tunerInstance, selection)
+        return playbackPipeline.switchAudio(tunerInstance, selection, requirePresentation)
     }
 
     fun setDualMonoPresentation(

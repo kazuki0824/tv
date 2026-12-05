@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.database.MatrixCursor
 import android.graphics.SurfaceTexture
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -33,9 +35,29 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AacConfigurationProbeException
+import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
+import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
+import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
+import com.maleicacid.tvinput.aribsi.NativeAribSiParser
+import com.maleicacid.tvinput.aribsi.NativeSiException
+import com.maleicacid.tvinput.aribsi.NativeSiFailureReason
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
+import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
+import com.maleicacid.tvinput.aribsi.SmdSemanticState
+import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
+import com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
+import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
+import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
+import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
@@ -57,23 +79,29 @@ import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
+import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35],
-    instrumentedPackages = ["com.maleicacid.tvinput.aribsi"],
+    instrumentedPackages = ["com.maleicacid.tvinput.aribsi.NativeAribSiParser\$Companion"],
     shadows = [
+        PlaybackFilterAdmissionTest.AacProbeBoundary::class,
         PlaybackFilterAdmissionTest.NativeTuner::class,
         PlaybackFilterAdmissionTest.NativeFilter::class,
         PlaybackFilterAdmissionTest.NativeMediaEvent::class,
@@ -98,7 +126,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.setField(
                     fixture.session,
                     "playbackState",
-                    PlaybackStartState.WaitingFirstOutput(fixture.signature, 7L),
+                    PlaybackStartState.WaitingFirstOutput(fixture.request, 7L),
                 )
                 val controller = ReflectionHelpers.getField<TunerController>(fixture.session, "tunerController")
                 val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
@@ -171,7 +199,7 @@ class PlaybackFilterAdmissionTest {
                     }
                 ReflectionHelpers.setField(fixture.session, "currentProgramRatingResolver", resolver)
                 ReflectionHelpers.setField(fixture.session, "currentChannelUri", TvContract.buildChannelUri(1L))
-                ReflectionHelpers.setField(fixture.session, "currentService", fixture.signature.serviceKey)
+                ReflectionHelpers.setField(fixture.session, "currentService", fixture.request.selection.serviceKey)
                 reevaluateParentalControls(fixture.session)
                 unblockOnOwner(fixture.session, first)
                 assertEquals(3, queries)
@@ -296,7 +324,7 @@ class PlaybackFilterAdmissionTest {
                 val reasons = mutableListOf<Int>()
                 captureSessionNotifications(fixture.session, mutableListOf()) { reasons.add(it) }
                 fixture.executor.callControl(5_000L) {
-                    ReflectionHelpers.setField(fixture.session, "playbackState", PlaybackStartState.Started(fixture.signature, 7L))
+                    ReflectionHelpers.setField(fixture.session, "playbackState", PlaybackStartState.Started(fixture.request, 7L))
                     val loss =
                         PlaybackPipeline.PlaybackUnavailable(
                             PlaybackPipeline.PlaybackUnavailableReason.COMPRESSED_INPUT_LOSS,
@@ -355,7 +383,7 @@ class PlaybackFilterAdmissionTest {
                             }
                         }
                     retry.executor.callControl(5_000L) {
-                        val started = PlaybackStartState.Started(retry.signature, generation)
+                        val started = PlaybackStartState.Started(retry.request, generation)
                         ReflectionHelpers.setField(retry.session, "playbackState", started)
                     }
                     playback.executor.callControl(5_000L) {
@@ -368,7 +396,7 @@ class PlaybackFilterAdmissionTest {
                     }
                     retry.advanceClock(0L)
                     retry.advanceClock(299L)
-                    assertEquals(PlaybackStartState.Failed(retry.signature, generation), retry.state())
+                    assertEquals(PlaybackStartState.Failed(retry.request, generation), retry.state())
                     assertTrue(retry.hasReservation())
                     assertEquals(1, nativeSync.events.count { it == "release" })
                     assertEquals(1, Shadow.extract<NativeCodec>(codec).decoderReleases)
@@ -396,7 +424,7 @@ class PlaybackFilterAdmissionTest {
                 for (generation in listOf(7L, 9L)) {
                     fixture.reportFailure(generation)
                     fixture.advanceClock(299L)
-                    assertEquals(PlaybackStartState.Failed(fixture.signature, generation), fixture.state())
+                    assertEquals(PlaybackStartState.Failed(fixture.request, generation), fixture.state())
                     assertTrue(fixture.hasReservation())
                     fixture.advanceClock(1L)
                     assertEquals(PlaybackStartState.Idle, fixture.state())
@@ -490,14 +518,14 @@ class PlaybackFilterAdmissionTest {
         RetryFixture(surfaceReady = false).use { fixture ->
             fixture.failAndSchedule(7L)
             assertFalse(fixture.hasReservation())
-            assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
+            assertEquals(PlaybackStartState.Failed(fixture.request, 7L), fixture.state())
         }
         RetryFixture().use { fixture ->
             fixture.failAndSchedule(7L)
             assertTrue(fixture.hasReservation())
             fixture.detachSurface()
             fixture.runReservation()
-            assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
+            assertEquals(PlaybackStartState.Failed(fixture.request, 7L), fixture.state())
         }
     }
 
@@ -515,7 +543,7 @@ class PlaybackFilterAdmissionTest {
                         ReflectionHelpers.setField(
                             fixture.session,
                             "playbackState",
-                            PlaybackStartState.Failed(fixture.signature, 9L),
+                            PlaybackStartState.Failed(fixture.request, 9L),
                         )
                     }
                 }
@@ -542,16 +570,16 @@ class PlaybackFilterAdmissionTest {
             )
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val released = ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce")
-        val signature =
-            AvPlaybackSignature(
-                serviceKey = ServiceKey(4, 0x4010, 101),
-                pcrPid = TsPid(0x100),
-                videoPid = if (audioOnly) null else TsPid(0x101),
-                videoStreamType = if (audioOnly) null else 0x1b,
-                audioPid = if (audioOnly) TsPid(0x102) else null,
-                audioStreamType = if (audioOnly) 0x03 else null,
-                clear = true,
-                keyTokenAvailable = false,
+        val request =
+            PlaybackStartRequest(
+                TunerController.AvStreamSelection(
+                    ServiceKey(4, 0x4010, 101),
+                    TsPid(0x100),
+                    if (audioOnly) null else AribElementaryStream(TsPid(0x101), 0x1b, null, null, null),
+                    if (audioOnly) AribElementaryStream(TsPid(0x102), 0x03, null, null, null) else null,
+                ),
+                requiresCas = false,
+                casLinkageReady = false,
             )
         private val texture = SurfaceTexture(0)
         private val surface = Surface(texture)
@@ -567,7 +595,7 @@ class PlaybackFilterAdmissionTest {
             reason: PlaybackPipeline.PlaybackUnavailableReason = PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
         ) {
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Failed(signature, generation))
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Failed(request, generation))
                 MaleicacidLiveSession::class.java
                     .getDeclaredMethod(
                         "scheduleRecoverablePlaybackRetry",
@@ -591,7 +619,7 @@ class PlaybackFilterAdmissionTest {
 
         fun reportFailure(generation: Long) {
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, generation))
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, generation))
                 val failure =
                     PlaybackPipeline.PlaybackUnavailable(
                         PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
@@ -624,9 +652,9 @@ class PlaybackFilterAdmissionTest {
                 )
             val service =
                 com.maleicacid.tvinput.aribsi
-                    .AribService(signature.serviceKey, "audio-only", serviceType = 2)
+                    .AribService(request.selection.serviceKey, "audio-only", serviceType = 2)
             executor.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "currentService", signature.serviceKey)
+                ReflectionHelpers.setField(session, "currentService", request.selection.serviceKey)
                 ReflectionHelpers.setField(
                     session,
                     "latestLiveSnapshot",
@@ -1206,7 +1234,7 @@ class PlaybackFilterAdmissionTest {
                     bytes[16] = 0x38
                     bytes[17] = 0x30
                 }
-                val event = mediaEvent(bytes.size.toLong())
+                val event = mediaEvent(bytes.size.toLong(), offset = 2)
                 val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
                 Shadow.extract<NativeLinearBlock>(block).data = bytes
                 val sample = constructor.newInstance(event, block, 0, bytes.size, 0L, false)
@@ -1753,6 +1781,508 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun pmtAacCommentDoesNotRestartPlaybackButLayoutChangesDo() {
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection()
+            val stream = requireNotNull(selection.audio).copy(codec = "AAC-LC")
+
+            fun input(
+                asc: String,
+                codec: String = "AAC-LC",
+            ) = selection.copy(audio = stream.copy(codec = codec, codecFacts = AribCodecFacts(audioConfigHex = asc)))
+
+            fun start(input: TunerController.AvStreamSelection) = PlaybackStartState.Started(PlaybackStartRequest(input, false, false), 7L)
+
+            fun shouldAttempt(
+                state: PlaybackStartState,
+                input: TunerController.AvStreamSelection,
+            ) = PlaybackStartTransitions.shouldAttempt(state, input, false, false)
+
+            val started = start(input("118004c80000001000"))
+            val commented = input("118004c8000000100141")
+            assertFalse(shouldAttempt(started, commented))
+            started.request.selection = commented
+            repeat(100) { assertFalse(shouldAttempt(started, commented)) }
+            assertEquals(7L, started.pipelineGeneration)
+            assertTrue(shouldAttempt(started, input("118004c80000020000")))
+            assertTrue(shouldAttempt(started, input("118004c80000001003ac40f4")))
+            assertTrue(shouldAttempt(started, input("120005080000001000")))
+            val explicitHe = start(input("2b018802c40000000800", "HE-AAC"))
+            assertFalse(shouldAttempt(explicitHe, input("2b018802c4000000080141", "HE-AAC")))
+            assertTrue(shouldAttempt(explicitHe, input("2b020802c40000000800", "HE-AAC")))
+            val implicitHe = start(input("13000588000000100056e598", "HE-AAC"))
+            assertFalse(shouldAttempt(implicitHe, input("1300058800000010014156e598", "HE-AAC")))
+            assertTrue(shouldAttempt(implicitHe, input("1300058800000010014156e5a0", "HE-AAC")))
+            val fixedAac = start(input("1190", "AAC"))
+            assertFalse(shouldAttempt(fixedAac, input("1190", "AAC-LC")))
+            assertTrue(shouldAttempt(fixedAac, input("1190", "HE-AAC")))
+        }
+        verifyLatePmtAacConfiguration()
+        verifyPmtPceWithEmptyGaExtensionStarts()
+        verifyAacOutputRestartDuringWithdrawal()
+        verifyCorruptAacHeaderRetiresOldGeneration()
+        verifyUnsignaledAacChecksCompleteLayout()
+        verifyWithdrawnPmtAacConfiguration(programDefined = false)
+        verifyWithdrawnPmtAacConfiguration(programDefined = true)
+        verifyWithdrawnPmtAacConfiguration(programDefined = true, failPresentationProbe = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = false)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, conflictingPce = true)
+        verifyAacProgramChangeDuringPmtWithdrawal(pceFirst = true, failChangedPce = true, conflictingPce = true)
+        verifyUnsignaledAacProgramChangeRequiresMatchingElements()
+        verifyAacStartupSkipsKnownPceMismatch()
+        verifyAacChangeFromFixedHeader()
+        verifyHeAacWithdrawalKeepsCoreProgramLayout()
+    }
+
+    private fun verifyLatePmtAacConfiguration() {
+        registerAacDecoder()
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val initial = selection.copy(audio = audio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            val frame = aacBytes("fff84c000280043910206400019000000c800070")
+            fixture.feedAac(frame)
+            val asc = "118004c40400200000"
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, signaled)))
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(signaled, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio)
+            assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertTrue(
+                codec === ReflectionHelpers.getField<MediaCodec>(ReflectionHelpers.getField(fixture.pipeline, "audioDecoder"), "codec"),
+            )
+            assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+
+            val pending = fixture.feedAac(frame)
+            for (ascHex in listOf("17805dc00004c40400200000", "118104c4040020000000")) {
+                val equivalent = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = ascHex))
+                assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, equivalent)))
+                assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audio = signaled)).switchedAudio)
+                assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertEquals(0, pending.releases)
+            }
+
+            val changedAsc = "118004c40400200003ac1043"
+            val changed = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = changedAsc))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, changed)))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            assertTrue(filter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            fixture.feedAac(frame)
+            assertContentEquals(aacBytes(changedAsc), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x4000c)
+            assertEquals(0x4000c, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
+        }
+    }
+
+    private fun verifyPmtPceWithEmptyGaExtensionStarts() {
+        val asc = "118104c8000000100000"
+        withAacStartup(asc) { fixture, generation ->
+            val input = fixture.feedAac(aacBytes("fff84c000220045e5700c8000016400038"))
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            assertEquals(0, input.releases)
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertTrue(fixture.unavailable.isEmpty())
+        }
+    }
+
+    private fun verifyAacOutputRestartDuringWithdrawal() {
+        val pmt = "118004c4040020000158"
+        val pce = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val steady = aacBytes("fff84c000280043910206400019000000c800070")
+        withAacStartup(pmt) { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val audio = requireNotNull(selection.audio).copy(codecFacts = AribCodecFacts())
+            fixture.feedAac(pce)
+            assertContentEquals(aacBytes(pmt), fixture.configuredAacAsc())
+            AacProbeBoundary.failMixdownComparisons.set(2)
+            try {
+                assertTrue(fixture.pipeline.refreshAudioConfig(selection.copy(audio = audio)))
+                assertEquals(1, AacProbeBoundary.failMixdownComparisons.get())
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x2c)
+                fixture.applyAacPcmFormat(44_100, channels = 3, channelMask = 0x2c)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                assertEquals(0, AacProbeBoundary.failMixdownComparisons.get())
+            } finally {
+                AacProbeBoundary.failMixdownComparisons.set(0)
+            }
+            fixture.feedAac(steady)
+            assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyFixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation() {
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        val surround = aacBytes("fff84d8003c0043d52000000010000000000001100000000000300000038")
+        val cases =
+            listOf(
+                Triple(stereo, aacBytes("fff84c8002200400002064000190000e00"), "1190"),
+                Triple(stereo, aacBytes("fff84c80018004000080ffff"), "1190"),
+                Triple(surround, aacBytes("fff84d80018004000080ffff"), "11b0"),
+            )
+        for ((valid, damaged, signaledAsc) in cases) {
+            for (asc in listOf(null, signaledAsc)) {
+                withAacStartup(asc) { fixture, generation ->
+                    val rejected = fixture.feedAac(damaged)
+                    assertEquals(1, rejected.releases)
+                    val prime = fixture.feedAac(valid)
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val queued = mutableListOf<MediaCodec.LinearBlock?>()
+                    native.onInputQueue = { queued.add(native.lastInputBlock) }
+                    postCodecCallback(codec, 1, 0, null)
+                    fixture.drainCodecCallbacks()
+                    assertEquals(listOf(prime.block), queued)
+
+                    val uninspected = fixture.feedAac(damaged)
+                    val next = fixture.feedAac(valid)
+                    postCodecCallback(codec, 1, 1, null)
+                    postCodecCallback(codec, 1, 2, null)
+                    fixture.drainCodecCallbacks()
+                    assertEquals(listOf(prime.block, uninspected.block, next.block), queued)
+                    assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                    fixture.pipeline.stop()
+                    for (event in listOf(rejected, prime, uninspected, next)) {
+                        assertEquals(1, event.releases)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun verifyCorruptAacHeaderRetiresOldGeneration() {
+        val first = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        withAacStartup { fixture, generation ->
+            val pending = fixture.feedAac(first)
+            assertNotNull(fixture.configuredAacAsc())
+            // Payloadは破損していても完全なADTSヘッダは44.1 kHzを示す。
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextRecovery.set(true)
+            try {
+                assertEquals(1, fixture.feedAac(aacBytes("fff85000018004000080ffff")).releases)
+                assertFalse(AacProbeBoundary.failNext.get())
+                assertFalse(AacProbeBoundary.failNextRecovery.get())
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextRecovery.set(false)
+            }
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            assertEquals(1, pending.releases)
+        }
+    }
+
+    private fun verifyUnsignaledAacChecksCompleteLayout() {
+        val surround = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(surround)
+            assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+            assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+        }
+    }
+
+    private fun verifyWithdrawnPmtAacConfiguration(
+        programDefined: Boolean,
+        failPresentationProbe: Boolean = false,
+    ) {
+        val asc = if (programDefined) "118004c40400200003ac1043" else "1190"
+        val pcmChannels = if (programDefined) 3 else 2
+        val pcmMask = if (programDefined) 0x4000c else AudioFormat.CHANNEL_OUT_STEREO
+        val steady = aacBytes(if (programDefined) "fff84c000280043910206400019000000c800070" else "fff84c8002000433b42064000190000e")
+        val changed =
+            aacBytes(if (programDefined) "fff84c00036004799fa0988080040000206400019000000c800070" else "fff84c4001a004692501182007")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val withdrawal = selection.copy(audio = audio)
+            val signaledAudio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc))
+            val initial = withdrawal.copy(audio = signaledAudio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            assertFalse(fixture.pipeline.refreshAudioConfig(withdrawal))
+            val first =
+                if (programDefined) aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070") else steady
+            fixture.feedAac(first)
+            fixture.feedAac(steady)
+            if (failPresentationProbe) {
+                AacProbeBoundary.failNext.set(true)
+                fixture.feedAac(steady)
+                assertFalse(AacProbeBoundary.failNext.get())
+                fixture.feedAac(steady)
+            }
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = pcmChannels, channelMask = pcmMask)
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
+            fixture.feedAac(steady)
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            assertEquals(audio, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").audio)
+            assertTrue(filter === ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
+            assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+            assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            assertEquals(pcmMask, track.format.channelMask)
+
+            fixture.feedAac(changed)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            assertTrue(filter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            fixture.feedAac(changed)
+            assertContentEquals(aacBytes(if (programDefined) "118004c40400200000" else "1188"), fixture.configuredAacAsc())
+            val changedMask = if (programDefined) 0x40c else AudioFormat.CHANNEL_OUT_MONO
+            fixture.applyAacPcmFormat(48_000, channels = if (programDefined) 3 else 1, channelMask = changedMask)
+            assertEquals(changedMask, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
+        }
+    }
+
+    private fun verifyAacProgramChangeDuringPmtWithdrawal(
+        pceFirst: Boolean,
+        failChangedPce: Boolean = false,
+        conflictingPce: Boolean = false,
+    ) {
+        val ordinary = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val raised = aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070")
+        val second = if (conflictingPce) aacBytes("fff84c0003c0040000a0988080040003ac1043226400019000000c800070") else raised
+        val expectedAsc = if (conflictingPce) "118004c40400200000" else "118004c40400200003ac1043"
+        val expectedMask = if (conflictingPce) 0x40c else 0x4000c
+        val steady = aacBytes("fff84c000280043910206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10)
+            val signaled = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200000"))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+            fixture.feedAac(ordinary)
+            assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            if (failChangedPce) AacProbeBoundary.failNext.set(true)
+            if (pceFirst) fixture.feedAac(second)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
+            assertEquals(!pceFirst, started.generation == fixture.pipeline.currentPlaybackGenerationForTest())
+            if (!pceFirst) fixture.feedAac(second)
+
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertTrue(oldFilter !== ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter"))
+            repeat(3) { fixture.feedAac(steady) }
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes(expectedAsc), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = expectedMask)
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(expectedMask, track.format.channelMask)
+            if (conflictingPce) return@use
+            val readvertised = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200003ac1043"))
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, readvertised)))
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
+            fixture.feedAac(steady)
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+            assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+        }
+    }
+
+    private fun verifyUnsignaledAacProgramChangeRequiresMatchingElements() {
+        val ordinary = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val conflicting = aacBytes("fff84c0003c0040000a0988080040003ac1043226400019000000c800070")
+        val conflictingAndBroken = conflicting.copyOf().apply { this[lastIndex] = 0 }
+        val invalidHeight = aacBytes("fff84c0003c004ccb2a0988080040003ac1042206400019000000c800070")
+        val raised = aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070")
+        val steady = aacBytes("fff84c000280043910206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            for (frame in listOf(conflicting, conflictingAndBroken, invalidHeight)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            fixture.feedAac(ordinary)
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = 0x40c)
+            val initialFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val initialTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            for (frame in listOf(ordinary, conflicting, invalidHeight)) {
+                fixture.feedAac(frame)
+                repeat(3) { fixture.feedAac(steady) }
+                assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertEquals(0, Shadow.extract<NativeFilter>(initialFilter).closes)
+                assertTrue(initialTrack === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+                assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            }
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(invalidHeight)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            verifyAacRouteRestart(fixture, started.generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > started.generation)
+            for (frame in listOf(conflicting, conflictingAndBroken)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(aacBytes("118004c40400200000"), fixture.configuredAacAsc())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            fixture.feedAac(raised)
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > routed)
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            repeat(3) { fixture.feedAac(steady) }
+            assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+        }
+    }
+
+    private fun verifyAacStartupSkipsKnownPceMismatch() {
+        val reversedWithoutEnd = aacBytes("fff84c000400040000a0988080042203ac104322640001900002064000190000")
+        val duplicated = aacBytes("fff84c000420040000a0988080042203ac104320640001900002064000190000e0")
+        val missing = aacBytes("fff84c000280040000a0988080040003ac1043e0")
+        val steady = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        val ordinaryAsc = aacBytes("118004c40400211000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            for (frame in listOf(reversedWithoutEnd, duplicated, missing)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(ordinaryAsc, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, channels = 4, channelMask = 0xcc)
+            verifyAacRouteRestart(fixture, started.generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > started.generation)
+            for (frame in listOf(reversedWithoutEnd, duplicated, missing)) {
+                fixture.feedAac(frame)
+                assertNull(fixture.configuredAacAsc())
+            }
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(ordinaryAsc, fixture.configuredAacAsc())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun verifyAacChangeFromFixedHeader() {
+        val stereo = "fff84c8002000433b42064000190000e"
+        val ordinary = "fff84c00036004799fa0988080040000206400019000000c800070"
+        verifyAacConfigurationChange(
+            stereo,
+            "fff84c40028004c5d4a098800000000001182007",
+            "fff84c4001a004692501182007",
+            "1188",
+        )
+        verifyAacConfigurationChange(ordinary, "fff84c8002e0045219a09880000400002064000190000e", stereo, "1190")
+        verifyAacConfigurationChange(
+            ordinary,
+            "fff84d40044004428da09900800804220000c800010320000c800011320000c80007",
+            "fff84d40034004340800c800010320000c800011320000c80007",
+            "11a8",
+        )
+    }
+
+    private fun verifyAacConfigurationChange(
+        initial: String,
+        changed: String,
+        steady: String,
+        asc: String,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            fixture.feedAac(aacBytes(initial))
+            assertNotNull(fixture.configuredAacAsc())
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            fixture.feedAac(aacBytes(changed))
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            repeat(3) {
+                fixture.feedAac(aacBytes(steady))
+                assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
+        }
+    }
+
+    private fun verifyHeAacWithdrawalKeepsCoreProgramLayout() {
+        ShadowMediaCodecList.reset()
+        registerAacDecoder(includeHe = true)
+        val announced = "2b018802c20200100003ac1043"
+        val lc = "130005840400200003ac1043"
+        val raised = aacBytes("fff8580003c004b192a0b08080040003ac1043206400019000000c800070")
+        val steady = aacBytes("fff858000280044084206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null, audioChannelConfiguration = "2/1")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x10, codec = "AAC-LC")
+            val signaled = audio.copy(codec = "HE-AAC", codecFacts = AribCodecFacts(audioConfigHex = announced))
+            val initial = selection.copy(audio = signaled)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(initial, initial, serviceType = 2, generation = started.generation)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+
+            fun profile(): Int {
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val format = ReflectionHelpers.getField<MediaFormat>(decoder, "configuredAacFormat")
+                return format.getInteger(MediaFormat.KEY_AAC_PROFILE)
+            }
+
+            fixture.feedAac(raised)
+            assertTrue(fixture.unavailable.isEmpty(), fixture.unavailable.toString())
+            assertContentEquals(aacBytes(announced), fixture.configuredAacAsc())
+            assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectHE, profile())
+            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, audio)))
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            repeat(3) { fixture.feedAac(steady) }
+            assertContentEquals(aacBytes(lc), fixture.configuredAacAsc())
+            assertEquals(MediaCodecInfo.CodecProfileLevel.AACObjectLC, profile())
+            fixture.applyAacPcmFormat(24_000, channels = 3, channelMask = 0x4000c)
+            assertEquals(0x4000c, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack").format.channelMask)
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
     fun sameAudioSelectionAndPidOnlySwitchKeepVideoAndMediaSync() {
         Fixture().use { fixture ->
@@ -1762,11 +2292,67 @@ class PlaybackFilterAdmissionTest {
             val oldAudio = fixture.avFilter(true)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             val audioDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            val selection = fixture.audioSelection()
-            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection).switchedAudio)
+            val initial = fixture.audioSelection()
+            val stream =
+                requireNotNull(initial.audio).copy(
+                    codec = "AAC-LC",
+                    codecFacts = AribCodecFacts(rawDescriptorsHex = "1c0150", profileLevel = "MPEG4_audio_profile_and_level=80"),
+                )
+            val videoStream =
+                requireNotNull(initial.video).copy(
+                    codecFacts = AribCodecFacts(avc = AribAvcSignaling(100, 0, 40), rawDescriptorsHex = "28046400281f"),
+                )
+            val selection = initial.copy(audio = stream, video = videoStream)
+            ReflectionHelpers.setField(fixture.pipeline, "activeSelection", selection)
+            fixture.attachCodec(audio = true)
+            ReflectionHelpers.setField(fixture.pipeline, "audioTrack", newStereoTrack())
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            val subtitle = AribElementaryStream(TsPid(0x130), 0x06, 0x30, null, null, isCaption = true)
+            val superimpose = AribElementaryStream(TsPid(0x138), 0x06, 0x38, null, null, isSuperimpose = true)
+            fixture.executor.callControl(5_000L) {
+                ReflectionHelpers.setField(fixture.pipeline, "activeTuner", fixture.tuner)
+            }
+            fixture.pipeline.refreshCaptionInputs(generation, subtitle, superimpose)
+            val active = selection.copy(subtitle = subtitle, superimpose = superimpose)
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
+
+            val pending =
+                active.copy(
+                    subtitle = subtitle.copy(componentTag = 0x31),
+                    superimpose = superimpose.copy(componentTag = 0x39),
+                )
+            val nativeTuner = Shadow.extract<NativeTuner>(fixture.tuner)
+            nativeTuner.failNextOpenAt = "start"
+            fixture.pipeline.refreshCaptionInputs(generation, pending.subtitle, null)
+            nativeTuner.failNextOpenAt = "start"
+            fixture.pipeline.refreshCaptionInputs(generation, null, pending.superimpose)
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "subtitleFilter"))
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "superimposeFilter"))
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
+
+            val reselected = fixture.pipeline.switchAudio(fixture.tuner, pending)
+            assertTrue(reselected.switchedAudio)
+            assertEquals(listOf("AUDIO_PID_UNCHANGED"), reselected.diagnostics)
+            assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
             assertEquals(0, Shadow.extract<NativeFilter>(oldAudio).closes)
-            val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
-            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            val next =
+                pending.copy(
+                    video = videoStream.copy(codecFacts = videoStream.codecFacts.copy(rawDescriptorsHex = "28046400289f")),
+                    audio =
+                        stream.copy(
+                            elementaryPid = TsPid(0x111),
+                            codecFacts =
+                                stream.codecFacts.copy(
+                                    rawDescriptorsHex = "1c0151",
+                                    profileLevel = "MPEG4_audio_profile_and_level=81",
+                                ),
+                        ),
+                )
+            val result = fixture.pipeline.switchAudio(fixture.tuner, next)
+            assertTrue(result.switchedAudio)
+            assertEquals(listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"), result.diagnostics)
+            val switched = ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection")
+            assertEquals(active.copy(audio = next.audio, video = next.video), switched)
             assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
             assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
             assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder"))
@@ -1777,6 +2363,62 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(stale).releases)
+            val changedAvc =
+                videoStream.copy(codecFacts = videoStream.codecFacts.copy(avc = AribAvcSignaling(100, 0, 41)))
+            val changedVideo = fixture.pipeline.switchAudio(fixture.tuner, next.copy(video = changedAvc, audio = stream))
+            assertFalse(changedVideo.switchedAudio)
+            assertEquals(listOf("有効な映像Surfaceを待機しています"), changedVideo.diagnostics)
+        }
+        ShadowMediaCodecList.reset()
+        registerAacDecoder()
+        verifyPidSwitchToSignaledAac("1190", expectReuse = true)
+        verifyPidSwitchToSignaledAac("1188", expectReuse = false)
+    }
+
+    private fun verifyPidSwitchToSignaledAac(
+        asc: String,
+        expectReuse: Boolean,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(codec = "AAC-LC")
+            val selection = initial.copy(audio = audio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val texture = SurfaceTexture(0)
+            fixture.codecTexture = texture
+            fixture.codecSurface = Surface(texture)
+            fixture.pipeline.setSurface(fixture.codecSurface)
+            val start = fixture.pipeline.start(fixture.tuner, channel, selection)
+            assertTrue(start.startedAudio && start.firstFramePending, start.diagnostics.toString())
+            fixture.feedAac(aacBytes("fff84c8002000433b42064000190000e"))
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000)
+            val oldVideo = ReflectionHelpers.getField<Filter>(fixture.pipeline, "videoFilter")
+            val oldAudio = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val next = audio.copy(elementaryPid = TsPid(0x111), codecFacts = AribCodecFacts(audioConfigHex = asc))
+            val switched = fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audio = next))
+            assertTrue(switched.switchedAudio, switched.diagnostics.toString())
+            assertEquals(1, Shadow.extract<NativeFilter>(oldAudio).closes)
+            assertEquals(if (expectReuse) 0 else 1, Shadow.extract<NativeFilter>(oldVideo).closes)
+            assertEquals(expectReuse, start.generation == fixture.pipeline.currentPlaybackGenerationForTest())
+            val active = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            assertEquals(next, active.audio)
+            val stale = mappedMediaEvent()
+            deliver(oldAudio, stale)
+            fixture.drain()
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(stale).releases)
+            val input = if (expectReuse) "fff84c8002000433b42064000190000e" else "fff84c4001a004692501182007"
+            val current = fixture.feedAac(aacBytes(input))
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val output = Shadow.extract<NativeCodec>(codec)
+            val queued = CountDownLatch(1)
+            output.onInputQueue = { queued.countDown() }
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(queued.await(5, TimeUnit.SECONDS))
+            assertTrue(output.lastInputBlock === current.block)
         }
     }
 
@@ -1800,12 +2442,1926 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    // 同じSessionの公開・選択・失敗時保持を順に検査し、通知履歴を別fixtureへ分断しない。
+    @Test
+    fun protectedAacInspectionPreservesCodecInputAndEventLifetime() {
+        Fixture().use { fixture ->
+            fixture.decoder(audio = true, aac = true)
+            val codec = fixture.attachCodec(audio = true, dualAac = true)
+            val filter = fixture.avFilter(true)
+            val dual = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+            val stereo = byteArrayOf(-1, -8, 76, -128, 2, 0, 4, 51, -76, 32, 100, 0, 1, -112, 0, 14)
+            val dualWithPce = aacBytes("fff84c000320047ca9a09900000002014100c8000016400038")
+            // FDKで復号した対照からCRCの1ビットだけを変え、補助判定とデコーダ入力を照合する。
+            val wrongCrc = dual.copyOf().apply { this[8] = (this[8].toInt() xor 1).toByte() }
+            assertEquals(true, NativeAribSiParser.adtsPresentation(dual).dualMono)
+            assertEquals(
+                NativeAribSiParser.adtsPresentation(dual).frontPair,
+                NativeAribSiParser.adtsPresentation(wrongCrc).frontPair,
+            )
+            postCodecCallback(codec, 1, 0, null)
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            for ((index, bytes) in listOf(dual, stereo, dualWithPce, wrongCrc).withIndex()) {
+                val sample = mediaEvent(bytes.size.toLong(), pts90k = 90_000L + 1_920L * index, offset = 2)
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + bytes + byteArrayOf(0)
+                val nativeEvent = Shadow.extract<NativeMediaEvent>(sample)
+                nativeEvent.block = block
+                val queued = CountDownLatch(1)
+                nativeCodec.onInputQueue = { queued.countDown() }
+                deliver(filter, sample)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertTrue(nativeCodec.lastInputBlock === block)
+                assertEquals(2, nativeCodec.lastInputOffset)
+                assertEquals(bytes.size, nativeCodec.lastInputSize)
+                assertEquals(((1L shl 32) + 1_920L * index) * 1_000_000L / 90_000L, nativeCodec.lastInputPtsUs)
+                assertEquals(0, nativeEvent.releases)
+                returnCodecInputAndAwaitEventRelease(codec, sample)
+                assertEquals(1, nativeEvent.releases)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun confirmedFixedStereoKeepsPresentationWithoutProbingEachFrame() {
+        registerAacDecoder()
+        val mpeg2 = aacBytes("fff84c8002000433b42064000190000e")
+        verifyConfirmedFixedStereo(mpeg2)
+        verifyFixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation()
+        verifyFixedRateChangeWithFailedPresentation()
+        verifyPmtAscRecoversAfterCorruptStartupPce()
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    @Suppress("MagicNumber", "LongMethod")
+    fun completeAacEventsReachCodecAsWholeAccessUnits() {
+        registerAacDecoder()
+
+        val changedInComment = aacBytes("fff854800200047a042064000190000e")
+        // PCEのcommentには、CRCを含む32 kHzの完全なADTSフレームが入っている。
+        val commented = aacBytes("fff84c000560043111a0988080040010fff854800200047a042064000190000e206400019000000c800070")
+        val oldProductAu = aacBytes("fff84c000220045e5700c8000016400038")
+        val newProductAu = aacBytes("fff84c8002000433b42064000190000e")
+        for ((frame, changed) in listOf(commented to changedInComment, oldProductAu to newProductAu)) {
+            Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+                val selection = fixture.audioSelection().copy(video = null)
+                val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+                val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+                assertTrue(started.startedAudio)
+                val event = mediaEvent(frame.size.toLong(), offset = 2)
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + frame
+                val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
+                deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
+                fixture.drain()
+                val initialAsc =
+                    assertNotNull(
+                        NativeAribSiParser.probeAacConfiguration(
+                            frame,
+                            null,
+                            inferMissingPceLayout = true,
+                            observed = NativeAribSiParser.adtsPresentation(frame),
+                        ),
+                    ).audioSpecificConfig
+                assertContentEquals(initialAsc, fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(1)
+                native.onInputQueue = { queued.countDown() }
+                postCodecCallback(codec, 1, 0, null)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertTrue(native.lastInputBlock === block)
+                assertEquals(2, native.lastInputOffset)
+                assertEquals(frame.size, native.lastInputSize)
+                assertEquals(0, first.releases)
+                returnCodecInputAndAwaitEventRelease(codec, event)
+                assertEquals(1, first.releases)
+                assertEquals(1, fixture.feedAac(changed).releases)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+                val next = fixture.feedAac(changed, offset = 2)
+                val replacement = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val nextCodec = ReflectionHelpers.getField<MediaCodec>(replacement, "codec")
+                val nextNative = Shadow.extract<NativeCodec>(nextCodec)
+                val nextQueued = CountDownLatch(1)
+                nextNative.onInputQueue = { nextQueued.countDown() }
+                postCodecCallback(nextCodec, 1, 0, null)
+                assertTrue(nextQueued.await(5, TimeUnit.SECONDS))
+                assertTrue(nextNative.lastInputBlock === next.block)
+                assertEquals(2, nextNative.lastInputOffset)
+                assertEquals(changed.size, nextNative.lastInputSize)
+                assertEquals(0, next.releases)
+                val nextReleased = CountDownLatch(1)
+                next.onRelease = { nextReleased.countDown() }
+                postCodecCallback(nextCodec, 1, 0, null)
+                assertTrue(nextReleased.await(5, TimeUnit.SECONDS))
+                assertEquals(1, next.releases)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun initialAacInferenceFailureWaitsForNextValidFrame() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        withAacStartup { fixture, generation ->
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            try {
+                assertEquals(0, fixture.feedAac(dual).releases)
+                assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                assertNull(fixture.configuredAacAsc())
+                assertTrue(fixture.unavailable.isEmpty())
+                fixture.feedAac(dual)
+                assertContentEquals(aacBytes("118004c80000001000"), fixture.configuredAacAsc())
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+            } finally {
+                AacProbeBoundary.failNextInferredConfiguration.set(false)
+            }
+        }
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        withAacStartup { fixture, _ ->
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            try {
+                fixture.feedAac(stereo)
+                assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+                assertTrue(fixture.unavailable.isEmpty())
+            } finally {
+                AacProbeBoundary.failNextInferredConfiguration.set(false)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun failedStartupProbeDoesNotReplacePmtAsc() {
+        registerAacDecoder(includeHe = true)
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        for (pmtAsc in listOf("29900800", "1210")) {
+            withAacStartup(pmtAsc) { fixture, _ ->
+                AacProbeBoundary.failNextInferredConfiguration.set(true)
+                try {
+                    fixture.feedAac(stereo)
+                    assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                    assertNull(fixture.configuredAacAsc())
+                    if (pmtAsc == "29900800") {
+                        assertTrue(fixture.unavailable.isEmpty())
+                        fixture.feedAac(stereo)
+                        assertContentEquals(aacBytes(pmtAsc), fixture.configuredAacAsc())
+                    } else {
+                        assertEquals(
+                            PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                            fixture.unavailable.single().reason,
+                        )
+                    }
+                } finally {
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                    AacProbeBoundary.failNextRecovery.set(false)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun startupRejectsPceIncompatibleWithSignaledStereo() {
+        registerAacDecoder()
+        val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        withAacStartup("1190") { fixture, _ ->
+            assertEquals(1, fixture.feedAac(pce4).releases)
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, fixture.unavailable.single().reason)
+            assertNull(fixture.configuredAacAsc())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun firstPceRetainsItsConfirmedConfigurationAfterStartupProbeFailure() {
+        registerAacDecoder()
+        val raised = aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070")
+        withAacStartup { fixture, generation ->
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            try {
+                fixture.feedAac(raised)
+                assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                assertContentEquals(aacBytes("118004c40400200003ac1043"), fixture.configuredAacAsc())
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+            } finally {
+                AacProbeBoundary.failNextInferredConfiguration.set(false)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     @Suppress("LongMethod")
+    fun heldAacFramesUseTypedConfigurationBeforeCodecInput() {
+        registerAacDecoder(includeHe = true)
+        val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val pce21 = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
+        val cases =
+            listOf(
+                Triple("118004c40400211000", pce4, pce4),
+                Triple("118004c40400211000", pce21, pce4),
+            )
+        for ((pmtAsc, heldFrame, nextFrame) in cases) {
+            withAacStartup(pmtAsc) { fixture, _ ->
+                AacProbeBoundary.failNextInferredConfiguration.set(true)
+                try {
+                    val held = fixture.feedAac(heldFrame)
+                    assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                    assertEquals(0, held.releases)
+                    assertNull(fixture.configuredAacAsc())
+                    val selected = fixture.feedAac(nextFrame)
+                    val compatible = heldFrame === pce4
+                    assertEquals(if (compatible) 0 else 1, held.releases)
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val expected = if (compatible) listOf(held.block, selected.block) else listOf(selected.block)
+                    val queued = CountDownLatch(expected.size)
+                    val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                    native.onInputQueue = {
+                        submitted.add(native.lastInputBlock)
+                        queued.countDown()
+                    }
+                    repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
+                    assertTrue(queued.await(5, TimeUnit.SECONDS))
+                    assertEquals(expected, submitted)
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun heldAacWithoutPceUsesFrameLayoutAgainstSelectedAsc() {
+        registerAacDecoder()
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        val raised = aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        for ((pmtAsc, selectedFrame, compatible) in listOf(
+            Triple(null, raised, true),
+            Triple("118004c40400211000", pce22, false),
+        )) {
+            withAacStartup(pmtAsc) { fixture, _ ->
+                AacProbeBoundary.failNextInferredConfiguration.set(true)
+                try {
+                    val held = fixture.feedAac(noPce21)
+                    assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                    assertEquals(0, held.releases)
+                    AacProbeBoundary.inheritedMatchTarget = noPce21
+                    AacProbeBoundary.inheritedMatchTargetCalls.set(0)
+                    val selected = fixture.feedAac(selectedFrame)
+                    assertEquals(0, AacProbeBoundary.inheritedMatchTargetCalls.get())
+                    assertEquals(if (compatible) 0 else 1, held.releases)
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val expected = if (compatible) listOf(held.block, selected.block) else listOf(selected.block)
+                    val queued = CountDownLatch(expected.size)
+                    val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                    native.onInputQueue = {
+                        submitted.add(native.lastInputBlock)
+                        queued.countDown()
+                    }
+                    repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
+                    assertTrue(queued.await(5, TimeUnit.SECONDS))
+                    assertEquals(expected, submitted)
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                    AacProbeBoundary.inheritedMatchTarget = null
+                    AacProbeBoundary.inheritedMatchTargetCalls.set(0)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun startupRecoveryKeepsConfigurationConfirmedOnItsOwnPce() {
+        registerAacDecoder()
+        for ((frame, asc) in listOf(
+            "fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070" to "118004c40400200003ac1043",
+        )) {
+            withAacStartup { fixture, generation ->
+                AacProbeBoundary.failNext.set(true)
+                AacProbeBoundary.failNextInferredConfiguration.set(true)
+                try {
+                    fixture.feedAac(aacBytes(frame))
+                    assertFalse(AacProbeBoundary.failNext.get())
+                    assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun startupRejectsDisprovedRecoveryInputBeforeCodecConfiguration() {
+        registerAacDecoder()
+        verifyUndeterminedAacDoesNotFillStartupQueue()
+        val program = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
+        val extra = program + byteArrayOf(0)
+        extra[3] = ((extra[3].toInt() and 0xfc) or (extra.size ushr 11)).toByte()
+        extra[4] = (extra.size ushr 3).toByte()
+        extra[5] = ((extra[5].toInt() and 0x1f) or (extra.size shl 5)).toByte()
+        val asc = "118004c40100200000"
+        for (failPresentation in listOf(false, true)) {
+            withAacStartup(asc) { fixture, _ ->
+                AacProbeBoundary.failNext.set(failPresentation)
+                try {
+                    assertEquals(1, fixture.feedAac(extra).releases)
+                    assertFalse(AacProbeBoundary.failNext.get())
+                    assertNull(fixture.configuredAacAsc())
+                    fixture.feedAac(program)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                }
+            }
+        }
+    }
+
+    private fun verifyUndeterminedAacDoesNotFillStartupQueue() {
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val valid = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val inferred = aacBytes("fff84c000280043910206400019000000c800070")
+        for ((count, frame) in listOf(1 to valid, 95 to valid, 96 to valid, 96 to inferred)) {
+            withAacStartup { fixture, generation ->
+                val rejected = List(count) { fixture.feedAac(unknown) }
+                assertTrue(rejected.all { it.releases == 1 })
+                assertNull(fixture.configuredAacAsc())
+                val selected = fixture.feedAac(frame)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = { submitted.add(native.lastInputBlock) }
+                repeat(2) { postCodecCallback(codec, 1, it, null) }
+                fixture.drainCodecCallbacks()
+                assertEquals(listOf(selected.block), submitted)
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+                fixture.pipeline.stop()
+                assertTrue(rejected.all { it.releases == 1 })
+                assertEquals(1, selected.releases)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun failedPresentationObservationsRejectSelectedAndHeldAacMismatch() {
+        registerAacDecoder()
+        val mono = aacBytes("fff84c0001a004c92701182007")
+        val pce21 = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val badDse = aacBytes("fff84c00018004000080ffff")
+        val cases = listOf(mono to null, pce21 to "118004c40400211000", badDse to "118004c40400211000")
+        for ((heldFrame, pmtAsc) in cases) {
+            withAacStartup(pmtAsc) { fixture, _ ->
+                AacProbeBoundary.failNext.set(true)
+                AacProbeBoundary.failRecheck = heldFrame
+                AacProbeBoundary.recheckCount.set(0)
+                AacProbeBoundary.failNextInferredConfiguration.set(pmtAsc != null)
+                AacProbeBoundary.failNextRecovery.set(heldFrame === badDse)
+                try {
+                    val held = fixture.feedAac(heldFrame)
+                    assertEquals(0, held.releases)
+                    val selected = fixture.feedAac(pce22)
+                    assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+                    assertEquals(
+                        1,
+                        held.releases,
+                        "held=${heldFrame.joinToString("") { "%02x".format(it) }} pmt=$pmtAsc " +
+                            "match=${NativeAribSiParser.matchesInheritedAacConfiguration(heldFrame, aacBytes("118004c40400211000"))} " +
+                            "recheck=${AacProbeBoundary.recheckCount.get()}",
+                    )
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                    val native = Shadow.extract<NativeCodec>(codec)
+                    val queued = CountDownLatch(1)
+                    native.onInputQueue = { queued.countDown() }
+                    postCodecCallback(codec, 1, 0, null)
+                    assertTrue(queued.await(5, TimeUnit.SECONDS))
+                    assertTrue(native.lastInputBlock === selected.block)
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                    AacProbeBoundary.failRecheck = null
+                    AacProbeBoundary.recheckCount.set(0)
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun selectedAacWithoutPresentationRejectsConfirmedPmtMismatch() {
+        registerAacDecoder()
+        val asc = "118004c40400211000"
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        val mono = aacBytes("fff84c0001a004c92701182007")
+        for (frame in listOf(noPce21, mono)) {
+            withAacStartup(asc) { fixture, _ ->
+                AacProbeBoundary.failNext.set(true)
+                AacProbeBoundary.failRecheck = frame
+                AacProbeBoundary.recheckCount.set(0)
+                try {
+                    val rejected = fixture.feedAac(frame)
+                    assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(frame, aacBytes(asc)))
+                    assertEquals(1, rejected.releases)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    assertTrue(fixture.unavailable.isEmpty())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                    AacProbeBoundary.failRecheck = null
+                    AacProbeBoundary.recheckCount.set(0)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun pceLayoutUsesConfirmedCoreAcrossSelectedAndHeldFrames() {
+        registerAacDecoder()
+        val asc = "118004c40400211000"
+        val pce21 = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        for ((first, rejected) in listOf(pce21 to true, pce22 to false)) {
+            withAacStartup(asc) { fixture, _ ->
+                val initial = fixture.feedAac(first)
+                val next = fixture.feedAac(pce22)
+                assertEquals(if (rejected) 1 else 0, initial.releases)
+                assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val expected = if (rejected) listOf(next.block) else listOf(initial.block, next.block)
+                val queued = CountDownLatch(expected.size)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = {
+                    submitted.add(native.lastInputBlock)
+                    queued.countDown()
+                }
+                repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertEquals(expected, submitted)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun configuredPmtRejectsLaterIncompatiblePce() {
+        registerAacDecoder()
+        val pce21 = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val noPce21 = aacBytes("fff84c000280043910206400019000000c800070")
+        withAacStartup("118004c40400211000") { fixture, _ ->
+            val first = fixture.feedAac(pce22)
+            assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+            val rejected = fixture.feedAac(pce21)
+            assertEquals(1, rejected.releases)
+            val mpeg2Pce21 = aacBytes("fff84c0003c0044aa9a0988080040003ac1043206400019000000c800070")
+            assertEquals(1, fixture.feedAac(mpeg2Pce21).releases)
+            val matchesBeforeUnchangedInput = AacProbeBoundary.observedMatches.get()
+            assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertEquals(1, AacProbeBoundary.observedMatches.get() - matchesBeforeUnchangedInput)
+            AacProbeBoundary.failNext.set(true)
+            assertEquals(1, fixture.feedAac(noPce21).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
+            AacProbeBoundary.failNext.set(true)
+            try {
+                assertEquals(1, fixture.feedAac(pce21).releases)
+                assertFalse(AacProbeBoundary.failNext.get())
+                AacProbeBoundary.failNext.set(true)
+                AacProbeBoundary.failNextRecovery.set(true)
+                assertEquals(1, fixture.feedAac(noPce21).releases)
+                assertFalse(AacProbeBoundary.failNextRecovery.get())
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextRecovery.set(false)
+            }
+            val duplicated = aacBytes("fff84c000420040000a0988080042203ac104320640001900002064000190000e0")
+            assertEquals(1, fixture.feedAac(duplicated).releases)
+            AacProbeBoundary.failNext.set(true)
+            assertEquals(1, fixture.feedAac(duplicated).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextRecovery.set(true)
+            assertEquals(1, fixture.feedAac(duplicated).releases)
+            assertFalse(AacProbeBoundary.failNextRecovery.get())
+            assertEquals(0, first.releases)
+            assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+            assertTrue(fixture.unavailable.isEmpty())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun heldPceRetainsItsOwnCoreAfterTransientProbeFailure() {
+        registerAacDecoder()
+        val pce22 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        withAacStartup("118004c40400211000") { fixture, _ ->
+            AacProbeBoundary.failNext.set(true)
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            try {
+                val held = fixture.feedAac(pce22)
+                assertEquals(0, held.releases)
+                assertNull(fixture.configuredAacAsc())
+                val selected = fixture.feedAac(pce22)
+                assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+                assertEquals(0, held.releases)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(2)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = {
+                    submitted.add(native.lastInputBlock)
+                    queued.countDown()
+                }
+                repeat(2) { postCodecCallback(codec, 1, it, null) }
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertEquals(listOf(held.block, selected.block), submitted)
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+                AacProbeBoundary.failNextInferredConfiguration.set(false)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun failedPmtProbeDoesNotTurnConfirmedHeaderMismatchIntoCorruptFrameRejection() {
+        registerAacDecoder()
+        val program = aacBytes("fff84c000360044a53a0988020040000206400019000060c800070")
+        val corrupt = program.copyOf().apply { this[10] = 0xa8.toByte() }
+        val trailingByte = (program + byteArrayOf(0)).apply { this[5] = (this[5].toInt() + 32).toByte() }
+        for (frame in listOf(program, corrupt, trailingByte)) {
+            withAacStartup("128005440100200000") { fixture, _ ->
+                AacProbeBoundary.failNext.set(frame === corrupt)
+                AacProbeBoundary.failNextSignaledConfiguration.set(true)
+                AacProbeBoundary.failNextInheritedMatch.set(true)
+                try {
+                    fixture.feedAac(frame)
+                    assertEquals(
+                        PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                        fixture.unavailable.single().reason,
+                    )
+                    assertNull(fixture.configuredAacAsc())
+                } finally {
+                    AacProbeBoundary.failNext.set(false)
+                    AacProbeBoundary.failNextSignaledConfiguration.set(false)
+                    AacProbeBoundary.failNextInheritedMatch.set(false)
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun heAacPmtKeepsConfirmedLcCoreOnPresentationFailure() {
+        registerAacDecoder(includeHe = true)
+        val asc = "29900800"
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        withAacStartup(asc) { fixture, _ ->
+            AacProbeBoundary.failNext.set(true)
+            try {
+                val first = fixture.feedAac(stereo)
+                assertEquals(0, first.releases)
+                assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(1)
+                native.onInputQueue = { queued.countDown() }
+                postCodecCallback(codec, 1, 0, null)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                assertTrue(native.lastInputBlock === first.block)
+            } finally {
+                AacProbeBoundary.failNext.set(false)
+            }
+        }
+    }
+
+    private fun withAacStartup(
+        pmtAsc: String? = null,
+        test: (Fixture, Long) -> Unit,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val original = fixture.audioSelection().copy(video = null)
+            val selection =
+                if (pmtAsc == null) {
+                    original
+                } else {
+                    original.copy(
+                        audio = checkNotNull(original.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = pmtAsc)),
+                    )
+                }
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            test(fixture, start.generation)
+        }
+    }
+
+    private fun verifyPmtAscRecoversAfterCorruptStartupPce() {
+        val program = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val asc = aacBytes("118004c40400200000")
+        val corrupt = aacBytes("fff84c00036004799fa0908080040000206400019000000c800070")
+        val mismatch =
+            assertFailsWith<AacConfigurationProbeException> {
+                NativeAribSiParser.probeAacConfiguration(corrupt, "128005440100200000")
+            }
+        assertFalse(mismatch.disproved)
+        val malformed =
+            assertFailsWith<AacConfigurationProbeException> {
+                NativeAribSiParser.probeAacConfiguration(corrupt, "118004c40400200000")
+            }
+        assertTrue(malformed.disproved)
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio)
+            val signaled = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c40400200000")))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), signaled)
+            assertTrue(started.startedAudio)
+            val rejected = fixture.feedAac(corrupt)
+            assertEquals(1, rejected.releases)
+            assertNull(fixture.configuredAacAsc())
+            assertTrue(fixture.unavailable.isEmpty())
+            fixture.feedAac(program)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun verifyFixedRateChangeWithFailedPresentation() {
+        val initial = aacBytes("fff84c8002000433b42064000190000e")
+        val changed = aacBytes("fff854800200047a042064000190000e")
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            repeat(2) { fixture.feedAac(initial) }
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            val oldFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(changed)
+            assertFalse(AacProbeBoundary.failNext.get())
+            val restarted = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(restarted > started.generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            repeat(3) {
+                AacProbeBoundary.failNext.set(true)
+                fixture.feedAac(changed)
+                assertFalse(AacProbeBoundary.failNext.get())
+                assertContentEquals(aacBytes("1290"), fixture.configuredAacAsc())
+                assertEquals(restarted, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
+        }
+    }
+
+    private fun verifyConfirmedFixedStereo(frame: ByteArray) {
+        val malformed = frame.copyOf().also { it[it.lastIndex] = 0 }
+        val leadingPce = malformed.copyOf().also { it[9] = 0xa0.toByte() }
+        assertNull(NativeAribSiParser.adtsPresentation(malformed).dualMono)
+        assertFalse(NativeAribSiParser.adtsPresentation(malformed).fixedAdtsConfiguration)
+        assertTrue(NativeAribSiParser.adtsPresentation(leadingPce).hasProgramConfig)
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+
+            fixture.feedAac(malformed)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+            val beforeConfirmation = AacProbeBoundary.presentationProbes.get()
+            fixture.feedAac(frame)
+            assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(false, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+            val fixedChecks = AacProbeBoundary.confirmedAdtsChecks.get()
+            fixture.feedAac(frame)
+            fixture.feedAac(frame, offset = 3)
+            fixture.feedAac(malformed)
+            assertEquals(beforeConfirmation + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(fixedChecks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
+            assertEquals(false, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+
+            fixture.feedAac(leadingPce)
+            assertEquals(beforeConfirmation + 2, AacProbeBoundary.presentationProbes.get())
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun confirmedFixedMonoSkipsDetailedParsingUntilStereoSwitch() {
+        registerAacDecoder()
+        val mono = aacBytes("fff84c4001a004692501182007")
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        assertEquals(false, NativeAribSiParser.adtsPresentation(mono).dualMono)
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(mono)
+            assertContentEquals(aacBytes("1188"), fixture.configuredAacAsc())
+
+            val probes = AacProbeBoundary.presentationProbes.get()
+            val confirmedAdtsChecks = AacProbeBoundary.confirmedAdtsChecks.get()
+            repeat(3) { fixture.feedAac(mono) }
+            assertEquals(probes, AacProbeBoundary.presentationProbes.get())
+            assertEquals(confirmedAdtsChecks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+
+            fixture.feedAac(stereo)
+            assertEquals(probes + 1, AacProbeBoundary.presentationProbes.get())
+            assertEquals(confirmedAdtsChecks + 4, AacProbeBoundary.confirmedAdtsChecks.get())
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > start.generation)
+            fixture.feedAac(stereo)
+            assertContentEquals(aacBytes("1190"), fixture.configuredAacAsc())
+            val probesAfterSwitch = AacProbeBoundary.presentationProbes.get()
+            fixture.feedAac(stereo)
+            assertEquals(probesAfterSwitch, AacProbeBoundary.presentationProbes.get())
+            assertEquals(confirmedAdtsChecks + 5, AacProbeBoundary.confirmedAdtsChecks.get())
+        }
+        verifyFixedSurroundHeaderChecks()
+    }
+
+    private fun verifyFixedSurroundHeaderChecks() {
+        val frames =
+            listOf(
+                "fff84cc0028004efc60000000100000000000070",
+                "fff84d00030004d582000000010000000000000100000380",
+                "fff84d40034004612e0000000100000000000011000000000007",
+                "fff84d8003c0043d52000000010000000000001100000000000300000038",
+            )
+        Fixture().use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            assertTrue(fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection).startedAudio)
+            for ((index, hex) in frames.withIndex()) {
+                val frame = aacBytes(hex)
+                assertTrue(NativeAribSiParser.adtsPresentation(frame).fixedAdtsConfiguration)
+                val previousGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+                fixture.feedAac(frame)
+                if (index != 0) {
+                    assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > previousGeneration)
+                    fixture.feedAac(frame)
+                }
+                assertContentEquals(byteArrayOf(0x11, (0x98 + 8 * index).toByte()), fixture.configuredAacAsc())
+                val probes = AacProbeBoundary.presentationProbes.get()
+                val checks = AacProbeBoundary.confirmedAdtsChecks.get()
+                repeat(3) { fixture.feedAac(frame) }
+                assertEquals(probes, AacProbeBoundary.presentationProbes.get())
+                assertEquals(checks + 3, AacProbeBoundary.confirmedAdtsChecks.get())
+            }
+        }
+    }
+
+    private fun registerAacDecoder(includeHe: Boolean = false) {
+        val profiles = mutableListOf(MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        if (includeHe) profiles += MediaCodecInfo.CodecProfileLevel.AACObjectHE
+        val capabilities =
+            MediaCodecInfoBuilder.CodecCapabilitiesBuilder
+                .newBuilder()
+                .setMediaFormat(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, 48_000, 2))
+                .setProfileLevels(profiles.map { value -> MediaCodecInfo.CodecProfileLevel().apply { profile = value } }.toTypedArray())
+                .build()
+        ShadowMediaCodecList.addCodec(
+            MediaCodecInfoBuilder
+                .newBuilder()
+                .setName("c2.android.aac.decoder")
+                .setCapabilities(capabilities)
+                .build(),
+        )
+    }
+
+    @Suppress("LongMethod")
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun inBandAacConfigurationChangeReconfiguresThroughNewFilter() {
+        registerAacDecoder()
+        val stereo48 = byteArrayOf(-1, -8, 76, -128, 2, 0, 4, 51, -76, 32, 100, 0, 1, -112, 0, 14)
+        val stereo32 = aacBytes("fff854800200047a042064000190000e")
+        assertEquals(false, NativeAribSiParser.adtsPresentation(stereo32).dualMono)
+        assertEquals(32_000, NativeAribSiParser.probeAacConfiguration(stereo32, null)?.samplingFrequency)
+        val dual48 = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+
+        fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+        val dual48WithComment = hex("fff84c000320047ca9a09900000002014100c8000016400038")
+        val pce3 = hex("fff84c00036004799fa0988080040000206400019000000c800070")
+        val pce4 = hex("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val invalidPce3 = pce3.copyOf()
+        invalidPce3[10] = (invalidPce3[10].toInt() xor 0x08).toByte()
+        // 同じ2/1、2/2のraw data blockから先頭PCEを除き、ADTS長とprotection_absentを合わせた入力。
+        val noPce3 = hex("fff84c000280043910206400019000000c800070")
+        val noPce4 = hex("fff84c0002e004fe7f20640001900002264000190000e0")
+        verifyAacFrameWithoutPce(noPce3)
+        verifyAacFrameWithoutPce(noPce4)
+        val stereoAsc = byteArrayOf(0x11, 0x90.toByte())
+        val dualAsc =
+            checkNotNull(
+                NativeAribSiParser
+                    .probeAacConfiguration(dual48, null, inferMissingPceLayout = true),
+            ).audioSpecificConfig
+        Fixture().use { fixture ->
+            val original = fixture.audioSelection()
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val selection = original.copy(video = null)
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio, start.diagnostics.toString())
+
+            fun feed(
+                filter: Filter,
+                frame: ByteArray,
+            ): NativeMediaEvent {
+                val event = mediaEvent(frame.size.toLong())
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = frame
+                val nativeEvent = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
+                deliver(filter, event)
+                fixture.drain()
+                return nativeEvent
+            }
+
+            fun currentFilter(): Filter = ReflectionHelpers.getField(fixture.pipeline, "audioFilter")
+
+            fun configuredCodec(expectedAsc: ByteArray): MediaCodec {
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                assertContentEquals(expectedAsc, ReflectionHelpers.getField<ByteArray?>(decoder, "configuredAacAsc"))
+                return ReflectionHelpers.getField(decoder, "codec")
+            }
+
+            fun supplyCodecInputs(
+                codec: MediaCodec,
+                count: Int,
+            ) {
+                repeat(count) { postCodecCallback(codec, 1, it, null) }
+                val delivered = CountDownLatch(1)
+                ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+                assertTrue(delivered.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                assertEquals(1, ReflectionHelpers.getField<Collection<Int>>(decoder, "availableInputIndexes").size)
+            }
+
+            var filter = currentFilter()
+            feed(filter, stereo48)
+            var codec = configuredCodec(stereoAsc)
+            feed(filter, stereo48)
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertTrue(filter === currentFilter() && codec === configuredCodec(stereoAsc))
+            supplyCodecInputs(codec, 3)
+
+            val asc3 = hex("118004c40400200000")
+            val asc4 = hex("118004c40400211000")
+            val swappedNoPce4 = hex("fff84c0002e004981622640001900002064000190000e0")
+            assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(noPce3, asc4))
+            assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(noPce4, asc3))
+            assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(noPce4, asc4))
+            assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(swappedNoPce4, asc4))
+            val transitions =
+                listOf(
+                    Triple(stereo32, byteArrayOf(0x12, 0x90.toByte()), stereo32),
+                    Triple(stereo48, stereoAsc, stereo48),
+                    Triple(dual48, dualAsc, dual48),
+                    Triple(stereo48, stereoAsc, stereo48),
+                    Triple(pce3, asc3, pce3),
+                    Triple(pce4, asc4, pce4),
+                    Triple(dual48, dualAsc, dual48),
+                    Triple(pce3, asc3, noPce3),
+                    Triple(pce4, asc4, noPce4),
+                    Triple(noPce3, asc3, pce3),
+                    Triple(pce4, asc4, noPce4),
+                    // 旧Filterの2/1候補より、新Filterが先頭で受けた2/2 PCEを優先する。
+                    Triple(pce3, asc4, pce4),
+                )
+            for ((frame, asc, followUp) in transitions) {
+                val previousGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+                val oldCodec = Shadow.extract<NativeCodec>(codec)
+                if (frame === noPce3) {
+                    val undecidable = NativeAribSiParser.adtsPresentation(invalidPce3)
+                    assertTrue(undecidable.hasProgramConfig)
+                    assertNull(undecidable.dualMono)
+                    assertFailsWith<IllegalArgumentException> { NativeAribSiParser.probeAacConfiguration(invalidPce3, null) }
+                    assertEquals(1, feed(filter, invalidPce3).releases)
+                    val same = feed(filter, noPce4)
+                    supplyCodecInputs(codec, 1)
+                    assertTrue(oldCodec.lastInputBlock === same.block)
+                    assertEquals(previousGeneration, fixture.pipeline.currentPlaybackGenerationForTest())
+                }
+                val queuedBlock = checkNotNull(oldCodec.lastInputBlock)
+                val trigger = feed(filter, frame)
+                assertEquals(1, trigger.releases)
+                assertTrue(oldCodec.lastInputBlock === queuedBlock)
+                assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > previousGeneration)
+                val nextFilter = currentFilter()
+                assertTrue(nextFilter !== filter)
+                feed(nextFilter, followUp)
+                val nextCodec = configuredCodec(asc)
+                assertTrue(nextCodec !== codec)
+                val nextGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+                val sameConfigurationFrames =
+                    if (frame === dual48) listOf(dual48WithComment, dual48, dual48WithComment) else listOf(followUp)
+                for (sameFrame in sameConfigurationFrames) {
+                    feed(nextFilter, sameFrame)
+                    assertEquals(nextGeneration, fixture.pipeline.currentPlaybackGenerationForTest())
+                    assertTrue(nextFilter === currentFilter() && nextCodec === configuredCodec(asc))
+                }
+                supplyCodecInputs(nextCodec, sameConfigurationFrames.size + 2)
+                verifyAacOutputWithoutRepeatedPce(fixture, nextCodec, nextGeneration, frame, followUp)
+                filter = nextFilter
+                codec = nextCodec
+            }
+            val previousGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+            verifyAacRouteRestart(fixture, previousGeneration)
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            assertTrue(previousGeneration < fixture.pipeline.currentPlaybackGenerationForTest())
+            val undecidable = noPce4.copyOf()
+            undecidable.fill(0, fromIndex = 9)
+            assertNull(NativeAribSiParser.matchesInheritedAacConfiguration(undecidable, asc4))
+            feed(currentFilter(), undecidable)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            feed(currentFilter(), noPce4)
+            val routedCodec = configuredCodec(asc4)
+            assertTrue(routedCodec !== codec)
+            supplyCodecInputs(routedCodec, 3)
+            val routedGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+            verifyAacOutputWithoutRepeatedPce(fixture, routedCodec, routedGeneration, pce4, noPce4)
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun dualMonoKeepsPceAscWhenFramesOmitPce() {
+        registerAacDecoder()
+        // DSE参照を持つPCEと、同じ2 SCE・DSEを持つPCEなし対照。
+        val withPce = aacBytes("fff84c00038004ca94a0990004000200000000000010000020004ab8")
+        val withoutPce = aacBytes("fff84c0002800459350000000010000020004ab8")
+        val asc = aacBytes("118004c80020001000")
+        assertEquals(true, NativeAribSiParser.adtsPresentation(withPce).dualMono)
+        assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(withoutPce, asc))
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(withPce)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000)
+            // 補助判定だけを失効させ、起動済みCodecで同じ配置を再照合させる。
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(withoutPce)
+            assertFalse(AacProbeBoundary.failNext.get())
+            fixture.feedAac(withoutPce)
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(asc, fixture.configuredAacAsc())
+
+            verifyAacRouteRestart(fixture, start.generation)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(generation > start.generation)
+            fixture.verifyRestartedAac(asc, withPce, withoutPce, generation)
+            fixture.feedAac(withPce)
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            fixture.feedAac(withoutPce)
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertContentEquals(asc, fixture.configuredAacAsc())
+
+            val stereo = aacBytes("fff84c8002000433b42064000190000e")
+            fixture.feedAac(stereo)
+            val changed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(changed > generation)
+            fixture.verifyRestartedAac(aacBytes("1190"), withPce, stereo, changed)
+        }
+    }
+
+    private fun Fixture.configuredAacAsc(): ByteArray? {
+        val decoder = ReflectionHelpers.getField<Any?>(pipeline, "audioDecoder") ?: return null
+        return ReflectionHelpers.getField(decoder, "configuredAacAsc")
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun aacPceIsNotRequiredAfterPcmChangeOrRouteChangeFollowingJniFailure() {
+        registerAacDecoder()
+        val pce = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val noPce = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        val asc = aacBytes("118004c40400211000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(pce)
+            fixture.applyAacPcmFormat(48_000)
+            fixture.applyAacPcmFormat(32_000)
+            val changed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(changed > start.generation)
+            fixture.verifyRestartedAac(asc, pce, noPce, changed)
+            AacProbeBoundary.failNext.set(true)
+            fixture.feedAac(noPce)
+            assertFalse(AacProbeBoundary.failNext.get())
+            verifyAacRouteRestart(fixture, changed)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > changed)
+
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val inherited = assertNotNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+            AacProbeBoundary.failNextInheritedMatch.set(true)
+            val pending = fixture.feedAac(noPce)
+            assertFalse(AacProbeBoundary.failNextInheritedMatch.get())
+            assertEquals(routed, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertTrue(inherited === ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+            assertEquals(0, pending.releases)
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any {
+                    it.msg.startsWith("PLAYBACK_AAC_PRESENTATION_FAILED ") && it.msg.contains("generation=$routed reason=JNI_INPUT")
+                },
+            )
+
+            fixture.verifyRestartedAac(asc, pce, noPce, routed)
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            assertTrue(pending.block === Shadow.extract<NativeCodec>(codec).lastInputBlock)
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun routedAacDiscardsOnlyIncompatiblePendingFrames() = verifyPendingAacAfterRoute(failMatch = false)
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun pendingAacObservedMatchJniFailureUsesIndependentFrameCheck() = verifyPendingAacAfterRoute(failMatch = true)
+
+    private fun verifyPendingAacAfterRoute(failMatch: Boolean) {
+        registerAacDecoder()
+        val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val noPce3 = aacBytes("fff84c000280043910206400019000000c800070")
+        val noPce4 = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        val asc4 = aacBytes("118004c40400211000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(pce4)
+            fixture.applyAacPcmFormat(48_000)
+            verifyAacRouteRestart(fixture, start.generation)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(generation > start.generation)
+
+            assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(noPce3, asc4))
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            val mismatched =
+                try {
+                    fixture.feedAac(noPce3)
+                } finally {
+                    AacProbeBoundary.failNextInferredConfiguration.set(false)
+                }
+            val undecidable = fixture.feedAac(undecidableProtectedAac(noPce4, asc4))
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertEquals(0, mismatched.releases)
+            assertEquals(0, undecidable.releases)
+
+            AacProbeBoundary.failNextObservedMatch.set(failMatch)
+            val configured = fixture.feedAac(pce4)
+            assertFalse(AacProbeBoundary.failNextObservedMatch.get())
+            val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
+            nativeCodec.onInputQueue = { queuedBlocks.add(nativeCodec.lastInputBlock) }
+            repeat(3) { postCodecCallback(codec, 1, it, null) }
+            val delivered = CountDownLatch(1)
+            ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { delivered.countDown() }
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+
+            val compatible = listOf(undecidable.block, configured.block)
+            assertEquals(compatible, queuedBlocks)
+            assertEquals(1, mismatched.releases)
+            assertEquals(0, undecidable.releases)
+            assertEquals(0, configured.releases)
+            fixture.applyAacPcmFormat(48_000)
+            verifyAacDecodedOutput(fixture, codec, generation, pce4.size)
+            fixture.pipeline.stop()
+            for (event in listOf(mismatched, undecidable, configured)) {
+                assertEquals(1, event.releases)
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(event.block)).recycles)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun routedAacCanConfigureWithFullStartupQueue() {
+        registerAacDecoder()
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val pce = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val inferred = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        for ((count, next) in listOf(1 to pce, 95 to pce, 96 to pce, 96 to inferred)) {
+            withAacStartup { fixture, original ->
+                fixture.feedAac(pce)
+                fixture.applyAacPcmFormat(48_000)
+                verifyAacRouteRestart(fixture, original)
+                val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+                val held = List(count) { fixture.feedAac(unknown) }
+                assertTrue(held.all { it.releases == 0 })
+                assertNull(fixture.configuredAacAsc())
+                if (count == 96) {
+                    assertEquals(1, fixture.feedAac(unknown).releases)
+                    assertNull(fixture.configuredAacAsc())
+                }
+
+                val valid = fixture.feedAac(next)
+                assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+                val native = Shadow.extract<NativeCodec>(codec)
+                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+                native.onInputQueue = { submitted.add(native.lastInputBlock) }
+                val accepted = held + valid
+                accepted.indices.forEach { postCodecCallback(codec, 1, it, null) }
+                fixture.drainCodecCallbacks()
+                assertEquals(accepted.map { it.block }, submitted)
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(fixture.unavailable.isEmpty())
+                fixture.pipeline.stop()
+                assertTrue(accepted.all { it.releases == 1 })
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun initialAacProbesAtCapacityAfterTransientConfigurationFailures() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val conflictingHeader = aacBytes("fff84c8002000433b42064000190000e")
+        for (count in listOf(95, 96)) {
+            for (signaled in listOf(null, asc)) {
+                withAacStartup(signaled) { fixture, generation ->
+                    val held = fixture.holdAacAfterProbeFailures(count, dual, signaled != null)
+                    val valid = fixture.feedAac(dual)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    fixture.assertStartupAacSubmissions(held + valid)
+                    assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                    assertTrue(fixture.unavailable.isEmpty())
+                    fixture.pipeline.stop()
+                    assertTrue((held + valid).all { it.releases == 1 })
+                }
+            }
+            withAacStartup(asc) { fixture, _ ->
+                val held = fixture.holdAacAfterProbeFailures(count, dual, signaled = true)
+                val rejected = fixture.feedAac(conflictingHeader)
+                assertEquals(
+                    PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM,
+                    fixture.unavailable.single().reason,
+                )
+                assertEquals(1, rejected.releases)
+                assertTrue(held.all { it.releases == 1 })
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun routedAacReconcilesTriggerAtFullStartupQueue() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val conflicts =
+            listOf(
+                "fff84c00036004799fa0988080040000206400019000000c800070",
+                "fff84c000280043910206400019000000c800070",
+                "fff84c0003c00476f1a098808004220020640001900002264000190000e0",
+                "fff84c0002e004fe7f20640001900002264000190000e0",
+            ).map(::aacBytes)
+        for (count in listOf(95, 96)) {
+            for (conflict in conflicts) {
+                withAacStartup(asc) { fixture, generation ->
+                    fixture.feedAac(dual)
+                    fixture.applyAacPcmFormat(48_000)
+                    verifyAacRouteRestart(fixture, generation)
+                    val held = fixture.holdAacAfterProbeFailures(count, unknown, signaled = true)
+                    val rejected = fixture.feedAac(conflict)
+                    assertEquals(1, rejected.releases)
+                    val valid = fixture.feedAac(dual)
+                    assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+                    fixture.assertStartupAacSubmissions(held + valid)
+                    assertTrue(fixture.unavailable.isEmpty())
+                    fixture.pipeline.stop()
+                    assertTrue((held + valid + rejected).all { it.releases == 1 })
+                }
+            }
+        }
+    }
+
+    private fun Fixture.holdAacAfterProbeFailures(
+        count: Int,
+        frame: ByteArray,
+        signaled: Boolean,
+    ): List<NativeMediaEvent> {
+        val failure =
+            if (signaled) {
+                AacProbeBoundary.failNextSignaledConfiguration
+            } else {
+                AacProbeBoundary.failNextInferredConfiguration
+            }
+        val events =
+            List(count) {
+                failure.set(true)
+                try {
+                    feedAac(frame).also { assertFalse(failure.get()) }
+                } finally {
+                    failure.set(false)
+                }
+            }
+        assertTrue(events.all { it.releases == 0 })
+        assertNull(configuredAacAsc())
+        return events
+    }
+
+    private fun Fixture.assertStartupAacSubmissions(accepted: List<NativeMediaEvent>) {
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+        val native = Shadow.extract<NativeCodec>(codec)
+        val submitted = mutableListOf<MediaCodec.LinearBlock?>()
+        native.onInputQueue = { submitted.add(native.lastInputBlock) }
+        accepted.indices.forEach { postCodecCallback(codec, 1, it, null) }
+        drainCodecCallbacks()
+        assertEquals(accepted.map { it.block }, submitted)
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun routeRestartInfersAacLayoutAfterInheritedAscMismatch() {
+        registerAacDecoder()
+        val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        val noPce3 = aacBytes("fff84c000280043910206400019000000c800070")
+        val asc3 = aacBytes("118004c40400200000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(pce4)
+            fixture.applyAacPcmFormat(48_000)
+            verifyAacRouteRestart(fixture, start.generation)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(generation > start.generation)
+
+            val first = fixture.feedAac(noPce3)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertContentEquals(asc3, ReflectionHelpers.getField<ByteArray?>(decoder, "configuredAacAsc"))
+            fixture.feedAac(noPce3)
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(nativeCodec.inputQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertTrue(first.block === nativeCodec.lastInputBlock)
+            assertEquals(0, first.releases)
+            fixture.applyAacPcmFormat(48_000)
+            verifyAacOutputWithoutRepeatedPce(fixture, codec, generation, pce4, noPce3)
+        }
+        verifyAacFirstFrameAfterPcmRestart(pce4, noPce3)
+        verifyAacFirstFrameAfterPmtWithdrawal(pce4, noPce3)
+        verifyAacFirstFrameAfterIsolatedPidSwitch(noPce3)
+    }
+
+    private fun verifyAacFirstFrameAfterPcmRestart(
+        pce: ByteArray,
+        evidence: ByteArray,
+    ) {
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(pce)
+            fixture.applyAacPcmFormat(48_000)
+            fixture.applyAacPcmFormat(44_100)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            fixture.verifyFirstAacFrameReplacesStartupAsc(evidence)
+        }
+    }
+
+    private fun verifyAacFirstFrameAfterPmtWithdrawal(
+        pce: ByteArray,
+        evidence: ByteArray,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val audio = requireNotNull(selection.audio)
+            val asc = "118004c40400211000"
+            val initial = selection.copy(audio = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = asc)))
+            val channel =
+                ReflectionHelpers
+                    .getField<TunerController.ResolvedChannel>(
+                        fixture.pipeline,
+                        "activeChannel",
+                    ).copy(serviceType = 2)
+            assertTrue(fixture.pipeline.start(fixture.tuner, channel, initial).startedAudio)
+            fixture.feedAac(pce)
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            assertTrue(fixture.pipeline.start(fixture.tuner, channel, selection).startedAudio)
+            fixture.verifyFirstAacFrameReplacesStartupAsc(evidence)
+        }
+    }
+
+    private fun verifyAacFirstFrameAfterIsolatedPidSwitch(evidence: ByteArray) {
+        val dualMono = aacBytes("fff84c00038004ca94a0990004000200000000000010000020004ab8")
+        withAacStartup { fixture, generation ->
+            fixture.feedAac(dualMono)
+            fixture.applyAacPcmFormat(48_000)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val next = selection.copy(audio = requireNotNull(selection.audio).copy(elementaryPid = TsPid(0x111)))
+            val switched = fixture.pipeline.switchAudio(fixture.tuner, next)
+            assertTrue(switched.switchedAudio, switched.diagnostics.toString())
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+            fixture.verifyFirstAacFrameReplacesStartupAsc(evidence)
+        }
+    }
+
+    private fun Fixture.verifyFirstAacFrameReplacesStartupAsc(evidence: ByteArray) {
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        assertNotNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"))
+        assertNull(configuredAacAsc())
+        val expected = assertNotNull(NativeAribSiParser.probeAacConfiguration(evidence, null, inferMissingPceLayout = true))
+        feedAac(evidence)
+        assertContentEquals(expected.audioSpecificConfig, configuredAacAsc())
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun switchedAudioCanReuseAscVerifiedOnTheNewInput() {
+        registerAacDecoder()
+        val pce = aacBytes("fff84c00038004ca94a0990004000200000000000010000020004ab8")
+        val noPce = aacBytes("fff84c0002800459350000000010000020004ab8")
+        val asc = aacBytes("118004c80020001000")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(pce)
+            fixture.applyAacPcmFormat(48_000)
+            val previousFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val previousCallback = ReflectionHelpers.getField<FilterCallback>(previousFilter, "mCallback")
+            val next = selection.copy(audio = requireNotNull(selection.audio).copy(elementaryPid = TsPid(0x111)))
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            val nextFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            assertTrue(nextFilter !== previousFilter)
+            assertEquals(1, Shadow.extract<NativeFilter>(previousFilter).closes)
+            val late = mappedMediaEvent()
+            previousCallback.onFilterEvent(previousFilter, arrayOf(late))
+            fixture.drain()
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(late).releases)
+            fixture.feedAac(undecidableProtectedAac(noPce, asc))
+            fixture.assertNoAacRestartCandidate()
+            assertEquals(true, NativeAribSiParser.matchesInheritedAacConfiguration(noPce, asc))
+            val matching = fixture.feedAac(noPce)
+            assertEquals(0, matching.releases)
+            assertContentEquals(asc, fixture.configuredAacAsc())
+            val currentDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(currentDecoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            val matchingQueued = CountDownLatch(1)
+            native.onInputQueue = {
+                if (native.lastInputBlock === matching.block) matchingQueued.countDown()
+            }
+            repeat(2) { postCodecCallback(codec, 1, it, null) }
+            assertTrue(matchingQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            val active = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            assertEquals(next.audio, active.audio)
+            val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+            verifyAacRouteRestart(fixture, generation)
+            val routed = fixture.pipeline.currentPlaybackGenerationForTest()
+            assertTrue(routed > generation)
+            fixture.verifyRestartedAac(asc, pce, noPce, routed)
+        }
+    }
+
+    private fun Fixture.assertNoAacRestartCandidate() {
+        assertNull(
+            executor.callControl(5_000L) {
+                val currentDecoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+                ReflectionHelpers.callInstanceMethod<MediaFormat?>(
+                    currentDecoder,
+                    "aacFormatForRestart",
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                )
+            },
+        )
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun switchedAudioReconfiguresWhenInheritedAscDoesNotMatch() {
+        registerAacDecoder()
+        val pce4 = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0")
+        for (resendPce in listOf(false, true)) {
+            verifySwitchedAudioReconfigures(
+                initial = pce4,
+                withoutPce = aacBytes("fff84c000280043910206400019000000c800070"),
+                nextPce = if (resendPce) aacBytes("fff84c00036004799fa0988080040000206400019000000c800070") else null,
+                expectedAsc = aacBytes("118004c40400200000"),
+            )
+            verifySwitchedAudioReconfigures(
+                initial = aacBytes("fff84c8002000433b42064000190000e"),
+                withoutPce = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0"),
+                nextPce = pce4.takeIf { resendPce },
+                expectedAsc = aacBytes("118004c40400211000"),
+            )
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun switchedAudioKeepsConfirmedMismatchWhenAscInferenceFails() {
+        registerAacDecoder()
+        verifySwitchedAudioReconfigures(
+            initial = aacBytes("fff84c0003c00476f1a098808004220020640001900002264000190000e0"),
+            withoutPce = aacBytes("fff84c000280043910206400019000000c800070"),
+            expectedAsc = aacBytes("118004c40400200000"),
+            failAscInference = true,
+        )
+    }
+
+    private fun verifySwitchedAudioReconfigures(
+        initial: ByteArray,
+        withoutPce: ByteArray,
+        expectedAsc: ByteArray,
+        nextPce: ByteArray? = null,
+        failAscInference: Boolean = false,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(initial)
+            fixture.applyAacPcmFormat(48_000)
+            val oldDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val oldCodec = ReflectionHelpers.getField<MediaCodec>(oldDecoder, "codec")
+            val nativeCodec = Shadow.extract<NativeCodec>(oldCodec)
+            val next = selection.copy(audio = requireNotNull(selection.audio).copy(elementaryPid = TsPid(0x111)))
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
+            assertNull(NativeAribSiParser.probeAacConfiguration(withoutPce, null))
+            val configuredAsc = ReflectionHelpers.getField<ByteArray>(oldDecoder, "configuredAacAsc")
+            assertEquals(false, NativeAribSiParser.matchesInheritedAacConfiguration(withoutPce, configuredAsc))
+
+            val undecidable = fixture.feedAac(undecidableProtectedAac(initial, configuredAsc))
+            if (!NativeAribSiParser.adtsPresentation(initial).fixedAdtsConfiguration) {
+                fixture.assertNoAacRestartCandidate()
+            }
+            repeat(2) { postCodecCallback(oldCodec, 1, it, null) }
+            fixture.drainCodecCallbacks()
+            val currentDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codecBeforeMismatch = ReflectionHelpers.getField<MediaCodec?>(currentDecoder, "codec")
+            val incompatibleCodec =
+                codecBeforeMismatch?.takeIf {
+                    configuredAsc.contentEquals(ReflectionHelpers.getField<ByteArray?>(currentDecoder, "configuredAacAsc"))
+                }
+            val staleInputs =
+                listOfNotNull(nativeCodec, incompatibleCodec?.let { Shadow.extract<NativeCodec>(it) })
+                    .associateWith { it.lastInputBlock }
+            AacProbeBoundary.failNextInferredConfiguration.set(failAscInference)
+            val mismatched = fixture.feedAac(withoutPce)
+            assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+            if (incompatibleCodec != null) {
+                assertEquals(1, mismatched.releases)
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(mismatched.block)).recycles)
+            }
+            if (failAscInference) {
+                assertTrue(
+                    ShadowLog.getLogsForTag(LogTags.TIS).any {
+                        it.msg.startsWith("PLAYBACK_AAC_PRESENTATION_FAILED ") && it.msg.endsWith("reason=JNI_INPUT")
+                    },
+                )
+            }
+            val followUp = nextPce ?: withoutPce
+            val resumed = fixture.verifyRecoveredSwitchedAudio(expectedAsc, followUp, mismatched, incompatibleCodec == null)
+            for ((staleCodec, lastInput) in staleInputs) {
+                assertSame(lastInput, staleCodec.lastInputBlock)
+            }
+            fixture.pipeline.stop()
+            for (event in listOf(undecidable, mismatched, resumed)) {
+                assertEquals(1, event.releases)
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(event.block)).recycles)
+            }
+        }
+    }
+
+    private fun Fixture.drainCodecCallbacks() {
+        val delivered = CountDownLatch(1)
+        ReflectionHelpers.getField<Handler>(pipeline, "codecCallbackHandler").post { delivered.countDown() }
+        assertTrue(delivered.await(5, TimeUnit.SECONDS))
+        drain()
+    }
+
+    private fun Fixture.verifyRecoveredSwitchedAudio(
+        expectedAsc: ByteArray,
+        frame: ByteArray,
+        first: NativeMediaEvent,
+        expectFirstInput: Boolean,
+    ): NativeMediaEvent {
+        val firstBlock = assertNotNull(first.block)
+        val sample = feedAac(frame)
+        val generation = pipeline.currentPlaybackGenerationForTest()
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        assertContentEquals(expectedAsc, ReflectionHelpers.getField<ByteArray?>(decoder, "configuredAacAsc"))
+        val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+        val configuredCodec = Shadow.extract<NativeCodec>(codec)
+        val resumedBlock = assertNotNull(sample.block)
+        val expectedBlocks = listOfNotNull(firstBlock.takeIf { expectFirstInput }, resumedBlock)
+        val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
+        configuredCodec.onInputQueue = { queuedBlocks.add(configuredCodec.lastInputBlock) }
+        repeat(3) { postCodecCallback(codec, 1, it, null) }
+        drainCodecCallbacks()
+        assertEquals(expectedBlocks, queuedBlocks.filter { it === firstBlock || it === resumedBlock })
+        applyAacPcmFormat(48_000)
+        val track = ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack")
+        assertTrue(Shadow.extract<DualMonoAudioTrack>(track).modes.isEmpty())
+        verifyAacDecodedOutput(this, codec, generation, frame.size)
+        return sample
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    @Test
+    fun latestEitModeIsUsedByPlaybackRestart() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val ascHex = "118004c80000001000"
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val selection =
+                initial.copy(
+                    video = null,
+                    audio = requireNotNull(initial.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = ascHex)),
+                    audioDualMono = true,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
+                )
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            fixture.feedAac(dual)
+            fixture.applyAacPcmFormat(48_000)
+            val firstTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val modes = Shadow.extract<DualMonoAudioTrack>(firstTrack).modes
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
+            val pid = requireNotNull(selection.audio).elementaryPid
+            fixture.verifySubWithUndecidedAac(selection, dual, aacBytes(ascHex))
+            assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") })
+            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio)) { false }
+            assertEquals(pid, state?.pid)
+            assertEquals(false, state?.selectable)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, Shadow.extract<DualMonoAudioTrack>(firstTrack).modes.last())
+            assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            verifyAacRouteRestart(fixture, start.generation)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > start.generation)
+            fixture.feedAac(dual)
+            fixture.applyAacPcmFormat(48_000)
+            val newTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertTrue(newTrack !== firstTrack)
+            assertTrue(Shadow.extract<DualMonoAudioTrack>(newTrack).modes.isEmpty())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun startupPmtContradictionWithholdsSubUntilMatchingInput() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val different = aacBytes("fff84c000280043910206400019000000c800070")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = asc))
+            val selection =
+                initial.copy(
+                    video = null,
+                    audio = audio,
+                    audioDualMono = true,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
+                )
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            assertTrue(fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection).startedAudio)
+            AacProbeBoundary.failNextInferredConfiguration.set(true)
+            val good = fixture.feedAac(dual)
+            assertFalse(AacProbeBoundary.failNextInferredConfiguration.get())
+            assertNull(fixture.configuredAacAsc())
+            assertEquals(1, fixture.feedAac(different).releases)
+            assertEquals(0, good.releases)
+            fixture.applyAacPcmFormat(48_000)
+            val streams = listOf(audio)
+            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }?.selectable)
+            fixture.feedAac(undecidableProtectedAac(dual, aacBytes(asc)))
+            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }?.selectable)
+            fixture.feedAac(dual)
+            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }
+            assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, state?.applied)
+        }
+    }
+
+    private fun Fixture.verifySubWithUndecidedAac(
+        selection: TunerController.AvStreamSelection,
+        dualFrame: ByteArray,
+        asc: ByteArray,
+    ) {
+        val track = ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack")
+        val modes = Shadow.extract<DualMonoAudioTrack>(track).modes
+        val streams = listOfNotNull(selection.audio)
+
+        fun output() = pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }
+
+        AacProbeBoundary.failNext.set(true)
+        feedAac(dualFrame)
+        assertFalse(AacProbeBoundary.failNext.get())
+        feedAac(undecidableProtectedAac(dualFrame, asc))
+        assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
+        assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
+
+        val mismatch = aacBytes("fff84c8002000433b42064000190000e")
+        for (failObservation in listOf(false, true)) {
+            AacProbeBoundary.failNext.set(failObservation)
+            assertEquals(1, feedAac(mismatch).releases)
+            assertFalse(AacProbeBoundary.failNext.get())
+            assertEquals(false, output()?.selectable)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, modes.last())
+            feedAac(dualFrame)
+            assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, output()?.applied)
+        }
+    }
+
+    private fun aacBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun undecidableProtectedAac(
+        frame: ByteArray,
+        asc: ByteArray,
+    ): ByteArray {
+        val undecidable = frame.copyOf().apply { fill(0, fromIndex = 9) }
+        val observed = NativeAribSiParser.adtsPresentation(undecidable)
+        assertEquals(AacProbeStatusDto.Ready, observed.status)
+        assertEquals(NativeAribSiParser.adtsPresentation(frame).configuration, observed.configuration)
+        assertNull(observed.dualMono)
+        assertFalse(observed.hasProgramConfig)
+        assertNull(NativeAribSiParser.matchesInheritedAacConfiguration(undecidable, asc))
+        return undecidable
+    }
+
+    private fun Fixture.feedAac(
+        frame: ByteArray,
+        offset: Int = 0,
+    ): NativeMediaEvent = feedAacFrames(listOf(frame), offset).single()
+
+    private fun Fixture.feedAacFrames(
+        frames: List<ByteArray>,
+        offset: Int,
+    ): List<NativeMediaEvent> {
+        val events =
+            frames.map { frame ->
+                val event = mediaEvent(frame.size.toLong(), offset = offset.toLong())
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = if (offset == 0) frame else ByteArray(offset) + frame
+                Shadow.extract<NativeMediaEvent>(event).block = block
+                event
+            }
+        deliver(ReflectionHelpers.getField(pipeline, "audioFilter"), events.toTypedArray())
+        drain()
+        return events.map { Shadow.extract<NativeMediaEvent>(it) }
+    }
+
+    private fun Fixture.applyAacPcmFormat(
+        rate: Int,
+        acceptDualMono: Boolean? = null,
+        channels: Int = 2,
+        channelMask: Int? = AudioFormat.CHANNEL_OUT_STEREO,
+    ) {
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, rate, channels)
+        if (channelMask != null) format.setInteger(MediaFormat.KEY_CHANNEL_MASK, channelMask)
+        executor.callControl(5_000L) {
+            val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            Shadow.extract<NativeCodec>(codec).registeredName = "c2.android.aac.decoder"
+            if (acceptDualMono != null) DualMonoAudioTrack.acceptOnNextRouteRead.set(acceptDualMono)
+            try {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    decoder,
+                    "onOutputFormatChanged",
+                    ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, format),
+                )
+            } finally {
+                if (acceptDualMono != null) DualMonoAudioTrack.acceptOnNextRouteRead.remove()
+            }
+        }
+    }
+
+    private fun Fixture.verifyRestartedAac(
+        asc: ByteArray,
+        pce: ByteArray,
+        frame: ByteArray,
+        generation: Long,
+    ) {
+        feedAac(frame)
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        assertContentEquals(asc, ReflectionHelpers.getField<ByteArray?>(decoder, "configuredAacAsc"))
+        val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+        postCodecCallback(codec, 1, 0, null)
+        assertTrue(Shadow.extract<NativeCodec>(codec).inputQueued.await(5, TimeUnit.SECONDS))
+        drain()
+        verifyAacOutputWithoutRepeatedPce(this, codec, generation, pce, frame)
+    }
+
+    private fun newStereoTrack(): AudioTrack =
+        AudioTrack
+            .Builder()
+            .setAudioFormat(
+                AudioFormat
+                    .Builder()
+                    .setSampleRate(48_000)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build(),
+            ).setBufferSizeInBytes(4_096)
+            .build()
+
+    private fun verifyAacRouteRestart(
+        fixture: Fixture,
+        generation: Long,
+    ) {
+        val track =
+            ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack")
+                ?: newStereoTrack().also { created ->
+                    fixture.executor.callControl(5_000L) {
+                        ReflectionHelpers.setField(fixture.pipeline, "audioTrack", created)
+                        fixture.invoke("observeAudioRouting", created, generation)
+                    }
+                }
+        val listener =
+            ReflectionHelpers.getField<AudioRouting.OnRoutingChangedListener>(fixture.pipeline, "audioRoutingListener")
+        for (id in 1..2) {
+            Shadow.extract<DualMonoAudioTrack>(track).route = routeDevice(id)
+            listener.onRoutingChanged(track)
+            fixture.drain()
+        }
+    }
+
+    private fun verifyAacFrameWithoutPce(frame: ByteArray) {
+        val fact = NativeAribSiParser.adtsPresentation(frame)
+        assertEquals(AacProbeStatusDto.Ready, fact.status)
+        assertEquals(false, fact.dualMono)
+        assertFalse(fact.hasProgramConfig)
+        assertNull(NativeAribSiParser.probeAacConfiguration(frame, null))
+    }
+
+    private fun verifyAacOutputWithoutRepeatedPce(
+        fixture: Fixture,
+        codec: MediaCodec,
+        generation: Long,
+        trigger: ByteArray,
+        followUp: ByteArray,
+    ) {
+        if (trigger === followUp) return
+        verifyAacDecodedOutput(fixture, codec, generation, followUp.size)
+    }
+
+    private fun verifyAacDecodedOutput(
+        fixture: Fixture,
+        codec: MediaCodec,
+        generation: Long,
+        inputSize: Int,
+        pcmFrameSize: Int = 4,
+    ) {
+        val nativeCodec = Shadow.extract<NativeCodec>(codec)
+        assertEquals(inputSize, nativeCodec.lastInputSize)
+        val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+        val pcmSize = pcmFrameSize * 4
+        Shadow.extract<NativeLinearBlock>(block).data = ByteArray(pcmSize)
+        nativeCodec.outputBlock = block
+        postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, pcmSize, 0L, 0) })
+        val outputDelivered = CountDownLatch(1)
+        ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler").post { outputDelivered.countDown() }
+        assertTrue(outputDelivered.await(5, TimeUnit.SECONDS))
+        fixture.drain()
+        val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+        val deadline = ReflectionHelpers.getField<DecoderStartupDeadline>(decoder, "startupDeadline")
+        assertTrue(deadline.firstOutputSeen)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        fixture.drain()
+        assertTrue(fixture.unavailable.isEmpty())
+        assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+    }
+
+    @Test
+    fun aacObservationDistinguishesPendingInvalidAndJniFailure() {
+        val dual = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+        assertEquals(AacProbeStatusDto.Pending, NativeAribSiParser.adtsPresentation(dual.copyOf(12)).status)
+        val tooLarge = NativeAribSiParser.adtsPresentation(ByteArray(8192))
+        assertEquals(AacProbeStatusDto.Invalid, tooLarge.status)
+        assertNull(tooLarge.configuration)
+        assertEquals(AacProbeStatusDto.Invalid, NativeAribSiParser.adtsPresentation(ByteArray(8)).status)
+        val native = NativeAribSiParser::class.java.getDeclaredMethod("probeDualMono", ByteArray::class.java)
+        native.isAccessible = true
+        val failure =
+            assertFailsWith<InvocationTargetException> { native.invoke(null, null) }.cause as NativeSiException
+        assertEquals(NativeSiFailureReason.JNI_INPUT, failure.reason)
+
+        Fixture().use { fixture ->
+            fixture.decoder(audio = true, aac = true)
+            val codec = fixture.attachCodec(audio = true, dualAac = true)
+            val filter = fixture.avFilter(true)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            for ((index, bytes) in listOf(dual, dual).withIndex()) {
+                val event = mediaEvent(bytes.size.toLong())
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = bytes
+                Shadow.extract<NativeMediaEvent>(event).block = block
+                val nativeCodec = Shadow.extract<NativeCodec>(codec)
+                val queued = CountDownLatch(1)
+                nativeCodec.onInputQueue = { queued.countDown() }
+                postCodecCallback(codec, 1, index, null)
+                AacProbeBoundary.failNext.set(index == 1)
+                deliver(filter, event)
+                assertTrue(queued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                assertTrue(nativeCodec.lastInputBlock === block)
+                if (index == 0) {
+                    assertEquals(true, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+                }
+            }
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+            assertTrue(fixture.unavailable.isEmpty())
+            assertTrue(ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter") === filter)
+        }
+    }
+
+    // 同じSessionの公開・選択・失敗時保持を順に検査し、通知履歴を別fixtureへ分断しない。
+    @Suppress("CyclomaticComplexMethod", "LongMethod")
     @Test
     fun advertisedDualMonoSelectionCommitsOnlyAfterAudioTrackAccepts() {
         Fixture().use { fixture ->
-            fixture.decoder(audio = true)
+            fixture.decoder(audio = true, aac = true)
+            val dualFrame = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+            val stereoFrame = byteArrayOf(-1, -8, 76, -128, 2, 0, 4, 51, -76, 32, 100, 0, 1, -112, 0, 14)
+            assertEquals(
+                true,
+                NativeAribSiParser
+                    .adtsPresentation(dualFrame)
+                    .dualMono,
+            )
+            assertEquals(
+                false,
+                NativeAribSiParser
+                    .adtsPresentation(stereoFrame)
+                    .dualMono,
+            )
+            assertEquals(
+                AacProbeStatusDto.Pending,
+                NativeAribSiParser.adtsPresentation(dualFrame.copyOf(12)).status,
+            )
+            val malformed = dualFrame.copyOf().also { it[it.lastIndex] = 0 }
+            val withPce =
+                byteArrayOf(-1, -7, 76, 0, 2, -33, -4, -96, -103, 0, 0, 0, 2, 0) +
+                    dualFrame.copyOfRange(9, dualFrame.size)
+            verifyAacConfigurationAcrossJni(dualFrame, stereoFrame, malformed, withPce)
             val selection =
                 fixture.audioSelection().let { original ->
                     original.copy(audio = original.audio!!.copy(componentTag = 0x10))
@@ -1856,7 +4412,11 @@ class PlaybackFilterAdmissionTest {
                         }
 
                         "onTrackSelected" -> {
-                            if (args!![0] == TvTrackInfo.TYPE_AUDIO) selected += args[1] as String?
+                            if (args!![0] == TvTrackInfo.TYPE_AUDIO) {
+                                val id = args[1] as String?
+                                if (id != null) assertTrue(published.last().any { track -> track.id == id })
+                                selected += id
+                            }
                         }
                     }
                     null
@@ -1865,46 +4425,21 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
             val started = ReflectionHelpers.getField<PlaybackStartState.Started>(session, "playbackState")
             val physical = TunerSelectionPolicy.trackIdForAudio(selection.audio!!)
-            for (state in listOf(PlaybackStartState.Idle, PlaybackStartState.Stopped, PlaybackStartState.Failed(started.signature, 7L))) {
-                ReflectionHelpers.setField(session, "playbackState", state)
-                ReflectionHelpers.callInstanceMethod<Unit>(
-                    session,
-                    "updateTracks",
-                    ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
-                )
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                assertEquals(
-                    listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
-                    published
-                        .last()
-                        .filter {
-                            it.type ==
-                                TvTrackInfo.TYPE_AUDIO
-                        }.map { it.id },
-                )
-                assertFalse(fixture.selectAudio(session, "audio:999:16:sub"))
-                assertTrue(fixture.selectAudio(session, "$physical:sub"))
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                assertEquals("$physical:sub", selected.last())
-                assertEquals(physical, ReflectionHelpers.getField<String>(session, "preferredAudioTrackId"))
-                assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, ReflectionHelpers.getField<Any>(session, "dualMonoPresentation"))
-            }
-            val beforeStart = selected.size
-            for (state in listOf(
-                PlaybackStartState.Starting(started.signature),
-                PlaybackStartState.WaitingFirstOutput(started.signature, 7L),
-            )) {
-                ReflectionHelpers.setField(session, "playbackState", state)
-                assertFalse(fixture.selectAudio(session, "$physical:main"))
-                Shadows.shadowOf(Looper.getMainLooper()).idle()
-                assertEquals(beforeStart, selected.size)
-                assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, ReflectionHelpers.getField<Any>(session, "dualMonoPresentation"))
-            }
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Idle)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "updateTracks",
+                ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertFalse(fixture.selectAudio(session, "$physical:sub"))
+            assertTrue(selected.isEmpty())
             ReflectionHelpers.setField(session, "playbackState", started)
             ReflectionHelpers.setField(fixture.pipeline, "activeSelection", selection)
-            fixture.avFilter(true)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-            ReflectionHelpers.setField(decoder, "isDualMonoStream", true)
+            var filter = fixture.avFilter(true)
+            val nativeCodec = Shadow.extract<NativeCodec>(fixture.attachCodec(audio = true, dualAac = true))
             val track =
                 AudioTrack
                     .Builder()
@@ -1920,6 +4455,147 @@ class PlaybackFilterAdmissionTest {
                     .build()
             ReflectionHelpers.setField(fixture.pipeline, "audioTrack", track)
             val nativeTrack = Shadow.extract<DualMonoAudioTrack>(track)
+            val output = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, 48_000, 2)
+            output.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+
+            fun outputChanged() {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    decoder,
+                    "onOutputFormatChanged",
+                    ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, output),
+                )
+            }
+
+            fun refresh(trackService: com.maleicacid.tvinput.aribsi.AribService = service) {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateTracks",
+                    ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, trackService),
+                )
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+            }
+
+            fun feed(
+                bytes: ByteArray,
+                source: Filter = filter,
+            ): MediaEvent {
+                val sampleEvent = mediaEvent(bytes.size.toLong(), offset = 2)
+                val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                Shadow.extract<NativeLinearBlock>(block).data = byteArrayOf(0, 0) + bytes + byteArrayOf(0)
+                Shadow.extract<NativeMediaEvent>(sampleEvent).block = block
+                deliver(source, sampleEvent)
+                fixture.drain()
+                return sampleEvent
+            }
+            feed(dualFrame)
+            refresh()
+            nativeTrack.accept = false
+            outputChanged()
+            val update = {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateTracks",
+                    ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
+                )
+            }
+            update()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertFalse(fixture.selectAudio(session, "$physical:sub"))
+            nativeTrack.accept = true
+            val noticesBeforeSubtitle = selected.size
+            // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
+            assertFalse(
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("onSelectTrackOnSessionExecutor", Int::class.javaPrimitiveType, String::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(session, TvTrackInfo.TYPE_SUBTITLE, "missing-subtitle") as Boolean,
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals(noticesBeforeSubtitle + 1, selected.size)
+            assertEquals("$physical:main", selected.last())
+            // 公開済みの旧物理IDは、回復後の一覧に残らない。
+            assertFalse(fixture.selectAudio(session, physical))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals("$physical:main", selected.last())
+            // 別入口の回帰は、再びLL未適用・物理ID公開の状態から開始する。
+            val ordinaryEvent =
+                event.copy(
+                    descriptors =
+                        event.descriptors.copy(
+                            components =
+                                event.descriptors.components.copy(
+                                    audio =
+                                        event.descriptors.components.audio
+                                            .map { it.copy(dualMono = false) },
+                                ),
+                        ),
+                )
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(ordinaryEvent))),
+            )
+            refresh()
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            nativeTrack.accept = false
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(event))),
+            )
+            refresh()
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertEquals(physical, selected.last())
+            nativeTrack.accept = true
+            nativeTrack.rejectMode = AudioTrack.DUAL_MONO_MODE_RR
+            val noticesBeforePrivateCommand = selected.size
+            session.onAppPrivateCommand(
+                MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
+                android.os.Bundle().apply {
+                    putString(MaleicacidLiveSession.EXTRA_DUAL_MONO_PRESENTATION, MaleicacidLiveSession.DUAL_MONO_SUB)
+                },
+            )
+            val privateCommandDrained = CountDownLatch(1)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").executeData {
+                privateCommandDrained.countDown()
+            }
+            assertTrue(privateCommandDrained.await(5, TimeUnit.SECONDS))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(
+                listOf(AudioTrack.DUAL_MONO_MODE_LL, AudioTrack.DUAL_MONO_MODE_RR),
+                nativeTrack.modes.takeLast(2),
+            )
+            assertEquals(
+                listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+            assertEquals(noticesBeforePrivateCommand + 1, selected.size)
+            assertEquals("$physical:main", selected.last())
+            nativeTrack.rejectMode = null
+            outputChanged()
+            session.onAppPrivateCommand(
+                MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
+                android.os.Bundle().apply {
+                    putString(MaleicacidLiveSession.EXTRA_DUAL_MONO_PRESENTATION, MaleicacidLiveSession.DUAL_MONO_SUB)
+                },
+            )
+            val commandDrained = CountDownLatch(1)
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").executeData {
+                commandDrained.countDown()
+            }
+            assertTrue(commandDrained.await(5, TimeUnit.SECONDS))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("$physical:sub", selected.last())
             for ((suffix, mode) in listOf(
                 "sub" to AudioTrack.DUAL_MONO_MODE_RR,
                 "main_sub" to AudioTrack.DUAL_MONO_MODE_LR,
@@ -1936,6 +4612,57 @@ class PlaybackFilterAdmissionTest {
                 PlaybackPipeline.DualMonoPresentation.SUB,
                 ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").dualMonoPresentation,
             )
+            val selectionBeforeRejection =
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val noticesBeforeRejection = selected.size
+            nativeTrack.accept = false
+            assertFalse(
+                fixture.pipeline
+                    .switchAudio(
+                        fixture.tuner,
+                        selectionBeforeRejection.copy(dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN),
+                        requirePresentation = true,
+                    ).switchedAudio,
+            )
+            assertEquals(
+                selectionBeforeRejection,
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection"),
+            )
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.SUB,
+                ReflectionHelpers.getField<Any>(decoder, "dualMonoPresentation"),
+            )
+            assertEquals(noticesBeforeRejection, selected.size)
+            nativeTrack.accept = true
+            // 同じPIDの物理ESを明示選択した意図は、EITの主副が再び有効になっても維持する。
+            val unchangedGeneration = fixture.pipeline.currentPlaybackGenerationForTest()
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(ordinaryEvent))),
+            )
+            refresh()
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            assertTrue(fixture.selectAudio(session, physical))
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.MAIN,
+                ReflectionHelpers.getField<Any>(decoder, "dualMonoPresentation"),
+            )
+            assertEquals(
+                PlaybackPipeline.DualMonoPresentation.MAIN,
+                ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection").dualMonoPresentation,
+            )
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(event))),
+            )
+            refresh()
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, nativeTrack.modes.last())
+            assertEquals("$physical:main", selected.last())
+            assertEquals(unchangedGeneration, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
             val otherAudio = selection.audio!!.copy(elementaryPid = TsPid(0x111), componentTag = 0x11)
             val otherService = service.copy(streams = service.streams + otherAudio)
             val otherEvent =
@@ -1960,12 +4687,13 @@ class PlaybackFilterAdmissionTest {
             val active = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
             ReflectionHelpers.setField(fixture.pipeline, "activeSelection", active.copy(audioDualMono = true))
             val beforePidSwitch = selected.size
-            // 異なるmodeの別PIDは再構成が必要。Surface不在時に旧MAINを根拠として成功させない。
+            // 未選局の別PIDには出力確認前の論理選択肢を公開しない。
             assertFalse(fixture.selectAudio(session, "${TunerSelectionPolicy.trackIdForAudio(otherAudio)}:main"))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(beforePidSwitch, selected.size)
             assertEquals(AudioTrack.DUAL_MONO_MODE_RR, nativeTrack.modes.last())
-            // EIT消失時は物理trackだけを通知し、実modeと既存の選択意図を維持する。
+            // EIT消失かつ現行AACの根拠も失効したら物理trackへ戻す。
+            ReflectionHelpers.callInstanceMethod<Unit>(decoder, "invalidateAudioInput")
             ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
             ReflectionHelpers.callInstanceMethod<Unit>(
                 session,
@@ -1975,7 +4703,7 @@ class PlaybackFilterAdmissionTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(physical, selected.last())
             assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, ReflectionHelpers.getField<Any>(session, "dualMonoPresentation"))
-            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, nativeTrack.modes.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
             ReflectionHelpers.setField(
                 session,
                 "latestLiveSnapshot",
@@ -1987,6 +4715,8 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
             )
             Shadows.shadowOf(Looper.getMainLooper()).idle()
+            feed(dualFrame)
+            refresh()
             assertEquals("$physical:sub", selected.last())
             assertTrue(fixture.selectAudio(session, "$physical:main"))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -2002,14 +4732,711 @@ class PlaybackFilterAdmissionTest {
             val lostFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
             lostFilter.close()
             ReflectionHelpers.setField(fixture.pipeline, "audioFilter", null)
-            val modeCalls = nativeTrack.modes.size
             assertNull(fixture.pipeline.setDualMonoPresentation(PlaybackPipeline.DualMonoPresentation.SUB, physical))
-            assertTrue(fixture.selectAudio(session, "$physical:main"))
+            // 現入力の根拠を失った論理選択は受理せず、公開中の物理trackから再取得する。
+            assertFalse(fixture.selectAudio(session, "$physical:main"))
+            assertTrue(fixture.selectAudio(session, physical))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
-            assertEquals("$physical:main", selected.last())
+            assertEquals(physical, selected.last())
             assertTrue(ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter") !== lostFilter)
-            assertEquals(modeCalls, nativeTrack.modes.size)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
             assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            filter = ReflectionHelpers.getField(fixture.pipeline, "audioFilter")
+
+            // EIT優先中にもAACの最新構成を保持し、EIT消失後に古い主副へ戻さない。
+            feed(stereoFrame)
+            refresh()
+            assertEquals(physical, selected.last())
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
+            refresh()
+            assertEquals(physical, selected.last())
+            feed(dualFrame)
+            refresh()
+            assertNull(published.last().single { it.id == "$physical:sub" }.language)
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("$physical:sub", selected.last())
+            feed(dualFrame.copyOf(12))
+            refresh()
+            assertEquals("$physical:sub", selected.last())
+            AacProbeBoundary.failNext.set(true)
+            feed(dualFrame)
+            refresh()
+            assertNull(ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            feed(dualFrame)
+            refresh()
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
+            nativeCodec.registeredName = "c2.test.aac.decoder"
+            outputChanged()
+            refresh()
+            assertEquals(true, ReflectionHelpers.getField<AacFramePresentationDto?>(decoder, "receivedAacFrame")?.dualMono)
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertFalse(fixture.selectAudio(session, "$physical:sub"))
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            nativeCodec.registeredName = "c2.android.aac.decoder"
+            outputChanged()
+            refresh()
+            assertEquals("$physical:sub", selected.last())
+            output.removeKey(MediaFormat.KEY_CHANNEL_MASK)
+            outputChanged()
+            refresh()
+            assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertEquals(physical, selected.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            output.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+            outputChanged()
+            refresh()
+            assertEquals("$physical:sub", selected.last())
+            feed(stereoFrame)
+            refresh()
+            assertEquals(physical, selected.last())
+            feed(dualFrame)
+            refresh()
+            assertNull(published.last().single { it.id == "$physical:sub" }.language)
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
+            val second = selection.copy(audio = otherAudio, audioDualMono = true)
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, second).switchedAudio)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            val secondFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            feed(dualFrame, secondFilter)
+            refresh()
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, nativeTrack.modes.last())
+            assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audioDualMono = null)).switchedAudio)
+            refresh()
+            assertEquals(physical, selected.last())
+            val currentFilter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            feed(dualFrame, filter)
+            refresh()
+            assertEquals(physical, selected.last())
+            feed(dualFrame, currentFilter)
+            refresh()
+            assertTrue(fixture.selectAudio(session, "$physical:sub"))
+            nativeTrack.accept = false
+            feed(stereoFrame, currentFilter)
+            refresh()
+            assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.AUDIO_UNAVAILABLE, fixture.failures.last().first)
+            assertNull(selected.last())
+            assertTrue(track === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioTrack"))
+            assertTrue(decoder === ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder"))
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            nativeTrack.accept = true
+            refresh()
+            assertEquals(physical, selected.last())
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(services = listOf(otherService), programs = snapshot.programs.copy(events = listOf(otherEvent))),
+            )
+            output.removeKey(MediaFormat.KEY_CHANNEL_MASK)
+            outputChanged()
+            nativeTrack.accept = false
+            val otherPhysical = TunerSelectionPolicy.trackIdForAudio(otherAudio)
+            assertTrue(fixture.selectAudio(session, otherPhysical))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(otherPhysical, selected.last())
+            assertEquals(otherPhysical, ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId"))
+            val otherFilter = requireNotNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+
+            nativeTrack.accept = true
+            output.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+            outputChanged()
+            feed(dualFrame, otherFilter)
+            refresh(otherService)
+            assertEquals("$otherPhysical:main", selected.last())
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+
+            ReflectionHelpers.setField(fixture.pipeline, "activeTuner", fixture.tuner)
+            val restarts = mutableListOf<PlaybackPipeline.PlaybackGenerationRestart>()
+            fixture.pipeline.setOnPlaybackGenerationRestartedCallback { restarts += it }
+            val changed = dualFrame.copyOf().also { it[9] = 4 }
+            val changedFact =
+                NativeAribSiParser
+                    .adtsPresentation(changed)
+            assertEquals(true, changedFact.dualMono)
+            val discarded = feed(changed, otherFilter)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(discarded).releases)
+            val restart = restarts.single()
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > 7L)
+            assertEquals(1, Shadow.extract<NativeFilter>(otherFilter).closes)
+            // Surfaceがないため新世代の出力は得られない。次のSI更新なしで旧論理IDを解除する。
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "handlePlaybackGenerationRestart",
+                ReflectionHelpers.ClassParameter.from(PlaybackPipeline.PlaybackGenerationRestart::class.java, restart),
+            )
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertNull(selected.last())
+            assertEquals(
+                listOf(physical, otherPhysical),
+                published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
+            )
+        }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    fun routingRestartReappliesSubBeforePublishingTheNewStereoSelection() = checkRoutingRestart(2)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    fun routingRestartPublishesPhysicalAudioWhenTheNewOutputIsMono() = checkRoutingRestart(1)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    fun routingRestartPublishesPhysicalAudioWhenSubReapplicationIsRejected() = checkRoutingRestart(2, acceptDualMono = false)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    fun multichannelAacPublishesOnlyPhysicalTrack() {
+        registerAacDecoder()
+        verifyAacStartupWithPhysicalTrack(
+            withoutPce = aacBytes("fff84c000280043910206400019000000c800070"),
+            asc = aacBytes("118004c40400200000"),
+            channels = 3,
+            channelMask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER,
+        )
+        verifyAacStartupWithPhysicalTrack(
+            withoutPce = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0"),
+            asc = aacBytes("118004c40400211000"),
+            channels = 4,
+            channelMask = AudioFormat.CHANNEL_OUT_QUAD,
+        )
+        verifyEitChannelConfigurationRefresh(withExplicitMask = true)
+        verifyEitChannelConfigurationRefresh(withExplicitMask = false)
+        verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask = false)
+        verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask = true)
+    }
+
+    private fun verifyEitChannelConfigurationRefresh(withExplicitMask: Boolean) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val updated = selection.copy(audioChannelConfiguration = "2/1")
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio)
+            val frame = aacBytes("fff84c000280043910206400019000000c800070")
+            fixture.feedAac(frame)
+            val mask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER
+            val reportedMask = mask.takeIf { withExplicitMask }
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val state = PlaybackStartState.Started(PlaybackStartRequest(selection, false, false), start.generation)
+            assertFalse(PlaybackStartTransitions.shouldAttempt(state, updated, false, false))
+            assertEquals(withExplicitMask, fixture.pipeline.refreshAudioConfig(updated))
+            val result = fixture.pipeline.switchAudio(fixture.tuner, updated)
+            assertTrue(result.switchedAudio)
+            if (withExplicitMask) {
+                assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            } else {
+                assertTrue(result.generation > start.generation)
+                fixture.feedAac(frame)
+                fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = null)
+                val replacement = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+                assertTrue(track !== replacement)
+                assertEquals(mask, replacement.format.channelMask)
+            }
+        }
+    }
+
+    private fun verifyEitChannelConfigurationDuringRouteRestart(withExplicitMask: Boolean) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(componentTag = 0x10)
+            val selection = initial.copy(video = null, audio = audio)
+            val session = fixture.audioSession(selection, selection, serviceType = 2)
+            val service = installAudioLayoutEvent(session, audio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            val request = PlaybackStartRequest(selection, false, false)
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, started.generation))
+            val frame = aacBytes("fff84c000280043910206400019000000c800070")
+            val mask = AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_BACK_CENTER
+            val reportedMask = mask.takeIf { withExplicitMask }
+            fixture.feedAac(frame)
+            fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            var pending: PlaybackPipeline.PlaybackGenerationRestart? = null
+            fixture.pipeline.setOnPlaybackGenerationRestartedCallback { pending = it }
+            verifyAacRouteRestart(fixture, started.generation)
+            val restart = assertNotNull(pending)
+            assertEquals(started.generation, restart.originGeneration)
+            assertTrue(restart.result.generation > started.generation)
+
+            fixture.feedAac(frame)
+            if (withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = reportedMask)
+            val trackBeforeEit = ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack")
+            assertEquals(true, invokeMaybeStartPlayback(session, service))
+            assertEquals("2/1", request.selection.audioChannelConfiguration)
+            val restartHandler =
+                MaleicacidLiveSession::class.java
+                    .getDeclaredMethod("handlePlaybackGenerationRestart", PlaybackPipeline.PlaybackGenerationRestart::class.java)
+                    .apply { isAccessible = true }
+            restartHandler.invoke(session, restart)
+            assertEquals(true, invokeMaybeStartPlayback(session, service))
+            if (!withExplicitMask) fixture.applyAacPcmFormat(48_000, channels = 3, channelMask = null)
+            val output = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(mask, output.format.channelMask)
+            if (withExplicitMask) assertTrue(output === trackBeforeEit)
+            assertEquals(restart.result.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun invokeMaybeStartPlayback(
+        session: MaleicacidLiveSession,
+        service: AribService,
+    ): Boolean =
+        MaleicacidLiveSession::class.java
+            .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
+            .apply { isAccessible = true }
+            .invoke(session, service) as Boolean
+
+    private fun installAudioLayoutEvent(
+        session: MaleicacidLiveSession,
+        audio: AribElementaryStream,
+    ): AribService {
+        val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        val service = snapshot.services.single().copy(streams = listOf(audio), freeCaMode = false)
+        val key = service.serviceKey
+        val facts =
+            ServiceSemanticFacts(
+                serviceKey = key,
+                serviceType = service.serviceType,
+                pmtPidResolved = true,
+                pmtParsed = true,
+                pcrPidResolved = true,
+                elementaryStreams = service.streams,
+                requiresCas = false,
+                caDescriptorsResolved = true,
+                freeCaMode = false,
+                smd = SmdSemanticFacts(true, true, 0x0300, 0, 3, BroadcastSystem.ISDB_T, 0, "", SmdSemanticState.SUPPORTED_BROADCAST, null),
+                missingComponents = emptyList(),
+                semanticDiagnostics = emptyList(),
+                casFactsCanonicalJson = testCasFacts(),
+            )
+        val component = AribComponentEntry(audio.elementaryPid, componentTag = audio.componentTag, channelConfiguration = "2/1")
+        val event =
+            AribEvent(
+                serviceKey = key,
+                stableIdentity = null,
+                eventId = 1,
+                startTimeMillis = System.currentTimeMillis() - 1_000L,
+                durationMillis = 60_000L,
+                title = "試験番組",
+                description = "",
+                descriptors = AribEventDescriptors(components = AribComponents(audio = listOf(component))),
+            )
+        val serviceFacts = mapOf(key to facts)
+        val programs = snapshot.programs.copy(events = listOf(event), semanticFactsByServiceKey = serviceFacts)
+        ReflectionHelpers.setField(
+            session,
+            "latestLiveSnapshot",
+            snapshot.copy(services = listOf(service), programs = programs, semanticFactsByServiceKey = serviceFacts),
+        )
+        return service
+    }
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun frontPairJniFailureKeepsPhysicalAudioAndPlayback() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val asc = requireNotNull(NativeAribSiParser.probeAacConfiguration(dual, null, inferMissingPceLayout = true)).audioSpecificConfig
+        val frontPair = assertNotNull(NativeAribSiParser.adtsPresentation(dual).frontPair)
+        assertEquals(AacFrontPairDto(frequencyIndex = 3, firstSceTag = 0, secondSceTag = 1), frontPair)
+        assertEquals(frontPair, NativeAribSiParser.frontPairForDecoder(asc))
+        assertEquals(
+            frontPair.copy(firstSceTag = 1, secondSceTag = 0),
+            NativeAribSiParser.frontPairForDecoder(aacBytes("118004c80000020000")),
+        )
+        assertEquals(
+            frontPair.copy(frequencyIndex = 4),
+            NativeAribSiParser.frontPairForDecoder(aacBytes("120005080000001000")),
+        )
+        verifyAacStartupWithPhysicalTrack(
+            withoutPce = dual,
+            asc = asc,
+            failFrontPair = true,
+        )
+        verifyRaisedPceKeepsPhysicalAudio(dual)
+    }
+
+    private fun verifyRaisedPceKeepsPhysicalAudio(dual: ByteArray) {
+        val raisedAsc = "118004c80000001003ac40f4"
+        assertNull(NativeAribSiParser.frontPairForDecoder(aacBytes(raisedAsc)))
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial = fixture.audioSelection()
+            val audio = requireNotNull(initial.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = raisedAsc))
+            val selection = initial.copy(video = null, audio = audio, audioDualMono = true)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val started = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(started.startedAudio)
+            val session = fixture.audioSession(selection, selection, serviceType = 2, generation = started.generation)
+            fixture.feedAac(dual)
+            assertContentEquals(aacBytes(raisedAsc), fixture.configuredAacAsc())
+            fixture.applyAacPcmFormat(48_000, acceptDualMono = true)
+            val physical = TunerSelectionPolicy.trackIdForAudio(audio)
+            refreshAudioTracks(session)
+            val published = ReflectionHelpers.getField<Set<TvTrackInfo>>(session, "publishedTracks")
+            assertEquals(listOf(physical), published.filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
+            assertFalse(fixture.selectAudio(session, "$physical:sub"))
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertTrue(Shadow.extract<DualMonoAudioTrack>(track).modes.isEmpty())
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    private fun verifyAacStartupWithPhysicalTrack(
+        withoutPce: ByteArray,
+        asc: ByteArray,
+        failFrontPair: Boolean = false,
+        channels: Int = 2,
+        channelMask: Int = AudioFormat.CHANNEL_OUT_STEREO,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val session = fixture.audioSession(selection, selection, connectNotifications = true, serviceType = 2)
+            val physical = TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio))
+            val sub = "$physical:sub"
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio, start.diagnostics.toString())
+            val state = ReflectionHelpers.getField<PlaybackStartState.Started>(session, "playbackState")
+            ReflectionHelpers.setField(session, "playbackState", state.copy(pipelineGeneration = start.generation))
+            val notifications = observeRouteAudioNotifications(session, fixture.pipeline, sub)
+
+            AacProbeBoundary.failNextConfiguredFrontPair.set(failFrontPair)
+            val first = fixture.feedAac(withoutPce)
+            assertFalse(AacProbeBoundary.failNextConfiguredFrontPair.get())
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertContentEquals(asc, ReflectionHelpers.getField<ByteArray?>(decoder, "configuredAacAsc"))
+            val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            val nativeCodec = Shadow.extract<NativeCodec>(codec)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(nativeCodec.inputQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertTrue(first.block === nativeCodec.lastInputBlock)
+
+            fixture.applyAacPcmFormat(48_000, channels = channels, channelMask = channelMask)
+            val sync = ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync")
+            val queuedAudioSizes = Shadow.extract<PlaybackStartupCleanupTest.NativeMediaSync>(sync).queuedAudioSizes
+            val queuedBefore = queuedAudioSizes.size
+            val pcmFrameSize = channels * Short.SIZE_BYTES
+            verifyAacDecodedOutput(fixture, codec, start.generation, withoutPce.size, pcmFrameSize)
+            assertEquals(listOf(pcmFrameSize * 4), queuedAudioSizes.drop(queuedBefore))
+            drainRouteAudioNotifications(session)
+            assertFalse(fixture.selectAudio(session, sub))
+            assertTrue(fixture.selectAudio(session, physical))
+            drainRouteAudioNotifications(session)
+            assertEquals(listOf("一覧:$physical"), notifications.filter { it.startsWith("一覧:") }.distinct())
+            assertEquals("選択:$physical", notifications.last())
+            assertTrue(notifications.filter { it.startsWith("選択:") }.all { it == "選択:null" || it == "選択:$physical" })
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            assertEquals(channels, track.channelCount)
+            assertEquals(channelMask, track.format.channelMask)
+            assertTrue(Shadow.extract<DualMonoAudioTrack>(track).modes.isEmpty())
+            if (failFrontPair) {
+                fixture.feedAac(withoutPce)
+                drainRouteAudioNotifications(session)
+                assertTrue(fixture.selectAudio(session, sub))
+                drainRouteAudioNotifications(session)
+                assertEquals("選択:$sub", notifications.last())
+                assertEquals(AudioTrack.DUAL_MONO_MODE_RR, Shadow.extract<DualMonoAudioTrack>(track).modes.last())
+                assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            }
+            fixture.pipeline.stop()
+            assertEquals(1, first.releases)
+            assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(first.block)).recycles)
+        }
+    }
+
+    // 登録済みlistenerから本番の再生成とSessionの通知を通し、Android入出力の境界だけを模擬する。
+    @Suppress("LongMethod")
+    private fun checkRoutingRestart(
+        channels: Int,
+        acceptDualMono: Boolean = true,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val activeChannel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val channel = activeChannel.copy(serviceType = 2)
+            val session = fixture.audioSession(selection, selection, connectNotifications = true)
+            val physical = TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio))
+            val sub = "$physical:sub"
+            val started = fixture.pipeline.start(fixture.tuner, channel, selection)
+            assertTrue(started.startedAudio, started.diagnostics.toString())
+            val state = ReflectionHelpers.getField<PlaybackStartState.Started>(session, "playbackState")
+            ReflectionHelpers.setField(session, "playbackState", state.copy(pipelineGeneration = started.generation))
+            val callbacks = observeRouteAudioNotifications(session, fixture.pipeline, sub)
+            val previous = fixture.deliverRoutePcmFormat(2)
+            drainRouteAudioNotifications(session)
+            assertTrue(fixture.selectAudio(session, sub))
+            drainRouteAudioNotifications(session)
+            assertEquals("選択:$sub", callbacks.last())
+            val listener =
+                ReflectionHelpers.getField<AudioRouting.OnRoutingChangedListener>(fixture.pipeline, "audioRoutingListener")
+            val nativeTrack = Shadow.extract<DualMonoAudioTrack>(previous)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, nativeTrack.modes.last())
+
+            nativeTrack.route = routeDevice(1)
+            listener.onRoutingChanged(previous)
+            fixture.drain()
+            assertEquals(started.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+
+            callbacks.clear()
+            nativeTrack.route = routeDevice(2)
+            listener.onRoutingChanged(previous)
+            fixture.drain()
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > started.generation)
+            drainRouteAudioNotifications(session)
+            assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+            assertTrue("選択:null" in callbacks, callbacks.toString())
+            assertFalse("選択:$sub" in callbacks, callbacks.toString())
+            val outputBoundary = callbacks.size
+            callbacks += "新出力"
+            val replacement = fixture.deliverRoutePcmFormat(channels, acceptDualMono)
+            assertTrue(previous !== replacement)
+            drainRouteAudioNotifications(session)
+
+            val publication = callbacks.indexOfLast { it.startsWith("一覧:") }
+            val selectionNotice = callbacks.indexOfLast { it.startsWith("選択:") }
+            assertTrue(publication >= 0 && selectionNotice > publication, callbacks.toString())
+            assertTrue(selectionNotice > outputBoundary, callbacks.toString())
+            val reappliesSub = channels == 2 && acceptDualMono
+            val expected = if (reappliesSub) sub else physical
+            assertEquals("選択:$expected", callbacks[selectionNotice])
+            val published = callbacks[publication].removePrefix("一覧:").split(",")
+            val replacementShadow = Shadow.extract<DualMonoAudioTrack>(replacement)
+            assertEquals(acceptDualMono, replacementShadow.accept)
+            val modes = replacementShadow.modes
+            if (reappliesSub) {
+                assertTrue(publication > outputBoundary, callbacks.toString())
+                assertTrue(sub in published)
+                assertEquals(AudioTrack.DUAL_MONO_MODE_RR, modes.last())
+            } else {
+                assertEquals(listOf(physical), published)
+                assertEquals(channels == 2, AudioTrack.DUAL_MONO_MODE_RR in modes)
+                assertTrue("選択:$sub" !in callbacks)
+            }
+        }
+    }
+
+    private fun routeDevice(id: Int): AudioDeviceInfo =
+        Shadow.newInstanceOf(AudioDeviceInfo::class.java).also { Shadow.extract<RouteDevice>(it).id = id }
+
+    private fun drainRouteAudioNotifications(session: MaleicacidLiveSession) {
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val drained = CountDownLatch(1)
+        owner.executeData { drained.countDown() }
+        assertTrue(drained.await(5, TimeUnit.SECONDS))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun observeRouteAudioNotifications(
+        session: MaleicacidLiveSession,
+        pipeline: PlaybackPipeline,
+        sub: String,
+    ): MutableList<String> {
+        val events = mutableListOf<String>()
+        val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
+        val callback =
+            java.lang.reflect.Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { _, method, args ->
+                when (method.name) {
+                    "onTracksChanged" -> {
+                        val ids =
+                            (args!![0] as List<*>)
+                                .filterIsInstance<TvTrackInfo>()
+                                .filter { it.type == TvTrackInfo.TYPE_AUDIO }
+                                .map { it.id }
+                        if (sub in ids && "新出力" in events) {
+                            val track = ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack")
+                            val nativeTrack = Shadow.extract<DualMonoAudioTrack>(track)
+                            assertTrue(nativeTrack.accept)
+                            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, nativeTrack.modes.last())
+                        }
+                        events += "一覧:${ids.joinToString(",")}"
+                    }
+
+                    "onTrackSelected" -> {
+                        if (args!![0] == TvTrackInfo.TYPE_AUDIO) events += "選択:${args[1]}"
+                    }
+                }
+                null
+            }
+        ReflectionHelpers.setField(session, "mSessionCallback", callback)
+        ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+        return events
+    }
+
+    private fun Fixture.deliverRoutePcmFormat(
+        channels: Int,
+        acceptDualMono: Boolean = true,
+    ): AudioTrack {
+        attachCodec(audio = true, dualAac = true)
+        val frame = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+        val event = mediaEvent(frame.size.toLong())
+        val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+        Shadow.extract<NativeLinearBlock>(block).data = frame
+        Shadow.extract<NativeMediaEvent>(event).block = block
+        deliver(ReflectionHelpers.getField(pipeline, "audioFilter"), event)
+        drain()
+        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, 48_000, channels)
+        val mask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        format.setInteger(MediaFormat.KEY_CHANNEL_MASK, mask)
+        return executor.callControl(5_000L) {
+            val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+            DualMonoAudioTrack.acceptOnNextRouteRead.set(acceptDualMono)
+            try {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    decoder,
+                    "onOutputFormatChanged",
+                    ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, format),
+                )
+                ReflectionHelpers.getField(pipeline, "audioTrack")
+            } finally {
+                DualMonoAudioTrack.acceptOnNextRouteRead.remove()
+            }
+        }
+    }
+
+    @Implements(AudioDeviceInfo::class)
+    class RouteDevice {
+        var id = 0
+
+        @Implementation(methodName = "getId")
+        fun routeId(): Int = id
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    fun tunerResourceLossWithdrawsSelectedDualMonoWithoutStoppingTwice() {
+        Fixture().use { fixture ->
+            fixture.decoder(audio = true, aac = true)
+            fixture.attachCodec(audio = true, dualAac = true)
+            val selection = fixture.audioSelection()
+            val session = fixture.audioSession(selection, selection)
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val physical = TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio))
+            val sub = "$physical:sub"
+            val filter = fixture.avFilter(true)
+            val frame = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
+            val sample = mediaEvent(frame.size.toLong())
+            val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+            Shadow.extract<NativeLinearBlock>(block).data = frame
+            Shadow.extract<NativeMediaEvent>(sample).block = block
+            deliver(filter, sample)
+            fixture.drain()
+
+            val format =
+                AudioFormat
+                    .Builder()
+                    .setSampleRate(48_000)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build()
+            val track =
+                AudioTrack
+                    .Builder()
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(4_096)
+                    .build()
+            ReflectionHelpers.setField(fixture.pipeline, "audioTrack", track)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val output = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, 48_000, 2)
+            output.setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                decoder,
+                "onOutputFormatChanged",
+                ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, output),
+            )
+
+            val notifications = mutableListOf<Pair<List<String>?, String?>>()
+            val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
+            val callback =
+                java.lang.reflect.Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { _, method, args ->
+                    when (method.name) {
+                        "onTracksChanged" -> {
+                            val audio = (args!![0] as List<*>).filterIsInstance<TvTrackInfo>().filter { it.type == TvTrackInfo.TYPE_AUDIO }
+                            notifications += audio.map { it.id } to null
+                        }
+
+                        "onTrackSelected" -> {
+                            if (args!![0] == TvTrackInfo.TYPE_AUDIO) notifications += null to (args[1] as String?)
+                        }
+                    }
+                    null
+                }
+            ReflectionHelpers.setField(session, "mSessionCallback", callback)
+            ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+            assertTrue(fixture.selectAudio(session, sub))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(null to sub, notifications.last())
+            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, Shadow.extract<DualMonoAudioTrack>(track).modes.last())
+            notifications.clear()
+
+            val sessionOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            ReflectionHelpers.setField(session, "currentGeneration", 7L)
+            sessionOwner.callControl(5_000L) {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "handleTunerResourceLost",
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 6L),
+                )
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(notifications.isEmpty())
+            assertTrue(track === ReflectionHelpers.getField<Any?>(fixture.pipeline, "audioTrack"))
+
+            val controllerOwner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
+            controllerOwner
+                .submitControl {
+                    ReflectionHelpers.setField(controller, "tuneGeneration", 7L)
+                    ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                    ReflectionHelpers.callInstanceMethod<Unit>(controller, "handleTunerResourceLostOnController")
+                }.get(5, TimeUnit.SECONDS)
+            val drained = CountDownLatch(1)
+            sessionOwner.executeData { drained.countDown() }
+            assertTrue(drained.await(5, TimeUnit.SECONDS))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(PlaybackStartState.Stopped, ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState"))
+            assertNull(ReflectionHelpers.getField<Any?>(fixture.pipeline, "audioTrack"))
+            assertEquals(8L, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            val expected = listOf<Pair<List<String>?, String?>>(listOf(physical) to null, null to null)
+            assertEquals(expected, notifications)
+        }
+    }
+
+    private fun verifyAacConfigurationAcrossJni(
+        dual: ByteArray,
+        stereo: ByteArray,
+        malformed: ByteArray,
+        withPce: ByteArray,
+    ) {
+        val parser = NativeAribSiParser
+        assertNull(parser.adtsPresentation(malformed).dualMono)
+        assertEquals(false, parser.adtsPresentation(stereo).dualMono)
+
+        val configuredStereo = requireNotNull(parser.probeAacConfiguration(stereo, null))
+        assertNull(parser.frontPairForDecoder(configuredStereo.audioSpecificConfig))
+        val signaledAsc = "118004c80000001000"
+        for ((frame, asc) in listOf(dual to null, withPce to null, dual to signaledAsc)) {
+            val fact = parser.adtsPresentation(frame)
+            val configured = requireNotNull(parser.probeAacConfiguration(frame, asc, inferMissingPceLayout = true))
+            assertEquals(true, fact.dualMono)
+            assertEquals(2, configured.channelCount)
+            assertEquals(requireNotNull(fact.frontPair), parser.frontPairForDecoder(configured.audioSpecificConfig))
         }
     }
 
@@ -2017,11 +5444,395 @@ class PlaybackFilterAdmissionTest {
     class DualMonoAudioTrack : org.robolectric.shadows.ShadowAudioTrack() {
         val modes = mutableListOf<Int>()
         var accept = true
+        var rejectMode: Int? = null
+        var route: AudioDeviceInfo? = null
+
+        companion object {
+            val acceptOnNextRouteRead = ThreadLocal<Boolean>()
+        }
+
+        @Implementation(methodName = "getRoutedDevice")
+        fun routedDevice(): AudioDeviceInfo? {
+            // 新Trackの経路listener登録時に、最初の主副適用より先に出力先の応答を設定する。
+            acceptOnNextRouteRead.get()?.let {
+                accept = it
+                acceptOnNextRouteRead.remove()
+            }
+            return route
+        }
 
         @Implementation
         fun setDualMonoMode(mode: Int): Boolean {
             modes += mode
-            return accept
+            return accept && mode != rejectMode
+        }
+    }
+
+    private fun Fixture.queueAacPcm(
+        frame: ByteArray,
+        generation: Long,
+        acceptDualMono: Boolean? = null,
+    ): Pair<MediaCodec, NativeMediaEvent> {
+        val sample = feedAac(frame)
+        val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+        postCodecCallback(codec, 1, 0, null)
+        assertTrue(Shadow.extract<NativeCodec>(codec).inputQueued.await(5, TimeUnit.SECONDS))
+        drain()
+        applyAacPcmFormat(48_000, acceptDualMono)
+        verifyAacDecodedOutput(this, codec, generation, frame.size)
+        return codec to sample
+    }
+
+    private fun refreshAudioTracks(session: MaleicacidLiveSession) {
+        val snapshot = ReflectionHelpers.getField<com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "updateTracks",
+            ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, snapshot.services.single()),
+        )
+        drainRouteAudioNotifications(session)
+    }
+
+    // 旧Codecへの投入から新AudioTrackの選択確定までを同じ試行で確認する。
+    @Suppress("LongMethod")
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun pidSwitchRetiresOldPcmBeforeChangingPresentation() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val initial =
+                fixture.audioSelection().copy(
+                    video = null,
+                    audioDualMono = true,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
+                )
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(start.startedAudio)
+            val (codec, first) = fixture.queueAacPcm(dual, start.generation)
+            val native = Shadow.extract<NativeCodec>(codec)
+            val oldCallback = ReflectionHelpers.getField<MediaCodec.Callback>(codec, "mCallback")
+            val sync = ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync")
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val oldModes = Shadow.extract<DualMonoAudioTrack>(track).modes
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), oldModes)
+            assertEquals(0, first.releases)
+            assertTrue(native.releasedIndexes.isEmpty())
+            val oldOutputs = ReflectionHelpers.getField<Map<Int, Any>>(fixture.pipeline, "outstandingAudioOutputs")
+            assertEquals(1, oldOutputs.size)
+
+            val nextPid = TsPid(0x111)
+            val initialStream = requireNotNull(initial.audio)
+            val nextStream = initialStream.copy(elementaryPid = nextPid)
+            val next = initial.copy(audio = nextStream, audioDualMono = false)
+            val target = TunerSelectionPolicy.trackIdForAudio(nextStream)
+            val sub = "${TunerSelectionPolicy.trackIdForAudio(initialStream)}:sub"
+            val session = fixture.audioSession(initial, next, connectNotifications = true, serviceType = 2, generation = start.generation)
+            val notices = observeRouteAudioNotifications(session, fixture.pipeline, sub)
+            refreshAudioTracks(session)
+            assertEquals("選択:$sub", notices.last())
+            notices.clear()
+
+            assertTrue(fixture.selectAudio(session, target))
+            drainRouteAudioNotifications(session)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > start.generation)
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), oldModes)
+            assertEquals(listOf(0), native.releasedIndexes)
+            assertEquals(1, native.decoderReleases)
+            assertEquals(1, first.releases)
+            assertTrue(oldOutputs.isEmpty())
+            assertEquals(listOf("release"), Shadow.extract<PlaybackStartupCleanupTest.NativeMediaSync>(sync).events)
+            assertEquals("選択:null", notices.last())
+            assertTrue("選択:$target" !in notices)
+            val publication = notices.indexOfLast { it.startsWith("一覧:") }
+            assertTrue(publication >= 0 && target in notices[publication], notices.toString())
+            oldCallback.onOutputBufferAvailable(codec, 1, MediaCodec.BufferInfo().apply { set(0, 16, 0L, 0) })
+            fixture.drain()
+            assertTrue(oldOutputs.isEmpty())
+            assertEquals(listOf(0), native.releasedIndexes)
+
+            fixture.feedAac(stereo)
+            fixture.applyAacPcmFormat(48_000)
+            drainRouteAudioNotifications(session)
+            assertEquals("選択:$target", notices.last())
+            assertTrue(notices.lastIndex > publication, notices.toString())
+            assertTrue(ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack") !== track)
+            assertEquals(listOf(0), native.releasedIndexes)
+        }
+        verifyDualMonoPidRoundTrip(dual, acceptSecondMode = true)
+        verifyDualMonoPidRoundTrip(dual, acceptSecondMode = false)
+    }
+
+    // 同じSessionで物理PIDの往復と論理選択の通知順を追い、出力が成立する前後を観測する。
+    @Suppress("LongMethod")
+    private fun verifyDualMonoPidRoundTrip(
+        dual: ByteArray,
+        acceptSecondMode: Boolean,
+    ) {
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val first = fixture.audioSelection().copy(video = null)
+            val firstAudio = requireNotNull(first.audio)
+            val secondAudio = firstAudio.copy(elementaryPid = TsPid(0x111))
+            val second = first.copy(audio = secondAudio)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), first)
+            assertTrue(start.startedAudio)
+            val session = fixture.audioSession(first, second, connectNotifications = true, serviceType = 2, generation = start.generation)
+            val a = TunerSelectionPolicy.trackIdForAudio(firstAudio)
+            val b = TunerSelectionPolicy.trackIdForAudio(secondAudio)
+            val notices = observeRouteAudioNotifications(session, fixture.pipeline, "$a:sub")
+
+            fun assertPublication(
+                ids: List<String>,
+                selected: String?,
+            ) {
+                drainRouteAudioNotifications(session)
+                val tracks = notices.indexOfLast { it.startsWith("一覧:") }
+                val selection = notices.indexOfFirst { it.startsWith("選択:") }
+                assertTrue(tracks >= 0 && selection > tracks, notices.toString())
+                assertEquals("一覧:${ids.joinToString(",")}", notices[tracks])
+                assertEquals(listOf("選択:$selected"), notices.filter { it.startsWith("選択:") })
+                notices.clear()
+            }
+
+            fun selectPhysical(id: String): Long {
+                val generation = fixture.pipeline.currentPlaybackGenerationForTest()
+                assertTrue(fixture.selectAudio(session, id))
+                assertPublication(listOf(a, b), null)
+                assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+                return fixture.pipeline.currentPlaybackGenerationForTest().also { assertTrue(it > generation) }
+            }
+
+            fun track(): DualMonoAudioTrack = Shadow.extract(ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+
+            val aTracks = listOf("$a:main", "$a:sub", "$a:main_sub", b)
+            fixture.queueAacPcm(dual, start.generation)
+            assertPublication(aTracks, "$a:main")
+            assertTrue(fixture.selectAudio(session, "$a:sub"))
+            drainRouteAudioNotifications(session)
+            assertEquals(listOf("選択:$a:sub"), notices)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, track().modes.last())
+            notices.clear()
+
+            val bGeneration = selectPhysical(b)
+            fixture.queueAacPcm(dual, bGeneration, acceptDualMono = acceptSecondMode)
+            if (acceptSecondMode) {
+                assertPublication(listOf(a, "$b:main", "$b:sub", "$b:main_sub"), "$b:main")
+                val bTrack = track()
+                assertEquals(AudioTrack.DUAL_MONO_MODE_LL, bTrack.modes.last())
+                assertTrue(fixture.selectAudio(session, "$b:sub"))
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b:sub"), notices)
+                assertEquals(AudioTrack.DUAL_MONO_MODE_RR, bTrack.modes.last())
+                notices.clear()
+            } else {
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b"), notices)
+                assertFalse(track().accept)
+                assertTrue(AudioTrack.DUAL_MONO_MODE_LL in track().modes)
+                assertFalse(fixture.selectAudio(session, "$b:sub"))
+                drainRouteAudioNotifications(session)
+                assertEquals(listOf("選択:$b"), notices)
+                return
+            }
+
+            val returnGeneration = selectPhysical(a)
+            fixture.queueAacPcm(dual, returnGeneration)
+            assertPublication(aTracks, "$a:main")
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, track().modes.last())
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun failedSameModePidSwitchRetiresPcmWithoutClearingOldTrackMode() {
+        for (stage in listOf("open", "configure", "start")) {
+            verifySameModePidSwitchRetiresPcm(stage)
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun sameModePidSwitchRetiresOldPcmBeforeCheckingNewLayout() {
+        // 構成0の要素配置不一致と固定ステレオヘッダの不一致を検査する。
+        verifySameModePidSwitchRetiresPcm(null)
+        verifySameModePidSwitchRetiresPcm(null, headerMatchesPmtAsc = false)
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun pidSwitchRetiresDualLayoutPcmBeforeLaterEitEnablesPresentation() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c0002800459350000000010000020004ab8")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selected = fixture.audioSelection()
+            val oldStream = requireNotNull(selected.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c80020001000"))
+            val initial =
+                selected.copy(
+                    audio = oldStream,
+                    video = null,
+                    audioDualMono = false,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN,
+                )
+            val nextPid = TsPid(0x111)
+            val next = initial.copy(audio = oldStream.copy(elementaryPid = nextPid))
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(start.startedAudio)
+            val (codec, sample) = fixture.queueAacPcm(dual, start.generation)
+            val native = Shadow.extract<NativeCodec>(codec)
+            val oldTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val oldModes = Shadow.extract<DualMonoAudioTrack>(oldTrack).modes
+            assertTrue(oldModes.isEmpty())
+            assertTrue(native.releasedIndexes.isEmpty())
+            assertEquals(1, ReflectionHelpers.getField<Map<Int, Any>>(fixture.pipeline, "outstandingAudioOutputs").size)
+
+            val result = fixture.pipeline.switchAudio(fixture.tuner, next)
+            assertTrue(result.switchedAudio)
+            assertTrue(result.generation > start.generation)
+            assertTrue(result.previousInputClosed)
+            assertEquals(listOf(0), native.releasedIndexes)
+            assertEquals(1, sample.releases)
+            assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+            assertTrue(oldModes.isEmpty())
+            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
+            assertTrue(oldModes.isEmpty())
+        }
+    }
+
+    // 同じRRの予定でも、旧Trackの出力寿命と新PIDで確定する選択を同じ試行で確認する。
+    @Suppress("LongMethod")
+    private fun verifySameModePidSwitchRetiresPcm(
+        failAt: String?,
+        headerMatchesPmtAsc: Boolean = true,
+    ) {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c0002800459350000000010000020004ab8")
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selected = fixture.audioSelection()
+            val initialStream = requireNotNull(selected.audio).copy(codecFacts = AribCodecFacts(audioConfigHex = "118004c80020001000"))
+            val initial =
+                selected.copy(
+                    audio = initialStream,
+                    video = null,
+                    audioDualMono = true,
+                    dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
+                )
+            val nextPid = TsPid(0x111)
+            val nextStream = initialStream.copy(elementaryPid = nextPid)
+            val next = initial.copy(audio = nextStream)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), initial)
+            assertTrue(start.startedAudio)
+            val (codec, sample) = fixture.queueAacPcm(dual, start.generation)
+            val native = Shadow.extract<NativeCodec>(codec)
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val oldModes = Shadow.extract<DualMonoAudioTrack>(track).modes
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), oldModes)
+            assertTrue(native.releasedIndexes.isEmpty())
+            assertEquals(0, sample.releases)
+            val oldOutputs = ReflectionHelpers.getField<Map<Int, Any>>(fixture.pipeline, "outstandingAudioOutputs")
+            assertEquals(1, oldOutputs.size)
+
+            val session = fixture.audioSession(initial, next, serviceType = 2, generation = start.generation)
+            val sub = "${TunerSelectionPolicy.trackIdForAudio(initialStream)}:sub"
+            val notices = observeRouteAudioNotifications(session, fixture.pipeline, sub)
+            refreshAudioTracks(session)
+            assertEquals("選択:$sub", notices.last())
+            notices.clear()
+
+            Shadow.extract<NativeTuner>(fixture.tuner).failNextOpenAt = failAt
+            val result = fixture.pipeline.switchAudio(fixture.tuner, next, requirePresentation = true)
+            assertEquals(failAt == null, result.switchedAudio)
+            assertTrue(result.previousInputClosed)
+            assertTrue(result.generation > start.generation)
+            assertEquals("MEDIASYNC_GENERATION_RECREATED_FOR_AUDIO_SWITCH", result.diagnostics.last())
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), oldModes)
+            assertEquals(listOf(0), native.releasedIndexes)
+            assertEquals(1, native.decoderReleases)
+            assertEquals(1, sample.releases)
+            assertTrue(oldOutputs.isEmpty())
+            assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+
+            refreshAudioTracks(session)
+            assertEquals("選択:null", notices.last())
+            val publication = notices.indexOfLast { it.startsWith("一覧:") }
+            assertTrue(publication >= 0 && notices.lastIndex > publication, notices.toString())
+            assertTrue(sub !in notices[publication], notices.toString())
+            assertEquals(listOf("選択:null"), notices.filter { it.startsWith("選択:") })
+
+            if (failAt == null) {
+                val mismatch =
+                    if (headerMatchesPmtAsc) {
+                        aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+                    } else {
+                        aacBytes("fff84c8002000433b42064000190000e")
+                    }
+                val observed = NativeAribSiParser.adtsPresentation(mismatch)
+                assertEquals(false, observed.dualMono)
+                fixture.feedAac(mismatch)
+                if (headerMatchesPmtAsc) {
+                    assertNotNull(observed.elementOrder)
+                    fixture.applyAacPcmFormat(48_000)
+                    val output =
+                        assertNotNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
+                    assertFalse(output.selectable)
+                    assertNull(output.applied)
+                    refreshAudioTracks(session)
+                    assertEquals("選択:${TunerSelectionPolicy.trackIdForAudio(nextStream)}", notices.last())
+                    assertTrue(notices.lastIndex > publication, notices.toString())
+                    val newTrack = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+                    assertTrue(newTrack !== track)
+                    assertTrue(Shadow.extract<DualMonoAudioTrack>(newTrack).modes.isEmpty())
+                    assertTrue(fixture.unavailable.isEmpty())
+                } else {
+                    assertEquals(PlaybackPipeline.PlaybackUnavailableReason.UNSUPPORTED_AUDIO_STREAM, fixture.unavailable.single().reason)
+                    assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+                    refreshAudioTracks(session)
+                    assertEquals(listOf("選択:null"), notices.filter { it.startsWith("選択:") })
+                }
+                assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), oldModes)
+                assertEquals(listOf(0), native.releasedIndexes)
+            } else {
+                val failure = fixture.unavailable.single()
+                assertEquals(result.generation, failure.generation)
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FILTER_NOT_STARTED, failure.reason)
+            }
+        }
+    }
+
+    @Test
+    fun rejectedModeClearStopsOnceDuringAudioPidSwitch() {
+        for (stage in listOf(null, "start")) {
+            Fixture().use { fixture ->
+                fixture.decoder(audio = true, stopOnFailure = true)
+                val oldFilter = fixture.avFilter(true)
+                val selection = fixture.audioSelection()
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val track = newStereoTrack()
+                ReflectionHelpers.setField(fixture.pipeline, "audioTrack", track)
+                ReflectionHelpers.setField(decoder, "appliedPresentation", PlaybackPipeline.DualMonoPresentation.SUB)
+                val nativeTrack = Shadow.extract<DualMonoAudioTrack>(track)
+                nativeTrack.accept = false
+
+                val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
+                Shadow.extract<NativeTuner>(fixture.tuner).failNextOpenAt = stage
+                val result = fixture.pipeline.switchAudio(fixture.tuner, next)
+
+                assertFalse(result.switchedAudio)
+                val diagnostic = if (stage == null) "AUDIO_PID_MODE_FAILED" else "AUDIO_PID_SWITCH_FAILED:"
+                assertTrue(result.diagnostics.single().startsWith(diagnostic))
+                assertTrue(result.previousInputClosed)
+                assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_OFF), nativeTrack.modes)
+                assertEquals(1, fixture.unavailable.size)
+                assertEquals(7L, fixture.unavailable.single().generation)
+                assertEquals(8L, fixture.pipeline.currentPlaybackGenerationForTest())
+                assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+                assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            }
         }
     }
 
@@ -2034,6 +5845,9 @@ class PlaybackFilterAdmissionTest {
                 val video = fixture.avFilter(false)
                 val oldAudio = fixture.avFilter(true)
                 val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                val track = newStereoTrack()
+                ReflectionHelpers.setField(fixture.pipeline, "audioTrack", track)
+                ReflectionHelpers.setField(decoder, "appliedPresentation", PlaybackPipeline.DualMonoPresentation.SUB)
                 val selection = fixture.audioSelection()
                 val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
                 val nativeTuner = Shadow.extract<NativeTuner>(fixture.tuner)
@@ -2046,8 +5860,13 @@ class PlaybackFilterAdmissionTest {
                 val session = fixture.audioSession(selection, next)
                 val oldTrack = TunerSelectionPolicy.trackIdForAudio(selection.audio!!)
                 val newTrack = TunerSelectionPolicy.trackIdForAudio(next.audio!!)
+                val notifications = observeRouteAudioNotifications(session, fixture.pipeline, "$oldTrack:sub")
+                ReflectionHelpers.setField(session, "notifiedAudioTrackId", "$oldTrack:sub")
                 assertFalse(fixture.selectAudio(session, newTrack), stage)
-                assertEquals(oldTrack, ReflectionHelpers.getField<String>(session, "preferredAudioTrackId"), stage)
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_OFF), Shadow.extract<DualMonoAudioTrack>(track).modes, stage)
+                assertTrue(notifications.contains("選択:null"), stage)
+                assertNull(ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId"), stage)
                 assertTrue(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") is PlaybackStartState.Started, stage)
                 assertEquals(null, ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"), stage)
                 assertEquals(selection, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"), stage)
@@ -2059,7 +5878,7 @@ class PlaybackFilterAdmissionTest {
                 assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads, stage)
                 assertEquals(1, Shadow.extract<NativeMediaEvent>(stale).releases, stage)
                 nativeOld.closeResult = Tuner.RESULT_SUCCESS
-                // Sessionが復元した旧選択も実Filter不在ならnoopにせず再取得する。
+                // 旧IDは失効済み。明示的に再選択したときだけ実Filterを再取得する。
                 assertTrue(fixture.selectAudio(session, oldTrack), stage)
                 assertTrue(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") is PlaybackStartState.Started, stage)
                 assertFalse(cleanup.hasPending, stage)
@@ -2079,7 +5898,8 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
-    fun audioRestartWithMissingSurfacePreservesVideoAndPlaybackGeneration() {
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun audioRestartInvalidatesTheOldInputOnlyAfterAcceptingTheRestart() {
         Fixture().use { fixture ->
             fixture.decoder(false)
             fixture.decoder(true)
@@ -2095,12 +5915,27 @@ class PlaybackFilterAdmissionTest {
             val next = selection.copy(audio = nextAudio)
             val result = fixture.pipeline.switchAudio(fixture.tuner, next)
             assertFalse(result.switchedAudio)
+            assertFalse(result.previousInputClosed)
             assertEquals(-1L, result.generation)
             assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
             assertEquals(selection, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
             assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
             assertEquals(0, Shadow.extract<NativeFilter>(audio).closes)
             assertTrue(fixture.unavailable.isEmpty())
+
+            val session = fixture.audioSession(selection, next)
+            fixture.codecTexture = SurfaceTexture(0)
+            fixture.codecSurface = Surface(fixture.codecTexture)
+            fixture.pipeline.setSurface(fixture.codecSurface)
+            fixture.drain()
+            val nativeTuner = Shadow.extract<NativeTuner>(fixture.tuner)
+            nativeTuner.rejectNextAudioStart = true
+            assertFalse(fixture.selectAudio(session, TunerSelectionPolicy.trackIdForAudio(nextAudio)))
+            assertFalse(nativeTuner.rejectNextAudioStart)
+            assertNull(ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId"))
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+            assertEquals(1, Shadow.extract<NativeFilter>(audio).closes)
+            assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > 7L)
         }
     }
 
@@ -2549,14 +6384,22 @@ class PlaybackFilterAdmissionTest {
             .map { it.msg }
             .filter { it.startsWith("VIDEO_AVAILABILITY_COMMITTED inputId=admission-test ") }
 
+    @Suppress("LongMethod")
     private fun Fixture.attachCodec(
         audio: Boolean = false,
         videoKind: PlaybackPipeline.VideoCodecKind = PlaybackPipeline.VideoCodecKind.AVC,
+        dualAac: Boolean = false,
     ): MediaCodec {
-        val codecName = if (audio) "maleicacid.test.mpeg.decoder" else "maleicacid.test.${videoKind.name.lowercase()}.decoder"
+        val codecName =
+            when {
+                dualAac -> "c2.android.aac.decoder"
+                audio -> "maleicacid.test.mpeg.decoder"
+                else -> "maleicacid.test.${videoKind.name.lowercase()}.decoder"
+            }
+        val audioMime = if (dualAac) MediaFormat.MIMETYPE_AUDIO_AAC else MediaFormat.MIMETYPE_AUDIO_MPEG
         val caps =
             if (audio) {
-                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_MPEG, 44_100, 2)
+                MediaFormat.createAudioFormat(audioMime, 44_100, 2)
             } else {
                 MediaFormat.createVideoFormat(videoKind.mime, 4096, 4096)
             }
@@ -2592,11 +6435,23 @@ class PlaybackFilterAdmissionTest {
                 .apply { isAccessible = true }
         val format =
             if (audio) {
-                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_MPEG, 44_100, 2)
+                MediaFormat.createAudioFormat(audioMime, 44_100, 2)
             } else {
                 MediaFormat.createVideoFormat(videoKind.mime, 32, 32)
             }
+        if (dualAac) {
+            val asc =
+                checkNotNull(
+                    NativeAribSiParser.probeAacConfiguration(
+                        byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56),
+                        null,
+                        inferMissingPceLayout = true,
+                    ),
+                )
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(asc.audioSpecificConfig))
+        }
         val codec = method.invoke(decoder, format) as MediaCodec
+        Shadow.extract<NativeCodec>(codec).registeredName = codecName
         ReflectionHelpers.setField(decoder, "codec", codec)
         return codec
     }
@@ -2628,8 +6483,10 @@ class PlaybackFilterAdmissionTest {
         )
     }
 
-    private inner class Fixture : AutoCloseable {
-        val pipeline = PlaybackPipeline("admission-test", null)
+    private inner class Fixture(
+        context: Context? = null,
+    ) : AutoCloseable {
+        val pipeline = PlaybackPipeline("admission-test", null, sessionContext = context)
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
         val failures = mutableListOf<Pair<PlaybackPipeline.PlaybackUnavailableReason, String>>()
@@ -2668,12 +6525,24 @@ class PlaybackFilterAdmissionTest {
         fun audioSession(
             selection: TunerController.AvStreamSelection,
             next: TunerController.AvStreamSelection,
+            connectNotifications: Boolean = false,
+            serviceType: Int = 1,
+            generation: Long = 7L,
         ): MaleicacidLiveSession {
             val context = RuntimeEnvironment.getApplication()
             val session = MaleicacidLiveSession(context, context, "admission-test", "audio-switch-fixture")
             audioSessions += session
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
-            ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline").close()
+            val originalPipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            if (connectNotifications) {
+                pipeline.setOnAudioPresentationChanged(
+                    ReflectionHelpers.getField(originalPipeline, "onAudioPresentationChanged"),
+                )
+                pipeline.setOnPlaybackGenerationRestartedCallback(
+                    ReflectionHelpers.getField(originalPipeline, "onPlaybackGenerationRestarted"),
+                )
+            }
+            originalPipeline.close()
             ReflectionHelpers.setField(controller, "currentTune", ReflectionHelpers.getField<Any>(pipeline, "activeChannel"))
             ReflectionHelpers.setField(controller, "tuner", tuner)
             ReflectionHelpers.setField(controller, "playbackPipeline", pipeline)
@@ -2702,7 +6571,7 @@ class PlaybackFilterAdmissionTest {
                 com.maleicacid.tvinput.aribsi.AribService(
                     selection.serviceKey,
                     "test",
-                    serviceType = 1,
+                    serviceType = serviceType,
                     pcrPid = selection.pcrPid,
                     streams = listOfNotNull(selection.video, selection.audio, next.audio),
                 )
@@ -2722,18 +6591,8 @@ class PlaybackFilterAdmissionTest {
                     emptyList(),
                 ),
             )
-            val signature =
-                AvPlaybackSignature(
-                    selection.serviceKey,
-                    selection.pcrPid,
-                    selection.video?.elementaryPid,
-                    selection.video?.streamType,
-                    selection.audio?.elementaryPid,
-                    selection.audio?.streamType,
-                    true,
-                    false,
-                )
-            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, generation))
             for (name in listOf("captionController", "superimposeController")) {
                 ReflectionHelpers.getField<AribCaptionController>(session, name).close()
             }
@@ -2844,6 +6703,7 @@ class PlaybackFilterAdmissionTest {
             audio: Boolean = false,
             videoKind: PlaybackPipeline.VideoCodecKind = PlaybackPipeline.VideoCodecKind.AVC,
             stopOnFailure: Boolean = !audio,
+            aac: Boolean = false,
         ) {
             val name = if (audio) "AudioDecoderPipeline" else "VideoDecoderPipeline"
             val type = Class.forName("com.maleicacid.tvinput.tis.PlaybackPipeline\$$name")
@@ -2865,7 +6725,7 @@ class PlaybackFilterAdmissionTest {
                         Class
                             .forName("com.maleicacid.tvinput.tis.PlaybackPipeline\$AudioCodecKind")
                             .enumConstants
-                            .single { it.toString() == "MPEG1" }
+                            .single { it.toString() == if (aac) "AAC_ADTS" else "MPEG1" }
                     constructor.newInstance(
                         pipeline,
                         kind,
@@ -2980,6 +6840,7 @@ class PlaybackFilterAdmissionTest {
     private fun mediaEvent(
         length: Long,
         pts90k: Long = 0L,
+        offset: Long = 0L,
     ): MediaEvent =
         MediaEvent::class.java.declaredConstructors
             .single { it.parameterCount == 15 }
@@ -2991,7 +6852,7 @@ class PlaybackFilterAdmissionTest {
                 false,
                 0L,
                 length,
-                0L,
+                offset,
                 null,
                 false,
                 0L,
@@ -3054,11 +6915,201 @@ class PlaybackFilterAdmissionTest {
         )
     }
 
+    @Implements(NativeAribSiParser.Companion::class, isInAndroidSdk = false)
+    class AacProbeBoundary {
+        @RealObject private lateinit var parser: NativeAribSiParser.Companion
+
+        @Implementation
+        fun nativeAacAscWithSubmittedMixdown(
+            configured: ByteArray,
+            submitted: ByteArray,
+        ): ByteArray? {
+            if (failNextMixdownSynthesis.getAndSet(false)) throw NativeSiException("JNI_INPUT", "AAC係数合成の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeAacAscWithSubmittedMixdown",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, configured),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, submitted),
+            )
+        }
+
+        @Implementation
+        fun nativeSameAacDecoderConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+            inBandPce: Boolean,
+        ): Boolean {
+            if (failNextMixdownComparison.getAndSet(false) || failMixdownComparisons.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) {
+                throw NativeSiException("JNI_INPUT", "AAC係数照合の障害注入")
+            }
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeSameAacDecoderConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, first),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, second),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inBandPce),
+            )
+        }
+
+        @Implementation
+        @Suppress("LongParameterList")
+        fun nativeProbeAacConfiguration(
+            adts: ByteArray,
+            asc: ByteArray?,
+            inferMissingPceLayout: Boolean,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+            observedElementOrder: Int,
+            verifiedProgramConfig: Boolean,
+            completeFrameOnly: Boolean,
+        ): AacConfigurationProbeDto {
+            val failure =
+                when {
+                    completeFrameOnly && failNextRecovery.getAndSet(false) -> "構成回復の障害注入"
+                    asc != null && failNextSignaledConfiguration.getAndSet(false) -> "明示ASC照合の障害注入"
+                    inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false) -> "新ASC合成の障害注入"
+                    else -> null
+                }
+            if (failure != null) throw NativeSiException("JNI_INPUT", failure)
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeProbeAacConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, adts),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inferMissingPceLayout),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, verifiedProgramConfig),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeFrameOnly),
+            )
+        }
+
+        @Implementation
+        fun probeDualMono(frame: ByteArray): AacFramePresentationDto? {
+            presentationProbes.incrementAndGet()
+            val recheck = failRecheck?.contentEquals(frame) == true && recheckCount.incrementAndGet() == 2
+            if (recheck) failRecheck = null
+            if (failNext.getAndSet(false) || recheck) return null
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "probeDualMono",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, frame),
+            )
+        }
+
+        @Implementation
+        @Suppress("LongParameterList")
+        fun nativeKeepsFixedAdts(
+            prefix: Long,
+            protectedPayloadStart: Int,
+            frameLength: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+        ): Boolean {
+            confirmedAdtsChecks.incrementAndGet()
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeKeepsFixedAdts",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, prefix),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, protectedPayloadStart),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, frameLength),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
+            )
+        }
+
+        @Implementation
+        fun nativeMatchesInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+            headerOnly: Boolean,
+        ): AacConfigurationMatchDto {
+            if (inheritedMatchTarget?.contentEquals(frame) == true) inheritedMatchTargetCalls.incrementAndGet()
+            if (failNextInheritedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "引継ぎASC照合の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeMatchesInheritedAacConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, frame),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, headerOnly),
+            )
+        }
+
+        @Implementation
+        fun nativeMatchesObservedAacConfiguration(
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+            elementOrder: Int,
+            asc: ByteArray,
+        ): AacConfigurationMatchDto {
+            observedMatches.incrementAndGet()
+            if (failNextObservedMatch.getAndSet(false)) throw NativeSiException("JNI_INPUT", "保留AAC照合の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeMatchesObservedAacConfiguration",
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, elementOrder),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+            )
+        }
+
+        @Implementation
+        fun configuredFrontPair(asc: ByteArray): AacFrontPairDto? {
+            if (failNextConfiguredFrontPair.getAndSet(false)) throw NativeSiException("JNI_INPUT", "前方SCE照合の障害注入")
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "configuredFrontPair",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+            )
+        }
+
+        companion object {
+            val failNextMixdownSynthesis = AtomicBoolean()
+            val failNextMixdownComparison = AtomicBoolean()
+            val failMixdownComparisons = AtomicInteger()
+            val failNext = AtomicBoolean()
+            val failNextRecovery = AtomicBoolean()
+
+            @Volatile var failRecheck: ByteArray? = null
+            val recheckCount = AtomicInteger()
+            val presentationProbes = AtomicInteger()
+            val observedMatches = AtomicInteger()
+            val confirmedAdtsChecks = AtomicInteger()
+            val failNextInferredConfiguration = AtomicBoolean()
+            val failNextSignaledConfiguration = AtomicBoolean()
+            val failNextInheritedMatch = AtomicBoolean()
+
+            @Volatile var inheritedMatchTarget: ByteArray? = null
+            val inheritedMatchTargetCalls = AtomicInteger()
+            val failNextObservedMatch = AtomicBoolean()
+            val failNextConfiguredFrontPair = AtomicBoolean()
+        }
+    }
+
     @Implements(Tuner::class)
     class NativeTuner {
         @RealObject private lateinit var actual: Tuner
 
         var failNextOpenAt: String? = null
+        var rejectNextAudioStart = false
 
         @Implementation(methodName = "__constructor__")
         @Suppress("UNUSED_PARAMETER")
@@ -3108,6 +7159,10 @@ class PlaybackFilterAdmissionTest {
             val native = Shadow.extract<NativeFilter>(filter)
             if (failure == "configure") native.configureResult = Tuner.RESULT_UNKNOWN_ERROR
             if (failure == "start") native.startResult = Tuner.RESULT_UNKNOWN_ERROR
+            if (rejectNextAudioStart && subtype == Filter.SUBTYPE_AUDIO) {
+                rejectNextAudioStart = false
+                native.startResult = Tuner.RESULT_UNKNOWN_ERROR
+            }
             return filter
         }
     }
@@ -3218,7 +7273,13 @@ class PlaybackFilterAdmissionTest {
     @Suppress("LongParameterList", "ProtectedMemberInFinalClass")
     @Implements(MediaCodec::class)
     class NativeCodec : ShadowMediaCodec() {
+        var registeredName = ""
+
+        @Implementation
+        fun getCanonicalName(): String = registeredName
+
         val inputQueued = CountDownLatch(1)
+        var lastInputOffset = 0
         var lastInputSize = 0
         var lastInputPtsUs = 0L
         var lastInputBlock: MediaCodec.LinearBlock? = null
@@ -3261,6 +7322,7 @@ class PlaybackFilterAdmissionTest {
         ) {
             assertEquals(1, bufferInfos.size)
             val info = bufferInfos.single() as MediaCodec.BufferInfo
+            lastInputOffset = info.offset
             lastInputSize = info.size
             lastInputPtsUs = info.presentationTimeUs
             lastInputBlock = block

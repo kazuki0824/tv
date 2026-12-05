@@ -236,6 +236,23 @@ m MaleicacidTvInput
 
 patchを適用した構成の実機ではprivate listenerのJava/JNI/native型接続と、`DESIGN_JA.md`がExact modeに要求する観測を確認する。TIS host CIはstock APIでの静的compileとrepository内契約を確認するものであり、このplatform patchのnative実行時確認を代替しない。未パッチ構成では公開Codec callbackを近似Compatibilityとして使用する。利用不能なprivate callbackだけを理由に正常視聴を停止させず、最終出力の厳密な継続監視は表明しない。未パッチ構成のruntime結果をExact modeの確認結果として扱わない。これらは任意patchを採用する製品の統合・検証gateなので`future_work/r53`へ重複配置しない。
 
+## 通常PCM Mixerの主副音声patch統合
+
+LineageOS 22.1の`frameworks/av`（適用対象リビジョン `c2d9d7b479e84a27c09468a41e39d7c6c58ae748`）に、`tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch`を適用する。主副変換は、通常MixerでストリーミングのステレオPCM16/floatを再生するアプリTrackに適用する。内部の`PatchTrack`と`OutputTrack`は既存のバッファ供給と返却を使う。Android build rootで手動適用する場合は、次の順で適用可否を確認する。
+
+```bash
+git -C frameworks/av apply --check \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch"
+git -C frameworks/av apply \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_pcm_mixer_dual_mono.patch"
+```
+
+製品ビルドでは、同梱patch本体を含むtvのリビジョンと、`patches/lineage-22.1/apply_patches.sh`の必須適用リストに同patchを登録したtoolsのリビジョンを組み合わせ、上記の`frameworks/av`を使う。tools側が要求するpatch本体がtvのcheckoutにない場合は、製品ビルドのpatch適用段階で失敗する。
+
+製品の主副選択は単一のvirtio-snd出力を対象に確認する。AudioFlingerが同じTrackを副出力へ同時に複製する構成では、主出力の通常Mixerが変換後のPCMを読み、副出力には変換前のPCMを複製する。選択したモードの実出力を保証する範囲は主出力までとする。
+
+同梱patchは`C2SoftAacDec`も修正し、FDKの3ch・4chの水平・高さ位置と同種内indexから`KEY_CHANNEL_MASK`を設定し、PCMの並びも同じ位置順に揃える。適用後は`libcodec2_soft_aacdec`、`libaudioflinger`、`MaleicacidTvInput`を再buildする。2/1・2/2ではマスクと通常の物理音声出力を、通常ステレオPCM16/floatのMixer経路では主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。 リポジトリのルートで `bash tis/host_ci/diagnostics/check_platform_patch.sh` を実行すると、固定版への適用とC2の上方前3chのマスク・PCM順をホストで検証できる。
+
 ## 黒画面・停止不能・旧映像の診断採取
 
 通常の理由ログは、再生不能理由・圧縮入力欠落・Codec error・停止段階を識別する。control待機超過時のowner Java stackはnative内部の待機相手を示さない。旧映像の所属世代を調べる場合も、Compatibility通知を最終表示の証拠にしてはならない。この節の採取は診断専用であり、再生期限・容量・回復方針を変更しない。

@@ -1,6 +1,12 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.util.Log
+import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
+import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
+import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
+import com.maleicacid.tvinput.aribsi.generated.AdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.TsPid
 
 class NativeParserCleanupException(
@@ -23,6 +29,11 @@ class NativeSiException(
 ) : IllegalStateException(message) {
     val reason: NativeSiFailureReason = NativeSiFailureReason.valueOf(reasonCode)
 }
+
+class AacConfigurationProbeException(
+    message: String,
+    val disproved: Boolean,
+) : IllegalArgumentException(message)
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
@@ -275,6 +286,8 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeDecodeAribString(bytes: ByteArray): String?
 
     companion object {
+        private const val MAX_SIGNALED_ASC_BYTES = 255
+
         private fun requireNativeString(value: String?): String {
             if (value == null) {
                 throw NativeSiException("JNI_OUTPUT", "JNIが例外なしのnullを返しました")
@@ -303,15 +316,31 @@ class NativeAribSiParser : AutoCloseable {
         internal fun probeAacConfiguration(
             adts: ByteArray,
             ascHex: String?,
+            inferMissingPceLayout: Boolean = false,
+            observed: AacFramePresentationDto? = null,
+            completeFrameOnly: Boolean = false,
         ): AribAacConfiguration? {
-            val result = nativeProbeAacConfiguration(adts, ascHex?.let { codecConfigBytes(it, 255) })
+            val adtsConfiguration = observed?.configuration
+            val result =
+                nativeProbeAacConfiguration(
+                    adts,
+                    ascHex?.let { codecConfigBytes(it, MAX_SIGNALED_ASC_BYTES) },
+                    inferMissingPceLayout,
+                    adtsConfiguration?.mpegId ?: -1,
+                    adtsConfiguration?.profile ?: -1,
+                    adtsConfiguration?.samplingFrequencyIndex ?: -1,
+                    adtsConfiguration?.channelConfiguration ?: -1,
+                    observed?.elementOrder ?: -1,
+                    observed?.verifiedProgramConfig == true,
+                    completeFrameOnly,
+                )
             return when (result.status) {
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending -> {
                     null
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Invalid -> {
-                    throw IllegalArgumentException(checkNotNull(result.reason))
+                    throw AacConfigurationProbeException(checkNotNull(result.reason), result.disproved)
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Ready -> {
@@ -328,9 +357,187 @@ class NativeAribSiParser : AutoCloseable {
             }
         }
 
-        @JvmStatic private external fun nativeProbeAacConfiguration(
+        @JvmStatic private external fun configuredFrontPair(asc: ByteArray): AacFrontPairDto?
+
+        internal fun frontPairForDecoder(asc: ByteArray): AacFrontPairDto? = configuredFrontPair(asc)
+
+        @JvmStatic
+        private external fun nativeSameAacDecoderConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+            inBandPce: Boolean,
+        ): Boolean
+
+        internal fun sameAacDecoderConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+            inBandPce: Boolean = false,
+        ): Boolean = nativeSameAacDecoderConfiguration(first, second, inBandPce)
+
+        @JvmStatic
+        private external fun nativeAacAscWithSubmittedMixdown(
+            configured: ByteArray,
+            submitted: ByteArray,
+        ): ByteArray?
+
+        internal fun aacAscWithSubmittedMixdown(
+            configured: ByteArray,
+            submitted: ByteArray,
+        ): ByteArray? = nativeAacAscWithSubmittedMixdown(configured, submitted)
+
+        @JvmStatic
+        private external fun nativeSameAacCoreConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+        ): AacConfigurationMatchDto
+
+        internal fun sameAacCoreConfiguration(
+            first: ByteArray,
+            second: ByteArray,
+        ): Boolean? = nativeSameAacCoreConfiguration(first, second).matches
+
+        internal fun sameSignaledAacDecoderConfiguration(
+            first: String,
+            second: String,
+        ): Boolean =
+            try {
+                sameAacDecoderConfiguration(signaledAacAsc(first), signaledAacAsc(second))
+            } catch (_: IllegalArgumentException) {
+                false
+            } catch (error: NativeSiException) {
+                Log.w(LogTags.ARIBSI, "PMTのAAC構成を照合できません reason=${error.reason}", error)
+                false
+            }
+
+        @JvmStatic
+        private external fun nativeSameEffectiveAacDecoderConfiguration(
+            configured: ByteArray,
+            submitted: ByteArray,
+            requested: ByteArray,
+        ): Boolean
+
+        internal fun sameEffectiveAacDecoderConfiguration(
+            configured: ByteArray,
+            submitted: ByteArray?,
+            requested: ByteArray,
+        ): Boolean =
+            if (submitted == null) {
+                sameAacDecoderConfiguration(configured, requested)
+            } else {
+                nativeSameEffectiveAacDecoderConfiguration(configured, submitted, requested)
+            }
+
+        internal fun signaledAacAsc(hex: String): ByteArray = codecConfigBytes(hex, MAX_SIGNALED_ASC_BYTES)
+
+        @JvmStatic
+        private external fun nativeMatchesInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+            headerOnly: Boolean,
+        ): AacConfigurationMatchDto
+
+        internal fun inspectInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+            headerOnly: Boolean = false,
+        ): AacConfigurationMatchDto = nativeMatchesInheritedAacConfiguration(frame, asc, headerOnly)
+
+        internal fun observedAacHeaderMismatch(
+            frame: AacFramePresentationDto,
+            ascHex: String,
+        ): Boolean {
+            val configuration = frame.configuration ?: return false
+            return nativeMatchesObservedAacConfiguration(
+                configuration.samplingFrequencyIndex,
+                configuration.channelConfiguration,
+                -1,
+                signaledAacAsc(ascHex),
+            ) == AacConfigurationMatchDto.Mismatch
+        }
+
+        internal fun matchesInheritedAacConfiguration(
+            frame: ByteArray,
+            asc: ByteArray,
+            headerOnly: Boolean = false,
+        ): Boolean? = inspectInheritedAacConfiguration(frame, asc, headerOnly).matches
+
+        internal fun signaledAacHeaderMismatch(
+            frame: ByteArray,
+            ascHex: String,
+        ): Boolean {
+            val asc = codecConfigBytes(ascHex, MAX_SIGNALED_ASC_BYTES)
+            return matchesInheritedAacConfiguration(frame, asc, headerOnly = true) == false
+        }
+
+        @JvmStatic
+        private external fun nativeMatchesObservedAacConfiguration(
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+            elementOrder: Int,
+            asc: ByteArray,
+        ): AacConfigurationMatchDto
+
+        internal fun matchesObservedAacConfiguration(
+            frame: AacFramePresentationDto,
+            asc: ByteArray,
+        ): Boolean? {
+            val configuration = checkNotNull(frame.configuration)
+            return nativeMatchesObservedAacConfiguration(
+                configuration.samplingFrequencyIndex,
+                configuration.channelConfiguration,
+                frame.elementOrder ?: -1,
+                asc,
+            ).matches
+        }
+
+        @JvmStatic private external fun probeDualMono(frame: ByteArray): AacFramePresentationDto?
+
+        internal fun adtsPresentation(frame: ByteArray): AacFramePresentationDto =
+            probeDualMono(frame) ?: throw NativeSiException("JNI_OUTPUT", "JNIがAACフレーム判定を返しませんでした")
+
+        // 放送ヘッダのフィールドをJNIで個別に渡す。
+        @Suppress("LongParameterList")
+        @JvmStatic
+        private external fun nativeKeepsFixedAdts(
+            prefix: Long,
+            protectedPayloadStart: Int,
+            frameLength: Int,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+        ): Boolean
+
+        internal fun matchesConfirmedAdts(
+            prefix: Long,
+            protectedPayloadStart: Int,
+            frameLength: Int,
+            confirmedConfiguration: AdtsConfigurationDto,
+        ): Boolean =
+            nativeKeepsFixedAdts(
+                prefix,
+                protectedPayloadStart,
+                frameLength,
+                confirmedConfiguration.mpegId,
+                confirmedConfiguration.profile,
+                confirmedConfiguration.samplingFrequencyIndex,
+                confirmedConfiguration.channelConfiguration,
+            )
+
+        // 放送ヘッダのフィールドをJNIで個別に渡す。
+        @Suppress("LongParameterList")
+        @JvmStatic
+        private external fun nativeProbeAacConfiguration(
             adts: ByteArray,
             asc: ByteArray?,
+            inferMissingPceLayout: Boolean,
+            mpegId: Int,
+            profile: Int,
+            samplingFrequencyIndex: Int,
+            channelConfiguration: Int,
+            observedElementOrder: Int,
+            verifiedProgramConfig: Boolean,
+            completeFrameOnly: Boolean,
         ): com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 
         init {
@@ -338,3 +545,11 @@ class NativeAribSiParser : AutoCloseable {
         }
     }
 }
+
+internal val AacConfigurationMatchDto.matches: Boolean?
+    get() =
+        when (this) {
+            AacConfigurationMatchDto.Match -> true
+            AacConfigurationMatchDto.Mismatch -> false
+            AacConfigurationMatchDto.Corrupt, AacConfigurationMatchDto.Unknown -> null
+        }

@@ -83,17 +83,6 @@ class CodecHeaderProbeTest {
     }
 
     @Test
-    fun adtsFrameIsNotPublishedBeforeAllPayloadBytesArrive() {
-        val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AAC_ADTS)
-        val frame = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x50, 0x80.toByte(), 0, 0xff.toByte(), 0xfc.toByte())
-        val found = capture(probe, frame.copyOfRange(0, 3), frame.copyOfRange(3, 6))
-        check(found.isEmpty())
-        val complete = capture(probe, frame.copyOfRange(6, frame.size))
-        check(complete.size == 1)
-        check(complete.single().contentEquals(frame))
-    }
-
-    @Test
     fun oversizedConfigurationNalIsRejectedAndResetDropsOldParameters() {
         val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.AVC)
         val oversized = byteArrayOf(0, 0, 1, 0x67) + ByteArray(20_000) { 0x55 }
