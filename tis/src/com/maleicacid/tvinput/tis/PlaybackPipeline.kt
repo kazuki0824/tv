@@ -38,7 +38,6 @@ import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
 import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
-import com.maleicacid.tvinput.aribsi.generated.AdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.matches
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.LogTags
