@@ -115,6 +115,7 @@ jobs:
             --tests com.maleicacid.tvinput.tis.CaptionInputContinuityTest \
             --tests com.maleicacid.tvinput.tis.CaptionPresentationCapacityTest \
             --tests com.maleicacid.tvinput.tis.ScanCancellationProviderTest \
+            --tests com.maleicacid.tvinput.tis.RealTsConsecutiveScanTest \
             --tests com.maleicacid.tvinput.tis.RealTsHalSiIntegrationTest
 
       - name: 実SDK scan境界試験の実行結果を確認
@@ -187,7 +188,7 @@ jobs:
           import xml.etree.ElementTree as ET
           root = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest")
           classes = ["DirectBootGuardR51FixTest", "RecordingDisabledR51Test",
-                     "TvProviderWriterDescriptorSchemaTest", "RealTsHalSiIntegrationTest"]
+                     "TvProviderWriterDescriptorSchemaTest", "RealTsHalSiIntegrationTest", "RealTsConsecutiveScanTest"]
           for name in classes:
               suite = ET.parse(root / f"TEST-com.maleicacid.tvinput.tis.{name}.xml").getroot()
               cases = suite.findall("testcase")
@@ -195,7 +196,11 @@ jobs:
               assert all(not any(case.find(tag) is not None for tag in
                              ("skipped", "failure", "error")) for case in cases), name
               if name == "RealTsHalSiIntegrationTest":
-                  assert {case.get("name") for case in cases} == {"realTsProducesServiceAndProgramFacts", "realTsBurstLossAndRetransmissionStayWithinCandidate"}, name
+                  assert {case.get("name") for case in cases} == {"realTsProducesServiceAndProgramFacts", "realTsBurstLossAndRetransmissionStayWithinCandidate",
+                                                                "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation"}, name
+              if name == "RealTsConsecutiveScanTest":
+                  assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
+                                                                  "previousCandidateSdtCallbackResumesDuringNextCollection"}, name
               print(f"{name}: {len(cases)} passed")
           PYRESULT
 
