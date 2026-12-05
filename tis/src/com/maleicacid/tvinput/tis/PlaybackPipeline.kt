@@ -778,7 +778,10 @@ class PlaybackPipeline(
                     startGeneration,
                 ) { reason, detail ->
                     if (startGeneration == playbackGeneration) handleAudioFailure(reason, detail, audioOnly)
-                }.apply { setStartupAac(startupAac, submittedAacAsc) }
+                }.apply {
+                    retainUndeterminedStartupAac = startupAac != null
+                    setStartupAac(startupAac, submittedAacAsc)
+                }
         }
 
         if (video != null && videoDecoderLocal != null) {
@@ -1698,6 +1701,7 @@ class PlaybackPipeline(
         val selection = activeSelection ?: return false
         completePlaybackFailureAction(originGeneration, onVideoUnavailable) {
             val restarted = startOnPlaybackExecutor(tuner, channel, selection, startupAac, submittedAacAsc)
+            audioDecoder?.retainUndeterminedStartupAac = true
             onPlaybackGenerationRestarted(PlaybackGenerationRestart(originGeneration, restarted))
         }
         return true
@@ -2813,6 +2817,9 @@ class PlaybackPipeline(
         private var verifiedAacInputFormat: MediaFormat? = null
         private var aacInputCurrent: (() -> Boolean)? = null
         private var independentStereo = false
+
+        // 経路再生成の保留入力は、構成候補の失効後も最終ASCと照合する。
+        var retainUndeterminedStartupAac = false
         private var startupAacFormat: MediaFormat? = null
         private var startupSubmittedAacAsc: ByteArray? = null
         private var configuredAacAsc: ByteArray? = null
@@ -3750,10 +3757,12 @@ class PlaybackPipeline(
                         inferMissingPceLayout = inherited == null,
                         observed = observed,
                     ).also { format ->
-                        if (format == null && sample != null && inherited == null &&
-                            stream.codecFacts.audioConfigHex == null && observed?.status == AacProbeStatusDto.Ready
+                        val initialUnsignaledStartup =
+                            !retainUndeterminedStartupAac && stream.codecFacts.audioConfigHex == null
+                        if (format == null && initialUnsignaledStartup &&
+                            observed?.status == AacProbeStatusDto.Ready
                         ) {
-                            discardStartupFrame(sample)
+                            sample?.let(::discardStartupFrame)
                         }
                     }
             } catch (error: NativeSiException) {
