@@ -2006,6 +2006,7 @@ class PlaybackPipeline(
                 }
                 val queueBudget = if (codec == null) budget.startup else budget.pending
                 if (!withinQueueBudget(sample, queueBudget)) {
+                    if (configureFullAacStartup(sample)) return
                     decoderBackpressureDrops++
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
                     releaseMediaSample(sample)
@@ -2105,6 +2106,35 @@ class PlaybackPipeline(
             }
         }
 
+        // 起動列が満杯でも、再生成では到着AUを入列前に構成根拠として照合できる。
+        @Suppress("TooGenericExceptionCaught", "ReturnCount")
+        private fun configureFullAacStartup(sample: MediaSample): Boolean {
+            val audio = this as? AudioDecoderPipeline
+            if (codec != null || audio?.mayProbeFullAacStartup() != true) return false
+            val configured =
+                try {
+                    scanStartupAac(sample, admitted = false)?.let { format ->
+                        codec = createBlockModelDecoder(format)
+                    } != null
+                } catch (error: RuntimeException) {
+                    releaseMediaSample(sample)
+                    throw error
+                }
+            if (!configured) return false
+
+            if (withinQueueBudget(sample, budget.pending)) {
+                pendingSamples.addLast(sample)
+                onInputAccepted()
+            } else {
+                decoderBackpressureDrops++
+                dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+                releaseMediaSample(sample)
+                onSampleRejected(pendingInputDiagnostic(sample, budget.pending))
+            }
+            drainPendingInput()
+            return true
+        }
+
         private fun queueInternal(sample: MediaSample) {
             if (codec == null) {
                 // 構成headerを探す間も、先に確定したstartup件数・byte予算だけで入力を保護する。
@@ -2145,7 +2175,10 @@ class PlaybackPipeline(
         }
 
         @Suppress("ReturnCount", "ThrowsCount")
-        private fun scanStartupAac(sample: MediaSample): MediaFormat? {
+        private fun scanStartupAac(
+            sample: MediaSample,
+            admitted: Boolean = true,
+        ): MediaFormat? {
             val bytes = ByteArray(sample.size)
             startupHeaderInput(sample).get(bytes)
             val savedError = sample.aacConfigurationError
@@ -2158,14 +2191,14 @@ class PlaybackPipeline(
                     UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
                 )
             ) {
-                discardStartupFrame(sample)
+                if (admitted) discardStartupFrame(sample)
                 return null
             }
             return try {
                 formatFromBufferedHeader(bytes, sample.startupAacLayout, sample)
             } catch (error: UnsupportedCodecFormat) {
                 if (!canDiscardStartupCandidate(bytes, error)) throw error
-                discardStartupFrame(sample)
+                if (admitted) discardStartupFrame(sample)
                 null
             }
         }
@@ -2820,6 +2853,9 @@ class PlaybackPipeline(
 
         // 経路再生成の保留入力は、構成候補の失効後も最終ASCと照合する。
         var retainUndeterminedStartupAac = false
+
+        fun mayProbeFullAacStartup(): Boolean = kind == AudioCodecKind.AAC_ADTS && retainUndeterminedStartupAac
+
         private var startupAacFormat: MediaFormat? = null
         private var startupSubmittedAacAsc: ByteArray? = null
         private var configuredAacAsc: ByteArray? = null
