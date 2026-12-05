@@ -615,7 +615,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                     };
                 }
                 if aac_elements::disproves_tail_after_pce(
-                    &bytes[cursor..],
+                    &bytes[cursor..frame_end],
                     &header,
                     pce.comment_range.end,
                 ) {
@@ -672,15 +672,12 @@ pub fn probe_adts_configuration_with_observed_layout(
         let (channel_count, config_bytes) = if let Some(count) = fixed_channels {
             (count, prefix.to_vec())
         } else {
-            let payload = &bytes[cursor + header_size..frame_end.min(bytes.len())];
+            let payload = &bytes[cursor + header_size..frame_end];
             let mut bits = AudioConfigBits {
                 bytes: payload,
                 offset: 0,
             };
             if bits.read(3) != Some(5) {
-                if frame_end > bytes.len() {
-                    return AacConfigurationProbe::Pending;
-                }
                 let first_elements = infer_missing_pce_layout
                     .then(|| elements_without_pce(bytes, cursor, &header, observation))
                     .flatten();
@@ -733,12 +730,8 @@ pub fn probe_adts_configuration_with_observed_layout(
                 continue;
             }
             let Some(pce) = parse_program_config(&mut bits) else {
-                return if frame_end > bytes.len() {
-                    AacConfigurationProbe::Pending
-                } else {
-                    AacConfigurationProbe::Invalid {
-                        reason: "ADTSのPCEが不正です",
-                    }
+                return AacConfigurationProbe::Invalid {
+                    reason: "ADTSのPCEが不正です",
                 };
             };
             if pce.object_type != object_type || pce.frequency_index != frequency_index {
@@ -757,7 +750,8 @@ pub fn probe_adts_configuration_with_observed_layout(
             }
             let checked = if verified_pce {
                 Some(true)
-            } else if let Some(frame) = bytes.get(cursor..frame_end) {
+            } else {
+                let frame = &bytes[cursor..frame_end];
                 let (parsed, program_mismatch, disproved) = inspected
                     .take()
                     .unwrap_or_else(|| aac_elements::inspect_lc_frame(frame, &header));
@@ -776,8 +770,6 @@ pub fn probe_adts_configuration_with_observed_layout(
                             || header.configuration.mpeg_id == 0
                             || parsed.supported_arib_layout)
                 })
-            } else {
-                None
             };
             if complete_frame_only && checked != Some(true) {
                 return AacConfigurationProbe::Invalid {

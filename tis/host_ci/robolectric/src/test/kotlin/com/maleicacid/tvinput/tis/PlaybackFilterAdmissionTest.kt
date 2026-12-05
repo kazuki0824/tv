@@ -1929,14 +1929,19 @@ class PlaybackFilterAdmissionTest {
 
     private fun verifyFixedAdtsDoesNotTreatHeaderContinuityAsBodyValidation() {
         val stereo = aacBytes("fff84c8002000433b42064000190000e")
-        val badEnd = aacBytes("fff84c8002200400002064000190000e00")
-        val badDse = aacBytes("fff84c80018004000080ffff")
-        for (asc in listOf(null, "1190")) {
-            for (damaged in listOf(badEnd, badDse)) {
+        val surround = aacBytes("fff84d8003c0043d52000000010000000000001100000000000300000038")
+        val cases =
+            listOf(
+                Triple(stereo, aacBytes("fff84c8002200400002064000190000e00"), "1190"),
+                Triple(stereo, aacBytes("fff84c80018004000080ffff"), "1190"),
+                Triple(surround, aacBytes("fff84d80018004000080ffff"), "11b0"),
+            )
+        for ((valid, damaged, signaledAsc) in cases) {
+            for (asc in listOf(null, signaledAsc)) {
                 withAacStartup(asc) { fixture, generation ->
                     val rejected = fixture.feedAac(damaged)
                     assertEquals(1, rejected.releases)
-                    val prime = fixture.feedAac(stereo)
+                    val prime = fixture.feedAac(valid)
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
                     val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
                     val native = Shadow.extract<NativeCodec>(codec)
@@ -1947,7 +1952,7 @@ class PlaybackFilterAdmissionTest {
                     assertEquals(listOf(prime.block), queued)
 
                     val uninspected = fixture.feedAac(damaged)
-                    val next = fixture.feedAac(stereo)
+                    val next = fixture.feedAac(valid)
                     postCodecCallback(codec, 1, 1, null)
                     postCodecCallback(codec, 1, 2, null)
                     fixture.drainCodecCallbacks()
