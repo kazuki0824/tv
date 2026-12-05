@@ -8,6 +8,7 @@ internal class EpgPublicationPolicy {
         val events: List<AribEvent>,
         val windows: List<AribEpgUpdateWindow>,
         val authoritativeProgramKeysByService: Map<ServiceKey, Set<String>>,
+        val excludedEvents: List<AribEvent>,
     )
 
     private var collection: Pair<Int, Long>? = null
@@ -30,8 +31,9 @@ internal class EpgPublicationPolicy {
             observedBounds.clear()
             collection = profile to generation
         }
-        val selected = events.filter { selectedForPublication(profile, it, instances) }
-        val byService = selected.groupBy { it.serviceKey }
+        val selected = safeEvents(profile, events, instances)
+        val presentFollowing = selected.filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
+        val byService = presentFollowing.groupBy { it.serviceKey }
         val authoritative = linkedMapOf<ServiceKey, Set<String>>()
         val windows = mutableListOf<AribEpgUpdateWindow>()
         instances.filter(::isActualPresentFollowing).forEach { instance ->
@@ -59,20 +61,113 @@ internal class EpgPublicationPolicy {
                     )
             }
         }
-        return Publication(selected, windows, authoritative)
+        val accepted = presentFollowing + supplementalEvents(profile, selected, presentFollowing)
+        // 記述子の補完前に、元のeventを採否の判定に使う。
+        val acceptedSources = accepted.toHashSet()
+        return Publication(
+            mergeExtended(accepted, selected),
+            windows,
+            authoritative,
+            events.filterNot(acceptedSources::contains),
+        )
     }
 
-    private fun selectedForPublication(
+    private fun supplementalEvents(
         profile: Int,
-        event: AribEvent,
-        instances: List<EitInstanceState>,
-    ): Boolean =
-        EpgSectionPolicy.accepts(profile, event.source.tableId, event.source.sectionNumber) &&
-            instances.any {
-                it.currentNextIndicator && !it.inconsistent &&
-                    it.tableId == event.source.tableId && it.serviceKey == event.serviceKey &&
-                    it.version == event.source.version && event.source.sectionNumber in it.safeSections
+        selected: List<AribEvent>,
+        actual: List<AribEvent>,
+    ): List<AribEvent> {
+        val occupied = actual.mapTo(hashSetOf()) { it.serviceKey to it.eventId }
+        val pfByService = actual.groupBy { it.serviceKey }.mapValues { it.value.toMutableList() }.toMutableMap()
+        val candidates =
+            selected.filter {
+                it.source.tableId != EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && isProgramRow(profile, it) &&
+                    (!EpgSectionPolicy.isExtendedSchedule(it.source.tableId) || hasExtended(it))
             }
+        val priority = compareBy<AribEvent> { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+        val sorted = candidates.sortedWith(priority.thenBy { it.source.tableId })
+        return sorted.filter { event ->
+            val overlaps =
+                pfByService[event.serviceKey].orEmpty().any { pf ->
+                    pf.startTimeMillis < event.startTimeMillis + event.durationMillis &&
+                        event.startTimeMillis < pf.startTimeMillis + pf.durationMillis
+                }
+            val accept = !overlaps && occupied.add(event.serviceKey to event.eventId)
+            if (accept && event.source.tableId == EpgSectionPolicy.PF_OTHER) {
+                pfByService.getOrPut(event.serviceKey) { mutableListOf() }.add(event)
+            }
+            accept
+        }
+    }
+
+    private fun mergeExtended(
+        basics: List<AribEvent>,
+        selected: List<AribEvent>,
+    ): List<AribEvent> {
+        val details =
+            selected
+                .filter(::hasExtended)
+                .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+                .asReversed()
+                .groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
+        return basics.map { basic ->
+            val candidates = details[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)]
+            if (candidates == null || candidates.singleOrNull() === basic) {
+                basic
+            } else {
+                mergeExtendedLanguages(basic, candidates)
+            }
+        }
+    }
+
+    private fun mergeExtendedLanguages(
+        basic: AribEvent,
+        candidates: List<AribEvent>,
+    ): AribEvent {
+        val texts = mutableListOf<AribExtendedEventText>()
+        val items = mutableListOf<AribExtendedItem>()
+        val seenLanguages = mutableSetOf<String>()
+        for ((_, candidateTexts, candidateItems) in candidates.asSequence().map(AribEvent::descriptors)) {
+            // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
+            texts += candidateTexts.filterNot { it.languageCode in seenLanguages }
+            items += candidateItems.filterNot { it.languageCode in seenLanguages }
+            candidateTexts.mapTo(seenLanguages) { it.languageCode }
+            candidateItems.mapTo(seenLanguages) { it.languageCode }
+        }
+        val shortLanguage =
+            basic.descriptors.shortEvents
+                .firstOrNull()
+                ?.languageCode
+        val language = shortLanguage ?: texts.firstOrNull()?.languageCode
+        val description =
+            if (texts.isEmpty() && shortLanguage == null) {
+                candidates.first().extendedDescription
+            } else {
+                texts.firstOrNull { it.languageCode == language }?.text.orEmpty()
+            }
+        return basic.copy(
+            extendedDescription = description,
+            descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
+        )
+    }
+
+    private fun safeEvents(
+        profile: Int,
+        events: List<AribEvent>,
+        instances: List<EitInstanceState>,
+    ): List<AribEvent> {
+        val active =
+            instances
+                .filter { it.currentNextIndicator && !it.inconsistent }
+                .associateBy { it.serviceKey to it.tableId }
+        return events.filter { event ->
+            val source = event.source
+            val instance = active[event.serviceKey to source.tableId]
+            instance != null && source.version == instance.version &&
+                source.sectionNumber in instance.safeSections &&
+                EpgSectionPolicy.accepts(profile, source.tableId, source.sectionNumber)
+        }
+    }
 
     private fun deletionIsSafe(
         profile: Int,
@@ -105,6 +200,10 @@ internal class EpgPublicationPolicy {
 
     companion object {
         private const val EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID = 0x4e
+
+        private fun hasExtended(event: AribEvent): Boolean =
+            event.descriptors.extendedItems.isNotEmpty() || event.descriptors.extendedTexts.isNotEmpty() ||
+                event.extendedDescription.isNotBlank()
 
         private fun isActualPresentFollowing(instance: EitInstanceState): Boolean =
             instance.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && instance.currentNextIndicator

@@ -12,6 +12,7 @@ import android.media.tv.TvContract
 import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
@@ -79,11 +80,11 @@ class LiveProgramTuneTest {
             executor.callControl(5_000L) {
                 check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
-                // 実際の公開入口が、選局中の局だけを登録する。
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramsForCurrentService")
+                // 選局中の局と登録済みの別TSを通常のライブ公開入口へ渡す。
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
             }
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
-            check(provider.writtenChannelIds == listOf(2L))
+            check(provider.writtenChannelIds.size == 2 && provider.writtenChannelIds.toSet() == setOf(1L, 2L))
         } finally {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             session.onRelease()
@@ -93,6 +94,7 @@ class LiveProgramTuneTest {
     @Suppress("LongMethod")
     private fun snapshotForBothStations(): LivePlaybackSnapshot {
         val key = ServiceKey(4, 1, 2)
+        val otherKey = ServiceKey(4, 2, 1)
         val video = AribElementaryStream(TsPid(0x101), 0x1b, null, null, null)
         val facts =
             ServiceSemanticFacts(
@@ -122,9 +124,10 @@ class LiveProgramTuneTest {
                 semanticDiagnostics = emptyList(),
                 casFactsCanonicalJson = testCasFacts(false),
             )
+        val factsByService = mapOf(key to facts, otherKey to facts.copy(serviceKey = otherKey))
         val events =
             (1..2).map { id ->
-                val eventKey = ServiceKey(4, 1, id)
+                val eventKey = if (id == 1) otherKey else key
                 AribEvent(
                     serviceKey = eventKey,
                     stableIdentity = ProviderDataBridge.buildProgramKey(eventKey, 100 + id),
@@ -133,6 +136,7 @@ class LiveProgramTuneTest {
                     durationMillis = 60_000L,
                     title = "局$id の番組",
                     description = "現在番組",
+                    source = AribProgramSource(tableId = if (id == 1) 0x4f else 0x4e),
                 )
             }
         val programs =
@@ -141,7 +145,7 @@ class LiveProgramTuneTest {
                 ingestSequence = 1L,
                 events = events,
                 updateWindows = emptyList(),
-                semanticFactsByServiceKey = mapOf(key to facts),
+                semanticFactsByServiceKey = factsByService,
                 descriptorDiagnostics = emptyList(),
                 parserDiagnostics = emptyList(),
             )
@@ -153,7 +157,7 @@ class LiveProgramTuneTest {
             caMetadata = emptyList(),
             pmtPids = emptyMap(),
             catEmmPids = emptyList(),
-            semanticFactsByServiceKey = mapOf(key to facts),
+            semanticFactsByServiceKey = factsByService,
             descriptorDiagnostics = emptyList(),
             parserDiagnostics = emptyList(),
         )
@@ -182,9 +186,10 @@ class LiveProgramTuneTest {
             return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
                 val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it) } ?: listOf(1L, 2L)
                 ids.forEach { id ->
+                    val key = if (id == 1L) ServiceKey(4, 2, 1) else ServiceKey(4, 1, 2)
                     val channel =
                         ChannelRecord(
-                            ServiceKey(4, 1, id.toInt()),
+                            key,
                             1,
                             id.toString(),
                             "局$id",
@@ -197,8 +202,8 @@ class LiveProgramTuneTest {
                         mapOf(
                             TvContract.Channels._ID to id,
                             TvContract.Channels.COLUMN_INPUT_ID to inputId,
-                            TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to 4,
-                            TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to 1,
+                            TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to key.originalNetworkId,
+                            TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to key.transportStreamId,
                             TvContract.Channels.COLUMN_SERVICE_ID to id,
                             TvContract.Channels.COLUMN_DISPLAY_NAME to "局$id",
                             TvContract.Channels.COLUMN_DISPLAY_NUMBER to id.toString(),

@@ -1,3 +1,7 @@
+# 2026-12-01 EPG詳細の後着更新で別言語の詳細を保持（#237）
+
+- 受信した言語の本文と項目を置き換え、他の言語の拡張記述子を既存BLOBから引き継ぐ。
+
 # 2026-11-30 descriptor試験の未使用checksumを削除（#116）
 
 - descriptor JSONの試験で実際に検査する値を試験名に記載し、未使用の加算checksumを削除する。Program provider-dataの形式検証と更新後の再利用条件を設計に反映する。
@@ -7,6 +11,12 @@
 
 - 設計書とTvProvider投影方針を、TISが最終保存値を比較する現行契約に追従させた。Rustは既存のcanonical bytes生成を維持する。
 - Rust実装の変更はなく、実機・VMの統合確認は未実施。
+
+# 2026-11-29 保存済み番組BLOBの解析をRust JNI境界へ移す（#237）
+
+- 番組provider-data buildの既存JNI入口に保存済みBLOB引数を追加し、RustでUTF-8/JSON/schema検証後に既存の拡張情報統合へ渡す。旧request内の`existing`フィールドを廃止し、Kotlin側の保存JSON再解析と再シリアライズをなくす。
+- Rustの既存統合試験を新しい引数へ更新し、保存済みBLOBの正常・不正JSON・不正UTF-8の失敗を検査する。実機・VM・OSフルビルドは未実施。
+- 基本・拡張情報の統合結果に型付き`description_merge`を追加した。保存用BLOBの容量調整前に表示用factを取り出し、TISの番組説明組立てに渡す。実JNIとRustの回帰で構造化結果、優先度、本文の保持を検査する。
 
 # 2026-11-16 SI保持境界試験の識別子入力を是正（#116）
 
