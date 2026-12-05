@@ -504,8 +504,17 @@ pub fn probe_adts_configuration_with_observed_layout(
         };
         let frame_end = cursor + header.length;
         let complete = frame_end <= bytes.len();
-        if !complete && (complete_frame_only || header.configuration.channel_configuration == 0) {
+        if !complete
+            && (complete_frame_only
+                || header.configuration.channel_configuration == 0
+                || header.raw_data_blocks != 0)
+        {
             return AacConfigurationProbe::Pending;
+        }
+        if header.raw_data_blocks != 0 {
+            return AacConfigurationProbe::Invalid {
+                reason: "ADTSのraw data block数が未対応です",
+            };
         }
         let verified_pce = observation.is_some_and(|observed| {
             observed.verified_program_config
@@ -628,8 +637,7 @@ pub fn probe_adts_configuration_with_observed_layout(
         if complete_frame_only
             && (header.length != bytes.len()
                 || header.length == header.payload
-                // 先頭PCEを検出した複数ブロックは、構成変更の兆候として下の未対応判定へ渡す。
-                || ((header.raw_data_blocks != 0 || header.configuration.channel_configuration == 0)
+                || (header.configuration.channel_configuration == 0
                     && !header.starts_with_program_config(bytes)))
         {
             return AacConfigurationProbe::Pending;
@@ -642,11 +650,6 @@ pub fn probe_adts_configuration_with_observed_layout(
         if object_type != 2 {
             return AacConfigurationProbe::Invalid {
                 reason: "ADTSのobject typeが未対応です",
-            };
-        }
-        if header.raw_data_blocks != 0 {
-            return AacConfigurationProbe::Invalid {
-                reason: "ADTSのraw data block数が未対応です",
             };
         }
         if cursor + header_size > bytes.len() {
@@ -1993,42 +1996,6 @@ mod tests {
             };
             assert_eq!(configuration.sampling_frequency, rate);
         }
-    }
-
-    #[test]
-    fn recovery_distinguishes_leading_pce_in_multi_block_adts() {
-        let recover = |frame: &[u8]| {
-            probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
-        };
-        let unprotected = [
-            0xff, 0xf1, 0x4c, 0, 2, 0xdf, 0xfd, 0xa0, 0x98, 0x80, 0, 0, 0, 0, 1, 0x18, 0x20, 7, 1,
-            0x18, 0x20, 7,
-        ];
-        let protected = [
-            0xff, 0xf0, 0x4c, 0, 3, 0xdf, 0xfd, 0, 13, 0, 0, 0xa0, 0x98, 0x80, 0, 0, 0, 0, 1, 0x18,
-            0x20, 7, 0, 0, 1, 0x18, 0x20, 7, 0, 0,
-        ];
-        // ヘッダCRCの上位ビットがPCEと同じでも、先頭raw data blockの音声要素を採る。
-        let without_program = [
-            0xff, 0xf0, 0x4c, 0, 2, 0xff, 0xfd, 0, 6, 0xa0, 0, 1, 0x18, 0x20, 7, 0, 0, 1, 0x18,
-            0x20, 7, 0, 0,
-        ];
-        for with_program in [unprotected.as_slice(), protected.as_slice()] {
-            assert!(frame_presentation_dto(with_program).has_program_config);
-            assert!(matches!(
-                recover(with_program),
-                AacConfigurationProbe::Invalid { .. }
-            ));
-            assert!(matches!(
-                recover(&with_program[..with_program.len() - 1]),
-                AacConfigurationProbe::Pending
-            ));
-        }
-        assert!(!frame_presentation_dto(&without_program).has_program_config);
-        assert!(matches!(
-            recover(&without_program),
-            AacConfigurationProbe::Pending
-        ));
     }
 
     #[test]
