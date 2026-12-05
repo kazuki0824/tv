@@ -1358,20 +1358,6 @@ fn complete_adts_lc_header(prefix: &[u8], frame_length: usize) -> Option<aac_ele
         .filter(|header| header.length == frame_length && header.configuration.profile == 1)
 }
 
-/// 製品HALのaudio_timestamp::parse_adts_frame_headerが配送する完成ADTSのヘッダ条件。
-/// CRC欄の有無だけを調べ、本文の破損は後段の構成照合に渡す。
-pub fn is_product_adts_frame(prefix: [u8; 8], frame_length: usize) -> bool {
-    aac_elements::read_adts_header(&prefix).is_some_and(|header| {
-        header.length == frame_length
-            && header.configuration.mpeg_id == 1
-            && header.configuration.profile == 1
-            && matches!(header.configuration.sampling_frequency_index, 0 | 3..=8)
-            && prefix[1] & 1 == 0
-            && header.raw_data_blocks == 0
-            && (prefix[5] & 0x1f != 0x1f || prefix[6] >> 2 != 0x3f)
-    })
-}
-
 fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
     (1..=6).contains(&configuration.channel_configuration)
         || (configuration.mpeg_id == 0 && configuration.channel_configuration == 7)
