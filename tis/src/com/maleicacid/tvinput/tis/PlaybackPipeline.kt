@@ -2345,9 +2345,13 @@ class PlaybackPipeline(
                 }.exceptionOrNull() as? MediaCodec.CodecException
             if (!stopping && generation == playbackGeneration && codec === submission.codec) {
                 // 描画後の返却拒否は元障害を上書きしない。ただし資源回収が判明した場合は再取得を予約しない。
-                onDecoderFailure(
-                    if (discardFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) discardFailure else failure,
-                )
+                val reportedFailure =
+                    if (discardFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) {
+                        discardFailure
+                    } else {
+                        failure
+                    }
+                onDecoderFailure(reportedFailure)
             }
         }
 
