@@ -224,7 +224,8 @@ class AribCaptionController(
     fun selectTrack(track: TunerController.TisTrack?) =
         enqueuePresentationChange {
             val normalized = track?.takeIf { it.type == TvTrackInfo.TYPE_SUBTITLE }
-            if (normalized?.id == selectedTrack?.id) return@enqueuePresentationChange false
+            val sameInput = normalized?.captionFactParser === selectedTrack?.captionFactParser
+            if (sameInput && normalized?.id == selectedTrack?.id) return@enqueuePresentationChange false
             selectedTrack = normalized
             true
         }
@@ -415,15 +416,15 @@ class AribCaptionController(
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
     private fun ensureRenderer() {
-        if (!enabled || viewport == null) return
+        if (!enabled || renderer != null) return
         val track = selectedTrack ?: return
         val currentViewport = viewport ?: return
-        if (renderer != null) return
         val created =
             NativeAribCaptionRenderer(
                 dataComponentId = track.dataComponentId ?: ARIB_PROFILE_A_COMPONENT_ID,
                 superimpose = track.captionServiceKind == "superimpose",
                 languageId = track.captionLanguageId ?: 1,
+                factParser = track.captionFactParser,
             )
         if (!created.setViewport(currentViewport.contentWidthPx, currentViewport.contentHeightPx)) {
             created.close()

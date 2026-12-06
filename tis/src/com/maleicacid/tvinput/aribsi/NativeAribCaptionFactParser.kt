@@ -47,7 +47,9 @@ class NativeAribCaptionFactParser(
         System.loadLibrary("maleicacid_arib_caption_jni")
     }
 
-    private var handle: Long = nativeCreateFactParser(superimpose)
+    @Volatile
+    internal var handle: Long = nativeCreateFactParser(superimpose)
+        private set
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
