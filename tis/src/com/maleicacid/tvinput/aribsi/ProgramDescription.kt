@@ -108,7 +108,13 @@ data class ProgramDescription(
         val current: ProgramDescription,
         val previous: Previous?,
     ) {
-        fun render(existing: String?): String? {
+        fun render(
+            existing: String?,
+            detailOnly: Boolean = false,
+        ): String? {
+            if (detailOnly && existing != null && previous?.language != null && previous.language == current.language) {
+                return existing
+            }
             val retained =
                 if (existing != null && previous?.language != null && previous.language == current.language) {
                     previous.retainedDetails(existing)
