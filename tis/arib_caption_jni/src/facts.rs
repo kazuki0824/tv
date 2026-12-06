@@ -52,6 +52,7 @@ pub enum CaptionFactDisposition {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CaptionFactBatch {
     pub disposition: CaptionFactDisposition,
+    pub management_expired: bool,
     pub management: Option<CaptionManagementFact>,
     pub statement_time: Option<CaptionStatementTimeFact>,
 }
@@ -115,6 +116,13 @@ impl CaptionFactParser {
             || pes_payload[1] != PRIVATE_STREAM_ID
         {
             return out;
+        }
+        // TR-B14 4.2.5.1: 3分を超える管理の受信中断後は選局時と同じ初期化を行う。
+        if self.management_pes.as_ref().is_some_and(|(last, _)| {
+            received_at.duration_since(*last) > MANAGEMENT_LIFETIME
+        }) {
+            self.reset();
+            out.management_expired = true;
         }
         let private_header_length = (pes_payload[2] & 0x0f) as usize;
         let Some(mut cursor) = 3usize.checked_add(private_header_length) else {
@@ -510,8 +518,10 @@ mod tests {
 
         let resumed_at = received_at + Duration::from_secs(181);
         let resumed = parser.ingest(resumed_at, &new);
+        assert!(resumed.management_expired);
         assert_eq!(resumed.management.unwrap().languages[0].format, 8);
         assert_eq!(parser.management_pes(resumed_at), Some(new.as_slice()));
+        assert!(!parser.ingest(resumed_at, &new).management_expired);
     }
 
     #[test]

@@ -159,18 +159,8 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
-        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    if (trackId.startsWith("superimpose:")) {
-                        superimposeController.flushForSubtitleContinuityLoss()
-                    } else {
-                        captionController.flushForSubtitleContinuityLoss()
-                    }
-                }
-            }
-        }
-        tunerController.setOnSubtitlePesCallback { generation, trackId, pesData, timestamp, broadcastStatementTime ->
+        tunerController.setOnSubtitleContinuityLostCallback(::onSubtitleContinuityLost)
+        tunerController.setOnSubtitlePesCallback(::onSubtitleContinuityLost) { generation, trackId, pesData, timestamp, broadcastStatementTime ->
             enqueueSessionAction {
                 if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
                     // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
@@ -207,6 +197,21 @@ class MaleicacidLiveSession(
     }
 
     @Suppress("MaxLineLength")
+    private fun onSubtitleContinuityLost(
+        generation: Long,
+        trackId: String,
+    ) {
+        enqueueSessionAction {
+            if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+                if (trackId.startsWith("superimpose:")) {
+                    superimposeController.flushForSubtitleContinuityLoss()
+                } else {
+                    captionController.flushForSubtitleContinuityLoss()
+                }
+            }
+        }
+    }
+
     private fun <T> runOnSessionExecutorBlocking(
         cleanup: Boolean = false,
         action: () -> T,
