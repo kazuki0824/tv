@@ -33,7 +33,7 @@ internal class SiCollectionRequirements(
     fun servicesWithoutRequestedEit(snapshot: ServiceRegistrationSnapshot): Set<ServiceKey> =
         fixedServiceKeys.filterTo(linkedSetOf()) { key ->
             val facts = snapshot.semanticFactsByServiceKey[key] ?: return@filterTo false
-            facts.eitPresentFollowing == false &&
+            facts.eitPresentFollowing == false && facts.eitSchedule == false &&
                 TransportKey(key.originalNetwork, key.transportStream) in snapshot.actualTransports
         }
 
@@ -125,6 +125,15 @@ internal class SiCollectionRequirements(
                         key,
                         snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags,
                     ),
+                )
+            }
+            if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitSchedule != false) {
+                require(
+                    Key("EIT_SCHEDULE_ACTUAL", key.originalNetworkId, key.transportStreamId, key.serviceId),
+                    snapshot.eitInstances.any {
+                        it.serviceKey == key && it.tableId == 0x50 && it.currentNextIndicator &&
+                            it.complete && !it.inconsistent && it.safeSections.containsAll(it.receivedSections)
+                    },
                 )
             }
         }
