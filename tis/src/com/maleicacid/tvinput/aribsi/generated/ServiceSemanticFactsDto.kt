@@ -15,6 +15,8 @@ data class ServiceSemanticFactsDto(
     val casFactsCanonicalJson: String?,
     val caDescriptorsResolved: Boolean,
     val freeCaMode: Boolean?,
+    val eitPresentFollowing: Boolean?,
+    val eitSchedule: Boolean?,
     val smd: SmdSemanticFactsDto,
     val missingComponents: List<String>,
     val semanticDiagnostics: List<String>,

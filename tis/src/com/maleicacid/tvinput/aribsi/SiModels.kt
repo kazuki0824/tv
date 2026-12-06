@@ -484,6 +484,8 @@ data class ServiceSemanticFacts(
     val serviceScopedCaDescriptors: List<CaDescriptor> = emptyList(),
     val casFactsCanonicalJson: String? = null,
     val partialReception: Boolean = false,
+    val eitPresentFollowing: Boolean? = null,
+    val eitSchedule: Boolean? = null,
 )
 
 data class MalformedCaDescriptorDiagnostic(
