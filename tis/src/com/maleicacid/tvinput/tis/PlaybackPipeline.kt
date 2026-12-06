@@ -575,8 +575,7 @@ class PlaybackPipeline(
         restartAacFormat: MediaFormat? = null,
     ): StartResult =
         try {
-            val startupAac = restartAacFormat ?: aacFormatForPmtWithdrawal(tuner, channel, selection)
-            startOnPlaybackExecutor(tuner, channel, selection, startupAac)
+            startOnPlaybackExecutor(tuner, channel, selection, restartAacFormat)
         } catch (error: RuntimeException) {
             // 部分生成した資源も既存の停止処理で回収し、未完義務はResourceCleanupに残す。
             val cleanupFailure = runCatching { stopOnPlaybackExecutor() }.exceptionOrNull()
@@ -591,15 +590,8 @@ class PlaybackPipeline(
 
     // 同一選局でPMT指定を外すときは、確認済みPCEを新Filterで再照合する候補にできる。
     @Suppress("ReturnCount")
-    private fun aacFormatForPmtWithdrawal(
-        tuner: Tuner,
-        channel: TunerController.ResolvedChannel,
-        selection: TunerController.AvStreamSelection,
-    ): MediaFormat? {
-        val previous = activeSelection ?: return null
-        val sameTune = activeTuner === tuner && activeChannel == channel
-        if (!sameTune || previous.serviceKey != selection.serviceKey) return null
-        val oldAudio = previous.audio ?: return null
+    private fun aacFormatForPmtWithdrawal(selection: TunerController.AvStreamSelection): MediaFormat? {
+        val oldAudio = activeSelection?.audio ?: return null
         val nextAudio = selection.audio ?: return null
         val sameAudio = oldAudio.elementaryPid == nextAudio.elementaryPid && oldAudio.streamType == nextAudio.streamType
         val ascWithdrawn = oldAudio.codecFacts.audioConfigHex != null && nextAudio.codecFacts.audioConfigHex == null
@@ -697,9 +689,12 @@ class PlaybackPipeline(
         tuner: Tuner,
         channel: TunerController.ResolvedChannel,
         selection: TunerController.AvStreamSelection,
-        startupAac: MediaFormat? = null,
+        restartAacFormat: MediaFormat?,
         submittedAacAsc: ByteArray? = null,
     ): StartResult {
+        val restartingSameTune =
+            activeTuner === tuner && activeChannel == channel && activeSelection?.serviceKey == selection.serviceKey
+        val startupAac = restartAacFormat ?: if (restartingSameTune) aacFormatForPmtWithdrawal(selection) else null
         // 障害後の停止完了通知から来た通常startでは、旧世代を二重に停止しない。
         if (hasActivePlaybackResources()) stopOnPlaybackExecutor()
         val startGeneration = nextPlaybackGenerationOrFence()
@@ -779,7 +774,7 @@ class PlaybackPipeline(
                 ) { reason, detail ->
                     if (startGeneration == playbackGeneration) handleAudioFailure(reason, detail, audioOnly)
                 }.apply {
-                    retainUndeterminedStartupAac = startupAac != null
+                    retainUndeterminedStartupAac = restartingSameTune
                     setStartupAac(startupAac, submittedAacAsc)
                 }
         }
@@ -1701,7 +1696,6 @@ class PlaybackPipeline(
         val selection = activeSelection ?: return false
         completePlaybackFailureAction(originGeneration, onVideoUnavailable) {
             val restarted = startOnPlaybackExecutor(tuner, channel, selection, startupAac, submittedAacAsc)
-            audioDecoder?.retainUndeterminedStartupAac = true
             onPlaybackGenerationRestarted(PlaybackGenerationRestart(originGeneration, restarted))
         }
         return true
