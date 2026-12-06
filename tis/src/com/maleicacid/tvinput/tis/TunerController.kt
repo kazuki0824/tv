@@ -1591,7 +1591,7 @@ class TunerController(
     ): ServiceRegistrationSnapshot? {
         if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return null
         val ingest = sectionIngestController ?: return null
-        val snapshot = ingest.tryServiceRegistrationSnapshot() ?: return null
+        val snapshot = ingest.tryRegistrationSnapshot() ?: return null
         // 空き枠が足りない間はSDTの先頭sectionの再送ごとに、対象局の宣言した送出元すべてに受信機会を渡す。
         val constrained = terrestrialEitPids.any { sectionFilterHandles[it]?.isOpen != true }
         val order =
