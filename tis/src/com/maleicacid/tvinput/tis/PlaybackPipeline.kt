@@ -2351,7 +2351,11 @@ class PlaybackPipeline(
                     } else {
                         failure
                     }
-                onDecoderFailure(reportedFailure)
+                if (reportedFailure is MediaCodec.CodecException && reportedFailure.errorCode == CODEC_RENDER_NO_INIT) {
+                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED, reportedFailure.diagnosticInfo)
+                } else {
+                    onDecoderFailure(reportedFailure)
+                }
             }
         }
 
@@ -3770,6 +3774,8 @@ class PlaybackPipeline(
     // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
     @Suppress("TooManyFunctions")
     companion object {
+        // Android 15 MediaCodec::onReleaseOutputBuffer: obsolete Surface の NO_INIT。
+        private const val CODEC_RENDER_NO_INIT = -19
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 
