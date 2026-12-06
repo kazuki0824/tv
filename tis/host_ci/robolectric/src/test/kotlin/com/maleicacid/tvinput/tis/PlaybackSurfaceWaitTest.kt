@@ -17,6 +17,7 @@ import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
@@ -47,32 +48,37 @@ import java.util.concurrent.TimeUnit
 )
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PlaybackSurfaceWaitTest {
-    @Suppress("LongMethod", "MaxLineLength")
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun fixedCaptionPesConnectsTunerCallbackToSessionSelectionAndOff() {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val payloads = RealTsCaptionFactTest().captionPayloads(fixture.readBytes())
-        // 固定TSの先頭PESは管理データ。復号はControllerの実JNI経路で検査する。
-        val management = payloads.first()
+        // 実放送の連続する管理・本文PESを、それぞれ一度だけ受信する。
+        verifyTelevisionCaption(payloads[1], payloads[2])
+    }
 
-        fun deliver(
-            session: MaleicacidLiveSession,
-            sourceId: String,
-            pes: RealTsCaptionFactTest.CaptionPes = management,
-        ) {
-            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
-            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
-            val callback =
-                ReflectionHelpers.getField<(Long, String, ByteArray, CaptionTimestamp) -> Unit>(pipeline, "onSubtitlePes")
-            callback(7L, sourceId, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
-            val delivered = CountDownLatch(1)
-            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").executeData { delivered.countDown() }
-            check(delivered.await(5L, TimeUnit.SECONDS))
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-        }
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun selectionRetainsManagementWritingFormatBeforeFirstStatement() {
+        // AグループのFormat=10 (720×480) と、書式指定を含まない本文「ABC」。
+        fun pes(
+            hex: String,
+            pts: Long,
+        ) = RealTsCaptionFactTest.CaptionPes(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), pts)
+        verifyTelevisionCaption(
+            pes("80fff0000000000a3f011a6a706ea00000008736", 1_000L),
+            pes("80fff004000000103f00000c1f200000071c45450e414243c768", 2_000L),
+            distinguishUnprimed = true,
+        )
+    }
 
-        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
+    @Suppress("LongMethod", "MaxLineLength")
+    private fun verifyTelevisionCaption(
+        management: RealTsCaptionFactTest.CaptionPes,
+        statement: RealTsCaptionFactTest.CaptionPes,
+        distinguishUnprimed: Boolean = false,
+    ) {
+        withSurfaceWaitSession(audioOnly = false, caption = true) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val stream = service.streams.single { it.isCaption }
             val sourceId = TunerSelectionPolicy.subtitleSourceId(stream)
@@ -100,7 +106,17 @@ class PlaybackSurfaceWaitTest {
                         ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
                     ),
                 )
-            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            // 現世代からの再開通知を本番のSession callbackへ渡す。
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 6L))
+            val restart =
+                ReflectionHelpers.getField<
+                    (
+                        PlaybackPipeline.PlaybackGenerationRestart,
+                    ) -> Unit,
+                >(pipeline, "onPlaybackGenerationRestarted")
+            restart(PlaybackPipeline.PlaybackGenerationRestart(6L, PlaybackPipeline.StartResult(true, true, generation = 7L)))
+            awaitSession(session)
             ReflectionHelpers.setField(session, "currentGeneration", 7L)
             ReflectionHelpers.callInstanceMethod<Unit>(
                 session,
@@ -115,11 +131,11 @@ class PlaybackSurfaceWaitTest {
                 "prepareCaptionInput",
                 ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, stream),
             )
-            deliver(session, sourceId)
+            deliver(session, sourceId, management)
             val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
             session.onSetCaptionEnabled(true)
-            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            awaitSession(session)
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, trackId))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             check(selected.last() == trackId)
@@ -130,7 +146,6 @@ class PlaybackSurfaceWaitTest {
             check(selectedCaption.captionLanguageId == 1)
 
             val overlay = ReflectionHelpers.getField<CaptionOverlayView>(session, "captionOverlayView")
-            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val mediaSync = MediaSync()
             val clock = Shadow.extract<PlaybackStartupCleanupTest.NativeMediaSync>(mediaSync)
             ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor").callControl(5_000L) {
@@ -145,49 +160,46 @@ class PlaybackSurfaceWaitTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
             }
 
-            fun hasVisiblePixels(): Boolean {
-                val bitmap = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
-                try {
-                    overlay.draw(Canvas(bitmap))
-                    val pixels = IntArray(bitmap.width * bitmap.height)
-                    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                    return pixels.any { it ushr 24 != 0 }
-                } finally {
-                    bitmap.recycle()
-                }
-            }
             overlay.layout(0, 0, 1920, 1080)
-            caption.beginPlaybackGeneration(7L, false)
             awaitCaption()
-            check(!hasVisiblePixels())
-            // 選択済みの同じSessionへ管理・本文PESを受信順に届ける。
-            var displayed = false
-            for (pes in payloads) {
-                clock.mediaTimestamp =
-                    ReflectionHelpers.callConstructor(
-                        MediaTimestamp::class.java,
-                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, pes.ptsMillis * 1_000L),
-                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, System.nanoTime()),
-                        ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, 0.0f),
-                    )
-                deliver(session, sourceId, pes)
-                awaitCaption()
-                if (hasVisiblePixels()) {
-                    displayed = true
-                    break
-                }
-            }
-            check(displayed)
+            check(ReflectionHelpers.getField<AribCaptionController.CaptionViewport?>(caption, "viewport") == null)
+            val format = ReflectionHelpers.getField<(Long, PlaybackPipeline.VideoFormatInfo) -> Unit>(pipeline, "onVideoFormatDiscovered")
+            format(7L, PlaybackPipeline.VideoFormatInfo(0x02, "video/mpeg2", 720, 480, 4.0 / 3.0))
+            awaitSession(session)
+            awaitCaption()
+            val viewport = AribCaptionController.CaptionViewport(1920, 1080, 240, 0, 1440, 1080)
+            val actualViewport = ReflectionHelpers.getField<AribCaptionController.CaptionViewport?>(caption, "viewport")
+            check(actualViewport == viewport) { "expected=$viewport actual=$actualViewport" }
+            check(overlayPixels(overlay).all { it == 0 })
+            clock.mediaTimestamp =
+                ReflectionHelpers.callConstructor(
+                    MediaTimestamp::class.java,
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, statement.ptsMillis * 1_000L),
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, System.nanoTime()),
+                    ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, 0.0f),
+                )
+            deliver(session, sourceId, statement)
+            awaitCaption()
+            val actual = overlayPixels(overlay)
+            val expected = referencePixels(viewport, statement, management)
+            check(expected.any { it ushr 24 != 0 } && actual.contentEquals(expected))
+            if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
             session.onSetCaptionEnabled(false)
-            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {}
+            awaitSession(session)
             ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor").callControl(5_000L) {}
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             check(selected.last() == null)
             check(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack") == null)
             check(ReflectionHelpers.getField<Map<*, *>>(overlay, "layers").isEmpty())
-            check(!hasVisiblePixels())
+            check(overlayPixels(overlay).all { it == 0 })
         }
+    }
+
+    @Test
+    fun unadvertisedCaptionPidDoesNotPublishTrack() {
+        val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
+        val management = RealTsCaptionFactTest().captionPayloads(fixture.readBytes()).first()
         withSurfaceWaitSession(audioOnly = true, caption = false) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
@@ -201,10 +213,65 @@ class PlaybackSurfaceWaitTest {
                     ),
                 )
             ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
-            deliver(session, "subtitle:276")
+            deliver(session, "subtitle:276", management)
             check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
             check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
         }
+    }
+
+    private fun deliver(
+        session: MaleicacidLiveSession,
+        sourceId: String,
+        pes: RealTsCaptionFactTest.CaptionPes,
+    ) {
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val callback =
+            ReflectionHelpers.getField<(Long, String, ByteArray, CaptionTimestamp) -> Unit>(pipeline, "onSubtitlePes")
+        callback(7L, sourceId, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
+        awaitSession(session)
+    }
+
+    private fun awaitSession(session: MaleicacidLiveSession) {
+        val delivered = CountDownLatch(1)
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        executor.executeData { delivered.countDown() }
+        check(delivered.await(5L, TimeUnit.SECONDS))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun overlayPixels(view: CaptionOverlayView): IntArray {
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        try {
+            view.draw(Canvas(bitmap))
+            return IntArray(view.width * view.height).also {
+                bitmap.getPixels(it, 0, view.width, 0, 0, view.width, view.height)
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun referencePixels(
+        viewport: AribCaptionController.CaptionViewport,
+        statement: RealTsCaptionFactTest.CaptionPes,
+        management: RealTsCaptionFactTest.CaptionPes?,
+    ): IntArray {
+        val reference = CaptionOverlayView(RuntimeEnvironment.getApplication())
+        reference.layout(0, 0, viewport.overlayWidthPx, viewport.overlayHeightPx)
+        NativeAribCaptionRenderer(0x0008, false).use { renderer ->
+            check(renderer.setViewport(viewport.contentWidthPx, viewport.contentHeightPx))
+            management?.let { renderer.decodePes(it.payload, CaptionTimestamp.Pts(CaptionPtsMillis(it.ptsMillis))) }
+            val timestamp = CaptionTimestamp.Pts(CaptionPtsMillis(statement.ptsMillis))
+            val frame = renderer.decodePes(statement.payload, timestamp)
+            if (frame is NativeAribCaptionRenderer.DecodeResult.Rendered) {
+                val images = frame.frame.images
+                check(reference.showCaptionFrame("caption", images, viewport.contentLeftPx, viewport.contentTopPx))
+            } else {
+                check(management == null && frame == NativeAribCaptionRenderer.DecodeResult.NoOutput)
+            }
+        }
+        return overlayPixels(reference).also { reference.clearCaptionLayer("caption") }
     }
 
     @Suppress("LongMethod")
