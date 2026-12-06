@@ -1,4 +1,4 @@
-use crate::eit::{parse_eit_section_facts, EitEvent, H_EIT_PID, L_EIT_PID};
+use crate::eit::{parse_eit_section_facts, EitEvent};
 use crate::sections::{
     parse_section_header, section_crc_valid_with_header, SectionTracker, TABLE_REACQUISITION_AGE,
 };
@@ -20,6 +20,7 @@ struct Instance {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EitInstanceState {
+    pub pid: u16,
     pub table_id: u8,
     pub original_network_id: u16,
     pub transport_stream_id: u16,
@@ -138,7 +139,7 @@ impl EitInstances {
 
     #[cfg(test)]
     fn ingest(&mut self, section: &[u8]) {
-        self.ingest_at(H_EIT_PID, section, Instant::now());
+        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now());
     }
 
     pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant) {
@@ -223,37 +224,10 @@ impl EitInstances {
         instance.sections.insert(number, events);
     }
 
-    // p/fの同一表を両PIDで受信しても、完成判定と番組は常に同じ送出元を使う。
-    fn selected_instances(&self) -> impl Iterator<Item = (&TableKey, &Instance)> {
-        self.instances.iter().filter_map(|((key, pid), instance)| {
-            if key.0 == 0x4e {
-                let other_pid = if *pid == H_EIT_PID {
-                    L_EIT_PID
-                } else {
-                    H_EIT_PID
-                };
-                if let Some(other) = self.instances.get(&(*key, other_pid)) {
-                    let rank = |instance: &Instance, pid| {
-                        (
-                            instance.tracker.is_complete()
-                                && instance.safe.len() == instance.sections.len(),
-                            !instance.tracker.inconsistent,
-                            instance.safe.contains(&0),
-                            pid == H_EIT_PID,
-                        )
-                    };
-                    if rank(other, other_pid) > rank(instance, *pid) {
-                        return None;
-                    }
-                }
-            }
-            Some((key, instance))
-        })
-    }
-
     pub fn states(&self) -> Vec<EitInstanceState> {
-        self.selected_instances()
-            .map(|(key, value)| {
+        self.instances
+            .iter()
+            .map(|((key, pid), value)| {
                 let required: BTreeSet<u8> = if key.0 < 0x50 {
                     (0..=value.tracker.last_section_number.unwrap_or(0)).collect()
                 } else {
@@ -267,6 +241,7 @@ impl EitInstances {
                 let received: BTreeSet<u8> = value.sections.keys().copied().collect();
                 let missing: Vec<u8> = required.difference(&received).copied().collect();
                 EitInstanceState {
+                    pid: *pid,
                     table_id: key.0,
                     original_network_id: key.1,
                     transport_stream_id: key.2,
@@ -285,8 +260,9 @@ impl EitInstances {
     }
 
     pub fn events(&self) -> Vec<EitEvent> {
-        self.selected_instances()
-            .filter(|(key, _)| key.4)
+        self.instances
+            .iter()
+            .filter(|((key, _), _)| key.4)
             .flat_map(|(_, value)| value.sections.values().flatten().cloned())
             .collect()
     }

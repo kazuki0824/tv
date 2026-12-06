@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.TsPid
 
 /** 現在の収集に属する放送事実から、Program公開と削除の根拠を作る唯一のowner。 */
 internal class EpgPublicationPolicy {
@@ -14,7 +15,7 @@ internal class EpgPublicationPolicy {
     private var collection: Pair<Int, Long>? = null
 
     private data class VersionBounds(
-        val version: Int,
+        val versions: Map<TsPid, Int>,
         val current: Pair<Long, Long>?,
         val previous: Pair<Long, Long>?,
     )
@@ -36,24 +37,34 @@ internal class EpgPublicationPolicy {
         val byService = presentFollowing.groupBy { it.serviceKey }
         val authoritative = linkedMapOf<ServiceKey, Set<String>>()
         val windows = mutableListOf<AribEpgUpdateWindow>()
-        instances.filter(::isActualPresentFollowing).forEach { instance ->
-            val current = byService[instance.serviceKey].orEmpty()
-            val complete = EpgSectionPolicy.isComplete(profile, instance)
-            val safe = deletionIsSafe(profile, instance, current, complete)
+        instances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.forEach { (key, tables) ->
+            val current = byService[key].orEmpty()
+            val complete = tables.all { EpgSectionPolicy.isComplete(profile, it) }
+            val safe =
+                complete &&
+                    tables.all { table ->
+                        (0..EpgSectionPolicy.requiredLast(profile, table)).all { it in table.safeSections }
+                    } && current.all(::preservesIdentity)
+            val versions = tables.associate { it.pid to it.version }
             val keys = current.filter(::preservesIdentity).map { identity(it) }.toSet()
-            if (safe) authoritative[instance.serviceKey] = keys
-            val observed = observedBounds[instance.serviceKey]
+            if (safe) authoritative[key] = keys
+            val observed = observedBounds[key]
             val currentBounds = mergedBounds(profile, current, null)
-            val previousBounds = if (observed?.version == instance.version) observed.previous else observed?.current
+            val previousBounds =
+                when {
+                    observed == null || observed.versions.keys != versions.keys -> null
+                    observed.versions == versions -> observed.previous
+                    else -> observed.current
+                }
             val bounds = mergedBounds(profile, current, previousBounds)
             // 直前完成版だけを保持する。同じ版の再投影でもold/new区間を変えない。
-            if (complete) {
-                observedBounds[instance.serviceKey] = VersionBounds(instance.version, currentBounds, previousBounds)
+            if (safe) {
+                observedBounds[key] = VersionBounds(versions, currentBounds, previousBounds)
             }
             if (complete && bounds != null) {
                 windows +=
                     AribEpgUpdateWindow(
-                        serviceKey = instance.serviceKey,
+                        serviceKey = key,
                         windowStartMillis = bounds.first,
                         windowEndMillis = bounds.second,
                         validProgramStableIdentities = keys.toList().sorted(),
@@ -159,26 +170,42 @@ internal class EpgPublicationPolicy {
         val active =
             instances
                 .filter { it.currentNextIndicator && !it.inconsistent }
-                .associateBy { it.serviceKey to it.tableId }
-        return events.filter { event ->
-            val source = event.source
-            val instance = active[event.serviceKey to source.tableId]
-            instance != null && source.version == instance.version &&
-                source.sectionNumber in instance.safeSections &&
-                EpgSectionPolicy.accepts(profile, source.tableId, source.sectionNumber)
-        }
+                .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
+        val safe =
+            events.filter { event ->
+                val source = event.source
+                val table = active[Triple(event.serviceKey, source.tableId, source.pid)]
+                table != null && source.version == table.version && source.sectionNumber in table.safeSections &&
+                    EpgSectionPolicy.accepts(profile, source.tableId, source.sectionNumber)
+            }
+        return resolvePfSources(safe, instances)
     }
 
-    private fun deletionIsSafe(
-        profile: Int,
-        instance: EitInstanceState,
-        current: List<AribEvent>,
-        complete: Boolean,
-    ): Boolean {
-        val requiredLast = EpgSectionPolicy.requiredLast(profile, instance)
-        return complete &&
-            (0..requiredLast).all { it in instance.safeSections } &&
-            current.all(::preservesIdentity)
+    private fun resolvePfSources(
+        safe: List<AribEvent>,
+        instances: List<EitInstanceState>,
+    ): List<AribEvent> {
+        val layers = instances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.filterValues { it.size > 1 }
+        if (layers.isEmpty()) return safe
+        val pf =
+            safe.filter {
+                it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && it.serviceKey in layers &&
+                    preservesIdentity(it)
+            }
+        val sourceByEvent = mutableMapOf<Pair<ServiceKey, Int>, TsPid>()
+        for ((key, serviceEvents) in pf.groupBy { it.serviceKey }) {
+            val presentPid = EpgSectionPolicy.presentSource(layers.getValue(key), key)?.pid
+            for ((id, copies) in serviceEvents.groupBy { it.eventId }) {
+                // 現在欄の根拠を維持し、同じ番組はH、M、Lの順で一つのPIDから採る。
+                sourceByEvent[key to id] =
+                    copies.firstOrNull { it.source.pid == presentPid && it.source.sectionNumber == 0 }?.source?.pid
+                        ?: copies.minOf { it.source.pid }
+            }
+        }
+        return safe.filter {
+            it.source.tableId != EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID || !preservesIdentity(it) ||
+                it.source.pid == (sourceByEvent[it.serviceKey to it.eventId] ?: it.source.pid)
+        }
     }
 
     private fun mergedBounds(

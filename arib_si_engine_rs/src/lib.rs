@@ -14,7 +14,7 @@ use broadcast_clock::{parse_broadcast_clock, BroadcastClockFact};
 use ca_descriptor::MalformedCaDescriptorDiagnostic;
 use descriptors::json_escape;
 use discovery_requirements::DiscoveryProfile;
-use eit::{EitEvent, H_EIT_PID, L_EIT_PID};
+use eit::{EitEvent, H_EIT_PID, L_EIT_PID, M_EIT_PID};
 use jni::objects::{JByteArray, JClass, JObject, JString, JThrowable, JValue};
 use jni::sys::{jint, jintArray, jlong, jobject, jstring};
 use jni::JNIEnv;
@@ -168,7 +168,7 @@ impl ParserState {
         }
 
         let is_eit = matches!((pid, header.table_id), (H_EIT_PID, 0x4e..=0x6f))
-            || (pid == L_EIT_PID
+            || (matches!(pid, M_EIT_PID | L_EIT_PID)
                 && header.table_id == 0x4e
                 && self.collector.discovery_profile() == DiscoveryProfile::IsdbT);
         if is_eit {
@@ -1462,19 +1462,40 @@ mod tests {
         let following = eit_section(1432, 0, 1, 1);
         assert_eq!(state.ingest_section(0x0012, &following), STATUS_OK);
         let instances = build_si_collection_snapshot(&mut state).eit_instances;
-        assert_eq!(instances.len(), 1);
-        assert!(!instances[0].complete);
-        assert_eq!(instances[0].received_sections, [1]);
+        assert_eq!(instances.len(), 2);
+        assert!(instances.iter().all(|instance| !instance.complete));
+        assert_eq!(
+            (instances[0].pid, instances[0].received_sections.as_slice()),
+            (0x12, &[1][..])
+        );
+        assert_eq!(
+            (instances[1].pid, instances[1].received_sections.as_slice()),
+            (0x27, &[0][..])
+        );
         assert_eq!(state.ingest_section(0x0027, &following), STATUS_OK);
 
         // 不正な記述子を含むpresentへ完成根拠を与えない。H-EITに届いた別内容も矛盾扱いしない。
         let valid_present = eit_section(1432, 0, 0, 1);
         assert_eq!(state.ingest_section(0x0012, &valid_present), STATUS_OK);
         let snapshot = build_bulk_snapshot(&mut state);
-        assert!(snapshot.events.is_empty());
-        assert_eq!(snapshot.eit_instances.len(), 1);
-        assert!(snapshot.eit_instances[0].complete);
+        assert_eq!(snapshot.events.len(), 1);
+        assert_eq!(snapshot.events[0].source.pid, 0x27);
+        assert_eq!(snapshot.eit_instances.len(), 2);
+        assert!(snapshot
+            .eit_instances
+            .iter()
+            .all(|instance| instance.complete));
         assert_eq!(snapshot.eit_instances[0].safe_sections, [0, 1]);
+        assert_eq!(snapshot.eit_instances[1].safe_sections, [1]);
+
+        let mut medium = ParserState::default();
+        assert_eq!(medium.ingest_section(0x26, &following), STATUS_OK);
+        assert_eq!(medium.ingest_section(0x26, &valid_present), STATUS_OK);
+        let table = build_si_collection_snapshot(&mut medium)
+            .eit_instances
+            .remove(0);
+        assert_eq!(table.pid, 0x26);
+        assert!(table.complete);
 
         for profile in [DiscoveryProfile::Bs, DiscoveryProfile::Cs110] {
             let mut satellite = ParserState::default();

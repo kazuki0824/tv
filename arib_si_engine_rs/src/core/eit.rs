@@ -5,6 +5,7 @@ use crate::descriptors::{
 use crate::sections::parse_section_header;
 
 pub const H_EIT_PID: u16 = 0x0012;
+pub const M_EIT_PID: u16 = 0x0026;
 pub const L_EIT_PID: u16 = 0x0027;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

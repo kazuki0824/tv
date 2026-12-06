@@ -7,6 +7,7 @@ import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
+import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.common.ServiceKey
 
@@ -84,20 +85,12 @@ class CurrentProgramRatingResolver internal constructor(
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
-        val present =
-            snapshot.eitInstances.singleOrNull {
-                it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator
-            } ?: return EitAuthority.Unconfirmed
-        val presentSectionUnconfirmed =
-            present.inconsistent || 0 !in present.receivedSections || 0 !in present.safeSections || 0 in present.missingSections
-        if (presentSectionUnconfirmed) {
-            return EitAuthority.Unconfirmed
-        }
+        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key) ?: return EitAuthority.Unconfirmed
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")
         fun isPresent(source: com.maleicacid.tvinput.aribsi.AribProgramSource): Boolean =
-            source.tableId == 0x4e && source.version == present.version && source.sectionNumber == 0
+            source.pid == present.pid && source.tableId == 0x4e && source.version == present.version && source.sectionNumber == 0
         val events = snapshot.events.filter { it.serviceKey == key && isPresent(it.source) }
         val excluded = snapshot.excludedEventDescriptorFacts.any { it.serviceKey == key && isPresent(it.source) }
         if (events.isEmpty() && !excluded) return EitAuthority.AuthoritativeEmpty

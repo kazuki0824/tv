@@ -235,6 +235,7 @@ pub struct ServiceSemanticFactsDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EitInstanceDto {
+    pub pid: i32,
     pub original_network_id: i32,
     pub transport_stream_id: i32,
     pub service_id: i32,

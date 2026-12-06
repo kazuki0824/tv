@@ -574,7 +574,66 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    private fun verifyTerrestrialPfSources() {
+        val resolver =
+            com.maleicacid.tvinput.tis
+                .CurrentProgramRatingResolver { _, _, _, _, _ -> error("unexpected provider lookup") }
+        NativeAribSiParser().use { parser ->
+            fun send(
+                pid: Int,
+                number: Int,
+                last: Int,
+                id: Int,
+            ) {
+                val body = eitWithDescriptors(emptyList())
+                body[5] = 0xc1 or (if (pid == 0x12) 2 else 0)
+                body[6] = number
+                body[7] = last
+                body[15] = id
+                check(parser.ingestSection(TsPid(pid), section(body)) == SiStatus.OK)
+            }
+            send(0x27, 0, 2, 1)
+            send(0x27, 1, 2, 2)
+            send(0x27, 2, 2, 3)
+            send(0x12, 1, 1, 2)
+            val partial = parser.takeProgramPublishSnapshot()
+            check(partial.updateWindows.isEmpty())
+            val key = partial.events.first().serviceKey
+            check(resolver.currentEvent(partial, key, 0)?.source?.pid == TsPid(0x27))
+            send(0x12, 0, 1, 1)
+            val highAndLow = parser.takeProgramPublishSnapshot()
+            check(highAndLow.events.size == 3)
+            check(
+                highAndLow.events
+                    .single { it.eventId == 0x1203 }
+                    .source.pid == TsPid(0x27),
+            )
+            check(
+                highAndLow.updateWindows
+                    .single()
+                    .validProgramStableIdentities.size == 3,
+            )
+            send(0x26, 0, 1, 1)
+            send(0x26, 1, 1, 4)
+            val complete = parser.takeProgramPublishSnapshot()
+            val sources = complete.events.associate { (it.eventId and 0xff) to it.source.pid.value }
+            check(complete.events.size == 4 && sources == mapOf(1 to 0x12, 2 to 0x12, 3 to 0x27, 4 to 0x26))
+            check(complete.eitInstances.size == 3 && complete.eitInstances.all { it.complete })
+            check(resolver.currentEvent(complete, key, 0)?.source?.pid == TsPid(0x12))
+            val window = complete.updateWindows.single()
+            check(window.deletionAuthoritative && window.validProgramStableIdentities.size == 4)
+            // Hと同版・同番号で矛盾すると、Hだけが失効し、M/Lの事実を残して削除を止める。
+            send(0x12, 0, 1, 8)
+            val conflict = parser.takeProgramPublishSnapshot()
+            check(conflict.events.none { it.source.pid == TsPid(0x12) })
+            check(conflict.events.map { it.eventId and 0xff }.toSet() == setOf(1, 2, 3, 4))
+            check(conflict.updateWindows.none { it.deletionAuthoritative })
+            check(resolver.currentEvent(conflict, key, 0)?.source?.pid == TsPid(0x26))
+        }
+    }
+
     @Test fun eitInstanceCompletionKeepsTransportScopesAndVersionsSeparate() {
+        verifyTerrestrialPfSources()
         NativeAribSiParser().use { parser ->
             fun body(
                 number: Int,
