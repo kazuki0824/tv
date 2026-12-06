@@ -51,6 +51,16 @@ internal object EpgSectionPolicy {
         instance: EitInstanceState,
     ): Int = if (profile == SiDiscoveryProfile.ISDB_T) instance.lastSectionNumber else minOf(1, instance.lastSectionNumber)
 
+    @Suppress("MagicNumber")
+    fun hasCompleteActualPf(
+        profile: Int,
+        instances: List<EitInstanceState>,
+        key: ServiceKey,
+    ): Boolean {
+        val current = instances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
+        return current.isNotEmpty() && current.all { isComplete(profile, it) }
+    }
+
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     @Suppress("MagicNumber")
     fun isComplete(

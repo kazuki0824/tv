@@ -117,10 +117,9 @@ internal class SiCollectionRequirements(
                 key in snapshot.semanticFactsByServiceKey,
             )
             if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitPresentFollowing != false) {
-                val instances = snapshot.eitInstances.filter { it.tableId == 0x4e && it.serviceKey == key && it.currentNextIndicator }
                 require(
                     Key("EIT_PF_ACTUAL", key.originalNetworkId, key.transportStreamId, key.serviceId),
-                    instances.isNotEmpty() && instances.all { EpgSectionPolicy.isComplete(profile, it) },
+                    EpgSectionPolicy.hasCompleteActualPf(profile, snapshot.eitInstances, key),
                 )
             }
             if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitSchedule != false) {
