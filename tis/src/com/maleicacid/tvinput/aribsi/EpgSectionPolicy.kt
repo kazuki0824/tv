@@ -1,7 +1,20 @@
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.common.ServiceKey
+
 /** 番組公開に使う表とsectionの選択。SI解析器の受理範囲は変更しない。 */
 internal object EpgSectionPolicy {
+    @Suppress("MagicNumber")
+    fun presentSource(
+        instances: List<EitInstanceState>,
+        key: ServiceKey,
+    ): EitInstanceState? =
+        instances
+            .filter {
+                it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator && !it.inconsistent &&
+                    0 in it.receivedSections && 0 in it.safeSections && 0 !in it.missingSections
+            }.minByOrNull { it.pid }
+
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     @Suppress("MagicNumber")
     fun accepts(

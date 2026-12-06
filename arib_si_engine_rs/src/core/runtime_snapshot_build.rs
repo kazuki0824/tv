@@ -343,6 +343,7 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
 
 pub fn eit_instance(value: &EitInstanceState) -> EitInstanceDto {
     EitInstanceDto {
+        pid: i32::from(value.pid),
         original_network_id: i32::from(value.original_network_id),
         transport_stream_id: i32::from(value.transport_stream_id),
         service_id: i32::from(value.service_id),

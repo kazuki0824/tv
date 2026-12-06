@@ -658,4 +658,5 @@ data class EitInstanceState(
     val safeSections: List<Int>,
     val complete: Boolean,
     val inconsistent: Boolean,
+    val pid: TsPid = TsPid.EIT,
 )
