@@ -291,9 +291,9 @@ class TvProviderWriterProgramsTest {
                 check(writer.upsertPrograms(listOf(refreshed)).failures.isEmpty())
                 check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == "$details\n$free")
             }
-            val englishDescriptors = basic.descriptors.copy(shortEvents = listOf(short.copy(languageCode = "eng")))
-            val english = refreshed.copy(descriptors = englishDescriptors)
-            check(writer.upsertPrograms(listOf(english)).updated == 1)
+            val frenchDescriptors = basic.descriptors.copy(shortEvents = listOf(short.copy(languageCode = "fra")))
+            val french = refreshed.copy(descriptors = frenchDescriptors)
+            check(writer.upsertPrograms(listOf(french)).updated == 1)
             check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == free)
         }
     }
