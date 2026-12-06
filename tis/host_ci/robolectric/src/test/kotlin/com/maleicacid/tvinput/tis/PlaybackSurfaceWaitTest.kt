@@ -45,11 +45,11 @@ import java.util.concurrent.TimeUnit
     instrumentedPackages = ["com.maleicacid.tvinput.aribsi.AribSiEngine"],
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PlaybackSurfaceWaitTest {
     @Suppress("LongMethod", "MaxLineLength")
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun fixedCaptionPesConnectsTunerCallbackToSessionSelectionAndOff() {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val payloads = RealTsCaptionFactTest().captionPayloads(fixture.readBytes())
