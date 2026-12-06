@@ -385,8 +385,8 @@ class TvProviderWriter private constructor(
     private fun ProgramRecord.hasOtherTransportRating(): Boolean =
         EpgSectionPolicy.isOtherTransport(source.tableId) && descriptors.parentalRatings.isNotEmpty()
 
-    private fun ProgramRecord.withRegisteredRatingProfile(satelliteServices: Set<ServiceKey>?): ProgramRecord {
-        if (satelliteServices == null || !hasOtherTransportRating()) return this
+    private fun ProgramRecord.withRegisteredRatingProfile(satelliteServices: Set<ServiceKey>): ProgramRecord {
+        if (!hasOtherTransportRating()) return this
         val ratings =
             if (serviceKey in satelliteServices) {
                 descriptors.parentalRatings.mapNotNull {
