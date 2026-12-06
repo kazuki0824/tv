@@ -72,7 +72,9 @@ internal object EpgSectionPolicy {
                 else -> listOf(TsPid.EIT)
             }
         val current =
-            instances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator && it.pid in expected }
+            instances.filter {
+                it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator && it.pid in expected
+            }
         return expected.isNotEmpty() && expected.all { pid -> current.any { it.pid == pid } } &&
             current.all { isComplete(profile, it) }
     }

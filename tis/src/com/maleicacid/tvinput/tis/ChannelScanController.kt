@@ -83,7 +83,7 @@ class ChannelScanController(
         val diagnostic: ScanDiagnostic?,
         val clearLivePlaybackStaticallyEligibleServices: Int,
         val registrationReadyServices: Int = clearLivePlaybackStaticallyEligibleServices,
-        val finalRegistrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        val finalRegistrationSnapshot: ServiceRegistrationSnapshot? = null,
     ) {
         val mayPublishChannels: Boolean
             get() =
@@ -583,7 +583,7 @@ class ChannelScanController(
     private fun publishCurrentServiceSnapshot(
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>? = null,
-        registrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
         onChannelInserted: (Long) -> Unit = {},
     ): PublishSnapshotResult {
         if (mode == PublishMode.DIAGNOSTIC_ONLY) return PublishSnapshotResult(0)
@@ -756,7 +756,7 @@ class ChannelScanController(
     private fun serviceCountsFromSnapshot(
         candidate: ScanCandidate,
         requirements: SiCollectionRequirements,
-        transaction: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot,
+        transaction: ServiceRegistrationSnapshot,
     ): ServiceCounts {
         val expectedSmdSystem = expectedSmdBroadcastSystem(candidate)
         val completeness =
@@ -801,7 +801,7 @@ class ChannelScanController(
     private fun acquireFinalRegistrationSnapshot(
         policy: SiCollectionPolicy,
         finalizationStartedAt: Long,
-    ): com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? =
+    ): ServiceRegistrationSnapshot? =
         acquireFinalSnapshotWithinPolicy(
             policy = policy,
             finalizationStartedAt = finalizationStartedAt,
@@ -1047,7 +1047,7 @@ class ChannelScanController(
         generation: Long,
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>? = null,
-        registrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
         onChannelInserted: (Long) -> Unit = {},
     ): PublishSnapshotResult? =
         scanGenerationFence.publishIfCurrent(generation) {

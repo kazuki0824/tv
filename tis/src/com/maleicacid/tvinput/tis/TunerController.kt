@@ -1583,6 +1583,8 @@ class TunerController(
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) updateTerrestrialEitFilters(generation)
     }
 
+    // SDK非対象・SI未接続・snapshot未取得をその場で返し、成功時だけ購読順を更新する。
+    @Suppress("ReturnCount", "MaxLineLength")
     private fun refreshEitLayersFromSdt(
         generation: Long,
         firstSection: Boolean,

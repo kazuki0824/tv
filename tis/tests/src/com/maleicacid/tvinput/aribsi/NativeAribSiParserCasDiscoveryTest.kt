@@ -675,7 +675,12 @@ class NativeAribSiParserCasDiscoveryTest {
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
-                fun send(pid: TsPid, number: Int, id: Int) {
+
+                fun send(
+                    pid: TsPid,
+                    number: Int,
+                    id: Int,
+                ) {
                     val body = eitWithDescriptors(emptyList())
                     body[6] = number
                     body[7] = 1
@@ -688,10 +693,11 @@ class NativeAribSiParserCasDiscoveryTest {
                 if (completeLow) send(TsPid.L_EIT, 1, 6)
                 val before = parser.takeProgramPublishSnapshot()
                 check(before.events.any { it.source.pid == TsPid.L_EIT })
-                val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
-                    it[5] = 0xc3
-                    it[13] = 0xf1
-                }
+                val sdt =
+                    SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                        it[5] = 0xc3
+                        it[13] = 0xf1
+                    }
                 check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
                 val after = parser.takeProgramPublishSnapshot()
                 check(after.eitInstances.any { it.pid == TsPid.L_EIT })

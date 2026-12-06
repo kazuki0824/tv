@@ -34,12 +34,7 @@ internal class EpgPublicationPolicy {
             collection = profile to generation
         }
         // SDT更新後の旧送出元は、解析器の保持期間内でも公開・完成判定から除く。
-        val currentInstances =
-            instances.filter { instance ->
-                val flags = pfLayerFlags[instance.serviceKey]
-                profile != SiDiscoveryProfile.ISDB_T || !isActualPresentFollowing(instance) || flags == null ||
-                    instance.pid in EpgSectionPolicy.terrestrialPids(flags)
-            }
+        val currentInstances = instances.filter { isDeclaredSource(profile, it, pfLayerFlags[it.serviceKey]) }
         val selected = resolvePfSources(safeEvents(profile, events, currentInstances), currentInstances, pfLayerFlags)
         val presentFollowing = selected.filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
         val byService = presentFollowing.groupBy { it.serviceKey }
@@ -165,6 +160,14 @@ internal class EpgPublicationPolicy {
             descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
         )
     }
+
+    private fun isDeclaredSource(
+        profile: Int,
+        instance: EitInstanceState,
+        flags: Int?,
+    ): Boolean =
+        profile != SiDiscoveryProfile.ISDB_T || !isActualPresentFollowing(instance) || flags == null ||
+            instance.pid in EpgSectionPolicy.terrestrialPids(flags)
 
     private fun safeEvents(
         profile: Int,
