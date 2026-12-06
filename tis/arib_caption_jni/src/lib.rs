@@ -10,6 +10,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 const ARIBCC_CAPTIONTYPE_CAPTION: c_int = 0x80;
 const ARIBCC_CAPTIONTYPE_SUPERIMPOSE: c_int = 0x81;
@@ -775,7 +776,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
         return ptr::null_mut();
     };
     let batch = match parser.lock() {
-        Ok(mut guard) => guard.ingest(&bytes),
+        Ok(mut guard) => guard.ingest(Instant::now(), &bytes),
         Err(_) => {
             record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
             return ptr::null_mut();
@@ -895,7 +896,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
             return 0;
         };
         let pes = match parser.lock() {
-            Ok(guard) => guard.management_pes().map(<[u8]>::to_vec),
+            Ok(guard) => guard.management_pes(Instant::now()).map(<[u8]>::to_vec),
             Err(_) => {
                 record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
                 return 0;

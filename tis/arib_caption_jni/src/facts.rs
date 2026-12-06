@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 const DATA_IDENTIFIER_CAPTION: u8 = 0x80;
 const DATA_IDENTIFIER_SUPERIMPOSE: u8 = 0x81;
@@ -8,6 +9,7 @@ const CRC_BYTES: usize = 2;
 const MAX_ASSEMBLED_GROUP_BYTES: usize = 256 * 1024;
 const MAX_LANGUAGES: usize = 8;
 const MAX_MANAGEMENT_PES_BYTES: usize = 32 * 1024;
+const MANAGEMENT_LIFETIME: Duration = Duration::from_secs(180);
 const TMD_OFFSET_TIME: u8 = 0x02;
 const TMD_REAL_TIME: u8 = 0x01;
 
@@ -80,7 +82,7 @@ struct LinkedAssembly {
 pub struct CaptionFactParser {
     superimpose: bool,
     assemblies: BTreeMap<(u8, u8), LinkedAssembly>,
-    management_pes: Option<Vec<u8>>,
+    management_pes: Option<(Instant, Vec<u8>)>,
 }
 
 impl CaptionFactParser {
@@ -96,11 +98,12 @@ impl CaptionFactParser {
         self.management_pes = None;
     }
 
-    pub fn management_pes(&self) -> Option<&[u8]> {
-        self.management_pes.as_deref()
+    pub fn management_pes(&self, now: Instant) -> Option<&[u8]> {
+        let (received_at, pes) = self.management_pes.as_ref()?;
+        (now.duration_since(*received_at) <= MANAGEMENT_LIFETIME).then_some(pes.as_slice())
     }
 
-    pub fn ingest(&mut self, pes_payload: &[u8]) -> CaptionFactBatch {
+    pub fn ingest(&mut self, received_at: Instant, pes_payload: &[u8]) -> CaptionFactBatch {
         let mut out = CaptionFactBatch::default();
         let expected_identifier = if self.superimpose {
             DATA_IDENTIFIER_SUPERIMPOSE
@@ -163,7 +166,7 @@ impl CaptionFactParser {
                         if let Some((management, pes)) =
                             parse_management(expected_identifier, id_and_version, &assembled)
                         {
-                            self.management_pes = Some(pes);
+                            self.management_pes = Some((received_at, pes));
                             out.management = Some(management);
                             out.note(CaptionFactDisposition::Management);
                         } else {
@@ -395,21 +398,37 @@ mod tests {
     #[test]
     fn only_complete_management_is_replayed_until_input_reset() {
         let body = [
-            0x3f, 1, 0, b'j', b'p', b'n', 0xa0, 0, 0, 9, 0x1f, 0x20, 0, 0, 4, 0x9b, 0x39, 0x20, 0x53,
+            0x3f, 1, 0, b'j', b'p', b'n', 0xa0, 0, 0, 9, 0x1f, 0x20, 0, 0, 4, 0x9b, 0x39, 0x20,
+            0x53,
         ];
         let mut parser = CaptionFactParser::new(false);
-        parser.ingest(&payload(false, &[group(0, 1, 0, 1, &body[..5])]));
-        assert_eq!(parser.management_pes(), None);
-        parser.ingest(&payload(
-            false,
-            &[group(0, 1, 1, 1, &body[5..]), group(1, 0, 0, 0, &[0x3f])],
-        ));
+        parser.ingest(
+            Instant::now(),
+            &payload(false, &[group(0, 1, 0, 1, &body[..5])]),
+        );
+        assert_eq!(parser.management_pes(Instant::now()), None);
+        parser.ingest(
+            Instant::now(),
+            &payload(
+                false,
+                &[group(0, 1, 1, 1, &body[5..]), group(1, 0, 0, 0, &[0x3f])],
+            ),
+        );
         let expected = payload(false, &[group(0, 1, 0, 0, &body)]);
-        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
-        parser.ingest(&payload(false, &[group(0, 2, 0, 0, &body[..7])]));
-        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
+        assert_eq!(
+            parser.management_pes(Instant::now()),
+            Some(expected.as_slice())
+        );
+        parser.ingest(
+            Instant::now(),
+            &payload(false, &[group(0, 2, 0, 0, &body[..7])]),
+        );
+        assert_eq!(
+            parser.management_pes(Instant::now()),
+            Some(expected.as_slice())
+        );
         parser.reset();
-        assert_eq!(parser.management_pes(), None);
+        assert_eq!(parser.management_pes(Instant::now()), None);
     }
 
     #[test]
@@ -417,15 +436,57 @@ mod tests {
         let mut parser = CaptionFactParser::new(false);
         let japanese = [0x3f, 1, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0];
         let good = payload(false, &[group(0, 0, 0, 0, &japanese)]);
-        let facts = parser.ingest(&good);
+        let facts = parser.ingest(Instant::now(), &good);
         let first = &facts.management.as_ref().unwrap().languages[0];
         assert_eq!((&first.iso639, first.format), (b"jpn", 10));
 
         let english = [0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1];
-        let invalid = parser.ingest(&payload(false, &[group(0x20, 0, 0, 0, &english)]));
+        let invalid = parser.ingest(
+            Instant::now(),
+            &payload(false, &[group(0x20, 0, 0, 0, &english)]),
+        );
         assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
         assert!(invalid.management.is_none());
-        assert_eq!(parser.management_pes(), Some(good.as_slice()));
+        assert_eq!(parser.management_pes(Instant::now()), Some(good.as_slice()));
+    }
+
+    #[test]
+    fn management_expires_after_three_minutes_and_the_same_group_can_resume() {
+        let mut parser = CaptionFactParser::new(false);
+        let old = payload(
+            false,
+            &[group(
+                0,
+                0,
+                0,
+                0,
+                &[0x3f, 1, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0],
+            )],
+        );
+        let new = payload(
+            false,
+            &[group(
+                0,
+                0,
+                0,
+                0,
+                &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 0],
+            )],
+        );
+        let received_at = Instant::now();
+        parser.ingest(received_at, &old);
+        assert_eq!(
+            parser.management_pes(received_at + Duration::from_secs(180)),
+            Some(old.as_slice())
+        );
+        assert!(parser
+            .management_pes(received_at + Duration::from_secs(181))
+            .is_none());
+
+        let resumed_at = received_at + Duration::from_secs(181);
+        let resumed = parser.ingest(resumed_at, &new);
+        assert_eq!(resumed.management.unwrap().languages[0].format, 8);
+        assert_eq!(parser.management_pes(resumed_at), Some(new.as_slice()));
     }
 
     #[test]
@@ -435,7 +496,7 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0x01;
         let mut parser = CaptionFactParser::new(false);
-        let facts = parser.ingest(&payload(false, &[corrupt]));
+        let facts = parser.ingest(Instant::now(), &payload(false, &[corrupt]));
         assert_eq!(facts.management, None);
         assert_eq!(facts.disposition, CaptionFactDisposition::Invalid);
     }
@@ -448,10 +509,10 @@ mod tests {
         let last = second.len() - 1;
         second[last] ^= 0x01;
         let mut parser = CaptionFactParser::new(false);
-        let pending = parser.ingest(&payload(false, &[first]));
+        let pending = parser.ingest(Instant::now(), &payload(false, &[first]));
         assert_eq!(pending.management, None);
         assert_eq!(pending.disposition, CaptionFactDisposition::FragmentPending);
-        let invalid = parser.ingest(&payload(false, &[second]));
+        let invalid = parser.ingest(Instant::now(), &payload(false, &[second]));
         assert_eq!(invalid.management, None);
         assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
         assert!(parser.assemblies.is_empty());
@@ -463,10 +524,10 @@ mod tests {
         let first = group(0x00, 1, 0, 1, &body[..3]);
         let second = group(0x00, 1, 1, 1, &body[3..]);
         let mut parser = CaptionFactParser::new(false);
-        let pending = parser.ingest(&payload(false, &[first]));
+        let pending = parser.ingest(Instant::now(), &payload(false, &[first]));
         assert_eq!(pending.management, None);
         assert_eq!(pending.disposition, CaptionFactDisposition::FragmentPending);
-        let facts = parser.ingest(&payload(false, &[second]));
+        let facts = parser.ingest(Instant::now(), &payload(false, &[second]));
         assert_eq!(facts.disposition, CaptionFactDisposition::Management);
         let management = facts.management.expect("linked management");
         assert_eq!(management.languages.len(), 1);
@@ -478,14 +539,23 @@ mod tests {
     fn rejects_out_of_order_link_and_recovers_on_new_link_zero() {
         let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let mut parser = CaptionFactParser::new(false);
-        parser.ingest(&payload(false, &[group(0x00, 0, 0, 2, &body[..2])]));
+        parser.ingest(
+            Instant::now(),
+            &payload(false, &[group(0x00, 0, 0, 2, &body[..2])]),
+        );
         assert_eq!(
             parser
-                .ingest(&payload(false, &[group(0x00, 0, 2, 2, &body[2..])]))
+                .ingest(
+                    Instant::now(),
+                    &payload(false, &[group(0x00, 0, 2, 2, &body[2..])])
+                )
                 .management,
             None
         );
-        let facts = parser.ingest(&payload(false, &[group(0x00, 0, 0, 0, &body)]));
+        let facts = parser.ingest(
+            Instant::now(),
+            &payload(false, &[group(0x00, 0, 0, 0, &body)]),
+        );
         assert!(facts.management.is_some());
     }
 
@@ -493,7 +563,10 @@ mod tests {
     fn complete_superimpose_statement_with_reserved_tmd_is_invalid() {
         let body = [0x80, 0x12, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
-        let facts = parser.ingest(&payload(true, &[group(0x01, 0, 0, 0, &body)]));
+        let facts = parser.ingest(
+            Instant::now(),
+            &payload(true, &[group(0x01, 0, 0, 0, &body)]),
+        );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementInvalid);
         assert_eq!(facts.statement_time, None);
     }
@@ -502,7 +575,10 @@ mod tests {
     fn complete_superimpose_statement_with_malformed_stm_is_invalid() {
         let body = [0x40, 0x1a, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
-        let facts = parser.ingest(&payload(true, &[group(0x01, 0, 0, 0, &body)]));
+        let facts = parser.ingest(
+            Instant::now(),
+            &payload(true, &[group(0x01, 0, 0, 0, &body)]),
+        );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementInvalid);
         assert_eq!(facts.statement_time, None);
     }
@@ -511,7 +587,10 @@ mod tests {
     fn parses_superimpose_real_time_statement_stm() {
         let body = [0x40, 0x12, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
-        let facts = parser.ingest(&payload(true, &[group(0x01, 0, 0, 0, &body)]));
+        let facts = parser.ingest(
+            Instant::now(),
+            &payload(true, &[group(0x01, 0, 0, 0, &body)]),
+        );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementTimed);
         assert_eq!(
             facts.statement_time,
