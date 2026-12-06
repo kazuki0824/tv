@@ -307,7 +307,7 @@ PMT `data_component_id=0x0008`は字幕と文字スーパーの共通値であ�
 
 caption management dataの`num_languages / language_tag / ISO_639_language_code / DMF / DC / Format / TCS / rollup_mode`等、TIF track discoveryとpresentation policyに必要な有限の管理fieldはTIS caption pathのRust JNI boundaryで構造化する。KotlinにSTD-B24のbinary parserを第二正本として持たず、字幕本文・DRCS・文字組版・renderingはlibaribcaptionへ委ねる。caption management dataのlanguage setを字幕/文字スーパー言語のSSOTとし、PMTのgeneric ISO639 descriptorを代用しない。STD-B24のgeneric syntaxとして`language_tag=0..7`は放送factとして保持できるが、現行ISDB-T/BS/CS110運用profileでplayableとしてadvertiseするのはTR-B14/TR-B15の同時最大2言語かつ現行JNIが選択可能な`language_tag=0/1`だけとする。parseできてもdecode/select不能な`language_tag=2..7`を`TvTrackInfo`としてadvertiseしない。management data更新でlanguage setが変化した場合は安定したtrack identityを維持できる範囲で`notifyTracksChanged()`を更新する。
 
-字幕入力ごとのRust parserは、CRCと連結を検証した直近の管理groupを1件保持する。言語選択後に生成したdecoderへこのgroupだけを渡し、管理データの再送を待たずに次の本文を受信時の書式で描画する。入力の置換・連続性喪失・受信終了ではparserのresetまたは解放とともに破棄する。
+字幕入力ごとのRust parserは、CRC・連結・データユニットループ長を検証し、全データユニットを含む管理PESペイロードが32 KiB以内に収まる場合に限り、その管理グループの言語を公開してPESを1件保持する。言語選択後に生成したdecoderへこのgroupだけを渡し、管理データの再送を待たずに次の本文を受信時の書式で描画する。入力の置換・連続性喪失・受信終了ではparserのresetまたは解放とともに破棄する。
 
 字幕PESはprogram-synchronous経路として`TYPE_TS / SUBTYPE_PES`、字幕PID、ARIB利用設定の`streamId=0xBD`（`private_stream_1`）で取得し、独立PES dataの`data_identifier=0x80`を検証する。文字スーパーPESはasynchronous経路として同じAOSP PES filter APIを使うが、文字スーパーPID、`streamId=0xBF`（`private_stream_2`）、`data_identifier=0x81`を別契約として検証する。captionとsuperimposeを同じparser/filter pathへ流用しない。これらはTISが選ぶARIB利用設定であり、Tuner HALのPES capability・受理値域・wildcard契約は `../TUNER_HAL_DESIGN_JA.md` を正とし、本書では再掲しない。
 
