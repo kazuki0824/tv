@@ -450,7 +450,7 @@ index 0000000..3c9794d
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..4de4db6 100644
+index c770d0c..0637cfb 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -31,6 +31,7 @@
@@ -469,7 +469,23 @@ index c770d0c..4de4db6 100644
      int32_t getDrcOutputLoudness() const { return (mDrcOutputLoudness->value <= 0 ? -mDrcOutputLoudness->value * 4. + 0.5 : -1); }
 
  private:
-@@ -792,6 +794,8 @@ void C2SoftAacDec::process(
+@@ -611,6 +613,15 @@
+     }
+ #endif
+     if (codecConfig && size > 0u) {
++        // Finish old work with the old FDK channel positions and output configuration.
++        if (mOutputDelayCompensated > 0 || outputDelayRingBufferSamplesAvailable() > 0) {
++            drainInternal(DRAIN_COMPONENT_NO_EOS, pool, nullptr);
++            if (mSignalledError || outputDelayRingBufferSamplesAvailable() > 0) {
++                mSignalledError = true;
++                work->result = C2_CORRUPTED;
++                return;
++            }
++        }
+         // const_cast because of libAACdec method signature.
+         inBuffer[0] = const_cast<UCHAR *>(view.data() + offset);
+         inBufferLength[0] = size;
+@@ -792,6 +803,8 @@ void C2SoftAacDec::process(
              size_t numOutBytes =
                  mStreamInfo->frameSize * sizeof(int16_t) * mStreamInfo->numChannels;
 
@@ -478,7 +494,7 @@ index c770d0c..4de4db6 100644
              if (decoderErr == AAC_DEC_OK) {
                  if (!outputDelayRingBufferPutSamples(tmpOutBuffer,
                          mStreamInfo->frameSize * mStreamInfo->numChannels)) {
-@@ -845,15 +849,15 @@ void C2SoftAacDec::process(
+@@ -845,15 +858,15 @@ void C2SoftAacDec::process(
                      // mSignalledError = true;
                  // }
              } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
@@ -497,7 +513,7 @@ index c770d0c..4de4db6 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -1072,6 +1076,9 @@ void C2SoftAacDec::drainDecoder() {
+@@ -1072,6 +1085,9 @@ void C2SoftAacDec::drainDecoder() {
              ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
          }
 
@@ -507,7 +523,7 @@ index c770d0c..4de4db6 100644
          int32_t tmpOutBufferSamples = mStreamInfo->frameSize * mStreamInfo->numChannels;
          if (tmpOutBufferSamples > mOutputDelayCompensated) {
              tmpOutBufferSamples = mOutputDelayCompensated;
-@@ -1082,47 +1089,6 @@ void C2SoftAacDec::drainDecoder() {
+@@ -1082,47 +1098,6 @@ void C2SoftAacDec::drainDecoder() {
      }
  }
 

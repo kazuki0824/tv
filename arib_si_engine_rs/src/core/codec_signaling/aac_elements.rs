@@ -160,14 +160,12 @@ fn scan_lc_frame<'a>(
                 {
                     return None;
                 }
-                let tag = bits.read(4)? as u8;
+                let tag = bits.read_unique_element_tag(&mut tags[element], structural_disproof)?;
                 let tag_bit = 1 << tag;
-                let duplicate = tags[element] & tag_bit != 0;
                 let element_ref = (element as u8, tag);
                 let program = pce.as_ref().filter(|_| configuration == 0);
                 if program.is_some_and(|program| {
-                    duplicate
-                        || program.element_tags[element] & tag_bit == 0
+                    program.element_tags[element] & tag_bit == 0
                         || program
                             .arib_element_order
                             .is_some_and(|order| order.get(audio_elements) != Some(&element_ref))
@@ -175,16 +173,12 @@ fn scan_lc_frame<'a>(
                     *program_mismatch = true;
                     return None;
                 }
-                if duplicate {
-                    return None;
-                }
-                tags[element] |= tag_bit;
                 audio_elements += 1;
                 if let Some(slot) = next_element.next() {
                     *slot = element_ref;
                 }
                 let shared = if element == 1 && bits.read(1)? != 0 {
-                    let window = Window::read(&mut bits, frequency)?;
+                    let window = Window::read(&mut bits, frequency, None)?;
                     match bits.read(2)? {
                         1 => bits.skip(window.groups.len() * window.bands)?,
                         3 => return None,
@@ -200,6 +194,7 @@ fn scan_lc_frame<'a>(
                         frequency,
                         shared.as_ref(),
                         index == 1 && shared.is_some(),
+                        (element == 3).then_some(&mut *structural_disproof),
                     )?;
                     channels += 1;
                 }
@@ -373,12 +368,23 @@ struct Window {
 }
 
 impl Window {
-    fn read(bits: &mut AudioConfigBits<'_>, frequency: u8) -> Option<Self> {
+    fn read(
+        bits: &mut AudioConfigBits<'_>,
+        frequency: u8,
+        lfe_disproof: Option<&mut bool>,
+    ) -> Option<Self> {
         if bits.read(1)? != 0 {
             return None;
         }
-        let short = bits.read(2)? == 2;
-        bits.skip(1)?;
+        let sequence = bits.read(2)?;
+        let shape = bits.read(1)?;
+        if sequence != 0 || shape != 0 {
+            if let Some(disproved) = lfe_disproof {
+                *disproved = true;
+                return None;
+            }
+        }
+        let short = sequence == 2;
         let bands = bits.read(if short { 4 } else { 6 })? as usize;
         let mut groups = vec![1];
         if short {
@@ -390,6 +396,9 @@ impl Window {
                 }
             }
         } else if bits.read(1)? != 0 {
+            if let Some(disproved) = lfe_disproof {
+                *disproved = true;
+            }
             return None;
         }
         let (long, small) = match frequency {
@@ -418,13 +427,16 @@ fn channel(
     frequency: u8,
     shared: Option<&Window>,
     intensity_allowed: bool,
+    mut lfe_disproof: Option<&mut bool>,
 ) -> Option<()> {
+    // ISO/IEC 13818-7 §8.4.1: LFEでは最初の12スペクトル係数だけが非ゼロになり得る。
+    const LFE_COEFFICIENTS: usize = 12;
     let gain = bits.read(8)? as i32;
     let own;
     let window = if let Some(w) = shared {
         w
     } else {
-        own = Window::read(bits, frequency)?;
+        own = Window::read(bits, frequency, lfe_disproof.as_deref_mut())?;
         &own
     };
     let width = if window.short { 3 } else { 5 };
@@ -479,10 +491,20 @@ fn channel(
             if pos >= 1024 {
                 return None;
             }
-            bits.skip(4)?;
+            let amplitude = bits.read(4)?;
+            if let Some(disproved) = lfe_disproof.as_deref_mut() {
+                if pos >= LFE_COEFFICIENTS && amplitude != 0 {
+                    *disproved = true;
+                    return None;
+                }
+            }
         }
     }
     if bits.read(1)? != 0 {
+        if let Some(disproved) = lfe_disproof.as_deref_mut() {
+            *disproved = true;
+            return None;
+        }
         for _ in 0..if window.short { 8 } else { 1 } {
             let filters = bits.read(if window.short { 1 } else { 2 })?;
             if filters == 0 {
@@ -515,8 +537,18 @@ fn channel(
             }
             let dimension = if book <= 4 { 4 } else { 2 };
             let lines = (window.offsets[band + 1] - window.offsets[band]) * windows;
-            for _ in 0..lines / dimension {
+            for tuple in 0..lines / dimension {
                 let mut symbol = bits.symbol(book)?;
+                if let Some(disproved) = lfe_disproof.as_deref_mut() {
+                    // 各帯域の境界と12係数の境界は符号語をまたがない。
+                    let zero_symbol = if matches!(book, 1 | 2 | 5 | 6) { 40 } else { 0 };
+                    if window.offsets[band] + tuple * dimension >= LFE_COEFFICIENTS
+                        && symbol != zero_symbol
+                    {
+                        *disproved = true;
+                        return None;
+                    }
+                }
                 let radix = match book {
                     3 | 4 => 3,
                     7 | 8 => 8,
@@ -554,9 +586,145 @@ fn channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec_probe_dto::AacProbeStatusDto;
     use crate::codec_signaling::{
         frame_presentation_dto, probe_adts_configuration, AacConfigurationProbe,
     };
+
+    fn test_frame(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn same_type_duplicate_tag_is_corrupt_without_pce() {
+        for (header, duplicate, asc) in [
+            (
+                "fff84c000220045e5700c8000016400038",
+                "fff84c00022004b90000c8000006400038",
+                "118004c80000001000",
+            ),
+            (
+                "fff84c0002e004000020640001900002264000190000e0",
+                "fff84c0002e004000020640001900002064000190000e0",
+                "118004c40400211000",
+            ),
+            (
+                "fff84d00030004000000c800010320000c80000164000380",
+                "fff84d00030004000000c800010320000c80000064000380",
+                "11a0",
+            ),
+            (
+                "fff84d8003c004000000c800010320000c800011320000c8000306400038",
+                "fff84d8003c004000000c800010320000c800010320000c8000306400038",
+                "11b0",
+            ),
+        ] {
+            use crate::codec_signaling::check_inherited_aac_configuration;
+            let asc = test_frame(asc);
+            let accepted = test_frame(header);
+            let bad = test_frame(duplicate);
+            assert_eq!(
+                frame_presentation_dto(&accepted).status,
+                AacProbeStatusDto::Ready
+            );
+            assert_eq!(
+                frame_presentation_dto(&bad).status,
+                AacProbeStatusDto::Invalid
+            );
+            assert_eq!(
+                check_inherited_aac_configuration(&bad, &asc),
+                crate::codec_signaling::AacConfigurationMatchDto::Corrupt
+            );
+        }
+    }
+
+    #[test]
+    fn full_lfe_scan_applies_only_lfe_restrictions() {
+        use crate::codec_signaling::{check_inherited_aac_configuration, AacConfigurationMatchDto};
+        for (case, frame, corrupt) in [
+            (
+                "validLfe",
+                "fff84d8003c0044dca00c800010320000c800011320000c8000306400038",
+                false,
+            ),
+            (
+                "LfeKBD",
+                "fff84d8003c0045bac00c800010320000c800011320000c8000306410038",
+                true,
+            ),
+            (
+                "LfeLongStart",
+                "fff84d8003c004610600c800010320000c800011320000c8000306420038",
+                true,
+            ),
+            (
+                "LfeShort",
+                "fff84d8003e004947600c800010320000c800011320000c800030644000380",
+                true,
+            ),
+            (
+                "LfeLongStop",
+                "fff84d8003c004389e00c800010320000c800011320000c8000306460038",
+                true,
+            ),
+            (
+                "LfeTNS",
+                "fff84d8003c004454100c800010320000c800011320000c800030640008e",
+                true,
+            ),
+            (
+                "LfeLowCoefficient",
+                "fff84d800420048a6900c800010320000c800011320000c8000306400c02108538",
+                false,
+            ),
+            (
+                "LfeHighCoefficient",
+                "fff84d800420042ef700c800010320000c800011320000c8000306401003108538",
+                true,
+            ),
+            (
+                "SceKBD",
+                "fff84d8003c0044ddc00c820010320000c800011320000c8000306400038",
+                false,
+            ),
+            (
+                "SceShort",
+                "fff84d8003e004cdb600c8800010320000c800011320000c80003064000380",
+                false,
+            ),
+            (
+                "SceTNS",
+                "fff84d8003c004314b00c8001040c800032000044c8000320000c190000e",
+                false,
+            ),
+            (
+                "SceHighCoefficient",
+                "fff84d80042004775800c802006210a10320000c800011320000c8000306400038",
+                false,
+            ),
+        ] {
+            let frame = test_frame(frame);
+            let fact = frame_presentation_dto(&frame);
+            if corrupt {
+                assert_eq!(fact.status, AacProbeStatusDto::Invalid, "{case}");
+                assert_eq!(
+                    check_inherited_aac_configuration(&frame, &[0x11, 0xb0]),
+                    AacConfigurationMatchDto::Corrupt,
+                    "{case}"
+                );
+            } else {
+                assert!(fact.fixed_adts_configuration, "{case}");
+                assert_eq!(
+                    check_inherited_aac_configuration(&frame, &[0x11, 0xb0]),
+                    AacConfigurationMatchDto::Match,
+                    "{case}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn ancillary_length_requires_a_complete_field_payload_and_end() {
