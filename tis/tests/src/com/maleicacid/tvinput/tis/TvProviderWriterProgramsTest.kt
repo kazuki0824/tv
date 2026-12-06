@@ -31,6 +31,9 @@ import com.maleicacid.tvinput.db.ProgramRecord
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 // 一つの契約の試験集合・時系列を保持し、検証シナリオを分断しない。
 @Suppress("LargeClass", "TooManyFunctions")
@@ -118,6 +121,61 @@ class TvProviderWriterProgramsTest {
     }
 
     @Test
+    fun concurrentLiveAndDailyPublicationKeepsOnePresentRow() {
+        val store = FakeStore()
+        val live = TvProviderWriter("input.test", store, testOnly = true)
+        val daily = TvProviderWriter("input.test", store, testOnly = true)
+        val (present, _) = seedPresentFollowing(live)
+        store.programs.clear()
+        val schedule = present.copy(title = "schedule", source = present.source.copy(tableId = 0x50))
+        val liveIndexed = CountDownLatch(1)
+        val dailyStarted = CountDownLatch(1)
+        val dailyFinished = CountDownLatch(1)
+        store.afterProgramIndex = {
+            if (liveIndexed.count > 0) {
+                liveIndexed.countDown()
+                check(dailyStarted.await(5, TimeUnit.SECONDS))
+                // 直列化前の実装では、最初の照会後に別writerが空の同一区間へ挿入できる。
+                dailyFinished.await(1, TimeUnit.SECONDS)
+            }
+        }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val liveResult =
+                worker.submit<ProgramPublishCoordinator.ProgramPublishResult> {
+                    ProgramPublishCoordinator(live).publishWithUpdates(
+                        ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                        listOf(present),
+                        emptyList(),
+                        setOf(key),
+                    )
+                }
+            check(liveIndexed.await(5, TimeUnit.SECONDS))
+            dailyStarted.countDown()
+            val dailyResult =
+                ProgramPublishCoordinator(daily).publishWithUpdates(
+                    ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                    listOf(schedule),
+                    emptyList(),
+                    setOf(key),
+                )
+            dailyFinished.countDown()
+            val result = liveResult.get(5, TimeUnit.SECONDS)
+            check(result.failures.isEmpty() && dailyResult.failures.isEmpty())
+            check(result.inserted + dailyResult.inserted == 1)
+            check(
+                store.programs.values
+                    .single()
+                    .getAsString(TvContract.Programs.COLUMN_TITLE) == present.title,
+            )
+        } finally {
+            dailyStarted.countDown()
+            dailyFinished.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
     fun multipleProgramsUseOneProviderIndexQueryPerService() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
@@ -159,21 +217,20 @@ class TvProviderWriterProgramsTest {
             )
         check(writer.upsertProgramsForWindows(listOf(updatedBasic), emptyList()).updated == 1)
 
-        fun description() =
-            store.programs.values
-                .single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "first" }
-                .getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+        val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+
+        fun currentRow() = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+
+        fun description() = currentRow().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
         check(description() == "出演者の詳細\n映像: HD")
         val englishTexts = listOf(AribExtendedEventText("eng", "English"))
-        val english = detail.copy(descriptors = detail.descriptors.copy(extendedTexts = englishTexts))
-        check(writer.upsertProgramsForWindows(listOf(english), emptyList()).updated == 1)
-        check(description() == "出演者の詳細\n映像: HD")
-        val languageCandidates =
-            store.programs.values
-                .single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "first" }
-                .getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
-        check(languageCandidates.utf8Contains("出演者の詳細"))
-        check(languageCandidates.utf8Contains("English"))
+        for (update in listOf(detail, updatedBasic.copy(title = "改訂基本"))) {
+            val english = update.copy(descriptors = update.descriptors.copy(extendedTexts = englishTexts))
+            check(writer.upsertProgramsForWindows(listOf(english), emptyList()).updated == 1)
+            check(description() == "出演者の詳細\n映像: HD")
+            val blob = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(blob.utf8Contains("出演者の詳細") && blob.utf8Contains("English"))
+        }
         check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
         check(description() == "出演者の詳細\n映像: HD")
         verifyLongDescriptionSurvivesBlobLimit(writer, store, first)
@@ -218,6 +275,15 @@ class TvProviderWriterProgramsTest {
             val facts = org.json.JSONObject(blob.toString(Charsets.UTF_8))
             check(facts.getJSONObject("diagnostics").getBoolean("providerDataTruncated"))
             check(facts.getJSONArray("extendedItems").length() == 0)
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
+
+            val englishText = AribExtendedEventText("eng", "English details")
+            val englishDetail =
+                initial.copy(
+                    source = initial.source.copy(tableId = 0x58),
+                    descriptors = ProgramDescriptors(extendedTexts = listOf(englishText)),
+                )
+            check(writer.upsertPrograms(listOf(englishDetail)).failures.isEmpty())
             check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
 
             val refreshed = basic.copy(descriptors = basic.descriptors.copy(shortEvents = listOf(short)))
@@ -1322,6 +1388,7 @@ class TvProviderWriterProgramsTest {
         private var nextProgramId = 100L
         val channels = LinkedHashMap<Long, ContentValues>()
         val programs = LinkedHashMap<Long, ContentValues>()
+        var afterProgramIndex: (() -> Unit)? = null
         var programWindowQueryCount = 0
         var programUpdateCount = 0
 
@@ -1405,6 +1472,7 @@ class TvProviderWriterProgramsTest {
                 out.getOrPut(key.key) { mutableListOf() } +=
                     TvProviderWriter.ExistingProgramIndexEntry(id, start, end, values, key.tableId)
             }
+            afterProgramIndex?.invoke()
             return Result.success(out)
         }
 

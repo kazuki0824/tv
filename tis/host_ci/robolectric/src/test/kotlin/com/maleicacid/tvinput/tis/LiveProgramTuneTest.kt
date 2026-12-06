@@ -11,6 +11,7 @@ import android.database.MatrixCursor
 import android.media.tv.TvContract
 import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribService
@@ -33,6 +34,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -85,10 +87,82 @@ class LiveProgramTuneTest {
             }
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
             check(provider.writtenChannelIds.size == 2 && provider.writtenChannelIds.toSet() == setOf(1L, 2L))
+            executor.callControl(5_000L) {
+                verifyRejectedServicePublication(session, provider)
+                verifyVideoUpdatePreservesSchedule(session, provider)
+            }
         } finally {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             session.onRelease()
         }
+    }
+
+    private fun verifyRejectedServicePublication(
+        session: MaleicacidLiveSession,
+        provider: ChannelOnlyProvider,
+    ) {
+        val snapshot = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+        val invalid = facts.copy(smd = facts.smd.copy(semanticState = SmdSemanticState.UNDEFINED_BROADCAST_CLASS))
+        for ((i, rejected) in listOf(facts.copy(serviceType = 0xff), invalid).withIndex()) {
+            val current = snapshot.semanticFactsByServiceKey + (key to rejected)
+            // 別TSの番組変更により、各snapshotで実際に公開が起きることも確認する。
+            val events = snapshot.programs.events.map { if (it.serviceKey == key) it else it.copy(title = "新番組$i") }
+            val programs = snapshot.programs.copy(semanticFactsByServiceKey = current, events = events)
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                snapshot.copy(semanticFactsByServiceKey = current, programs = programs),
+            )
+            provider.writtenChannelIds.clear()
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            check(provider.writtenChannelIds == listOf(1L))
+        }
+    }
+
+    private fun verifyVideoUpdatePreservesSchedule(
+        session: MaleicacidLiveSession,
+        provider: ChannelOnlyProvider,
+    ) {
+        val snapshot = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val now = System.currentTimeMillis()
+        val present =
+            snapshot.programs.events
+                .single { it.serviceKey == key }
+                .copy(startTimeMillis = now - 5_000L)
+        val schedule =
+            present.copy(
+                eventId = 103,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 103),
+                startTimeMillis = now + 60_000L,
+                source = present.source.copy(tableId = 0x50),
+            )
+        val window =
+            AribEpgUpdateWindow(
+                serviceKey = key,
+                windowStartMillis = present.startTimeMillis,
+                windowEndMillis = schedule.startTimeMillis + schedule.durationMillis,
+                validProgramStableIdentities = listOf(checkNotNull(present.stableIdentity)),
+                deletionAuthoritative = true,
+            )
+        val programs = snapshot.programs.copy(events = listOf(present, schedule), updateWindows = listOf(window))
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = programs))
+        ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+        check(provider.obsoleteQueries > 0)
+        val queriesBeforeVideo = provider.obsoleteQueries
+        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+        val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "updateCurrentProgramVideoMetadata",
+            ClassParameter.from(Long::class.javaPrimitiveType, 7L),
+            ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
+        )
+        check(provider.lastVideoWidth == 1920)
+        check(provider.obsoleteQueries == queriesBeforeVideo)
     }
 
     @Suppress("LongMethod")
@@ -168,6 +242,8 @@ class LiveProgramTuneTest {
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
+        var obsoleteQueries = 0
+        var lastVideoWidth: Int? = null
 
         override fun onCreate() = true
 
@@ -180,6 +256,15 @@ class LiveProgramTuneTest {
             sortOrder: String?,
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
+                if (projection?.toList() ==
+                    listOf(
+                        TvContract.Programs._ID,
+                        TvContract.Programs.COLUMN_PACKAGE_NAME,
+                        TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+                    )
+                ) {
+                    obsoleteQueries++
+                }
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
             channelReads.incrementAndGet()
@@ -221,7 +306,9 @@ class LiveProgramTuneTest {
             uri: Uri,
             values: ContentValues?,
         ): Uri? {
-            writtenChannelIds += checkNotNull(values).getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+            val program = checkNotNull(values)
+            writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+            lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
         }
 
