@@ -220,6 +220,7 @@ pub struct ServiceSemanticFactsDto {
     pub free_ca_mode: Option<bool>,
     pub eit_present_following: Option<bool>,
     pub eit_schedule: Option<bool>,
+    pub eit_layer_flags: Option<i32>,
     pub smd: SmdSemanticFactsDto,
     pub missing_components: Vec<String>,
     pub semantic_diagnostics: Vec<String>,

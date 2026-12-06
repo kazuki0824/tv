@@ -486,6 +486,7 @@ data class ServiceSemanticFacts(
     val partialReception: Boolean = false,
     val eitPresentFollowing: Boolean? = null,
     val eitSchedule: Boolean? = null,
+    val eitLayerFlags: Int? = null,
 )
 
 data class MalformedCaDescriptorDiagnostic(

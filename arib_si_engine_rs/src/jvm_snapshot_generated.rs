@@ -701,6 +701,7 @@ fn build_service_semantic_facts<'local>(
     let free_ca_mode = boxed_bool(env, value.free_ca_mode)?;
     let eit_present_following = boxed_bool(env, value.eit_present_following)?;
     let eit_schedule = boxed_bool(env, value.eit_schedule)?;
+    let eit_layer_flags = boxed_int(env, value.eit_layer_flags)?;
     let smd = build_smd(env, &value.smd)?;
     let missing = string_list(env, &value.missing_components)?;
     let semantic = string_list(env, &value.semantic_diagnostics)?;
@@ -717,7 +718,7 @@ fn build_service_semantic_facts<'local>(
     let result = new_generated(
         env,
         "ServiceSemanticFactsDto",
-        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
+        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Integer;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
         &[
             JValue::Int(value.original_network_id),
             JValue::Int(value.transport_stream_id),
@@ -734,6 +735,7 @@ fn build_service_semantic_facts<'local>(
             JValue::Object(&free_ca_mode),
             JValue::Object(&eit_present_following),
             JValue::Object(&eit_schedule),
+            JValue::Object(&eit_layer_flags),
             JValue::Object(&smd),
             JValue::Object(&missing),
             JValue::Object(&semantic),
@@ -752,6 +754,7 @@ fn build_service_semantic_facts<'local>(
         free_ca_mode,
         eit_present_following,
         eit_schedule,
+        eit_layer_flags,
         smd,
         missing,
         semantic,

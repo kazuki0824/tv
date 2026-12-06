@@ -266,6 +266,7 @@ pub struct ServiceSemanticFacts {
     pub system_management: SystemManagementFacts,
     pub eit_present_following: Option<bool>,
     pub eit_schedule: Option<bool>,
+    pub eit_layer_flags: Option<u8>,
     pub missing_components: Vec<&'static str>,
     pub semantic_diagnostics: Vec<&'static str>,
     pub name: Option<String>,
@@ -1068,7 +1069,7 @@ impl ServiceDiscoveryEngine {
             {
                 let entry = self.service_entry_mut(tsid, onid, service_id);
                 if section[0] == 0x42 {
-                    entry.actual_sdt_eit_flags = Some(section[cursor + 2] & 0x03);
+                    entry.actual_sdt_eit_flags = Some(section[cursor + 2] & 0x1f);
                 }
                 entry.running_status = Some(running_status);
                 entry.free_ca_mode = Some(free_ca_mode);
@@ -1507,6 +1508,9 @@ impl ServiceDiscoveryCollector {
             semantic_facts_by_service.push(ServiceSemanticFacts {
                 eit_present_following: eit_flags.map(|flags| flags & 1 != 0),
                 eit_schedule: eit_flags.map(|flags| flags & 2 != 0),
+                eit_layer_flags: eit_flags
+                    .filter(|_| self.discovery_profile == DiscoveryProfile::IsdbT)
+                    .map(|flags| flags >> 2),
                 original_network_id: service.original_network_id,
                 transport_stream_id: service.transport_stream_id,
                 service_id: service.service_id,
@@ -2356,6 +2360,42 @@ mod tests {
             .insert((0x4010, 0x0004));
         assert!(collector.sdt_actual_complete_for_transport(0x0004, 0x4010));
         assert!(!collector.sdt_actual_complete_for_transport(0x7fe0, 0x4010));
+    }
+
+    #[test]
+    fn terrestrial_sdt_layer_flags_preserve_announced_eit_pids() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (version, layers) in [1, 2, 4, 3, 7].into_iter().enumerate() {
+            let flags = 0xe1 | (layers << 2);
+            let section = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x11,
+                0,
+                0x11,
+                0xc1 | (version as u8) << 1,
+                0,
+                0,
+                0,
+                0x22,
+                0xff,
+                0,
+                1,
+                flags,
+                0x80,
+                0,
+            ]);
+            collector.push_section(0x11, &section);
+            assert_eq!(
+                collector.state().semantic_facts_by_service[0].eit_layer_flags,
+                Some(layers)
+            );
+        }
+        collector.set_discovery_profile(DiscoveryProfile::Bs);
+        assert_eq!(
+            collector.state().semantic_facts_by_service[0].eit_layer_flags,
+            None
+        );
     }
 
     #[test]
