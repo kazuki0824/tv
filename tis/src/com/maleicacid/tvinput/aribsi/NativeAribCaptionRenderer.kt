@@ -20,7 +20,13 @@ class NativeAribCaptionRenderer(
     }
 
     private var handle: Long =
-        nativeCreateRenderer(dataComponentId, superimpose, languageId, factParser?.handle ?: 0L, SystemClock.elapsedRealtime())
+        nativeCreateRenderer(
+            dataComponentId,
+            superimpose,
+            languageId,
+            factParser?.handle ?: 0L,
+            SystemClock.elapsedRealtime(),
+        )
 
     sealed interface DecodeResult {
         data class Rendered(
