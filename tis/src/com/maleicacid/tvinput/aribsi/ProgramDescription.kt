@@ -65,30 +65,7 @@ data class ProgramDescription(
         val supplements: Supplements,
         val truncated: Boolean,
     ) {
-        fun retainedDetails(description: String): String? {
-            // BLOBの上限処理がジャンル名を短縮しても、標準列の旧補足と照合できる。
-            val fullGenre =
-                if (truncated && supplements.genreNames.isNotEmpty()) {
-                    val suffix = if (supplements.scrambled == null) emptyList() else supplements.lines().takeLast(1)
-                    val line = stripSuffix(description, suffix)?.substringAfterLast('\n')
-                    line?.takeIf { it.startsWith(GENRE_PREFIX) }?.removePrefix(GENRE_PREFIX)
-                } else {
-                    null
-                }
-            val names = fullGenre?.split('、').orEmpty()
-            val genreMatches =
-                names.size == supplements.genreNames.size &&
-                    names.zip(supplements.genreNames).all { (full, stored) -> full.startsWith(stored) }
-            val previousSupplements =
-                if (fullGenre != null &&
-                    genreMatches
-                ) {
-                    supplements.copy(genreNames = listOf(fullGenre))
-                } else {
-                    supplements
-                }
-            return stripSuffix(description, previousSupplements.lines())
-        }
+        fun retainedDetails(description: String): String? = stripSuffix(description, supplements.lines())
 
         private fun stripSuffix(
             description: String,

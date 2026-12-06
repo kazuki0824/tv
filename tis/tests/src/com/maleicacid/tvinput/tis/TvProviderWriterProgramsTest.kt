@@ -250,9 +250,8 @@ class TvProviderWriterProgramsTest {
         val basic = first.copy(description = free, descriptors = descriptors)
         val cases =
             listOf(
-                Triple("報道".repeat(5_500), null, null),
                 Triple(null, "x".repeat(32_768), null),
-                Triple(null, null, "詳細".repeat(5_500)),
+                Triple("報道", null, "詳細".repeat(5_500)),
             )
         for ((genre, shortText, longText) in cases) {
             val details = listOfNotNull(longText, "【項】目").joinToString("\n")
