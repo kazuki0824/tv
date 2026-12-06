@@ -415,5 +415,5 @@
   ],
   "reference_tool": "TSDuck 3.45-4798",
   "reference_section_command": "tstables --isdb --pid PID --tid TABLE_ID --all-sections --binary-output sections.bin test.ts",
-  "reference_tables_command": "tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 39 --pid 257 --pid 258 --pid 20 --pid 3932 --pid 8136 --xml-output tables.xml test.ts"
+  "reference_tables_command": "tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 39 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts"
 }
