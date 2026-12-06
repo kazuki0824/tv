@@ -9,6 +9,7 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
 import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.ServiceKey
 
 class CurrentProgramRatingResolver internal constructor(
@@ -85,8 +86,10 @@ class CurrentProgramRatingResolver internal constructor(
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
-        val basicPid = EpgSectionPolicy.basicTerrestrialPid(snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags)
-        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key, basicPid) ?: return EitAuthority.Unconfirmed
+        val flags = snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags
+        val basicPid = EpgSectionPolicy.basicTerrestrialPid(flags)
+        val declaredPids = flags?.takeIf { snapshot.discoveryProfile == SiDiscoveryProfile.ISDB_T }?.let(EpgSectionPolicy::terrestrialPids)
+        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key, basicPid, declaredPids) ?: return EitAuthority.Unconfirmed
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")

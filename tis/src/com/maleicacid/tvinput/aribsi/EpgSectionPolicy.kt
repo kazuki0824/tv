@@ -21,10 +21,12 @@ internal object EpgSectionPolicy {
         instances: List<EitInstanceState>,
         key: ServiceKey,
         basicPid: TsPid?,
+        declaredPids: List<TsPid>? = null,
     ): EitInstanceState? =
         instances
             .filter {
                 it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator && !it.inconsistent &&
+                    (declaredPids == null || it.pid in declaredPids) &&
                     0 in it.receivedSections && 0 in it.safeSections && 0 !in it.missingSections
             }.minWithOrNull(compareBy<EitInstanceState> { it.pid != basicPid }.thenBy { it.pid })
 
@@ -64,12 +66,13 @@ internal object EpgSectionPolicy {
         key: ServiceKey,
         eitLayerFlags: Int?,
     ): Boolean {
-        val current = instances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
         val expected =
             when (profile) {
                 SiDiscoveryProfile.ISDB_T -> terrestrialPids(eitLayerFlags ?: 0)
                 else -> listOf(TsPid.EIT)
             }
+        val current =
+            instances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator && it.pid in expected }
         return expected.isNotEmpty() && expected.all { pid -> current.any { it.pid == pid } } &&
             current.all { isComplete(profile, it) }
     }

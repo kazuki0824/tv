@@ -670,6 +670,38 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    @Test
+    fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
+        for (completeLow in listOf(false, true)) {
+            NativeAribSiParser().use { parser ->
+                announcePfLayers(parser, 5)
+                fun send(pid: TsPid, number: Int, id: Int) {
+                    val body = eitWithDescriptors(emptyList())
+                    body[6] = number
+                    body[7] = 1
+                    body[15] = id
+                    check(parser.ingestSection(pid, section(body)) == SiStatus.OK)
+                }
+                send(TsPid.EIT, 0, 1)
+                send(TsPid.EIT, 1, 2)
+                send(TsPid.L_EIT, 0, 5)
+                if (completeLow) send(TsPid.L_EIT, 1, 6)
+                val before = parser.takeProgramPublishSnapshot()
+                check(before.events.any { it.source.pid == TsPid.L_EIT })
+                val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                    it[5] = 0xc3
+                    it[13] = 0xf1
+                }
+                check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+                val after = parser.takeProgramPublishSnapshot()
+                check(after.eitInstances.any { it.pid == TsPid.L_EIT })
+                check(after.events.size == 2 && after.events.all { it.source.pid == TsPid.EIT })
+                val window = after.updateWindows.single()
+                check(window.deletionAuthoritative && window.validProgramStableIdentities.size == 2)
+            }
+        }
+    }
+
     @Test fun eitInstanceCompletionKeepsTransportScopesAndVersionsSeparate() {
         verifyTerrestrialPfSources()
         NativeAribSiParser().use { parser ->

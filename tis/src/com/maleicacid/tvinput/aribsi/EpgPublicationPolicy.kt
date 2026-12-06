@@ -33,12 +33,19 @@ internal class EpgPublicationPolicy {
             observedBounds.clear()
             collection = profile to generation
         }
-        val selected = resolvePfSources(safeEvents(profile, events, instances), instances, pfLayerFlags)
+        // SDT更新後の旧送出元は、解析器の保持期間内でも公開・完成判定から除く。
+        val currentInstances =
+            instances.filter { instance ->
+                val flags = pfLayerFlags[instance.serviceKey]
+                profile != SiDiscoveryProfile.ISDB_T || !isActualPresentFollowing(instance) || flags == null ||
+                    instance.pid in EpgSectionPolicy.terrestrialPids(flags)
+            }
+        val selected = resolvePfSources(safeEvents(profile, events, currentInstances), currentInstances, pfLayerFlags)
         val presentFollowing = selected.filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
         val byService = presentFollowing.groupBy { it.serviceKey }
         val authoritative = linkedMapOf<ServiceKey, Set<String>>()
         val windows = mutableListOf<AribEpgUpdateWindow>()
-        instances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.forEach { (key, tables) ->
+        currentInstances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.forEach { (key, tables) ->
             val current = byService[key].orEmpty()
             val complete = EpgSectionPolicy.hasCompleteActualPf(profile, tables, key, pfLayerFlags[key])
             val safe = complete && current.all(::preservesIdentity)
