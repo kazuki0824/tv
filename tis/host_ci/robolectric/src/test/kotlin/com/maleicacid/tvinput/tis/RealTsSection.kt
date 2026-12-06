@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit
 internal data class RealTsSection(
     val pid: Int,
     val bytes: ByteArray,
+    val packet: Int,
 )
 
 internal fun deliverIfOpen(
@@ -70,7 +71,7 @@ internal fun sectionEvent(section: RealTsSection): SectionEvent =
 
 internal fun awaitIdle(owner: ControllerSerialExecutor) {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-    val reached = java.util.concurrent.CountDownLatch(1)
+    val reached = CountDownLatch(1)
     // dataと同じ優先度の末尾へ入れ、dequeueと実行開始の間も完了と誤認しない。
     while (true) {
         try {
@@ -88,7 +89,7 @@ internal fun awaitIdle(owner: ControllerSerialExecutor) {
     owner.submitControl { }.get(5, TimeUnit.SECONDS)
 }
 
-private fun runHal(
+internal fun runHal(
     input: File,
     expected: JSONObject,
     references: List<JSONObject>,
@@ -129,14 +130,15 @@ private fun readSections(
         val sections =
             (0 until count).map { sequence ->
                 assertEquals("配送順序", sequence, stream.readInt())
-                check(stream.readInt() in 0..expected.getInt("complete_packets"))
+                val packet = stream.readInt()
+                check(packet in 1..expected.getInt("complete_packets"))
                 val pid = stream.readInt()
                 checkNotNull(TsPid.fromOrNull(pid))
                 val length = stream.readInt()
                 check(length.toLong() in 3..SectionFilterPolicy.MAX_SECTION_EVENT_BYTES)
                 val bytes = ByteArray(length)
                 stream.readFully(bytes)
-                RealTsSection(pid, bytes)
+                RealTsSection(pid, bytes, packet)
             }
         assertEquals("終了報告", -1, stream.readInt())
         assertEquals(expected.getInt("complete_packets"), stream.readInt())
@@ -147,7 +149,7 @@ private fun readSections(
         sections
     }
 
-private fun verifySections(
+internal fun verifySections(
     sections: List<RealTsSection>,
     references: List<JSONObject>,
 ) {
@@ -168,7 +170,7 @@ private fun verifySections(
 
 internal fun objects(array: JSONArray): List<JSONObject> = (0 until array.length()).map(array::getJSONObject)
 
-private fun sha256(bytes: ByteArray): String =
+internal fun sha256(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 
 internal fun realTsSections(): Pair<JSONObject, List<RealTsSection>> {
