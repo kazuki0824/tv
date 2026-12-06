@@ -2352,7 +2352,11 @@ class PlaybackPipeline(
                         failure
                     }
                 if (reportedFailure is MediaCodec.CodecException && reportedFailure.errorCode == CODEC_RENDER_NO_INIT) {
-                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED, reportedFailure.diagnosticInfo)
+                    failPlayback(
+                        generation,
+                        PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
+                        reportedFailure.diagnosticInfo,
+                    )
                 } else {
                     onDecoderFailure(reportedFailure)
                 }
