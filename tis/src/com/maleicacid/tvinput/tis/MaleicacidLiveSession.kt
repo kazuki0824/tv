@@ -1677,7 +1677,17 @@ class MaleicacidLiveSession(
         onlyService: ServiceKey? = null,
     ) {
         if (programProviderDirty.getAndSet(false)) programPublishCoordinator.invalidateProviderState()
-        if (onlyService != null && !currentServicePolicy().registrationReady) return
+        val decision = currentServicePolicy()
+        if (onlyService != null && !decision.registrationReady) return
+        val excluded =
+            currentService.takeIf {
+                decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.UNSUPPORTED ||
+                    decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.INVALID
+            }
+        val allowed =
+            onlyService?.let { setOf(it) } ?: excluded?.let { key ->
+                (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey }).filterNot { it == key }.toSet()
+            }
         val result =
             programPublishCoordinator.publishWithUpdates(
                 mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
@@ -1688,7 +1698,7 @@ class MaleicacidLiveSession(
                     } else {
                         emptyList()
                     },
-                allowedServiceKeys = onlyService?.let { setOf(it) },
+                allowedServiceKeys = allowed,
             )
         if (result.failures.isNotEmpty()) {
             android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "live Programs 更新失敗=${result.failures}")
