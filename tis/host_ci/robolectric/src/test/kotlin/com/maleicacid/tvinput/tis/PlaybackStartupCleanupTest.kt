@@ -2,6 +2,7 @@ package com.maleicacid.tvinput.tis
 
 import android.graphics.SurfaceTexture
 import android.media.MediaSync
+import android.media.MediaTimestamp
 import android.media.PlaybackParams
 import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
@@ -172,6 +173,10 @@ class PlaybackStartupCleanupTest {
         val events = mutableListOf<String>()
         var rejectCleanup = false
         var connected = false
+        var mediaTimestamp: MediaTimestamp? = null
+
+        @Implementation
+        fun getTimestamp(): MediaTimestamp? = mediaTimestamp
 
         @Implementation(methodName = "__constructor__")
         private fun construct() = Unit
