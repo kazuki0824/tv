@@ -112,7 +112,8 @@ data class ProgramDescription(
             existing: String?,
             detailOnly: Boolean = false,
         ): String? {
-            if (detailOnly && existing != null && previous?.language != null && previous.language == current.language) {
+            val sameLanguage = previous?.language != null && previous.language == current.language
+            if (detailOnly && existing != null && sameLanguage) {
                 return existing
             }
             val retained =
