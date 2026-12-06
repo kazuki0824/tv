@@ -721,7 +721,7 @@ fn event_diagnostic_text(event: &EitEvent) -> String {
 pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
     let provider = event_provider_fields(&value.descriptors);
     let scope = Some(DescriptorSectionScope {
-        pid: Some(18),
+        pid: Some(value.pid),
         table_id: Some(value.table_id),
         table_id_extension: Some(value.service_id),
         version: Some(value.version),
@@ -779,7 +779,7 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
         extended_description: provider.extended_description,
         event_scope: value.scope.as_str().to_string(),
         source: ProgramSourceDto {
-            pid: 18,
+            pid: i32::from(value.pid),
             table_id: i32::from(value.table_id),
             version: i32::from(value.version),
             section_number: i32::from(value.section_number),
