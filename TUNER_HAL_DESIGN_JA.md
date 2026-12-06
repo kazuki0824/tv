@@ -98,7 +98,7 @@ product-default の能力閉包は、16件の Section Filter を公開したま�
 
 Playback DVRの能力選択における`PlaybackBytes` claimは、実行時`PlaybackConsumeTxn`のprocessing bufferと同じ`min(FMQ容量, 188×256)` bytesを対象とする。能力選択ではFMQ容量未確定のため上限48,128 bytes/Playback DVRを使用し、product-default最大8件に対する共有予算は385,024 bytesとする。実行時の`CapacityLedger.reserve_playback_processing()`はconfigure後の実FMQ容量に応じた必要量だけを予約する。旧1件8MiBの固定課金は実際のprocessing buffer割当に対応しないため使用せず、DVR FMQ本体の予算は従来どおり別の`FmqBytes`で扱う。
 
-Section Filter の使用数が公開 `numSectionFilter` に達した後の追加 `openFilter(TYPE_TS, SUBTYPE_SECTION, ...)` は `UNAVAILABLE` とし、既存filterを破壊せず過剰予約しない。TIS の dynamic filter preflight / retry は `tis/DESIGN_JA.md`、B1 の ECM-only 契約は `開発規則.md` を正とし、本書では再定義しない。
+Section Filter の使用数が公開 `numSectionFilter` に達した後の追加 `openFilter(TYPE_TS, SUBTYPE_SECTION, ...)` は `UNAVAILABLE` とし、既存filterを破壊せず過剰予約しない。TIS の dynamic filter 購読・open失敗時の再要求は `tis/DESIGN_JA.md`、B1 の ECM-only 契約は `開発規則.md` を正とし、本書では再定義しない。
 
 #### `DemuxCapabilities.linkCaps` / `numBytesInSectionFilter` 固定契約
 

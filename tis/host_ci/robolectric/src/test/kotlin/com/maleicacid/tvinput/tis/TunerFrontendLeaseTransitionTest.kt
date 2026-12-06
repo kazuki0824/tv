@@ -657,6 +657,7 @@ class TunerFrontendLeaseTransitionTest {
         fun frontendHandle(): Int? = ReflectionHelpers.getField(actual, "mFrontendHandle")
 
         var sectionFilterCount = 32
+        var demuxCapabilitiesAvailable = true
         var sectionFilterCapacityReached: () -> Boolean = { false }
         var fullClosed = 0
         var failNextFullClose = false
@@ -747,7 +748,8 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        fun getDemuxCapabilities(): DemuxCapabilities {
+        fun getDemuxCapabilities(): DemuxCapabilities? {
+            if (!demuxCapabilitiesAvailable) return null
             val constructor = DemuxCapabilities::class.java.declaredConstructors.single { it.parameterCount == 14 }
             constructor.isAccessible = true
             return constructor.newInstance(

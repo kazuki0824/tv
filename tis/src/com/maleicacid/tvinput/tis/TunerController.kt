@@ -67,7 +67,6 @@ class TunerController(
     interface SectionFilterHandle : AutoCloseable {
         val pid: TsPid
         val isOpen: Boolean
-        val filterObjectCount: Int get() = if (isOpen) 1 else 0
     }
 
     data class ResolvedChannel(
@@ -154,7 +153,6 @@ class TunerController(
         @Volatile private var closing = false
         val isClosed: Boolean get() = artifacts.isEmpty()
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
-        override val filterObjectCount: Int get() = artifacts.size
 
         fun recordInputDeliveryLossIfCurrent(
             ingest: SectionIngestController?,
@@ -213,7 +211,6 @@ class TunerController(
         private val reason: String,
     ) : SectionFilterHandle {
         override val isOpen: Boolean get() = false
-        override val filterObjectCount: Int get() = 0
 
         override fun close() = Unit
 
@@ -1198,23 +1195,17 @@ class TunerController(
         return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) { createSectionFilter(pid, generation) }
     }
 
-    private fun currentSectionFilterObjectCount(): Int = sectionFilterHandles.values.sumOf { it.filterObjectCount }
-
-    @Suppress("MaxLineLength")
-    private fun sectionFilterCapacity(tunerInstance: Tuner): Int = tunerInstance.demuxCapabilities?.sectionFilterCount ?: 0
-
-    private fun releaseLowerPriorityEit(
-        pid: TsPid,
-        maxOccupied: Int,
-    ): Boolean {
-        val requested = pid !in eitLayerPids || pid in terrestrialEitPids
-        if (maxOccupied < 0 || frontendLeaseType != FrontendSettings.TYPE_ISDBT || !requested) return false
-        val before = currentSectionFilterObjectCount()
-        for (layer in terrestrialEitPids.asReversed()) {
-            if (layer == pid || currentSectionFilterObjectCount() <= maxOccupied) break
-            closeSectionFilterOnController(layer)
-        }
-        return currentSectionFilterObjectCount() < before
+    private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
+        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return false
+        if (pid in eitLayerPids && pid !in terrestrialEitPids) return false
+        val lower =
+            terrestrialEitPids
+                .asReversed()
+                .takeWhile { it != pid }
+                .firstOrNull { sectionFilterHandles[it]?.isOpen == true }
+                ?: return false
+        closeSectionFilterOnController(lower)
+        return true
     }
 
     private fun openSectionFilterObject(
@@ -1231,9 +1222,9 @@ class TunerController(
                 callback,
             )
 
-        // 他demuxが枠を返していれば既存の受信を保つ。実際に拒否された場合だけ低優先EITの枠を譲る。
+        // SDKのopen結果だけを受付の正本とし、実際の失敗時だけ低優先EITを解放して一度再要求する。
         var filter = open()
-        if (filter == null && tuneAccepted && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1)) {
+        if (filter == null && tuneAccepted && releaseLowerPriorityEit(pid)) {
             filter = open()
         }
         if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
@@ -1250,16 +1241,6 @@ class TunerController(
     ): SectionFilterHandle {
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
-        val requestedObjects = sectionSettingsForPid(pid, eitPfActualOnly).size
-        val capacity = sectionFilterCapacity(tunerInstance)
-        if (pid !in eitLayerPids) releaseLowerPriorityEit(pid, capacity - requestedObjects)
-        val currentObjects = currentSectionFilterObjectCount()
-        if (capacity <= 0 || currentObjects > capacity - requestedObjects) {
-            val detail =
-                "section filter capacity不足 current=$currentObjects requested=$requestedObjects capacity=$capacity"
-            Log.w(LogTags.TIS, "$detail inputId=$inputId pid=$pid generation=$generation")
-            return UnavailableSectionFilterHandle(pid, detail)
-        }
         val artifacts = mutableListOf<SectionFilterArtifact>()
         val handle = TunerSectionFilterHandle(pid, artifacts, generation)
         val callback =
@@ -1586,12 +1567,25 @@ class TunerController(
         generation: Long = tuneGeneration,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
+        var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
-            { replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) { openProgramMapFilter(it) } },
-            { replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) { openEcmFilter(it) } },
-            { replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) { openEmmFilter(it) } },
+            {
+                releasedFilter =
+                    replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) { openProgramMapFilter(it) } || releasedFilter
+            },
+            {
+                releasedFilter =
+                    replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) { openEcmFilter(it) } || releasedFilter
+            },
+            {
+                releasedFilter =
+                    replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) { openEmmFilter(it) } || releasedFilter
+            },
         )
-        if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) updateTerrestrialEitFilters(generation)
+        if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
+            if (releasedFilter) failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
+            updateTerrestrialEitFilters(generation)
+        }
     }
 
     // SDK非対象・SI未接続・snapshot未取得をその場で返し、成功時だけ購読順を更新する。
@@ -1603,8 +1597,8 @@ class TunerController(
         if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return null
         val ingest = sectionIngestController ?: return null
         val snapshot = ingest.tryRegistrationSnapshot() ?: return null
-        // 空き枠が足りない間はSDTの先頭sectionの再送ごとに、対象局の宣言した送出元すべてに受信機会を渡す。
-        val constrained = terrestrialEitPids.any { sectionFilterHandles[it]?.isOpen != true }
+        // 実際のopen拒否が続く間だけSDT先頭sectionで購読順を回す。
+        val constrained = terrestrialEitPids.any { it in failedTerrestrialEitPids && it in sectionPidsDeniedByTuner }
         val order =
             when {
                 !constrained -> emptyList()
@@ -1624,13 +1618,10 @@ class TunerController(
     private fun updateTerrestrialEitFilters(generation: Long) {
         val installed = sectionFilterHandles.keys.intersect(eitLayerPids)
         val allOpen = terrestrialEitPids.all { sectionFilterHandles[it]?.isOpen == true }
-        if (installed.size == terrestrialEitPids.size && allOpen) return
-        val capacity = tuner?.let(::sectionFilterCapacity) ?: return
-        val occupied = sectionFilterHandles.filterKeys { it !in eitLayerPids }.values.sumOf { it.filterObjectCount }
-        val available = terrestrialEitPids.take((capacity - occupied).coerceAtLeast(0)).toSet()
+        if (installed.size == terrestrialEitPids.size && allOpen && failedTerrestrialEitPids.isEmpty()) return
         SectionFilterPolicy.replaceDynamicPids(
             current = installed.toMutableSet(),
-            next = available,
+            next = terrestrialEitPids.toSet(),
             close = ::closeSectionFilterOnController,
             open = { pid ->
                 SectionFilterPolicy
@@ -1721,15 +1712,23 @@ class TunerController(
         failedWhileRequested: MutableSet<TsPid>,
         next: Set<TsPid>,
         opener: (TsPid) -> SectionFilterHandle,
-    ) {
+    ): Boolean {
+        var released = false
         SectionFilterPolicy.replaceDynamicPids(
             current,
             next,
-            close = { pid -> if (pid !in initialSectionPids) closeSectionFilter(pid) },
+            close = { pid ->
+                if (pid !in initialSectionPids) {
+                    val owned = pid in sectionFilterHandles
+                    closeSectionFilterOnController(pid)
+                    if (owned && pid !in sectionFilterHandles) released = true
+                }
+            },
             open = { pid -> opener(pid).isOpen },
             isOpen = { pid -> sectionFilterHandles[pid]?.isOpen == true },
             failedWhileRequested = failedWhileRequested,
         )
+        return released
     }
 
     @Suppress("unused")

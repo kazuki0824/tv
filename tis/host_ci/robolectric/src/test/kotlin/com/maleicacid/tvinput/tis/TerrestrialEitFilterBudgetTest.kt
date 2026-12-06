@@ -52,6 +52,20 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun unavailableCapabilityQueryDoesNotPreventFilterAdmission() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.demuxCapabilitiesAvailable = false
+            check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_ONE)
+            deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_HIGH_AND_LOW)
+            check(TsPid(0x101) in filters && TsPid.EIT in filters && TsPid.L_EIT in filters)
+        }
+    }
+
+    @Test
     fun fixedBootTargetKeepsAnnouncedScheduleWithoutPf() {
         val target = ServiceKey(0x22, 0x11, 1)
         withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
@@ -195,6 +209,7 @@ class TerrestrialEitFilterBudgetTest {
             sdk.sectionFilterCount = 16
 
             fun filters(): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
+            sdk.sectionFilterCapacityReached = { filters().values.sumOf { it.size } >= sdk.sectionFilterCount }
             val initial = filters().values.sumOf { it.size }
             check(initial == 7)
             deliver(tuner, filters().getValue(TsPid.SDT_BAT).single(), SDT_ALL)
@@ -308,6 +323,7 @@ class TerrestrialEitFilterBudgetTest {
                     val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                     val sdk = checkNotNull(NativeTuner.current)
                     sdk.sectionFilterCount = filters.values.sumOf { it.size } + declaredTargetCount
+                    sdk.sectionFilterCapacityReached = { filters.values.sumOf { it.size } >= sdk.sectionFilterCount }
                     deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_NINE)
                     block(tuner, filters, engine)
                 } finally {
