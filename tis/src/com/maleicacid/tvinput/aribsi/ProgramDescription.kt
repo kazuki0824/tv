@@ -112,12 +112,10 @@ data class ProgramDescription(
             existing: String?,
             detailOnly: Boolean = false,
         ): String? {
-            val sameLanguage = previous?.language != null && previous.language == current.language
-            if (detailOnly && existing != null && sameLanguage) {
-                return existing
-            }
             val retained =
                 if (existing != null && previous?.language != null && previous.language == current.language) {
+                    // 別言語の詳細更新では補足も変わらず、標準列にだけ残る切詰め前の本文全体を使える。
+                    if (detailOnly) return existing
                     previous.retainedDetails(existing)
                 } else {
                     null
