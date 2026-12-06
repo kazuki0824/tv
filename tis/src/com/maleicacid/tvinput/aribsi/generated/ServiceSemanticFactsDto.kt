@@ -17,6 +17,7 @@ data class ServiceSemanticFactsDto(
     val freeCaMode: Boolean?,
     val eitPresentFollowing: Boolean?,
     val eitSchedule: Boolean?,
+    val eitLayerFlags: Int?,
     val smd: SmdSemanticFactsDto,
     val missingComponents: List<String>,
     val semanticDiagnostics: List<String>,

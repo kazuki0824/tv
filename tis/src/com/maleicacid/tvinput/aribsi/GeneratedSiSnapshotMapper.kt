@@ -165,6 +165,7 @@ private fun ServiceSemanticFactsDto.toDomain(): ServiceSemanticFacts =
         freeCaMode = freeCaMode,
         eitPresentFollowing = eitPresentFollowing,
         eitSchedule = eitSchedule,
+        eitLayerFlags = eitLayerFlags,
         smd =
             SmdSemanticFacts(
                 descriptorPresent = smd.descriptorPresent,

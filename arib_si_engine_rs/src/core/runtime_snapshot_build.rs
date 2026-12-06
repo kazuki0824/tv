@@ -298,6 +298,7 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
         free_ca_mode: value.free_ca_mode,
         eit_present_following: value.eit_present_following,
         eit_schedule: value.eit_schedule,
+        eit_layer_flags: value.eit_layer_flags.map(i32::from),
         smd: SmdSemanticFactsDto {
             descriptor_present: value.system_management.descriptor_present,
             syntax_valid: value.system_management.syntax_valid,
