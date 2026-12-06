@@ -174,7 +174,16 @@ class SectionIngestController(
                 if (flags and 1 != 0) add(TsPid.L_EIT)
             }
         }
-        return if (facts.isEmpty()) listOf(TsPid.EIT) else (layers(preferred) + layers(facts.keys)).distinct()
+        return if (facts.isEmpty()) {
+            listOf(TsPid.EIT)
+        } else {
+            val pending =
+                preferred.filterTo(linkedSetOf()) { key ->
+                    facts[key]?.eitPresentFollowing == true &&
+                        !EpgSectionPolicy.hasCompleteActualPf(SiDiscoveryProfile.ISDB_T, snapshot.eitInstances, key)
+                }
+            (layers(pending) + layers(preferred) + layers(facts.keys)).distinct()
+        }
     }
 
     fun diagnosticSummary(): String =
