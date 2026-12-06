@@ -8,10 +8,12 @@
 
 ```bash
 tsanalyze --isdb --json test.ts
-tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts
+tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 39 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts
 ```
 
 section参照値は`expected.json`の`section_reference`ごとに、同ファイルの`reference_section_command`のPID／TABLE_IDを置き換えて取得できる。binary出力を`3 + section_length`で分割し、CRCを含む各section全体のSHA-256と出現回数を数える。tsduckのXMLに表示されるARIB放送時刻はJSTとして確認し、`selected_service_pf_events`のUnix millisecond値と照合する。
+
+地上波の部分受信サービス1432はPID 39にp/f actualを送出する。同じ録画を独立にTS packetから再構成してCRCを検査し、section 0、1、2の送出回数（9、8、1回）と各event IDを確認した。
 
 TSDuckは期待値の確認用であり、通常の結合試験実行時には不要である。解析用の`.deb`や生成した一時出力をcommitする必要はない。
 
