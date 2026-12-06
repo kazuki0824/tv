@@ -349,17 +349,6 @@ class TvProviderWriter private constructor(
                             failures += it
                             return@row null
                         }
-                        val providerData =
-                            when (val built = ProviderDataBridge.buildProgramProviderData(program)) {
-                                is ProviderDataBridge.Success -> {
-                                    built.bytes
-                                }
-
-                                is ProviderDataBridge.Failure -> {
-                                    failures += Diagnostic(key, "program-provider-data", "${built.errorCode}: ${built.errorMessage}")
-                                    return@row null
-                                }
-                            }
                         val values =
                             programValues(
                                 channelId,
@@ -369,7 +358,6 @@ class TvProviderWriter private constructor(
                                         program,
                                         windowsByService[key].orEmpty(),
                                     ),
-                                providerData = providerData,
                             )
                         program to values
                     }
@@ -544,43 +532,48 @@ class TvProviderWriter private constructor(
                         val detailOnly = blocked || EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
                         if (blocked) allProgramsStored = false
                         val missingDetailTarget = sameOccurrence == null && (blocked || existingEntry != null)
-                        if (detailOnly && (!hasExtended || missingDetailTarget)) {
+                        val skipDetail = detailOnly && (!hasExtended || missingDetailTarget)
+                        val oldValues = sameOccurrence?.values?.takeUnless { skipDetail }
+                        val oldData = oldValues?.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                        val encoded =
+                            when (
+                                val result =
+                                    ProviderDataBridge.buildProgramProviderData(
+                                        program,
+                                        oldData,
+                                        detailOnly && oldData != null,
+                                    )
+                            ) {
+                                is ProviderDataBridge.Success -> {
+                                    result
+                                }
+
+                                is ProviderDataBridge.Failure -> {
+                                    failures +=
+                                        Diagnostic(serviceKey, "program-provider-data", "${result.errorCode}: ${result.errorMessage}")
+                                    return@mapNotNull null
+                                }
+                            }
+                        if (skipDetail) {
                             allProgramsStored = false
                             return@mapNotNull null
                         }
                         if (!blocked && program.source.tableId != EIT_PF_ACTUAL) supplementalKeys += key
-                        val oldValues = sameOccurrence?.values
-                        val oldData = oldValues?.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
-                        val writeValues =
-                            if (oldData != null) {
-                                val merged =
-                                    ProviderDataBridge.buildProgramProviderData(
-                                        program,
-                                        oldData,
-                                        detailOnly,
-                                    )
-                                if (merged !is ProviderDataBridge.Success) {
-                                    failures += Diagnostic(serviceKey, "program-provider-data", merged.toString())
-                                    return@mapNotNull null
-                                }
-                                val description =
-                                    merged.descriptionMerge?.render(
-                                        oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
-                                        detailOnly,
-                                    )
-                                (if (detailOnly) ContentValues() else ContentValues(values)).apply {
-                                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, merged.bytes)
-                                    description?.let {
-                                        if (it.isBlank()) {
-                                            putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
-                                        } else {
-                                            put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
-                                        }
+                        val writeValues = if (oldData != null && detailOnly) ContentValues() else ContentValues(values)
+                        writeValues.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
+                        if (oldData != null) {
+                            encoded.descriptionMerge
+                                ?.render(
+                                    oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
+                                    detailOnly,
+                                )?.let {
+                                    if (it.isBlank()) {
+                                        writeValues.putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                                    } else {
+                                        writeValues.put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
                                     }
                                 }
-                            } else {
-                                values
-                            }
+                        }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
                         if (existingEntry?.values?.let { programValuesMatch(writeValues, it) } == true) {
                             skippedUnchanged++
@@ -797,7 +790,6 @@ class TvProviderWriter private constructor(
         channelId: Long,
         program: ProgramRecord,
         clearAbsentOptionalColumns: Boolean,
-        providerData: ByteArray,
     ): ContentValues =
         ContentValues().apply {
             put(TvContract.Programs.COLUMN_CHANNEL_ID, channelId)
@@ -867,7 +859,6 @@ class TvProviderWriter private constructor(
                 else -> put(COLUMN_SCRAMBLED, if (scrambled) 1 else 0)
             }
             putSeriesColumns(program, clearAbsentOptionalColumns)
-            put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, providerData)
         }
 
     private fun ContentValues.putSeriesColumns(
