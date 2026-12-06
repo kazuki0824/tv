@@ -10,7 +10,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::Duration;
 
 const ARIBCC_CAPTIONTYPE_CAPTION: c_int = 0x80;
 const ARIBCC_CAPTIONTYPE_SUPERIMPOSE: c_int = 0x81;
@@ -778,7 +778,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
     _this: JObject<'_>,
     handle: jlong,
     pes_payload: JByteArray<'_>,
+    elapsed_millis: jlong,
 ) -> jbyteArray {
+    let Ok(elapsed_millis) = u64::try_from(elapsed_millis) else {
+        return ptr::null_mut();
+    };
     let Ok(bytes) = env.convert_byte_array(pes_payload) else {
         return ptr::null_mut();
     };
@@ -786,7 +790,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
         return ptr::null_mut();
     };
     let batch = match parser.lock() {
-        Ok(mut guard) => guard.ingest(Instant::now(), &bytes),
+        Ok(mut guard) => guard.ingest(Duration::from_millis(elapsed_millis), &bytes),
         Err(_) => {
             record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
             return ptr::null_mut();
@@ -893,7 +897,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
     superimpose: jboolean,
     language_id: jint,
     parser_handle: jlong,
+    elapsed_millis: jlong,
 ) -> jlong {
+    let Ok(elapsed_millis) = u64::try_from(elapsed_millis) else {
+        return 0;
+    };
     if !caption_module_is_healthy() {
         return 0;
     }
@@ -906,7 +914,9 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
             return 0;
         };
         let pes = match parser.lock() {
-            Ok(guard) => guard.management_pes(Instant::now()).map(<[u8]>::to_vec),
+            Ok(guard) => guard
+                .management_pes(Duration::from_millis(elapsed_millis))
+                .map(<[u8]>::to_vec),
             Err(_) => {
                 record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
                 return 0;

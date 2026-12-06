@@ -35,8 +35,10 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -72,11 +74,26 @@ class PlaybackSurfaceWaitTest {
         )
     }
 
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun selectedCaptionRestartsAfterManagementReceptionExpires() {
+        fun pes(
+            hex: String,
+            pts: Long,
+        ) = RealTsCaptionFactTest.CaptionPes(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), pts)
+        verifyTelevisionCaption(
+            pes("80fff0000000000a3f011a6a706e80000000b078", 1_000L),
+            pes("80fff004000000103f00000c1f200000071c45450e414243c768", 2_000L),
+            resumedManagement = pes("80fff0000000000a3f011a6a706ea00000008736", 3_000L),
+        )
+    }
+
     @Suppress("LongMethod", "MaxLineLength")
     private fun verifyTelevisionCaption(
         management: RealTsCaptionFactTest.CaptionPes,
         statement: RealTsCaptionFactTest.CaptionPes,
         distinguishUnprimed: Boolean = false,
+        resumedManagement: RealTsCaptionFactTest.CaptionPes? = null,
     ) {
         withSurfaceWaitSession(audioOnly = false, caption = true) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
@@ -134,6 +151,7 @@ class PlaybackSurfaceWaitTest {
             deliver(session, sourceId, management)
             val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
+            if (resumedManagement != null) ShadowSystemClock.advanceBy(Duration.ofSeconds(179))
             session.onSetCaptionEnabled(true)
             awaitSession(session)
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, trackId))
@@ -184,6 +202,26 @@ class PlaybackSurfaceWaitTest {
             val expected = referencePixels(viewport, statement, management)
             check(expected.any { it ushr 24 != 0 } && actual.contentEquals(expected))
             if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
+            if (resumedManagement != null) {
+                ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+                val resumedStatement = statement.copy(ptsMillis = 4_000L)
+                clock.mediaTimestamp =
+                    ReflectionHelpers.callConstructor(
+                        MediaTimestamp::class.java,
+                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, resumedStatement.ptsMillis * 1_000L),
+                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, System.nanoTime()),
+                        ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, 0.0f),
+                    )
+                deliver(session, sourceId, resumedManagement)
+                deliver(session, sourceId, resumedStatement)
+                awaitCaption()
+                val resumed = overlayPixels(overlay)
+                val reference = referencePixels(viewport, resumedStatement, resumedManagement)
+                check(reference.any { it ushr 24 != 0 } && resumed.contentEquals(reference))
+                check(!resumed.contentEquals(actual))
+                check(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack")?.id == trackId)
+                check(selected.last() == trackId)
+            }
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
             session.onSetCaptionEnabled(false)
             awaitSession(session)

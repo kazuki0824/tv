@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const DATA_IDENTIFIER_CAPTION: u8 = 0x80;
 const DATA_IDENTIFIER_SUPERIMPOSE: u8 = 0x81;
@@ -83,7 +83,7 @@ struct LinkedAssembly {
 pub struct CaptionFactParser {
     superimpose: bool,
     assemblies: BTreeMap<(u8, u8), LinkedAssembly>,
-    management_pes: Option<(Instant, Vec<u8>)>,
+    management_pes: Option<(Duration, Vec<u8>)>,
 }
 
 impl CaptionFactParser {
@@ -99,12 +99,12 @@ impl CaptionFactParser {
         self.management_pes = None;
     }
 
-    pub fn management_pes(&self, now: Instant) -> Option<&[u8]> {
+    pub fn management_pes(&self, now: Duration) -> Option<&[u8]> {
         let (received_at, pes) = self.management_pes.as_ref()?;
-        (now.duration_since(*received_at) <= MANAGEMENT_LIFETIME).then_some(pes.as_slice())
+        (now.saturating_sub(*received_at) <= MANAGEMENT_LIFETIME).then_some(pes.as_slice())
     }
 
-    pub fn ingest(&mut self, received_at: Instant, pes_payload: &[u8]) -> CaptionFactBatch {
+    pub fn ingest(&mut self, received_at: Duration, pes_payload: &[u8]) -> CaptionFactBatch {
         let mut out = CaptionFactBatch::default();
         let expected_identifier = if self.superimpose {
             DATA_IDENTIFIER_SUPERIMPOSE
@@ -121,7 +121,7 @@ impl CaptionFactParser {
         if self
             .management_pes
             .as_ref()
-            .is_some_and(|(last, _)| received_at.duration_since(*last) > MANAGEMENT_LIFETIME)
+            .is_some_and(|(last, _)| received_at.saturating_sub(*last) > MANAGEMENT_LIFETIME)
         {
             self.reset();
             out.management_expired = true;
@@ -425,12 +425,12 @@ mod tests {
         ];
         let mut parser = CaptionFactParser::new(false);
         parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(false, &[group(0, 1, 0, 1, &body[..5])]),
         );
-        assert_eq!(parser.management_pes(Instant::now()), None);
+        assert_eq!(parser.management_pes(Duration::ZERO), None);
         parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(
                 false,
                 &[group(0, 1, 1, 1, &body[5..]), group(1, 0, 0, 0, &[0x3f])],
@@ -438,19 +438,19 @@ mod tests {
         );
         let expected = payload(false, &[group(0, 1, 0, 0, &body)]);
         assert_eq!(
-            parser.management_pes(Instant::now()),
+            parser.management_pes(Duration::ZERO),
             Some(expected.as_slice())
         );
         parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(false, &[group(0, 2, 0, 0, &body[..7])]),
         );
         assert_eq!(
-            parser.management_pes(Instant::now()),
+            parser.management_pes(Duration::ZERO),
             Some(expected.as_slice())
         );
         parser.reset();
-        assert_eq!(parser.management_pes(Instant::now()), None);
+        assert_eq!(parser.management_pes(Duration::ZERO), None);
     }
 
     #[test]
@@ -458,7 +458,7 @@ mod tests {
         let mut parser = CaptionFactParser::new(false);
         let japanese = [0x3f, 1, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0];
         let good = payload(false, &[group(0, 0, 0, 0, &japanese)]);
-        let facts = parser.ingest(Instant::now(), &good);
+        let facts = parser.ingest(Duration::ZERO, &good);
         let first = &facts.management.as_ref().unwrap().languages[0];
         assert_eq!((&first.iso639, first.format), (b"jpn", 10));
 
@@ -476,12 +476,12 @@ mod tests {
         ];
         for body in invalid_bodies {
             let invalid = parser.ingest(
-                Instant::now(),
+                Duration::ZERO,
                 &payload(false, &[group(0x20, 0, 0, 0, body)]),
             );
             assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
             assert!(invalid.management.is_none());
-            assert_eq!(parser.management_pes(Instant::now()), Some(good.as_slice()));
+            assert_eq!(parser.management_pes(Duration::ZERO), Some(good.as_slice()));
         }
     }
 
@@ -508,7 +508,7 @@ mod tests {
                 &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 0],
             )],
         );
-        let received_at = Instant::now();
+        let received_at = Duration::ZERO;
         parser.ingest(received_at, &old);
         assert_eq!(
             parser.management_pes(received_at + Duration::from_secs(180)),
@@ -540,7 +540,7 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0x01;
         let mut parser = CaptionFactParser::new(false);
-        let facts = parser.ingest(Instant::now(), &payload(false, &[corrupt]));
+        let facts = parser.ingest(Duration::ZERO, &payload(false, &[corrupt]));
         assert_eq!(facts.management, None);
         assert_eq!(facts.disposition, CaptionFactDisposition::Invalid);
     }
@@ -553,10 +553,10 @@ mod tests {
         let last = second.len() - 1;
         second[last] ^= 0x01;
         let mut parser = CaptionFactParser::new(false);
-        let pending = parser.ingest(Instant::now(), &payload(false, &[first]));
+        let pending = parser.ingest(Duration::ZERO, &payload(false, &[first]));
         assert_eq!(pending.management, None);
         assert_eq!(pending.disposition, CaptionFactDisposition::FragmentPending);
-        let invalid = parser.ingest(Instant::now(), &payload(false, &[second]));
+        let invalid = parser.ingest(Duration::ZERO, &payload(false, &[second]));
         assert_eq!(invalid.management, None);
         assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
         assert!(parser.assemblies.is_empty());
@@ -568,10 +568,10 @@ mod tests {
         let first = group(0x00, 1, 0, 1, &body[..3]);
         let second = group(0x00, 1, 1, 1, &body[3..]);
         let mut parser = CaptionFactParser::new(false);
-        let pending = parser.ingest(Instant::now(), &payload(false, &[first]));
+        let pending = parser.ingest(Duration::ZERO, &payload(false, &[first]));
         assert_eq!(pending.management, None);
         assert_eq!(pending.disposition, CaptionFactDisposition::FragmentPending);
-        let facts = parser.ingest(Instant::now(), &payload(false, &[second]));
+        let facts = parser.ingest(Duration::ZERO, &payload(false, &[second]));
         assert_eq!(facts.disposition, CaptionFactDisposition::Management);
         let management = facts.management.expect("linked management");
         assert_eq!(management.languages.len(), 1);
@@ -584,20 +584,20 @@ mod tests {
         let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let mut parser = CaptionFactParser::new(false);
         parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(false, &[group(0x00, 0, 0, 2, &body[..2])]),
         );
         assert_eq!(
             parser
                 .ingest(
-                    Instant::now(),
+                    Duration::ZERO,
                     &payload(false, &[group(0x00, 0, 2, 2, &body[2..])])
                 )
                 .management,
             None
         );
         let facts = parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(false, &[group(0x00, 0, 0, 0, &body)]),
         );
         assert!(facts.management.is_some());
@@ -608,7 +608,7 @@ mod tests {
         let body = [0x80, 0x12, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
         let facts = parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(true, &[group(0x01, 0, 0, 0, &body)]),
         );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementInvalid);
@@ -620,7 +620,7 @@ mod tests {
         let body = [0x40, 0x1a, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
         let facts = parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(true, &[group(0x01, 0, 0, 0, &body)]),
         );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementInvalid);
@@ -632,7 +632,7 @@ mod tests {
         let body = [0x40, 0x12, 0x00, 0x05, 0x12, 0x30];
         let mut parser = CaptionFactParser::new(true);
         let facts = parser.ingest(
-            Instant::now(),
+            Duration::ZERO,
             &payload(true, &[group(0x01, 0, 0, 0, &body)]),
         );
         assert_eq!(facts.disposition, CaptionFactDisposition::StatementTimed);
