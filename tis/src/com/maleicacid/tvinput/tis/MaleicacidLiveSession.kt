@@ -28,6 +28,7 @@ import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
@@ -75,6 +76,7 @@ class MaleicacidLiveSession(
         )
     private val siRefreshQueued = AtomicBoolean(false)
     private val siRefreshDirty = AtomicBoolean(false)
+    private val pendingAudioPresentationGeneration = AtomicReference<Long?>(null)
     private val tuneRequestLock = Any()
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
@@ -162,13 +164,7 @@ class MaleicacidLiveSession(
             onVideoAvailable = { generation -> enqueueSessionAction { handleFirstFrameAvailable(generation) } },
             onVideoUnavailable = { reason -> enqueueSessionAction { handlePlaybackUnavailable(reason) } },
         )
-        tunerController.setOnAudioPresentationChanged { generation ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    latestService?.let(::updateTracks)
-                }
-            }
-        }
+        tunerController.setOnAudioPresentationChanged(::requestAudioPresentationRefresh)
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
@@ -290,6 +286,22 @@ class MaleicacidLiveSession(
                     onRelease()
                 }
             }.onFailure { android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "投入失敗の後片付けを再試行まで保持します", it) }
+        }
+    }
+
+    private fun requestAudioPresentationRefresh(generation: Long) {
+        if (releaseOnce.get()) return
+        val pending =
+            pendingAudioPresentationGeneration.getAndUpdate { previous ->
+                maxOf(previous ?: generation, generation)
+            }
+        if (pending != null) return
+        enqueueSessionAction {
+            // 実行中の変更は次の一件にまとめ、処理時点の有効な出力から一覧を再評価する。
+            val latest = pendingAudioPresentationGeneration.getAndSet(null) ?: return@enqueueSessionAction
+            if (PlaybackStartTransitions.acceptsGeneration(playbackState, latest)) {
+                latestService?.let(::updateTracks)
+            }
         }
     }
 
@@ -913,8 +925,16 @@ class MaleicacidLiveSession(
                     audioFallbackDisabled = false
                     return requested.audioPresentation == null
                 }
-                if (playbackState !is PlaybackStartState.Started) return false
-                if (physicalTrackId == preferredAudioTrackId && requested.audioPresentation != null) {
+                val waitingForVideo = playbackState is PlaybackStartState.WaitingFirstOutput
+                if (playbackState !is PlaybackStartState.Started && !waitingForVideo) return false
+                val currentAudioTrack =
+                    if (waitingForVideo) {
+                        output?.selectable == true && output.pid == requested.pid &&
+                            publishedTracks.any { it.type == TvTrackInfo.TYPE_AUDIO && it.id == requested.id }
+                    } else {
+                        physicalTrackId == preferredAudioTrackId
+                    }
+                if (currentAudioTrack && requested.audioPresentation != null) {
                     val applied = tunerController.setDualMonoPresentation(presentation, physicalTrackId)
                     // 選択意図と実音声経路は別物。経路不在時は通常の音声再取得へ進む。
                     if (applied != null) {
@@ -925,6 +945,7 @@ class MaleicacidLiveSession(
                         return notifiedAudioTrackId == requested.id
                     }
                 }
+                if (waitingForVideo) return false
                 val previousAudioTrackId = preferredAudioTrackId
                 val previousAudioFallbackDisabled = audioFallbackDisabled
                 val previousDualMonoPresentation = dualMonoPresentation
