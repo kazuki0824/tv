@@ -196,7 +196,6 @@ class MaleicacidLiveSession(
         registerParentalControlReceiver()
     }
 
-    @Suppress("MaxLineLength")
     private fun onSubtitleContinuityLost(
         generation: Long,
         trackId: String,
@@ -212,6 +211,7 @@ class MaleicacidLiveSession(
         }
     }
 
+    @Suppress("MaxLineLength")
     private fun <T> runOnSessionExecutorBlocking(
         cleanup: Boolean = false,
         action: () -> T,

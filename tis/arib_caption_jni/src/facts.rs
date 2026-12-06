@@ -118,9 +118,11 @@ impl CaptionFactParser {
             return out;
         }
         // TR-B14 4.2.5.1: 3分を超える管理の受信中断後は選局時と同じ初期化を行う。
-        if self.management_pes.as_ref().is_some_and(|(last, _)| {
-            received_at.duration_since(*last) > MANAGEMENT_LIFETIME
-        }) {
+        if self
+            .management_pes
+            .as_ref()
+            .is_some_and(|(last, _)| received_at.duration_since(*last) > MANAGEMENT_LIFETIME)
+        {
             self.reset();
             out.management_expired = true;
         }
@@ -522,6 +524,13 @@ mod tests {
         assert_eq!(resumed.management.unwrap().languages[0].format, 8);
         assert_eq!(parser.management_pes(resumed_at), Some(new.as_slice()));
         assert!(!parser.ingest(resumed_at, &new).management_expired);
+
+        let statement = payload(false, &[group(1, 0, 0, 0, &[0x3f])]);
+        let expired_at = resumed_at + Duration::from_secs(181);
+        let expired = parser.ingest(expired_at, &statement);
+        assert!(expired.management_expired && expired.management.is_none());
+        assert!(parser.management_pes(expired_at).is_none());
+        assert!(!parser.ingest(expired_at, &statement).management_expired);
     }
 
     #[test]
