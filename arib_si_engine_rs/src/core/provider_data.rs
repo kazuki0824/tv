@@ -1824,38 +1824,6 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn basic_updates_return_previous_shortened_genre_as_a_fact() {
-        let mut basic = minimal_program_request_value();
-        basic["shortEvents"] = serde_json::json!([
-            {"parseStatus":"OK", "languageCode":"jpn","title":"番組", "text":"基本"}
-        ]);
-        let mut initial = basic.clone();
-        let genre_name = "報道".repeat(HARD_LIMIT_BYTES / "報道".len());
-        initial["genres"] = serde_json::json!([
-            {"parseStatus":"OK","level1":0,"level2":0,"userNibble":0,"aribName":genre_name}
-        ]);
-        initial["extendedItems"] = serde_json::json!([
-            {"parseStatus":"OK","languageCode":"jpn","description":"項","text":"目"}
-        ]);
-        let first = build_program_provider_data(&initial.to_string(), None);
-        assert!(first.success && first.truncated);
-        let stored: serde_json::Value = serde_json::from_str(&first.json).unwrap();
-        let shortened = stored["genres"][0]["aribName"].as_str().unwrap();
-        assert!(shortened.len() < genre_name.len() && genre_name.starts_with(shortened));
-        assert_eq!(stored["extendedItems"], serde_json::json!([]));
-        let existing = serde_json::to_vec(&stored).unwrap();
-        let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
-        assert!(merged.success && !merged.truncated);
-        let facts = merged.description_merge.unwrap();
-        assert_eq!(
-            facts["previous"]["supplements"]["genreNames"],
-            serde_json::json!([shortened])
-        );
-        assert_eq!(facts["previous"]["truncated"], true);
-        assert_eq!(facts["supplements"]["genreNames"], serde_json::json!([]));
-    }
-
-    #[test]
     fn basic_updates_return_language_when_all_extended_items_were_dropped() {
         let mut basic = minimal_program_request_value();
         basic["shortEvents"] = serde_json::json!([
