@@ -3630,6 +3630,8 @@ class PlaybackFilterAdmissionTest {
         val dualMono = aacBytes("fff84c000220045e5700c8000016400038")
         val stereo = aacBytes("fff84c8002000433b42064000190000e")
         val corrupt = aacBytes("fff84c00018004000080ffff")
+        verifyFirstAudioFilterAfterVideoOnlyStartup(unknown, dualMono)
+        verifyRestartBeforeFirstAacConfiguration(unknown, dualMono)
         for (viaSession in listOf(false, true)) {
             for (changePid in listOf(false, true)) {
                 for ((count, matchingHeader) in listOf(1 to true, 1 to false, 96 to true)) {
@@ -3676,6 +3678,88 @@ class PlaybackFilterAdmissionTest {
                     }
                 }
             }
+        }
+    }
+
+    private fun verifyFirstAudioFilterAfterVideoOnlyStartup(
+        unknown: ByteArray,
+        dualMono: ByteArray,
+    ) {
+        for (priorStartup in listOf("videoOnly", "audioFilterFailure", "missingSurface")) {
+            Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+                val selection = fixture.audioSelection()
+                val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+                val videoOnly = selection.copy(audio = null)
+                fixture.codecTexture = SurfaceTexture(0)
+                fixture.codecSurface = Surface(fixture.codecTexture)
+                if (priorStartup != "missingSurface") fixture.pipeline.setSurface(fixture.codecSurface)
+                val tuner = Shadow.extract<NativeTuner>(fixture.tuner)
+                tuner.rejectNextAudioStart = priorStartup == "audioFilterFailure"
+                val initial = if (priorStartup == "videoOnly") videoOnly else selection
+                val first = fixture.pipeline.start(fixture.tuner, channel, initial)
+                assertFalse(first.startedAudio, priorStartup)
+                assertEquals(priorStartup != "missingSurface", first.firstFramePending, priorStartup)
+                assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+
+                when (priorStartup) {
+                    "videoOnly" -> {
+                        val session = fixture.audioSession(selection, selection, generation = first.generation)
+                        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+                        ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                        val request = PlaybackStartRequest(videoOnly, requiresCas = false, casLinkageReady = false)
+                        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, first.generation))
+                        ReflectionHelpers.setField(session, "surface", fixture.codecSurface)
+                        val service = installAudioLayoutEvent(session, requireNotNull(selection.audio), selection.video)
+                        assertEquals(false, invokeMaybeStartPlayback(session, service))
+                        val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                        assertTrue(state is PlaybackStartState.WaitingFirstOutput)
+                        assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > first.generation)
+                    }
+
+                    "audioFilterFailure" -> {
+                        val nextAudio = requireNotNull(selection.audio).copy(elementaryPid = TsPid(0x111))
+                        val switched = fixture.pipeline.switchAudio(fixture.tuner, selection.copy(audio = nextAudio))
+                        assertTrue(switched.switchedAudio, switched.diagnostics.toString())
+                    }
+
+                    else -> {
+                        fixture.pipeline.setSurface(fixture.codecSurface)
+                        assertTrue(fixture.pipeline.start(fixture.tuner, channel, selection).startedAudio)
+                    }
+                }
+
+                val rejected = fixture.feedAac(unknown)
+                assertEquals(1, rejected.releases, priorStartup)
+                assertNull(fixture.configuredAacAsc(), priorStartup)
+                val accepted = fixture.feedAac(dualMono)
+                fixture.assertStartupAacSubmissions(listOf(accepted))
+                fixture.pipeline.stop()
+                assertEquals(1, rejected.releases, priorStartup)
+                assertEquals(1, accepted.releases, priorStartup)
+            }
+        }
+    }
+
+    private fun verifyRestartBeforeFirstAacConfiguration(
+        unknown: ByteArray,
+        dualMono: ByteArray,
+    ) {
+        withAacStartup { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val oldFilter = assertNotNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+            assertNull(fixture.configuredAacAsc())
+            val restarted = fixture.pipeline.start(fixture.tuner, channel, selection)
+            assertTrue(restarted.startedAudio && restarted.generation > generation)
+            assertEquals(1, Shadow.extract<NativeFilter>(oldFilter).closes)
+            val held = fixture.feedAac(unknown)
+            assertEquals(0, held.releases)
+            assertNull(fixture.configuredAacAsc())
+            val successor = fixture.feedAac(dualMono)
+            fixture.assertStartupAacSubmissions(listOf(held, successor))
+            fixture.pipeline.stop()
+            assertEquals(1, held.releases)
+            assertEquals(1, successor.releases)
         }
     }
 
@@ -5059,9 +5143,10 @@ class PlaybackFilterAdmissionTest {
     private fun installAudioLayoutEvent(
         session: MaleicacidLiveSession,
         audio: AribElementaryStream,
+        video: AribElementaryStream? = null,
     ): AribService {
         val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
-        val service = snapshot.services.single().copy(streams = listOf(audio), freeCaMode = false)
+        val service = snapshot.services.single().copy(streams = listOfNotNull(video, audio), freeCaMode = false)
         val key = service.serviceKey
         val facts =
             ServiceSemanticFacts(
