@@ -276,7 +276,7 @@ class CurrentProgramRatingResolver internal constructor(
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MaxLineLength", "ReturnCount")
+    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
     private fun fromLatestEit(
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
@@ -287,7 +287,7 @@ class CurrentProgramRatingResolver internal constructor(
         val selected =
             latestEvents
                 .mapNotNull { event ->
-                    if (event.timingState != EitTimingState.DEFINED) return@mapNotNull null
+                    if (event.source.tableId != 0x4e || event.timingState != EitTimingState.DEFINED) return@mapNotNull null
                     val end =
                         runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
                             ?: return@mapNotNull null
