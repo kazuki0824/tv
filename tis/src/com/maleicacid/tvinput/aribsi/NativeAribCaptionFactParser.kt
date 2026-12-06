@@ -41,6 +41,7 @@ class NativeAribCaptionFactParser(
         val disposition: Disposition,
         val management: Management?,
         val statementTime: StatementTime?,
+        val managementExpired: Boolean = false,
     )
 
     init {
@@ -84,6 +85,7 @@ class NativeAribCaptionFactParser(
         private const val PACKET_VERSION = 2
         private const val FLAG_MANAGEMENT = 1
         private const val FLAG_STATEMENT_TIME = 2
+        private const val FLAG_MANAGEMENT_EXPIRED = 4
         private const val LANGUAGE_BYTES = 10
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -100,7 +102,7 @@ class NativeAribCaptionFactParser(
             val management =
                 if ((flags and FLAG_MANAGEMENT) != 0) decodeManagement(buffer) ?: return null else null
             if (buffer.hasRemaining()) return null
-            return FactBatch(disposition, management, statement)
+            return FactBatch(disposition, management, statement, (flags and FLAG_MANAGEMENT_EXPIRED) != 0)
         }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

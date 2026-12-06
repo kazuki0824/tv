@@ -677,6 +677,7 @@ fn encode_fact_batch(batch: CaptionFactBatch) -> Option<Vec<u8>> {
     if batch.disposition == facts::CaptionFactDisposition::None
         && batch.management.is_none()
         && batch.statement_time.is_none()
+        && !batch.management_expired
     {
         return None;
     }
@@ -686,6 +687,9 @@ fn encode_fact_batch(batch: CaptionFactBatch) -> Option<Vec<u8>> {
     }
     if batch.statement_time.is_some() {
         flags |= 0x02;
+    }
+    if batch.management_expired {
+        flags |= 0x04;
     }
     let mut packet = vec![2u8, flags, batch.disposition as u8];
     if let Some(statement) = batch.statement_time {
