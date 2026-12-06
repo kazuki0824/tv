@@ -534,39 +534,36 @@ class TvProviderWriterProgramsTest {
     }
 
     @Test
-    fun duplicateExistingProgramKeyRejectsEntireServiceBatch() {
+    fun invalidProgramRejectsEntireServiceBatch() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
-        writer.upsertChannels(
-            listOf(
-                ChannelRecord(
-                    key,
-                    0x01,
-                    "101",
-                    "NHK",
-                    FrequencyHz(473_142_857L),
-                    casFactsCanonicalJson = testCasFacts(false),
-                ),
-            ),
-        )
-        val program =
-            ProgramRecord(
-                key,
-                10,
-                "existing-event",
-                1_700_000_000_000L,
-                1_800_000L,
-                "original",
-                "original",
-                casFactsCanonicalJson = testCasFacts(false),
-            )
-        check(writer.upsertPrograms(listOf(program)).inserted == 1)
-        val before = ContentValues(store.programs.values.single())
-        val result = writer.upsertPrograms(listOf(program.copy(title = "first"), program.copy(title = "second")))
-        check(result.failures.any { it.operation == "program-batch" })
-        check(result.inserted == 0 && result.updated == 0)
+        val (first, second) = seedPresentFollowing(writer)
+        val before = store.programs.mapValues { ContentValues(it.value) }
+        val changed = first.copy(title = "改題")
+        val duplicate = writer.upsertPrograms(listOf(changed, first))
+        check(duplicate.failures.any { it.operation == "program-batch" })
+        check(duplicate.inserted == 0 && duplicate.updated == 0)
         check(store.programUpdateCount == 0)
-        check(store.programs.values.single() == before)
+        check(store.programs == before)
+
+        val invalid =
+            second.copy(
+                startTimeMillis = first.startTimeMillis,
+                source = second.source.copy(tableId = 0x60),
+                casFactsCanonicalJson = "{broken",
+            )
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                first.serviceKey,
+                first.startTimeMillis,
+                second.startTimeMillis + second.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first)),
+                deletionAuthoritative = true,
+            )
+        val failed = writer.upsertProgramsForWindows(listOf(changed, invalid), listOf(window))
+        check(failed.failures.any { it.operation == "program-provider-data" })
+        check(failed.inserted == 0 && failed.updated == 0 && failed.deleted == 0)
+        check(store.programs == before)
     }
 
     private val key = ServiceKey(4, 16625, 101)

@@ -128,7 +128,7 @@ class ProgramProviderOwnershipTest {
                 },
                 testOnly = true,
             )
-        val values = writer.programValues(1L, program, true, payload)
+        val values = writer.programValues(1L, program, true)
         val publication =
             TvProviderWriter.PreparedProgramPublication(
                 listOf(TvProviderWriter.PreparedServicePrograms(key, 1L, listOf(program to values), emptyList())),

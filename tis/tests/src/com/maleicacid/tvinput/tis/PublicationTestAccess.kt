@@ -41,8 +41,12 @@ internal fun TvProviderWriter.programValuesForTest(
         channelId,
         program,
         clearAbsentOptionalColumns = true,
-        providerData = (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes,
-    )
+    ).apply {
+        put(
+            android.media.tv.TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+            (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes,
+        )
+    }
 
 internal fun programColumnsForTest(programs: List<ProgramRecord>): List<Map<String, Any?>> {
     val writer =
