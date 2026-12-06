@@ -84,8 +84,8 @@ class RealTsHalSiIntegrationTest {
         val input = File(directory, expected.getString("fixture"))
         assertEquals(expected.getLong("size_bytes"), input.length())
         assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references =
-            objects(expected.getJSONArray("section_reference")) + expected.getJSONObject("partial_reception_pf_reference")
+        val partialPf = expected.getJSONObject("partial_reception_pf_reference")
+        val references = objects(expected.getJSONArray("section_reference")) + partialPf
         val scheduleReference = JSONObject().put("pid", TsPid.EIT.value).put("table_id", 0x50).put("section_count", 38)
         val (schedule, sections) =
             runHal(input, expected, references + scheduleReference).partition {
@@ -735,8 +735,8 @@ class RealTsHalSiIntegrationTest {
         val expected = JSONObject(File(directory, "expected.json").readText())
         val input = File(directory, expected.getString("fixture"))
         assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references =
-            objects(expected.getJSONArray("section_reference")) + expected.getJSONObject("partial_reception_pf_reference")
+        val partialPf = expected.getJSONObject("partial_reception_pf_reference")
+        val references = objects(expected.getJSONArray("section_reference")) + partialPf
         // 同じ実TS内のCRC正常なscheduleを含め、製品HALの出力を放送順に受け取る。
         val scheduleCounts = mapOf(0x50 to 38, 0x51 to 11, 0x58 to 40, 0x59 to 5)
         val scheduleReferences =
