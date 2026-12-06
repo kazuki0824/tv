@@ -137,12 +137,14 @@ class PlaybackSurfaceWaitTest {
                 ReflectionHelpers.setField(pipeline, "mediaSync", mediaSync)
             }
             val captionExecutor = ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor")
+
             fun awaitCaption() {
                 val done = CountDownLatch(1)
                 captionExecutor.executeData { done.countDown() }
                 check(done.await(5, TimeUnit.SECONDS))
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
             }
+
             fun hasVisiblePixels(): Boolean {
                 val bitmap = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
                 try {
