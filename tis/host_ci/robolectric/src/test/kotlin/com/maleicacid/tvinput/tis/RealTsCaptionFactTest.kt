@@ -41,7 +41,7 @@ class RealTsCaptionFactTest {
 
     @Test
     fun superimposeTimeSurvivesJniWithAndWithoutManagement() {
-        val management = "00000000070001006a706e1051dd"
+        val management = "000000000a0001006a706e100000002105"
         val statement = "04000000064012000512306219"
         NativeAribCaptionFactParser(superimpose = true).use { parser ->
             val timeOnly = checkNotNull(parser.ingest(hex("81ff00" + statement)))

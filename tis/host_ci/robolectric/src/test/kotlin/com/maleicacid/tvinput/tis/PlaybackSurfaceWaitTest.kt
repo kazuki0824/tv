@@ -287,7 +287,7 @@ class PlaybackSurfaceWaitTest {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val management = RealTsCaptionFactTest().captionPayloads(fixture.readBytes()).first().payload
         val superManagement =
-            "81ff000000000007000100656e671067c9"
+            "81ff00000000000a000100656e671000000099b7"
                 .chunked(2)
                 .map { it.toInt(16).toByte() }
                 .toByteArray()

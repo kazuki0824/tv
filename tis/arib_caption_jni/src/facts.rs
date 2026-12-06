@@ -7,6 +7,7 @@ const DATA_GROUP_HEADER_BYTES: usize = 5;
 const CRC_BYTES: usize = 2;
 const MAX_ASSEMBLED_GROUP_BYTES: usize = 256 * 1024;
 const MAX_LANGUAGES: usize = 8;
+const MAX_MANAGEMENT_PES_BYTES: usize = 32 * 1024;
 const TMD_OFFSET_TIME: u8 = 0x02;
 const TMD_REAL_TIME: u8 = 0x01;
 
@@ -159,15 +160,10 @@ impl CaptionFactParser {
                 FragmentAcceptance::Complete(assembled) => {
                     let low_id = data_group_id & 0x1f;
                     if low_id == 0 {
-                        if let Some((management, language_end)) = parse_management(&assembled) {
-                            if let Some(pes) = management_pes(
-                                expected_identifier,
-                                id_and_version,
-                                &assembled,
-                                language_end,
-                            ) {
-                                self.management_pes = Some(pes);
-                            }
+                        if let Some((management, pes)) =
+                            parse_management(expected_identifier, id_and_version, &assembled)
+                        {
+                            self.management_pes = Some(pes);
                             out.management = Some(management);
                             out.note(CaptionFactDisposition::Management);
                         } else {
@@ -259,7 +255,16 @@ fn crc16_arib(data: &[u8]) -> u16 {
     crc
 }
 
-fn parse_management(body: &[u8]) -> Option<(CaptionManagementFact, usize)> {
+fn parse_management(
+    identifier: u8,
+    id_version: u8,
+    body: &[u8],
+) -> Option<(CaptionManagementFact, Vec<u8>)> {
+    // 国内放送の管理PES上限を超える連結データは、書式指定やDRCSを切り落として引き継がない。
+    let pes_size = 3 + DATA_GROUP_HEADER_BYTES + body.len() + CRC_BYTES;
+    if pes_size > MAX_MANAGEMENT_PES_BYTES {
+        return None;
+    }
     let mut cursor = 0usize;
     let tmd = (body.get(cursor)? >> 6) & 0x03;
     cursor += 1;
@@ -309,37 +314,20 @@ fn parse_management(body: &[u8]) -> Option<(CaptionManagementFact, usize)> {
             rollup_mode: format_tcs_rollup & 0x03,
         });
     }
-    languages.sort_by_key(|language| language.language_tag);
-    Some((CaptionManagementFact { tmd, languages }, cursor))
-}
-
-// 新規decoderには同一入力の管理groupだけを渡し、同梱された本文や表示時刻を再生しない。
-fn management_pes(
-    identifier: u8,
-    id_version: u8,
-    body: &[u8],
-    language_end: usize,
-) -> Option<Vec<u8>> {
-    let length = body.get(language_end..language_end + 3)?;
+    let length = body.get(cursor..cursor + 3)?;
     let units = u32::from_be_bytes([0, length[0], length[1], length[2]]) as usize;
-    let body = body.get(..language_end + 3 + units)?;
-    // 単一groupの16-bit長に収まらない連結管理データでも、言語と書式は初期化できる。
-    let (group_size, keep_units) = match u16::try_from(body.len()) {
-        Ok(size) => (size, true),
-        Err(_) => (u16::try_from(language_end + 3).ok()?, false),
-    };
-    let mut pes =
-        Vec::with_capacity(3 + DATA_GROUP_HEADER_BYTES + usize::from(group_size) + CRC_BYTES);
-    pes.extend_from_slice(&[identifier, PRIVATE_STREAM_ID, 0xf0, id_version, 0, 0]);
-    pes.extend_from_slice(&group_size.to_be_bytes());
-    if keep_units {
-        pes.extend_from_slice(body);
-    } else {
-        pes.extend_from_slice(&body[..language_end]);
-        pes.extend_from_slice(&[0; 3]);
+    if body.len() - cursor - 3 != units {
+        return None;
     }
+    languages.sort_by_key(|language| language.language_tag);
+
+    // 本文を同梱せず、言語と同じ管理グループの全データユニットを新しいデコーダーへ渡す。
+    let mut pes = Vec::with_capacity(pes_size);
+    pes.extend_from_slice(&[identifier, PRIVATE_STREAM_ID, 0xf0, id_version, 0, 0]);
+    pes.extend_from_slice(&u16::try_from(body.len()).ok()?.to_be_bytes());
+    pes.extend_from_slice(body);
     pes.extend_from_slice(&crc16_arib(&pes[3..]).to_be_bytes());
-    Some(pes)
+    Some((CaptionManagementFact { tmd, languages }, pes))
 }
 
 fn parse_statement_time(body: &[u8]) -> Option<CaptionStatementTimeFact> {
@@ -406,7 +394,9 @@ mod tests {
 
     #[test]
     fn only_complete_management_is_replayed_until_input_reset() {
-        let body = [0x3f, 1, 0, b'j', b'p', b'n', 0xa0, 0, 0, 0];
+        let body = [
+            0x3f, 1, 0, b'j', b'p', b'n', 0xa0, 0, 0, 9, 0x1f, 0x20, 0, 0, 4, 0x9b, 0x39, 0x20, 0x53,
+        ];
         let mut parser = CaptionFactParser::new(false);
         parser.ingest(&payload(false, &[group(0, 1, 0, 1, &body[..5])]));
         assert_eq!(parser.management_pes(), None);
@@ -423,28 +413,24 @@ mod tests {
     }
 
     #[test]
-    fn oversized_linked_management_keeps_language_format_within_one_decoder_group() {
-        let header = [0x3f, 1, 0, b'j', b'p', b'n', 0xa0];
-        let mut body = header.to_vec();
-        body.extend_from_slice(&[1, 0, 0]);
-        body.resize(body.len() + 65536, 0);
+    fn invalid_management_preserves_the_last_complete_language_and_pes() {
         let mut parser = CaptionFactParser::new(false);
-        parser.ingest(&payload(
-            false,
-            &[
-                group(0, 0, 0, 1, &body[..32768]),
-                group(0, 0, 1, 1, &body[32768..]),
-            ],
-        ));
-        let mut format_only = header.to_vec();
-        format_only.extend_from_slice(&[0; 3]);
-        let expected = payload(false, &[group(0, 0, 0, 0, &format_only)]);
-        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
+        let japanese = [0x3f, 1, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0];
+        let good = payload(false, &[group(0, 0, 0, 0, &japanese)]);
+        let facts = parser.ingest(&good);
+        let first = &facts.management.as_ref().unwrap().languages[0];
+        assert_eq!((&first.iso639, first.format), (b"jpn", 10));
+
+        let english = [0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1];
+        let invalid = parser.ingest(&payload(false, &[group(0x20, 0, 0, 0, &english)]));
+        assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
+        assert!(invalid.management.is_none());
+        assert_eq!(parser.management_pes(), Some(good.as_slice()));
     }
 
     #[test]
     fn rejects_corrupt_data_group_crc() {
-        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10];
+        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let mut corrupt = group(0x00, 0, 0, 0, &body);
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0x01;
@@ -456,7 +442,7 @@ mod tests {
 
     #[test]
     fn corrupt_link_fragment_discards_in_progress_assembly() {
-        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10];
+        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let first = group(0x00, 0, 0, 1, &body[..3]);
         let mut second = group(0x00, 0, 1, 1, &body[3..]);
         let last = second.len() - 1;
@@ -473,7 +459,7 @@ mod tests {
 
     #[test]
     fn reconstructs_linked_management_before_parsing() {
-        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10];
+        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let first = group(0x00, 1, 0, 1, &body[..3]);
         let second = group(0x00, 1, 1, 1, &body[3..]);
         let mut parser = CaptionFactParser::new(false);
@@ -490,7 +476,7 @@ mod tests {
 
     #[test]
     fn rejects_out_of_order_link_and_recovers_on_new_link_zero() {
-        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10];
+        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let mut parser = CaptionFactParser::new(false);
         parser.ingest(&payload(false, &[group(0x00, 0, 0, 2, &body[..2])]));
         assert_eq!(
