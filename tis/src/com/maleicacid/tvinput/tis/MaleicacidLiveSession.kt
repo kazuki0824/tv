@@ -1683,9 +1683,11 @@ class MaleicacidLiveSession(
                 mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
                 allPrograms = records,
                 updateWindows =
-                    snapshot.updateWindows
-                        .filter { onlyService == null || it.serviceKey == onlyService }
-                        .map(ProgramPublishCoordinator::EpgUpdateWindow),
+                    if (onlyService == null) {
+                        snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow)
+                    } else {
+                        emptyList()
+                    },
                 allowedServiceKeys = onlyService?.let { setOf(it) },
             )
         if (result.failures.isNotEmpty()) {
