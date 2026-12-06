@@ -753,6 +753,10 @@ class RealTsHalSiIntegrationTest {
                 deliver(tuner, pat)
                 awaitIdle(owner)
                 tuner.updatePmtFilters(engine.pmtPidsForSectionFilters(), tuner.currentGeneration())
+                // 同時配送の前提となるL-EIT購読を、このTS自身のSDT actualで確立する。
+                deliver(tuner, sections.first { it.pid == TsPid.SDT_BAT.value })
+                awaitIdle(owner)
+                check(TsPid.L_EIT in filters(tuner))
                 val baseline = ingest.transportLossSnapshot()
                 val entered = CountDownLatch(1)
                 val resume = CountDownLatch(1)
@@ -1095,7 +1099,11 @@ class RealTsHalSiIntegrationTest {
         tuner: TunerController,
         section: RealTsSection,
     ) {
-        val filter = filters(tuner).getValue(TsPid(section.pid)).first()
+        val pid = TsPid(section.pid)
+        val open = filters(tuner)
+        // 再選局後、SDTでL-EITを購読するまでの録画packetにはSDKのcallbackが発生しない。
+        if (pid == TsPid.L_EIT && pid !in open) return
+        val filter = open.getValue(pid).first()
         deliver(checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current), filter, section)
     }
 
