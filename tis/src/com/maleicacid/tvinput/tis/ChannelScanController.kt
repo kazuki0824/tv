@@ -60,7 +60,11 @@ class ChannelScanController(
         val successfulCandidates: Int = 0,
         val terminal: ScanTerminal = ScanTerminal(ScanTerminalOutcome.COMPLETED),
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
-    )
+        val servicesWithoutRequestedEit: Set<ServiceKey> = emptySet(),
+    ) {
+        fun coversEpgTargets(targets: Set<ServiceKey>): Boolean =
+            targets.isNotEmpty() && targets.all { it in committedServiceKeys || it in servicesWithoutRequestedEit }
+    }
 
     enum class SiCollectionOutcome {
         COMPLETE,
@@ -424,6 +428,7 @@ class ChannelScanController(
         skippedUnresolvedTransportCount = 0
         val diagnostics = mutableListOf<ScanDiagnostic>()
         val committedServiceKeys = linkedSetOf<ServiceKey>()
+        val servicesWithoutRequestedEit = linkedSetOf<ServiceKey>()
         var updated = 0
         var successfulCandidates = 0
         for (candidate in candidates) {
@@ -448,14 +453,25 @@ class ChannelScanController(
                 activateScanGeneration(tune.generation)
                 try {
                     val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
+                    val requirements = SiCollectionRequirements(mode, discoveryProfile(candidate.kind), requiredServiceKeys)
                     val collection =
                         collectSiForCandidate(
                             candidate,
-                            SiCollectionRequirements(mode, discoveryProfile(candidate.kind), requiredServiceKeys),
+                            requirements,
                             tune.generation,
                             candidateLossBaseline,
                         )
                     collection.diagnostic?.let { diagnostics += it }
+                    val withoutEit =
+                        collection.finalRegistrationSnapshot
+                            ?.takeUnless { collection.outcome == SiCollectionOutcome.SIGNAL_UNAVAILABLE }
+                            ?.let(requirements::servicesWithoutRequestedEit)
+                            .orEmpty()
+                    servicesWithoutRequestedEit += withoutEit
+                    if (withoutEit.containsAll(requiredServiceKeys)) {
+                        if (collection.outcome == SiCollectionOutcome.COMPLETE) successfulCandidates++
+                        continue
+                    }
                     if (!collection.mayPublishChannels) {
                         Log.w(
                             LogTags.TIS,
@@ -470,7 +486,7 @@ class ChannelScanController(
                         publishScanSnapshotIfCurrent(
                             tune.generation,
                             mode,
-                            allowedServiceKeys,
+                            allowedServiceKeys - servicesWithoutRequestedEit,
                             collection.finalRegistrationSnapshot,
                         )
                     if (publishResult == null) {
@@ -513,6 +529,7 @@ class ChannelScanController(
                         else -> ScanTerminal(ScanTerminalOutcome.COMPLETED)
                     },
                 committedServiceKeys = committedServiceKeys,
+                servicesWithoutRequestedEit = servicesWithoutRequestedEit,
             )
         }
     }

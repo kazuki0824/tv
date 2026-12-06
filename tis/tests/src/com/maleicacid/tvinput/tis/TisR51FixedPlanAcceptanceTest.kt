@@ -866,6 +866,30 @@ class TisR51FixedPlanAcceptanceTest {
         check(!requirements.evaluate(snapshot.copy(semanticFactsByServiceKey = emptyMap())).complete)
         val unrelated = collectionSnapshot(listOf(otherKey))
         check(!requirements.evaluate(unrelated).complete)
+
+        val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+        val silent =
+            snapshot.copy(
+                eitInstances = emptyList(),
+                semanticFactsByServiceKey = mapOf(key to facts.copy(eitPresentFollowing = false, eitSchedule = false)),
+            )
+        check(requirements.evaluate(silent).complete)
+        val withoutEit = requirements.servicesWithoutRequestedEit(silent)
+        check(withoutEit == setOf(key))
+        val scan = ChannelScanController.ScanResult(1, 0, emptyList(), servicesWithoutRequestedEit = withoutEit)
+        check(scan.committedServiceKeys.isEmpty() && scan.coversEpgTargets(setOf(key)))
+        check(!scan.coversEpgTargets(setOf(key, otherKey)))
+        check(scan.copy(committedServiceKeys = setOf(otherKey)).coversEpgTargets(setOf(key, otherKey)))
+        val unobserved = silent.copy(semanticFactsByServiceKey = mapOf(key to facts))
+        check(requirements.servicesWithoutRequestedEit(unobserved).isEmpty() && !requirements.evaluate(unobserved).complete)
+        check(requirements.servicesWithoutRequestedEit(silent.copy(actualTransports = emptySet())).isEmpty())
+        val pending = silent.semanticFactsByServiceKey.getValue(key).copy(pmtParsed = false)
+        val pendingPmt =
+            silent.copy(
+                semanticFactsByServiceKey = mapOf(key to pending),
+                tableRequirements = silent.tableRequirements.filter { it.component != "PMT" },
+            )
+        check(requirements.servicesWithoutRequestedEit(pendingPmt) == setOf(key) && requirements.evaluate(pendingPmt).complete)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

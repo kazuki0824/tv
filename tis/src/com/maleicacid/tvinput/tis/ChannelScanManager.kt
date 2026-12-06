@@ -324,12 +324,11 @@ object ChannelScanManager {
                             scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
                         val terminalResourceLost =
                             scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST
-                        val allRequiredTargetsCommitted =
-                            requiredServiceKeys.isNotEmpty() &&
-                                scanResult.committedServiceKeys.containsAll(requiredServiceKeys) &&
+                        val allRequiredTargetsCovered =
+                            scanResult.coversEpgTargets(requiredServiceKeys) &&
                                 !terminalCancel &&
                                 !terminalResourceLost
-                        if (allRequiredTargetsCommitted) {
+                        if (allRequiredTargetsCovered) {
                             DirectBootGuard.clearPending(appContext)
                             shouldScheduleBackgroundMaintenance = true
                             needsReschedule = false
