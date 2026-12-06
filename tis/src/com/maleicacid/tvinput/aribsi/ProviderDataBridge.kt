@@ -412,7 +412,6 @@ object ProviderDataBridge {
                             ?: it.opt("extendedTextLanguage") as? String
                             ?: it.opt("extendedItemLanguage") as? String,
                     supplements = parseDescriptionSupplements(it.getJSONObject("supplements")),
-                    truncated = it.getBoolean("truncated"),
                 )
             }
         return ProgramDescription.Merge(current, previous)

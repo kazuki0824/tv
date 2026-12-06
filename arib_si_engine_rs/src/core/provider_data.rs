@@ -718,7 +718,6 @@ pub fn build_program_provider_data(
                 "extendedTextLanguage": previous.extended_texts.first().map(|text| &text.language_code),
                 "extendedItemLanguage": previous.extended_items.first().map(|item| &item.language_code),
                 "supplements": description_supplement_facts(&previous),
-                "truncated": previous.diagnostics.provider_data_truncated == Some(true),
             }))
         } else {
             None

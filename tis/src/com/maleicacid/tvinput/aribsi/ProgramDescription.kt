@@ -63,7 +63,6 @@ data class ProgramDescription(
     data class Previous(
         val language: String?,
         val supplements: Supplements,
-        val truncated: Boolean,
     ) {
         fun retainedDetails(description: String): String? = stripSuffix(description, supplements.lines())
 
