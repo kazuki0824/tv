@@ -32,6 +32,8 @@ cargo test --manifest-path tuner_hal2/host_ci/Cargo.toml --locked \
 
 ## 部分受信サービスの独立照合
 
+PID 0x0011のSDT actualでservice_id直後の1バイトは、1048・1049が0xf3、1432が0xe5、1183が0xe0。bit 0をp/f、bit 1をscheduleの送出フラグとして参照値に記録する。
+
 元TSのPID 0x0010、NIT actualのtransport descriptor loopを走査すると、Partial Reception Descriptor (tag 0xFB) のpayloadは `05 98`、列挙SIDは1432だけである。`expected.json`の各serviceの`partial_reception`はこの元byte列から固定した値であり、製品parserの出力から更新しない。現行TIS policyでは、この部分受信サービスも登録可能とする。
 
 ## Section burstの回帰範囲
