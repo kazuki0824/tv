@@ -549,7 +549,7 @@ class TvProviderWriter private constructor(
                         val oldValues = sameOccurrence?.values
                         val oldData = oldValues?.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
                         val writeValues =
-                            if (oldData != null && (detailOnly || !hasExtended)) {
+                            if (oldData != null) {
                                 val merged =
                                     ProviderDataBridge.buildProgramProviderData(
                                         program,
@@ -561,7 +561,10 @@ class TvProviderWriter private constructor(
                                     return@mapNotNull null
                                 }
                                 val description =
-                                    merged.descriptionMerge?.render(oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION))
+                                    merged.descriptionMerge?.render(
+                                        oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
+                                        detailOnly,
+                                    )
                                 (if (detailOnly) ContentValues() else ContentValues(values)).apply {
                                     put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, merged.bytes)
                                     description?.let {
