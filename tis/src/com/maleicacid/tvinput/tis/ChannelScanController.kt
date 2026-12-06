@@ -459,7 +459,7 @@ class ChannelScanController(
             var metricsGeneration: Long? = null
             try {
                 val tune =
-                    tunerController.tuneForScan(candidate) {
+                    tunerController.tuneForScan(candidate, epgTargets = requiredServiceKeys) {
                         engine.reset(discoveryProfile(candidate.kind))
                         lossBaseline = ingestController.transportLossSnapshot()
                     }

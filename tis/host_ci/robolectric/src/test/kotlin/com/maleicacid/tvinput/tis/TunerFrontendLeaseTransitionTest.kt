@@ -654,6 +654,7 @@ class TunerFrontendLeaseTransitionTest {
 
         fun frontendHandle(): Int? = ReflectionHelpers.getField(actual, "mFrontendHandle")
 
+        var sectionFilterCount = 32
         var fullClosed = 0
         var failNextFullClose = false
         var oneShotClosed = false
@@ -751,7 +752,7 @@ class TunerFrontendLeaseTransitionTest {
                 0,
                 0,
                 0,
-                32,
+                sectionFilterCount,
                 0,
                 0,
                 0,

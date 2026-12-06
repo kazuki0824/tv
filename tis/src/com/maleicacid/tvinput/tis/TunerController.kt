@@ -296,6 +296,10 @@ class TunerController(
     private val failedDynamicPmtPids = linkedSetOf<TsPid>()
     private val failedDynamicEcmPids = linkedSetOf<TsPid>()
     private val failedDynamicEmmPids = linkedSetOf<TsPid>()
+    private var preferredEitServices: Set<ServiceKey> = emptySet()
+    private var terrestrialEitPids = listOf(TsPid.EIT)
+    private var eitPfActualOnly = false
+    private val failedTerrestrialEitPids = linkedSetOf<TsPid>()
     private val casWarningCounts = linkedMapOf<String, Long>()
     private var casWarningGeneration = -1L
     private val captionLanguagesByPid = ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>()
@@ -951,8 +955,14 @@ class TunerController(
     fun tuneForScan(
         candidate: ScanCandidate,
         eitPfActualOnly: Boolean = false,
+        epgTargets: Set<ServiceKey> = emptySet(),
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
-    ): TuneOutcome = callOnController { tuneForScanOnController(candidate, eitPfActualOnly, afterOldSectionFiltersClosed) }
+    ): TuneOutcome =
+        callOnController {
+            tuneForScanOnController(candidate, eitPfActualOnly, afterOldSectionFiltersClosed).also { result ->
+                if (result.success) preferredEitServices = epgTargets
+            }
+        }
 
     private fun tuneForScanOnController(
         candidate: ScanCandidate,
@@ -1083,6 +1093,9 @@ class TunerController(
         failedDynamicPmtPids.clear()
         failedDynamicEcmPids.clear()
         failedDynamicEmmPids.clear()
+        preferredEitServices = emptySet()
+        terrestrialEitPids = listOf(TsPid.EIT)
+        failedTerrestrialEitPids.clear()
         captionLanguagesByPid.clear()
         captionStreamsByPid.clear()
         latestBroadcastClockAuthority = null
@@ -1124,6 +1137,8 @@ class TunerController(
             prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly) },
             commit = {
                 currentTune = channel
+                this.eitPfActualOnly = eitPfActualOnly
+                if (channel?.uri != null) preferredEitServices = setOf(channel.serviceKey)
                 tuneAccepted = true
             },
             rollback = { resetBeforeTune() },
@@ -1135,7 +1150,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean,
     ) {
-        initialPids(frontendLeaseType).forEach { pid ->
+        initialSectionPids.forEach { pid ->
             val handle =
                 SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
                     createSectionFilter(pid, generation, eitPfActualOnly)
@@ -1173,6 +1188,17 @@ class TunerController(
     @Suppress("MaxLineLength")
     private fun sectionFilterCapacity(tunerInstance: Tuner): Int = tunerInstance.demuxCapabilities?.sectionFilterCount ?: 0
 
+    private fun releaseEitForRequiredFilter(
+        pid: TsPid,
+        maxOccupied: Int,
+    ) {
+        if (maxOccupied < 0 || frontendLeaseType != FrontendSettings.TYPE_ISDBT || pid in eitLayerPids) return
+        for (layer in terrestrialEitPids.asReversed()) {
+            if (currentSectionFilterObjectCount() <= maxOccupied) break
+            closeSectionFilterOnController(layer)
+        }
+    }
+
     @Suppress("ReturnCount", "TooGenericExceptionCaught", "MaxLineLength")
     private fun createSectionFilter(
         pid: TsPid,
@@ -1182,6 +1208,7 @@ class TunerController(
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
         val requestedObjects = sectionSettingsForPid(pid, eitPfActualOnly).size
         val capacity = sectionFilterCapacity(tunerInstance)
+        releaseEitForRequiredFilter(pid, capacity - requestedObjects)
         val currentObjects = currentSectionFilterObjectCount()
         if (capacity <= 0 || currentObjects > capacity - requestedObjects) {
             val detail =
@@ -1523,6 +1550,38 @@ class TunerController(
             { replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) { openEcmFilter(it) } },
             { replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) { openEmmFilter(it) } },
         )
+        if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) updateTerrestrialEitFilters(generation)
+    }
+
+    private fun refreshEitLayersFromSdt(generation: Long) {
+        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return
+        val pids = sectionIngestController?.terrestrialEitPids(preferredEitServices) ?: return
+        if (pids != terrestrialEitPids) {
+            terrestrialEitPids = pids
+            updateTerrestrialEitFilters(generation)
+        }
+    }
+
+    private fun updateTerrestrialEitFilters(generation: Long) {
+        val installed = sectionFilterHandles.keys.intersect(eitLayerPids)
+        val allOpen = terrestrialEitPids.all { sectionFilterHandles[it]?.isOpen == true }
+        if (installed.size == terrestrialEitPids.size && allOpen) return
+        val capacity = tuner?.let(::sectionFilterCapacity) ?: return
+        val occupied = sectionFilterHandles.filterKeys { it !in eitLayerPids }.values.sumOf { it.filterObjectCount }
+        val available = terrestrialEitPids.take((capacity - occupied).coerceAtLeast(0)).toSet()
+        SectionFilterPolicy.replaceDynamicPids(
+            current = installed.toMutableSet(),
+            next = available,
+            close = ::closeSectionFilterOnController,
+            open = { pid ->
+                SectionFilterPolicy
+                    .openOwnedFilter(pid, sectionFilterHandles) {
+                        createSectionFilter(pid, generation, eitPfActualOnly)
+                    }.isOpen
+            },
+            isOpen = { sectionFilterHandles[it]?.isOpen == true },
+            failedWhileRequested = failedTerrestrialEitPids,
+        )
     }
 
     @Suppress("MaxLineLength", "TooGenericExceptionCaught")
@@ -1607,7 +1666,7 @@ class TunerController(
         SectionFilterPolicy.replaceDynamicPids(
             current,
             next,
-            close = { pid -> if (pid !in initialPids(frontendLeaseType)) closeSectionFilter(pid) },
+            close = { pid -> if (pid !in initialSectionPids) closeSectionFilter(pid) },
             open = { pid -> opener(pid).isOpen },
             isOpen = { pid -> sectionFilterHandles[pid]?.isOpen == true },
             failedWhileRequested = failedWhileRequested,
@@ -1640,7 +1699,7 @@ class TunerController(
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
             pid,
-            initialPids(frontendLeaseType) + dynamicPmtPids,
+            if (pid in eitLayerPids && sectionFilterHandles[pid]?.isOpen == true) setOf(pid) else initialSectionPids + dynamicPmtPids,
             dynamicEcmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
@@ -1658,6 +1717,7 @@ class TunerController(
                         )
                     }
                 }
+                if (pid == TsPid.SDT_BAT && section.firstOrNull() == SDT_ACTUAL) refreshEitLayersFromSdt(generation)
                 onSectionIngestedCallback?.invoke(pid)
                 startPlaybackIfStreamsKnown()
             },
@@ -2300,7 +2360,9 @@ class TunerController(
     }
 
     companion object {
-        private val commonSectionPids =
+        private const val SDT_ACTUAL: Byte = 0x42
+        private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
+        private val initialSectionPids =
             setOf(
                 WellKnownSectionPid.PAT,
                 WellKnownSectionPid.CAT,
@@ -2309,10 +2371,6 @@ class TunerController(
                 WellKnownSectionPid.EIT,
                 WellKnownSectionPid.TDT,
             )
-        private val terrestrialSectionPids = commonSectionPids + WellKnownSectionPid.L_EIT
-
-        internal fun initialPids(frontendType: Int?): Set<TsPid> =
-            if (frontendType == FrontendSettings.TYPE_ISDBT) terrestrialSectionPids else commonSectionPids
 
         /** 既存controller executorで失効を先に確定し、解放失敗なら呼出元の新tuneへ進まない。 */
         internal fun completeRetuneReset(
@@ -2372,11 +2430,11 @@ class TunerController(
             pid: TsPid,
             eitPfActualOnly: Boolean = false,
         ): List<SectionSettingsWithSectionBits> {
-            // 初期登録と地上波の部分受信PIDではp/f actualだけを収集する。
+            // 初期登録と地上波のM/L-EITではp/f actualだけを収集する。
             val tableIds: List<Int?> =
                 when {
                     pid == WellKnownSectionPid.TDT -> listOf(0x70, 0x73)
-                    pid == WellKnownSectionPid.L_EIT || (pid == WellKnownSectionPid.EIT && eitPfActualOnly) -> listOf(0x4e)
+                    pid == TsPid.M_EIT || pid == TsPid.L_EIT || (pid == TsPid.EIT && eitPfActualOnly) -> listOf(0x4e)
                     else -> listOf(null)
                 }
             return tableIds.map { tableId ->

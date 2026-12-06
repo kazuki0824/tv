@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
 object WellKnownSectionPid {
@@ -8,6 +9,7 @@ object WellKnownSectionPid {
     val NIT: TsPid = TsPid.NIT
     val SDT_BAT: TsPid = TsPid.SDT_BAT
     val EIT: TsPid = TsPid.EIT
+    val M_EIT: TsPid = TsPid.M_EIT
     val L_EIT: TsPid = TsPid.L_EIT
     val TDT: TsPid = TsPid.TDT
 }
@@ -153,6 +155,27 @@ class SectionIngestController(
         droppedByPid.entries.sortedBy { it.key.value }.joinToString(",") { "${it.key.value}:${it.value}" }
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = engine.broadcastClockSnapshot()
+
+    // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
+    @Suppress("MagicNumber")
+    internal fun terrestrialEitPids(preferred: Set<ServiceKey>): List<TsPid>? {
+        val snapshot = engine.tryServiceRegistrationSnapshot() ?: return null
+        val actual = snapshot.actualTransports.singleOrNull()
+        val facts =
+            snapshot.semanticFactsByServiceKey.filterKeys {
+                TransportKey(it.originalNetwork, it.transportStream) == actual
+            }
+
+        fun layers(keys: Set<ServiceKey>): List<TsPid> {
+            val flags = keys.fold(0) { value, key -> value or (facts[key]?.eitLayerFlags ?: 4) }
+            return buildList {
+                if (flags and 4 != 0) add(TsPid.EIT)
+                if (flags and 2 != 0) add(TsPid.M_EIT)
+                if (flags and 1 != 0) add(TsPid.L_EIT)
+            }
+        }
+        return if (facts.isEmpty()) listOf(TsPid.EIT) else (layers(preferred) + layers(facts.keys)).distinct()
+    }
 
     fun diagnosticSummary(): String =
         "inputDeliveryLoss=$inputDeliveryLossCount filterOverflow=$filterOverflowCount " +
