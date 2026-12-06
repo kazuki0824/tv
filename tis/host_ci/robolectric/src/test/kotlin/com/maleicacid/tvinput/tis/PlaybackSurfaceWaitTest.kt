@@ -302,7 +302,7 @@ class PlaybackSurfaceWaitTest {
                 PlaybackPipeline::class.java.declaredMethods
                     .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
                     .apply { isAccessible = true }
-            controller.setOnSubtitlePesCallback { _, _, _, _, _ -> }
+            controller.setOnSubtitlePesCallback({ _, _ -> }) { _, _, _, _, _ -> }
 
             fun open(
                 stream: AribElementaryStream,
