@@ -49,6 +49,8 @@ import java.util.concurrent.TimeUnit
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+// 同一Sessionの選択・描画・解放fixtureを共有し、行数だけで境界試験を分割しない。
+@Suppress("LargeClass")
 class PlaybackSurfaceWaitTest {
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
