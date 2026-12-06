@@ -95,7 +95,12 @@ internal object DailyEpgSchedule {
         layout.addView(
             Button(activity).apply {
                 setText(R.string.daily_epg_targets)
-                setOnClickListener { chooseChannels(activity, inputId) }
+                setOnClickListener {
+                    if (isEnabled) {
+                        isEnabled = false
+                        chooseChannels(activity, inputId, this)
+                    }
+                }
             },
         )
     }
@@ -103,12 +108,16 @@ internal object DailyEpgSchedule {
     private fun chooseChannels(
         activity: Activity,
         inputId: String,
+        button: Button,
     ) {
         Thread {
             val result = TvProviderWriter(activity.applicationContext, inputId).existingChannelsResult()
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                result.onSuccess { showSelection(activity, it) }.onFailure {
+                result.onSuccess { channels ->
+                    showSelection(activity, channels, button)
+                }.onFailure {
+                    button.isEnabled = true
                     Toast.makeText(activity, R.string.daily_epg_channels_unavailable, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -118,6 +127,7 @@ internal object DailyEpgSchedule {
     private fun showSelection(
         activity: Activity,
         channels: List<ChannelRecord>,
+        button: Button,
     ) {
         val prefs = preferences(activity)
         val selected = prefs.getStringSet("services", null)
@@ -133,6 +143,7 @@ internal object DailyEpgSchedule {
                 prefs.edit().putStringSet("services", keys).apply()
             }.setNeutralButton(R.string.daily_epg_all_services) { _, _ -> prefs.edit().remove("services").apply() }
             .setNegativeButton(android.R.string.cancel, null)
+            .setOnDismissListener { button.isEnabled = true }
             .show()
     }
 }
