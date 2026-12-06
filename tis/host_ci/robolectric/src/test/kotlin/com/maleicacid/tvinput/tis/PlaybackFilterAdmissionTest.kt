@@ -2411,22 +2411,61 @@ class PlaybackFilterAdmissionTest {
     @Test
     @Config(shadows = [AvailableDecoder::class, FailingDecoder::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun synchronousCodecCreationFailurePreservesRecoveryPolicy() {
+        // Android 15 native_setup: NO_MEMORY is reported with ACTION_CODE_TRANSIENT.
+        FailingDecoder.failure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, 1)
         for (audio in listOf(false, true)) {
-            // JNIのactionCodeは1が一時的、2が回復可能、0が終端。資源回収は既存Codecの入力で検査する。
-            for (action in listOf(1, 2, 0)) {
-                FailingDecoder.failure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, action)
+            checkCodecStartupFailure(audio, PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR)
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun synchronousCodecStartFailureReleasesDecoderAndReportsTerminalPolicy() {
+        for (audio in listOf(false, true)) {
+            val mime = if (audio) MediaFormat.MIMETYPE_AUDIO_MPEG else MediaFormat.MIMETYPE_VIDEO_MPEG2
+            registerTestDecoder(mime, audio, PlaybackPipeline.VideoCodecKind.MPEG2)
+            // Android 15 native_start reports NO_MEMORY through the default fatal action.
+            NativeCodec.startFailure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, 0)
+            try {
                 val expected =
-                    when {
-                        action != 0 -> PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR
-                        audio -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
-                        else -> PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
+                    if (audio) {
+                        PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
+                    } else {
+                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
                     }
-                checkCodecCreationFailure(audio, expected)
+                checkCodecStartupFailure(audio, expected)
+                assertEquals(1, requireNotNull(NativeCodec.failedStart).decoderReleases)
+            } finally {
+                NativeCodec.startFailure = null
+                NativeCodec.failedStart = null
             }
         }
     }
 
-    private fun checkCodecCreationFailure(
+    @Test
+    fun asynchronousRecoverableCodecErrorUsesRecoveryPolicy() {
+        for (audio in listOf(false, true)) {
+            Fixture().use { fixture ->
+                fixture.decoder(audio = audio)
+                val codec = fixture.attachCodec(audio = audio)
+                // Android 15 CB_ERROR forwards the native actionCode to Callback.onError.
+                postCodecCallback(codec, 3, 0, codecException(-1, 2))
+                val delivered = CountDownLatch(1)
+                ReflectionHelpers
+                    .getField<Handler>(fixture.pipeline, "codecCallbackHandler")
+                    .post { delivered.countDown() }
+                assertTrue(delivered.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                assertEquals(
+                    listOf(PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR),
+                    fixture.unavailable.map { it.reason },
+                )
+                assertEquals(1, Shadow.extract<NativeCodec>(codec).decoderReleases)
+            }
+        }
+    }
+
+    private fun checkCodecStartupFailure(
         audio: Boolean,
         expected: PlaybackPipeline.PlaybackUnavailableReason,
     ) {
@@ -2730,28 +2769,7 @@ class PlaybackFilterAdmissionTest {
         videoKind: PlaybackPipeline.VideoCodecKind = PlaybackPipeline.VideoCodecKind.AVC,
     ): MediaCodec {
         val codecName = if (audio) "maleicacid.test.mpeg.decoder" else "maleicacid.test.${videoKind.name.lowercase()}.decoder"
-        val caps =
-            if (audio) {
-                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_MPEG, 44_100, 2)
-            } else {
-                MediaFormat.createVideoFormat(videoKind.mime, 4096, 4096)
-            }
-        val capabilityBuilder =
-            MediaCodecInfoBuilder.CodecCapabilitiesBuilder
-                .newBuilder()
-                .setMediaFormat(caps)
-        if (!audio) {
-            capabilityBuilder.setColorFormats(
-                intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible),
-            )
-        }
-        val codecInfo =
-            MediaCodecInfoBuilder
-                .newBuilder()
-                .setName(codecName)
-                .setCapabilities(capabilityBuilder.build())
-                .build()
-        ShadowMediaCodecList.addCodec(codecInfo)
+        registerTestDecoder(codecName, audio, videoKind)
         val decoder = ReflectionHelpers.getField<Any>(pipeline, if (audio) "audioDecoder" else "videoDecoder")
         if (!audio) {
             val texture = SurfaceTexture(0)
@@ -2777,6 +2795,35 @@ class PlaybackFilterAdmissionTest {
         return codec
     }
 
+    private fun registerTestDecoder(
+        codecName: String,
+        audio: Boolean,
+        videoKind: PlaybackPipeline.VideoCodecKind,
+    ) {
+        val caps =
+            if (audio) {
+                MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_MPEG, 44_100, 2)
+            } else {
+                MediaFormat.createVideoFormat(videoKind.mime, 4096, 4096)
+            }
+        val capabilityBuilder =
+            MediaCodecInfoBuilder.CodecCapabilitiesBuilder
+                .newBuilder()
+                .setMediaFormat(caps)
+        if (!audio) {
+            capabilityBuilder.setColorFormats(
+                intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible),
+            )
+        }
+        val codecInfo =
+            MediaCodecInfoBuilder
+                .newBuilder()
+                .setName(codecName)
+                .setCapabilities(capabilityBuilder.build())
+                .build()
+        ShadowMediaCodecList.addCodec(codecInfo)
+    }
+
     private fun returnCodecInputAndAwaitEventRelease(
         codec: MediaCodec,
         event: MediaEvent,
@@ -2792,7 +2839,7 @@ class PlaybackFilterAdmissionTest {
         codec: MediaCodec,
         kind: Int,
         index: Int,
-        info: MediaCodec.BufferInfo?,
+        info: Any?,
     ) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             codec,
@@ -3423,8 +3470,18 @@ class PlaybackFilterAdmissionTest {
         var onOutputRelease: () -> Unit = {}
         var nextDiscardFailure: MediaCodec.CodecException? = null
 
+        companion object {
+            var startFailure: MediaCodec.CodecException? = null
+            var failedStart: NativeCodec? = null
+        }
+
         @Implementation
-        protected override fun native_start() = Unit
+        protected override fun native_start() {
+            startFailure?.let {
+                failedStart = this
+                throw it
+            }
+        }
 
         @Implementation
         @Suppress("UNUSED_PARAMETER")
