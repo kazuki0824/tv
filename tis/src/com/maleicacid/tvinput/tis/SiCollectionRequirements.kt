@@ -119,7 +119,12 @@ internal class SiCollectionRequirements(
             if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitPresentFollowing != false) {
                 require(
                     Key("EIT_PF_ACTUAL", key.originalNetworkId, key.transportStreamId, key.serviceId),
-                    EpgSectionPolicy.hasCompleteActualPf(profile, snapshot.eitInstances, key),
+                    EpgSectionPolicy.hasCompleteActualPf(
+                        profile,
+                        snapshot.eitInstances,
+                        key,
+                        snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags,
+                    ),
                 )
             }
             if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitSchedule != false) {

@@ -27,24 +27,21 @@ internal class EpgPublicationPolicy {
         generation: Long,
         events: List<AribEvent>,
         instances: List<EitInstanceState>,
+        pfLayerFlags: Map<ServiceKey, Int?> = emptyMap(),
     ): Publication {
         if (collection != (profile to generation)) {
             observedBounds.clear()
             collection = profile to generation
         }
-        val selected = safeEvents(profile, events, instances)
+        val selected = resolvePfSources(safeEvents(profile, events, instances), instances, pfLayerFlags)
         val presentFollowing = selected.filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
         val byService = presentFollowing.groupBy { it.serviceKey }
         val authoritative = linkedMapOf<ServiceKey, Set<String>>()
         val windows = mutableListOf<AribEpgUpdateWindow>()
         instances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.forEach { (key, tables) ->
             val current = byService[key].orEmpty()
-            val complete = tables.all { EpgSectionPolicy.isComplete(profile, it) }
-            val safe =
-                complete &&
-                    tables.all { table ->
-                        (0..EpgSectionPolicy.requiredLast(profile, table)).all { it in table.safeSections }
-                    } && current.all(::preservesIdentity)
+            val complete = EpgSectionPolicy.hasCompleteActualPf(profile, tables, key, pfLayerFlags[key])
+            val safe = complete && current.all(::preservesIdentity)
             val versions = tables.associate { it.pid to it.version }
             val keys = current.filter(::preservesIdentity).map { identity(it) }.toSet()
             if (safe) authoritative[key] = keys
@@ -171,19 +168,18 @@ internal class EpgPublicationPolicy {
             instances
                 .filter { it.currentNextIndicator && !it.inconsistent }
                 .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
-        val safe =
-            events.filter { event ->
-                val source = event.source
-                val table = active[Triple(event.serviceKey, source.tableId, source.pid)]
-                table != null && source.version == table.version && source.sectionNumber in table.safeSections &&
-                    EpgSectionPolicy.accepts(profile, source.tableId, source.sectionNumber)
-            }
-        return resolvePfSources(safe, instances)
+        return events.filter { event ->
+            val source = event.source
+            val table = active[Triple(event.serviceKey, source.tableId, source.pid)]
+            table != null && source.version == table.version && source.sectionNumber in table.safeSections &&
+                EpgSectionPolicy.accepts(profile, source.tableId, source.sectionNumber)
+        }
     }
 
     private fun resolvePfSources(
         safe: List<AribEvent>,
         instances: List<EitInstanceState>,
+        pfLayerFlags: Map<ServiceKey, Int?>,
     ): List<AribEvent> {
         val layers = instances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.filterValues { it.size > 1 }
         if (layers.isEmpty()) return safe
@@ -194,11 +190,13 @@ internal class EpgPublicationPolicy {
             }
         val sourceByEvent = mutableMapOf<Pair<ServiceKey, Int>, TsPid>()
         for ((key, serviceEvents) in pf.groupBy { it.serviceKey }) {
-            val presentPid = EpgSectionPolicy.presentSource(layers.getValue(key), key)?.pid
+            val basicPid = EpgSectionPolicy.basicTerrestrialPid(pfLayerFlags[key])
+            val presentPid = EpgSectionPolicy.presentSource(layers.getValue(key), key, basicPid)?.pid
             for ((id, copies) in serviceEvents.groupBy { it.eventId }) {
-                // 現在欄の根拠を維持し、同じ番組はH、M、Lの順で一つのPIDから採る。
+                // 現在欄の送出元に合わせ、他の重複番組も基本送出種を優先する。
                 sourceByEvent[key to id] =
                     copies.firstOrNull { it.source.pid == presentPid && it.source.sectionNumber == 0 }?.source?.pid
+                        ?: copies.firstOrNull { it.source.pid == basicPid }?.source?.pid
                         ?: copies.minOf { it.source.pid }
             }
         }

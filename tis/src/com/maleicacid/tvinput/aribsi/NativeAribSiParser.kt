@@ -164,6 +164,7 @@ class NativeAribSiParser : AutoCloseable {
                 snapshot.collectionGeneration,
                 snapshot.events,
                 snapshot.eitInstances,
+                snapshot.serviceSemanticFacts.filter { it.eitPresentFollowing == true }.associate { it.serviceKey to it.eitLayerFlags },
             )
         // PMT由来のSID別診断は一意に確認できた受信TSのサービスにだけ対応させる。
         val actual = snapshot.transportSemanticFacts.singleOrNull { it.sdtActual }

@@ -85,7 +85,8 @@ class CurrentProgramRatingResolver internal constructor(
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
-        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key) ?: return EitAuthority.Unconfirmed
+        val basicPid = EpgSectionPolicy.basicTerrestrialPid(snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags)
+        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key, basicPid) ?: return EitAuthority.Unconfirmed
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")
