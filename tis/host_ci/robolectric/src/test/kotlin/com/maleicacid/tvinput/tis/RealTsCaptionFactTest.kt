@@ -86,6 +86,31 @@ class RealTsCaptionFactTest {
         }
     }
 
+    @Test
+    fun managementGroupSwitchChangesFormatAndRejectsOldStatements() {
+        val managementA = hex("80fff0000000000a3f011a6a706ea00000008736")
+        val managementB = hex("80fff080000000133f011a6a706e800000091f200000049b392053d7eb")
+        val statementA = hex("80fff004000000103f00000c1f200000071c45450e414243c768")
+        val statementB = hex("80fff084000000103f00000c1f200000071c45450e414243f184")
+        val timestamp = CaptionTimestamp.Pts(CaptionPtsMillis(1_000L))
+        val expectedB =
+            NativeAribCaptionRenderer(0x0008, false).use { renderer ->
+                check(renderer.setViewport(WIDTH, HEIGHT))
+                renderer.decodePes(managementB, timestamp)
+                renderer.decodePes(statementB, timestamp)
+            }
+        check(expectedB is NativeAribCaptionRenderer.DecodeResult.Rendered && expectedB.frame.images.isNotEmpty())
+        NativeAribCaptionRenderer(0x0008, false).use { renderer ->
+            check(renderer.setViewport(WIDTH, HEIGHT))
+            renderer.decodePes(managementA, timestamp)
+            val firstA = renderer.decodePes(statementA, timestamp)
+            check(firstA is NativeAribCaptionRenderer.DecodeResult.Rendered && firstA != expectedB)
+            renderer.decodePes(managementB, timestamp)
+            check(renderer.decodePes(statementA, timestamp) == NativeAribCaptionRenderer.DecodeResult.NoOutput)
+            check(renderer.decodePes(statementB, timestamp) == expectedB)
+        }
+    }
+
     // 固定入力の製品JNI出力を、本番queueとオフスクリーンのOverlay描画に流す。
     @Test
     fun broadcastCaptionRgbaFitsPresentationQueueAndDrawsOffscreen() {
