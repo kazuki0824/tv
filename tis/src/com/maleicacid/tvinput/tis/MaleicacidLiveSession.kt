@@ -1686,7 +1686,9 @@ class MaleicacidLiveSession(
             }
         val allowed =
             onlyService?.let { setOf(it) } ?: excluded?.let { key ->
-                (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey }).filterNot { it == key }.toSet()
+                (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey })
+                    .filterNot { it == key }
+                    .toSet()
             }
         val result =
             programPublishCoordinator.publishWithUpdates(
