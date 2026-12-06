@@ -1223,7 +1223,8 @@ class MaleicacidLiveSession(
         playbackState = next
         val generationChanged = previousGeneration != PlaybackStartTransitions.pipelineGeneration(next)
         if (generationChanged || next is PlaybackStartState.Failed) {
-            refreshPublishedAudioSelection()
+            // 新世代の通知が遷移より先に処理された場合も、現行出力を一度反映する。
+            latestService?.let(::updateTracks) ?: publishAudioSelection(null)
         }
         if (next is PlaybackStartState.Failed) {
             beginCaptionPresentationGeneration(-1L, false)

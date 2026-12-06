@@ -5293,6 +5293,51 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class, RouteDevice::class])
+    fun audioPresentationAcrossRouteRestartPublishesNewGeneration() {
+        registerAacDecoder()
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        withAacStartup("118004c80000001000") { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val session = fixture.audioSession(selection, selection, connectNotifications = true, serviceType = 2, generation = generation)
+            val physical = TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio))
+            val published = observeRouteAudioNotifications(session, fixture.pipeline, "$physical:sub")
+            val service = checkNotNull(ReflectionHelpers.callInstanceMethod<AribService?>(session, "getLatestService"))
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "updateTracks",
+                ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+            )
+            drainRouteAudioNotifications(session)
+            assertEquals(listOf("一覧:$physical"), published)
+            published.clear()
+
+            val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            val entered = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            owner.executeData {
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                fixture.feedAac(dual)
+                fixture.applyAacPcmFormat(48_000, acceptDualMono = true)
+                val previous = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+                verifyAacRouteRestart(fixture, generation)
+                assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation)
+                fixture.feedAac(dual)
+                fixture.applyAacPcmFormat(48_000, acceptDualMono = true)
+                assertTrue(previous !== ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            } finally {
+                resume.countDown()
+            }
+            drainRouteAudioNotifications(session)
+            assertEquals(listOf("一覧:$physical:main,$physical:sub,$physical:main_sub", "選択:$physical:main"), published)
+        }
+    }
+
+    @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun frontPairJniFailureKeepsPhysicalAudioAndPlayback() {
         registerAacDecoder()
