@@ -4006,6 +4006,63 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun aacRestartRetainsUndeterminedFramesWithoutInheritedAsc() {
+        registerAacDecoder()
+        val unknown = aacBytes("fff84c0002800439100000000000000000000000")
+        val dualMono = aacBytes("fff84c000220045e5700c8000016400038")
+        val stereo = aacBytes("fff84c8002000433b42064000190000e")
+        val corrupt = aacBytes("fff84c00018004000080ffff")
+        for (viaSession in listOf(false, true)) {
+            for (changePid in listOf(false, true)) {
+                for ((count, matchingHeader) in listOf(1 to true, 1 to false, 96 to true)) {
+                    withAacStartup(if (changePid) null else "118004c80000001000") { fixture, generation ->
+                        val context = "session=$viaSession pidChanged=$changePid count=$count matchingHeader=$matchingHeader"
+                        val initial = fixture.feedAac(dualMono)
+                        fixture.assertStartupAacSubmissions(listOf(initial))
+                        fixture.applyAacPcmFormat(48_000)
+                        if (changePid) {
+                            // 旧Codecを維持したまま、同一ヘッダの破損AUで引継ぎ候補を失効させる。
+                            assertEquals(1, fixture.feedAac(corrupt).releases, context)
+                            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest(), context)
+                        }
+                        val previous =
+                            ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+                        val oldAudio = requireNotNull(previous.audio)
+                        val nextAudio =
+                            oldAudio.copy(
+                                elementaryPid = if (changePid) TsPid(0x111) else oldAudio.elementaryPid,
+                                codecFacts = oldAudio.codecFacts.copy(audioConfigHex = null),
+                            )
+                        if (viaSession) {
+                            val session = fixture.audioSession(previous, previous, serviceType = 2, generation = generation)
+                            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+                            ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                            assertEquals(true, invokeMaybeStartPlayback(session, installAudioLayoutEvent(session, nextAudio)))
+                        } else {
+                            val switched = fixture.pipeline.switchAudio(fixture.tuner, previous.copy(audio = nextAudio))
+                            assertTrue(switched.switchedAudio, switched.diagnostics.toString())
+                        }
+
+                        assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > generation, context)
+                        val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                        assertNull(ReflectionHelpers.getField<MediaFormat?>(decoder, "startupAacFormat"), context)
+                        val held = List(count) { fixture.feedAac(unknown) }
+                        assertTrue(held.all { it.releases == 0 }, context)
+                        if (count == 96) assertEquals(1, fixture.feedAac(unknown).releases, context)
+                        val successor = fixture.feedAac(if (matchingHeader) dualMono else stereo)
+                        fixture.assertStartupAacSubmissions(if (matchingHeader) held + successor else listOf(successor))
+                        assertTrue(held.all { it.releases == if (matchingHeader) 0 else 1 }, context)
+                        fixture.pipeline.stop()
+                        assertTrue((held + successor).all { it.releases == 1 }, context)
+                        assertTrue(fixture.unavailable.isEmpty(), context)
+                    }
+                }
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun initialAacProbesAtCapacityAfterTransientConfigurationFailures() {
         registerAacDecoder()
         val asc = "118004c80000001000"
