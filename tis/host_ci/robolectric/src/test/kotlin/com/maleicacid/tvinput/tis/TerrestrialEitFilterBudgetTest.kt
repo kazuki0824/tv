@@ -86,7 +86,9 @@ class TerrestrialEitFilterBudgetTest {
             sdk.sectionFilterCount = 16
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             var otherDemux = 9
-            sdk.sectionFilterCapacityReached = { otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount }
+            sdk.sectionFilterCapacityReached = {
+                otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+            }
             val pat = filters.getValue(TsPid.PAT).single()
             deliver(tuner, pat, PAT_TWO)
             val first = filters.getValue(TsPid(0x101)).single()
