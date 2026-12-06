@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
 object WellKnownSectionPid {
@@ -152,6 +153,42 @@ class SectionIngestController(
         droppedByPid.entries.sortedBy { it.key.value }.joinToString(",") { "${it.key.value}:${it.value}" }
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = engine.broadcastClockSnapshot()
+
+    internal fun tryRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
+
+    // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
+    @Suppress("MagicNumber")
+    internal fun terrestrialEitPids(
+        snapshot: ServiceRegistrationSnapshot,
+        preferred: Set<ServiceKey>,
+        priorOrder: List<TsPid>,
+    ): List<TsPid> {
+        val actual = snapshot.actualTransports.singleOrNull()
+        val facts =
+            snapshot.semanticFactsByServiceKey.filterKeys {
+                TransportKey(it.originalNetwork, it.transportStream) == actual
+            }
+
+        val targets = preferred.ifEmpty { facts.keys }
+        val complete =
+            snapshot.eitInstances
+                .filter { EpgSectionPolicy.isComplete(SiDiscoveryProfile.ISDB_T, it) }
+                .mapTo(mutableSetOf()) { it.serviceKey to it.pid }
+        val pending = mutableSetOf<TsPid>()
+        val requested = mutableSetOf<TsPid>()
+        for (key in targets) {
+            val fact = facts[key]
+            val pids = EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4)
+            requested += pids
+            if (fact?.eitPresentFollowing == true) pending += pids.filter { (key to it) !in complete }
+        }
+        val flags = facts.values.fold(0) { value, fact -> value or (fact.eitLayerFlags ?: 4) }
+        val declared = if (facts.isEmpty()) listOf(TsPid.EIT) else EpgSectionPolicy.terrestrialPids(flags)
+        val order = (priorOrder + EpgSectionPolicy.terrestrialPids(7)).distinct()
+        // 初回は未取得を優先し、枠不足の継続時は既取得層の更新も妨げない。
+        val initialPriority = if (priorOrder.isEmpty()) order.filter { it in pending } else emptyList()
+        return (initialPriority + order.filter { it in requested } + declared).distinct()
+    }
 
     fun diagnosticSummary(): String =
         "inputDeliveryLoss=$inputDeliveryLossCount filterOverflow=$filterOverflowCount " +

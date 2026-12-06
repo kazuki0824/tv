@@ -48,6 +48,14 @@ class TunerControllerSectionBoundsTest {
         }
         // boot EPG同期・background maintenanceは従来どおりschedule等も収集する。
         check(scan.filterBytes.isEmpty() && scan.mask.isEmpty())
+        for (pid in listOf(TsPid.M_EIT, TsPid.L_EIT)) {
+            for (pfOnly in listOf(true, false)) {
+                val setting = TunerController.sectionSettingsForPid(pid, eitPfActualOnly = pfOnly).single()
+                check(setting.isRepeat && setting.isCrcEnabled)
+                check(setting.mask.contentEquals(byteArrayOf(0xff.toByte())))
+                check(setting.filterBytes.contentEquals(byteArrayOf(0x4e)))
+            }
+        }
         val pat =
             TunerController
                 .sectionSettingsForPid(WellKnownSectionPid.PAT, eitPfActualOnly = true)

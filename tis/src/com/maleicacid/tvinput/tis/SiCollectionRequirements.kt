@@ -30,6 +30,13 @@ internal class SiCollectionRequirements(
         mode == ChannelScanController.PublishMode.BOOT_EPG_SYNC ||
             mode == ChannelScanController.PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
 
+    fun servicesWithoutRequestedEit(snapshot: ServiceRegistrationSnapshot): Set<ServiceKey> =
+        fixedServiceKeys.filterTo(linkedSetOf()) { key ->
+            val facts = snapshot.semanticFactsByServiceKey[key] ?: return@filterTo false
+            facts.eitPresentFollowing == false &&
+                TransportKey(key.originalNetwork, key.transportStream) in snapshot.actualTransports
+        }
+
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -44,6 +51,7 @@ internal class SiCollectionRequirements(
             } else {
                 fixedServiceKeys
             }
+        val programTargets = if (requiresEit) targets - servicesWithoutRequestedEit(snapshot) else targets
         val transports = targets.mapTo(linkedSetOf()) { it.originalNetworkId to it.transportStreamId }
         val result = linkedMapOf<Key, Boolean>()
 
@@ -88,7 +96,7 @@ internal class SiCollectionRequirements(
             val scope = table.originalNetworkId to table.transportStreamId
             val pmtOutsideTargets =
                 table.component == "PMT" && table.serviceId != null && targets.isNotEmpty() &&
-                    targets.none {
+                    programTargets.none {
                         it.originalNetworkId == scope.first && it.transportStreamId == scope.second &&
                             it.serviceId == table.serviceId
                     }
@@ -102,17 +110,21 @@ internal class SiCollectionRequirements(
             require(Key(table.component, table.originalNetworkId, table.transportStreamId, table.serviceId), table.complete)
         }
         if (targets.isEmpty()) require(Key("TARGET_SERVICE", null, null, null), false)
-        for (key in targets) {
+        for (key in programTargets) {
             requireTable("PMT", key.originalNetworkId, key.transportStreamId, key.serviceId)
             require(
                 Key("SERVICE_FACTS", key.originalNetworkId, key.transportStreamId, key.serviceId),
                 key in snapshot.semanticFactsByServiceKey,
             )
-            if (requiresEit) {
-                val instances = snapshot.eitInstances.filter { it.tableId == 0x4e && it.serviceKey == key && it.currentNextIndicator }
+            if (requiresEit && snapshot.semanticFactsByServiceKey[key]?.eitPresentFollowing != false) {
                 require(
                     Key("EIT_PF_ACTUAL", key.originalNetworkId, key.transportStreamId, key.serviceId),
-                    instances.isNotEmpty() && instances.all { EpgSectionPolicy.isComplete(profile, it) },
+                    EpgSectionPolicy.hasCompleteActualPf(
+                        profile,
+                        snapshot.eitInstances,
+                        key,
+                        snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags,
+                    ),
                 )
             }
         }

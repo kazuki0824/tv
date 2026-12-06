@@ -160,6 +160,7 @@ class NativeAribSiParser : AutoCloseable {
                 snapshot.collectionGeneration,
                 snapshot.events,
                 snapshot.eitInstances,
+                snapshot.serviceSemanticFacts.filter { it.eitPresentFollowing == true }.associate { it.serviceKey to it.eitLayerFlags },
             )
         val publishedEvents = publication.events.toSet()
         return ProgramPublishSnapshot(

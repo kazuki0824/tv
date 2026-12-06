@@ -599,7 +599,7 @@ class PlaybackFailureCallbacksTest {
                 controller.setCasController(cas)
                 val decisions = mutableListOf<Boolean>()
                 val policy = ServicePolicyDecision(fixture.channel.serviceKey, true, true, true, emptyList())
-                controller.setOnSectionIngestedCallback {
+                controller.setOnSectionIngestedCallback { _, _ ->
                     val ready = cas.isServiceDescramblingReady(fixture.channel.serviceKey, 7L)
                     decisions += policy.livePlaybackEligible(ready)
                 }
@@ -1287,7 +1287,7 @@ class PlaybackFailureCallbacksTest {
                 filters[pid] = filter
             }
             val received = java.util.concurrent.CountDownLatch(5)
-            controller.setOnSectionIngestedCallback { received.countDown() }
+            controller.setOnSectionIngestedCallback { _, _ -> received.countDown() }
             val owner = holdOwner()
             deliver(filters.getValue(0), arrayOf(pat0, pat1))
             deliver(filters.getValue(0x10), arrayOf("40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465"))
@@ -1304,7 +1304,7 @@ class PlaybackFailureCallbacksTest {
                     .registrationReady,
             )
             val saturated = java.util.concurrent.CountDownLatch(16)
-            controller.setOnSectionIngestedCallback { saturated.countDown() }
+            controller.setOnSectionIngestedCallback { _, _ -> saturated.countDown() }
             val stalled = holdOwner()
             deliver(filters.getValue(0), Array(17) { pat0 })
             stalled.countDown()

@@ -14,6 +14,7 @@ import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
 import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.TransportKey
@@ -60,7 +61,11 @@ class ChannelScanController(
         val successfulCandidates: Int = 0,
         val terminal: ScanTerminal = ScanTerminal(ScanTerminalOutcome.COMPLETED),
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
-    )
+        val servicesWithoutRequestedEit: Set<ServiceKey> = emptySet(),
+    ) {
+        fun coversEpgTargets(targets: Set<ServiceKey>): Boolean =
+            targets.isNotEmpty() && targets.all { it in committedServiceKeys || it in servicesWithoutRequestedEit }
+    }
 
     enum class SiCollectionOutcome {
         COMPLETE,
@@ -77,7 +82,7 @@ class ChannelScanController(
         val diagnostic: ScanDiagnostic?,
         val clearLivePlaybackStaticallyEligibleServices: Int,
         val registrationReadyServices: Int = clearLivePlaybackStaticallyEligibleServices,
-        val finalRegistrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        val finalRegistrationSnapshot: ServiceRegistrationSnapshot? = null,
     ) {
         val mayPublishChannels: Boolean
             get() =
@@ -149,9 +154,7 @@ class ChannelScanController(
 
     init {
         tunerController.setSectionIngestController(ingestController)
-        tunerController.setOnSectionIngestedCallback { pid ->
-            if (shouldRefreshPmtFiltersForSection(pid)) refreshDynamicSectionFilters()
-        }
+        tunerController.setOnSectionIngestedCallback(::refreshDynamicSectionFilters)
         tunerController.setOnTunerResourceLostCallback { lostGeneration ->
             scanGenerationFence.onLost(lostGeneration)
         }
@@ -424,10 +427,12 @@ class ChannelScanController(
         skippedUnresolvedTransportCount = 0
         val diagnostics = mutableListOf<ScanDiagnostic>()
         val committedServiceKeys = linkedSetOf<ServiceKey>()
+        val servicesWithoutRequestedEit = linkedSetOf<ServiceKey>()
         var updated = 0
         var successfulCandidates = 0
         for (candidate in candidates) {
             if (cancelled.get() || terminalResourceLostObserved) break
+            val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
             currentCandidate = candidate
             var lossBaseline: SectionTransportLossSnapshot? = null
             // 初期Filter起動と失敗選局も観測する。旧世代cleanupを含む作業区間であり世代専用ではない。
@@ -435,7 +440,7 @@ class ChannelScanController(
             var metricsGeneration: Long? = null
             try {
                 val tune =
-                    tunerController.tuneForScan(candidate) {
+                    tunerController.tuneForScan(candidate, epgTargets = requiredServiceKeys) {
                         engine.reset(discoveryProfile(candidate.kind))
                         lossBaseline = ingestController.transportLossSnapshot()
                     }
@@ -447,15 +452,25 @@ class ChannelScanController(
                 val candidateLossBaseline = checkNotNull(lossBaseline) { "成功選局でSection解析境界を通過していません" }
                 activateScanGeneration(tune.generation)
                 try {
-                    val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
+                    val requirements = SiCollectionRequirements(mode, discoveryProfile(candidate.kind), requiredServiceKeys)
                     val collection =
                         collectSiForCandidate(
                             candidate,
-                            SiCollectionRequirements(mode, discoveryProfile(candidate.kind), requiredServiceKeys),
+                            requirements,
                             tune.generation,
                             candidateLossBaseline,
                         )
                     collection.diagnostic?.let { diagnostics += it }
+                    val withoutEit =
+                        collection.finalRegistrationSnapshot
+                            ?.takeUnless { collection.outcome == SiCollectionOutcome.SIGNAL_UNAVAILABLE }
+                            ?.let(requirements::servicesWithoutRequestedEit)
+                            .orEmpty()
+                    servicesWithoutRequestedEit += withoutEit
+                    if (withoutEit.containsAll(requiredServiceKeys)) {
+                        if (collection.outcome == SiCollectionOutcome.COMPLETE) successfulCandidates++
+                        continue
+                    }
                     if (!collection.mayPublishChannels) {
                         Log.w(
                             LogTags.TIS,
@@ -470,7 +485,7 @@ class ChannelScanController(
                         publishScanSnapshotIfCurrent(
                             tune.generation,
                             mode,
-                            allowedServiceKeys,
+                            allowedServiceKeys - servicesWithoutRequestedEit,
                             collection.finalRegistrationSnapshot,
                         )
                     if (publishResult == null) {
@@ -513,6 +528,7 @@ class ChannelScanController(
                         else -> ScanTerminal(ScanTerminalOutcome.COMPLETED)
                     },
                 committedServiceKeys = committedServiceKeys,
+                servicesWithoutRequestedEit = servicesWithoutRequestedEit,
             )
         }
     }
@@ -526,11 +542,20 @@ class ChannelScanController(
             if (accepted) terminalCancelObserved = true
         }
 
-    fun refreshDynamicSectionFilters() {
-        if (terminalResourceLostObserved) return
-        val generation = tunerController.currentGeneration()
-        val pmtPids = engine.pmtPidsForSectionFilters()
-        tunerController.updatePmtFilters(pmtPids, generation)
+    private fun refreshDynamicSectionFilters(
+        pid: TsPid?,
+        registrationSnapshot: ServiceRegistrationSnapshot?,
+    ) {
+        val targets = tunerController.sectionFilterTargets
+        if (terminalResourceLostObserved || !shouldRefreshPmtFiltersForSection(pid, targets)) return
+        val pmtPids =
+            if (targets.isEmpty()) {
+                engine.pmtPidsForSectionFilters()
+            } else {
+                val snapshot = registrationSnapshot ?: engine.tryServiceRegistrationSnapshot() ?: return
+                targets.mapNotNullTo(linkedSetOf()) { snapshot.semanticFactsByServiceKey[it]?.pmtPid }
+            }
+        tunerController.updatePmtFilters(pmtPids, tunerController.currentGeneration())
     }
 
     // 一つの受信snapshotから登録・公開する経路と早期終了を維持する。長い型・診断項目だけ行長を許容する。
@@ -538,7 +563,7 @@ class ChannelScanController(
     private fun publishCurrentServiceSnapshot(
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>? = null,
-        registrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
         onChannelInserted: (Long) -> Unit = {},
     ): PublishSnapshotResult {
         if (mode == PublishMode.DIAGNOSTIC_ONLY) return PublishSnapshotResult(0)
@@ -710,7 +735,7 @@ class ChannelScanController(
     private fun serviceCountsFromSnapshot(
         candidate: ScanCandidate,
         requirements: SiCollectionRequirements,
-        transaction: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot,
+        transaction: ServiceRegistrationSnapshot,
     ): ServiceCounts {
         val expectedSmdSystem = expectedSmdBroadcastSystem(candidate)
         val completeness =
@@ -755,7 +780,7 @@ class ChannelScanController(
     private fun acquireFinalRegistrationSnapshot(
         policy: SiCollectionPolicy,
         finalizationStartedAt: Long,
-    ): com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? =
+    ): ServiceRegistrationSnapshot? =
         acquireFinalSnapshotWithinPolicy(
             policy = policy,
             finalizationStartedAt = finalizationStartedAt,
@@ -1001,7 +1026,7 @@ class ChannelScanController(
         generation: Long,
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>? = null,
-        registrationSnapshot: com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot? = null,
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
         onChannelInserted: (Long) -> Unit = {},
     ): PublishSnapshotResult? =
         scanGenerationFence.publishIfCurrent(generation) {
@@ -1153,7 +1178,10 @@ class ChannelScanController(
 
         internal fun scanLogFragments(text: String): List<String> = text.chunked(SCAN_LOG_FRAGMENT_LENGTH)
 
-        internal fun shouldRefreshPmtFiltersForSection(pid: TsPid?): Boolean = pid == WellKnownSectionPid.PAT
+        internal fun shouldRefreshPmtFiltersForSection(
+            pid: TsPid?,
+            targets: Set<ServiceKey> = emptySet(),
+        ): Boolean = pid == WellKnownSectionPid.PAT || (targets.isNotEmpty() && pid == WellKnownSectionPid.SDT_BAT)
 
         // 候補開始時のsnapshotからの増分のみを候補の喪失として扱い、前候補分を混入させない。
         internal fun candidateTransportLossDetail(
