@@ -79,6 +79,26 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun scanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            var otherDemux = 9
+            sdk.sectionFilterCapacityReached = { otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount }
+            val pat = filters.getValue(TsPid.PAT).single()
+            deliver(tuner, pat, PAT_TWO)
+            val first = filters.getValue(TsPid(0x101)).single()
+            check(TsPid(0x102) !in filters)
+            otherDemux = 0
+            deliver(tuner, pat, PAT_TWO)
+            check(filters.getValue(TsPid(0x101)).single() === first)
+            check(TsPid(0x102) in filters)
+        }
+    }
+
+    @Test
     fun sharedLastSlotVisitsLowAndRestoresBothLayersAfterOtherDemuxCloses() {
         val target = ServiceKey(0x22, 0x11, 1)
         withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
@@ -198,6 +218,25 @@ class TerrestrialEitFilterBudgetTest {
                 deliver(tuner, sdt, SDT_HIGH_AND_LOW)
                 check(TsPid.EIT in filters && TsPid.L_EIT !in filters)
             }
+        }
+    }
+
+    @Test
+    fun silentHighDoesNotPreventUpdatesToPreviouslyReceivedLow() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withBootAtCapacity(setOf(target), declaredTargetCount = 1) { tuner, filters, engine ->
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+            deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+            deliver(tuner, filters.getValue(TsPid.L_EIT).single(), PF_SERVICE_ONE)
+            repeat(4) {
+                deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+                check(TsPid.EIT in filters && TsPid.L_EIT !in filters)
+                deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+                deliver(tuner, filters.getValue(TsPid.L_EIT).single(), "4ef00f0001c3000000110022004e444c9f96")
+            }
+            val low = engine.serviceRegistrationSnapshot().eitInstances.single { it.pid == TsPid.L_EIT }
+            check(low.version == 1)
         }
     }
 

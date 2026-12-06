@@ -183,7 +183,9 @@ class SectionIngestController(
         val flags = facts.values.fold(0) { value, fact -> value or (fact.eitLayerFlags ?: 4) }
         val declared = if (facts.isEmpty()) listOf(TsPid.EIT) else EpgSectionPolicy.terrestrialPids(flags)
         val order = (priorOrder + EpgSectionPolicy.terrestrialPids(7)).distinct()
-        return (order.filter { it in pending } + order.filter { it in requested } + declared).distinct()
+        // 初回は未取得を優先し、枠不足の継続時は既取得層の更新も妨げない。
+        val initialPriority = if (priorOrder.isEmpty()) order.filter { it in pending } else emptyList()
+        return (initialPriority + order.filter { it in requested } + declared).distinct()
     }
 
     fun diagnosticSummary(): String =

@@ -303,7 +303,7 @@ class TunerController(
     private var terrestrialEitPids = listOf(TsPid.EIT)
     private var eitPfActualOnly = false
     private val failedTerrestrialEitPids = linkedSetOf<TsPid>()
-    private val eitPidsDeniedByTuner = mutableSetOf<TsPid>()
+    private val sectionPidsDeniedByTuner = mutableSetOf<TsPid>()
     private val casWarningCounts = linkedMapOf<String, Long>()
     private var casWarningGeneration = -1L
     private val captionLanguagesByPid = ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>()
@@ -1100,7 +1100,7 @@ class TunerController(
         sectionFilterTargets = emptySet()
         terrestrialEitPids = listOf(TsPid.EIT)
         failedTerrestrialEitPids.clear()
-        eitPidsDeniedByTuner.clear()
+        sectionPidsDeniedByTuner.clear()
         captionLanguagesByPid.clear()
         captionStreamsByPid.clear()
         latestBroadcastClockAuthority = null
@@ -1226,8 +1226,8 @@ class TunerController(
         if (filter == null && tuneAccepted && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1)) {
             filter = open()
         }
-        if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT && pid in eitLayerPids) {
-            if (filter == null) eitPidsDeniedByTuner += pid else eitPidsDeniedByTuner -= pid
+        if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
+            if (filter == null) sectionPidsDeniedByTuner += pid else sectionPidsDeniedByTuner -= pid
         }
         return filter
     }
@@ -1238,6 +1238,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
     ): SectionFilterHandle {
+        sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
         val requestedObjects = sectionSettingsForPid(pid, eitPfActualOnly).size
         val capacity = sectionFilterCapacity(tunerInstance)
@@ -1585,7 +1586,7 @@ class TunerController(
         firstSection: Boolean,
     ) {
         if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return
-        // 空き枠が足りない間はSDTの先頭sectionの再送ごとに、未取得の送出元に受信機会を渡す。
+        // 空き枠が足りない間はSDTの先頭sectionの再送ごとに、対象局の宣言した送出元すべてに受信機会を渡す。
         val constrained = terrestrialEitPids.any { sectionFilterHandles[it]?.isOpen != true }
         val order =
             when {
@@ -1595,7 +1596,7 @@ class TunerController(
             }
         val pids = sectionIngestController?.terrestrialEitPids(sectionFilterTargets, order) ?: return
         // SDKのopen拒否だけを次のSDT周期で再評価する。configure/start失敗は要求継続中のまま保持する。
-        val retryOpen = firstSection && failedTerrestrialEitPids.removeAll(eitPidsDeniedByTuner)
+        val retryOpen = firstSection && failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
         if (pids != terrestrialEitPids || retryOpen) {
             terrestrialEitPids = pids
             updateTerrestrialEitFilters(generation)
@@ -1746,6 +1747,8 @@ class TunerController(
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
                 val result = sectionIngestController?.onSection(pid, section)
                 if (result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK) {
+                    // SDKの一時的なopen拒否に限り、PATの再送を契機に必須PMTを再要求する。
+                    if (pid == TsPid.PAT) failedDynamicPmtPids.removeAll(sectionPidsDeniedByTuner)
                     if (pid == WellKnownSectionPid.TDT) {
                         sectionIngestController?.broadcastClockSnapshot()?.let { fact ->
                             updateBroadcastClockAuthority(
