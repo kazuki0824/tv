@@ -26,44 +26,124 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35], shadows = [NativeTuner::class, NativeFilter::class, NativeTrm::class])
 class TerrestrialEitFilterBudgetTest {
     @Test
-    fun scanKeepsNineProgramMapsAndReopensEitLayersWhenCapacityReturns() {
-        val context = RuntimeEnvironment.getApplication()
-        AribSiEngine(context).use { engine ->
-            ChannelScanController(context, "filter-budget", engine, ScanPurpose.SETUP_SCAN).use { scan ->
-                val tuner = ReflectionHelpers.getField<TunerController>(scan, "tunerController")
-                NativeTuner.successfulTunes = true
-                try {
-                    check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
-                    val sdk = checkNotNull(NativeTuner.current)
-                    sdk.sectionFilterCount = 16
-
-                    fun filters(): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
-                    val initial = filters().values.sumOf { it.size }
-                    check(initial == 7)
-                    deliver(tuner, filters().getValue(TsPid.SDT_BAT).single(), SDT_ALL)
-                    check(filters().keys.containsAll(listOf(TsPid.M_EIT, TsPid.L_EIT)))
-                    deliver(tuner, filters().getValue(TsPid.PAT).single(), PAT_NINE)
-                    val maps = (0x101..0x109).map(::TsPid)
-                    check(filters().keys.containsAll(maps))
-                    check(filters().values.sumOf { it.size } == 16)
-                    check(TsPid.M_EIT !in filters() && TsPid.L_EIT !in filters())
-                    deliver(tuner, filters().getValue(TsPid.PAT).single(), PAT_TWO)
-                    check(filters().keys.containsAll(listOf(TsPid.M_EIT, TsPid.L_EIT)))
-                    check(filters().values.sumOf { it.size } == initial + 4)
-                } finally {
-                    NativeTuner.successfulTunes = false
-                }
+    fun bootWithTenProgramMapsOpensOnlyTargetAndCollectsItsPf() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+            for (patFirst in listOf(true, false)) {
+                check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
+                checkNotNull(NativeTuner.current).sectionFilterCount = 16
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                val pat = filters.getValue(TsPid.PAT).single()
+                val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                if (patFirst) deliver(tuner, pat, PAT_TEN)
+                deliver(tuner, sdt, SDT_TEN)
+                if (!patFirst) deliver(tuner, pat, PAT_TEN)
+                check((0x101..0x10a).filter { TsPid(it) in filters } == listOf(0x101))
+                deliver(tuner, filters.getValue(TsPid.EIT).single(), PF_SERVICE_ONE)
+                check(
+                    engine
+                        .serviceRegistrationSnapshot()
+                        .eitInstances
+                        .single()
+                        .serviceKey == target,
+                )
             }
+        }
+    }
+
+    @Test
+    fun scanRecoversRequiredPmtWhenOtherDemuxHoldsSevenSlots() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_ALL)
+            check(filters.values.sumOf { it.size } == 9)
+            var otherDemux = 7
+            var denied = 0
+            sdk.sectionFilterCapacityReached = {
+                val full = otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+                if (full) denied++
+                full
+            }
+            val pat = filters.getValue(TsPid.PAT).single()
+            deliver(tuner, pat, PAT_ONE)
+            val pmt = filters.getValue(TsPid(0x101)).single()
+            check(denied > 0 && TsPid.L_EIT !in filters)
+            check(otherDemux + filters.values.sumOf { it.size } == sdk.sectionFilterCount)
+            otherDemux = 0
+            deliver(tuner, pat, PAT_ONE)
+            check(filters.getValue(TsPid(0x101)).single() === pmt)
+        }
+    }
+
+    @Test
+    fun sharedLastSlotVisitsLowAndRestoresBothLayersAfterOtherDemuxCloses() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            sdk.sectionFilterCount = 16
+            var otherDemux = 8
+            var denied = 0
+            sdk.sectionFilterCapacityReached = {
+                val full = otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+                if (full) denied++
+                full
+            }
+            val pat = filters.getValue(TsPid.PAT).single()
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, pat, PAT_ONE)
+            deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+            check(TsPid.EIT in filters && TsPid.L_EIT !in filters && TsPid(0x101) in filters)
+            val deniedAtSdt = denied
+            deliver(tuner, pat, PAT_ONE)
+            check(deniedAtSdt > 0 && denied == deniedAtSdt)
+            deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+            val low = filters.getValue(TsPid.L_EIT).single()
+            check(TsPid.EIT !in filters)
+            deliver(tuner, low, PF_SERVICE_ONE)
+            otherDemux = 0
+            deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+            check(filters.getValue(TsPid.L_EIT).single() === low)
+            deliver(tuner, filters.getValue(TsPid.EIT).single(), PF_SERVICE_ONE)
+            val sources = engine.serviceRegistrationSnapshot().eitInstances.filter { it.serviceKey == target }
+            check(sources.map { it.pid }.toSet() == setOf(TsPid.EIT, TsPid.L_EIT))
+        }
+    }
+
+    @Test
+    fun scanKeepsNineProgramMapsAndReopensEitLayersWhenCapacityReturns() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+
+            fun filters(): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
+            val initial = filters().values.sumOf { it.size }
+            check(initial == 7)
+            deliver(tuner, filters().getValue(TsPid.SDT_BAT).single(), SDT_ALL)
+            check(filters().keys.containsAll(listOf(TsPid.M_EIT, TsPid.L_EIT)))
+            deliver(tuner, filters().getValue(TsPid.PAT).single(), PAT_NINE)
+            val maps = (0x101..0x109).map(::TsPid)
+            check(filters().keys.containsAll(maps))
+            check(filters().values.sumOf { it.size } == 16)
+            check(TsPid.M_EIT !in filters() && TsPid.L_EIT !in filters())
+            deliver(tuner, filters().getValue(TsPid.PAT).single(), PAT_TWO)
+            check(filters().keys.containsAll(listOf(TsPid.M_EIT, TsPid.L_EIT)))
+            check(filters().values.sumOf { it.size } == initial + 4)
         }
     }
 
     @Test
     fun bootReceivesMiddleLayerAtFullCapacity() {
         val target = ServiceKey(0x22, 0x11, 1)
-        withBootAtCapacity(setOf(target)) { tuner, filters, engine ->
+        withBootAtCapacity(setOf(target), declaredTargetCount = 1) { tuner, filters, engine ->
             deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_MIDDLE)
             check(TsPid.EIT !in filters && TsPid.L_EIT !in filters && TsPid.M_EIT in filters)
-            check(filters.values.sumOf { it.size } == 16)
+            check(filters.values.sumOf { it.size } == checkNotNull(NativeTuner.current).sectionFilterCount)
             deliver(tuner, filters.getValue(TsPid.M_EIT).single(), PF_SERVICE_ONE)
             check(
                 engine
@@ -79,7 +159,8 @@ class TerrestrialEitFilterBudgetTest {
     fun bootCollectsBothFixedTargetsWithOneEitSlot() {
         val targets = setOf(ServiceKey(0x22, 0x11, 1), ServiceKey(0x22, 0x11, 2))
         // SDTに現れない登録済みの局も同じTSに残っている。
-        withBootAtCapacity(targets + ServiceKey(0x22, 0x11, 3)) { tuner, filters, engine ->
+        val registered = targets + ServiceKey(0x22, 0x11, 3)
+        withBootAtCapacity(registered, declaredTargetCount = targets.size) { tuner, filters, engine ->
             val sdt = filters.getValue(TsPid.SDT_BAT).single()
             deliver(tuner, sdt, SDT_HIGH_AND_MIDDLE)
             deliver(tuner, filters.getValue(TsPid.EIT).single(), PF_SERVICE_ONE)
@@ -95,12 +176,34 @@ class TerrestrialEitFilterBudgetTest {
             )
             deliver(tuner, sdt, SDT_HIGH_AND_MIDDLE)
             check(TsPid.EIT in filters && TsPid.M_EIT !in filters)
-            check(filters.values.sumOf { it.size } == 16)
+            check(filters.values.sumOf { it.size } == checkNotNull(NativeTuner.current).sectionFilterCount)
+        }
+    }
+
+    @Test
+    fun oneSlotVisitsBothLayersOfOneServiceEvenWhenHighIsSilent() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        for (receiveHigh in listOf(true, false)) {
+            withBootAtCapacity(setOf(target), declaredTargetCount = 1) { tuner, filters, engine ->
+                val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+                val high = filters.getValue(TsPid.EIT).single()
+                if (receiveHigh) deliver(tuner, high, PF_SERVICE_ONE)
+                deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+                check(TsPid.EIT !in filters)
+                deliver(tuner, filters.getValue(TsPid.L_EIT).single(), PF_SERVICE_ONE)
+                val sources = engine.serviceRegistrationSnapshot().eitInstances.filter { it.serviceKey == target }
+                val expected = if (receiveHigh) setOf(TsPid.EIT, TsPid.L_EIT) else setOf(TsPid.L_EIT)
+                check(sources.map { it.pid }.toSet() == expected)
+                deliver(tuner, sdt, SDT_HIGH_AND_LOW)
+                check(TsPid.EIT in filters && TsPid.L_EIT !in filters)
+            }
         }
     }
 
     private fun withBootAtCapacity(
         targets: Set<ServiceKey>,
+        declaredTargetCount: Int,
         block: (TunerController, Map<TsPid, List<Filter>>, AribSiEngine) -> Unit,
     ) {
         val context = RuntimeEnvironment.getApplication()
@@ -110,10 +213,28 @@ class TerrestrialEitFilterBudgetTest {
                 NativeTuner.successfulTunes = true
                 try {
                     check(tuner.tuneForScan(terrestrial(), epgTargets = targets) { engine.reset() }.success)
-                    checkNotNull(NativeTuner.current).sectionFilterCount = 16
                     val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                    val sdk = checkNotNull(NativeTuner.current)
+                    sdk.sectionFilterCount = filters.values.sumOf { it.size } + declaredTargetCount
                     deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_NINE)
                     block(tuner, filters, engine)
+                } finally {
+                    NativeTuner.successfulTunes = false
+                }
+            }
+        }
+    }
+
+    private fun withScanController(
+        purpose: ScanPurpose,
+        block: (TunerController, AribSiEngine) -> Unit,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        AribSiEngine(context).use { engine ->
+            ChannelScanController(context, "filter-budget", engine, purpose).use { scan ->
+                NativeTuner.successfulTunes = true
+                try {
+                    block(ReflectionHelpers.getField(scan, "tunerController"), engine)
                 } finally {
                     NativeTuner.successfulTunes = false
                 }
@@ -145,11 +266,19 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     companion object {
+        private const val PAT_ONE = "00b00d0011c100000001e10141e0e401"
+        private const val PAT_TEN =
+            "00b0310011c100000001e1010002e1020003e1030004e1040005e1050006e106" +
+                "0007e1070008e1080009e109000ae10afddb1f2c"
         private const val PAT_NINE =
             "00b02d0011c100000001e1010002e1020003e1030004e1040005e105" +
                 "0006e1060007e1070008e1080009e109579f4b87"
         private const val PAT_TWO = "00b0110011c300000001e1010002e102831b8492"
+        private const val SDT_TEN =
+            "42f03e0011c100000022ff0001ff80000002ff80000003ff80000004ff800000" +
+                "05ff80000006ff80000007ff80000008ff80000009ff8000000aff800059ae4775"
         private const val SDT_ALL = "42f0110011c100000022ff0001ff8000d36a5513"
+        private const val SDT_HIGH_AND_LOW = "42f0110011c100000022ff0001f58000de1e6825"
         private const val SDT_MIDDLE = "42f0110011c300000022ff0001e980003dab641a"
         private const val SDT_HIGH_AND_MIDDLE = "42f0160011c100000022ff0001f180000002e980008d188f01"
         private const val PF_SERVICE_TWO = "4ef00f0002c1000000110022004e21fc2bf3"

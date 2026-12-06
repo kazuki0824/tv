@@ -156,7 +156,10 @@ class SectionIngestController(
 
     // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
     @Suppress("MagicNumber")
-    internal fun terrestrialEitPids(preferred: Set<ServiceKey>): List<TsPid>? {
+    internal fun terrestrialEitPids(
+        preferred: Set<ServiceKey>,
+        priorOrder: List<TsPid>,
+    ): List<TsPid>? {
         val snapshot = engine.tryServiceRegistrationSnapshot() ?: return null
         val actual = snapshot.actualTransports.singleOrNull()
         val facts =
@@ -164,24 +167,23 @@ class SectionIngestController(
                 TransportKey(it.originalNetwork, it.transportStream) == actual
             }
 
-        fun layers(keys: Set<ServiceKey>): List<TsPid> {
-            val flags = keys.fold(0) { value, key -> value or (facts[key]?.eitLayerFlags ?: 4) }
-            return buildList {
-                if (flags and 4 != 0) add(TsPid.EIT)
-                if (flags and 2 != 0) add(TsPid.M_EIT)
-                if (flags and 1 != 0) add(TsPid.L_EIT)
-            }
+        val targets = preferred.ifEmpty { facts.keys }
+        val complete =
+            snapshot.eitInstances
+                .filter { EpgSectionPolicy.isComplete(SiDiscoveryProfile.ISDB_T, it) }
+                .mapTo(mutableSetOf()) { it.serviceKey to it.pid }
+        val pending = mutableSetOf<TsPid>()
+        val requested = mutableSetOf<TsPid>()
+        for (key in targets) {
+            val fact = facts[key]
+            val pids = EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4)
+            requested += pids
+            if (fact?.eitPresentFollowing == true) pending += pids.filter { (key to it) !in complete }
         }
-        return if (facts.isEmpty()) {
-            listOf(TsPid.EIT)
-        } else {
-            val pending =
-                preferred.filterTo(linkedSetOf()) { key ->
-                    facts[key]?.eitPresentFollowing == true &&
-                        !EpgSectionPolicy.hasCompleteActualPf(SiDiscoveryProfile.ISDB_T, snapshot.eitInstances, key)
-                }
-            (layers(pending) + layers(preferred) + layers(facts.keys)).distinct()
-        }
+        val flags = facts.values.fold(0) { value, fact -> value or (fact.eitLayerFlags ?: 4) }
+        val declared = if (facts.isEmpty()) listOf(TsPid.EIT) else EpgSectionPolicy.terrestrialPids(flags)
+        val order = (priorOrder + EpgSectionPolicy.terrestrialPids(7)).distinct()
+        return (order.filter { it in pending } + order.filter { it in requested } + declared).distinct()
     }
 
     fun diagnosticSummary(): String =
