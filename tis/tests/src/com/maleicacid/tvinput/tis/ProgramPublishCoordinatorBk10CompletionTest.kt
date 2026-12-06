@@ -395,7 +395,7 @@ class ProgramPublishCoordinatorBk10CompletionTest {
         // NativeAribSiParserと同じ投影入口を毎回呼び、version/generation/入力eventを変えない。
         fun currentWindows() =
             policy
-                .project(SiDiscoveryProfile.ISDB_T, 1, events, instances)
+                .project(SiDiscoveryProfile.ISDB_T, 1, events, instances, keys.associateWith { 4 })
                 .windows
                 .map(ProgramPublishCoordinator::EpgUpdateWindow)
 
@@ -708,7 +708,10 @@ class ProgramPublishCoordinatorBk10CompletionTest {
                     }.toMap(),
             )
 
-        override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
+        override fun indexExistingChannelIds(
+            keys: Set<ServiceKey>,
+            satelliteServices: MutableSet<ServiceKey>?,
+        ): Result<Map<ServiceKey, Long>> =
             if (failChannelQuery) {
                 Result.failure(IllegalStateException("channel問い合わせ失敗"))
             } else {

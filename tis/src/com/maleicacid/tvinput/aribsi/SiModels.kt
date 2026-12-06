@@ -484,6 +484,9 @@ data class ServiceSemanticFacts(
     val serviceScopedCaDescriptors: List<CaDescriptor> = emptyList(),
     val casFactsCanonicalJson: String? = null,
     val partialReception: Boolean = false,
+    val eitPresentFollowing: Boolean? = null,
+    val eitSchedule: Boolean? = null,
+    val eitLayerFlags: Int? = null,
 )
 
 data class MalformedCaDescriptorDiagnostic(
@@ -528,7 +531,7 @@ data class ProgramPublishSnapshot(
     val semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts>,
     val descriptorDiagnostics: List<DescriptorDiagnostic>,
     val parserDiagnostics: List<ParserDiagnostic>,
-    val malformedCaDescriptorCountByServiceId: Map<ServiceId16, Int> = emptyMap(),
+    val malformedCaDescriptorCountByServiceKey: Map<ServiceKey, Int> = emptyMap(),
     val eitInstances: List<EitInstanceState> = emptyList(),
     val excludedEventDescriptorFacts: List<ExcludedEventDescriptorFacts> = emptyList(),
 )
@@ -655,4 +658,5 @@ data class EitInstanceState(
     val safeSections: List<Int>,
     val complete: Boolean,
     val inconsistent: Boolean,
+    val pid: TsPid = TsPid.EIT,
 )

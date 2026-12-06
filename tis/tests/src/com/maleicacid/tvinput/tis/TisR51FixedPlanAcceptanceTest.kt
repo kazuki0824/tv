@@ -16,13 +16,16 @@ import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribEventDescriptors
+import com.maleicacid.tvinput.aribsi.AribExtendedEventText
 import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.AribShortEventText
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.EpgPublicationPolicy
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
@@ -822,21 +825,43 @@ class TisR51FixedPlanAcceptanceTest {
                 SiDiscoveryProfile.ISDB_T,
                 setOf(key, otherKey),
             )
-        val snapshot = collectionSnapshot(listOf(key, otherKey))
-        check(!requirements.evaluate(snapshot.copy(eitInstances = listOf(eitInstance(key)))).complete)
+        val pf = collectionSnapshot(listOf(key, otherKey))
+        val schedules = pf.eitInstances.map { it.copy(tableId = 0x50) }
+        val snapshot = pf.copy(eitInstances = pf.eitInstances + schedules)
+        val newVersion = schedules.last().copy(version = 2, complete = false, receivedSections = listOf(0), missingSections = listOf(1))
+        val finalStatus = requirements.evaluate(snapshot.copy(eitInstances = pf.eitInstances + schedules.first() + newVersion))
+        check(finalStatus.missing.single().component == "EIT_SCHEDULE_ACTUAL")
+        check(
+            ChannelScanController.finalizeSiCollectionOutcome(
+                ChannelScanController.SiCollectionOutcome.COMPLETE,
+                finalStatus.complete,
+                2,
+            ) == ChannelScanController.SiCollectionOutcome.TIMEOUT_PARTIAL,
+        )
+        check(!requirements.evaluate(snapshot.copy(eitInstances = schedules + eitInstance(key))).complete)
         check(requirements.evaluate(snapshot).complete)
+        val unsafe = snapshot.eitInstances.map { if (it.tableId == 0x4e && it.serviceKey == key) it.copy(safeSections = listOf(0)) else it }
         check(
-            !requirements
-                .evaluate(
-                    snapshot.copy(eitInstances = listOf(eitInstance(key), eitInstance(otherKey).copy(inconsistent = true))),
-                ).complete,
+            requirements
+                .evaluate(snapshot.copy(eitInstances = unsafe))
+                .missing
+                .single()
+                .component == "EIT_PF_ACTUAL",
         )
-        check(
-            !requirements
-                .evaluate(
-                    snapshot.copy(eitInstances = listOf(eitInstance(key), eitInstance(otherKey).copy(currentNextIndicator = false))),
-                ).complete,
-        )
+        val announced =
+            pf.semanticFactsByServiceKey.mapValues { (service, facts) ->
+                facts.copy(eitPresentFollowing = service == key, eitSchedule = service == otherKey)
+            }
+        val declared = pf.copy(semanticFactsByServiceKey = announced, eitInstances = listOf(eitInstance(key), schedules.last()))
+        check(requirements.evaluate(declared).complete)
+        check(requirements.servicesWithoutRequestedEit(declared).isEmpty())
+        val missingSchedule = requirements.evaluate(declared.copy(eitInstances = listOf(eitInstance(key)))).missing.single()
+        check(missingSchedule.component == "EIT_SCHEDULE_ACTUAL" && missingSchedule.sid == otherKey.serviceId)
+        val other = eitInstance(otherKey)
+        for (invalid in listOf(other.copy(inconsistent = true), other.copy(currentNextIndicator = false))) {
+            val updated = snapshot.copy(eitInstances = schedules + eitInstance(key) + invalid)
+            check(!requirements.evaluate(updated).complete)
+        }
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -861,6 +886,30 @@ class TisR51FixedPlanAcceptanceTest {
         check(!requirements.evaluate(snapshot.copy(semanticFactsByServiceKey = emptyMap())).complete)
         val unrelated = collectionSnapshot(listOf(otherKey))
         check(!requirements.evaluate(unrelated).complete)
+
+        val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+        val silent =
+            snapshot.copy(
+                eitInstances = emptyList(),
+                semanticFactsByServiceKey = mapOf(key to facts.copy(eitPresentFollowing = false, eitSchedule = false)),
+            )
+        check(requirements.evaluate(silent).complete)
+        val withoutEit = requirements.servicesWithoutRequestedEit(silent)
+        check(withoutEit == setOf(key))
+        val scan = ChannelScanController.ScanResult(1, 0, emptyList(), servicesWithoutRequestedEit = withoutEit)
+        check(scan.committedServiceKeys.isEmpty() && scan.coversEpgTargets(setOf(key)))
+        check(!scan.coversEpgTargets(setOf(key, otherKey)))
+        check(scan.copy(committedServiceKeys = setOf(otherKey)).coversEpgTargets(setOf(key, otherKey)))
+        val unobserved = silent.copy(semanticFactsByServiceKey = mapOf(key to facts))
+        check(requirements.servicesWithoutRequestedEit(unobserved).isEmpty() && !requirements.evaluate(unobserved).complete)
+        check(requirements.servicesWithoutRequestedEit(silent.copy(actualTransports = emptySet())).isEmpty())
+        val pending = silent.semanticFactsByServiceKey.getValue(key).copy(pmtParsed = false)
+        val pendingPmt =
+            silent.copy(
+                semanticFactsByServiceKey = mapOf(key to pending),
+                tableRequirements = silent.tableRequirements.filter { it.component != "PMT" },
+            )
+        check(requirements.servicesWithoutRequestedEit(pendingPmt) == setOf(key) && requirements.evaluate(pendingPmt).complete)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -927,7 +976,7 @@ class TisR51FixedPlanAcceptanceTest {
             keys.map { AribService(serviceKey = it, name = "試験サービス", pcrPid = TsPid(0x100), freeCaMode = false, streams = emptyList()) },
             keys.mapTo(linkedSetOf()) { TransportKey(it.originalNetwork, it.transportStream) },
             emptyList(),
-            keys.associateWith { semanticFacts().copy(serviceKey = it) },
+            keys.associateWith { semanticFacts().copy(serviceKey = it, eitLayerFlags = 4) },
             emptyList(),
             keys.map(::eitInstance),
         )
@@ -1875,10 +1924,19 @@ class TisR51FixedPlanAcceptanceTest {
                 .EpgPublicationPolicy()
         val event = aribEvent().let { it.copy(source = it.source.copy(version = 1)) }
         val complete = eitInstance(key)
-        val first = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete))
+        val highOnly = mapOf(key to 4)
+        val low = complete.copy(pid = TsPid.L_EIT)
+        val lowOnlyEvent = event.copy(eventId = event.eventId + 1, source = event.source.copy(pid = TsPid.L_EIT))
+        val both = mapOf(key to 5)
+        val prior = policy.project(SiDiscoveryProfile.ISDB_T, 0, listOf(event, lowOnlyEvent), listOf(complete, low), both)
+        check(prior.authoritativeProgramKeysByService.getValue(key).size == 2)
+        val early = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete), both)
+        check(early.events == listOf(event) && early.authoritativeProgramKeysByService.isEmpty())
+        check(early.windows.none { it.deletionAuthoritative })
+        val first = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete), highOnly)
         check(first.windows.single().deletionAuthoritative)
         val incomplete = complete.copy(version = 2, receivedSections = listOf(0), missingSections = listOf(1), complete = false)
-        val pending = policy.project(SiDiscoveryProfile.ISDB_T, 1, emptyList(), listOf(incomplete))
+        val pending = policy.project(SiDiscoveryProfile.ISDB_T, 1, emptyList(), listOf(incomplete), highOnly)
         check(pending.windows.isEmpty() && pending.authoritativeProgramKeysByService.isEmpty())
         val undefined =
             event.copy(
@@ -1886,16 +1944,23 @@ class TisR51FixedPlanAcceptanceTest {
                 startTimeMillis = 0,
                 source = event.source.copy(version = 2),
             )
-        val current = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(undefined), listOf(complete.copy(version = 2)))
+        val current = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(undefined), listOf(complete.copy(version = 2)), highOnly)
         check(current.windows.single().deletionAuthoritative)
         check(
             current.windows
                 .single()
                 .validProgramStableIdentities.size == 1,
         )
-        val reset = policy.project(SiDiscoveryProfile.ISDB_T, 2, emptyList(), listOf(complete))
+        val reset = policy.project(SiDiscoveryProfile.ISDB_T, 2, emptyList(), listOf(complete), highOnly)
         check(reset.windows.isEmpty() && reset.authoritativeProgramKeysByService[key] == emptySet<String>())
-        val unsafe = policy.project(SiDiscoveryProfile.ISDB_T, 2, listOf(event), listOf(complete.copy(safeSections = emptyList())))
+        val unsafe =
+            policy.project(
+                SiDiscoveryProfile.ISDB_T,
+                2,
+                listOf(event),
+                listOf(complete.copy(safeSections = emptyList())),
+                highOnly,
+            )
         check(unsafe.events.isEmpty() && unsafe.windows.isEmpty())
         val satellite = complete.copy(lastSectionNumber = 7, missingSections = (2..7).toList(), complete = false)
         check(
@@ -1905,6 +1970,104 @@ class TisR51FixedPlanAcceptanceTest {
                 .single()
                 .deletionAuthoritative,
         )
+    }
+
+    @Test fun mergedScheduleDetailUsesBasicDisplayLanguage() {
+        val basic =
+            aribEvent().let {
+                it.copy(
+                    source = it.source.copy(version = 1),
+                    descriptors = it.descriptors.copy(shortEvents = listOf(AribShortEventText("jpn", "番組", ""))),
+                )
+            }
+        val detail =
+            basic.copy(
+                source = basic.source.copy(tableId = 0x58),
+                extendedDescription = "English",
+                descriptors =
+                    basic.descriptors.copy(
+                        shortEvents = emptyList(),
+                        extendedTexts = listOf(AribExtendedEventText("eng", "English")),
+                    ),
+            )
+        val instance = eitInstance(key)
+        val projected =
+            EpgPublicationPolicy()
+                .project(
+                    SiDiscoveryProfile.BS,
+                    3,
+                    listOf(detail, basic),
+                    listOf(instance, instance.copy(tableId = 0x58)),
+                ).events
+                .single()
+        check(projected.extendedDescription.isEmpty())
+        check(
+            projected.descriptors.extendedTexts
+                .single()
+                .text == "English",
+        )
+
+        val japanese = AribExtendedEventText("jpn", "日本語の詳細")
+        val basicWithDetails =
+            basic.copy(descriptors = basic.descriptors.copy(extendedTexts = listOf(japanese)))
+        val combined =
+            EpgPublicationPolicy()
+                .project(
+                    SiDiscoveryProfile.BS,
+                    3,
+                    listOf(detail, basicWithDetails),
+                    listOf(instance, instance.copy(tableId = 0x58)),
+                ).events
+                .single()
+        check(combined.extendedDescription == japanese.text)
+        check(
+            combined.descriptors.extendedTexts
+                .map { it.languageCode }
+                .toSet() == setOf("jpn", "eng"),
+        )
+    }
+
+    @Test fun partialSchedulePublishesFutureEventsWithoutExtendingPfDeletionAuthority() {
+        val policy =
+            com.maleicacid.tvinput.aribsi
+                .EpgPublicationPolicy()
+        val pf = aribEvent().let { it.copy(source = it.source.copy(version = 1)) }
+        val duplicate = pf.copy(title = "schedule", source = pf.source.copy(tableId = 0x50))
+        val future = duplicate.copy(eventId = 2, startTimeMillis = pf.startTimeMillis + pf.durationMillis)
+        val instance = eitInstance(key)
+        val received = listOf(0)
+        val partial =
+            instance.copy(
+                tableId = 0x50,
+                complete = false,
+                receivedSections = received,
+                safeSections = received,
+            )
+        val events = listOf(future, duplicate, pf)
+        val published = policy.project(SiDiscoveryProfile.ISDB_T, 1, events, listOf(partial, instance), mapOf(key to 4))
+        check(published.events == listOf(pf, future))
+        check(published.windows.single().windowEndMillis == future.startTimeMillis)
+        val other = future.copy(source = future.source.copy(tableId = 0x60))
+        val otherOnly = policy.project(SiDiscoveryProfile.BS, 2, listOf(other), listOf(partial.copy(tableId = 0x60)))
+        check(otherOnly.events == listOf(other) && otherOnly.windows.isEmpty())
+        val otherPf = pf.copy(source = pf.source.copy(tableId = 0x4f))
+        val detailSource = duplicate.source.copy(tableId = 0x68)
+        val extended = duplicate.copy(title = "", extendedDescription = "詳細", source = detailSource)
+        val supplemental =
+            policy.project(
+                SiDiscoveryProfile.BS,
+                3,
+                listOf(extended, otherPf),
+                listOf(partial.copy(tableId = 0x68), partial.copy(tableId = 0x4f)),
+            )
+        check(supplemental.events.single() == otherPf.copy(extendedDescription = "詳細"))
+        check(supplemental.windows.isEmpty() && supplemental.authoritativeProgramKeysByService.isEmpty())
+        val otherTables = listOf(instance.copy(tableId = 0x4f), instance.copy(tableId = 0x60))
+        val coverage = com.maleicacid.tvinput.aribsi.EpgSectionPolicy
+        check(coverage.coversOtherTransport(otherTables))
+        check(!coverage.coversOtherTransport(otherTables.take(1)))
+        check(!coverage.coversOtherTransport(otherTables.map { it.copy(complete = false) }))
+        check(!coverage.coversOtherTransport(otherTables.map { it.copy(safeSections = emptyList()) }))
     }
 
     @Test fun epgDeletionWindowContainsOnlyPreviousAndCurrentCompletedVersions() {
@@ -1929,6 +2092,7 @@ class TisR51FixedPlanAcceptanceTest {
                     ),
                 ),
                 listOf(complete.copy(version = version)),
+                mapOf(key to 4),
             ).windows
             .single()
         check(publish(1, 1000).windowStartMillis == 1000L)
@@ -2608,7 +2772,10 @@ class TisR51FixedPlanAcceptanceTest {
                     }.toMap(),
             )
 
-        override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
+        override fun indexExistingChannelIds(
+            keys: Set<ServiceKey>,
+            satelliteServices: MutableSet<ServiceKey>?,
+        ): Result<Map<ServiceKey, Long>> =
             Result.success(
                 buildMap {
                     channels.forEach { (id, values) ->

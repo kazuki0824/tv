@@ -307,13 +307,14 @@ class TvProviderWriterR51FixTest {
                 .single()
                 .second
         check(values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 1L)
+        check(!values.containsKey(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
         writer.upsertPreparedPrograms(plan)
         check(
             store.programs.values
                 .single()
                 .getAsByteArray(
                     TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
-                ).contentEquals(values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)),
+                ).contentEquals((ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes),
         )
         val coordinator = ProgramPublishCoordinator(writer)
         check(coordinator.publish(ChannelScanController.PublishMode.SETUP_SCAN, listOf(program), null).skippedUnchanged == 1)
@@ -384,7 +385,10 @@ class TvProviderWriterR51FixTest {
             ids.forEach(programs::remove)
         }
 
-        override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
+        override fun indexExistingChannelIds(
+            keys: Set<ServiceKey>,
+            satelliteServices: MutableSet<ServiceKey>?,
+        ): Result<Map<ServiceKey, Long>> =
             Result.success(
                 buildMap {
                     channels.forEach { (id, values) ->

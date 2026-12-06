@@ -7,7 +7,9 @@ import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
+import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.ServiceKey
 
 class CurrentProgramRatingResolver internal constructor(
@@ -84,20 +86,15 @@ class CurrentProgramRatingResolver internal constructor(
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
-        val present =
-            snapshot.eitInstances.singleOrNull {
-                it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator
-            } ?: return EitAuthority.Unconfirmed
-        val presentSectionUnconfirmed =
-            present.inconsistent || 0 !in present.receivedSections || 0 !in present.safeSections || 0 in present.missingSections
-        if (presentSectionUnconfirmed) {
-            return EitAuthority.Unconfirmed
-        }
+        val flags = snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags
+        val basicPid = EpgSectionPolicy.basicTerrestrialPid(flags)
+        val declaredPids = flags?.takeIf { snapshot.discoveryProfile == SiDiscoveryProfile.ISDB_T }?.let(EpgSectionPolicy::terrestrialPids)
+        val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key, basicPid, declaredPids) ?: return EitAuthority.Unconfirmed
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")
         fun isPresent(source: com.maleicacid.tvinput.aribsi.AribProgramSource): Boolean =
-            source.tableId == 0x4e && source.version == present.version && source.sectionNumber == 0
+            source.pid == present.pid && source.tableId == 0x4e && source.version == present.version && source.sectionNumber == 0
         val events = snapshot.events.filter { it.serviceKey == key && isPresent(it.source) }
         val excluded = snapshot.excludedEventDescriptorFacts.any { it.serviceKey == key && isPresent(it.source) }
         if (events.isEmpty() && !excluded) return EitAuthority.AuthoritativeEmpty
@@ -276,7 +273,7 @@ class CurrentProgramRatingResolver internal constructor(
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MaxLineLength", "ReturnCount")
+    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
     private fun fromLatestEit(
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
@@ -287,7 +284,7 @@ class CurrentProgramRatingResolver internal constructor(
         val selected =
             latestEvents
                 .mapNotNull { event ->
-                    if (event.timingState != EitTimingState.DEFINED) return@mapNotNull null
+                    if (event.source.tableId != 0x4e || event.timingState != EitTimingState.DEFINED) return@mapNotNull null
                     val end =
                         runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
                             ?: return@mapNotNull null

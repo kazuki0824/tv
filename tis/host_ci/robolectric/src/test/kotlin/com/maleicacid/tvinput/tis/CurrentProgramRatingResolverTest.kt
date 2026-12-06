@@ -99,6 +99,7 @@ class CurrentProgramRatingResolverTest {
     fun firstCompatibleCurrentRowWinsWithoutReadingLaterMalformedRow() {
         val key = ServiceKey(4, 1, 1)
         val valid = programData(key, 21)
+        val storedRating = "com.android.tv/ISDB/ISDB_18"
         val cursor =
             candidateCursor().apply {
                 addRow(arrayOf(7L, 23, 900L, 1_100L, null, byteArrayOf(1)))
@@ -106,7 +107,7 @@ class CurrentProgramRatingResolverTest {
                 addRow(arrayOf(5L, 23, 900L, 1_100L, null, valid))
                 addRow(arrayOf(4L, null, 900L, 1_100L, null, valid))
                 addRow(arrayOf(3L, 21, 900L, 1_000L, null, valid))
-                addRow(arrayOf(2L, 21, 900L, 1_100L, null, valid))
+                addRow(arrayOf(2L, 21, 900L, 1_100L, storedRating, valid))
                 // 先頭の適格行を選んだら後続行は評価しない。
                 addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, valid))
             }
@@ -127,12 +128,25 @@ class CurrentProgramRatingResolverTest {
             resolver.resolveDetailed(
                 channelUri = channel,
                 serviceKey = key,
-                latestEvents = emptyList(),
-                ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                latestEvents =
+                    listOf(
+                        AribEvent(
+                            serviceKey = key,
+                            stableIdentity = null,
+                            eventId = 21,
+                            startTimeMillis = 900L,
+                            durationMillis = 200L,
+                            title = "",
+                            description = "",
+                            source = AribProgramSource(tableId = 0x58),
+                        ),
+                    ),
+                ratingProfile = AribRatingMapper.BroadcastProfile.BS_CS,
                 nowMillis = 1_000L,
             )
         val ratings = (result as CurrentProgramRatingResolver.ResolveResult.Ratings).ratingSet
         assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, ratings.source)
+        assertEquals(storedRating, ratings.ratingsForBlocking().single().flattenToString())
         assertEquals(21, ratings.eventId)
         assertEquals(1_100L, ratings.endTimeMillis)
         assertTrue(cursor.isClosed)

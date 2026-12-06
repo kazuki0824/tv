@@ -8,10 +8,12 @@
 
 ```bash
 tsanalyze --isdb --json test.ts
-tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts
+tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 39 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts
 ```
 
 section参照値は`expected.json`の`section_reference`ごとに、同ファイルの`reference_section_command`のPID／TABLE_IDを置き換えて取得できる。binary出力を`3 + section_length`で分割し、CRCを含む各section全体のSHA-256と出現回数を数える。tsduckのXMLに表示されるARIB放送時刻はJSTとして確認し、`selected_service_pf_events`のUnix millisecond値と照合する。
+
+地上波の部分受信サービス1432はPID 39にp/f actualを送出する。同じ録画を独立にTS packetから再構成してCRCを検査し、section 0、1、2の送出回数（9、8、1回）と各event IDを確認した。
 
 TSDuckは期待値の確認用であり、通常の結合試験実行時には不要である。解析用の`.deb`や生成した一時出力をcommitする必要はない。
 
@@ -29,6 +31,8 @@ cargo test --manifest-path tuner_hal2/host_ci/Cargo.toml --locked \
 この試験はPSI/SI結合試験と独立してCIの成功を要求する。実AU数の固定値を新しく二重定義せず、既存Rust試験の判定を使用する。結果と計数は`avc-au-pts.log`に記録する。
 
 ## 部分受信サービスの独立照合
+
+PID 0x0011のSDT actualでservice_id直後の1バイトは、1048・1049が0xf3、1432が0xe5、1183が0xe0。bit 0をp/f、bit 1をscheduleの送出フラグとして参照値に記録する。
 
 元TSのPID 0x0010、NIT actualのtransport descriptor loopを走査すると、Partial Reception Descriptor (tag 0xFB) のpayloadは `05 98`、列挙SIDは1432だけである。`expected.json`の各serviceの`partial_reception`はこの元byte列から固定した値であり、製品parserの出力から更新しない。現行TIS policyでは、この部分受信サービスも登録可能とする。
 

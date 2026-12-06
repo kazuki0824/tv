@@ -218,6 +218,9 @@ pub struct ServiceSemanticFactsDto {
     pub cas_facts_canonical_json: Option<String>,
     pub ca_descriptors_resolved: bool,
     pub free_ca_mode: Option<bool>,
+    pub eit_present_following: Option<bool>,
+    pub eit_schedule: Option<bool>,
+    pub eit_layer_flags: Option<i32>,
     pub smd: SmdSemanticFactsDto,
     pub missing_components: Vec<String>,
     pub semantic_diagnostics: Vec<String>,
@@ -232,6 +235,7 @@ pub struct ServiceSemanticFactsDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EitInstanceDto {
+    pub pid: i32,
     pub original_network_id: i32,
     pub transport_stream_id: i32,
     pub service_id: i32,
