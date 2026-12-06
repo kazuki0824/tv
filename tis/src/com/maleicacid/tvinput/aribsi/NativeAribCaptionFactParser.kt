@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -57,7 +58,7 @@ class NativeAribCaptionFactParser(
     fun ingest(pesPayload: ByteArray): FactBatch? {
         val current = handle.takeIf { it != 0L } ?: return null
         if (pesPayload.isEmpty()) return null
-        return nativeIngestFactParser(current, pesPayload)?.let(::decodePacket)
+        return nativeIngestFactParser(current, pesPayload, SystemClock.elapsedRealtime())?.let(::decodePacket)
     }
 
     fun reset() {
@@ -75,6 +76,7 @@ class NativeAribCaptionFactParser(
     private external fun nativeIngestFactParser(
         handle: Long,
         pesPayload: ByteArray,
+        elapsedMillis: Long,
     ): ByteArray?
 
     private external fun nativeResetFactParser(handle: Long)
