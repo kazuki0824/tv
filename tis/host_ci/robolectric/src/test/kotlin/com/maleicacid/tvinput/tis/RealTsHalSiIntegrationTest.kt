@@ -84,7 +84,8 @@ class RealTsHalSiIntegrationTest {
         val input = File(directory, expected.getString("fixture"))
         assertEquals(expected.getLong("size_bytes"), input.length())
         assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references = objects(expected.getJSONArray("section_reference"))
+        val references =
+            objects(expected.getJSONArray("section_reference")) + expected.getJSONObject("partial_reception_pf_reference")
         val scheduleReference = JSONObject().put("pid", TsPid.EIT.value).put("table_id", 0x50).put("section_count", 38)
         val (schedule, sections) =
             runHal(input, expected, references + scheduleReference).partition {
@@ -734,7 +735,8 @@ class RealTsHalSiIntegrationTest {
         val expected = JSONObject(File(directory, "expected.json").readText())
         val input = File(directory, expected.getString("fixture"))
         assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
-        val references = objects(expected.getJSONArray("section_reference"))
+        val references =
+            objects(expected.getJSONArray("section_reference")) + expected.getJSONObject("partial_reception_pf_reference")
         // 同じ実TS内のCRC正常なscheduleを含め、製品HALの出力を放送順に受け取る。
         val scheduleCounts = mapOf(0x50 to 38, 0x51 to 11, 0x58 to 40, 0x59 to 5)
         val scheduleReferences =
@@ -1336,10 +1338,34 @@ class RealTsHalSiIntegrationTest {
         engine: AribSiEngine,
         expected: JSONObject,
     ) {
+        val snapshot = engine.livePlaybackSnapshot()
         val events =
-            engine.livePlaybackSnapshot().programs.events.filter {
+            snapshot.programs.events.filter {
                 it.serviceKey.serviceId == expected.getInt("selected_service_id") && it.source.tableId == 0x4e
             }
+        val partialKey =
+            ServiceKey(expected.getInt("original_network_id"), expected.getInt("transport_stream_id"), 1432)
+        val partialEvents = snapshot.programs.events.filter { it.serviceKey == partialKey && it.source.tableId == 0x4e }
+        assertTrue(partialEvents.all { it.source.pid.value == 0x0027 })
+        val sections = objects(expected.getJSONArray("partial_reception_pf_events_by_section"))
+        val bySection =
+            sections.associate { reference ->
+                val ids = reference.getJSONArray("event_ids")
+                reference.getInt("section_number") to (0 until ids.length()).map(ids::getInt).sorted()
+            }
+        assertEquals(
+            bySection,
+            partialEvents.groupBy { it.source.sectionNumber }.mapValues { (_, events) ->
+                events.map { it.eventId }.sorted()
+            },
+        )
+        val table =
+            engine.serviceRegistrationSnapshot().eitInstances.single {
+                it.serviceKey == partialKey && it.tableId == 0x4e &&
+                    it.currentNextIndicator
+            }
+        assertTrue(table.complete)
+        assertEquals(bySection.keys, table.safeSections.toSet())
         val references = objects(expected.getJSONArray("selected_service_pf_events"))
         assertEquals(references.map { it.getInt("event_id") }.sorted(), events.map { it.eventId }.sorted())
         references.forEach { reference ->

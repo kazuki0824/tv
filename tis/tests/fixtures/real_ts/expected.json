@@ -232,6 +232,53 @@
       "duration_ms": 16200000
     }
   ],
+  "partial_reception_pf_events_by_section": [
+    {
+      "section_number": 0,
+      "event_ids": [
+        48556
+      ]
+    },
+    {
+      "section_number": 1,
+      "event_ids": [
+        48561
+      ]
+    },
+    {
+      "section_number": 2,
+      "event_ids": [
+        48568,
+        48571,
+        48572,
+        48573,
+        48574,
+        48575,
+        48576,
+        48577
+      ]
+    }
+  ],
+  "partial_reception_pf_reference": {
+    "pid": 39,
+    "table_id": 78,
+    "section_count": 18,
+    "payload_bytes": 3760,
+    "unique_sections": [
+      {
+        "sha256": "3a50c7d2f1163c03524f720526ee5df3991b86f340184f645d7e70503e286ed1",
+        "count": 9
+      },
+      {
+        "sha256": "64bc4a392e29ad130babd85b7e9952eda68f5b94d919f3ab840083ce3b2e44db",
+        "count": 8
+      },
+      {
+        "sha256": "b99a39d3b3479168f073e2c23d5615f9f90775672e23a3db29fcd671b695cd43",
+        "count": 1
+      }
+    ]
+  },
   "section_reference": [
     {
       "pid": 0,
@@ -360,5 +407,5 @@
   ],
   "reference_tool": "TSDuck 3.45-4798",
   "reference_section_command": "tstables --isdb --pid PID --tid TABLE_ID --all-sections --binary-output sections.bin test.ts",
-  "reference_tables_command": "tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 257 --pid 258 --pid 2032 --pid 8136 --xml-output tables.xml test.ts"
+  "reference_tables_command": "tstables --isdb --default-charset ARIB --pid 0 --pid 16 --pid 17 --pid 18 --pid 20 --pid 39 --pid 257 --pid 258 --pid 20 --pid 3932 --pid 8136 --xml-output tables.xml test.ts"
 }
