@@ -105,6 +105,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/arib_si_engine_rs/host_ci/target/debug/deps
         run: |
           gradle --no-daemon -p tis/host_ci/robolectric testDebugUnitTest \
+            --tests com.maleicacid.tvinput.tis.DailyEpgScheduleTest \
             --tests com.maleicacid.tvinput.tis.DirectBootGuardR51FixTest \
             --tests com.maleicacid.tvinput.tis.RecordingDisabledR51Test \
             --tests com.maleicacid.tvinput.tis.TvProviderWriterDescriptorSchemaTest \
