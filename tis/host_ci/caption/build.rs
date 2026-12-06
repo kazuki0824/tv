@@ -1,10 +1,12 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=ARIBCAPTION_LIB_DIR");
     if let Some(directory) = std::env::var_os("ARIBCAPTION_LIB_DIR") {
+        let directory = std::path::Path::new(&directory);
         println!(
-            "cargo:rustc-link-search=native={}",
-            std::path::Path::new(&directory).display()
+            "cargo:rerun-if-changed={}",
+            directory.join("libaribcaption.a").display()
         );
+        println!("cargo:rustc-link-search=native={}", directory.display());
         for dependency in ["fontconfig", "freetype", "stdc++"] {
             println!("cargo:rustc-link-lib=dylib={dependency}");
         }
