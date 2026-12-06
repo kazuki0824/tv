@@ -12,6 +12,8 @@
   "services": [
     {
       "service_id": 1048,
+      "eit_present_following": true,
+      "eit_schedule": true,
       "partial_reception": false,
       "name": "TBS1",
       "service_type": 1,
@@ -81,6 +83,8 @@
     },
     {
       "service_id": 1049,
+      "eit_present_following": true,
+      "eit_schedule": true,
       "partial_reception": false,
       "name": "TBS2",
       "service_type": 1,
@@ -150,6 +154,8 @@
     },
     {
       "service_id": 1183,
+      "eit_present_following": false,
+      "eit_schedule": false,
       "partial_reception": false,
       "name": "Gガイド",
       "service_type": 192,
@@ -178,6 +184,8 @@
     },
     {
       "service_id": 1432,
+      "eit_present_following": true,
+      "eit_schedule": false,
       "partial_reception": true,
       "name": "TBS",
       "service_type": 192,

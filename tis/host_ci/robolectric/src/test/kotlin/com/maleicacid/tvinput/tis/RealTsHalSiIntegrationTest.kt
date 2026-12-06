@@ -1283,6 +1283,8 @@ class RealTsHalSiIntegrationTest {
             val service = actual.getValue(reference.getInt("service_id"))
             val facts = checkNotNull(registration.semanticFactsByServiceKey[service.serviceKey])
             assertEquals(reference.getBoolean("partial_reception"), facts.partialReception)
+            assertEquals(reference.getBoolean("eit_present_following"), facts.eitPresentFollowing)
+            assertEquals(reference.getBoolean("eit_schedule"), facts.eitSchedule)
         }
         val selectedService = actual.getValue(expected.getInt("selected_service_id"))
         val captionStream = selectedService.streams.single { it.elementaryPid.value == 276 }

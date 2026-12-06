@@ -840,6 +840,15 @@ class TisR51FixedPlanAcceptanceTest {
         )
         check(!requirements.evaluate(snapshot.copy(eitInstances = schedules + eitInstance(key))).complete)
         check(requirements.evaluate(snapshot).complete)
+        val announced =
+            pf.semanticFactsByServiceKey.mapValues { (service, facts) ->
+                facts.copy(eitPresentFollowing = service == key, eitSchedule = service == otherKey)
+            }
+        val declared = pf.copy(semanticFactsByServiceKey = announced, eitInstances = listOf(eitInstance(key), schedules.last()))
+        check(requirements.evaluate(declared).complete)
+        check(requirements.servicesWithoutRequestedEit(declared).isEmpty())
+        val missingSchedule = requirements.evaluate(declared.copy(eitInstances = listOf(eitInstance(key)))).missing.single()
+        check(missingSchedule.component == "EIT_SCHEDULE_ACTUAL" && missingSchedule.sid == otherKey.serviceId)
         val other = eitInstance(otherKey)
         for (invalid in listOf(other.copy(inconsistent = true), other.copy(currentNextIndicator = false))) {
             val updated = snapshot.copy(eitInstances = schedules + eitInstance(key) + invalid)
@@ -869,6 +878,30 @@ class TisR51FixedPlanAcceptanceTest {
         check(!requirements.evaluate(snapshot.copy(semanticFactsByServiceKey = emptyMap())).complete)
         val unrelated = collectionSnapshot(listOf(otherKey))
         check(!requirements.evaluate(unrelated).complete)
+
+        val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+        val silent =
+            snapshot.copy(
+                eitInstances = emptyList(),
+                semanticFactsByServiceKey = mapOf(key to facts.copy(eitPresentFollowing = false, eitSchedule = false)),
+            )
+        check(requirements.evaluate(silent).complete)
+        val withoutEit = requirements.servicesWithoutRequestedEit(silent)
+        check(withoutEit == setOf(key))
+        val scan = ChannelScanController.ScanResult(1, 0, emptyList(), servicesWithoutRequestedEit = withoutEit)
+        check(scan.committedServiceKeys.isEmpty() && scan.coversEpgTargets(setOf(key)))
+        check(!scan.coversEpgTargets(setOf(key, otherKey)))
+        check(scan.copy(committedServiceKeys = setOf(otherKey)).coversEpgTargets(setOf(key, otherKey)))
+        val unobserved = silent.copy(semanticFactsByServiceKey = mapOf(key to facts))
+        check(requirements.servicesWithoutRequestedEit(unobserved).isEmpty() && !requirements.evaluate(unobserved).complete)
+        check(requirements.servicesWithoutRequestedEit(silent.copy(actualTransports = emptySet())).isEmpty())
+        val pending = silent.semanticFactsByServiceKey.getValue(key).copy(pmtParsed = false)
+        val pendingPmt =
+            silent.copy(
+                semanticFactsByServiceKey = mapOf(key to pending),
+                tableRequirements = silent.tableRequirements.filter { it.component != "PMT" },
+            )
+        check(requirements.servicesWithoutRequestedEit(pendingPmt) == setOf(key) && requirements.evaluate(pendingPmt).complete)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
