@@ -475,7 +475,7 @@ class TunerFrontendLeaseTransitionTest {
         val ingest = SectionIngestController(engine)
         controller.setSectionIngestController(ingest)
         NativeTuner.successfulTunes = true
-        controller.setOnSectionIngestedCallback { pid -> if (pid != null) received.offer(pid) }
+        controller.setOnSectionIngestedCallback { pid, _ -> if (pid != null) received.offer(pid) }
         try {
             var previous: Filter? = null
             var receivedCount = 0

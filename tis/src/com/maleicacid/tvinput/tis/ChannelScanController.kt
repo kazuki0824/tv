@@ -15,6 +15,7 @@ import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
 import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.TransportKey
@@ -561,14 +562,17 @@ class ChannelScanController(
             if (accepted) terminalCancelObserved = true
         }
 
-    private fun refreshDynamicSectionFilters(pid: TsPid?) {
+    private fun refreshDynamicSectionFilters(
+        pid: TsPid?,
+        registrationSnapshot: ServiceRegistrationSnapshot?,
+    ) {
         val targets = tunerController.sectionFilterTargets
         if (terminalResourceLostObserved || !shouldRefreshPmtFiltersForSection(pid, targets)) return
         val pmtPids =
             if (targets.isEmpty()) {
                 engine.pmtPidsForSectionFilters()
             } else {
-                val snapshot = engine.tryServiceRegistrationSnapshot() ?: return
+                val snapshot = registrationSnapshot ?: engine.tryServiceRegistrationSnapshot() ?: return
                 targets.mapNotNullTo(linkedSetOf()) { snapshot.semanticFactsByServiceKey[it]?.pmtPid }
             }
         tunerController.updatePmtFilters(pmtPids, tunerController.currentGeneration())

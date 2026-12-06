@@ -154,13 +154,15 @@ class SectionIngestController(
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = engine.broadcastClockSnapshot()
 
+    internal fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
+
     // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
     @Suppress("MagicNumber")
     internal fun terrestrialEitPids(
+        snapshot: ServiceRegistrationSnapshot,
         preferred: Set<ServiceKey>,
         priorOrder: List<TsPid>,
-    ): List<TsPid>? {
-        val snapshot = engine.tryServiceRegistrationSnapshot() ?: return null
+    ): List<TsPid> {
         val actual = snapshot.actualTransports.singleOrNull()
         val facts =
             snapshot.semanticFactsByServiceKey.filterKeys {

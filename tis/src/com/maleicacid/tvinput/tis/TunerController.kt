@@ -26,6 +26,7 @@ import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
+import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -318,7 +319,7 @@ class TunerController(
     private var casController: CasController? = null
 
     // 同じownerから受理したPIDだけを渡す。nullはSectionでないCAS接続状態変更。
-    private var onSectionIngestedCallback: ((TsPid?) -> Unit)? = null
+    private var onSectionIngestedCallback: ((TsPid?, ServiceRegistrationSnapshot?) -> Unit)? = null
     private var onTunerResourceLostCallback: ((Long) -> Unit)? = null
     private var onTuneEventCallback: ((Long, Int) -> Unit)? = null
     private var onBroadcastClockUpdatedCallback: (() -> Unit)? = null
@@ -402,7 +403,7 @@ class TunerController(
                 else -> false
             }
         if (refresh) {
-            onSectionIngestedCallback?.invoke(null)
+            onSectionIngestedCallback?.invoke(null, null)
             return
         }
         try {
@@ -413,7 +414,8 @@ class TunerController(
     }
 
     @Suppress("MaxLineLength")
-    fun setOnSectionIngestedCallback(callback: ((TsPid?) -> Unit)?) = callOnController { onSectionIngestedCallback = callback }
+    fun setOnSectionIngestedCallback(callback: ((TsPid?, ServiceRegistrationSnapshot?) -> Unit)?) =
+        callOnController { onSectionIngestedCallback = callback }
 
     @Suppress("MaxLineLength")
     fun setOnTunerResourceLostCallback(callback: ((Long) -> Unit)?) = callOnController { onTunerResourceLostCallback = callback }
@@ -1584,8 +1586,10 @@ class TunerController(
     private fun refreshEitLayersFromSdt(
         generation: Long,
         firstSection: Boolean,
-    ) {
-        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return
+    ): ServiceRegistrationSnapshot? {
+        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return null
+        val ingest = sectionIngestController ?: return null
+        val snapshot = ingest.tryServiceRegistrationSnapshot() ?: return null
         // 空き枠が足りない間はSDTの先頭sectionの再送ごとに、対象局の宣言した送出元すべてに受信機会を渡す。
         val constrained = terrestrialEitPids.any { sectionFilterHandles[it]?.isOpen != true }
         val order =
@@ -1594,13 +1598,14 @@ class TunerController(
                 firstSection -> terrestrialEitPids.drop(1) + terrestrialEitPids.first()
                 else -> terrestrialEitPids
             }
-        val pids = sectionIngestController?.terrestrialEitPids(sectionFilterTargets, order) ?: return
+        val pids = ingest.terrestrialEitPids(snapshot, sectionFilterTargets, order)
         // SDKのopen拒否だけを次のSDT周期で再評価する。configure/start失敗は要求継続中のまま保持する。
         val retryOpen = firstSection && failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
         if (pids != terrestrialEitPids || retryOpen) {
             terrestrialEitPids = pids
             updateTerrestrialEitFilters(generation)
         }
+        return snapshot
     }
 
     private fun updateTerrestrialEitFilters(generation: Long) {
@@ -1746,6 +1751,7 @@ class TunerController(
             onSi = {
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
                 val result = sectionIngestController?.onSection(pid, section)
+                var registrationSnapshot: ServiceRegistrationSnapshot? = null
                 if (result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK) {
                     // SDKの一時的なopen拒否に限り、PATの再送を契機に必須PMTを再要求する。
                     if (pid == TsPid.PAT) failedDynamicPmtPids.removeAll(sectionPidsDeniedByTuner)
@@ -1762,10 +1768,10 @@ class TunerController(
                         }
                     }
                     if (pid == TsPid.SDT_BAT && section.firstOrNull() == SDT_ACTUAL && section[5].toInt() and 1 != 0) {
-                        refreshEitLayersFromSdt(generation, firstSection = section[6].toInt() == 0)
+                        registrationSnapshot = refreshEitLayersFromSdt(generation, firstSection = section[6].toInt() == 0)
                     }
                 }
-                onSectionIngestedCallback?.invoke(pid)
+                onSectionIngestedCallback?.invoke(pid, registrationSnapshot)
                 startPlaybackIfStreamsKnown()
             },
             onEcm = { handleEcmSectionOnController(pid, section) },
