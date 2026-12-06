@@ -2446,6 +2446,7 @@ class PlaybackFilterAdmissionTest {
     fun asynchronousRecoverableCodecErrorUsesRecoveryPolicy() {
         for (audio in listOf(false, true)) {
             Fixture().use { fixture ->
+                ShadowMediaCodecList.reset()
                 fixture.decoder(audio = audio)
                 val codec = fixture.attachCodec(audio = audio)
                 // Android 15 CB_ERROR forwards the native actionCode to Callback.onError.
