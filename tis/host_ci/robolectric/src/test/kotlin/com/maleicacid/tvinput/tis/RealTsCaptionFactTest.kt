@@ -55,6 +55,32 @@ class RealTsCaptionFactTest {
         }
     }
 
+    @Test
+    fun decoderRecoversFromInvalidManagementDuringSelection() {
+        // 両方ともグループA・Format=8。正常なデータユニットはSWFで720×480に切り替える。
+        val invalid = hex("80fff000000000133f011a6a706e8000000900200000049b3920533e9b")
+        val valid = hex("80fff000000000133f011a6a706e800000091f200000049b392053f531")
+        val statement = hex("80fff004000000103f00000c1f200000071c45450e414243c768")
+        val timestamp = CaptionTimestamp.Pts(CaptionPtsMillis(1_000L))
+
+        fun render(
+            parser: NativeAribCaptionFactParser?,
+            applyManagement: Boolean,
+        ) = NativeAribCaptionRenderer(0x0008, false, factParser = parser).use { renderer ->
+            check(renderer.setViewport(WIDTH, HEIGHT))
+            if (applyManagement) renderer.decodePes(valid, timestamp)
+            renderer.decodePes(statement, timestamp)
+        }
+
+        val reference = render(null, true)
+        check(reference is NativeAribCaptionRenderer.DecodeResult.Rendered && reference.frame.images.isNotEmpty())
+        check(reference != render(null, false))
+        NativeAribCaptionFactParser(superimpose = false).use { parser ->
+            checkNotNull(parser.ingest(invalid)?.management)
+            check(render(parser, true) == reference)
+        }
+    }
+
     // 固定入力の製品JNI出力を、本番queueとオフスクリーンのOverlay描画に流す。
     @Test
     fun broadcastCaptionRgbaFitsPresentationQueueAndDrawsOffscreen() {
