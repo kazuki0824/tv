@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 
 /**
  * MediaFormatの構成に必要なヘッダだけを保存する。ESやaccess unitの組立て・queue境界は扱わない。
- * AVC/HEVCはconfig NAL、MPEG-2 videoとMPEG audioは固定長header、AACはADTS frameだけを対象とする。
+ * AVC/HEVCはconfig NAL、MPEG-2 videoとMPEG audioは固定長headerだけを対象とする。
  * 規格ヘッダの固定長・ビットマスクを対応する構文と直接照合する。
  */
 @Suppress("MagicNumber")
@@ -22,8 +22,6 @@ internal class CodecHeaderProbe(
     private var vps: ByteArray? = null
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
-    private val adts = ByteArrayOutputStream()
-    private var adtsFrameLength = 0
 
     fun reset() {
         recentCount = 0
@@ -33,8 +31,6 @@ internal class CodecHeaderProbe(
         vps = null
         sps = null
         pps = null
-        adts.reset()
-        adtsFrameLength = 0
     }
 
     /** acceptがtrueを返した時点で探索を終了する。入力本体のコピーは行わない。 */
@@ -48,7 +44,7 @@ internal class CodecHeaderProbe(
                 when (kind) {
                     Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)
                     Kind.AVC, Kind.HEVC -> scanNal(byte)
-                    Kind.AAC_ADTS -> scanAdts(byte)
+                    Kind.AAC_ADTS -> error("AACの構文検証はRustの完全フレーム判定を使います")
                 }
             if (candidate != null && accept(candidate)) return true
         }
@@ -151,46 +147,8 @@ internal class CodecHeaderProbe(
         return vpsBytes + spsBytes + ppsBytes + byteArrayOf(0, 0, 0, 1)
     }
 
-    // 不完全ヘッダの各境界から、その場で未取得を返す。
-    @Suppress("ReturnCount")
-    private fun scanAdts(byte: Int): ByteArray? {
-        val size = adts.size()
-        if (size == 0) {
-            if (byte == 0xff) adts.write(byte)
-            return null
-        }
-        if (size == 1 && byte and 0xf0 != 0xf0) {
-            adts.reset()
-            if (byte == 0xff) adts.write(byte)
-            return null
-        }
-        adts.write(byte)
-        if (adts.size() < 7) return null
-        if (adtsFrameLength == 0) {
-            val header = adts.toByteArray()
-            val length =
-                ((header[3].toInt() and 0x03) shl 11) or
-                    ((header[4].toInt() and 0xff) shl 3) or
-                    ((header[5].toInt() and 0xe0) ushr 5)
-            val headerSize = if (header[1].toInt() and 1 != 0) 7 else 9
-            if (length !in headerSize..MAX_ADTS_FRAME_BYTES) {
-                adts.reset()
-                return null
-            }
-            adtsFrameLength = length
-        }
-        if (adts.size() < adtsFrameLength) return null
-        val frame = adts.toByteArray()
-        adts.reset()
-        adtsFrameLength = 0
-        return frame
-    }
-
     private companion object {
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
         const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
-
-        // ADTSフレーム長は13bit。
-        const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1
     }
 }

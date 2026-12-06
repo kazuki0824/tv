@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# 固定したplatform sourceへの適用を検査する。native buildの代替ではない。
+# 固定したplatform sourceへのpatch適用と、AACのPCM順をホストで検証する。
 set -euo pipefail
 repo=$(pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 revision=c2d9d7b479e84a27c09468a41e39d7c6c58ae748
-mkdir -p "$work/media/libstagefright/include/media/stagefright"
-for path in media/libstagefright/MediaSync.cpp media/libstagefright/include/media/stagefright/MediaSync.h; do
+aac=media/codec2/components/aac
+for path in media/libstagefright/MediaSync.cpp media/libstagefright/include/media/stagefright/MediaSync.h \
+            "$aac/C2SoftAacDec.cpp" "$aac/C2SoftAacDec.h" \
+            include/private/media/AudioTrackShared.h media/libaudioclient/AudioTrackShared.cpp \
+            media/libaudioprocessing/include/media/BufferProviders.h \
+            media/libaudioprocessing/tests/mixerops_tests.cpp \
+            services/audioflinger/IAfTrack.h services/audioflinger/PlaybackTracks.h \
+            services/audioflinger/Threads.cpp services/audioflinger/Tracks.cpp; do
+    mkdir -p "$work/$(dirname "$path")"
     curl --fail --location --retry 2 "https://raw.githubusercontent.com/LineageOS/android_frameworks_av/$revision/$path" -o "$work/$path"
 done
 git -C "$work" init -q
@@ -17,4 +24,16 @@ git -C "$work" apply --check "$patch_dir/frameworks_av_mediasync_diagnostics.pat
 git -C "$work" apply "$patch_dir/frameworks_av_mediasync_first_output.patch"
 git -C "$work" apply --check "$patch_dir/frameworks_av_mediasync_diagnostics.patch"
 git -C "$work" apply "$patch_dir/frameworks_av_mediasync_diagnostics.patch"
+git -C "$work" apply --check "$patch_dir/frameworks_av_pcm_mixer_dual_mono.patch"
+git -C "$work" apply "$patch_dir/frameworks_av_pcm_mixer_dual_mono.patch"
 git -C "$work" diff --check
+
+fdk_revision=52095a61ef8bda4beb5eb1861ff81c117681c9c9
+curl --fail --location --retry 2 \
+    "https://codeload.github.com/LineageOS/android_external_aac/tar.gz/$fdk_revision" \
+    --output "$work/fdk.tar.gz"
+tar -xzf "$work/fdk.tar.gz" -C "$work" --strip-components=1 --wildcards '*/libAACdec/include/*' '*/libSYS/include/*'
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
+    -I "$work/$aac" -I "$work/libAACdec/include" -I "$work/libSYS/include" \
+    "$repo/tis/host_ci/diagnostics/test_aac_output_channel_order.cpp" -o "$work/test_aac_output_channel_order"
+"$work/test_aac_output_channel_order"

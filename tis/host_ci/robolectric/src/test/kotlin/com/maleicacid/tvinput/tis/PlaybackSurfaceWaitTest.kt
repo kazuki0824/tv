@@ -24,7 +24,7 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35],
-    instrumentedPackages = ["com.maleicacid.tvinput.aribsi"],
+    instrumentedPackages = ["com.maleicacid.tvinput.aribsi.AribSiEngine"],
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 class PlaybackSurfaceWaitTest {
@@ -97,15 +97,8 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) as TunerController
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                session.javaClass
-                    .getDeclaredMethod(
-                        "playbackSignatureFor",
-                        AribService::class.java,
-                        TunerController.AvStreamSelection::class.java,
-                    ).apply { isAccessible = true }
-                    .invoke(session, service, selection) as AvPlaybackSignature
-            val before = PlaybackStartState.Started(signature, 7L)
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            val before = PlaybackStartState.Started(request, 7L)
             set(session, "playbackState", before)
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -162,6 +155,33 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) == before,
             )
+
+            val audio = checkNotNull(request.selection.audio)
+            val oldAac =
+                audio.copy(
+                    streamType = 0x0f,
+                    codec = "AAC-LC",
+                    codecFacts = audio.codecFacts.copy(audioConfigHex = "118004c80000001000"),
+                )
+            val newAac = oldAac.copy(codecFacts = oldAac.codecFacts.copy(audioConfigHex = "118004c8000000100141"))
+            val failedRequest = PlaybackStartRequest(request.selection.copy(audio = oldAac), false, false)
+            val failed = PlaybackStartState.Failed(failedRequest, before.pipelineGeneration)
+            set(session, "playbackState", failed)
+            val updatedService = newService.copy(streams = newService.streams.map { if (it == audio) newAac else it })
+            check(
+                CodecFormatPolicy.sameAudioConfiguration(
+                    failedRequest.selection,
+                    failedRequest.selection.copy(audio = newAac),
+                ),
+            )
+            repeat(100) {
+                check(start.invoke(session, updatedService) == false)
+                val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
+                check(diagnostic.contains(" stage=START_SKIPPED ")) { diagnostic }
+            }
+            check(failedRequest.selection.audio == newAac)
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") === failed)
+            check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
         }
     }
 
