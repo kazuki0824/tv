@@ -799,6 +799,7 @@ class PlaybackPipeline(
     ): StartResult {
         val restartingSameTune =
             activeTuner === tuner && activeChannel == channel && activeSelection?.serviceKey == selection.serviceKey
+        val restartingAudioPath = restartingSameTune && audioFilter != null
         val startupAac = restartAacFormat ?: if (restartingSameTune) aacFormatForPmtWithdrawal(selection) else null
         // 障害後の停止完了通知から来た通常startでは、旧世代を二重に停止しない。
         if (hasActivePlaybackResources()) stopOnPlaybackExecutor()
@@ -879,7 +880,7 @@ class PlaybackPipeline(
                 ) { reason, detail ->
                     if (startGeneration == playbackGeneration) handleAudioFailure(reason, detail, audioOnly)
                 }.apply {
-                    retainUndeterminedStartupAac = restartingSameTune
+                    retainUndeterminedStartupAac = restartingAudioPath
                     setStartupAac(startupAac, submittedAacAsc)
                 }
         }
