@@ -62,7 +62,7 @@ internal object EpgSectionPolicy {
         profile: Int,
         instances: List<EitInstanceState>,
         key: ServiceKey,
-        eitLayerFlags: Int? = null,
+        eitLayerFlags: Int?,
     ): Boolean {
         val current = instances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
         val expected =

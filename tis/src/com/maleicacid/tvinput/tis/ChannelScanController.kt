@@ -163,9 +163,7 @@ class ChannelScanController(
 
     init {
         tunerController.setSectionIngestController(ingestController)
-        tunerController.setOnSectionIngestedCallback { pid ->
-            if (shouldRefreshPmtFiltersForSection(pid)) refreshDynamicSectionFilters()
-        }
+        tunerController.setOnSectionIngestedCallback(::refreshDynamicSectionFilters)
         tunerController.setOnTunerResourceLostCallback { lostGeneration ->
             scanGenerationFence.onLost(lostGeneration)
         }
@@ -563,11 +561,17 @@ class ChannelScanController(
             if (accepted) terminalCancelObserved = true
         }
 
-    fun refreshDynamicSectionFilters() {
-        if (terminalResourceLostObserved) return
-        val generation = tunerController.currentGeneration()
-        val pmtPids = engine.pmtPidsForSectionFilters()
-        tunerController.updatePmtFilters(pmtPids, generation)
+    private fun refreshDynamicSectionFilters(pid: TsPid?) {
+        val targets = tunerController.sectionFilterTargets
+        if (terminalResourceLostObserved || !shouldRefreshPmtFiltersForSection(pid, targets)) return
+        val pmtPids =
+            if (targets.isEmpty()) {
+                engine.pmtPidsForSectionFilters()
+            } else {
+                val snapshot = engine.tryServiceRegistrationSnapshot() ?: return
+                targets.mapNotNullTo(linkedSetOf()) { snapshot.semanticFactsByServiceKey[it]?.pmtPid }
+            }
+        tunerController.updatePmtFilters(pmtPids, tunerController.currentGeneration())
     }
 
     // 一つの受信snapshotから登録・公開する経路と早期終了を維持する。長い型・診断項目だけ行長を許容する。
@@ -1191,7 +1195,10 @@ class ChannelScanController(
 
         internal fun scanLogFragments(text: String): List<String> = text.chunked(SCAN_LOG_FRAGMENT_LENGTH)
 
-        internal fun shouldRefreshPmtFiltersForSection(pid: TsPid?): Boolean = pid == WellKnownSectionPid.PAT
+        internal fun shouldRefreshPmtFiltersForSection(
+            pid: TsPid?,
+            targets: Set<ServiceKey> = emptySet(),
+        ): Boolean = pid == WellKnownSectionPid.PAT || (targets.isNotEmpty() && pid == WellKnownSectionPid.SDT_BAT)
 
         // 候補開始時のsnapshotからの増分のみを候補の喪失として扱い、前候補分を混入させない。
         internal fun candidateTransportLossDetail(

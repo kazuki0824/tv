@@ -655,6 +655,7 @@ class TunerFrontendLeaseTransitionTest {
         fun frontendHandle(): Int? = ReflectionHelpers.getField(actual, "mFrontendHandle")
 
         var sectionFilterCount = 32
+        var sectionFilterCapacityReached: () -> Boolean = { false }
         var fullClosed = 0
         var failNextFullClose = false
         var oneShotClosed = false
@@ -773,8 +774,9 @@ class TunerFrontendLeaseTransitionTest {
             bufferSize: Long,
             executor: Executor,
             callback: FilterCallback,
-        ): Filter {
+        ): Filter? {
             check(fullClosed == 0 && bufferSize > 0)
+            if (subtype == Filter.SUBTYPE_SECTION && sectionFilterCapacityReached()) return null
             val filter =
                 ReflectionHelpers.callConstructor(
                     Filter::class.java,

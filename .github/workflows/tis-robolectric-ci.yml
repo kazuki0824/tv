@@ -146,7 +146,7 @@ jobs:
           from pathlib import Path
 
           report = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest/TEST-com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest.xml")
-          for name, expected in (("TerrestrialEitFilterBudgetTest", 3), ("SectionMetricsBoundaryTest", 3), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 8), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
+          for name, expected in (("SectionMetricsBoundaryTest", 3), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 8), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
               migrated = ET.parse(report.with_name(f"TEST-com.maleicacid.tvinput.tis.{name}.xml")).getroot()
               assert migrated.get("tests") == str(expected), migrated.attrib
               assert migrated.get("failures") == "0" and migrated.get("errors") == "0", migrated.attrib
@@ -208,7 +208,7 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
           root = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest")
-          classes = ["DirectBootGuardR51FixTest", "RecordingDisabledR51Test",
+          classes = ["TerrestrialEitFilterBudgetTest", "DirectBootGuardR51FixTest", "RecordingDisabledR51Test",
                      "TvProviderWriterDescriptorSchemaTest", "RealTsHalSiIntegrationTest", "RealTsConsecutiveScanTest", "RealTsCaptionFactTest"]
           for name in classes:
               suite = ET.parse(root / f"TEST-com.maleicacid.tvinput.tis.{name}.xml").getroot()
@@ -216,6 +216,8 @@ jobs:
               assert cases, f"{name}: 試験0件"
               assert all(not any(case.find(tag) is not None for tag in
                              ("skipped", "failure", "error")) for case in cases), name
+              if name == "TerrestrialEitFilterBudgetTest":
+                  assert len(cases) == 7, (name, len(cases))
               if name == "RealTsHalSiIntegrationTest":
                   assert {case.get("name") for case in cases} == {"realTsProducesServiceAndProgramFacts", "realTsBurstLossAndRetransmissionStayWithinCandidate",
                                                                 "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation",
