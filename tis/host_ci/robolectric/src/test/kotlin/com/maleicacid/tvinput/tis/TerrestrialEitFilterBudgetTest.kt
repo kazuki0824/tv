@@ -53,6 +53,20 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun unavailableCapabilityQueryDoesNotPreventFilterAdmission() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.demuxCapabilitiesAvailable = false
+            check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_ONE)
+            deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_HIGH_AND_LOW)
+            check(TsPid(0x101) in filters && TsPid.EIT in filters && TsPid.L_EIT in filters)
+        }
+    }
+
+    @Test
     fun fixedBootTargetKeepsAnnouncedScheduleWithoutPf() {
         val target = ServiceKey(0x22, 0x11, 1)
         withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
@@ -177,8 +191,8 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
-    fun setupCancellationSkipsRemainingCapacityQueriesAndUnstartedEviction() {
-        for (cancelInCapabilityQuery in listOf(false, true)) {
+    fun setupCancellationSkipsRemainingFilterOpensAndUnstartedEviction() {
+        for (cancelInRejectedOpen in listOf(false, true)) {
             withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, scan ->
                 check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
                 val sdk = checkNotNull(NativeTuner.current)
@@ -186,16 +200,11 @@ class TerrestrialEitFilterBudgetTest {
                 val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                 deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_ALL)
                 var count = 0
-                val expected = if (cancelInCapabilityQuery) 8 else 1
-                sdk.onSectionCapacity = {
+                val expected = if (cancelInRejectedOpen) 8 else 1
+                sdk.sectionFilterCapacityReached = {
                     count++
-                    if (cancelInCapabilityQuery && count == expected) check(scan.requestCancelScan())
-                }
-                if (!cancelInCapabilityQuery) {
-                    sdk.sectionFilterCapacityReached = {
-                        check(scan.requestCancelScan())
-                        false
-                    }
+                    if (count == expected) check(scan.requestCancelScan())
+                    cancelInRejectedOpen && count == expected
                 }
                 deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_TEN)
                 check(count == expected)
@@ -322,6 +331,7 @@ class TerrestrialEitFilterBudgetTest {
             sdk.sectionFilterCount = 16
 
             fun filters(): Map<TsPid, List<Filter>> = ReflectionHelpers.getField(tuner, "sectionFilters")
+            sdk.sectionFilterCapacityReached = { filters().values.sumOf { it.size } >= sdk.sectionFilterCount }
             val initial = filters().values.sumOf { it.size }
             check(initial == 7)
             deliver(tuner, filters().getValue(TsPid.SDT_BAT).single(), SDT_ALL)
@@ -435,6 +445,7 @@ class TerrestrialEitFilterBudgetTest {
                     val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                     val sdk = checkNotNull(NativeTuner.current)
                     sdk.sectionFilterCount = filters.values.sumOf { it.size } + declaredTargetCount
+                    sdk.sectionFilterCapacityReached = { filters.values.sumOf { it.size } >= sdk.sectionFilterCount }
                     deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_NINE)
                     block(tuner, filters, engine)
                 } finally {
