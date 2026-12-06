@@ -1923,7 +1923,8 @@ mod provider_data_tests {
         update["updateOnlyExtended"] = serde_json::json!(false);
         update["source"]["tableId"] = serde_json::json!(0x4e);
         update["shortEvents"] = initial["shortEvents"].clone();
-        let basic = build_program_provider_data(&update.to_string(), Some(previous.json.as_bytes()));
+        let basic =
+            build_program_provider_data(&update.to_string(), Some(previous.json.as_bytes()));
         assert!(basic.success, "{basic:?}");
         let stored: serde_json::Value = serde_json::from_str(&basic.json).unwrap();
         assert_eq!(stored["extendedTexts"][0]["text"], "English details");
