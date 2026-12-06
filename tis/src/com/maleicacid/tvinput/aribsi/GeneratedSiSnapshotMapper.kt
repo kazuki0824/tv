@@ -163,6 +163,9 @@ private fun ServiceSemanticFactsDto.toDomain(): ServiceSemanticFacts =
         requiresCas = requiresCas,
         caDescriptorsResolved = caDescriptorsResolved,
         freeCaMode = freeCaMode,
+        eitPresentFollowing = eitPresentFollowing,
+        eitSchedule = eitSchedule,
+        eitLayerFlags = eitLayerFlags,
         smd =
             SmdSemanticFacts(
                 descriptorPresent = smd.descriptorPresent,
@@ -188,6 +191,7 @@ private fun ServiceSemanticFactsDto.toDomain(): ServiceSemanticFacts =
 
 private fun EitInstanceDto.toDomain(): EitInstanceState =
     EitInstanceState(
+        pid = TsPid(pid),
         serviceKey = ServiceKey(originalNetworkId, transportStreamId, serviceId),
         tableId = tableId,
         version = version,

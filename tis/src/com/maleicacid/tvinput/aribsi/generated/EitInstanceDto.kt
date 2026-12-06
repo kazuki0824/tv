@@ -2,6 +2,7 @@ package com.maleicacid.tvinput.aribsi.generated
 
 
 data class EitInstanceDto(
+    val pid: Int,
     val originalNetworkId: Int,
     val transportStreamId: Int,
     val serviceId: Int,

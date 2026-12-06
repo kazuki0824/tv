@@ -121,6 +121,7 @@ pub struct DiscoveredService {
     pub ts_name: Option<String>,
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
+    actual_sdt_eit_flags: Option<u8>,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -263,6 +264,9 @@ pub struct ServiceSemanticFacts {
     pub ca_descriptors_resolved: bool,
     pub free_ca_mode: Option<bool>,
     pub system_management: SystemManagementFacts,
+    pub eit_present_following: Option<bool>,
+    pub eit_schedule: Option<bool>,
+    pub eit_layer_flags: Option<u8>,
     pub missing_components: Vec<&'static str>,
     pub semantic_diagnostics: Vec<&'static str>,
     pub name: Option<String>,
@@ -548,12 +552,15 @@ impl ServiceDiscoveryEngine {
         }
     }
 
-    fn invalidate_sdt_service_metadata(&mut self, tsid: u16, onid: u16) {
+    fn invalidate_sdt_service_metadata(&mut self, tsid: u16, onid: u16, actual: bool) {
         for service in self.services.values_mut().filter(|service| {
             service.transport_stream_id == tsid && service.original_network_id == onid
         }) {
             service.provider_name = None;
             service.service_name = None;
+            if actual {
+                service.actual_sdt_eit_flags = None;
+            }
             service.running_status = None;
             service.free_ca_mode = None;
             service.text_decode_diagnostics.retain(|diagnostic| {
@@ -597,6 +604,7 @@ impl ServiceDiscoveryEngine {
                 ts_name: None,
                 remote_control_key_id: None,
                 system_management: SystemManagementFacts::default(),
+                actual_sdt_eit_flags: None,
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -1060,6 +1068,9 @@ impl ServiceDiscoveryEngine {
                 .insert(service_id);
             {
                 let entry = self.service_entry_mut(tsid, onid, service_id);
+                if section[0] == 0x42 {
+                    entry.actual_sdt_eit_flags = Some(section[cursor + 2] & 0x1f);
+                }
                 entry.running_status = Some(running_status);
                 entry.free_ca_mode = Some(free_ca_mode);
                 let mut dc = desc_start;
@@ -1172,6 +1183,10 @@ impl ServiceDiscoveryCollector {
             discovery_profile: self.discovery_profile,
             ..Self::default()
         };
+    }
+
+    pub fn discovery_profile(&self) -> DiscoveryProfile {
+        self.discovery_profile
     }
 
     pub fn set_discovery_profile(&mut self, profile: DiscoveryProfile) {
@@ -1484,7 +1499,18 @@ impl ServiceDiscoveryCollector {
             }
             semantic_diagnostics.sort_unstable();
             semantic_diagnostics.dedup();
+            let eit_flags = service.actual_sdt_eit_flags.filter(|_| {
+                self.sdt_actual_complete_for_transport(
+                    service.original_network_id,
+                    service.transport_stream_id,
+                )
+            });
             semantic_facts_by_service.push(ServiceSemanticFacts {
+                eit_present_following: eit_flags.map(|flags| flags & 1 != 0),
+                eit_schedule: eit_flags.map(|flags| flags & 2 != 0),
+                eit_layer_flags: eit_flags
+                    .filter(|_| self.discovery_profile == DiscoveryProfile::IsdbT)
+                    .map(|flags| flags >> 2),
                 original_network_id: service.original_network_id,
                 transport_stream_id: service.transport_stream_id,
                 service_id: service.service_id,
@@ -1544,7 +1570,11 @@ impl ServiceDiscoveryCollector {
             }
             (0x0011, 0x42 | 0x46) => {
                 if let Some((tsid, onid)) = sdt_transport_scope_from_section(section) {
-                    self.engine.invalidate_sdt_service_metadata(tsid, onid);
+                    self.engine.invalidate_sdt_service_metadata(
+                        tsid,
+                        onid,
+                        header.table_id == 0x42,
+                    );
                     if header.table_id == 0x42 {
                         self.sdt_actual_transport_scopes.remove(&(tsid, onid));
                     } else {
@@ -2330,6 +2360,77 @@ mod tests {
             .insert((0x4010, 0x0004));
         assert!(collector.sdt_actual_complete_for_transport(0x0004, 0x4010));
         assert!(!collector.sdt_actual_complete_for_transport(0x7fe0, 0x4010));
+    }
+
+    #[test]
+    fn terrestrial_sdt_layer_flags_preserve_announced_eit_pids() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (version, layers) in [1, 2, 4, 3, 7].into_iter().enumerate() {
+            let flags = 0xe1 | (layers << 2);
+            let section = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x11,
+                0,
+                0x11,
+                0xc1 | (version as u8) << 1,
+                0,
+                0,
+                0,
+                0x22,
+                0xff,
+                0,
+                1,
+                flags,
+                0x80,
+                0,
+            ]);
+            collector.push_section(0x11, &section);
+            assert_eq!(
+                collector.state().semantic_facts_by_service[0].eit_layer_flags,
+                Some(layers)
+            );
+        }
+        collector.set_discovery_profile(DiscoveryProfile::Bs);
+        assert_eq!(
+            collector.state().semantic_facts_by_service[0].eit_layer_flags,
+            None
+        );
+    }
+
+    #[test]
+    fn eit_flags_require_the_current_complete_actual_sdt_for_the_service() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        let section = |table, version, number, last, sid, flags| {
+            section_with_crc(vec![
+                table, 0xf0, 0x11, 0, 0x11, version, number, last, 0, 0x22, 0xff, 0, sid, flags,
+                0x80, 0,
+            ])
+        };
+        let flags = |c: &ServiceDiscoveryCollector, sid| {
+            let state = c.state();
+            let f = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|f| f.service_id == sid)
+                .unwrap();
+            (f.eit_present_following, f.eit_schedule)
+        };
+        collector.push_section(0x11, &section(0x46, 0xc1, 0, 0, 1, 0xfc));
+        assert_eq!(flags(&collector, 1), (None, None));
+        collector.push_section(0x11, &section(0x42, 0xc1, 0, 1, 1, 0xe5));
+        assert_eq!(flags(&collector, 1), (None, None));
+        collector.push_section(0x11, &section(0x42, 0xc1, 1, 1, 2, 0xf3));
+        assert_eq!(flags(&collector, 1), (Some(true), Some(false)));
+        assert_eq!(flags(&collector, 2), (Some(true), Some(true)));
+        collector.push_section(0x11, &section(0x46, 0xc3, 0, 0, 1, 0xfc));
+        collector.push_section(0x11, &section(0x42, 0xc2, 0, 0, 1, 0xfc));
+        assert_eq!(flags(&collector, 1), (Some(true), Some(false)));
+        collector.push_section(0x11, &section(0x42, 0xc3, 0, 0, 2, 0xfc));
+        assert_eq!(flags(&collector, 1), (None, None));
+        assert_eq!(flags(&collector, 2), (Some(false), Some(false)));
+        collector.push_section(0x11, &section(0x42, 0xc3, 0, 0, 2, 0xfe));
+        assert_eq!(flags(&collector, 2), (None, None));
     }
 
     fn section_with_crc(mut body: Vec<u8>) -> Vec<u8> {

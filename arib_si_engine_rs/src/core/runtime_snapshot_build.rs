@@ -296,6 +296,9 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
         cas_facts_canonical_json: serde_json::to_string(&CasFactsV1::from(value)).ok(),
         ca_descriptors_resolved: value.ca_descriptors_resolved,
         free_ca_mode: value.free_ca_mode,
+        eit_present_following: value.eit_present_following,
+        eit_schedule: value.eit_schedule,
+        eit_layer_flags: value.eit_layer_flags.map(i32::from),
         smd: SmdSemanticFactsDto {
             descriptor_present: value.system_management.descriptor_present,
             syntax_valid: value.system_management.syntax_valid,
@@ -340,6 +343,7 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
 
 pub fn eit_instance(value: &EitInstanceState) -> EitInstanceDto {
     EitInstanceDto {
+        pid: i32::from(value.pid),
         original_network_id: i32::from(value.original_network_id),
         transport_stream_id: i32::from(value.transport_stream_id),
         service_id: i32::from(value.service_id),
@@ -721,7 +725,7 @@ fn event_diagnostic_text(event: &EitEvent) -> String {
 pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
     let provider = event_provider_fields(&value.descriptors);
     let scope = Some(DescriptorSectionScope {
-        pid: Some(18),
+        pid: Some(value.pid),
         table_id: Some(value.table_id),
         table_id_extension: Some(value.service_id),
         version: Some(value.version),
@@ -779,7 +783,7 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
         extended_description: provider.extended_description,
         event_scope: value.scope.as_str().to_string(),
         source: ProgramSourceDto {
-            pid: 18,
+            pid: i32::from(value.pid),
             table_id: i32::from(value.table_id),
             version: i32::from(value.version),
             section_number: i32::from(value.section_number),

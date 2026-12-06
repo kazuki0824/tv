@@ -699,6 +699,9 @@ fn build_service_semantic_facts<'local>(
     let streams = object_list(env, &value.elementary_streams, build_elementary_stream)?;
     let cas_json = optional_string_object(env, value.cas_facts_canonical_json.as_deref())?;
     let free_ca_mode = boxed_bool(env, value.free_ca_mode)?;
+    let eit_present_following = boxed_bool(env, value.eit_present_following)?;
+    let eit_schedule = boxed_bool(env, value.eit_schedule)?;
+    let eit_layer_flags = boxed_int(env, value.eit_layer_flags)?;
     let smd = build_smd(env, &value.smd)?;
     let missing = string_list(env, &value.missing_components)?;
     let semantic = string_list(env, &value.semantic_diagnostics)?;
@@ -715,7 +718,7 @@ fn build_service_semantic_facts<'local>(
     let result = new_generated(
         env,
         "ServiceSemanticFactsDto",
-        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
+        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Integer;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
         &[
             JValue::Int(value.original_network_id),
             JValue::Int(value.transport_stream_id),
@@ -730,6 +733,9 @@ fn build_service_semantic_facts<'local>(
             JValue::Object(&cas_json),
             JValue::Bool(u8::from(value.ca_descriptors_resolved)),
             JValue::Object(&free_ca_mode),
+            JValue::Object(&eit_present_following),
+            JValue::Object(&eit_schedule),
+            JValue::Object(&eit_layer_flags),
             JValue::Object(&smd),
             JValue::Object(&missing),
             JValue::Object(&semantic),
@@ -746,6 +752,9 @@ fn build_service_semantic_facts<'local>(
         streams,
         cas_json,
         free_ca_mode,
+        eit_present_following,
+        eit_schedule,
+        eit_layer_flags,
         smd,
         missing,
         semantic,
@@ -773,8 +782,9 @@ fn build_eit_instance<'local>(
     let result = new_generated(
         env,
         "EitInstanceDto",
-        "(IIIIIZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
+        "(IIIIIIZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
         &[
+            JValue::Int(value.pid),
             JValue::Int(value.original_network_id),
             JValue::Int(value.transport_stream_id),
             JValue::Int(value.service_id),
