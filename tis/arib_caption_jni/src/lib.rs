@@ -337,6 +337,22 @@ impl CaptionEngine {
         copied
     }
 
+    fn prime_management(&mut self, pes: &[u8]) {
+        let mut caption = AribccCaption::default();
+        // SAFETY: 初期化済みdecoderを排他的に所有し、有効な管理PESだけを渡す。
+        // 管理データの表示結果は使用せず、C APIの出力を必ず解放する。
+        unsafe {
+            aribcc_decoder_decode(
+                self.decoder,
+                pes.as_ptr(),
+                pes.len(),
+                ARIBCC_PTS_NOPTS,
+                &mut caption,
+            );
+            aribcc_caption_cleanup(&mut caption);
+        }
+    }
+
     fn decode_and_render(&mut self, pes: &[u8], pts_millis: jlong) -> Option<RenderedCaptionFrame> {
         if pes.is_empty()
             || (pts_millis < 0 && !(self.superimpose && pts_millis == ARIBCC_PTS_NOPTS))
@@ -865,13 +881,30 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
     data_component_id: jint,
     superimpose: jboolean,
     language_id: jint,
+    parser_handle: jlong,
 ) -> jlong {
     if !caption_module_is_healthy() {
         return 0;
     }
-    let Some(engine) = CaptionEngine::new(data_component_id, superimpose != 0, language_id) else {
+    let Some(mut engine) = CaptionEngine::new(data_component_id, superimpose != 0, language_id)
+    else {
         return 0;
     };
+    if parser_handle != 0 {
+        let Some(parser) = fact_parser(parser_handle) else {
+            return 0;
+        };
+        let pes = match parser.lock() {
+            Ok(guard) => guard.management_pes().map(<[u8]>::to_vec),
+            Err(_) => {
+                record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
+                return 0;
+            }
+        };
+        if let Some(pes) = pes {
+            engine.prime_management(&pes);
+        }
+    }
     let mut guard = match registry().lock() {
         Ok(guard) => guard,
         Err(error) => {

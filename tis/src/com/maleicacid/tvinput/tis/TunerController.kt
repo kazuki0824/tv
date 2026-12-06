@@ -117,6 +117,7 @@ class TunerController(
         val captionLanguageId: Int? = null,
         val automaticPresentationOnReception: Boolean? = null,
         val audioPresentation: PlaybackPipeline.DualMonoPresentation? = null,
+        internal val captionFactParser: NativeAribCaptionFactParser? = null,
     )
 
     private data class SectionFilterArtifact(
@@ -2010,6 +2011,7 @@ class TunerController(
                             stream.dataComponentId,
                             TunerSelectionPolicy.captionKind(stream),
                             languageId,
+                            captionFactParser = captionFactParsers[stream.elementaryPid],
                         ),
                     )
                 }
@@ -2037,6 +2039,7 @@ class TunerController(
                 "superimpose",
                 language.languageTag + 1,
                 language.automaticPresentationOnReception,
+                captionFactParser = captionFactParsers[stream.elementaryPid],
             )
         }
 

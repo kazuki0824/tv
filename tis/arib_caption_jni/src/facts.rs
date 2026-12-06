@@ -79,18 +79,24 @@ struct LinkedAssembly {
 pub struct CaptionFactParser {
     superimpose: bool,
     assemblies: BTreeMap<(u8, u8), LinkedAssembly>,
+    management_pes: Option<Vec<u8>>,
 }
 
 impl CaptionFactParser {
     pub fn new(superimpose: bool) -> Self {
         Self {
             superimpose,
-            assemblies: BTreeMap::new(),
+            ..Self::default()
         }
     }
 
     pub fn reset(&mut self) {
         self.assemblies.clear();
+        self.management_pes = None;
+    }
+
+    pub fn management_pes(&self) -> Option<&[u8]> {
+        self.management_pes.as_deref()
     }
 
     pub fn ingest(&mut self, pes_payload: &[u8]) -> CaptionFactBatch {
@@ -153,7 +159,15 @@ impl CaptionFactParser {
                 FragmentAcceptance::Complete(assembled) => {
                     let low_id = data_group_id & 0x1f;
                     if low_id == 0 {
-                        if let Some(management) = parse_management(&assembled) {
+                        if let Some((management, language_end)) = parse_management(&assembled) {
+                            if let Some(pes) = management_pes(
+                                expected_identifier,
+                                id_and_version,
+                                &assembled,
+                                language_end,
+                            ) {
+                                self.management_pes = Some(pes);
+                            }
                             out.management = Some(management);
                             out.note(CaptionFactDisposition::Management);
                         } else {
@@ -245,7 +259,7 @@ fn crc16_arib(data: &[u8]) -> u16 {
     crc
 }
 
-fn parse_management(body: &[u8]) -> Option<CaptionManagementFact> {
+fn parse_management(body: &[u8]) -> Option<(CaptionManagementFact, usize)> {
     let mut cursor = 0usize;
     let tmd = (body.get(cursor)? >> 6) & 0x03;
     cursor += 1;
@@ -296,7 +310,36 @@ fn parse_management(body: &[u8]) -> Option<CaptionManagementFact> {
         });
     }
     languages.sort_by_key(|language| language.language_tag);
-    Some(CaptionManagementFact { tmd, languages })
+    Some((CaptionManagementFact { tmd, languages }, cursor))
+}
+
+// 新規decoderには同一入力の管理groupだけを渡し、同梱された本文や表示時刻を再生しない。
+fn management_pes(
+    identifier: u8,
+    id_version: u8,
+    body: &[u8],
+    language_end: usize,
+) -> Option<Vec<u8>> {
+    let length = body.get(language_end..language_end + 3)?;
+    let units = u32::from_be_bytes([0, length[0], length[1], length[2]]) as usize;
+    let body = body.get(..language_end + 3 + units)?;
+    // 単一groupの16-bit長に収まらない連結管理データでも、言語と書式は初期化できる。
+    let (group_size, keep_units) = match u16::try_from(body.len()) {
+        Ok(size) => (size, true),
+        Err(_) => (u16::try_from(language_end + 3).ok()?, false),
+    };
+    let mut pes =
+        Vec::with_capacity(3 + DATA_GROUP_HEADER_BYTES + usize::from(group_size) + CRC_BYTES);
+    pes.extend_from_slice(&[identifier, PRIVATE_STREAM_ID, 0xf0, id_version, 0, 0]);
+    pes.extend_from_slice(&group_size.to_be_bytes());
+    if keep_units {
+        pes.extend_from_slice(body);
+    } else {
+        pes.extend_from_slice(&body[..language_end]);
+        pes.extend_from_slice(&[0; 3]);
+    }
+    pes.extend_from_slice(&crc16_arib(&pes[3..]).to_be_bytes());
+    Some(pes)
 }
 
 fn parse_statement_time(body: &[u8]) -> Option<CaptionStatementTimeFact> {
@@ -349,7 +392,7 @@ mod tests {
     }
 
     fn payload(superimpose: bool, groups: &[Vec<u8>]) -> Vec<u8> {
-        let mut out = vec![if superimpose { 0x81 } else { 0x80 }, 0xff, 0x00];
+        let mut out = vec![if superimpose { 0x81 } else { 0x80 }, 0xff, 0xf0];
         for group in groups {
             out.extend_from_slice(group);
         }
@@ -359,6 +402,44 @@ mod tests {
     #[test]
     fn crc16_matches_ccitt_zero_known_vector() {
         assert_eq!(crc16_arib(b"123456789"), 0x31c3);
+    }
+
+    #[test]
+    fn only_complete_management_is_replayed_until_input_reset() {
+        let body = [0x3f, 1, 0, b'j', b'p', b'n', 0xa0, 0, 0, 0];
+        let mut parser = CaptionFactParser::new(false);
+        parser.ingest(&payload(false, &[group(0, 1, 0, 1, &body[..5])]));
+        assert_eq!(parser.management_pes(), None);
+        parser.ingest(&payload(
+            false,
+            &[group(0, 1, 1, 1, &body[5..]), group(1, 0, 0, 0, &[0x3f])],
+        ));
+        let expected = payload(false, &[group(0, 1, 0, 0, &body)]);
+        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
+        parser.ingest(&payload(false, &[group(0, 2, 0, 0, &body[..7])]));
+        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
+        parser.reset();
+        assert_eq!(parser.management_pes(), None);
+    }
+
+    #[test]
+    fn oversized_linked_management_keeps_language_format_within_one_decoder_group() {
+        let header = [0x3f, 1, 0, b'j', b'p', b'n', 0xa0];
+        let mut body = header.to_vec();
+        body.extend_from_slice(&[1, 0, 0]);
+        body.resize(body.len() + 65536, 0);
+        let mut parser = CaptionFactParser::new(false);
+        parser.ingest(&payload(
+            false,
+            &[
+                group(0, 0, 0, 1, &body[..32768]),
+                group(0, 0, 1, 1, &body[32768..]),
+            ],
+        ));
+        let mut format_only = header.to_vec();
+        format_only.extend_from_slice(&[0; 3]);
+        let expected = payload(false, &[group(0, 0, 0, 0, &format_only)]);
+        assert_eq!(parser.management_pes(), Some(expected.as_slice()));
     }
 
     #[test]
