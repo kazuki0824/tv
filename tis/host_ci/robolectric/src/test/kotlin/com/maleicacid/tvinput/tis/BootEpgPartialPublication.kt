@@ -48,19 +48,8 @@ internal fun verifyBootPartialOther(
                 native.successfulTunes = false
             }
         }
-        val channels =
-            targets.map { key ->
-                ChannelRecord(
-                    key,
-                    1,
-                    key.serviceId.toString(),
-                    "BS",
-                    FrequencyHz(1_049_480_000L),
-                    deliverySystem = "ISDB_S",
-                    streamSelector = StreamSelector.tsid(key.transportStreamId),
-                )
-            }
         DirectBootGuard.markBootEpgSyncRequested(context, "test")
+        val channels = targets.map(::bootChannel)
         val future = worker.submit<ChannelScanController.ScanResult> { scan.startBootEpgSync(channels) }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
         while (!future.isDone && System.nanoTime() < deadline) {
@@ -70,12 +59,11 @@ internal fun verifyBootPartialOther(
         val result = future.get(1, TimeUnit.SECONDS)
         val rejected = result.diagnostics.filter { "選局に失敗" in it.message }
         check(result.scanned == 2 && rejected.single().candidate.displayChannel == other.serviceId.toString())
-        check(result.committedServiceKeys == setOf(direct)) { result.toString() }
-        check(result.servicesWithoutRequestedEit == setOf(silent))
-        check(result.coversEpgTargets(setOf(direct, silent)))
+        check(result.committedServiceKeys == setOf(direct) && result.servicesWithoutRequestedEit == setOf(silent))
         check(rows.none { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 1183L })
         val saved = rows.filter { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 9L }
         check(saved.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 0xba02 })
+        check(result.coversEpgTargets(setOf(direct, silent)))
         check(!ChannelScanManager.finishBootTargets(context, targets, result))
         check(DirectBootGuard.pendingState(context).lastSkippedReason == "BOOT_EPG_INCOMPLETE_TARGET_SET")
         check(DirectBootGuard.isPending(context))
@@ -88,6 +76,17 @@ internal fun verifyBootPartialOther(
         engine.close()
     }
 }
+
+private fun bootChannel(key: ServiceKey) =
+    ChannelRecord(
+        key,
+        1,
+        key.serviceId.toString(),
+        "BS",
+        FrequencyHz(1_049_480_000L),
+        deliverySystem = "ISDB_S",
+        streamSelector = StreamSelector.tsid(key.transportStreamId),
+    )
 
 private fun prepareOtherPf(pf: ByteArray) {
     val data = ByteBuffer.wrap(pf)
