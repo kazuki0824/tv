@@ -52,6 +52,30 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun fixedBootTargetDoesNotSubscribeToOtherServiceLayerEvenWithFreeCapacity() {
+        val target = ServiceKey(0x22, 0x11, 1)
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            val pat = filters.getValue(TsPid.PAT).single()
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, pat, PAT_ONE)
+            deliver(tuner, sdt, SDT_HIGH_AND_MIDDLE)
+            val high = filters.getValue(TsPid.EIT).single()
+            repeat(2) {
+                check(TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
+                check(filters.getValue(TsPid.EIT).single() === high)
+                check(filters.values.sumOf { it.size } < sdk.sectionFilterCount)
+                deliver(tuner, sdt, SDT_HIGH_AND_MIDDLE)
+            }
+            deliver(tuner, high, PF_SERVICE_ONE)
+            check(engine.serviceRegistrationSnapshot().eitInstances.single().serviceKey == target)
+        }
+    }
+
+    @Test
     fun scanRecoversRequiredPmtWhenOtherDemuxHoldsSevenSlots() {
         withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
