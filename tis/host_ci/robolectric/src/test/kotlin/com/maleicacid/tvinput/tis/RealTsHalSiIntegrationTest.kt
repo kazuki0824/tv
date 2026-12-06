@@ -344,7 +344,11 @@ class RealTsHalSiIntegrationTest {
                 verifyUntitledSupplementalPublication(session, provider.rows, reference, key)
             }
             val pf = otherTransportSchedule(sections, nextDay = false)
-            val satellite = sections.map { if (it.pid == TsPid.NIT.value) it.copy(bytes = asBsNit(it.bytes)) else it }
+            // BS選局に合わせ、地上波専用L-EITを除き、NITを衛星伝送に置換する。
+            val satellite =
+                sections
+                    .filterNot { it.pid == TsPid.L_EIT.value }
+                    .map { if (it.pid == TsPid.NIT.value) it.copy(bytes = asBsNit(it.bytes)) else it }
             verifyBootPartialOther(context, key, provider.rows, pf) { engine -> verifyIngest(engine, satellite) }
         } finally {
             session.onRelease()
