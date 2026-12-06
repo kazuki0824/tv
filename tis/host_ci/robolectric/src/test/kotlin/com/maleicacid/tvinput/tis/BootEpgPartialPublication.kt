@@ -28,7 +28,8 @@ internal fun verifyBootPartialOther(
     ingest: (AribSiEngine) -> Unit,
 ) {
     val other = ServiceKey(direct.originalNetworkId, 0x7777, 1049)
-    val targets = setOf(direct, other)
+    val silent = ServiceKey(direct.originalNetworkId, direct.transportStreamId, 1183)
+    val targets = setOf(direct, silent, other)
     val engine = AribSiEngine(context)
     val scan = ChannelScanController(context, "real-ts-test-input", engine, ScanPurpose.BOOT_EPG_SYNC)
     val native = TunerFrontendLeaseTransitionTest.NativeTuner
@@ -48,7 +49,7 @@ internal fun verifyBootPartialOther(
             }
         }
         val channels =
-            listOf(direct, other).map { key ->
+            targets.map { key ->
                 ChannelRecord(
                     key,
                     1,
@@ -70,6 +71,9 @@ internal fun verifyBootPartialOther(
         val rejected = result.diagnostics.filter { "選局に失敗" in it.message }
         check(result.scanned == 2 && rejected.single().candidate.displayChannel == other.serviceId.toString())
         check(result.committedServiceKeys == setOf(direct)) { result.toString() }
+        check(result.servicesWithoutRequestedEit == setOf(silent))
+        check(result.coversEpgTargets(setOf(direct, silent)))
+        check(rows.none { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 1183L })
         val saved = rows.filter { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 9L }
         check(saved.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 0xba02 })
         check(!ChannelScanManager.finishBootTargets(context, targets, result))

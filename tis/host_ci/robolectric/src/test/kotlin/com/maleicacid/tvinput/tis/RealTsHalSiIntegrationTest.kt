@@ -680,6 +680,7 @@ class RealTsHalSiIntegrationTest {
                     }
                     channel(7L, key.transportStreamId, key.serviceId, TvContract.Channels.TYPE_ISDB_T)
                     channel(8L, key.transportStreamId, 1049, TvContract.Channels.TYPE_ISDB_T)
+                    channel(1183L, key.transportStreamId, 1183, TvContract.Channels.TYPE_ISDB_T)
                     channel(9L, 0x7777, 1049, TvContract.Channels.TYPE_ISDB_S)
                 } else if (uri.pathSegments.first() == "program") {
                     addCurrentPrograms(uri, this)
