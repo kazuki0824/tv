@@ -433,6 +433,7 @@ class ChannelScanController(
         var successfulCandidates = 0
         for (candidate in candidates) {
             if (cancelled.get() || terminalResourceLostObserved) break
+            val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
             currentCandidate = candidate
             var lossBaseline: SectionTransportLossSnapshot? = null
             // 初期Filter起動と失敗選局も観測する。旧世代cleanupを含む作業区間であり世代専用ではない。
@@ -440,7 +441,7 @@ class ChannelScanController(
             var metricsGeneration: Long? = null
             try {
                 val tune =
-                    tunerController.tuneForScan(candidate) {
+                    tunerController.tuneForScan(candidate, epgTargets = requiredServiceKeys) {
                         engine.reset(discoveryProfile(candidate.kind))
                         lossBaseline = ingestController.transportLossSnapshot()
                     }
@@ -452,7 +453,6 @@ class ChannelScanController(
                 val candidateLossBaseline = checkNotNull(lossBaseline) { "成功選局でSection解析境界を通過していません" }
                 activateScanGeneration(tune.generation)
                 try {
-                    val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
                     val requirements = SiCollectionRequirements(mode, discoveryProfile(candidate.kind), requiredServiceKeys)
                     val collection =
                         collectSiForCandidate(

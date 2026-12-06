@@ -117,6 +117,7 @@ value class TsPid(
         val SDT_BAT = TsPid(0x0011)
         val EIT = TsPid(0x0012)
         val TDT = TsPid(0x0014)
+        val M_EIT = TsPid(0x0026)
         val L_EIT = TsPid(0x0027)
         val NULL = TsPid(0x1fff)
 
