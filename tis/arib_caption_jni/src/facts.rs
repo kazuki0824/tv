@@ -319,8 +319,20 @@ fn parse_management(
     }
     let length = body.get(cursor..cursor + 3)?;
     let units = u32::from_be_bytes([0, length[0], length[1], length[2]]) as usize;
-    if body.len() - cursor - 3 != units {
+    cursor += 3;
+    if body.len() - cursor != units {
         return None;
+    }
+    // STD-B24: data_unit_separator, data_unit_parameter, data_unit_size, data_unit.
+    while cursor < body.len() {
+        let header = body.get(cursor..cursor + 5)?;
+        if header[0] != 0x1f {
+            return None;
+        }
+        let size = u32::from_be_bytes([0, header[2], header[3], header[4]]) as usize;
+        cursor += 5;
+        body.get(cursor..cursor.checked_add(size)?)?;
+        cursor += size;
     }
     languages.sort_by_key(|language| language.language_tag);
 
@@ -440,14 +452,23 @@ mod tests {
         let first = &facts.management.as_ref().unwrap().languages[0];
         assert_eq!((&first.iso639, first.format), (b"jpn", 10));
 
-        let english = [0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1];
-        let invalid = parser.ingest(
-            Instant::now(),
-            &payload(false, &[group(0x20, 0, 0, 0, &english)]),
-        );
-        assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
-        assert!(invalid.management.is_none());
-        assert_eq!(parser.management_pes(Instant::now()), Some(good.as_slice()));
+        let invalid_bodies: &[&[u8]] = &[
+            // Outer loop length exceeds the actual data.
+            &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1],
+            // Outer loop length matches, but the data unit separator is invalid.
+            &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0, 0x20, 0, 0, 0],
+            // Valid separator, but the data unit body is truncated.
+            &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0x1f, 0x20, 0, 0, 1],
+        ];
+        for body in invalid_bodies {
+            let invalid = parser.ingest(
+                Instant::now(),
+                &payload(false, &[group(0x20, 0, 0, 0, body)]),
+            );
+            assert_eq!(invalid.disposition, CaptionFactDisposition::Invalid);
+            assert!(invalid.management.is_none());
+            assert_eq!(parser.management_pes(Instant::now()), Some(good.as_slice()));
+        }
     }
 
     #[test]

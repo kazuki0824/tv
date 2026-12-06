@@ -76,8 +76,11 @@ class RealTsCaptionFactTest {
         check(reference is NativeAribCaptionRenderer.DecodeResult.Rendered && reference.frame.images.isNotEmpty())
         check(reference != render(null, false))
         NativeAribCaptionFactParser(superimpose = false).use { parser ->
-            checkNotNull(parser.ingest(invalid)?.management)
+            check(parser.ingest(invalid)?.management == null)
             check(render(parser, true) == reference)
+            checkNotNull(parser.ingest(valid)?.management)
+            check(parser.ingest(invalid)?.management == null)
+            check(render(parser, false) == reference)
         }
     }
 
