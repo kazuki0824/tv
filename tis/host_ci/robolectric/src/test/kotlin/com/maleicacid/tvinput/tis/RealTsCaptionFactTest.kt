@@ -83,6 +83,13 @@ class RealTsCaptionFactTest {
             checkNotNull(parser.ingest(valid)?.management)
             check(parser.ingest(invalid)?.management == null)
             check(render(parser, false) == reference)
+            // STD-B24の構造上は成立する3言語。国内運用の1～2言語を超えるため製品デコーダーは拒否する。
+            // CRC正常のPESはHALで配送され、既存fact parserと第1言語選択を通ってprimeへ到達できる。
+            parser.reset()
+            val unsupported = hex("80fff000000000143f031a6a706e803a656e67805a66726180000000409c")
+            val management = checkNotNull(parser.ingest(unsupported)?.management)
+            check(management.languages.size == 3 && management.languages.first().languageTag == 0)
+            check(render(parser, true) == reference)
         }
     }
 
