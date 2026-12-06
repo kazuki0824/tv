@@ -28,6 +28,8 @@ import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
+import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+import com.maleicacid.tvinput.aribsi.ServicePolicyState
 import com.maleicacid.tvinput.aribsi.ServicePublishabilityDiagnostic
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
@@ -557,10 +559,11 @@ class TisR51FixedPlanAcceptanceTest {
     }
 
     @Test fun registrationSelectionAndOneSegProjectionShareStaticFacts() {
-        val video = es(TsPid(0x101), 0x1b)
-        val audio = es(TsPid(0x102), 0x0f)
+        val video = es(TsPid(0x101), 0x1b).copy(codecKind = com.maleicacid.tvinput.aribsi.ElementaryStreamKind.VIDEO)
+        val audio = es(TsPid(0x102), 0x0f).copy(codecKind = com.maleicacid.tvinput.aribsi.ElementaryStreamKind.AUDIO)
         val badAudio =
             listOf(
+                audio.copy(streamType = 0x1c, codec = "MPEG-4-Audio"),
                 audio.copy(codec = "HE-AAC-v2"),
                 audio.copy(codec = "MPEG-4-ALS"),
                 audio.copy(codec = "MPEG-4-Audio"),
@@ -568,16 +571,14 @@ class TisR51FixedPlanAcceptanceTest {
             )
         for (stream in badAudio) {
             check(TunerSelectionPolicy.selectAudio(listOf(stream)) == null)
-            val rejected =
-                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                    .evaluate(semanticFacts(0x02, listOf(stream)))
+            val rejected = ServicePolicyEvaluator.evaluate(semanticFacts(0x02, listOf(stream)))
+            check(rejected.state == ServicePolicyState.UNSUPPORTED && "NO_AUDIO_ES" !in rejected.reasons)
             check(!rejected.registrationReady && "NO_SUPPORTED_AUDIO_CODEC" in rejected.reasons)
-            check(
-                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                    .evaluate(semanticFacts(0x01, listOf(video, stream)))
-                    .registrationReady,
-            )
+            check(ServicePolicyEvaluator.evaluate(semanticFacts(0x01, listOf(video, stream))).registrationReady)
         }
+        val missingAudio = ServicePolicyEvaluator.evaluate(semanticFacts(0x02, emptyList()))
+        check(missingAudio.state == ServicePolicyState.PENDING && "NO_AUDIO_ES" in missingAudio.reasons)
+        check("NO_SUPPORTED_AUDIO_CODEC" !in missingAudio.reasons)
         for (stream in listOf(
             video.copy(codecFacts = video.codecFacts.copy(resolved = false)),
             video.copy(
@@ -590,16 +591,10 @@ class TisR51FixedPlanAcceptanceTest {
             ),
         )) {
             check(TunerSelectionPolicy.selectVideo(listOf(stream)) == null)
-            val rejected =
-                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                    .evaluate(semanticFacts(elementaryStreams = listOf(stream)))
+            val rejected = ServicePolicyEvaluator.evaluate(semanticFacts(elementaryStreams = listOf(stream)))
             check(!rejected.registrationReady && "NO_SUPPORTED_VIDEO_CODEC" in rejected.reasons)
         }
-        check(
-            com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                .evaluate(semanticFacts(0x02, listOf(audio)))
-                .registrationReady,
-        )
+        check(ServicePolicyEvaluator.evaluate(semanticFacts(0x02, listOf(audio))).state == ServicePolicyState.READY)
         assertOneSegRegistrationAndProjection(video, audio)
         check(TunerSelectionPolicy.selectVideo(listOf(video)) == video) // descriptor不在時はSPS到着後にruntime検証
     }
@@ -1075,41 +1070,45 @@ class TisR51FixedPlanAcceptanceTest {
         check(selected?.streamType == 0x24)
     }
 
-    @Test fun validEitComponentWithoutPmtComponentTagIsPreserved() {
+    @Test fun validEitComponentsArePreservedWithOrWithoutMatchingPmtTags() {
         val videoComponent =
             AribComponentEntry(
                 esPid = null,
+                streamContent = 0x01,
                 componentTag = 7,
                 componentType = 0xb3,
                 language = "jpn",
+                text = "video descriptor text",
                 sourceDescriptor = "component_descriptor",
                 parseStatus = com.maleicacid.tvinput.aribsi.SiParseStatus.OK,
             )
         val audioComponent =
             AribComponentEntry(
                 esPid = null,
+                streamContent = 0x02,
                 componentTag = 8,
                 componentType = 0x03,
                 language = "jpn",
+                simulcastGroupTag = 7,
+                samplingRate = 7,
+                text = "audio descriptor text",
+                sampleRateHz = 48_000,
                 sourceDescriptor = "audio_component_descriptor",
                 parseStatus = com.maleicacid.tvinput.aribsi.SiParseStatus.OK,
             )
-        val merged =
-            AribComponentProjectionPolicy.mergeEventAndServiceComponents(
-                eventComponents =
-                    AribComponents(
-                        video = listOf(videoComponent),
-                        audio = listOf(audioComponent),
-                    ),
-                serviceComponents = AribComponents(),
-            )
+        val eventComponents = AribComponents(video = listOf(videoComponent), audio = listOf(audioComponent))
+        val merged = AribComponentProjectionPolicy.mergeEventAndServiceComponents(eventComponents, AribComponents())
+        check(merged == eventComponents)
 
-        check(merged.video == listOf(videoComponent)) {
-            "PMTにcomponent_tagが無くても有効なEIT component_descriptor事実を失ってはなりません"
-        }
-        check(merged.audio == listOf(audioComponent)) {
-            "PMTにcomponent_tagが無くても有効なEIT audio_component_descriptor事実を失ってはなりません"
-        }
+        val pmtVideo = AribComponentEntry(esPid = TsPid(0x101), streamType = 0x1b, componentTag = 7, codec = "H.264")
+        val pmtAudio = AribComponentEntry(esPid = TsPid(0x102), streamType = 0x0f, componentTag = 8, codec = "AAC")
+        val matched =
+            AribComponentProjectionPolicy.mergeEventAndServiceComponents(
+                eventComponents = eventComponents,
+                serviceComponents = AribComponents(video = listOf(pmtVideo), audio = listOf(pmtAudio)),
+            )
+        check(matched.video.single() == videoComponent.copy(esPid = TsPid(0x101), streamType = 0x1b, codec = "H.264"))
+        check(matched.audio.single() == audioComponent.copy(esPid = TsPid(0x102), streamType = 0x0f, codec = "AAC"))
 
         val program =
             EventModelMapper()

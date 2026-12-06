@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -41,20 +42,23 @@ class NativeAribCaptionFactParser(
         val disposition: Disposition,
         val management: Management?,
         val statementTime: StatementTime?,
+        val managementExpired: Boolean = false,
     )
 
     init {
         System.loadLibrary("maleicacid_arib_caption_jni")
     }
 
-    private var handle: Long = nativeCreateFactParser(superimpose)
+    @Volatile
+    internal var handle: Long = nativeCreateFactParser(superimpose)
+        private set
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
     fun ingest(pesPayload: ByteArray): FactBatch? {
         val current = handle.takeIf { it != 0L } ?: return null
         if (pesPayload.isEmpty()) return null
-        return nativeIngestFactParser(current, pesPayload)?.let(::decodePacket)
+        return nativeIngestFactParser(current, pesPayload, SystemClock.elapsedRealtime())?.let(::decodePacket)
     }
 
     fun reset() {
@@ -72,6 +76,7 @@ class NativeAribCaptionFactParser(
     private external fun nativeIngestFactParser(
         handle: Long,
         pesPayload: ByteArray,
+        elapsedMillis: Long,
     ): ByteArray?
 
     private external fun nativeResetFactParser(handle: Long)
@@ -82,6 +87,7 @@ class NativeAribCaptionFactParser(
         private const val PACKET_VERSION = 2
         private const val FLAG_MANAGEMENT = 1
         private const val FLAG_STATEMENT_TIME = 2
+        private const val FLAG_MANAGEMENT_EXPIRED = 4
         private const val LANGUAGE_BYTES = 10
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -91,21 +97,14 @@ class NativeAribCaptionFactParser(
             if (packet.size < 3) return null
             val buffer = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
             if ((buffer.get().toInt() and 0xff) != PACKET_VERSION) return null
-            val disposition =
-                when (buffer.get().toInt() and 0xff) {
-                    0 -> Disposition.NONE
-                    1 -> Disposition.FRAGMENT_PENDING
-                    2 -> Disposition.MANAGEMENT
-                    3 -> Disposition.STATEMENT_TIMED
-                    4 -> Disposition.STATEMENT_INVALID
-                    5 -> Disposition.INVALID
-                    else -> return null
-                }
             val flags = buffer.get().toInt() and 0xff
-            val management = if ((flags and FLAG_MANAGEMENT) != 0) decodeManagement(buffer) else null
-            val statement = if ((flags and FLAG_STATEMENT_TIME) != 0) decodeStatementTime(buffer) else null
+            val disposition = Disposition.entries.getOrNull(buffer.get().toInt() and 0xff) ?: return null
+            val statement =
+                if ((flags and FLAG_STATEMENT_TIME) != 0) decodeStatementTime(buffer) ?: return null else null
+            val management =
+                if ((flags and FLAG_MANAGEMENT) != 0) decodeManagement(buffer) ?: return null else null
             if (buffer.hasRemaining()) return null
-            return FactBatch(disposition, management, statement)
+            return FactBatch(disposition, management, statement, (flags and FLAG_MANAGEMENT_EXPIRED) != 0)
         }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -123,12 +122,12 @@ class NativeAribCaptionFactParser(
                         val dmf = buffer.get().toInt() and 0xff
                         val automatic = (buffer.get().toInt() and 0xff) != 0
                         val displayRaw = buffer.get().toInt() and 0xff
-                        val languageBytes = ByteArray(3)
-                        buffer.get(languageBytes)
-                        val iso639 = languageBytes.toString(Charsets.US_ASCII)
                         val format = buffer.get().toInt() and 0xff
                         val tcs = buffer.get().toInt() and 0xff
                         val rollup = buffer.get().toInt() and 0xff
+                        val languageBytes = ByteArray(3)
+                        buffer.get(languageBytes)
+                        val iso639 = languageBytes.toString(Charsets.US_ASCII)
                         add(
                             Language(
                                 languageTag = tag,
@@ -149,9 +148,9 @@ class NativeAribCaptionFactParser(
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         @Suppress("MagicNumber")
         private fun decodeStatementTime(buffer: ByteBuffer): StatementTime? {
-            if (buffer.remaining() < 9) return null
+            if (buffer.remaining() < 5) return null
             val tmd = buffer.get().toInt() and 0xff
-            val millis = buffer.long
+            val millis = Integer.toUnsignedLong(buffer.int)
             return StatementTime(tmd, millis)
         }
     }

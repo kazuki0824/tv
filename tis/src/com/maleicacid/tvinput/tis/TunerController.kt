@@ -116,6 +116,7 @@ class TunerController(
         val captionLanguageId: Int? = null,
         val automaticPresentationOnReception: Boolean? = null,
         val audioPresentation: PlaybackPipeline.DualMonoPresentation? = null,
+        internal val captionFactParser: NativeAribCaptionFactParser? = null,
     )
 
     private data class SectionFilterArtifact(
@@ -1912,6 +1913,7 @@ class TunerController(
                             stream.dataComponentId,
                             TunerSelectionPolicy.captionKind(stream),
                             languageId,
+                            captionFactParser = captionFactParsers[stream.elementaryPid],
                         ),
                     )
                 }
@@ -1939,6 +1941,7 @@ class TunerController(
                 "superimpose",
                 language.languageTag + 1,
                 language.automaticPresentationOnReception,
+                captionFactParser = captionFactParsers[stream.elementaryPid],
             )
         }
 
@@ -2009,7 +2012,10 @@ class TunerController(
     }
 
     @Suppress("MagicNumber", "MaxLineLength")
-    fun setOnSubtitlePesCallback(callback: (Long, String, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit) {
+    fun setOnSubtitlePesCallback(
+        onManagementExpired: (Long, String) -> Unit,
+        callback: (Long, String, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
+    ) {
         playbackPipeline.setOnSubtitlePesCallback { generation, trackId, pesData, timestamp ->
             val pid =
                 trackId
@@ -2024,6 +2030,11 @@ class TunerController(
             val isSuperimpose = trackId.startsWith("superimpose:")
             val factParser = captionFactParsers.computeIfAbsent(pid) { NativeAribCaptionFactParser(isSuperimpose) }
             val facts = factParser.ingest(pesData)
+            if (facts?.managementExpired == true) {
+                captionLanguagesByPid.remove(pid)
+                // 管理失効は同じ入力順で既存の字幕continuity初期化へ配送する。
+                onManagementExpired(generation, trackId)
+            }
             facts?.management?.let { management -> captionLanguagesByPid[pid] = management.languages }
 
             if (isSuperimpose && captionStreamsByPid[pid]?.captionTiming == 0x02) {

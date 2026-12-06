@@ -20,6 +20,7 @@ import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiParseStatus
+import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
@@ -159,35 +160,8 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
-        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    if (trackId.startsWith("superimpose:")) {
-                        superimposeController.flushForSubtitleContinuityLoss()
-                    } else {
-                        captionController.flushForSubtitleContinuityLoss()
-                    }
-                }
-            }
-        }
-        tunerController.setOnSubtitlePesCallback { generation, trackId, pesData, timestamp, broadcastStatementTime ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
-                    // 新たに検出したlanguage_tagを選択できるよう、TIFのtrack一覧を再構築する。
-                    latestService?.let(::updateTracks)
-                    if (trackId.startsWith("superimpose:")) {
-                        if (broadcastStatementTime != null) {
-                            superimposeController.onBroadcastTimedPesData(trackId, pesData, broadcastStatementTime)
-                        } else {
-                            superimposeController.onPesData(trackId, pesData, timestamp)
-                        }
-                    } else {
-                        captionController.onPesData(trackId, pesData, timestamp)
-                    }
-                }
-            }
-        }
+        tunerController.setOnSubtitleContinuityLostCallback(::onSubtitleContinuityLost)
+        tunerController.setOnSubtitlePesCallback(::onSubtitleContinuityLost, ::onSubtitlePes)
         tunerController.setOnBroadcastClockUpdatedCallback {
             superimposeController.onBroadcastClockChanged()
         }
@@ -204,6 +178,46 @@ class MaleicacidLiveSession(
         runCatching { setOverlayViewEnabled(true) }
         ChannelScanManager.registerLiveSession(this)
         registerParentalControlReceiver()
+    }
+
+    private fun onSubtitleContinuityLost(
+        generation: Long,
+        trackId: String,
+    ) {
+        enqueueSessionAction {
+            if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+                if (trackId.startsWith("superimpose:")) {
+                    superimposeController.flushForSubtitleContinuityLoss()
+                } else {
+                    captionController.flushForSubtitleContinuityLoss()
+                }
+            }
+        }
+    }
+
+    private fun onSubtitlePes(
+        generation: Long,
+        trackId: String,
+        pesData: ByteArray,
+        timestamp: CaptionTimestamp,
+        broadcastStatementTime: AribBroadcastClock.StatementTime?,
+    ) {
+        enqueueSessionAction {
+            if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+                // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
+                // 新たに検出したlanguage_tagを選択できるよう、TIFのtrack一覧を再構築する。
+                latestService?.let(::updateTracks)
+                if (trackId.startsWith("superimpose:")) {
+                    if (broadcastStatementTime != null) {
+                        superimposeController.onBroadcastTimedPesData(trackId, pesData, broadcastStatementTime)
+                    } else {
+                        superimposeController.onPesData(trackId, pesData, timestamp)
+                    }
+                } else {
+                    captionController.onPesData(trackId, pesData, timestamp)
+                }
+            }
+        }
     }
 
     @Suppress("MaxLineLength")

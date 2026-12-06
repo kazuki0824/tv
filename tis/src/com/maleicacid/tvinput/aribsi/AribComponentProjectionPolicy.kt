@@ -34,7 +34,7 @@ object AribComponentProjectionPolicy {
                         )
                 }
 
-                stream.isCaption || stream.isSuperimpose || stream.dataComponentId == 0x0012 -> {
+                stream.isCaption || stream.isSuperimpose -> {
                     subtitle +=
                         AribComponentEntry(
                             esPid = stream.elementaryPid,
@@ -151,11 +151,15 @@ object AribComponentProjectionPolicy {
         serviceEntry: AribComponentEntry,
     ): AribComponentEntry =
         serviceEntry.copy(
+            streamContent = eventEntry.streamContent ?: serviceEntry.streamContent,
             componentType = eventEntry.componentType ?: serviceEntry.componentType,
             language = eventEntry.language ?: serviceEntry.language,
             secondLanguage = eventEntry.secondLanguage ?: serviceEntry.secondLanguage,
             channelConfiguration = eventEntry.channelConfiguration ?: serviceEntry.channelConfiguration,
+            simulcastGroupTag = eventEntry.simulcastGroupTag ?: serviceEntry.simulcastGroupTag,
+            samplingRate = eventEntry.samplingRate ?: serviceEntry.samplingRate,
             samplingInfo = eventEntry.samplingInfo ?: serviceEntry.samplingInfo,
+            text = eventEntry.text ?: serviceEntry.text,
             channelCount = eventEntry.channelCount ?: serviceEntry.channelCount,
             sampleRateHz = eventEntry.sampleRateHz ?: serviceEntry.sampleRateHz,
             audioDescription = eventEntry.audioDescription ?: serviceEntry.audioDescription,

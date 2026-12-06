@@ -10,10 +10,12 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const ARIBCC_CAPTIONTYPE_CAPTION: c_int = 0x80;
 const ARIBCC_CAPTIONTYPE_SUPERIMPOSE: c_int = 0x81;
 const ARIBCC_ENCODING_SCHEME_ARIB_STD_B24_JIS: c_int = 1;
+const ARIBCC_DECODE_STATUS_NO_CAPTION: c_int = 1;
 const ARIBCC_DECODE_STATUS_GOT_CAPTION: c_int = 2;
 const ARIBCC_RENDER_STATUS_ERROR: c_int = 0;
 const ARIBCC_RENDER_STATUS_NO_IMAGE: c_int = 1;
@@ -337,6 +339,27 @@ impl CaptionEngine {
         copied
     }
 
+    fn prime_management(&mut self, pes: &[u8]) -> bool {
+        let mut caption = AribccCaption::default();
+        // SAFETY: 初期化済みデコーダーを排他的に所有し、管理PESの借用と出力領域を呼出し中保持する。
+        let status = unsafe {
+            let status = aribcc_decoder_decode(
+                self.decoder,
+                pes.as_ptr(),
+                pes.len(),
+                ARIBCC_PTS_NOPTS,
+                &mut caption,
+            );
+            aribcc_caption_cleanup(&mut caption);
+            status
+        };
+        // 初期投入の出力資源は解放済み。部分的に更新されたデコーダーは呼出し側で破棄する。
+        matches!(
+            status,
+            ARIBCC_DECODE_STATUS_NO_CAPTION | ARIBCC_DECODE_STATUS_GOT_CAPTION
+        )
+    }
+
     fn decode_and_render(&mut self, pes: &[u8], pts_millis: jlong) -> Option<RenderedCaptionFrame> {
         if pes.is_empty()
             || (pts_millis < 0 && !(self.superimpose && pts_millis == ARIBCC_PTS_NOPTS))
@@ -654,6 +677,7 @@ fn encode_fact_batch(batch: CaptionFactBatch) -> Option<Vec<u8>> {
     if batch.disposition == facts::CaptionFactDisposition::None
         && batch.management.is_none()
         && batch.statement_time.is_none()
+        && !batch.management_expired
     {
         return None;
     }
@@ -663,6 +687,9 @@ fn encode_fact_batch(batch: CaptionFactBatch) -> Option<Vec<u8>> {
     }
     if batch.statement_time.is_some() {
         flags |= 0x02;
+    }
+    if batch.management_expired {
+        flags |= 0x04;
     }
     let mut packet = vec![2u8, flags, batch.disposition as u8];
     if let Some(statement) = batch.statement_time {
@@ -751,7 +778,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
     _this: JObject<'_>,
     handle: jlong,
     pes_payload: JByteArray<'_>,
+    elapsed_millis: jlong,
 ) -> jbyteArray {
+    let Ok(elapsed_millis) = u64::try_from(elapsed_millis) else {
+        return ptr::null_mut();
+    };
     let Ok(bytes) = env.convert_byte_array(pes_payload) else {
         return ptr::null_mut();
     };
@@ -759,7 +790,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
         return ptr::null_mut();
     };
     let batch = match parser.lock() {
-        Ok(mut guard) => guard.ingest(&bytes),
+        Ok(mut guard) => guard.ingest(Duration::from_millis(elapsed_millis), &bytes),
         Err(_) => {
             record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
             return ptr::null_mut();
@@ -865,13 +896,40 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
     data_component_id: jint,
     superimpose: jboolean,
     language_id: jint,
+    parser_handle: jlong,
+    elapsed_millis: jlong,
 ) -> jlong {
+    let Ok(elapsed_millis) = u64::try_from(elapsed_millis) else {
+        return 0;
+    };
     if !caption_module_is_healthy() {
         return 0;
     }
-    let Some(engine) = CaptionEngine::new(data_component_id, superimpose != 0, language_id) else {
+    let create_engine = || CaptionEngine::new(data_component_id, superimpose != 0, language_id);
+    let Some(mut engine) = create_engine() else {
         return 0;
     };
+    if parser_handle != 0 {
+        let Some(parser) = fact_parser(parser_handle) else {
+            return 0;
+        };
+        let pes = match parser.lock() {
+            Ok(guard) => guard
+                .management_pes(Duration::from_millis(elapsed_millis))
+                .map(<[u8]>::to_vec),
+            Err(_) => {
+                record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
+                return 0;
+            }
+        };
+        if pes.is_some_and(|pes| !engine.prime_management(&pes)) {
+            drop(engine);
+            let Some(clean_engine) = create_engine() else {
+                return 0;
+            };
+            engine = clean_engine;
+        }
+    }
     let mut guard = match registry().lock() {
         Ok(guard) => guard,
         Err(error) => {
