@@ -15,6 +15,7 @@ use std::time::Instant;
 const ARIBCC_CAPTIONTYPE_CAPTION: c_int = 0x80;
 const ARIBCC_CAPTIONTYPE_SUPERIMPOSE: c_int = 0x81;
 const ARIBCC_ENCODING_SCHEME_ARIB_STD_B24_JIS: c_int = 1;
+const ARIBCC_DECODE_STATUS_NO_CAPTION: c_int = 1;
 const ARIBCC_DECODE_STATUS_GOT_CAPTION: c_int = 2;
 const ARIBCC_RENDER_STATUS_ERROR: c_int = 0;
 const ARIBCC_RENDER_STATUS_NO_IMAGE: c_int = 1;
@@ -338,12 +339,11 @@ impl CaptionEngine {
         copied
     }
 
-    fn prime_management(&mut self, pes: &[u8]) {
+    fn prime_management(&mut self, pes: &[u8]) -> bool {
         let mut caption = AribccCaption::default();
-        // SAFETY: 初期化済みdecoderを排他的に所有し、有効な管理PESだけを渡す。
-        // 管理データの表示結果は使用せず、C APIの出力を必ず解放する。
-        unsafe {
-            aribcc_decoder_decode(
+        // SAFETY: 初期化済みデコーダーを排他的に所有し、管理PESの借用と出力領域を呼出し中保持する。
+        let status = unsafe {
+            let status = aribcc_decoder_decode(
                 self.decoder,
                 pes.as_ptr(),
                 pes.len(),
@@ -351,7 +351,13 @@ impl CaptionEngine {
                 &mut caption,
             );
             aribcc_caption_cleanup(&mut caption);
-        }
+            status
+        };
+        // 初期投入の出力資源は解放済み。部分的に更新されたデコーダーは呼出し側で破棄する。
+        matches!(
+            status,
+            ARIBCC_DECODE_STATUS_NO_CAPTION | ARIBCC_DECODE_STATUS_GOT_CAPTION
+        )
     }
 
     fn decode_and_render(&mut self, pes: &[u8], pts_millis: jlong) -> Option<RenderedCaptionFrame> {
@@ -887,8 +893,8 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
     if !caption_module_is_healthy() {
         return 0;
     }
-    let Some(mut engine) = CaptionEngine::new(data_component_id, superimpose != 0, language_id)
-    else {
+    let create_engine = || CaptionEngine::new(data_component_id, superimpose != 0, language_id);
+    let Some(mut engine) = create_engine() else {
         return 0;
     };
     if parser_handle != 0 {
@@ -902,8 +908,12 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
                 return 0;
             }
         };
-        if let Some(pes) = pes {
-            engine.prime_management(&pes);
+        if pes.is_some_and(|pes| !engine.prime_management(&pes)) {
+            drop(engine);
+            let Some(clean_engine) = create_engine() else {
+                return 0;
+            };
+            engine = clean_engine;
         }
     }
     let mut guard = match registry().lock() {
