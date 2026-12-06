@@ -72,6 +72,8 @@ class RealTsCaptionFactTest {
             renderer.decodePes(statement, timestamp)
         }
 
+        val expired = checkNotNull(NativeAribCaptionFactParser.decodePacket(byteArrayOf(2, 4, 0)))
+        check(expired.managementExpired && expired.management == null)
         val reference = render(null, true)
         check(reference is NativeAribCaptionRenderer.DecodeResult.Rendered && reference.frame.images.isNotEmpty())
         check(reference != render(null, false))
