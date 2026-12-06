@@ -2210,7 +2210,7 @@ class PlaybackFilterAdmissionTest {
                     if (discardCode == reclaimed) {
                         PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
                     } else {
-                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
+                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
                     }
                 assertEquals(expected, failure.reason)
                 assertEquals(7L, failure.generation)
