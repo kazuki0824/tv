@@ -411,7 +411,7 @@ class TvProviderWriter private constructor(
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 候補の処理と入れ子の資源寿命を同じ手順内で確認できる構造を保つ。
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "NestedBlockDepth")
-    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult {
+    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult = synchronized(programWriteLock) {
         var inserted = 0
         var updated = 0
         var deleted = 0
@@ -667,7 +667,7 @@ class TvProviderWriter private constructor(
             }
         }
         Log.i(LogTags.TIS, "program登録結果 inputId=$inputId inserted=$inserted updated=$updated deleted=$deleted failures=${failures.size}")
-        return UpsertResult(
+        UpsertResult(
             inserted,
             updated,
             failures,
@@ -921,6 +921,8 @@ class TvProviderWriter private constructor(
     // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
     @Suppress("TooManyFunctions")
     companion object {
+        // 同一プロセスの複数Writerで既存行照会からupsert・削除までを直列化する。
+        private val programWriteLock = Any()
         private const val EIT_PF_ACTUAL = 0x4e
         private const val PROGRAM_PROVIDER_BATCH_SIZE = 64
         private const val SLOW_PROVIDER_OPERATION_MS = 5_000L
