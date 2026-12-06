@@ -456,9 +456,13 @@ mod tests {
             // Outer loop length exceeds the actual data.
             &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1],
             // Outer loop length matches, but the data unit separator is invalid.
-            &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0, 0x20, 0, 0, 0],
+            &[
+                0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0, 0x20, 0, 0, 0,
+            ],
             // Valid separator, but the data unit body is truncated.
-            &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0x1f, 0x20, 0, 0, 1],
+            &[
+                0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0x1f, 0x20, 0, 0, 1,
+            ],
         ];
         for body in invalid_bodies {
             let invalid = parser.ingest(
