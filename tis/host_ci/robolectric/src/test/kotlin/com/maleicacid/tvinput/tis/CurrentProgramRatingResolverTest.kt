@@ -127,7 +127,19 @@ class CurrentProgramRatingResolverTest {
             resolver.resolveDetailed(
                 channelUri = channel,
                 serviceKey = key,
-                latestEvents = emptyList(),
+                latestEvents =
+                    listOf(
+                        AribEvent(
+                            serviceKey = key,
+                            stableIdentity = null,
+                            eventId = 21,
+                            startTimeMillis = 900L,
+                            durationMillis = 200L,
+                            title = "",
+                            description = "",
+                            source = AribProgramSource(tableId = 0x58),
+                        ),
+                    ),
                 ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
                 nowMillis = 1_000L,
             )
