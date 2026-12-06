@@ -23,7 +23,7 @@ class RecordingPipeline(
     init {
         tunerController.setSectionIngestController(sectionIngestController)
         tunerController.setCasController(casController)
-        tunerController.setOnSectionIngestedCallback { refreshDynamicSiAndCasFilters() }
+        tunerController.setOnSectionIngestedCallback { _, _ -> refreshDynamicSiAndCasFilters() }
     }
 
     fun tune(channelUri: Uri) {
