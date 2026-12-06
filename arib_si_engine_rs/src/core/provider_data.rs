@@ -874,7 +874,7 @@ fn program_data_from_request(
             }]
         }
     };
-    // 他TSのEITは、対象サービスのPMTを受信する前に届くことがある。
+    // p/f otherと自他TSのscheduleは、対象サービスのPMTより先に届くことがある。
     let cas_facts = match request.cas_facts_canonical_json.as_deref() {
         Some(raw) => serde_json::from_str(raw).ok()?,
         None if (0x4f..=0x6f).contains(&request.source.table_id) => {
@@ -2087,13 +2087,42 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn current_requests_and_stored_programs_require_cas_evidence() {
+    fn actual_pf_channel_and_stored_programs_require_cas_evidence() {
         let mut program = minimal_program_request_value();
         program
             .as_object_mut()
             .unwrap()
             .remove("casFactsCanonicalJson");
         assert!(!build_program_provider_data(&program.to_string(), None).success);
+        program["casFactsCanonicalJson"] = serde_json::Value::Null;
+        assert!(!build_program_provider_data(&program.to_string(), None).success);
+
+        // p/f otherとscheduleの入力でのみ、PMT未受信を明示した保存値を作る。
+        let unresolved = serde_json::json!({
+            "pmtPid":null, "parseStatus":"PMT_UNRESOLVED", "sdtFreeCaMode":null, "descriptors":[]
+        });
+        for table_id in [0x4f, 0x50, 0x5f, 0x60, 0x6f] {
+            program["source"]["tableId"] = serde_json::json!(table_id);
+            program["cas"]["requiresCas"] = serde_json::json!(false);
+            program
+                .as_object_mut()
+                .unwrap()
+                .remove("casFactsCanonicalJson");
+            for evidence in [None, Some(serde_json::Value::Null)] {
+                if let Some(value) = evidence {
+                    program["casFactsCanonicalJson"] = value;
+                }
+                let result = build_program_provider_data(&program.to_string(), None);
+                assert!(result.success, "table {table_id:#x}: {}", result.json);
+                let stored: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+                assert_eq!(stored["casFacts"], unresolved);
+            }
+            program["cas"]["requiresCas"] = serde_json::json!(true);
+            assert!(!build_program_provider_data(&program.to_string(), None).success);
+            program["cas"]["requiresCas"] = serde_json::json!(false);
+            program["casFactsCanonicalJson"] = serde_json::json!("{");
+            assert!(!build_program_provider_data(&program.to_string(), None).success);
+        }
         let mut channel: serde_json::Value =
             serde_json::from_str(&minimal_channel_request("", 16400)).unwrap();
         channel
