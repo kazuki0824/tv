@@ -114,12 +114,13 @@ internal object DailyEpgSchedule {
             val result = TvProviderWriter(activity.applicationContext, inputId).existingChannelsResult()
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                result.onSuccess { channels ->
-                    showSelection(activity, channels, button)
-                }.onFailure {
-                    button.isEnabled = true
-                    Toast.makeText(activity, R.string.daily_epg_channels_unavailable, Toast.LENGTH_SHORT).show()
-                }
+                result
+                    .onSuccess { channels ->
+                        showSelection(activity, channels, button)
+                    }.onFailure {
+                        button.isEnabled = true
+                        Toast.makeText(activity, R.string.daily_epg_channels_unavailable, Toast.LENGTH_SHORT).show()
+                    }
             }
         }.start()
     }
