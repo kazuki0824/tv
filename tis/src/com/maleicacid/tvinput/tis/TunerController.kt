@@ -1135,14 +1135,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean,
     ) {
-        listOf(
-            WellKnownSectionPid.PAT,
-            WellKnownSectionPid.CAT,
-            WellKnownSectionPid.NIT,
-            WellKnownSectionPid.SDT_BAT,
-            WellKnownSectionPid.EIT,
-            WellKnownSectionPid.TDT,
-        ).forEach { pid ->
+        initialPids(frontendLeaseType).forEach { pid ->
             val handle =
                 SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
                     createSectionFilter(pid, generation, eitPfActualOnly)
@@ -1614,22 +1607,12 @@ class TunerController(
         SectionFilterPolicy.replaceDynamicPids(
             current,
             next,
-            close = { pid -> if (pid !in initialPids()) closeSectionFilter(pid) },
+            close = { pid -> if (pid !in initialPids(frontendLeaseType)) closeSectionFilter(pid) },
             open = { pid -> opener(pid).isOpen },
             isOpen = { pid -> sectionFilterHandles[pid]?.isOpen == true },
             failedWhileRequested = failedWhileRequested,
         )
     }
-
-    private fun initialPids(): Set<TsPid> =
-        setOf(
-            WellKnownSectionPid.PAT,
-            WellKnownSectionPid.CAT,
-            WellKnownSectionPid.NIT,
-            WellKnownSectionPid.SDT_BAT,
-            WellKnownSectionPid.EIT,
-            WellKnownSectionPid.TDT,
-        )
 
     @Suppress("unused")
     internal fun onSection(
@@ -1657,7 +1640,7 @@ class TunerController(
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
             pid,
-            initialPids() + dynamicPmtPids,
+            initialPids(frontendLeaseType) + dynamicPmtPids,
             dynamicEcmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
@@ -2317,6 +2300,20 @@ class TunerController(
     }
 
     companion object {
+        private val commonSectionPids =
+            setOf(
+                WellKnownSectionPid.PAT,
+                WellKnownSectionPid.CAT,
+                WellKnownSectionPid.NIT,
+                WellKnownSectionPid.SDT_BAT,
+                WellKnownSectionPid.EIT,
+                WellKnownSectionPid.TDT,
+            )
+        private val terrestrialSectionPids = commonSectionPids + WellKnownSectionPid.L_EIT
+
+        internal fun initialPids(frontendType: Int?): Set<TsPid> =
+            if (frontendType == FrontendSettings.TYPE_ISDBT) terrestrialSectionPids else commonSectionPids
+
         /** 既存controller executorで失効を先に確定し、解放失敗なら呼出元の新tuneへ進まない。 */
         internal fun completeRetuneReset(
             invalidate: () -> Unit,
@@ -2375,12 +2372,11 @@ class TunerController(
             pid: TsPid,
             eitPfActualOnly: Boolean = false,
         ): List<SectionSettingsWithSectionBits> {
-            // 現在TSのp/f actualだけが初期登録に必要。other/scheduleはEPG同期と保守で収集する。
-            // 第2 Filterや別queueを増やさず、既存Section Filterのtable_id maskのみを指定する。
+            // 初期登録と地上波の部分受信PIDではp/f actualだけを収集する。
             val tableIds: List<Int?> =
                 when {
                     pid == WellKnownSectionPid.TDT -> listOf(0x70, 0x73)
-                    pid == WellKnownSectionPid.EIT && eitPfActualOnly -> listOf(0x4e)
+                    pid == WellKnownSectionPid.L_EIT || (pid == WellKnownSectionPid.EIT && eitPfActualOnly) -> listOf(0x4e)
                     else -> listOf(null)
                 }
             return tableIds.map { tableId ->

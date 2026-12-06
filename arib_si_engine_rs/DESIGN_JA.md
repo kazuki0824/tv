@@ -62,7 +62,7 @@ XCS の実装方針は、実装上の先例として `xtne6f/EDCB` の `work-plu
 
 ### 複数table instanceの完成・更新・寿命
 
-`repeat=true`で継続配送されたsectionについて、一般SIはPID/table ID/extension/SDTのONID、EITはtable ID/ONID/TSID/SIDを表のscopeとする。current_next_indicator=0は現在の収集・公開・削除根拠へ入れない。共通`SectionTracker`が現在版・last_section_number・受信番号・同一sectionのbyte一致を保持する。初回の有効版を採用し、同じ版の同じbyte列は再処理しない。同一版の同一番号で内容またはlast_section_numberが矛盾した場合、その版の完成を取り消す。
+`repeat=true`で継続配送されたsectionについて、一般SIはPID/table ID/extension/SDTのONID、EITはPID/table ID/ONID/TSID/SIDを表のscopeとする。current_next_indicator=0は現在の収集・公開・削除根拠へ入れない。共通`SectionTracker`が現在版・last_section_number・受信番号・同一sectionのbyte一致を保持する。初回の有効版を採用し、同じ版の同じbyte列は再処理しない。同一版の同一番号で内容またはlast_section_numberが矛盾した場合、その版の完成を取り消す。
 
 版交替は受信側の保守的規則として `(new + 32 - old) % 32` が1..15の場合だけ許可し、31→0を前進として扱う。16..31の差は継続受信中には逆行または判別不能として保留する。当該表の採用済み入力が60秒途切れた後は、その表に到着する版を再取得の基点とし、他の表を失効させず再同期する。受信断中に版番号が一周して同じ値へ戻り、同一section番号の内容が変化した場合も対象表の旧section証拠を退役し、同版矛盾と誤分類しない。同版の同じbyte列の反復や未受信sectionの追加だけでは、受信間隔にかかわらず既存section証拠を消さない。各入力内の版受理・派生fact失効・section証拠置換は同一の受信時刻で判定し、処理中の期限到達で相互に食い違わせない。60秒は版番号の曖昧さから回復する製品上の受信断判定であり、周期的なSI全消去期限ではない。これはARIBが15版以下の欠落しか許さないという適合主張ではない。一般SIは採用新版のscopeだけを無効化・再構成する。EITは前回完成したp/f actualの事実を旧更新区間の計算用に保持し、新版の未完成sectionと混ぜて現在の公開事実にしない。
 
@@ -70,7 +70,10 @@ EITの通常bulk `eitInstances[]` はtable ID・ONID/TSID/SID・version・curren
 
 bulkの`collectionGeneration`は現在p/f actual表の受信断による退役時に更新する。Kotlinはこの値とprofileの変化で旧公開区間の根拠を破棄する。対象EITが失効し再取得までsnapshotされなかった場合も、同じ版番号の旧公開区間を再利用しないためである。この更新は一般SI・時計の消去を伴わず、他のEIT表もRust側で保持する。Kotlinの旧削除区間は保守的に全service分を破棄し、現在の完成表だけから再構成する。選局・明示的resetではparserとKotlinの投影状態を作り直す。Rust側に排出型の更新window queueを置かず、JNIのbulk snapshot入口は現在の放送事実だけを、Rustが直接構築した同一buildの型付き`NativeSiSnapshot`として返す。snapshotのrevision negotiationや旧DTO変換をこの入口の責務にしない。
 
-TIS向けJNI parserは選局・明示的reset・closeまで一般SIと放送時計を保持する。経過60秒、反復受信の回数、累積入力byte数だけで全消去しない。EITは受信表識別子（table_id / ONID / TSID / service_id / current_next）ごとに最終採用入力を管理する。現在p/f actual（table_id=0x4e、current_next=1）だけは60秒入力が途切れた表を退役する。schedule、other TS、nextにはこの期限を適用せず、版交替または明示resetまで保持する。公開英訳ARIB TR-B14 3.8-E1 Fascicle 2 §31.1.2（印刷頁4-279〜280、[公式PDF](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v3_8-2p3-E1.pdf)）にもH-EIT scheduleの基本繰返し群360秒、p/fの3秒という送出例があるため、全EITの60秒不在を受信断と判断しない。この旧版の例を現行規格全体への適合証明とはせず、60秒は現在p/fに限定した製品の保守的失効方針とする。正常な同版反復でも当該表の受信時刻を更新し、常時受信している表の寿命を周期的に切らない。一般SIは既存の版交替・矛盾検出による対象scopeの失効を維持する。
+TIS向けJNI parserは選局・明示的reset・closeまで一般SIと放送時計を保持する。経過60秒、反復受信の回数、累積入力byte数だけで全消去しない。EITは受信表識別子（PID / table_id / ONID / TSID / service_id / current_next）ごとに最終採用入力を管理する。現在p/f actual（table_id=0x4e、current_next=1）だけは60秒入力が途切れた表を退役する。schedule、other TS、nextにはこの期限を適用せず、版交替または明示resetまで保持する。公開英訳ARIB TR-B14 3.8-E1 Fascicle 2 §31.1.2（印刷頁4-279〜280、[公式PDF](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v3_8-2p3-E1.pdf)）にもH-EIT scheduleの基本繰返し群360秒、p/fの3秒という送出例があるため、全EITの60秒不在を受信断と判断しない。この旧版の例を現行規格全体への適合証明とはせず、60秒は現在p/fに限定した製品の保守的失効方針とする。正常な同版反復でも当該表の受信時刻を更新し、常時受信している表の寿命を周期的に切らない。一般SIは既存の版交替・矛盾検出による対象scopeの失効を維持する。
+
+地上波のL-EIT（PID 0x0027）からはp/f actualを取り込む。同じサービスのp/fがH-EIT（PID 0x0012）にもあるときは、版・section・失効時刻をPIDごとに保持する。スナップショットの番組と完成判定には同じ送出元を使用し、全sectionが安全に揃う表、矛盾のない表、安全なpresentを持つ表の順に優先する。同条件ならH-EITを使う。番組と記述子診断には選んだ実際の受信PIDを記録する。
+
 
 JNI parserは、一般SIとEITのそれぞれについて既存trackerが保持するsection証拠byte列を4MiB、section保持枠を8192までとする。未完成・不整合でpayloadが空のtrackerも最低1枠を消費し、空entryだけの増殖で上限を迂回させない。同版反復、不正入力、未知PIDは保持量に加算しない。版置換は旧版を差し引いた置換後の保持量で判定する。上限は入力rateや放送規格上の制限ではなく、異なる識別子を持つ入力によるメモリ増加を有限化する製品防御値であり、実heap使用量そのもの、または対象放送の全表を必ず収容できる実測保証とは表現しない。一般SIとEITは別々に判定し、EIT量だけでPAT/PMT等の更新を拒否しない。保持上限を超えて実保持量を増やす新規入力だけを`COLLECTION_LIMIT_EXCEEDED`で拒否し、無関係な既存の完成・未完成の表と時計を保持する。同版同番号の矛盾や不整合の検出は追加payload保持を要しないため容量拒否で遮断せず、対象表の旧完成根拠を失効させる。保持量予測・版受理・証拠置換は同じ入力時刻で判定する。JNIの容量判定はまず対象表の旧・新保持量を比較し、byte数・枠数のいずれも増えない入力では総量を再走査しない。増加時だけ既存trackerから総量を算出し、別の保持量台帳は作らない。EitInstancesは現在p/f actualの最も早い失効候補時刻を同じowner内に保持し、未到達時の全表走査を省く。この値は早期判定の補助だけとし、期限到達時は各trackerの最終受信時刻で退役を決め、残る表から次の候補時刻を再算出する。次の反復・版置換・EIT退役後の新規入力は通常通り判定し、collection全体を入力拒否状態に固定しない。section証拠を重複保持するEIT trackerを一般SI collectorには作らず、EITの完成判定・寿命・保持量はEitInstancesを唯一の所有者とする。
 

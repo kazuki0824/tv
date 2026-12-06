@@ -1,4 +1,4 @@
-use crate::eit::{parse_eit_section_facts, EitEvent};
+use crate::eit::{parse_eit_section_facts, EitEvent, H_EIT_PID, L_EIT_PID};
 use crate::sections::{
     parse_section_header, section_crc_valid_with_header, SectionTracker, TABLE_REACQUISITION_AGE,
 };
@@ -37,7 +37,7 @@ pub struct EitInstanceState {
 /// 放送表の現版と次版を分けて保持する。公開可否や削除区間は所有しない。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EitInstances {
-    instances: BTreeMap<TableKey, Instance>,
+    instances: BTreeMap<(TableKey, u16), Instance>,
     // 現在p/f actualの最も早い失効候補。表の所有・失効判定は既存trackerだけを正とする。
     next_expiry: Option<Instant>,
 }
@@ -49,7 +49,7 @@ impl EitInstances {
             return false;
         }
         let previous = self.instances.len();
-        self.instances.retain(|key, instance| {
+        self.instances.retain(|(key, _), instance| {
             key.0 != 0x4e
                 || !key.4
                 || instance.tracker.last_observed_at.is_some_and(|last| {
@@ -59,7 +59,7 @@ impl EitInstances {
         self.next_expiry = self
             .instances
             .iter()
-            .filter(|(key, _)| key.0 == 0x4e && key.4)
+            .filter(|((key, _), _)| key.0 == 0x4e && key.4)
             .filter_map(|(_, instance)| {
                 instance
                     .tracker
@@ -70,8 +70,14 @@ impl EitInstances {
         self.instances.len() != previous
     }
 
-    pub fn admits_section_at(&self, section: &[u8], now: Instant, limits: (usize, usize)) -> bool {
-        let (old, new) = self.section_storage_change_at(section, now);
+    pub fn admits_section_at(
+        &self,
+        pid: u16,
+        section: &[u8],
+        now: Instant,
+        limits: (usize, usize),
+    ) -> bool {
+        let (old, new) = self.section_storage_change_at(pid, section, now);
         // 同版反復・矛盾検出など保持を増やさない入力で全表を走査しない。
         if new.0 <= old.0 && new.1 <= old.1 {
             return true;
@@ -89,6 +95,7 @@ impl EitInstances {
 
     fn section_storage_change_at(
         &self,
+        pid: u16,
         section: &[u8],
         now: Instant,
     ) -> ((usize, usize), (usize, usize)) {
@@ -117,7 +124,10 @@ impl EitInstances {
             u16::from_be_bytes([section[3], section[4]]),
             current,
         );
-        let tracker = self.instances.get(&key).map(|instance| &instance.tracker);
+        let tracker = self
+            .instances
+            .get(&(key, pid))
+            .map(|instance| &instance.tracker);
         let old = tracker.map_or((0, 0), SectionTracker::storage);
         let new = tracker.map_or_else(
             || SectionTracker::default().projected_storage_at(version, number, last, section, now),
@@ -126,11 +136,12 @@ impl EitInstances {
         (old, new)
     }
 
-    pub fn ingest(&mut self, section: &[u8]) {
-        self.ingest_at(section, Instant::now());
+    #[cfg(test)]
+    fn ingest(&mut self, section: &[u8]) {
+        self.ingest_at(H_EIT_PID, section, Instant::now());
     }
 
-    pub fn ingest_at(&mut self, section: &[u8], now: Instant) {
+    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant) {
         let Some(header) = parse_section_header(section) else {
             return;
         };
@@ -157,7 +168,7 @@ impl EitInstances {
             current,
         );
         // 保持量予測・派生factの失効・section証拠置換は同じ入力時刻で判定する。
-        let instance = self.instances.entry(key).or_default();
+        let instance = self.instances.entry((key, pid)).or_default();
         if !instance.tracker.accepts_version_at(version, now) {
             return;
         }
@@ -196,7 +207,7 @@ impl EitInstances {
             }
             instance.segment_ends.insert(start, end);
         }
-        let facts = parse_eit_section_facts(section);
+        let facts = parse_eit_section_facts(pid, section);
         let events = facts.events;
         instance.safe.remove(&number);
         if facts.event_loop_complete
@@ -212,9 +223,36 @@ impl EitInstances {
         instance.sections.insert(number, events);
     }
 
+    // p/fの同一表を両PIDで受信しても、完成判定と番組は常に同じ送出元を使う。
+    fn selected_instances(&self) -> impl Iterator<Item = (&TableKey, &Instance)> {
+        self.instances.iter().filter_map(|((key, pid), instance)| {
+            if key.0 == 0x4e {
+                let other_pid = if *pid == H_EIT_PID {
+                    L_EIT_PID
+                } else {
+                    H_EIT_PID
+                };
+                if let Some(other) = self.instances.get(&(*key, other_pid)) {
+                    let rank = |instance: &Instance, pid| {
+                        (
+                            instance.tracker.is_complete()
+                                && instance.safe.len() == instance.sections.len(),
+                            !instance.tracker.inconsistent,
+                            instance.safe.contains(&0),
+                            pid == H_EIT_PID,
+                        )
+                    };
+                    if rank(other, other_pid) > rank(instance, *pid) {
+                        return None;
+                    }
+                }
+            }
+            Some((key, instance))
+        })
+    }
+
     pub fn states(&self) -> Vec<EitInstanceState> {
-        self.instances
-            .iter()
+        self.selected_instances()
             .map(|(key, value)| {
                 let required: BTreeSet<u8> = if key.0 < 0x50 {
                     (0..=value.tracker.last_section_number.unwrap_or(0)).collect()
@@ -247,8 +285,7 @@ impl EitInstances {
     }
 
     pub fn events(&self) -> Vec<EitEvent> {
-        self.instances
-            .iter()
+        self.selected_instances()
             .filter(|(key, _)| key.4)
             .flat_map(|(_, value)| value.sections.values().flatten().cloned())
             .collect()

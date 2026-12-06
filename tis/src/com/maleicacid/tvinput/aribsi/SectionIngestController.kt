@@ -8,6 +8,7 @@ object WellKnownSectionPid {
     val NIT: TsPid = TsPid.NIT
     val SDT_BAT: TsPid = TsPid.SDT_BAT
     val EIT: TsPid = TsPid.EIT
+    val L_EIT: TsPid = TsPid.L_EIT
     val TDT: TsPid = TsPid.TDT
 }
 

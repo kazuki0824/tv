@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContextWrapper
+import android.media.tv.tuner.frontend.FrontendSettings
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiStatus
@@ -48,6 +49,15 @@ class TunerControllerSectionBoundsTest {
         }
         // boot EPG同期・background maintenanceは従来どおりschedule等も収集する。
         check(scan.filterBytes.isEmpty() && scan.mask.isEmpty())
+        val lowLayer = TsPid(0x0027)
+        check(lowLayer in TunerController.initialPids(FrontendSettings.TYPE_ISDBT))
+        check(lowLayer !in TunerController.initialPids(FrontendSettings.TYPE_ISDBS))
+        for (pfOnly in listOf(true, false)) {
+            val low = TunerController.sectionSettingsForPid(lowLayer, eitPfActualOnly = pfOnly).single()
+            check(low.isRepeat && low.isCrcEnabled)
+            check(low.mask.contentEquals(byteArrayOf(0xff.toByte())))
+            check(low.filterBytes.contentEquals(byteArrayOf(0x4e)))
+        }
         val pat =
             TunerController
                 .sectionSettingsForPid(WellKnownSectionPid.PAT, eitPfActualOnly = true)

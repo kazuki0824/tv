@@ -1174,6 +1174,10 @@ impl ServiceDiscoveryCollector {
         };
     }
 
+    pub fn discovery_profile(&self) -> DiscoveryProfile {
+        self.discovery_profile
+    }
+
     pub fn set_discovery_profile(&mut self, profile: DiscoveryProfile) {
         self.discovery_profile = profile;
     }

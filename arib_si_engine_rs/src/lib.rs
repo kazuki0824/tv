@@ -14,7 +14,7 @@ use broadcast_clock::{parse_broadcast_clock, BroadcastClockFact};
 use ca_descriptor::MalformedCaDescriptorDiagnostic;
 use descriptors::json_escape;
 use discovery_requirements::DiscoveryProfile;
-use eit::EitEvent;
+use eit::{EitEvent, H_EIT_PID, L_EIT_PID};
 use jni::objects::{JByteArray, JClass, JObject, JString, JThrowable, JValue};
 use jni::sys::{jint, jintArray, jlong, jobject, jstring};
 use jni::JNIEnv;
@@ -167,13 +167,18 @@ impl ParserState {
             return STATUS_INVALID_SECTION;
         }
 
-        if pid == 0x0012 && (0x4e..=0x6f).contains(&header.table_id) {
+        let is_eit = matches!((pid, header.table_id), (H_EIT_PID, 0x4e..=0x6f))
+            || (pid == L_EIT_PID
+                && header.table_id == 0x4e
+                && self.collector.discovery_profile() == DiscoveryProfile::IsdbT);
+        if is_eit {
             if !section_crc_valid_with_header(section, &header) {
                 self.last_status = STATUS_INVALID_SECTION;
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
                 return self.last_status;
             }
             if !self.eit_instances.admits_section_at(
+                pid,
                 section,
                 now,
                 (MAX_RETAINED_SECTION_BYTES, MAX_RETAINED_SECTIONS),
@@ -181,7 +186,7 @@ impl ParserState {
                 self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                 return self.last_status;
             }
-            self.eit_instances.ingest_at(section, now);
+            self.eit_instances.ingest_at(pid, section, now);
         }
         let Some(next_sections_seen) = self.sections_seen.checked_add(1) else {
             self.mark_identity_exhausted();
@@ -199,7 +204,7 @@ impl ParserState {
             self.last_status = STATUS_OK;
             return STATUS_OK;
         }
-        if pid == 0x0012 && (0x4e..=0x6f).contains(&table_id) {
+        if is_eit {
             self.last_status = if header.current_next_indicator == Some(true) {
                 STATUS_OK
             } else {
@@ -1235,6 +1240,7 @@ mod tests {
 
     fn minimal_event_for_related_items(group_type: u8, event_id: u16) -> EitEvent {
         EitEvent {
+            pid: H_EIT_PID,
             diagnostics: Vec::new(),
             table_id: 0x4e,
             version: 0,
@@ -1377,7 +1383,7 @@ mod tests {
                 EitTimingState::MalformedTiming => body[18] = 0xfa,
                 EitTimingState::Defined => {}
             }
-            let events = parse_eit_section(&section_with_crc(body));
+            let events = parse_eit_section(H_EIT_PID, &section_with_crc(body));
             assert_eq!(events.len(), 1);
             let event = &events[0];
             assert_eq!(event.timing_state, state);
@@ -1432,6 +1438,57 @@ mod tests {
         assert_eq!(bounded.service_semantic_facts, full.service_semantic_facts);
         assert_eq!(bounded.parser_diagnostics, full.parser_diagnostics);
         assert_eq!(bounded.eit_instances.len(), 1);
+    }
+
+    #[test]
+    fn terrestrial_low_layer_pf_preserves_event_and_diagnostic_pid() {
+        let mut state = ParserState::default();
+        let mut body = vec![
+            0x4e, 0xf0, 34, 0x05, 0x98, 0xc1, 0, 1, 0, 0x11, 0, 0x22, 1, 0x4e, 0x12, 0x34, 0xee, 0,
+            0x12, 0, 0, 0, 0x30, 0, 0x80, 7, 0x55, 5, 0x4a, 0x50, 0x4e, 12, 0xaa,
+        ];
+        let present = section_with_crc(body.clone());
+        assert_eq!(state.ingest_section(0x0027, &present), STATUS_OK);
+        let event = build_bulk_snapshot(&mut state).events.remove(0);
+        assert_eq!(event.source.pid, 0x0027);
+        assert_eq!(event.service_key.service_id, 1432);
+        assert_eq!(event.event_id, 0x1234);
+        assert_eq!(
+            event.descriptors.diagnostics.descriptor_diagnostics[0]
+                .scope
+                .pid,
+            Some(0x0027)
+        );
+        let following = eit_section(1432, 0, 1, 1);
+        assert_eq!(state.ingest_section(0x0012, &following), STATUS_OK);
+        let instances = build_si_collection_snapshot(&mut state).eit_instances;
+        assert_eq!(instances.len(), 1);
+        assert!(!instances[0].complete);
+        assert_eq!(instances[0].received_sections, [1]);
+        assert_eq!(state.ingest_section(0x0027, &following), STATUS_OK);
+
+        // 不正な記述子を含むpresentへ完成根拠を与えない。H-EITに届いた別内容も矛盾扱いしない。
+        let valid_present = eit_section(1432, 0, 0, 1);
+        assert_eq!(state.ingest_section(0x0012, &valid_present), STATUS_OK);
+        let snapshot = build_bulk_snapshot(&mut state);
+        assert!(snapshot.events.is_empty());
+        assert_eq!(snapshot.eit_instances.len(), 1);
+        assert!(snapshot.eit_instances[0].complete);
+        assert_eq!(snapshot.eit_instances[0].safe_sections, [0, 1]);
+
+        for profile in [DiscoveryProfile::Bs, DiscoveryProfile::Cs110] {
+            let mut satellite = ParserState::default();
+            satellite.collector.set_discovery_profile(profile);
+            assert_eq!(
+                satellite.ingest_section(0x0027, &present),
+                STATUS_IGNORED_UNSUPPORTED_PID_OR_TABLE
+            );
+        }
+        body[0] = 0x50;
+        assert_eq!(
+            state.ingest_section(0x0027, &section_with_crc(body)),
+            STATUS_IGNORED_UNSUPPORTED_PID_OR_TABLE
+        );
     }
 
     #[test]

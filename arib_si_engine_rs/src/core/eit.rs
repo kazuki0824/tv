@@ -4,6 +4,9 @@ use crate::descriptors::{
 };
 use crate::sections::parse_section_header;
 
+pub const H_EIT_PID: u16 = 0x0012;
+pub const L_EIT_PID: u16 = 0x0027;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EitScope {
     PresentFollowingActual,
@@ -50,6 +53,7 @@ impl EitScope {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EitEvent {
+    pub pid: u16,
     pub diagnostics: Vec<EitEventDiagnostic>,
     pub table_id: u8,
     pub version: u8,
@@ -102,11 +106,11 @@ pub struct EitSectionFacts {
     pub event_loop_complete: bool,
 }
 
-pub fn parse_eit_section(section: &[u8]) -> Vec<EitEvent> {
-    parse_eit_section_facts(section).events
+pub fn parse_eit_section(pid: u16, section: &[u8]) -> Vec<EitEvent> {
+    parse_eit_section_facts(pid, section).events
 }
 
-pub fn parse_eit_section_facts(section: &[u8]) -> EitSectionFacts {
+pub fn parse_eit_section_facts(pid: u16, section: &[u8]) -> EitSectionFacts {
     let Some(header) = parse_section_header(section) else {
         return EitSectionFacts::default();
     };
@@ -188,6 +192,7 @@ pub fn parse_eit_section_facts(section: &[u8]) -> EitSectionFacts {
             });
         }
         out.push(EitEvent {
+            pid,
             diagnostics,
             table_id: header.table_id,
             version: header.version.unwrap_or(0),
