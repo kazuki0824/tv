@@ -296,6 +296,8 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
         cas_facts_canonical_json: serde_json::to_string(&CasFactsV1::from(value)).ok(),
         ca_descriptors_resolved: value.ca_descriptors_resolved,
         free_ca_mode: value.free_ca_mode,
+        eit_present_following: value.eit_present_following,
+        eit_schedule: value.eit_schedule,
         smd: SmdSemanticFactsDto {
             descriptor_present: value.system_management.descriptor_present,
             syntax_valid: value.system_management.syntax_valid,
