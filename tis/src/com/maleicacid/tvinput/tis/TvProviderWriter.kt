@@ -406,12 +406,15 @@ class TvProviderWriter private constructor(
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
     ): UpsertResult = upsertPreparedPrograms(prepareProgramPublication(programs, windows))
 
+    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult =
+        synchronized(programWriteLock) { upsertPreparedProgramsLocked(publication) }
+
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 候補の処理と入れ子の資源寿命を同じ手順内で確認できる構造を保つ。
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "NestedBlockDepth")
-    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult = synchronized(programWriteLock) {
+    private fun upsertPreparedProgramsLocked(publication: PreparedProgramPublication): UpsertResult {
         var inserted = 0
         var updated = 0
         var deleted = 0
@@ -670,7 +673,7 @@ class TvProviderWriter private constructor(
             }
         }
         Log.i(LogTags.TIS, "program登録結果 inputId=$inputId inserted=$inserted updated=$updated deleted=$deleted failures=${failures.size}")
-        UpsertResult(
+        return UpsertResult(
             inserted,
             updated,
             failures,
