@@ -684,39 +684,57 @@ pub fn build_program_provider_data(
                 PROVIDER_SCHEMA_VERSION,
             );
         }
-        let mut previous_description = None;
-        if update_only_extended {
-            let updated_languages: BTreeSet<&str> = data
-                .extended_texts
-                .iter()
-                .map(|text| text.language_code.as_str())
-                .chain(
-                    data.extended_items
-                        .iter()
-                        .map(|item| item.language_code.as_str()),
-                )
-                .collect();
-            previous
-                .extended_texts
-                .retain(|text| !updated_languages.contains(text.language_code.as_str()));
-            previous
-                .extended_items
-                .retain(|item| !updated_languages.contains(item.language_code.as_str()));
-            data.extended_texts.extend(previous.extended_texts);
-            data.extended_items.extend(previous.extended_items);
-            previous.extended_texts = data.extended_texts;
-            previous.extended_items = data.extended_items;
-            data = previous;
-        } else if data.extended_texts.is_empty() && data.extended_items.is_empty() {
-            previous_description = Some(serde_json::json!({
+        let updated_languages: BTreeSet<&str> = data
+            .extended_texts
+            .iter()
+            .map(|text| text.language_code.as_str())
+            .chain(
+                data.extended_items
+                    .iter()
+                    .map(|item| item.language_code.as_str()),
+            )
+            .collect();
+        let previous_language = previous
+            .short_events
+            .first()
+            .map(|text| text.language_code.as_str())
+            .or_else(|| {
+                previous
+                    .extended_texts
+                    .first()
+                    .map(|text| text.language_code.as_str())
+            })
+            .or_else(|| {
+                previous
+                    .extended_items
+                    .first()
+                    .map(|item| item.language_code.as_str())
+            });
+        let previous_description = if updated_languages.is_empty()
+            || previous_language.is_some_and(|language| !updated_languages.contains(language))
+        {
+            Some(serde_json::json!({
                 "shortLanguage": previous.short_events.first().map(|text| &text.language_code),
                 "extendedTextLanguage": previous.extended_texts.first().map(|text| &text.language_code),
                 "extendedItemLanguage": previous.extended_items.first().map(|item| &item.language_code),
                 "supplements": description_supplement_facts(&previous),
                 "truncated": previous.diagnostics.provider_data_truncated == Some(true),
-            }));
-            data.extended_texts = previous.extended_texts;
-            data.extended_items = previous.extended_items;
+            }))
+        } else {
+            None
+        };
+        previous
+            .extended_texts
+            .retain(|text| !updated_languages.contains(text.language_code.as_str()));
+        previous
+            .extended_items
+            .retain(|item| !updated_languages.contains(item.language_code.as_str()));
+        data.extended_texts.extend(previous.extended_texts);
+        data.extended_items.extend(previous.extended_items);
+        if update_only_extended {
+            previous.extended_texts = data.extended_texts;
+            previous.extended_items = data.extended_items;
+            data = previous;
         }
         if previous_description.is_some()
             || !data.extended_texts.is_empty()
@@ -1899,6 +1917,22 @@ mod provider_data_tests {
         assert_eq!(facts["shortLanguage"], "jpn");
         assert_eq!(facts["extendedTexts"], stored["extendedTexts"]);
         assert_eq!(facts["extendedItems"], stored["extendedItems"]);
+        assert_eq!(facts["previous"]["shortLanguage"], "jpn");
+
+        // 基本表の更新にも別言語の拡張記述子がある場合、未更新言語を残す。
+        update["updateOnlyExtended"] = serde_json::json!(false);
+        update["source"]["tableId"] = serde_json::json!(0x4e);
+        update["shortEvents"] = initial["shortEvents"].clone();
+        let basic = build_program_provider_data(&update.to_string(), Some(previous.json.as_bytes()));
+        assert!(basic.success, "{basic:?}");
+        let stored: serde_json::Value = serde_json::from_str(&basic.json).unwrap();
+        assert_eq!(stored["extendedTexts"][0]["text"], "English details");
+        assert_eq!(stored["extendedTexts"][1]["text"], "日本語の詳細");
+        assert_eq!(stored["extendedItems"][0]["languageCode"], "jpn");
+        assert_eq!(
+            basic.description_merge.unwrap()["previous"]["shortLanguage"],
+            "jpn"
+        );
     }
 
     #[test]
