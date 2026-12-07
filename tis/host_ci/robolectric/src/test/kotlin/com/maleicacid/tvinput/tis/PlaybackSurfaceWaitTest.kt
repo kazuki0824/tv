@@ -534,7 +534,8 @@ class PlaybackSurfaceWaitTest {
                     "maybeStartPlayback",
                     ReflectionHelpers.ClassParameter.from(AribService::class.java, newService),
                 )
-            check(started && ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+            check(started)
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
             check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(beforeTagChange).closes == 1)
             check(controller.tracksFor(listOf(caption, newCaption)).isEmpty())
             val afterTagChange = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
@@ -573,7 +574,8 @@ class PlaybackSurfaceWaitTest {
             val newManagement = superManagement.copyOf().apply { this[0] = 0x80.toByte() }
             deliverManagement(returned, newManagement, false)
             val returnedTrack = controller.tracksFor(listOf(newCaption)).single()
-            check(returnedTrack.language == "eng" && returnedTrack.captionFactParser !== newTrack.captionFactParser)
+            check(returnedTrack.language == "eng")
+            check(returnedTrack.captionFactParser !== newTrack.captionFactParser)
         }
     }
 
