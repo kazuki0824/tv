@@ -48,11 +48,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(
-    sdk = [35],
-    instrumentedPackages = ["com.maleicacid.tvinput.aribsi.AribSiEngine"],
-    shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
-)
+@Config(sdk = [35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 // 同一Sessionの選択・描画・解放fixtureを共有し、行数だけで境界試験を分割しない。
 @Suppress("LargeClass")
