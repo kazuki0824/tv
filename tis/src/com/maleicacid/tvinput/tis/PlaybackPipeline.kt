@@ -1468,16 +1468,14 @@ class PlaybackPipeline(
             releaseDecoderOutput(
                 resourceCleanup,
                 output.codec,
+                isReclaimed = { output.codecReclaimed.get() != null },
                 onReclaimed = { output.codecReclaimed.compareAndSet(null, it) },
             ) {
-                // 解放を再試行する間にも回収は到着する。PCM参照は親Codecの解放成功時に破棄する。
-                if (output.codecReclaimed.get() == null) {
-                    output.codec.releaseOutputBuffer(output.index, false)
-                    if (outstandingAudioOutputs[bufferId] === output) {
-                        outstandingAudioOutputs.remove(bufferId)
-                    }
-                    pendingAudioOutputReleases.remove(bufferId)
+                output.codec.releaseOutputBuffer(output.index, false)
+                if (outstandingAudioOutputs[bufferId] === output) {
+                    outstandingAudioOutputs.remove(bufferId)
                 }
+                pendingAudioOutputReleases.remove(bufferId)
             }
         return result.exceptionOrNull() as? MediaCodec.CodecException
     }
@@ -1793,11 +1791,11 @@ class PlaybackPipeline(
         }
 
         protected fun releaseCurrentDecoderOutput(release: () -> Unit) {
-            if (hasReclaimedCodec()) return
             val result =
                 releaseDecoderOutput(
                     resourceCleanup,
                     codec,
+                    isReclaimed = ::hasReclaimedCodec,
                     onReclaimed = ::markCodecReclaimed,
                     release = release,
                 )
@@ -2061,7 +2059,12 @@ class PlaybackPipeline(
                                 if (hasReclaimedCodec()) return@enqueuePlaybackAction
                                 if (generation != playbackGeneration || this@DecoderPipeline.codec !== codec) {
                                     if (!decoderReleased) {
-                                        releaseDecoderOutput(resourceCleanup, codec, onReclaimed = ::markCodecReclaimed) {
+                                        releaseDecoderOutput(
+                                            resourceCleanup,
+                                            codec,
+                                            isReclaimed = ::hasReclaimedCodec,
+                                            onReclaimed = ::markCodecReclaimed,
+                                        ) {
                                             codec.releaseOutputBuffer(index, false)
                                         }
                                     }
@@ -2419,7 +2422,12 @@ class PlaybackPipeline(
             val discardFailure =
                 if (failure != null && !obsoleteSurface && !hasReclaimedCodec()) {
                     Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
-                    releaseDecoderOutput(resourceCleanup, submission.codec, onReclaimed = ::markCodecReclaimed) {
+                    releaseDecoderOutput(
+                        resourceCleanup,
+                        submission.codec,
+                        isReclaimed = ::hasReclaimedCodec,
+                        onReclaimed = ::markCodecReclaimed,
+                    ) {
                         submission.codec.releaseOutputBuffer(submission.index, false)
                     }.exceptionOrNull() as? MediaCodec.CodecException
                 } else {
@@ -3941,12 +3949,15 @@ class PlaybackPipeline(
         internal fun releaseDecoderOutput(
             cleanup: ResourceCleanup,
             owner: Any? = null,
+            isReclaimed: () -> Boolean = { false },
             onReclaimed: (MediaCodec.CodecException) -> Unit = {},
             release: () -> Unit,
         ): Result<Unit> {
             var terminal: MediaCodec.CodecException? = null
             val result =
                 cleanup.releaseOwned("MediaCodec出力buffer", owner) {
+                    // 他の資源の解放を待つ間にも回収通知は到着する。初回と再試行の両方で確認する。
+                    if (isReclaimed()) return@releaseOwned
                     try {
                         release()
                     } catch (error: MediaCodec.CodecException) {

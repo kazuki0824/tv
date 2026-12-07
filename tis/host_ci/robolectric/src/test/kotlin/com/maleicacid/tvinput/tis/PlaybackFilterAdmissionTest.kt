@@ -2147,6 +2147,49 @@ class PlaybackFilterAdmissionTest {
         checkReclaimedOutputRelease(consumedAudio = false, stale = false)
         checkReclaimedOutputRelease(consumedAudio = false, stale = true)
         checkReclaimedAudioRetainsOutputUntilCodecReleaseSucceeds()
+        for (audio in listOf(false, true)) {
+            checkDirectOutputReleaseRetry(audio, reclaim = false)
+            checkDirectOutputReleaseRetry(audio, reclaim = true)
+        }
+    }
+
+    private fun checkDirectOutputReleaseRetry(
+        audio: Boolean,
+        reclaim: Boolean,
+    ) {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder(audio = audio)
+            val codec = fixture.attachCodec(audio = audio)
+            val native = Shadow.extract<NativeCodec>(codec)
+            val cleanup = ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup")
+            var cleanupAttempts = 0
+            var outputAttempts = 0
+            fixture.executor.callControl(5_000L) {
+                check(
+                    !cleanup.release("字幕Filter") {
+                        if (++cleanupAttempts == 1) error("字幕Filter本体の初回解放に失敗")
+                        if (reclaim) deliverRenderErrorCallback(fixture, codec, MediaCodec.CodecException.ERROR_RECLAIMED)
+                    },
+                )
+            }
+            native.onDiscard = { outputAttempts++ }
+            native.nextDiscardFailure = codecException(-13, 2)
+            postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 0, 0L, 0) })
+            assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertEquals(2, cleanupAttempts)
+            assertEquals(if (reclaim) 1 else 2, outputAttempts)
+            assertEquals(if (reclaim) emptyList() else listOf(13), native.releasedIndexes)
+            assertEquals(1, native.decoderReleases)
+            val expected =
+                if (reclaim) {
+                    PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+                } else {
+                    PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR
+                }
+            assertEquals(expected, fixture.unavailable.single().reason)
+        }
     }
 
     private fun checkReclaimedOutputRelease(
