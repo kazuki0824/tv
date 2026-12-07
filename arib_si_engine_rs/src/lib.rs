@@ -1160,7 +1160,11 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         return STATUS_JNI_ERROR;
     };
     with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
-        jint::from(state.collector.has_complete_pmt_section(pid as u16, &section))
+        jint::from(
+            state
+                .collector
+                .has_complete_pmt_section(pid as u16, &section),
+        )
     })
 }
 

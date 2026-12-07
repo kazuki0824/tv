@@ -1253,13 +1253,16 @@ impl ServiceDiscoveryCollector {
         let Some(header) = parse_section_header(section) else {
             return false;
         };
-        let (Some(service), Some(version), Some(number)) =
-            (header.table_id_extension, header.version, header.section_number)
-        else {
+        let (Some(service), Some(version), Some(number)) = (
+            header.table_id_extension,
+            header.version,
+            header.section_number,
+        ) else {
             return false;
         };
         header.table_id == 0x02
-            && self.section_trackers
+            && self
+                .section_trackers
                 .get(&(pid, 0x02, service, TRACKER_GLOBAL_SCOPE))
                 .is_some_and(|tracker| tracker.has_complete_payload(version, number, section))
     }
