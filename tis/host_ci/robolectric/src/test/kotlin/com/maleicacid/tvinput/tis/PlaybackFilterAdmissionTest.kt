@@ -2227,6 +2227,97 @@ class PlaybackFilterAdmissionTest {
         verifyRenderCallback(-19, reclaimed, callbackFirst = true, expected = resourcesReclaimed)
         verifyRenderCallback(reclaimed, reclaimed, callbackFirst = false, expected = resourcesReclaimed)
         verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
+        verifyRenderWithQueuedInput(reclaimSecond = false)
+        verifyRenderWithQueuedInput(reclaimSecond = true)
+        verifyAudioReclaimDuringFailure(retryOnly = false)
+        verifyAudioReclaimDuringFailure(retryOnly = true)
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyRenderWithQueuedInput(reclaimSecond: Boolean) {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val resumeWorker = CountDownLatch(1)
+            val ownerWaiting = CountDownLatch(1)
+            val resumeOwner = CountDownLatch(1)
+            val sample = mappedMediaEvent()
+            val info = MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) }
+            var rendered = 0
+            native.onOutputRelease = {
+                check(resumeWorker.await(5, TimeUnit.SECONDS))
+                rendered++
+                if (rendered == 1) throw codecException(-19, 0)
+                if (reclaimSecond) throw codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
+            }
+            try {
+                postCodecCallback(codec, 2, 0, info)
+                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+                postCodecCallback(codec, 2, 1, info)
+                deliver(fixture.avFilter(false), sample)
+                postCodecCallback(codec, 1, 0, null)
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                val submitted = CountDownLatch(1)
+                fixture.executor.executeData { submitted.countDown() }
+                assertTrue(submitted.await(5, TimeUnit.SECONDS))
+                fixture.executor.executeControl {
+                    ownerWaiting.countDown()
+                    check(resumeOwner.await(5, TimeUnit.SECONDS))
+                }
+                assertTrue(ownerWaiting.await(5, TimeUnit.SECONDS))
+                resumeWorker.countDown()
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+                assertEquals(2, rendered)
+                assertEquals(if (reclaimSecond) 1L else 0L, native.inputQueued.count)
+            } finally {
+                resumeWorker.countDown()
+                resumeOwner.countDown()
+            }
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            val expected =
+                if (reclaimSecond) {
+                    PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+                } else {
+                    PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
+                }
+            assertEquals(expected, failure.reason)
+            assertEquals(7L, failure.generation)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
+            assertEquals(1, native.decoderReleases)
+        }
+    }
+
+    private fun verifyAudioReclaimDuringFailure(retryOnly: Boolean) {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val video = fixture.attachCodec()
+            val audio = fixture.prepareConsumedAudioOutput()
+            fixture.audioSelection()
+            val native = Shadow.extract<NativeCodec>(audio)
+            var attempts = 0
+            native.onDiscard = {
+                attempts++
+                val code = if (retryOnly && attempts == 1) -13 else MediaCodec.CodecException.ERROR_RECLAIMED
+                throw codecException(code, 0)
+            }
+            if (retryOnly) {
+                fixture.postAudioConsumed()
+            } else {
+                Shadow.extract<NativeCodec>(video).onOutputRelease = { throw codecException(-19, 0) }
+                postCodecCallback(video, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                assertTrue(Shadow.extract<NativeCodec>(video).outputReleased.await(5, TimeUnit.SECONDS))
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+            }
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED, failure.reason)
+            assertEquals(7L, failure.generation)
+            assertEquals(if (retryOnly) 2 else 1, attempts)
+            assertEquals(1, native.decoderReleases)
+            assertFalse(ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup").hasPending)
+        }
     }
 
     @Suppress("LongMethod")
@@ -3534,6 +3625,7 @@ class PlaybackFilterAdmissionTest {
         var onInputQueue: () -> Unit = {}
         var onOutputRelease: () -> Unit = {}
         var nextDiscardFailure: MediaCodec.CodecException? = null
+        var onDiscard: () -> Unit = {}
 
         companion object {
             var startFailure: MediaCodec.CodecException? = null
@@ -3583,6 +3675,7 @@ class PlaybackFilterAdmissionTest {
             index: Int,
             render: Boolean,
         ) {
+            onDiscard()
             nextDiscardFailure?.let { failure ->
                 nextDiscardFailure = null
                 outputReleased.countDown()

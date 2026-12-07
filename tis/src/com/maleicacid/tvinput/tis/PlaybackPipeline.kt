@@ -619,8 +619,22 @@ class PlaybackPipeline(
                 "detail=$detail progress=${dataPathProgress.summary()} ${decoderFlowSummary()}",
         )
         completePlaybackFailureAction(generation, onVideoUnavailable) {
+            val video = videoDecoder
+            val audio = audioDecoder
             stopOnPlaybackExecutor()
-            onVideoUnavailable(PlaybackUnavailable(reason, detail, generation))
+            // Workerの完了や停止時のbuffer返却で判明した終端を、元の再生世代へ通知する。
+            val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
+            val failure =
+                if (reclaimed != null) {
+                    PlaybackUnavailable(
+                        PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+                        reclaimed.diagnosticInfo,
+                        generation,
+                    )
+                } else {
+                    PlaybackUnavailable(reason, detail, generation)
+                }
+            onVideoUnavailable(failure)
         }
     }
 
@@ -1448,7 +1462,7 @@ class PlaybackPipeline(
         val reclaimed = decoder?.hasReclaimedCodec() == true
         if (output == null || reclaimed || !pendingAudioOutputReleases.add(bufferId)) return null
         val result =
-            releaseDecoderOutput(resourceCleanup, output.codec, onReclaimed = { decoder?.markCodecReclaimed() }) {
+            releaseDecoderOutput(resourceCleanup, output.codec, onReclaimed = { decoder?.markCodecReclaimed(it) }) {
                 output.codec.releaseOutputBuffer(output.index, false)
                 if (outstandingAudioOutputs[bufferId] === output) {
                     outstandingAudioOutputs.remove(bufferId)
@@ -1755,14 +1769,19 @@ class PlaybackPipeline(
     // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
     @Suppress("TooManyFunctions")
     private abstract inner class DecoderPipeline : AutoCloseable {
-        private val codecReclaimed = AtomicBoolean(false)
+        private val codecReclaimed = AtomicReference<MediaCodec.CodecException?>(null)
 
         fun ownsCodec(owner: MediaCodec): Boolean = codec === owner
 
-        fun hasReclaimedCodec(): Boolean = codecReclaimed.get()
+        fun hasReclaimedCodec(): Boolean = codecReclaimed.get() != null
 
-        fun markCodecReclaimed() {
-            codecReclaimed.set(true)
+        fun reclaimedCodecError(originGeneration: Long): MediaCodec.CodecException? =
+            codecReclaimed.get().takeIf { generation == originGeneration }
+
+        fun markCodecReclaimed(error: RuntimeException) {
+            if (error is MediaCodec.CodecException && isCodecReclaim(error)) {
+                codecReclaimed.compareAndSet(null, error)
+            }
         }
 
         protected fun releaseCurrentDecoderOutput(release: () -> Unit) {
@@ -2151,7 +2170,7 @@ class PlaybackPipeline(
         private fun queueNativeInput(submission: InputSubmission) {
             val failure =
                 try {
-                    if (!inputStopping.get()) {
+                    if (!inputStopping.get() && !hasReclaimedCodec()) {
                         val startedAtNs = System.nanoTime()
                         val sample = submission.sample
                         submission.codec
@@ -2164,7 +2183,7 @@ class PlaybackPipeline(
                     }
                     null
                 } catch (error: RuntimeException) {
-                    if (isCodecReclaim(error)) markCodecReclaimed()
+                    markCodecReclaimed(error)
                     error
                 }
             submission.completed.complete(failure)
@@ -2529,7 +2548,7 @@ class PlaybackPipeline(
         override fun onDecoderFailure(error: RuntimeException) {
             if (error is MediaCodec.CodecException) {
                 if (isCodecReclaim(error)) {
-                    markCodecReclaimed()
+                    markCodecReclaimed(error)
                     discardReclaimedOutputRetries()
                 }
                 handleCodecError(error, generation, isAudio = false)
@@ -2604,7 +2623,7 @@ class PlaybackPipeline(
                             }
                             null
                         } catch (error: RuntimeException) {
-                            if (isCodecReclaim(error)) markCodecReclaimed()
+                            markCodecReclaimed(error)
                             error
                         } finally {
                             if (sync != null) blockedVideoOutputSync.compareAndSet(sync, null)
@@ -2689,7 +2708,7 @@ class PlaybackPipeline(
         override fun onDecoderFailure(error: RuntimeException) {
             if (error is MediaCodec.CodecException) {
                 if (isCodecReclaim(error)) {
-                    markCodecReclaimed()
+                    markCodecReclaimed(error)
                     discardReclaimedOutputRetries()
                 }
                 handleCodecError(error, generation, isAudio = true)
@@ -3911,7 +3930,7 @@ class PlaybackPipeline(
         internal fun releaseDecoderOutput(
             cleanup: ResourceCleanup,
             owner: Any? = null,
-            onReclaimed: () -> Unit = {},
+            onReclaimed: (MediaCodec.CodecException) -> Unit = {},
             release: () -> Unit,
         ): Result<Unit> {
             var terminal: MediaCodec.CodecException? = null
@@ -3923,7 +3942,7 @@ class PlaybackPipeline(
                         if (!isCodecReclaim(error)) throw error
                         // 終端Codecにindexを返す義務は失効する。参照の破棄はCodec本体の解放成功まで行わない。
                         terminal = error
-                        onReclaimed()
+                        onReclaimed(error)
                         owner?.let(cleanup::completeOwnedBy)
                     }
                 }
