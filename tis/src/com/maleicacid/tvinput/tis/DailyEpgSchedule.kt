@@ -86,7 +86,9 @@ internal object DailyEpgSchedule {
         clock.setOnClickListener {
             val current = time(activity)
             TimePickerDialog(activity, { _, hour, minute ->
-                preferences(activity).edit().putString("time", LocalTime.of(hour, minute).toString()).apply()
+                val editor = preferences(activity).edit()
+                editor.putString("time", LocalTime.of(hour, minute).toString())
+                editor.apply()
                 arm(activity)
                 updateLabel()
             }, current.hour, current.minute, true).show()
@@ -141,8 +143,14 @@ internal object DailyEpgSchedule {
                 checked[i] = value
             }.setPositiveButton(android.R.string.ok) { _, _ ->
                 val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
-                prefs.edit().putStringSet("services", keys).apply()
-            }.setNeutralButton(R.string.daily_epg_all_services) { _, _ -> prefs.edit().remove("services").apply() }
+                val editor = prefs.edit()
+                editor.putStringSet("services", keys)
+                editor.apply()
+            }.setNeutralButton(R.string.daily_epg_all_services) { _, _ ->
+                val editor = prefs.edit()
+                editor.remove("services")
+                editor.apply()
+            }
             .setNegativeButton(android.R.string.cancel, null)
             .setOnDismissListener { button.isEnabled = true }
             .show()
