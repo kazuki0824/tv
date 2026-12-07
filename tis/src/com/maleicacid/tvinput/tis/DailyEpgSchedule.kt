@@ -150,8 +150,7 @@ internal object DailyEpgSchedule {
                 val editor = prefs.edit()
                 editor.remove("services")
                 editor.apply()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
+            }.setNegativeButton(android.R.string.cancel, null)
             .setOnDismissListener { button.isEnabled = true }
             .show()
     }
