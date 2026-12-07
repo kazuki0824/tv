@@ -1758,6 +1758,7 @@ class TunerController(
                 if (result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK) {
                     // SDKの一時的なopen拒否に限り、PATの再送を契機に必須PMTを再要求する。
                     if (pid == TsPid.PAT) failedDynamicPmtPids.removeAll(sectionPidsDeniedByTuner)
+                    retireCaptionInputsAfterPmt(pid, section.firstOrNull())
                     if (pid == WellKnownSectionPid.TDT) {
                         sectionIngestController?.broadcastClockSnapshot()?.let { fact ->
                             updateBroadcastClockAuthority(
@@ -2081,8 +2082,26 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, subtitle, superimpose)
     }
 
+    // PMTの後でSessionのSI通知を集約しても、途中で外れた字幕ESの寿命は終える。
+    @Suppress("ReturnCount")
+    private fun retireCaptionInputsAfterPmt(
+        pid: TsPid,
+        tableId: Byte?,
+    ) {
+        if (tableId != PMT || captionStreamsByPid.isEmpty()) return
+        val key = currentTune?.serviceKey ?: return
+        val snapshot = sectionIngestController?.registrationSnapshot() ?: return
+        val facts = snapshot.semanticFactsByServiceKey[key]?.takeIf { it.pmtPid == pid && it.pmtParsed } ?: return
+        val complete =
+            snapshot.tableRequirements.any {
+                it.component == "PMT" && it.complete &&
+                    ServiceKey.fromOrNull(it.originalNetworkId, it.transportStreamId, it.serviceId) == key
+            }
+        if (complete) retireMissingCaptionInputs(facts.elementaryStreams)
+    }
+
     // 完備したPMTに残る字幕ESの管理は、AV停止中も有効期限まで保持する。
-    fun retireMissingCaptionInputs(streams: List<AribElementaryStream>) {
+    private fun retireMissingCaptionInputs(streams: List<AribElementaryStream>) {
         if (captionStreamsByPid.isEmpty()) return
         val pids =
             streams
@@ -2441,6 +2460,7 @@ class TunerController(
     }
 
     companion object {
+        private const val PMT: Byte = 0x02
         private const val SDT_ACTUAL: Byte = 0x42
         private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
         private val initialSectionPids =

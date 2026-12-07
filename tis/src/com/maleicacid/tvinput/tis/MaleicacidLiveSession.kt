@@ -541,9 +541,6 @@ class MaleicacidLiveSession(
         latestLiveSnapshot = transaction
         val service = transaction.services.firstOrNull { it.serviceKey == serviceKey }
         val pmtPids = transaction.pmtPidsFor(serviceKey)
-        transaction.semanticFactsByServiceKey[serviceKey]
-            ?.takeIf { it.pmtPidResolved && it.pmtParsed }
-            ?.let { tunerController.retireMissingCaptionInputs(it.elementaryStreams) }
         val decision = currentServicePolicy()
         // 登録可能と判定したPMT trackは、CA descriptor解決・CAS確立・AV再生開始を待たずに通知する。
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。

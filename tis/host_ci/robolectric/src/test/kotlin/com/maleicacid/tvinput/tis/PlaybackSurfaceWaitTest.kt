@@ -17,10 +17,12 @@ import android.os.Looper
 import android.os.SystemClock
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
+import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.CaptionPtsMillis
@@ -419,7 +421,7 @@ class PlaybackSurfaceWaitTest {
                 .chunked(2)
                 .map { it.toInt(16).toByte() }
                 .toByteArray()
-        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
+        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x22, 0x11, 1)) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -557,8 +559,19 @@ class PlaybackSurfaceWaitTest {
             deliverManagement(afterRestart, management, false)
             check(controller.tracksFor(listOf(newCaption)).single() == newTrack && captionLanguage() == null)
 
+            val pmtPid = TsPid(0x100)
+            prepareCaptionPmtUpdates(session, controller, channel, pmtPid)
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001c10000e101f00003e101f00006e114f008520131fd030008012ac7eec5"),
+            )
+            check(controller.tracksFor(listOf(newCaption)).single() == newTrack)
+
             val alternateCaption = newCaption.copy(elementaryPid = TsPid(0x110))
-            controller.retireMissingCaptionInputs(listOf(alternateCaption))
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001c30000e101f00003e101f00006e110f008520131fd030008015eef6379"),
+            )
             check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(afterRestart).closes == 1)
             deliverManagement(afterRestart, management, false)
             check(controller.tracksFor(listOf(newCaption)).isEmpty())
@@ -567,7 +580,10 @@ class PlaybackSurfaceWaitTest {
             deliverManagement(alternate, management, false)
             check(controller.tracksFor(listOf(alternateCaption)).single().language == "jpn")
 
-            controller.retireMissingCaptionInputs(listOf(newCaption))
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001c50000e101f00003e101f00006e114f008520131fd0300080111b59ac8"),
+            )
             check(pipeline.start(tuner, channel, selection.copy(subtitle = newCaption)).startedAudio)
             val returned = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
             check(controller.tracksFor(listOf(newCaption, alternateCaption)).isEmpty())
@@ -578,6 +594,30 @@ class PlaybackSurfaceWaitTest {
             check(returnedTrack.captionFactParser !== newTrack.captionFactParser)
         }
     }
+
+    private fun prepareCaptionPmtUpdates(
+        session: MaleicacidLiveSession,
+        controller: TunerController,
+        channel: TunerController.ResolvedChannel,
+        pmtPid: TsPid,
+    ) {
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val tables =
+            listOf(
+                TsPid.PAT to "00b00d0011c100000001e1004521f9b6",
+                TsPid.SDT_BAT to "42f0180011c100000022000001fc80074805010002543128d78c81",
+                TsPid.NIT to "40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465",
+            )
+        for ((pid, section) in tables) {
+            check(engine.ingestSection(pid, sectionBytes(section)).status == SiStatus.OK)
+        }
+        ReflectionHelpers.setField(controller, "currentTune", channel)
+        ReflectionHelpers.setField(controller, "tuneAccepted", true)
+        ReflectionHelpers.getField<MutableSet<TsPid>>(controller, "dynamicPmtPids").add(pmtPid)
+        controller.setOnSectionIngestedCallback(null)
+    }
+
+    private fun sectionBytes(hex: String): ByteArray = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     @Test
     fun audioOnlyServiceAdvertisesAndSelectsItsCaptionLanguage() {
@@ -721,12 +761,12 @@ class PlaybackSurfaceWaitTest {
     private fun withSurfaceWaitSession(
         audioOnly: Boolean,
         caption: Boolean = false,
+        key: ServiceKey = ServiceKey(4, 1, 1),
         block: (MaleicacidLiveSession, AribService) -> Unit,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val session = MaleicacidLiveSession(context, context, "surface-wait-test", "surface-wait-test")
         try {
-            val key = ServiceKey(4, 1, 1)
             val stream = AribElementaryStream(TsPid(0x101), if (audioOnly) 0x03 else 0x02, null, null, null)
             val captionStreams =
                 if (caption) {

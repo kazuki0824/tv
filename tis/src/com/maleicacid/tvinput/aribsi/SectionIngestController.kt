@@ -154,6 +154,8 @@ class SectionIngestController(
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = engine.broadcastClockSnapshot()
 
+    internal fun registrationSnapshot(): ServiceRegistrationSnapshot = engine.serviceRegistrationSnapshot()
+
     internal fun tryRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
 
     // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
