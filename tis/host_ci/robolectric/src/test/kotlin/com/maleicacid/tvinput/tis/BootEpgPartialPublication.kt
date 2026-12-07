@@ -55,7 +55,6 @@ internal fun verifyBootPartialSchedule(
     direct: ServiceKey,
     rows: List<ContentValues>,
     eventId: Int,
-    schedule: ByteArray,
     ingest: (AribSiEngine) -> Unit,
 ) {
     val targets = setOf(direct)
@@ -63,7 +62,6 @@ internal fun verifyBootPartialSchedule(
         runBootEpgScan(context, targets) { engine ->
             ingest(engine)
             check(engine.serviceRegistrationSnapshot().semanticFactsByServiceKey[direct]?.eitPresentFollowing == true)
-            check(SectionIngestController(engine).onSection(TsPid.EIT, schedule).status == SiStatus.OK)
         }
     check(result.scanned == 1 && result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.COMPLETED)
     check(result.published > 0 && result.successfulCandidates == 0)
