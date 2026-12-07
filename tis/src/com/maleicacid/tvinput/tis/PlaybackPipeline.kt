@@ -1123,6 +1123,39 @@ class PlaybackPipeline(
             filter
         }
 
+    fun retireCaptionInputs(
+        removed: List<AribElementaryStream>,
+        forgetManagement: (TsPid) -> Unit,
+    ) {
+        runOnPlaybackExecutorBlocking {
+            for (stream in removed) {
+                val pid = stream.elementaryPid
+                val superimposed = TunerSelectionPolicy.isSuperimposeStream(stream)
+                val selection = activeSelection
+                if (superimposed && selection?.superimpose?.elementaryPid == pid) {
+                    val filter = superimposeFilter
+                    superimposeFilter = null
+                    activeSelection = selection.copy(superimpose = null)
+                    closeFilter(filter)
+                }
+                if (!superimposed && selection?.subtitle?.elementaryPid == pid) {
+                    val filter = subtitleFilter
+                    subtitleFilter = null
+                    activeSelection = selection.copy(subtitle = null)
+                    closeFilter(filter)
+                }
+                val sourceId =
+                    if (superimposed) {
+                        TunerSelectionPolicy.trackIdForSuperimpose(stream)
+                    } else {
+                        TunerSelectionPolicy.subtitleSourceId(stream)
+                    }
+                cancelCaptionManagementExpiry(sourceId)
+                forgetManagement(pid)
+            }
+        }
+    }
+
     fun refreshCaptionInputs(
         generation: Long,
         subtitle: AribElementaryStream?,

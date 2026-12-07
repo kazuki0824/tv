@@ -2081,17 +2081,33 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, subtitle, superimpose)
     }
 
+    // 完備したPMTに残る字幕ESの管理は、AV停止中も有効期限まで保持する。
+    fun retireMissingCaptionInputs(streams: List<AribElementaryStream>) {
+        if (captionStreamsByPid.isEmpty()) return
+        val pids =
+            streams
+                .filter { TunerSelectionPolicy.isCaptionStream(it) || TunerSelectionPolicy.isSuperimposeStream(it) }
+                .mapTo(mutableSetOf()) { it.elementaryPid }
+        val removed = captionStreamsByPid.values.filter { it.elementaryPid !in pids }
+        if (removed.isEmpty()) return
+        playbackPipeline.retireCaptionInputs(removed, ::forgetCaptionInput)
+    }
+
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
         val pid = stream.elementaryPid
         if (captionStreamsByPid[pid]?.sameCaptionSource(stream) == true) return
+        forgetCaptionInput(pid)
+        captionStreamsByPid[pid] = stream
+    }
+
+    private fun forgetCaptionInput(pid: TsPid) {
         captionStreamsByPid.remove(pid)
         captionLanguagesByPid.remove(pid)
         captionFactParsers[pid]?.let { parser ->
             parser.close()
             captionFactParsers.remove(pid, parser)
         }
-        captionStreamsByPid[pid] = stream
     }
 
     private fun captionPidFrom(trackId: String): TsPid? =

@@ -555,6 +555,25 @@ class PlaybackSurfaceWaitTest {
             check(afterRestart !== afterTagChange)
             deliverManagement(afterRestart, management, false)
             check(controller.tracksFor(listOf(newCaption)).single() == newTrack && captionLanguage() == null)
+
+            val alternateCaption = newCaption.copy(elementaryPid = TsPid(0x110))
+            controller.retireMissingCaptionInputs(listOf(alternateCaption))
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(afterRestart).closes == 1)
+            deliverManagement(afterRestart, management, false)
+            check(controller.tracksFor(listOf(newCaption)).isEmpty())
+            check(pipeline.start(tuner, channel, selection.copy(subtitle = alternateCaption)).startedAudio)
+            val alternate = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            deliverManagement(alternate, management, false)
+            check(controller.tracksFor(listOf(alternateCaption)).single().language == "jpn")
+
+            controller.retireMissingCaptionInputs(listOf(newCaption))
+            check(pipeline.start(tuner, channel, selection.copy(subtitle = newCaption)).startedAudio)
+            val returned = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            check(controller.tracksFor(listOf(newCaption, alternateCaption)).isEmpty())
+            val newManagement = superManagement.copyOf().apply { this[0] = 0x80.toByte() }
+            deliverManagement(returned, newManagement, false)
+            val returnedTrack = controller.tracksFor(listOf(newCaption)).single()
+            check(returnedTrack.language == "eng" && returnedTrack.captionFactParser !== newTrack.captionFactParser)
         }
     }
 
