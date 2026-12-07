@@ -1444,9 +1444,11 @@ class PlaybackPipeline(
 
     private fun releaseAudioOutput(bufferId: Int): MediaCodec.CodecException? {
         val output = outstandingAudioOutputs[bufferId]
-        if (output == null || !pendingAudioOutputReleases.add(bufferId)) return null
+        val decoder = audioDecoder?.takeIf { output != null && it.ownsCodec(output.codec) }
+        val reclaimed = decoder?.hasReclaimedCodec() == true
+        if (output == null || reclaimed || !pendingAudioOutputReleases.add(bufferId)) return null
         val result =
-            resourceCleanup.releaseOwned("audio codec出力 bufferId=$bufferId index=${output.index}", output.codec) {
+            releaseDecoderOutput(resourceCleanup, output.codec, onReclaimed = { decoder?.markCodecReclaimed() }) {
                 output.codec.releaseOutputBuffer(output.index, false)
                 if (outstandingAudioOutputs[bufferId] === output) {
                     outstandingAudioOutputs.remove(bufferId)
@@ -1753,8 +1755,26 @@ class PlaybackPipeline(
     // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
     @Suppress("TooManyFunctions")
     private abstract inner class DecoderPipeline : AutoCloseable {
+        private val codecReclaimed = AtomicBoolean(false)
+
+        fun ownsCodec(owner: MediaCodec): Boolean = codec === owner
+
+        fun hasReclaimedCodec(): Boolean = codecReclaimed.get()
+
+        fun markCodecReclaimed() {
+            codecReclaimed.set(true)
+        }
+
         protected fun releaseCurrentDecoderOutput(release: () -> Unit) {
-            releaseDecoderOutput(resourceCleanup, codec, release).getOrElse { error ->
+            if (hasReclaimedCodec()) return
+            val result =
+                releaseDecoderOutput(
+                    resourceCleanup,
+                    codec,
+                    onReclaimed = ::markCodecReclaimed,
+                    release = release,
+                )
+            result.getOrElse { error ->
                 if (error is MediaCodec.CodecException) throw error
                 throw IllegalStateException("MediaCodec出力bufferの解放が未完了です", error)
             }
@@ -1762,6 +1782,11 @@ class PlaybackPipeline(
 
         protected var codec: MediaCodec? = null
         private var decoderReleased = false
+
+        fun discardReclaimedOutputRetries() {
+            if (hasReclaimedCodec()) codec?.let(resourceCleanup::completeOwnedBy)
+        }
+
         private val configurationProbe by lazy { CodecHeaderProbe(configurationProbeKind) }
         private val pendingSamples = java.util.ArrayDeque<MediaSample>()
         private val availableInputIndexes = java.util.ArrayDeque<Int>()
@@ -2006,9 +2031,10 @@ class PlaybackPipeline(
                         ) {
                             val callbackAtNs = if (Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else 0L
                             enqueuePlaybackAction {
+                                if (hasReclaimedCodec()) return@enqueuePlaybackAction
                                 if (generation != playbackGeneration || this@DecoderPipeline.codec !== codec) {
                                     if (!decoderReleased) {
-                                        releaseDecoderOutput(resourceCleanup, codec) {
+                                        releaseDecoderOutput(resourceCleanup, codec, onReclaimed = ::markCodecReclaimed) {
                                             codec.releaseOutputBuffer(index, false)
                                         }
                                     }
@@ -2073,7 +2099,7 @@ class PlaybackPipeline(
                                 if (generation == playbackGeneration && this@DecoderPipeline.codec === codec) {
                                     val video = this@DecoderPipeline as? VideoDecoderPipeline
                                     if (video?.deferObsoleteSurfaceCallback(error) != true) {
-                                        handleCodecError(error, generation, this@DecoderPipeline is AudioDecoderPipeline)
+                                        onDecoderFailure(error)
                                     }
                                 }
                             }
@@ -2138,6 +2164,7 @@ class PlaybackPipeline(
                     }
                     null
                 } catch (error: RuntimeException) {
+                    if (isCodecReclaim(error)) markCodecReclaimed()
                     error
                 }
             submission.completed.complete(failure)
@@ -2289,7 +2316,9 @@ class PlaybackPipeline(
             val decoder = codec
             codec = null
             if (decoder != null) {
-                runCatching { decoder.stop() }.onFailure { Log.w(LogTags.TIS, "decoder stop に失敗しました", it) }
+                if (!hasReclaimedCodec()) {
+                    runCatching { decoder.stop() }.onFailure { Log.w(LogTags.TIS, "decoder stop に失敗しました", it) }
+                }
                 completeDecoderRelease(resourceCleanup, decoder, decoder::release) {
                     decoderReleased = true
                     val completedInputs = queuedSamples.values.toList()
@@ -2357,10 +2386,11 @@ class PlaybackPipeline(
             if (!renderSubmissions.remove(submission)) return
             val failure = submission.completed.getNow(null)
             val obsoleteSurface = isObsoleteSurface(failure)
+            if (isCodecReclaim(failure)) resourceCleanup.completeOwnedBy(submission.codec)
             val discardFailure =
-                if (failure != null && !obsoleteSurface) {
+                if (failure != null && !obsoleteSurface && !hasReclaimedCodec()) {
                     Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
-                    releaseDecoderOutput(resourceCleanup, submission.codec) {
+                    releaseDecoderOutput(resourceCleanup, submission.codec, onReclaimed = ::markCodecReclaimed) {
                         submission.codec.releaseOutputBuffer(submission.index, false)
                     }.exceptionOrNull() as? MediaCodec.CodecException
                 } else {
@@ -2498,6 +2528,10 @@ class PlaybackPipeline(
         @Suppress("MaxLineLength")
         override fun onDecoderFailure(error: RuntimeException) {
             if (error is MediaCodec.CodecException) {
+                if (isCodecReclaim(error)) {
+                    markCodecReclaimed()
+                    discardReclaimedOutputRetries()
+                }
                 handleCodecError(error, generation, isAudio = false)
                 return
             }
@@ -2561,13 +2595,16 @@ class PlaybackPipeline(
                     if (sync != null) blockedVideoOutputSync.set(sync)
                     val failure =
                         try {
-                            if (renderStopping.get()) {
-                                codec.releaseOutputBuffer(index, false)
-                            } else {
-                                codec.releaseOutputBuffer(index, presentationTimeUs * 1_000L)
+                            if (!hasReclaimedCodec()) {
+                                if (renderStopping.get()) {
+                                    codec.releaseOutputBuffer(index, false)
+                                } else {
+                                    codec.releaseOutputBuffer(index, presentationTimeUs * 1_000L)
+                                }
                             }
                             null
                         } catch (error: RuntimeException) {
+                            if (isCodecReclaim(error)) markCodecReclaimed()
                             error
                         } finally {
                             if (sync != null) blockedVideoOutputSync.compareAndSet(sync, null)
@@ -2651,6 +2688,10 @@ class PlaybackPipeline(
         @Suppress("MaxLineLength")
         override fun onDecoderFailure(error: RuntimeException) {
             if (error is MediaCodec.CodecException) {
+                if (isCodecReclaim(error)) {
+                    markCodecReclaimed()
+                    discardReclaimedOutputRetries()
+                }
                 handleCodecError(error, generation, isAudio = true)
                 return
             }
@@ -3646,6 +3687,7 @@ class PlaybackPipeline(
             "PLAYBACK_STOP_BEGIN inputId=$inputId sessionId=$sessionId generation=$playbackGeneration " +
                 "audioOutputs=${outstandingAudioOutputs.size} progress=${dataPathProgress.summary()}",
         )
+        videoDecoder?.discardReclaimedOutputRetries()
         resourceCleanup.retry()
         // 前回のMediaSync解放が未完了なら、同じownerにCodec/PCMを保持する。
         if (mediaSyncReleasePending) resourceCleanup.requireComplete()
@@ -3863,11 +3905,30 @@ class PlaybackPipeline(
             }
         }
 
+        private fun isCodecReclaim(error: Throwable?): Boolean =
+            error is MediaCodec.CodecException && error.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED
+
         internal fun releaseDecoderOutput(
             cleanup: ResourceCleanup,
             owner: Any? = null,
+            onReclaimed: () -> Unit = {},
             release: () -> Unit,
-        ): Result<Unit> = cleanup.releaseOwned("MediaCodec出力buffer", owner, release)
+        ): Result<Unit> {
+            var terminal: MediaCodec.CodecException? = null
+            val result =
+                cleanup.releaseOwned("MediaCodec出力buffer", owner) {
+                    try {
+                        release()
+                    } catch (error: MediaCodec.CodecException) {
+                        if (!isCodecReclaim(error)) throw error
+                        // 終端Codecにindexを返す義務は失効する。参照の破棄はCodec本体の解放成功まで行わない。
+                        terminal = error
+                        onReclaimed()
+                        owner?.let(cleanup::completeOwnedBy)
+                    }
+                }
+            return terminal?.let { Result.failure(it) } ?: result
+        }
 
         internal fun completeStopAfterResourceRelease(
             unregister: () -> Unit,
