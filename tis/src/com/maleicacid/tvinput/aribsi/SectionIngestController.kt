@@ -156,8 +156,9 @@ class SectionIngestController(
 
     internal fun registrationForCompletePmt(
         pid: TsPid,
+        serviceId: Int,
         section: ByteArray,
-    ): ServiceRegistrationSnapshot? = engine.registrationForCompletePmt(pid, section)
+    ): ServiceRegistrationSnapshot? = engine.registrationForCompletePmt(pid, serviceId, section)
 
     internal fun tryRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
 

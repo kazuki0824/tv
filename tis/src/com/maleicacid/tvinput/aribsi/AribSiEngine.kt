@@ -29,10 +29,15 @@ class AribSiEngine(
 
     internal fun registrationForCompletePmt(
         pid: TsPid,
+        serviceId: Int,
         section: ByteArray,
     ): ServiceRegistrationSnapshot? =
         lock.withLock {
-            if (nativeParser.hasCompletePmtSection(pid, section)) nativeParser.serviceRegistrationSnapshot() else null
+            if (nativeParser.hasCompletePmtSection(pid, serviceId, section)) {
+                nativeParser.serviceRegistrationSnapshot()
+            } else {
+                null
+            }
         }
 
     fun takeProgramPublishSnapshot(): ProgramPublishSnapshot =

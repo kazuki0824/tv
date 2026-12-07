@@ -1151,11 +1151,15 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _this: JObject<'_>,
     handle: jlong,
     pid: jint,
+    service_id: jint,
     section: JByteArray<'_>,
 ) -> jint {
     if !(0..=0x1fff).contains(&pid) {
         return STATUS_INVALID_PID;
     }
+    let Ok(service_id) = u16::try_from(service_id) else {
+        return STATUS_INVALID_SECTION;
+    };
     let Ok(section) = env.convert_byte_array(section) else {
         return STATUS_JNI_ERROR;
     };
@@ -1163,7 +1167,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         jint::from(
             state
                 .collector
-                .has_complete_pmt_section(pid as u16, &section),
+                .has_complete_pmt_section(pid as u16, service_id, &section),
         )
     })
 }

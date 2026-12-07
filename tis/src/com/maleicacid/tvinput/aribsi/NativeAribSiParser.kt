@@ -69,10 +69,11 @@ class NativeAribSiParser : AutoCloseable {
 
     internal fun hasCompletePmtSection(
         pid: TsPid,
+        serviceId: Int,
         section: ByteArray,
     ): Boolean {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        val result = nativeHasCompletePmtSection(handle, pid.value, section)
+        val result = nativeHasCompletePmtSection(handle, pid.value, serviceId, section)
         check(result >= 0) { "PMT sectionの照合に失敗しました status=$result" }
         return result == 1
     }
@@ -273,6 +274,7 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeHasCompletePmtSection(
         handle: Long,
         pid: Int,
+        serviceId: Int,
         section: ByteArray,
     ): Int
 

@@ -648,6 +648,11 @@ class PlaybackSurfaceWaitTest {
             check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
             controller.onSection(pmtPid, sectionBytes(current))
             val reconciled = checkNotNull(ReflectionHelpers.getField<Any?>(controller, "lastCheckedCaptionPmt"))
+            // 同じPIDで別のprogram_numberが流れても、選局中サービスの照合結果を保持する。
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0002c10000e101f00003e101f00006e110f008520131fd03000801e5c32fcd"),
+            )
             controller.onSection(pmtPid, sectionBytes(current))
             check(ReflectionHelpers.getField<Any>(controller, "lastCheckedCaptionPmt") === reconciled)
         }
@@ -685,7 +690,7 @@ class PlaybackSurfaceWaitTest {
         val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
         val tables =
             listOf(
-                TsPid.PAT to "00b00d0011c100000001e1004521f9b6",
+                TsPid.PAT to "00b0110011c100000001e1000002e100340cca1a",
                 TsPid.SDT_BAT to "42f0180011c100000022000001fc80074805010002543128d78c81",
                 TsPid.NIT to "40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465",
             )

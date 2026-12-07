@@ -2103,7 +2103,8 @@ class TunerController(
         val previous = lastCheckedCaptionPmt
         if (previous?.pid == pid && section.contentEquals(previous.section)) return
         val channel = currentTune?.takeIf { it.uri != null || tvInputSessionId != null } ?: return
-        val snapshot = sectionIngestController?.registrationForCompletePmt(pid, section) ?: return
+        val snapshot =
+            sectionIngestController?.registrationForCompletePmt(pid, channel.serviceKey.serviceId, section) ?: return
         val facts =
             snapshot.semanticFactsByServiceKey[channel.serviceKey]
                 ?.takeIf { it.pmtPid == pid && it.pmtParsed } ?: return
