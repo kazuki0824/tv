@@ -360,6 +360,7 @@ class TunerController(
     internal var sectionFilterTargets: Set<ServiceKey> = emptySet()
         private set
     private var terrestrialEitPids = listOf(TsPid.EIT)
+    private val collectingEpg: Boolean get() = currentTune?.uri == null && sectionFilterTargets.isNotEmpty()
     private var eitPfActualOnly = false
     private val failedTerrestrialEitPids = linkedSetOf<TsPid>()
     private val sectionPidsDeniedByTuner = mutableSetOf<TsPid>()
@@ -1243,7 +1244,7 @@ class TunerController(
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
         tuneGeneration = generation
         completeTuneInitialization(
-            prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly) },
+            prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null) },
             commit = {
                 if (isSetupCancelled()) return@completeTuneInitialization
                 currentTune = channel
@@ -1260,6 +1261,7 @@ class TunerController(
     private fun prepareInitialSectionFiltersOnController(
         generation: Long,
         eitPfActualOnly: Boolean,
+        forLive: Boolean,
     ) {
         initialSectionPids.forEach { pid ->
             if (isSetupCancelled()) return
@@ -1268,7 +1270,14 @@ class TunerController(
                     createSectionFilter(pid, generation, eitPfActualOnly)
                 }
             if (isSetupCancelled()) return
-            check(handle.isOpen) { "初期section filterを開始できません pid=$pid" }
+            val optionalEit = pid == TsPid.EIT && (forLive || eitPfActualOnly || frontendLeaseType == FrontendSettings.TYPE_ISDBT)
+            if (optionalEit) {
+                if (!handle.isOpen && frontendLeaseType == FrontendSettings.TYPE_ISDBT && pid !in sectionPidsDeniedByTuner) {
+                    failedTerrestrialEitPids += pid
+                }
+            } else {
+                check(handle.isOpen) { "初期section filterを開始できません pid=$pid" }
+            }
         }
         Log.d(LogTags.TIS, "初期 section filter を開きます inputId=$inputId pids=${sectionFilterHandles.keys} generation=$generation")
     }
@@ -1297,8 +1306,11 @@ class TunerController(
     }
 
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
-        val requested = pid !in eitLayerPids || pid in terrestrialEitPids
-        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT || !requested) return false
+        val canReplaceEit =
+            pid !in eitLayerPids ||
+                (collectingEpg && pid in terrestrialEitPids) ||
+                (currentTune?.uri != null && pid == terrestrialEitPids.firstOrNull())
+        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT || !canReplaceEit) return false
         val lower =
             terrestrialEitPids
                 .asReversed()
@@ -1331,7 +1343,7 @@ class TunerController(
             filter = open()
         }
         // 必須PMTの再評価は媒体に依存しない。地上EITへの適用はSDT側で絞る。
-        if (tuneAccepted && !isSetupCancelled()) {
+        if (!isSetupCancelled() && (tuneAccepted || frontendLeaseType == FrontendSettings.TYPE_ISDBT)) {
             if (filter == null) sectionPidsDeniedByTuner += pid else sectionPidsDeniedByTuner -= pid
         }
         return filter
@@ -1717,20 +1729,28 @@ class TunerController(
         val ingest = sectionIngestController ?: return null
         val snapshot = ingest.tryRegistrationSnapshot() ?: return null
         // 実際のopen拒否が続く間だけSDT先頭sectionで購読順を回す。
-        val constrained = terrestrialEitPids.any { it in failedTerrestrialEitPids && it in sectionPidsDeniedByTuner }
+        val constrained = collectingEpg && terrestrialEitPids.any { it in failedTerrestrialEitPids && it in sectionPidsDeniedByTuner }
         val order =
             when {
                 !constrained -> emptyList()
                 firstSection -> terrestrialEitPids.drop(1) + terrestrialEitPids.first()
                 else -> terrestrialEitPids
             }
-        val pids = ingest.terrestrialEitPids(snapshot, sectionFilterTargets, order, eitPfActualOnly)
+        val pids =
+            ingest.terrestrialEitPids(
+                snapshot,
+                sectionFilterTargets,
+                order,
+                eitPfActualOnly,
+                preferBasic = currentTune?.uri != null,
+            )
         // SDKのopen拒否だけを次のSDT周期で再評価する。configure/start失敗は要求継続中のまま保持する。
-        val retryOpen = firstSection && failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
-        if (pids != terrestrialEitPids || retryOpen) {
-            terrestrialEitPids = pids
-            updateTerrestrialEitFilters(generation)
+        if (collectingEpg && firstSection) failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
+        if (currentTune?.uri != null && pids.firstOrNull() != terrestrialEitPids.firstOrNull()) {
+            pids.firstOrNull()?.takeIf { it in sectionPidsDeniedByTuner }?.let { failedTerrestrialEitPids.remove(it) }
         }
+        terrestrialEitPids = pids
+        updateTerrestrialEitFilters(generation)
         return snapshot
     }
 
@@ -2607,8 +2627,8 @@ class TunerController(
                 WellKnownSectionPid.CAT,
                 WellKnownSectionPid.NIT,
                 WellKnownSectionPid.SDT_BAT,
-                WellKnownSectionPid.EIT,
                 WellKnownSectionPid.TDT,
+                WellKnownSectionPid.EIT,
             )
 
         /** 既存controller executorで失効を先に確定し、解放失敗なら呼出元の新tuneへ進まない。 */
