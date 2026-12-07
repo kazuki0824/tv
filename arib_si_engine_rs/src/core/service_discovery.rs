@@ -2638,7 +2638,20 @@ mod tests {
         let stale = section_with_crc(stale);
         collector.push_section(0x100, &stale);
         assert!(!collector.has_complete_pmt_section(0x100, &stale));
-        assert_eq!(collector.state().snapshot.services[0].streams.len(), 1);
+        for number in 0..=1 {
+            let mut invalid = body.clone();
+            invalid[5] = 0xc3;
+            invalid[6] = number;
+            invalid[7] = 1;
+            invalid[14] = 0x10;
+            let invalid = section_with_crc(invalid);
+            assert!(parse_section_header(&invalid).is_none());
+            collector.push_section(0x100, &invalid);
+            assert!(!collector.has_complete_pmt_section(0x100, &invalid));
+        }
+        assert!(collector.has_complete_pmt_section(0x100, &current));
+        let first_pid = collector.state().snapshot.services[0].streams[0].elementary_pid;
+        assert_eq!(first_pid, 0x101);
         let mut conflicting = body.clone();
         conflicting[9] = 2;
         collector.push_section(0x100, &section_with_crc(conflicting));

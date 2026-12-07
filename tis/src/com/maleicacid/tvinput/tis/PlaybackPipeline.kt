@@ -46,6 +46,7 @@ class PlaybackPipeline(
     private val sessionId: String?,
     private val sessionContext: Context? = null,
     private val onCaptionInputStarted: (AribElementaryStream) -> Unit = {},
+    private val isCaptionInputCurrent: (AribElementaryStream) -> Boolean = { true },
 ) : AutoCloseable {
     private val executor =
         LifecycleSerialExecutor(
@@ -1162,13 +1163,16 @@ class PlaybackPipeline(
         subtitle: AribElementaryStream?,
         superimpose: AribElementaryStream?,
     ) {
+        if (subtitle == null && superimpose == null) return
         runOnPlaybackExecutorBlocking {
             if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
             val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking
             subtitle
+                ?.takeIf(isCaptionInputCurrent)
                 ?.takeIf { subtitleFilter == null || !it.sameCaptionSource(activeSelection?.subtitle) }
                 ?.let { replaceCaptionInput(tuner, it, superimpose = false) }
             superimpose
+                ?.takeIf(isCaptionInputCurrent)
                 ?.takeIf { superimposeFilter == null || !it.sameCaptionSource(activeSelection?.superimpose) }
                 ?.let { replaceCaptionInput(tuner, it, superimpose = true) }
         }
@@ -1215,6 +1219,7 @@ class PlaybackPipeline(
         runCatching {
             val pid = stream.elementaryPid
             val pidValue = pid.value
+            check(isCaptionInputCurrent(stream)) { "確定PMTにない字幕入力です pid=$pid" }
             require(if (superimpose) TunerSelectionPolicy.isSuperimposeStream(stream) else TunerSelectionPolicy.isCaptionStream(stream)) {
                 "caption kindとstreamが一致しません pid=$pid superimpose=$superimpose"
             }

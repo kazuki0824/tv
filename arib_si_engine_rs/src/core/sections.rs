@@ -212,6 +212,10 @@ pub fn parse_section_header(section: &[u8]) -> Option<SectionHeader> {
         } else {
             (None, None, None, None, None)
         };
+    // H.222.0 2.4.4.10: 各program_numberのPMTはsection番号・末尾番号どちらも0。
+    if section[0] == 0x02 && (section_number != Some(0) || last_section_number != Some(0)) {
+        return None;
+    }
     Some(SectionHeader {
         table_id: section[0],
         syntax,

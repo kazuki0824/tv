@@ -311,7 +311,14 @@ class TunerController(
     private val captionLanguagesByPid = ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>()
     private val captionFactParsers = ConcurrentHashMap<TsPid, NativeAribCaptionFactParser>()
     private val captionStreamsByPid = ConcurrentHashMap<TsPid, AribElementaryStream>()
-    private var lastCheckedCaptionPmt: Pair<TsPid, ByteArray>? = null
+
+    private data class CaptionPmt(
+        val pid: TsPid,
+        val section: ByteArray?,
+        val sources: Map<TsPid, AribElementaryStream>,
+    )
+
+    @Volatile private var lastCheckedCaptionPmt: CaptionPmt? = null
 
     @Volatile private var latestBroadcastClockAuthority: AribBroadcastClock.AuthoritySample? = null
 
@@ -344,7 +351,13 @@ class TunerController(
     private val sectionMalformedCounters = linkedMapOf<TsPid, Int>()
     private val sectionOversizedCounters = linkedMapOf<TsPid, Int>()
     private val playbackPipeline =
-        PlaybackPipeline(inputId, tvInputSessionId, sessionContext, onCaptionInputStarted = ::prepareCaptionInput)
+        PlaybackPipeline(
+            inputId,
+            tvInputSessionId,
+            sessionContext,
+            onCaptionInputStarted = ::prepareCaptionInput,
+            isCaptionInputCurrent = ::isCaptionInputCurrent,
+        )
 
     // close成功後の再生成失敗は次の公開操作で再試行する。閉鎖済みinstanceは再利用しない。
     private fun availableTuner(): Tuner? {
@@ -1541,7 +1554,9 @@ class TunerController(
     fun closeSectionFilter(pid: TsPid): Unit = callOnController { closeSectionFilterOnController(pid) }
 
     private fun closeSectionFilterOnController(pid: TsPid) {
-        if (lastCheckedCaptionPmt?.first == pid) lastCheckedCaptionPmt = null
+        lastCheckedCaptionPmt?.let {
+            if (it.pid == pid) lastCheckedCaptionPmt = it.copy(section = null)
+        }
         sectionFilters.remove(pid)
         val handle = sectionFilterHandles[pid] ?: return
         try {
@@ -2084,30 +2099,43 @@ class TunerController(
         section: ByteArray,
         accepted: Boolean,
     ) {
-        if (section.firstOrNull() != PMT) return
+        if (!accepted || section.firstOrNull() != PMT) return
         val previous = lastCheckedCaptionPmt
-        if (accepted && previous?.first == pid && section.contentEquals(previous.second)) return
-        lastCheckedCaptionPmt = null
-        if (!accepted || captionStreamsByPid.isEmpty()) return
-        val key = currentTune?.serviceKey ?: return
+        if (previous?.pid == pid && section.contentEquals(previous.section)) return
+        val channel = currentTune?.takeIf { it.uri != null || tvInputSessionId != null } ?: return
         val snapshot = sectionIngestController?.registrationForCompletePmt(pid, section) ?: return
-        val facts = snapshot.semanticFactsByServiceKey[key]?.takeIf { it.pmtPid == pid && it.pmtParsed } ?: return
-        retireReplacedCaptionInputs(facts.elementaryStreams)
-        // 版番号を判断に使わず、直前に照合した完全なPMTだけを1件保持する。
-        lastCheckedCaptionPmt = pid to section.copyOf()
+        val facts =
+            snapshot.semanticFactsByServiceKey[channel.serviceKey]
+                ?.takeIf { it.pmtPid == pid && it.pmtParsed } ?: return
+        updateCaptionPmt(pid, section, facts.elementaryStreams)
     }
 
-    // 完備したPMTに残る同一構成の字幕ESは、AV停止中も管理を有効期限まで保持する。
-    private fun retireReplacedCaptionInputs(streams: List<AribElementaryStream>) {
+    // 確定PMTをFilterの作成・退役と同じownerで反映し、古いSession選択による復活を防ぐ。
+    private fun updateCaptionPmt(
+        pid: TsPid,
+        section: ByteArray,
+        streams: List<AribElementaryStream>,
+    ) {
         val captionByPid =
             streams
                 .filter { TunerSelectionPolicy.isCaptionStream(it) || TunerSelectionPolicy.isSuperimposeStream(it) }
                 .associateBy { it.elementaryPid }
+        val current = CaptionPmt(pid, section.copyOf(), captionByPid)
+        if (captionByPid.isEmpty() && lastCheckedCaptionPmt?.sources.isNullOrEmpty() && captionStreamsByPid.isEmpty()) {
+            lastCheckedCaptionPmt = current
+            return
+        }
         playbackPipeline.retireCaptionInputs(
-            { captionStreamsByPid.values.filter { !it.sameCaptionSource(captionByPid[it.elementaryPid]) } },
+            {
+                lastCheckedCaptionPmt = current
+                captionStreamsByPid.values.filter { !isCaptionInputCurrent(it) }
+            },
             ::forgetCaptionInput,
         )
     }
+
+    private fun isCaptionInputCurrent(stream: AribElementaryStream): Boolean =
+        lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
 
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {

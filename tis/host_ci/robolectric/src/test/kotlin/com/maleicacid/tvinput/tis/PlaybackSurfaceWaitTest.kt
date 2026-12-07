@@ -593,6 +593,10 @@ class PlaybackSurfaceWaitTest {
             verifyCoalescedCaptionUpdates(session, controller, pipeline, newService, signature)
             val superOnSamePid = newCaption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x00)
             val superSelection = selection.copy(subtitle = null, superimpose = superOnSamePid)
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001d30000e101f00003e101f00006e114f008520131fd030008005c16979b"),
+            )
             check(pipeline.start(tuner, channel, superSelection).startedAudio)
             verifyCoalescedSuperimposeUpdates(controller, pipeline, superSelection, pmtPid)
         }
@@ -622,6 +626,15 @@ class PlaybackSurfaceWaitTest {
             val before = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
             controller.onSection(pmtPid, sectionBytes(intermediate))
             check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(before).closes == 1)
+            // Sessionは中間PMTより前に取得したserviceをまだ保持している。
+            check(
+                ReflectionHelpers.callInstanceMethod<Boolean>(
+                    session,
+                    "maybeStartPlayback",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                ),
+            )
+            check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
             controller.onSection(pmtPid, sectionBytes(current))
             check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
             check(
@@ -647,10 +660,6 @@ class PlaybackSurfaceWaitTest {
         pmtPid: TsPid,
     ) {
         val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
-        controller.onSection(
-            pmtPid,
-            sectionBytes("02b01f0001d30000e101f00003e101f00006e114f008520131fd030008005c16979b"),
-        )
         val before = ReflectionHelpers.getField<Filter>(pipeline, "superimposeFilter")
         controller.onSection(
             pmtPid,
@@ -745,6 +754,45 @@ class PlaybackSurfaceWaitTest {
                     check(state.get(session) == before)
                     check((diagnostic.get(session) as String).contains("START_WAITING_SURFACE"))
                 }
+            }
+        }
+        verifyCaptionlessRefreshWhilePlaybackOwnerIsBusy()
+    }
+
+    private fun verifyCaptionlessRefreshWhilePlaybackOwnerIsBusy() {
+        withSurfaceWaitSession(audioOnly = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
+                    session,
+                    "playbackSignatureFor",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                )
+            val playing = PlaybackStartState.Started(signature, 7L)
+            ReflectionHelpers.setField(session, "playbackState", playing)
+            ReflectionHelpers.setField(pipeline, "playbackGeneration", playing.pipelineGeneration)
+            val busy = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            executor.executeData {
+                busy.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            try {
+                check(busy.await(5, TimeUnit.SECONDS))
+                check(
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        session,
+                        "maybeStartPlayback",
+                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ),
+                )
+                check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+            } finally {
+                resume.countDown()
             }
         }
     }
