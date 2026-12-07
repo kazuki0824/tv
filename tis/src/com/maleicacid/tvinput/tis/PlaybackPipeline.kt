@@ -123,6 +123,7 @@ class PlaybackPipeline(
         val codec: MediaCodec,
         val index: Int,
         val completed: java.util.concurrent.CompletableFuture<RuntimeException?>,
+        var deferredFatal: MediaCodec.CodecException? = null,
     )
 
     private data class InputSubmission(
@@ -2070,7 +2071,10 @@ class PlaybackPipeline(
                         ) {
                             enqueuePlaybackControl {
                                 if (generation == playbackGeneration && this@DecoderPipeline.codec === codec) {
-                                    handleCodecError(error, generation, this@DecoderPipeline is AudioDecoderPipeline)
+                                    val video = this@DecoderPipeline as? VideoDecoderPipeline
+                                    if (video?.deferObsoleteSurfaceCallback(error) != true) {
+                                        handleCodecError(error, generation, this@DecoderPipeline is AudioDecoderPipeline)
+                                    }
                                 }
                             }
                         }
@@ -2331,34 +2335,63 @@ class PlaybackPipeline(
                 "renderSubmissions=${renderSubmissions.size} " +
                 "nativeRenderPending=${renderSubmissions.count { !it.completed.isDone }}"
 
+        // Codec2は無効なSurfaceでUNKNOWN_ERRORの通知を先に送る。進行中の描画の結果と合わせて判定する。
+        fun deferObsoleteSurfaceCallback(error: MediaCodec.CodecException): Boolean {
+            if (error.errorCode != CODEC_UNKNOWN_ERROR || error.isRecoverable || error.isTransient) return false
+            val submission =
+                renderSubmissions.firstOrNull {
+                    !it.completed.isDone || isObsoleteSurface(it.completed.getNow(null))
+                }
+            submission?.deferredFatal = error
+            return submission != null
+        }
+
+        private fun isObsoleteSurface(error: RuntimeException?): Boolean =
+            error is MediaCodec.CodecException && error.errorCode == CODEC_RENDER_NO_INIT
+
         // 完了と失敗の処理はplayback owner上で行い、native render threadでは状態を変更しない。
         private fun consumeRenderSubmission(
             submission: RenderSubmission,
             stopping: Boolean,
         ) {
             if (!renderSubmissions.remove(submission)) return
-            val failure = submission.completed.getNow(null) ?: return
-            Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
+            val failure = submission.completed.getNow(null)
+            val obsoleteSurface = isObsoleteSurface(failure)
             val discardFailure =
-                releaseDecoderOutput(resourceCleanup, submission.codec) {
-                    submission.codec.releaseOutputBuffer(submission.index, false)
-                }.exceptionOrNull() as? MediaCodec.CodecException
-            if (!stopping && generation == playbackGeneration && codec === submission.codec) {
-                // 描画後の返却拒否は元障害を上書きしない。ただし資源回収が判明した場合は再取得を予約しない。
-                val reportedFailure =
-                    if (discardFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) {
-                        discardFailure
-                    } else {
-                        failure
-                    }
-                if (reportedFailure is MediaCodec.CodecException && reportedFailure.errorCode == CODEC_RENDER_NO_INIT) {
-                    failPlayback(
-                        generation,
-                        PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
-                        reportedFailure.diagnosticInfo,
-                    )
+                if (failure != null && !obsoleteSurface) {
+                    Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
+                    releaseDecoderOutput(resourceCleanup, submission.codec) {
+                        submission.codec.releaseOutputBuffer(submission.index, false)
+                    }.exceptionOrNull() as? MediaCodec.CodecException
                 } else {
-                    onDecoderFailure(reportedFailure)
+                    null
+                }
+
+            if (!stopping && generation == playbackGeneration && codec === submission.codec) {
+                val codecFailure = failure as? MediaCodec.CodecException
+                when {
+                    discardFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED -> {
+                        onDecoderFailure(discardFailure)
+                    }
+
+                    codecFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED -> {
+                        onDecoderFailure(codecFailure)
+                    }
+
+                    obsoleteSurface -> {
+                        // MediaCodecはNO_INITを返す前に出力indexの所有を手放している。
+                        val codecError = failure as MediaCodec.CodecException
+                        failPlayback(
+                            generation,
+                            PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
+                            codecError.diagnosticInfo,
+                        )
+                    }
+
+                    // 描画経路とは独立したfatal通知を維持する。
+                    else -> {
+                        (submission.deferredFatal ?: failure)?.let(::onDecoderFailure)
+                    }
                 }
             }
         }
@@ -3780,6 +3813,7 @@ class PlaybackPipeline(
     companion object {
         // Android 15 MediaCodec::onReleaseOutputBuffer: obsolete Surface の NO_INIT。
         private const val CODEC_RENDER_NO_INIT = -19
+        private const val CODEC_UNKNOWN_ERROR = Int.MIN_VALUE
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 

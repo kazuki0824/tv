@@ -2185,43 +2185,73 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
-    fun renderFailurePrioritizesReclaimDuringDiscard() {
-        // NO_INITは描画先の無効化、EACCESは返却済みindexの非描画返却に対応する。
-        val renderFailure = codecException(-19, 0)
+    fun obsoleteRenderSurfaceHandlesBothCallbackOrdersAndReclaim() {
+        val unknown = Int.MIN_VALUE
         val reclaimed = MediaCodec.CodecException.ERROR_RECLAIMED
-        for (discardCode in listOf(null, -13, reclaimed)) {
-            Fixture().use { fixture ->
-                ShadowMediaCodecList.reset()
-                fixture.decoder()
-                val codec = fixture.attachCodec()
-                val native = Shadow.extract<NativeCodec>(codec)
-                native.onOutputRelease = { throw renderFailure }
-                val discardFailure = discardCode?.let { codecException(it, 0) }
-                native.nextDiscardFailure = discardFailure
-                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
-                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
-                // 描画workerの完了通知がownerへ投入された後に状態を検査する。
-                val nativeDone = CountDownLatch(1)
-                ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler").post { nativeDone.countDown() }
-                assertTrue(nativeDone.await(5, TimeUnit.SECONDS))
-                fixture.drain()
-                val failure = fixture.unavailable.single()
-                val expected =
-                    if (discardCode == reclaimed) {
-                        PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
-                    } else {
-                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
-                    }
-                assertEquals(expected, failure.reason)
-                assertEquals(7L, failure.generation)
-                assertEquals(
-                    if (discardCode == reclaimed) requireNotNull(discardFailure).diagnosticInfo else renderFailure.diagnosticInfo,
-                    failure.detail,
-                )
-                assertEquals(1, native.decoderReleases)
-                assertFalse(ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup").hasPending)
+        val renderFailed = PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
+        val resourcesReclaimed = PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+        val fatal = PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
+        verifyRenderCallback(-19, unknown, callbackFirst = true, expected = renderFailed)
+        verifyRenderCallback(-19, unknown, callbackFirst = false, expected = renderFailed)
+        verifyRenderCallback(-19, reclaimed, callbackFirst = true, expected = resourcesReclaimed)
+        verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyRenderCallback(
+        renderCode: Int?,
+        callbackCode: Int,
+        callbackFirst: Boolean,
+        expected: PlaybackPipeline.PlaybackUnavailableReason,
+    ) {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val renderResume = CountDownLatch(1)
+            native.onOutputRelease = {
+                check(renderResume.await(5, TimeUnit.SECONDS))
+                renderCode?.let { throw codecException(it, 0) }
             }
+            // 返却済みindexへ誤って触れた場合は試験で検知する。
+            native.nextDiscardFailure = codecException(-13, 0)
+            postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+            try {
+                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+                if (callbackFirst) deliverRenderErrorCallback(fixture, codec, callbackCode)
+                if (callbackFirst && callbackCode == Int.MIN_VALUE) fixture.drain()
+            } finally {
+                renderResume.countDown()
+            }
+            awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+            fixture.drain()
+            if (!callbackFirst) {
+                deliverRenderErrorCallback(fixture, codec, callbackCode)
+                fixture.drain()
+            }
+            val failure = fixture.unavailable.single()
+            assertEquals(expected, failure.reason)
+            assertEquals(7L, failure.generation)
+            assertEquals(1, native.decoderReleases)
+            assertTrue(native.releasedIndexes.isEmpty())
+            assertEquals(-13, native.nextDiscardFailure?.errorCode)
         }
+    }
+
+    private fun deliverRenderErrorCallback(
+        fixture: Fixture,
+        codec: MediaCodec,
+        code: Int,
+    ) {
+        postCodecCallback(codec, 3, 0, codecException(code, 0))
+        awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+    }
+
+    private fun awaitHandler(handler: Handler) {
+        val completed = CountDownLatch(1)
+        check(handler.post { completed.countDown() })
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
     }
 
     @Test
@@ -2411,7 +2441,7 @@ class PlaybackFilterAdmissionTest {
     @Test
     @Config(shadows = [AvailableDecoder::class, FailingDecoder::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun synchronousCodecCreationFailurePreservesRecoveryPolicy() {
-        // Android 15 native_setup: NO_MEMORY is reported with ACTION_CODE_TRANSIENT.
+        // Android 15のnative_setupはNO_MEMORYをACTION_CODE_TRANSIENTで通知する。
         FailingDecoder.failure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, 1)
         for (audio in listOf(false, true)) {
             checkCodecStartupFailure(audio, PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR)
@@ -2424,7 +2454,7 @@ class PlaybackFilterAdmissionTest {
         for (audio in listOf(false, true)) {
             val mime = if (audio) MediaFormat.MIMETYPE_AUDIO_MPEG else MediaFormat.MIMETYPE_VIDEO_MPEG2
             registerTestDecoder(mime, audio, PlaybackPipeline.VideoCodecKind.MPEG2)
-            // Android 15 native_start reports NO_MEMORY through the default fatal action.
+            // Android 15のnative_startはNO_MEMORYを既定の終端エラーとして通知する。
             NativeCodec.startFailure = codecException(MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE, 0)
             try {
                 val expected =
@@ -2449,7 +2479,7 @@ class PlaybackFilterAdmissionTest {
                 ShadowMediaCodecList.reset()
                 fixture.decoder(audio = audio)
                 val codec = fixture.attachCodec(audio = audio)
-                // Android 15 CB_ERROR forwards the native actionCode to Callback.onError.
+                // Android 15のCB_ERRORはnativeのactionCodeをCallback.onErrorに渡す。
                 postCodecCallback(codec, 3, 0, codecException(-1, 2))
                 val delivered = CountDownLatch(1)
                 ReflectionHelpers
