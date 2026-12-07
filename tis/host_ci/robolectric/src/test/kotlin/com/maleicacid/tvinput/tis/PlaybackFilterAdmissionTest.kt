@@ -2291,6 +2291,7 @@ class PlaybackFilterAdmissionTest {
 
     private fun verifyAudioReclaimDuringFailure(retryOnly: Boolean) {
         Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
             fixture.decoder()
             val video = fixture.attachCodec()
             val audio = fixture.prepareConsumedAudioOutput()
