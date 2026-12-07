@@ -2135,10 +2135,10 @@ class TunerController(
             }
             facts?.management?.let { management ->
                 captionLanguagesByPid[pid] = management.languages
-                playbackPipeline.scheduleCaptionManagementExpiry(generation, trackId, receivedAtMillis) {
+                playbackPipeline.scheduleCaptionManagementExpiry(trackId, receivedAtMillis) { currentGeneration ->
                     if (captionFactParsers[pid] === factParser && captionLanguagesByPid.remove(pid) != null) {
                         factParser.reset()
-                        onManagementExpired(generation, trackId)
+                        onManagementExpired(currentGeneration, trackId)
                     }
                 }
             }

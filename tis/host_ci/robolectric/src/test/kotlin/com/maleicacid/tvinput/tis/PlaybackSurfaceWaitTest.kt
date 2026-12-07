@@ -216,8 +216,7 @@ class PlaybackSurfaceWaitTest {
             check(expected.any { it ushr 24 != 0 } && actual.contentEquals(expected))
             if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
             if (resumedManagement != null) {
-                checkNotNull(retiredAlarm).onAlarm()
-                awaitSession(session)
+                fireCaptionExpiry(checkNotNull(retiredAlarm), session, pipeline)
                 awaitCaption()
                 check(overlayPixels(overlay).contentEquals(actual))
                 val beforeSleep = SystemClock.uptimeMillis()
@@ -266,26 +265,33 @@ class PlaybackSurfaceWaitTest {
         session: MaleicacidLiveSession,
         pipeline: PlaybackPipeline,
         management: RealTsCaptionFactTest.CaptionPes,
-    ): AlarmManager.OnAlarmListener {
+    ): ShadowAlarmManager.ScheduledAlarm {
         ReflectionHelpers.setField(pipeline, "playbackGeneration", 6L)
         deliver(session, "subtitle:272", management, generation = 6L)
         val alarms = captionAlarms()
         val retired = alarms.scheduledAlarms.single { it.tag == "字幕管理" }
         pipeline.stop()
         check(pipeline.playbackGeneration == 7L)
-        check(retired !in alarms.scheduledAlarms)
+        check(retired in alarms.scheduledAlarms)
         ShadowSystemClock.advanceBy(Duration.ofSeconds(10))
-        return checkNotNull(retired.onAlarmListener)
+        return retired
     }
 
     private fun awaitManagementExpiry(
         session: MaleicacidLiveSession,
         pipeline: PlaybackPipeline,
     ) {
-        val alarms = captionAlarms()
-        val due = alarms.scheduledAlarms.single { it.tag == "字幕管理" }
-        check(due.type == AlarmManager.ELAPSED_REALTIME && due.triggerAtMs <= SystemClock.elapsedRealtime())
-        alarms.fireAlarm(due)
+        val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
+        fireCaptionExpiry(due, session, pipeline)
+    }
+
+    private fun fireCaptionExpiry(
+        due: ShadowAlarmManager.ScheduledAlarm,
+        session: MaleicacidLiveSession,
+        pipeline: PlaybackPipeline,
+    ) {
+        check(due.getType() == AlarmManager.ELAPSED_REALTIME && due.triggerAtMs <= SystemClock.elapsedRealtime())
+        captionAlarms().fireAlarm(due)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         val expiryDelivered = CountDownLatch(1)
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")

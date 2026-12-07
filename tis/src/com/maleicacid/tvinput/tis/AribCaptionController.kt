@@ -322,7 +322,8 @@ class AribCaptionController(
         }
     }
 
-    fun flushForSubtitleContinuityLoss() = enqueuePresentationChange { true }
+    fun flushForSubtitleContinuityLoss(sourceId: String? = null) =
+        enqueuePresentationChange { sourceId == null || shouldDrawCaption(true, selectedTrack?.id, sourceId) }
 
     private fun recordNoPtsRejected(trackId: String?) {
         noPtsRejectedCount++

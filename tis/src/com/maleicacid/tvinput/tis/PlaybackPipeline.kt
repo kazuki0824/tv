@@ -478,19 +478,18 @@ class PlaybackPipeline(
 
     // PES解析と同じownerで再受信・入力断・期限到来を直列化する。
     internal fun scheduleCaptionManagementExpiry(
-        generation: Long,
         trackId: String,
         receivedAtMillis: Long,
-        onExpired: () -> Unit,
+        onExpired: (Long) -> Unit,
     ) {
         val alarms = sessionContext?.getSystemService(AlarmManager::class.java) ?: return
         cancelCaptionManagementExpiry(trackId)
         val task =
             object : AlarmManager.OnAlarmListener {
                 override fun onAlarm() {
-                    enqueuePlaybackAction {
-                        val current = captionManagementExpiryTasks.remove(trackId, this)
-                        if (current && generation == playbackGeneration) onExpired()
+                    enqueuePlaybackControl {
+                        // AV停止でも同じ字幕入力の管理は残る。停止時のdata破棄に期限通知を含めない。
+                        if (captionManagementExpiryTasks.remove(trackId, this)) onExpired(playbackGeneration)
                     }
                 }
             }
@@ -3732,15 +3731,10 @@ class PlaybackPipeline(
         resourceCleanup.retry()
         // 前回のMediaSync解放が未完了なら、同じownerにCodec/PCMを保持する。
         if (mediaSyncReleasePending) resourceCleanup.requireComplete()
-        val generationBeforeStop = playbackGeneration
         val generationFailure =
             runCatching { nextPlaybackGenerationOrFence() }
                 .onSuccess { playbackGeneration = it }
                 .exceptionOrNull()
-        for (trackId in captionManagementExpiryTasks.keys.toList()) {
-            cancelCaptionManagementExpiry(trackId)
-            onSubtitleContinuityLost(generationBeforeStop, trackId)
-        }
         videoAvailableNotified.set(false)
         videoOutputStallTask?.let(mainHandler::removeCallbacks)
         videoOutputStallTask = null
@@ -3885,6 +3879,7 @@ class PlaybackPipeline(
         released.set(true)
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
+            captionManagementExpiryTasks.keys.toList().forEach(::cancelCaptionManagementExpiry)
             // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()

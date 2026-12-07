@@ -160,8 +160,13 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
-        tunerController.setOnSubtitleContinuityLostCallback(::onSubtitleContinuityLost)
-        tunerController.setOnSubtitlePesCallback(::onSubtitleContinuityLost, ::onSubtitlePes)
+        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId ->
+            onSubtitleContinuityLost(generation, trackId)
+        }
+        tunerController.setOnSubtitlePesCallback(
+            { generation, trackId -> onSubtitleContinuityLost(generation, trackId, selectedSourceOnly = true) },
+            ::onSubtitlePes,
+        )
         tunerController.setOnBroadcastClockUpdatedCallback {
             superimposeController.onBroadcastClockChanged()
         }
@@ -183,13 +188,15 @@ class MaleicacidLiveSession(
     private fun onSubtitleContinuityLost(
         generation: Long,
         trackId: String,
+        selectedSourceOnly: Boolean = false,
     ) {
         enqueueSessionAction {
             if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+                val sourceId = trackId.takeIf { selectedSourceOnly }
                 if (trackId.startsWith("superimpose:")) {
-                    superimposeController.flushForSubtitleContinuityLoss()
+                    superimposeController.flushForSubtitleContinuityLoss(sourceId)
                 } else {
-                    captionController.flushForSubtitleContinuityLoss()
+                    captionController.flushForSubtitleContinuityLoss(sourceId)
                 }
                 latestService?.let(::updateTracks)
             }
