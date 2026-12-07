@@ -678,14 +678,16 @@ pub fn build_program_provider_data(
         );
     };
     let mut description_merge = None;
-    if let Some(mut previous) = existing {
-        if !valid_program_provider_data(&previous) || previous.program_key != data.program_key {
+    if let Some(previous) = existing {
+        let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
+            valid_program_provider_data(previous) && previous.program_key == data.program_key
+        }) else {
             return failure_result(
                 "PROGRAM_REQUEST_INVALID",
                 "保存済みの番組情報が不正か、番組キーが一致しません".to_string(),
                 PROVIDER_SCHEMA_VERSION,
             );
-        }
+        };
         let updated_languages: BTreeSet<&str> = data
             .extended_texts
             .iter()
@@ -2433,19 +2435,41 @@ mod provider_data_tests {
 
     #[test]
     fn program_extension_validation_preserves_top_level_unknown_key() {
-        let data: ProgramProviderDataV1 =
-            serde_json::from_str(&minimal_program_json(",\"futureVendorKey\":{\"x\":1}")).unwrap();
-        let data = normalize_program_extensions(data).unwrap();
-        assert!(valid_program_provider_data(&data));
-        let result = finalize_program(data);
-        assert!(result.success, "{}", result.error_message);
-        let value: serde_json::Value = serde_json::from_str(&result.json).unwrap();
-        let extensions = value["diagnostics"]["rawProviderDataExtensions"]
-            .as_array()
-            .unwrap();
-        assert_eq!(extensions[0]["key"], "futureVendorKey");
-        assert_eq!(extensions[0]["value"]["x"], 1);
-        assert!(value.get("futureVendorKey").is_none());
+        let mut request = minimal_program_request_value();
+        let detail = "a".repeat(2_200);
+        request["updateOnlyExtended"] = serde_json::json!(true);
+        request["source"]["tableId"] = serde_json::json!(0x58);
+        request["extendedTexts"] =
+            serde_json::json!([{"parseStatus":"OK","languageCode":"jpn","text":detail}]);
+
+        let mut existing: serde_json::Value =
+            serde_json::from_str(&minimal_program_json("")).unwrap();
+        for payload in ["x".to_string(), "x".repeat(HARD_LIMIT_BYTES - 1_600)] {
+            existing["futureVendorKey"] = serde_json::json!({"x":payload});
+            let bytes = existing.to_string();
+            assert!(bytes.len() <= HARD_LIMIT_BYTES);
+            assert!(extract_program_key_result(bytes.as_bytes()).is_some());
+            let result = build_program_provider_data(&request.to_string(), Some(bytes.as_bytes()));
+            assert!(result.success, "{}", result.error_message);
+            let value: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+            let diagnostics = &value["diagnostics"];
+            assert!(value.get("futureVendorKey").is_none());
+            assert_eq!(value["extendedTexts"][0]["text"], detail);
+            assert!(result.json.len() <= HARD_LIMIT_BYTES);
+            if payload.len() == 1 {
+                let extensions = diagnostics["rawProviderDataExtensions"].as_array().unwrap();
+                assert_eq!(extensions[0]["key"], "futureVendorKey");
+                assert_eq!(extensions[0]["value"]["x"], payload);
+                assert!(!result.truncated);
+            } else {
+                assert!(diagnostics["rawProviderDataExtensions"].is_null());
+                assert_eq!(
+                    diagnostics["providerDataDroppedCounts"]["rawProviderDataExtensions"],
+                    1
+                );
+                assert!(diagnostics["providerDataDroppedCounts"]["longTextUtf8Bytes"].is_null());
+            }
+        }
     }
 
     #[test]
