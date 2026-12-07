@@ -13,6 +13,7 @@ import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SiParseStatus
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
@@ -793,8 +794,13 @@ class TvProviderWriter private constructor(
     ): ContentValues =
         ContentValues().apply {
             put(TvContract.Programs.COLUMN_CHANNEL_ID, channelId)
+            // 短形式記述子が明示する空欄を反映し、未受信の列は部分更新で維持する。
+            val shortEvent =
+                program.descriptors.shortEvents
+                    .firstOrNull()
+                    ?.takeIf { it.parseStatus == SiParseStatus.OK }
             if (program.title.isBlank()) {
-                if (clearAbsentOptionalColumns) putNull(TvContract.Programs.COLUMN_TITLE)
+                if (clearAbsentOptionalColumns || shortEvent?.title?.isEmpty() == true) putNull(TvContract.Programs.COLUMN_TITLE)
             } else {
                 put(TvContract.Programs.COLUMN_TITLE, program.title)
             }
@@ -802,7 +808,7 @@ class TvProviderWriter private constructor(
             put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, program.startTimeMillis)
             put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, Math.addExact(program.startTimeMillis, program.durationMillis))
             if (program.shortDescription.isBlank()) {
-                if (clearAbsentOptionalColumns) putNull(TvContract.Programs.COLUMN_SHORT_DESCRIPTION)
+                if (clearAbsentOptionalColumns || shortEvent?.text?.isEmpty() == true) putNull(TvContract.Programs.COLUMN_SHORT_DESCRIPTION)
             } else {
                 put(TvContract.Programs.COLUMN_SHORT_DESCRIPTION, program.shortDescription)
             }
@@ -868,7 +874,7 @@ class TvProviderWriter private constructor(
         val candidateSeriesIds =
             program.descriptors.seriesCandidates
                 .asSequence()
-                .filter { it.parseStatus == com.maleicacid.tvinput.aribsi.SiParseStatus.OK }
+                .filter { it.parseStatus == SiParseStatus.OK }
                 .mapNotNull { it.seriesId }
                 .distinct()
                 .toList()

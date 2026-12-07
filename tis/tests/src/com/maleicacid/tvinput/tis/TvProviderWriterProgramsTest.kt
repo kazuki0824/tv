@@ -373,6 +373,61 @@ class TvProviderWriterProgramsTest {
         )
         verifyStoredPresentRatingWinsOverlappingSchedule()
         verifyStoredExtendedScheduleCannotMaskRating()
+        verifyExplicitEmptySupplementalColumns()
+    }
+
+    private fun verifyExplicitEmptySupplementalColumns() {
+        val tables = listOf(0x4f) + (0x50..0x57) + (0x60..0x67)
+        for (table in tables) {
+            for (clearTitle in listOf(false, true)) {
+                verifyExplicitEmptySupplementalColumn(table, clearTitle)
+            }
+        }
+    }
+
+    private fun verifyExplicitEmptySupplementalColumn(
+        table: Int,
+        clearTitle: Boolean,
+    ) {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val baseline =
+            first.copy(
+                source = first.source.copy(tableId = table),
+                title = "春の特集",
+                shortDescription = "番組概要",
+                descriptors = ProgramDescriptors(shortEvents = listOf(AribShortEventText("jpn", "春の特集", "番組概要"))),
+            )
+        check(writer.upsertProgramsForWindows(listOf(baseline), emptyList()).inserted == 1)
+        val missing = baseline.copy(title = "", shortDescription = "", descriptors = ProgramDescriptors())
+        check(writer.upsertProgramsForWindows(listOf(missing), emptyList()).updated == 1)
+        val titleColumn = TvContract.Programs.COLUMN_TITLE
+        val summaryColumn = TvContract.Programs.COLUMN_SHORT_DESCRIPTION
+        check(
+            store.programs.values
+                .single()
+                .getAsString(titleColumn) == baseline.title,
+        )
+        check(
+            store.programs.values
+                .single()
+                .getAsString(summaryColumn) == baseline.shortDescription,
+        )
+
+        val title = if (clearTitle) "" else "新しい番組名"
+        val summary = if (clearTitle) "新しい概要" else ""
+        val explicit =
+            baseline.copy(
+                title = title,
+                shortDescription = summary,
+                descriptors = ProgramDescriptors(shortEvents = listOf(AribShortEventText("jpn", title, summary))),
+            )
+        check(writer.upsertProgramsForWindows(listOf(explicit), emptyList()).updated == 1)
+        val row = store.programs.values.single()
+        check(row.getAsString(titleColumn) == title.ifEmpty { null })
+        check(row.getAsString(summaryColumn) == summary.ifEmpty { null })
     }
 
     private fun verifyStoredPresentRatingWinsOverlappingSchedule() {
