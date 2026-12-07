@@ -339,6 +339,12 @@ class RealTsHalSiIntegrationTest {
                     .filterNot { it.pid == TsPid.L_EIT.value }
                     .map { if (it.pid == TsPid.NIT.value) it.copy(bytes = asBsNit(it.bytes)) else it }
             verifyBootPartialOther(context, key, provider.rows, pf) { engine -> verifyIngest(engine, satellite) }
+            val scheduleEventId = 0xba11
+            val futureSchedule =
+                untitledSupplementalSection(otherTransportSchedule(sections, nextDay = true), 0x50, key, scheduleEventId)
+            verifyBootPartialSchedule(context, key, provider.rows, scheduleEventId, futureSchedule) { engine ->
+                verifyIngest(engine, satellite.filterNot { it.pid == TsPid.EIT.value })
+            }
         } finally {
             session.onRelease()
             check(executor.awaitTermination(5, TimeUnit.SECONDS))

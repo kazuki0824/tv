@@ -590,7 +590,7 @@ class ChannelScanController(
         if (mode == PublishMode.LIVE_TUNE_REFRESH || mode == PublishMode.BOOT_EPG_SYNC ||
             mode == PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
         ) {
-            return publishProgramsForRegisteredServices(mode, allowedServiceKeys)
+            return publishProgramsForRegisteredServices(mode, allowedServiceKeys, registrationSnapshot)
         }
         val candidate = currentCandidate ?: return PublishSnapshotResult(0)
         val transaction = registrationSnapshot ?: engine.serviceRegistrationSnapshot()
@@ -689,10 +689,11 @@ class ChannelScanController(
     }
 
     // 0x4eは受信table IDそのもの。長い型付き引数と診断はこの公開処理だけ行長を許容する。
-    @Suppress("MagicNumber", "MaxLineLength")
+    @Suppress("MagicNumber", "MaxLineLength", "LongMethod")
     private fun publishProgramsForRegisteredServices(
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>?,
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
     ): PublishSnapshotResult {
         val transaction = engine.takeProgramPublishSnapshot()
         val allPrograms =
@@ -734,11 +735,26 @@ class ChannelScanController(
             result.committedServiceKeys.intersect(otherPfKeys).filterTo(mutableSetOf()) {
                 EpgSectionPolicy.coversOtherTransport(otherTables[it].orEmpty())
             }
+        // 直接選局では、完了したp/fの公開根拠か現在SDTのp/f非送出が必要。
+        val committedDirect =
+            if (mode == PublishMode.BOOT_EPG_SYNC) {
+                val completedPf =
+                    buildSet {
+                        allPrograms.filter { it.source.tableId == 0x4e }.mapTo(this) { it.serviceKey }
+                        updateWindows.filter { it.deletionAuthoritative }.mapTo(this) { it.serviceKey }
+                        addAll(verifiedEmptyServiceKeys)
+                    }.intersect(transaction.authoritativeProgramKeysByService.keys)
+                result.committedServiceKeys.filterTo(linkedSetOf()) {
+                    it in completedPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true
+                }
+            } else {
+                result.committedServiceKeys
+            }
         return PublishSnapshotResult(
             result.changed,
             result.failures,
             result.hasCommittedTarget,
-            result.committedServiceKeys,
+            committedDirect,
             covered,
         )
     }

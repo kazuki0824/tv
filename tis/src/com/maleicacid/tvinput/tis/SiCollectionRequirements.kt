@@ -32,9 +32,7 @@ internal class SiCollectionRequirements(
 
     fun servicesWithoutRequestedEit(snapshot: ServiceRegistrationSnapshot): Set<ServiceKey> =
         fixedServiceKeys.filterTo(linkedSetOf()) { key ->
-            val facts = snapshot.semanticFactsByServiceKey[key] ?: return@filterTo false
-            facts.eitPresentFollowing == false && facts.eitSchedule == false &&
-                TransportKey(key.originalNetwork, key.transportStream) in snapshot.actualTransports
+            snapshot.isActualPfNotBroadcast(key) && snapshot.semanticFactsByServiceKey[key]?.eitSchedule == false
         }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
@@ -140,3 +138,7 @@ internal class SiCollectionRequirements(
         return Status(result)
     }
 }
+
+internal fun ServiceRegistrationSnapshot.isActualPfNotBroadcast(key: ServiceKey): Boolean =
+    semanticFactsByServiceKey[key]?.eitPresentFollowing == false &&
+        TransportKey(key.originalNetwork, key.transportStream) in actualTransports

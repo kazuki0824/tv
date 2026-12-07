@@ -30,6 +30,60 @@ internal fun verifyBootPartialOther(
     val other = ServiceKey(direct.originalNetworkId, 0x7777, 1049)
     val silent = ServiceKey(direct.originalNetworkId, direct.transportStreamId, 1183)
     val targets = setOf(direct, silent, other)
+    val native = TunerFrontendLeaseTransitionTest.NativeTuner
+    val result =
+        runBootEpgScan(context, targets) { engine ->
+            ingest(engine)
+            prepareOtherPf(pf)
+            check(SectionIngestController(engine).onSection(TsPid.EIT, pf).status == SiStatus.OK)
+            native.successfulTunes = false
+        }
+    val rejected = result.diagnostics.filter { "選局に失敗" in it.message }
+    check(result.scanned == 2 && rejected.single().candidate.displayChannel == other.serviceId.toString())
+    check(result.committedServiceKeys == setOf(direct) && result.servicesWithoutRequestedEit == setOf(silent))
+    check(rows.none { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 1183L })
+    val saved = rows.filter { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 9L }
+    check(saved.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 0xba02 })
+    check(result.coversEpgTargets(setOf(direct, silent)))
+    check(!ChannelScanManager.finishBootTargets(context, targets, result))
+    check(DirectBootGuard.pendingState(context).lastSkippedReason == "BOOT_EPG_INCOMPLETE_TARGET_SET")
+    check(DirectBootGuard.isPending(context))
+}
+
+internal fun verifyBootPartialSchedule(
+    context: Context,
+    direct: ServiceKey,
+    rows: List<ContentValues>,
+    eventId: Int,
+    schedule: ByteArray,
+    ingest: (AribSiEngine) -> Unit,
+) {
+    val targets = setOf(direct)
+    val result =
+        runBootEpgScan(context, targets) { engine ->
+            ingest(engine)
+            check(engine.serviceRegistrationSnapshot().semanticFactsByServiceKey[direct]?.eitPresentFollowing == true)
+            check(SectionIngestController(engine).onSection(TsPid.EIT, schedule).status == SiStatus.OK)
+        }
+    check(result.scanned == 1 && result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.COMPLETED)
+    check(result.published > 0 && result.successfulCandidates == 0)
+    check(
+        rows.any {
+            it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 7L &&
+                it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == eventId
+        },
+    )
+    check(result.committedServiceKeys.isEmpty() && result.servicesWithoutRequestedEit.isEmpty())
+    check(!ChannelScanManager.finishBootTargets(context, targets, result))
+    check(DirectBootGuard.pendingState(context).lastSkippedReason == "BOOT_EPG_INCOMPLETE_TARGET_SET")
+    check(DirectBootGuard.isPending(context))
+}
+
+private fun runBootEpgScan(
+    context: Context,
+    targets: Set<ServiceKey>,
+    ingest: (AribSiEngine) -> Unit,
+): ChannelScanController.ScanResult {
     val engine = AribSiEngine(context)
     val scan = ChannelScanController(context, "real-ts-test-input", engine, ScanPurpose.BOOT_EPG_SYNC)
     val native = TunerFrontendLeaseTransitionTest.NativeTuner
@@ -40,14 +94,7 @@ internal fun verifyBootPartialOther(
     val previousStart = filter.onStart
     try {
         native.successfulTunes = true
-        filter.onStart = {
-            if (injected.compareAndSet(false, true)) {
-                ingest(engine)
-                prepareOtherPf(pf)
-                check(SectionIngestController(engine).onSection(TsPid.EIT, pf).status == SiStatus.OK)
-                native.successfulTunes = false
-            }
-        }
+        filter.onStart = { if (injected.compareAndSet(false, true)) ingest(engine) }
         DirectBootGuard.markBootEpgSyncRequested(context, "test")
         val channels = targets.map(::bootChannel)
         val future = worker.submit<ChannelScanController.ScanResult> { scan.startBootEpgSync(channels) }
@@ -56,17 +103,7 @@ internal fun verifyBootPartialOther(
             Thread.sleep(100)
             ShadowSystemClock.advanceBy(Duration.ofSeconds(1))
         }
-        val result = future.get(1, TimeUnit.SECONDS)
-        val rejected = result.diagnostics.filter { "選局に失敗" in it.message }
-        check(result.scanned == 2 && rejected.single().candidate.displayChannel == other.serviceId.toString())
-        check(result.committedServiceKeys == setOf(direct) && result.servicesWithoutRequestedEit == setOf(silent))
-        check(rows.none { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 1183L })
-        val saved = rows.filter { it.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) == 9L }
-        check(saved.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 0xba02 })
-        check(result.coversEpgTargets(setOf(direct, silent)))
-        check(!ChannelScanManager.finishBootTargets(context, targets, result))
-        check(DirectBootGuard.pendingState(context).lastSkippedReason == "BOOT_EPG_INCOMPLETE_TARGET_SET")
-        check(DirectBootGuard.isPending(context))
+        return future.get(1, TimeUnit.SECONDS)
     } finally {
         filter.onStart = previousStart
         native.successfulTunes = previous
