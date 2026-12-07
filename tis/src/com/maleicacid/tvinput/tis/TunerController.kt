@@ -1611,7 +1611,7 @@ class TunerController(
                 firstSection -> terrestrialEitPids.drop(1) + terrestrialEitPids.first()
                 else -> terrestrialEitPids
             }
-        val pids = ingest.terrestrialEitPids(snapshot, sectionFilterTargets, order)
+        val pids = ingest.terrestrialEitPids(snapshot, sectionFilterTargets, order, eitPfActualOnly)
         // SDKのopen拒否だけを次のSDT周期で再評価する。configure/start失敗は要求継続中のまま保持する。
         val retryOpen = firstSection && failedTerrestrialEitPids.removeAll(sectionPidsDeniedByTuner)
         if (pids != terrestrialEitPids || retryOpen) {

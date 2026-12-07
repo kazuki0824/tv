@@ -52,7 +52,7 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
-    fun fixedBootTargetDoesNotSubscribeToOtherServiceLayerEvenWithFreeCapacity() {
+    fun fixedBootTargetKeepsAnnouncedScheduleWithoutPf() {
         val target = ServiceKey(0x22, 0x11, 1)
         withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
             check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
@@ -71,7 +71,30 @@ class TerrestrialEitFilterBudgetTest {
                 deliver(tuner, sdt, SDT_HIGH_AND_MIDDLE)
             }
             deliver(tuner, high, PF_SERVICE_ONE)
-            check(engine.serviceRegistrationSnapshot().eitInstances.single().serviceKey == target)
+            check(
+                engine
+                    .serviceRegistrationSnapshot()
+                    .eitInstances
+                    .single()
+                    .serviceKey == target,
+            )
+            deliver(tuner, sdt, SDT_SCHEDULE_ONLY)
+            check(filters.getValue(TsPid.EIT).single() === high)
+            check(TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
+            deliver(tuner, high, SCHEDULE_SERVICE_ONE)
+            check(engine.serviceRegistrationSnapshot().eitInstances.any { it.serviceKey == target && it.tableId == 0x50 })
+            deliver(tuner, sdt, SDT_NO_EIT)
+            check(TsPid.EIT !in filters && TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
+        }
+    }
+
+    @Test
+    fun setupDoesNotSubscribeToScheduleOnlyServices() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_SCHEDULE_ONLY)
+            check(TsPid.EIT !in filters && TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
         }
     }
 
@@ -346,6 +369,9 @@ class TerrestrialEitFilterBudgetTest {
         private const val SDT_HIGH_AND_LOW = "42f0110011c100000022ff0001f58000de1e6825"
         private const val SDT_MIDDLE = "42f0110011c300000022ff0001e980003dab641a"
         private const val SDT_HIGH_AND_MIDDLE = "42f0160011c100000022ff0001f180000002e980008d188f01"
+        private const val SDT_SCHEDULE_ONLY = "42f0110011c300000022ff0001fe8000252aebff"
+        private const val SDT_NO_EIT = "42f0110011c500000022ff0001fc80003af299fb"
+        private const val SCHEDULE_SERVICE_ONE = "50f00f0001c100000011002200501aa6c10c"
         private const val PF_SERVICE_TWO = "4ef00f0002c1000000110022004e21fc2bf3"
         private const val PF_SERVICE_ONE = "4ef00f0001c1000000110022004ea48cd6ed"
     }

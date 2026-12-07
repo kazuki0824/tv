@@ -168,6 +168,7 @@ class SectionIngestController(
         snapshot: ServiceRegistrationSnapshot,
         preferred: Set<ServiceKey>,
         priorOrder: List<TsPid>,
+        eitPfActualOnly: Boolean,
     ): List<TsPid> {
         val actual = snapshot.actualTransports.singleOrNull()
         val facts =
@@ -184,7 +185,11 @@ class SectionIngestController(
         val requested = mutableSetOf<TsPid>()
         for (key in targets) {
             val fact = facts[key]
-            val pids = EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4)
+            val pids =
+                EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4).filter {
+                    fact?.eitPresentFollowing != false ||
+                        (!eitPfActualOnly && it == TsPid.EIT && fact.eitSchedule != false)
+                }
             requested += pids
             if (fact?.eitPresentFollowing == true) pending += pids.filter { (key to it) !in complete }
         }
