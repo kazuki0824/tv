@@ -745,7 +745,13 @@ class ChannelScanController(
                         addAll(verifiedEmptyServiceKeys)
                     }.intersect(transaction.authoritativeProgramKeysByService.keys)
                 result.committedServiceKeys.filterTo(linkedSetOf()) {
-                    it in completedPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true
+                    val registrationReady =
+                        ServicePolicyEvaluator
+                            .evaluate(
+                                facts = registrationSnapshot?.semanticFactsByServiceKey?.get(it),
+                                expectedSmdBroadcastSystem = currentCandidate?.let(::expectedSmdBroadcastSystem),
+                            ).registrationReady
+                    registrationReady && (it in completedPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true)
                 }
             } else {
                 result.committedServiceKeys

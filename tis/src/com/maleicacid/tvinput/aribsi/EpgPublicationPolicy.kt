@@ -149,12 +149,7 @@ internal class EpgPublicationPolicy {
                 .firstOrNull()
                 ?.languageCode
         val language = shortLanguage ?: texts.firstOrNull()?.languageCode
-        val description =
-            if (texts.isEmpty() && shortLanguage == null) {
-                candidates.first().extendedDescription
-            } else {
-                texts.firstOrNull { it.languageCode == language }?.text.orEmpty()
-            }
+        val description = texts.firstOrNull { it.languageCode == language }?.text.orEmpty()
         return basic.copy(
             extendedDescription = description,
             descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
@@ -237,8 +232,7 @@ internal class EpgPublicationPolicy {
         private const val EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID = 0x4e
 
         private fun hasExtended(event: AribEvent): Boolean =
-            event.descriptors.extendedItems.isNotEmpty() || event.descriptors.extendedTexts.isNotEmpty() ||
-                event.extendedDescription.isNotBlank()
+            event.descriptors.extendedItems.isNotEmpty() || event.descriptors.extendedTexts.isNotEmpty()
 
         private fun isActualPresentFollowing(instance: EitInstanceState): Boolean =
             instance.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && instance.currentNextIndicator

@@ -2052,7 +2052,14 @@ class TisR51FixedPlanAcceptanceTest {
         check(otherOnly.events == listOf(other) && otherOnly.windows.isEmpty())
         val otherPf = pf.copy(source = pf.source.copy(tableId = 0x4f))
         val detailSource = duplicate.source.copy(tableId = 0x68)
-        val extended = duplicate.copy(title = "", extendedDescription = "詳細", source = detailSource)
+        val details = listOf(AribExtendedEventText("jpn", "詳細"))
+        val extended =
+            duplicate.copy(
+                title = "",
+                extendedDescription = "詳細",
+                source = detailSource,
+                descriptors = duplicate.descriptors.copy(extendedTexts = details),
+            )
         val supplemental =
             policy.project(
                 SiDiscoveryProfile.BS,
@@ -2060,7 +2067,9 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(extended, otherPf),
                 listOf(partial.copy(tableId = 0x68), partial.copy(tableId = 0x4f)),
             )
-        check(supplemental.events.single() == otherPf.copy(extendedDescription = "詳細"))
+        val supplementalEvent = supplemental.events.single()
+        check(supplementalEvent.source == otherPf.source)
+        check(supplementalEvent.extendedDescription == "詳細" && supplementalEvent.descriptors.extendedTexts == details)
         check(supplemental.windows.isEmpty() && supplemental.authoritativeProgramKeysByService.isEmpty())
         val otherTables = listOf(instance.copy(tableId = 0x4f), instance.copy(tableId = 0x60))
         val coverage = com.maleicacid.tvinput.aribsi.EpgSectionPolicy

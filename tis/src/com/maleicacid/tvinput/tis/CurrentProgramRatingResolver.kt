@@ -48,6 +48,7 @@ class CurrentProgramRatingResolver internal constructor(
         val start: Long,
         val end: Long,
         val flattenedRatings: String?,
+        val sourceTableId: Int,
     )
 
     data class CurrentProgramRatingSet(
@@ -222,7 +223,7 @@ class CurrentProgramRatingResolver internal constructor(
             } ?: return TvProviderLookupResult.QueryFailed("QUERY_RETURNED_NULL_CURSOR")
         val selected =
             try {
-                firstMatchingCandidate(cursor, serviceKey, nowMillis)
+                preferredMatchingCandidate(cursor, serviceKey, nowMillis)
             } catch (e: RuntimeException) {
                 return TvProviderLookupResult.QueryFailed(e.message ?: e.javaClass.name)
             } ?: return TvProviderLookupResult.Success(null)
@@ -238,18 +239,25 @@ class CurrentProgramRatingResolver internal constructor(
         return TvProviderLookupResult.Success(ratingSet)
     }
 
-    // TvProviderがsortOrderで返した先頭の適格候補だけを読み、cursorは必ず閉じる。
-    private fun firstMatchingCandidate(
+    // 同じEIT優先度内ではTvProviderのsortOrderを維持し、cursorは必ず閉じる。
+    @Suppress("MagicNumber")
+    private fun preferredMatchingCandidate(
         cursor: android.database.Cursor,
         serviceKey: ServiceKey,
         nowMillis: Long,
     ): Candidate? {
         cursor.use { current ->
+            var preferred: Candidate? = null
             while (current.moveToNext()) {
-                candidateFromCurrentRow(current, serviceKey, nowMillis)?.let { return it }
+                val candidate = candidateFromCurrentRow(current, serviceKey, nowMillis) ?: continue
+                if (candidate.sourceTableId == 0x4e) return candidate
+                val otherPresent = candidate.sourceTableId == EpgSectionPolicy.PF_OTHER
+                if (preferred == null || (otherPresent && preferred.sourceTableId != EpgSectionPolicy.PF_OTHER)) {
+                    preferred = candidate
+                }
             }
+            return preferred
         }
-        return null
     }
 
     @Suppress("ReturnCount")
@@ -268,7 +276,7 @@ class CurrentProgramRatingResolver internal constructor(
         val start = cursor.getLong(START_TIME_COLUMN)
         val end = cursor.getLong(END_TIME_COLUMN)
         if (nowMillis !in start until end) return null
-        return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN))
+        return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN), key.tableId)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

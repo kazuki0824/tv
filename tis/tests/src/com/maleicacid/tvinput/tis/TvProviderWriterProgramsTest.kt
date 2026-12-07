@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentValues
+import android.database.MatrixCursor
 import android.media.tv.TvContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
@@ -369,6 +370,73 @@ class TvProviderWriterProgramsTest {
             store.programs.values
                 .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
                 .toSet() == setOf(10, 12),
+        )
+        verifyStoredPresentRatingWinsOverlappingSchedule()
+    }
+
+    private fun verifyStoredPresentRatingWinsOverlappingSchedule() {
+        for (table in listOf(0x4e, 0x4f)) {
+            for (pfFirst in listOf(false, true)) {
+                verifyStoredPresentRating(table, pfFirst)
+            }
+        }
+    }
+
+    private fun verifyStoredPresentRating(
+        table: Int,
+        pfFirst: Boolean,
+    ) {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val rating = "com.android.tv/ISDB/ISDB_15"
+        val pf =
+            first.copy(
+                durationMillis = 3_600_000L,
+                source = first.source.copy(tableId = table),
+                contentRatings = listOf(rating),
+            )
+        val schedule = second.copy(source = second.source.copy(tableId = 0x60))
+        val arrivals = if (pfFirst) listOf(pf, schedule) else listOf(schedule, pf)
+        arrivals.forEach {
+            val published = writer.upsertProgramsForWindows(listOf(it), emptyList())
+            val expectedInsertions = if (pfFirst && it == schedule) 0 else 1
+            check(published.failures.isEmpty() && published.deleted == 0)
+            check(published.inserted == expectedInsertions)
+        }
+        check(store.programs.size == if (pfFirst) 1 else 2)
+        assertStoredPresentRating(store, pf, rating)
+    }
+
+    private fun assertStoredPresentRating(
+        store: FakeStore,
+        pf: ProgramRecord,
+        rating: String,
+    ) {
+        val resolver =
+            CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                MatrixCursor(projection).apply {
+                    store.programs.entries
+                        .sortedByDescending { it.value.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) }
+                        .forEach { (id, values) ->
+                            addRow(projection.map { if (it == TvContract.Programs._ID) id else values.get(it) })
+                        }
+                }
+            }
+        val result =
+            resolver.resolveDetailed(
+                TvContract.buildChannelUri(1L),
+                pf.serviceKey,
+                emptyList(),
+                AribRatingMapper.profileForDeliverySystem("ISDB_T"),
+                pf.startTimeMillis + 2_700_000L,
+            ) as CurrentProgramRatingResolver.ResolveResult.Ratings
+        check(result.ratingSet.eventId == pf.eventId)
+        check(
+            result.ratingSet.ratings
+                .single()
+                .flattenToString() == rating,
         )
     }
 

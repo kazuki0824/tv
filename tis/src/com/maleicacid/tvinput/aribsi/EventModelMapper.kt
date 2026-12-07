@@ -94,7 +94,7 @@ class EventModelMapper {
                     genreNames = listOfNotNull(d.genreSupplementText),
                     scrambled = d.scrambled,
                 ),
-        ).render(event.extendedDescription)
+        ).render()
     }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。

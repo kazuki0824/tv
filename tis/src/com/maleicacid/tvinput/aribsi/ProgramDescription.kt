@@ -10,19 +10,14 @@ data class ProgramDescription(
     private val language: String?
         get() = shortLanguage ?: extendedTexts.firstOrNull()?.first ?: extendedItems.firstOrNull()?.languageCode
 
-    fun render(fallbackBody: String = ""): String = renderDetails(details(fallbackBody))
+    fun render(): String = renderDetails(details())
 
     private fun renderDetails(details: String): String =
         (listOf(details) + supplements.lines()).filter(String::isNotBlank).joinToString("\n")
 
-    private fun details(fallbackBody: String): String {
+    private fun details(): String {
         val selected = language
-        val body =
-            if (extendedTexts.isEmpty()) {
-                fallbackBody
-            } else {
-                extendedTexts.firstOrNull { (languageCode, _) -> languageCode == selected }?.second.orEmpty()
-            }
+        val body = extendedTexts.firstOrNull { (languageCode, _) -> languageCode == selected }?.second.orEmpty()
         val items =
             extendedItems.filter { it.languageCode == selected }.map {
                 if (it.itemDescription.isBlank()) it.itemText else "【${it.itemDescription}】${it.itemText}"

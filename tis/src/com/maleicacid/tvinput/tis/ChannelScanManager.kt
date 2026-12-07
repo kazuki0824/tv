@@ -621,17 +621,22 @@ object ChannelScanManager {
 
     private fun finishScanIfCurrent(generation: Int): Boolean {
         val task = activeTask.get()?.takeIf { it.generation == generation } ?: return true
-        return finishScanRelease(task, activeTask) { error ->
-            Log.w(
-                LogTags.TIS,
-                if (error is TunerOneShotCloseFailure) {
-                    "scan Tuner解放のone-shot失敗 generation=$generation（同じSDKへの再試行は不可）"
-                } else {
-                    "scan解放の所有を再試行まで保持します generation=$generation"
-                },
-                error,
-            )
+        val released =
+            finishScanRelease(task, activeTask) { error ->
+                Log.w(
+                    LogTags.TIS,
+                    if (error is TunerOneShotCloseFailure) {
+                        "scan Tuner解放のone-shot失敗 generation=$generation（同じSDKへの再試行は不可）"
+                    } else {
+                        "scan解放の所有を再試行まで保持します generation=$generation"
+                    },
+                    error,
+                )
+            }
+        if (released && task.purpose == ScanPurpose.PERIODIC_EPG_REFRESH) {
+            drainPendingBootEpgSyncIfIdle(task.context, "PERIODIC_EPG_SCAN_RELEASED")
         }
+        return released
     }
 
     // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
