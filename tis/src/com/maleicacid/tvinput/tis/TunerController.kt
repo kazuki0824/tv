@@ -312,7 +312,7 @@ class TunerController(
     private val captionFactParsers = ConcurrentHashMap<TsPid, NativeAribCaptionFactParser>()
     private val captionStreamsByPid = ConcurrentHashMap<TsPid, AribElementaryStream>()
 
-    private data class CaptionPmt(
+    private class CaptionPmt(
         val pid: TsPid,
         val section: ByteArray?,
         val sources: Map<TsPid, AribElementaryStream>,
@@ -1554,8 +1554,8 @@ class TunerController(
     fun closeSectionFilter(pid: TsPid): Unit = callOnController { closeSectionFilterOnController(pid) }
 
     private fun closeSectionFilterOnController(pid: TsPid) {
-        lastCheckedCaptionPmt?.let {
-            if (it.pid == pid) lastCheckedCaptionPmt = it.copy(section = null)
+        lastCheckedCaptionPmt?.let { checked ->
+            if (checked.pid == pid) lastCheckedCaptionPmt = CaptionPmt(pid, null, checked.sources)
         }
         sectionFilters.remove(pid)
         val handle = sectionFilterHandles[pid] ?: return
