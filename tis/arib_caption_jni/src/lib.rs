@@ -353,7 +353,7 @@ impl CaptionEngine {
             aribcc_caption_cleanup(&mut caption);
             status
         };
-        // 初期投入の出力資源は解放済み。部分的に更新されたデコーダーは呼出し側で破棄する。
+        // 初期投入の出力資源は解放済み。部分的に更新されたデコーダーはJNIの初期化失敗として破棄する。
         matches!(
             status,
             ARIBCC_DECODE_STATUS_NO_CAPTION | ARIBCC_DECODE_STATUS_GOT_CAPTION
@@ -905,8 +905,8 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
     if !caption_module_is_healthy() {
         return 0;
     }
-    let create_engine = || CaptionEngine::new(data_component_id, superimpose != 0, language_id);
-    let Some(mut engine) = create_engine() else {
+    let Some(mut engine) = CaptionEngine::new(data_component_id, superimpose != 0, language_id)
+    else {
         return 0;
     };
     if parser_handle != 0 {
@@ -923,11 +923,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
             }
         };
         if pes.is_some_and(|pes| !engine.prime_management(&pes)) {
-            drop(engine);
-            let Some(clean_engine) = create_engine() else {
-                return 0;
-            };
-            engine = clean_engine;
+            return 0;
         }
     }
     let mut guard = match registry().lock() {

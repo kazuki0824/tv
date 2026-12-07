@@ -55,10 +55,13 @@ class NativeAribCaptionFactParser(
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
-    fun ingest(pesPayload: ByteArray): FactBatch? {
+    fun ingest(
+        pesPayload: ByteArray,
+        receivedAtMillis: Long = SystemClock.elapsedRealtime(),
+    ): FactBatch? {
         val current = handle.takeIf { it != 0L } ?: return null
         if (pesPayload.isEmpty()) return null
-        return nativeIngestFactParser(current, pesPayload, SystemClock.elapsedRealtime())?.let(::decodePacket)
+        return nativeIngestFactParser(current, pesPayload, receivedAtMillis)?.let(::decodePacket)
     }
 
     fun reset() {

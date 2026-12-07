@@ -2,6 +2,7 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.app.AlarmManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.media.MediaSync
@@ -13,6 +14,7 @@ import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.PesEvent
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
@@ -35,6 +37,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowAlarmManager
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
@@ -151,6 +154,8 @@ class PlaybackSurfaceWaitTest {
                 "prepareCaptionInput",
                 ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, stream),
             )
+            val retiredAlarm =
+                resumedManagement?.let { retireCaptionSource(session, pipeline, management) }
             deliver(session, sourceId, management)
             val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
@@ -211,7 +216,13 @@ class PlaybackSurfaceWaitTest {
             check(expected.any { it ushr 24 != 0 } && actual.contentEquals(expected))
             if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
             if (resumedManagement != null) {
-                ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+                checkNotNull(retiredAlarm).onAlarm()
+                awaitSession(session)
+                awaitCaption()
+                check(overlayPixels(overlay).contentEquals(actual))
+                val beforeSleep = SystemClock.uptimeMillis()
+                ShadowSystemClock.simulateDeepSleep(Duration.ofSeconds(2))
+                check(SystemClock.uptimeMillis() == beforeSleep)
                 awaitManagementExpiry(session, pipeline)
                 awaitCaption()
                 check(published.last().none { it.type == TvTrackInfo.TYPE_SUBTITLE })
@@ -248,10 +259,33 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
+    private fun captionAlarms(): ShadowAlarmManager =
+        Shadows.shadowOf(checkNotNull(RuntimeEnvironment.getApplication().getSystemService(AlarmManager::class.java)))
+
+    private fun retireCaptionSource(
+        session: MaleicacidLiveSession,
+        pipeline: PlaybackPipeline,
+        management: RealTsCaptionFactTest.CaptionPes,
+    ): AlarmManager.OnAlarmListener {
+        ReflectionHelpers.setField(pipeline, "playbackGeneration", 6L)
+        deliver(session, "subtitle:272", management, generation = 6L)
+        val alarms = captionAlarms()
+        val retired = alarms.scheduledAlarms.single { it.tag == "字幕管理" }
+        pipeline.stop()
+        check(pipeline.playbackGeneration == 7L)
+        check(retired !in alarms.scheduledAlarms)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(10))
+        return checkNotNull(retired.onAlarmListener)
+    }
+
     private fun awaitManagementExpiry(
         session: MaleicacidLiveSession,
         pipeline: PlaybackPipeline,
     ) {
+        val alarms = captionAlarms()
+        val due = alarms.scheduledAlarms.single { it.tag == "字幕管理" }
+        check(due.type == AlarmManager.ELAPSED_REALTIME && due.triggerAtMs <= SystemClock.elapsedRealtime())
+        alarms.fireAlarm(due)
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         val expiryDelivered = CountDownLatch(1)
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -310,12 +344,13 @@ class PlaybackSurfaceWaitTest {
         session: MaleicacidLiveSession,
         sourceId: String,
         pes: RealTsCaptionFactTest.CaptionPes,
+        generation: Long = 7L,
     ) {
         val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
         val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
         val callback =
             ReflectionHelpers.getField<(Long, String, ByteArray, CaptionTimestamp) -> Unit>(pipeline, "onSubtitlePes")
-        callback(7L, sourceId, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
+        callback(generation, sourceId, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
         awaitSession(session)
     }
 

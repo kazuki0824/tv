@@ -59,7 +59,7 @@ class RealTsCaptionFactTest {
     }
 
     @Test
-    fun decoderRecoversFromInvalidManagementDuringSelection() {
+    fun invalidManagementDoesNotReplaceValidDecoderInitialization() {
         // 両方ともグループA・Format=8。正常なデータユニットはSWFで720×480に切り替える。
         val invalid = hex("80fff000000000133f011a6a706e8000000900200000049b3920533e9b")
         val valid = hex("80fff000000000133f011a6a706e800000091f200000049b392053f531")

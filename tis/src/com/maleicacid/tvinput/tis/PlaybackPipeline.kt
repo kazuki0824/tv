@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import android.app.AlarmManager
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -70,7 +71,7 @@ class PlaybackPipeline(
     private var onVideoFormatDiscovered: (Long, VideoFormatInfo) -> Unit = { _, _ -> }
     private var onSubtitlePes: (Long, String, ByteArray, CaptionTimestamp) -> Unit = { _, _, _, _ -> }
     private var onSubtitleContinuityLost: (Long, String) -> Unit = { _, _ -> }
-    private val captionManagementExpiryTasks = mutableMapOf<String, Runnable>()
+    private val captionManagementExpiryTasks = mutableMapOf<String, AlarmManager.OnAlarmListener>()
     private var onPlaybackGenerationRestarted: (PlaybackGenerationRestart) -> Unit = {}
 
     @Volatile private var videoFilter: Filter? = null
@@ -477,26 +478,36 @@ class PlaybackPipeline(
 
     // PES解析と同じownerで再受信・入力断・期限到来を直列化する。
     internal fun scheduleCaptionManagementExpiry(
+        generation: Long,
         trackId: String,
-        onExpired: (Long) -> Unit,
+        receivedAtMillis: Long,
+        onExpired: () -> Unit,
     ) {
+        val alarms = sessionContext?.getSystemService(AlarmManager::class.java) ?: return
         cancelCaptionManagementExpiry(trackId)
         val task =
-            object : Runnable {
-                override fun run() {
+            object : AlarmManager.OnAlarmListener {
+                override fun onAlarm() {
                     enqueuePlaybackAction {
-                        if (captionManagementExpiryTasks.remove(trackId, this)) onExpired(playbackGeneration)
+                        val current = captionManagementExpiryTasks.remove(trackId, this)
+                        if (current && generation == playbackGeneration) onExpired()
                     }
                 }
             }
         captionManagementExpiryTasks[trackId] = task
-        if (!mainHandler.postDelayed(task, CAPTION_MANAGEMENT_EXPIRY_MS)) {
-            captionManagementExpiryTasks.remove(trackId)
-        }
+        // 管理の時計はスリープを含む。期限のためだけに端末を起こさない。
+        alarms.setExact(
+            AlarmManager.ELAPSED_REALTIME,
+            receivedAtMillis + CAPTION_MANAGEMENT_EXPIRY_MS,
+            "字幕管理",
+            task,
+            mainHandler,
+        )
     }
 
     private fun cancelCaptionManagementExpiry(trackId: String) {
-        captionManagementExpiryTasks.remove(trackId)?.let(mainHandler::removeCallbacks)
+        val task = captionManagementExpiryTasks.remove(trackId) ?: return
+        sessionContext?.getSystemService(AlarmManager::class.java)?.cancel(task)
     }
 
     fun setOnPlaybackGenerationRestartedCallback(callback: (PlaybackGenerationRestart) -> Unit) {
@@ -3721,10 +3732,15 @@ class PlaybackPipeline(
         resourceCleanup.retry()
         // 前回のMediaSync解放が未完了なら、同じownerにCodec/PCMを保持する。
         if (mediaSyncReleasePending) resourceCleanup.requireComplete()
+        val generationBeforeStop = playbackGeneration
         val generationFailure =
             runCatching { nextPlaybackGenerationOrFence() }
                 .onSuccess { playbackGeneration = it }
                 .exceptionOrNull()
+        for (trackId in captionManagementExpiryTasks.keys.toList()) {
+            cancelCaptionManagementExpiry(trackId)
+            onSubtitleContinuityLost(generationBeforeStop, trackId)
+        }
         videoAvailableNotified.set(false)
         videoOutputStallTask?.let(mainHandler::removeCallbacks)
         videoOutputStallTask = null
@@ -3869,8 +3885,6 @@ class PlaybackPipeline(
         released.set(true)
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
-            captionManagementExpiryTasks.values.forEach(mainHandler::removeCallbacks)
-            captionManagementExpiryTasks.clear()
             // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()

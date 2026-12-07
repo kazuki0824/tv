@@ -19,6 +19,7 @@ import android.media.tv.tuner.frontend.IsdbtFrontendSettings
 import android.media.tv.tuner.frontend.OnTuneEventListener
 import android.media.tv.tuner.frontend.ScanCallback
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
@@ -2111,7 +2112,8 @@ class TunerController(
         }
     }
 
-    @Suppress("MagicNumber", "MaxLineLength")
+    // 同じ入力の検証、期限更新と配送を再生owner上で順に処理する。
+    @Suppress("LongMethod", "MagicNumber", "MaxLineLength")
     fun setOnSubtitlePesCallback(
         onManagementExpired: (Long, String) -> Unit,
         callback: (Long, String, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
@@ -2124,7 +2126,8 @@ class TunerController(
             }
             val isSuperimpose = trackId.startsWith("superimpose:")
             val factParser = captionFactParsers.computeIfAbsent(pid) { NativeAribCaptionFactParser(isSuperimpose) }
-            val facts = factParser.ingest(pesData)
+            val receivedAtMillis = SystemClock.elapsedRealtime()
+            val facts = factParser.ingest(pesData, receivedAtMillis)
             if (facts?.managementExpired == true) {
                 captionLanguagesByPid.remove(pid)
                 // 管理失効は同じ入力順で既存の字幕continuity初期化へ配送する。
@@ -2132,10 +2135,10 @@ class TunerController(
             }
             facts?.management?.let { management ->
                 captionLanguagesByPid[pid] = management.languages
-                playbackPipeline.scheduleCaptionManagementExpiry(trackId) { activeGeneration ->
+                playbackPipeline.scheduleCaptionManagementExpiry(generation, trackId, receivedAtMillis) {
                     if (captionFactParsers[pid] === factParser && captionLanguagesByPid.remove(pid) != null) {
                         factParser.reset()
-                        onManagementExpired(activeGeneration, trackId)
+                        onManagementExpired(generation, trackId)
                     }
                 }
             }
