@@ -267,6 +267,8 @@ class CurrentProgramRatingResolver internal constructor(
         nowMillis: Long,
     ): Candidate? {
         val key = ProviderDataBridge.extractProgramKeyResult(cursor.getBlob(PROVIDER_DATA_COLUMN)) ?: return null
+        // 独立した拡張schedule行は番組詳細だけを補い、視聴制限の根拠には使わない。
+        if (EpgSectionPolicy.isExtendedSchedule(key.tableId)) return null
         if (key.serviceKey != serviceKey || cursor.isNull(EVENT_ID_COLUMN) ||
             cursor.getLong(EVENT_ID_COLUMN) != key.eventId.toLong()
         ) {

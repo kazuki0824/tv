@@ -372,6 +372,7 @@ class TvProviderWriterProgramsTest {
                 .toSet() == setOf(10, 12),
         )
         verifyStoredPresentRatingWinsOverlappingSchedule()
+        verifyStoredExtendedScheduleCannotMaskRating()
     }
 
     private fun verifyStoredPresentRatingWinsOverlappingSchedule() {
@@ -407,6 +408,33 @@ class TvProviderWriterProgramsTest {
         }
         check(store.programs.size == if (pfFirst) 1 else 2)
         assertStoredPresentRating(store, pf, rating)
+    }
+
+    private fun verifyStoredExtendedScheduleCannotMaskRating() {
+        for (table in listOf(0x50, 0x60)) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, second) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val rating = "com.android.tv/ISDB/ISDB_15"
+            val basic =
+                first.copy(
+                    durationMillis = 3_600_000L,
+                    source = first.source.copy(tableId = table),
+                    contentRatings = listOf(rating),
+                )
+            val extended =
+                second.copy(
+                    source = second.source.copy(tableId = table + 8),
+                    descriptors = ProgramDescriptors(extendedTexts = listOf(AribExtendedEventText("jpn", "番組詳細"))),
+                )
+            for (program in listOf(basic, extended)) {
+                val published = writer.upsertProgramsForWindows(listOf(program), emptyList())
+                check(published.failures.isEmpty() && published.inserted == 1)
+            }
+            check(store.programs.size == 2)
+            assertStoredPresentRating(store, basic, rating)
+        }
     }
 
     private fun assertStoredPresentRating(
