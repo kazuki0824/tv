@@ -137,6 +137,7 @@ class PlaybackSurfaceWaitTest {
             restart(PlaybackPipeline.PlaybackGenerationRestart(6L, PlaybackPipeline.StartResult(true, true, generation = 7L)))
             awaitSession(session)
             ReflectionHelpers.setField(session, "currentGeneration", 7L)
+            ReflectionHelpers.setField(pipeline, "playbackGeneration", 7L)
             ReflectionHelpers.callInstanceMethod<Unit>(
                 session,
                 "updateTracks",
@@ -198,6 +199,11 @@ class PlaybackSurfaceWaitTest {
                     ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, System.nanoTime()),
                     ReflectionHelpers.ClassParameter.from(Float::class.javaPrimitiveType, 0.0f),
                 )
+            val corrupt = statement.payload.copyOf()
+            corrupt[corrupt.lastIndex] = (corrupt.last().toInt() xor 1).toByte()
+            deliver(session, sourceId, statement.copy(payload = corrupt))
+            awaitCaption()
+            check(overlayPixels(overlay).all { it == 0 })
             deliver(session, sourceId, statement)
             awaitCaption()
             val actual = overlayPixels(overlay)
@@ -206,6 +212,11 @@ class PlaybackSurfaceWaitTest {
             if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
             if (resumedManagement != null) {
                 ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+                awaitManagementExpiry(session, pipeline)
+                awaitCaption()
+                check(published.last().none { it.type == TvTrackInfo.TYPE_SUBTITLE })
+                check(selected.last() == null)
+                check(overlayPixels(overlay).all { it == 0 })
                 val resumedStatement = statement.copy(ptsMillis = 4_000L)
                 clock.mediaTimestamp =
                     ReflectionHelpers.callConstructor(
@@ -223,6 +234,7 @@ class PlaybackSurfaceWaitTest {
                 check(!resumed.contentEquals(actual))
                 check(ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack")?.id == trackId)
                 check(selected.last() == trackId)
+                verifyLanguageSelectionAfterSilence(session, pipeline, stream, sourceId)
             }
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
             session.onSetCaptionEnabled(false)
@@ -234,6 +246,41 @@ class PlaybackSurfaceWaitTest {
             check(ReflectionHelpers.getField<Map<*, *>>(overlay, "layers").isEmpty())
             check(overlayPixels(overlay).all { it == 0 })
         }
+    }
+
+    private fun awaitManagementExpiry(
+        session: MaleicacidLiveSession,
+        pipeline: PlaybackPipeline,
+    ) {
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val expiryDelivered = CountDownLatch(1)
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        owner.executeData { expiryDelivered.countDown() }
+        check(expiryDelivered.await(5L, TimeUnit.SECONDS))
+        awaitSession(session)
+    }
+
+    private fun verifyLanguageSelectionAfterSilence(
+        session: MaleicacidLiveSession,
+        pipeline: PlaybackPipeline,
+        stream: AribElementaryStream,
+        sourceId: String,
+    ) {
+        val twoLanguages =
+            "80fff0000000000f3f021a6a706ea03a656e67a0000000bdf9"
+                .chunked(2)
+                .map { it.toInt(16).toByte() }
+                .toByteArray()
+        val management = RealTsCaptionFactTest.CaptionPes(twoLanguages, 4_000L)
+        val second = TunerSelectionPolicy.trackIdForSubtitle(stream, 2)
+        deliver(session, sourceId, management)
+        check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, second))
+        awaitSession(session)
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(181))
+        awaitManagementExpiry(session, pipeline)
+        check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == second)
+        deliver(session, sourceId, management)
+        check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == second)
     }
 
     @Test

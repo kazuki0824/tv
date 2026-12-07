@@ -48,9 +48,12 @@ class RealTsCaptionFactTest {
             check(timeOnly.management == null)
             check(timeOnly.statementTime == NativeAribCaptionFactParser.StatementTime(1, 43_205_123))
             parser.reset()
-            val both = checkNotNull(parser.ingest(hex("81ff00" + management + statement)))
-            check(both.statementTime == timeOnly.statementTime)
-            val language = checkNotNull(both.management).languages.single()
+            val mixed = checkNotNull(parser.ingest(hex("81ff00" + management + statement)))
+            check(mixed.disposition == NativeAribCaptionFactParser.Disposition.INVALID && mixed.management == null)
+            val managementOnly = checkNotNull(parser.ingest(hex("81ff00" + management)))
+            val language = checkNotNull(managementOnly.management).languages.single()
+            val afterManagement = checkNotNull(parser.ingest(hex("81ff00" + statement)))
+            check(afterManagement.statementTime == timeOnly.statementTime)
             check(language.iso639LanguageCode == "jpn")
         }
     }
@@ -83,13 +86,12 @@ class RealTsCaptionFactTest {
             checkNotNull(parser.ingest(valid)?.management)
             check(parser.ingest(invalid)?.management == null)
             check(render(parser, false) == reference)
-            // STD-B24の構造上は成立する3言語。国内運用の1～2言語を超えるため製品デコーダーは拒否する。
-            // CRC正常のPESはHALで配送され、既存fact parserと第1言語選択を通ってprimeへ到達できる。
-            parser.reset()
+            // CRCが正常でも、国内運用と製品デコーダーの上限を超える管理は直前の有効管理を置き換えない。
             val unsupported = hex("80fff000000000143f031a6a706e803a656e67805a66726180000000409c")
-            val management = checkNotNull(parser.ingest(unsupported)?.management)
-            check(management.languages.size == 3 && management.languages.first().languageTag == 0)
-            check(render(parser, true) == reference)
+            val unsupportedFacts = checkNotNull(parser.ingest(unsupported))
+            check(unsupportedFacts.disposition == NativeAribCaptionFactParser.Disposition.INVALID)
+            check(unsupportedFacts.management == null)
+            check(render(parser, false) == reference)
         }
     }
 

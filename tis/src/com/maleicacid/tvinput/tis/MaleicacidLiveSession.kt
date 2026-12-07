@@ -191,6 +191,7 @@ class MaleicacidLiveSession(
                 } else {
                     captionController.flushForSubtitleContinuityLoss()
                 }
+                latestService?.let(::updateTracks)
             }
         }
     }
@@ -1152,7 +1153,8 @@ class MaleicacidLiveSession(
         val selected =
             selectedSubtitleTrackId?.let { wanted -> tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == wanted } }
                 ?: tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
-        selectedSubtitleTrackId = selected?.id
+        // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
+        if (selected != null) selectedSubtitleTrackId = selected.id
         captionController.selectTrack(selected)
         notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
     }

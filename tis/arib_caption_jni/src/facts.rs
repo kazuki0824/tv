@@ -7,7 +7,7 @@ const PRIVATE_STREAM_ID: u8 = 0xff;
 const DATA_GROUP_HEADER_BYTES: usize = 5;
 const CRC_BYTES: usize = 2;
 const MAX_ASSEMBLED_GROUP_BYTES: usize = 256 * 1024;
-const MAX_LANGUAGES: usize = 8;
+const MAX_LANGUAGES: usize = 2;
 const MAX_MANAGEMENT_PES_BYTES: usize = 32 * 1024;
 const MANAGEMENT_LIFETIME: Duration = Duration::from_secs(180);
 const TMD_OFFSET_TIME: u8 = 0x02;
@@ -150,6 +150,7 @@ impl CaptionFactParser {
                 break;
             };
             if group_end > pes_payload.len() || link_number > last_link_number {
+                out.note(CaptionFactDisposition::Invalid);
                 break;
             }
             let expected_crc =
@@ -161,33 +162,43 @@ impl CaptionFactParser {
                 continue;
             }
 
-            match self.accept_fragment(
-                data_group_id,
-                version,
-                link_number,
-                last_link_number,
-                &pes_payload[data_start..data_end],
-            ) {
-                FragmentAcceptance::Pending => out.note(CaptionFactDisposition::FragmentPending),
-                FragmentAcceptance::Invalid => out.note(CaptionFactDisposition::Invalid),
-                FragmentAcceptance::Complete(assembled) => {
-                    let low_id = data_group_id & 0x1f;
-                    if low_id == 0 {
-                        if let Some((management, pes)) =
-                            parse_management(expected_identifier, id_and_version, &assembled)
-                        {
-                            self.management_pes = Some((received_at, pes));
-                            out.management = Some(management);
-                            out.note(CaptionFactDisposition::Management);
-                        } else {
-                            out.note(CaptionFactDisposition::Invalid);
-                        }
-                    } else if (1..=8).contains(&low_id) && self.superimpose {
-                        if let Some(statement_time) = parse_statement_time(&assembled) {
-                            out.statement_time = Some(statement_time);
-                            out.note(CaptionFactDisposition::StatementTimed);
-                        } else {
-                            out.note(CaptionFactDisposition::StatementInvalid);
+            let low_id = data_group_id & 0x1f;
+            if low_id == 0 {
+                // TR-B14/B15の国内運用は1 PESにリンクなしの1グループを載せる。
+                let management = (cursor == 3 + private_header_length
+                    && group_end == pes_payload.len()
+                    && link_number == 0
+                    && last_link_number == 0
+                    && pes_payload.len() <= MAX_MANAGEMENT_PES_BYTES)
+                    .then(|| parse_management(&pes_payload[data_start..data_end]))
+                    .flatten();
+                if let Some(management) = management {
+                    self.management_pes = Some((received_at, pes_payload.to_vec()));
+                    out.management = Some(management);
+                    out.note(CaptionFactDisposition::Management);
+                } else {
+                    out.note(CaptionFactDisposition::Invalid);
+                }
+            } else {
+                match self.accept_fragment(
+                    data_group_id,
+                    version,
+                    link_number,
+                    last_link_number,
+                    &pes_payload[data_start..data_end],
+                ) {
+                    FragmentAcceptance::Pending => {
+                        out.note(CaptionFactDisposition::FragmentPending)
+                    }
+                    FragmentAcceptance::Invalid => out.note(CaptionFactDisposition::Invalid),
+                    FragmentAcceptance::Complete(assembled) => {
+                        if (1..=8).contains(&low_id) && self.superimpose {
+                            if let Some(statement_time) = parse_statement_time(&assembled) {
+                                out.statement_time = Some(statement_time);
+                                out.note(CaptionFactDisposition::StatementTimed);
+                            } else {
+                                out.note(CaptionFactDisposition::StatementInvalid);
+                            }
                         }
                     }
                 }
@@ -268,16 +279,7 @@ fn crc16_arib(data: &[u8]) -> u16 {
     crc
 }
 
-fn parse_management(
-    identifier: u8,
-    id_version: u8,
-    body: &[u8],
-) -> Option<(CaptionManagementFact, Vec<u8>)> {
-    // 国内放送の管理PES上限を超える連結データは、書式指定やDRCSを切り落として引き継がない。
-    let pes_size = 3 + DATA_GROUP_HEADER_BYTES + body.len() + CRC_BYTES;
-    if pes_size > MAX_MANAGEMENT_PES_BYTES {
-        return None;
-    }
+fn parse_management(body: &[u8]) -> Option<CaptionManagementFact> {
     let mut cursor = 0usize;
     let tmd = (body.get(cursor)? >> 6) & 0x03;
     cursor += 1;
@@ -289,7 +291,7 @@ fn parse_management(
     }
     let language_count = *body.get(cursor)? as usize;
     cursor += 1;
-    if language_count > MAX_LANGUAGES {
+    if !(1..=MAX_LANGUAGES).contains(&language_count) {
         return None;
     }
     let mut languages = Vec::with_capacity(language_count);
@@ -345,14 +347,15 @@ fn parse_management(
         cursor += size;
     }
     languages.sort_by_key(|language| language.language_tag);
+    if languages
+        .iter()
+        .map(|language| usize::from(language.language_tag))
+        .ne(0..language_count)
+    {
+        return None;
+    }
 
-    // 本文を同梱せず、言語と同じ管理グループの全データユニットを新しいデコーダーへ渡す。
-    let mut pes = Vec::with_capacity(pes_size);
-    pes.extend_from_slice(&[identifier, PRIVATE_STREAM_ID, 0xf0, id_version, 0, 0]);
-    pes.extend_from_slice(&u16::try_from(body.len()).ok()?.to_be_bytes());
-    pes.extend_from_slice(body);
-    pes.extend_from_slice(&crc16_arib(&pes[3..]).to_be_bytes());
-    Some((CaptionManagementFact { tmd, languages }, pes))
+    Some(CaptionManagementFact { tmd, languages })
 }
 
 fn parse_statement_time(body: &[u8]) -> Option<CaptionStatementTimeFact> {
@@ -424,19 +427,13 @@ mod tests {
             0x53,
         ];
         let mut parser = CaptionFactParser::new(false);
-        parser.ingest(
-            Duration::ZERO,
-            &payload(false, &[group(0, 1, 0, 1, &body[..5])]),
-        );
-        assert_eq!(parser.management_pes(Duration::ZERO), None);
-        parser.ingest(
-            Duration::ZERO,
-            &payload(
-                false,
-                &[group(0, 1, 1, 1, &body[5..]), group(1, 0, 0, 0, &[0x3f])],
-            ),
-        );
-        let expected = payload(false, &[group(0, 1, 0, 0, &body)]);
+        let mut expected = payload(false, &[group(0, 1, 0, 0, &body)]);
+        expected[2] = 0xf1;
+        expected.insert(3, 0xff);
+        assert!(parser
+            .ingest(Duration::ZERO, &expected)
+            .management
+            .is_some());
         assert_eq!(
             parser.management_pes(Duration::ZERO),
             Some(expected.as_slice())
@@ -463,13 +460,13 @@ mod tests {
         assert_eq!((&first.iso639, first.format), (b"jpn", 10));
 
         let invalid_bodies: &[&[u8]] = &[
-            // Outer loop length exceeds the actual data.
+            // 外側のループ長が実データ長を超える。
             &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1],
-            // Outer loop length matches, but the data unit separator is invalid.
+            // 外側のループ長は一致するが、データユニットの区切り値が不正。
             &[
                 0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0, 0x20, 0, 0, 0,
             ],
-            // Valid separator, but the data unit body is truncated.
+            // 区切り値は正しいが、データユニットの本体が途中で切れている。
             &[
                 0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 5, 0x1f, 0x20, 0, 0, 1,
             ],
@@ -548,8 +545,8 @@ mod tests {
     #[test]
     fn corrupt_link_fragment_discards_in_progress_assembly() {
         let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
-        let first = group(0x00, 0, 0, 1, &body[..3]);
-        let mut second = group(0x00, 0, 1, 1, &body[3..]);
+        let first = group(0x01, 0, 0, 1, &body[..3]);
+        let mut second = group(0x01, 0, 1, 1, &body[3..]);
         let last = second.len() - 1;
         second[last] ^= 0x01;
         let mut parser = CaptionFactParser::new(false);
@@ -563,20 +560,22 @@ mod tests {
     }
 
     #[test]
-    fn reconstructs_linked_management_before_parsing() {
+    fn rejects_linked_management_without_replacing_cached_pes() {
         let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
         let first = group(0x00, 1, 0, 1, &body[..3]);
         let second = group(0x00, 1, 1, 1, &body[3..]);
         let mut parser = CaptionFactParser::new(false);
-        let pending = parser.ingest(Duration::ZERO, &payload(false, &[first]));
-        assert_eq!(pending.management, None);
-        assert_eq!(pending.disposition, CaptionFactDisposition::FragmentPending);
-        let facts = parser.ingest(Duration::ZERO, &payload(false, &[second]));
-        assert_eq!(facts.disposition, CaptionFactDisposition::Management);
-        let management = facts.management.expect("linked management");
-        assert_eq!(management.languages.len(), 1);
-        assert_eq!(management.languages[0].language_tag, 0);
-        assert_eq!(&management.languages[0].iso639, b"jpn");
+        let expected = payload(false, &[group(0, 0, 0, 0, &body)]);
+        parser.ingest(Duration::ZERO, &expected);
+        for fragment in [first, second] {
+            let facts = parser.ingest(Duration::ZERO, &payload(false, &[fragment]));
+            assert_eq!(facts.disposition, CaptionFactDisposition::Invalid);
+            assert!(facts.management.is_none());
+            assert_eq!(
+                parser.management_pes(Duration::ZERO),
+                Some(expected.as_slice())
+            );
+        }
     }
 
     #[test]

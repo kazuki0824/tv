@@ -70,6 +70,7 @@ class PlaybackPipeline(
     private var onVideoFormatDiscovered: (Long, VideoFormatInfo) -> Unit = { _, _ -> }
     private var onSubtitlePes: (Long, String, ByteArray, CaptionTimestamp) -> Unit = { _, _, _, _ -> }
     private var onSubtitleContinuityLost: (Long, String) -> Unit = { _, _ -> }
+    private val captionManagementExpiryTasks = mutableMapOf<String, Runnable>()
     private var onPlaybackGenerationRestarted: (PlaybackGenerationRestart) -> Unit = {}
 
     @Volatile private var videoFilter: Filter? = null
@@ -472,6 +473,30 @@ class PlaybackPipeline(
 
     fun setOnSubtitleContinuityLostCallback(callback: (Long, String) -> Unit) {
         runOnPlaybackExecutorBlocking { onSubtitleContinuityLost = callback }
+    }
+
+    // PES解析と同じownerで再受信・入力断・期限到来を直列化する。
+    internal fun scheduleCaptionManagementExpiry(
+        trackId: String,
+        onExpired: (Long) -> Unit,
+    ) {
+        cancelCaptionManagementExpiry(trackId)
+        val task =
+            object : Runnable {
+                override fun run() {
+                    enqueuePlaybackAction {
+                        if (captionManagementExpiryTasks.remove(trackId, this)) onExpired(playbackGeneration)
+                    }
+                }
+            }
+        captionManagementExpiryTasks[trackId] = task
+        if (!mainHandler.postDelayed(task, CAPTION_MANAGEMENT_EXPIRY_MS)) {
+            captionManagementExpiryTasks.remove(trackId)
+        }
+    }
+
+    private fun cancelCaptionManagementExpiry(trackId: String) {
+        captionManagementExpiryTasks.remove(trackId)?.let(mainHandler::removeCallbacks)
     }
 
     fun setOnPlaybackGenerationRestartedCallback(callback: (PlaybackGenerationRestart) -> Unit) {
@@ -1118,6 +1143,7 @@ class PlaybackPipeline(
         runCatching {
             resourceCleanup.retry()
             closeFilter(source)
+            cancelCaptionManagementExpiry(trackId)
             onSubtitleContinuityLost(playbackGeneration, trackId)
             resourceCleanup.requireComplete()
             createAndStartCaptionPesFilter(tuner, stream, trackId, superimpose).getOrThrow()
@@ -1183,6 +1209,7 @@ class PlaybackPipeline(
                                     for (event in events) {
                                         if (!sourceIsCurrent(filter)) continue
                                         if (event is RestartEvent) {
+                                            cancelCaptionManagementExpiry(trackId)
                                             onSubtitleContinuityLost(filterGeneration, trackId)
                                             continue
                                         }
@@ -3842,6 +3869,8 @@ class PlaybackPipeline(
         released.set(true)
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
+            captionManagementExpiryTasks.values.forEach(mainHandler::removeCallbacks)
+            captionManagementExpiryTasks.clear()
             // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()
@@ -3861,6 +3890,9 @@ class PlaybackPipeline(
 
         private const val CODEC_UNKNOWN_ERROR = Int.MIN_VALUE
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
+
+        // TR-B14/B15の管理受信中断が3分を超える最初のミリ秒。
+        private const val CAPTION_MANAGEMENT_EXPIRY_MS = 180_001L
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 
         internal fun decodedVideoFormatInfo(

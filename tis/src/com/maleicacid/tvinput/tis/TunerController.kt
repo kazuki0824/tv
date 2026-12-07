@@ -2093,14 +2093,16 @@ class TunerController(
         captionStreamsByPid[pid] = stream
     }
 
+    private fun captionPidFrom(trackId: String): TsPid? =
+        trackId
+            .substringAfter(':', "")
+            .substringBefore(':')
+            .toIntOrNull()
+            ?.let(TsPid::fromOrNull)
+
     fun setOnSubtitleContinuityLostCallback(callback: (Long, String) -> Unit) {
         playbackPipeline.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            val pid =
-                trackId
-                    .substringAfter(':', "")
-                    .substringBefore(':')
-                    .toIntOrNull()
-                    ?.let(TsPid::fromOrNull)
+            val pid = captionPidFrom(trackId)
             if (pid != null) {
                 captionFactParsers[pid]?.reset()
                 captionLanguagesByPid.remove(pid)
@@ -2114,16 +2116,11 @@ class TunerController(
         onManagementExpired: (Long, String) -> Unit,
         callback: (Long, String, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
     ) {
-        playbackPipeline.setOnSubtitlePesCallback { generation, trackId, pesData, timestamp ->
-            val pid =
-                trackId
-                    .substringAfter(':', "")
-                    .substringBefore(':')
-                    .toIntOrNull()
-                    ?.let(TsPid::fromOrNull)
+        playbackPipeline.setOnSubtitlePesCallback captionPes@{ generation, trackId, pesData, timestamp ->
+            val pid = captionPidFrom(trackId)
             if (pid == null) {
                 callback(generation, trackId, pesData, timestamp, null)
-                return@setOnSubtitlePesCallback
+                return@captionPes
             }
             val isSuperimpose = trackId.startsWith("superimpose:")
             val factParser = captionFactParsers.computeIfAbsent(pid) { NativeAribCaptionFactParser(isSuperimpose) }
@@ -2133,12 +2130,21 @@ class TunerController(
                 // 管理失効は同じ入力順で既存の字幕continuity初期化へ配送する。
                 onManagementExpired(generation, trackId)
             }
-            facts?.management?.let { management -> captionLanguagesByPid[pid] = management.languages }
+            facts?.management?.let { management ->
+                captionLanguagesByPid[pid] = management.languages
+                playbackPipeline.scheduleCaptionManagementExpiry(trackId) { activeGeneration ->
+                    if (captionFactParsers[pid] === factParser && captionLanguagesByPid.remove(pid) != null) {
+                        factParser.reset()
+                        onManagementExpired(activeGeneration, trackId)
+                    }
+                }
+            }
+            if (facts?.disposition == NativeAribCaptionFactParser.Disposition.INVALID) return@captionPes
 
             if (isSuperimpose && captionStreamsByPid[pid]?.captionTiming == 0x02) {
                 when (facts?.disposition) {
                     NativeAribCaptionFactParser.Disposition.STATEMENT_TIMED -> {
-                        val statement = facts.statementTime ?: return@setOnSubtitlePesCallback
+                        val statement = facts.statementTime ?: return@captionPes
                         callback(
                             generation,
                             trackId,
@@ -2167,7 +2173,7 @@ class TunerController(
                         )
                     }
                 }
-                return@setOnSubtitlePesCallback
+                return@captionPes
             }
             callback(generation, trackId, pesData, timestamp, null)
         }
