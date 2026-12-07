@@ -2647,7 +2647,7 @@ mod tests {
             invalid[7] = 1;
             invalid[14] = 0x10;
             let invalid = section_with_crc(invalid);
-            assert!(parse_section_header(&invalid).is_none());
+            assert!(super::parse_section_header(&invalid).is_none());
             collector.push_section(0x100, &invalid);
             assert!(!collector.has_complete_pmt_section(0x100, 1, &invalid));
         }
