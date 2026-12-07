@@ -472,8 +472,8 @@ struct DiagnosticsV1 {
     provider_data_dropped_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_data_dropped_counts: Option<BTreeMap<String, i64>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    provider_data_detail_drops: BTreeMap<String, BTreeMap<String, i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_data_detail_drops: Option<BTreeMap<String, BTreeMap<String, i64>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_data_original_bytes: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -739,9 +739,10 @@ pub fn build_program_provider_data(
             previous.extended_items = data.extended_items;
             data = previous;
         }
+        let has_retained_drops = !retained_counts.is_empty();
         data.diagnostics.provider_data_dropped_counts =
-            (!retained_counts.is_empty()).then_some(retained_counts);
-        data.diagnostics.provider_data_detail_drops = detail_drops;
+            has_retained_drops.then_some(retained_counts);
+        data.diagnostics.provider_data_detail_drops = has_retained_drops.then_some(detail_drops);
         // 更新前の非切詰めサイズは、統合後の内容には対応しない。
         data.diagnostics.provider_data_original_bytes = None;
         if previous_description.is_some()
@@ -777,30 +778,19 @@ fn retained_program_drops(
         .provider_data_dropped_counts
         .take()
         .unwrap_or_default();
-    let mut details = std::mem::take(&mut previous.diagnostics.provider_data_detail_drops);
-    if details.is_empty() {
-        // 旧BLOBは項目の言語別内訳を持たないため、既知の詳細が全て置換されたときだけ古い項目数を外す。
-        let retains_detail = updated_languages.is_empty()
-            || previous
-                .extended_texts
-                .iter()
-                .map(|text| text.language_code.as_str())
-                .chain(
-                    previous
-                        .extended_items
-                        .iter()
-                        .map(|item| item.language_code.as_str()),
-                )
-                .any(|language| !updated_languages.contains(language));
-        if !retains_detail {
-            counts.remove("extendedItems");
+    let stored_details = previous.diagnostics.provider_data_detail_drops.take();
+    let legacy = stored_details.is_none();
+    let mut details = stored_details.unwrap_or_default();
+    if legacy {
+        // 旧BLOBの集計からは、全項目が落ちた言語を特定できない。
+        let unknown: BTreeMap<_, _> = ["extendedItems", "longTextUtf8Bytes"]
+            .into_iter()
+            .filter(|kind| *kind == "extendedItems" || !previous.extended_texts.is_empty())
+            .filter_map(|kind| counts.get(kind).map(|count| (kind.to_string(), *count)))
+            .collect();
+        if !unknown.is_empty() {
+            details.insert(String::new(), unknown);
         }
-        if !retained_basic {
-            counts.retain(|kind, _| {
-                kind == "extendedItems" || (kind == "longTextUtf8Bytes" && retains_detail)
-            });
-        }
-        return (counts, details);
     }
 
     for drops in details.values() {
@@ -815,7 +805,9 @@ fn retained_program_drops(
     } else {
         counts.clear();
     }
-    details.retain(|language, _| !updated_languages.contains(language.as_str()));
+    details.retain(|language, _| {
+        language.is_empty() || !updated_languages.contains(language.as_str())
+    });
     for drops in details.values() {
         for (kind, dropped) in drops {
             note_drop(&mut counts, kind, *dropped);
@@ -985,7 +977,7 @@ fn program_data_from_request(
             provider_data_soft_limit_bytes: None,
             provider_data_dropped_count: None,
             provider_data_dropped_counts: None,
-            provider_data_detail_drops: BTreeMap::new(),
+            provider_data_detail_drops: None,
             provider_data_original_bytes: None,
             provider_data_final_bytes: None,
             provider_data_truncation_code: None,
@@ -1682,9 +1674,6 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
         return success_result(text, PROVIDER_SCHEMA_VERSION, false, 0);
     }
 
-    if counts.is_empty() {
-        data.diagnostics.provider_data_original_bytes = Some(text.len() as i64);
-    }
     data.diagnostics.provider_data_truncated = Some(true);
     data.diagnostics.provider_data_hard_limit_bytes = Some(HARD_LIMIT_BYTES as i64);
     data.diagnostics.provider_data_soft_limit_bytes = Some(SOFT_LIMIT_BYTES as i64);
@@ -1709,6 +1698,13 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
             );
         }
 
+        // 引き継いだ欠落数によらず、今回の最初の切詰め前に統合内容のサイズを記録する。
+        data.diagnostics
+            .provider_data_original_bytes
+            .get_or_insert(text.len() as i64);
+        data.diagnostics
+            .provider_data_detail_drops
+            .get_or_insert_with(BTreeMap::new);
         if data
             .diagnostics
             .raw_provider_data_extensions
@@ -1737,6 +1733,7 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
             note_drop(
                 data.diagnostics
                     .provider_data_detail_drops
+                    .get_or_insert_with(BTreeMap::new)
                     .entry(item.language_code)
                     .or_default(),
                 "extendedItems",
@@ -1756,6 +1753,7 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
             note_drop(
                 data.diagnostics
                     .provider_data_detail_drops
+                    .get_or_insert_with(BTreeMap::new)
                     .entry(item.language_code.clone())
                     .or_default(),
                 "longTextUtf8Bytes",
@@ -2054,6 +2052,83 @@ mod provider_data_tests {
             .is_none());
         assert_eq!(stored["extendedTexts"].as_array().unwrap().len(), 2);
         assert!(stored["extendedItems"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_detail_drops_survive_replacement_of_all_remaining_languages() {
+        let mut initial = minimal_program_request_value();
+        initial["extendedItems"] = serde_json::Value::Array(
+            (0..200)
+                .map(|index| serde_json::json!({
+                    "parseStatus": "OK", "languageCode": if index < 100 { "eng" } else { "jpn" },
+                    "description": "", "text": "x".repeat(512)
+                }))
+                .collect(),
+        );
+        let first = build_program_provider_data(&initial.to_string(), None);
+        assert!(first.success && first.truncated);
+        let mut legacy: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        assert!(legacy["extendedItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["languageCode"] == "eng"));
+        legacy["diagnostics"]
+            .as_object_mut()
+            .unwrap()
+            .remove("providerDataDetailDrops");
+        let legacy = serde_json::to_vec(&legacy).unwrap();
+
+        let mut update = minimal_program_request_value();
+        update["updateOnlyExtended"] = serde_json::json!(true);
+        update["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","text":"English details"}
+        ]);
+        let merged = build_program_provider_data(&update.to_string(), Some(&legacy));
+        assert!(merged.success && merged.truncated);
+        assert_eq!(
+            merged.diagnostics_dropped_count,
+            first.diagnostics_dropped_count
+        );
+        let output: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
+        assert_eq!(
+            output["diagnostics"]["providerDataDetailDrops"][""]["extendedItems"],
+            first.diagnostics_dropped_count
+        );
+        assert_eq!(
+            output["diagnostics"]["providerDataFinalBytes"],
+            merged.json.len()
+        );
+    }
+
+    #[test]
+    fn merged_detail_records_size_before_new_truncation_with_retained_drops() {
+        let mut initial = minimal_program_request_value();
+        initial["extendedItems"] = serde_json::json!(vec![
+            serde_json::json!({"parseStatus":"OK","languageCode":"eng","description":"","text":"x".repeat(512)});
+            100
+        ]);
+        let first = build_program_provider_data(&initial.to_string(), None);
+        assert!(first.success && first.truncated);
+        let mut update = initial;
+        update["updateOnlyExtended"] = serde_json::json!(true);
+        for item in update["extendedItems"].as_array_mut().unwrap() {
+            item["languageCode"] = serde_json::json!("jpn");
+        }
+        let updated = build_program_provider_data(&update.to_string(), Some(first.json.as_bytes()));
+        assert!(updated.success && updated.truncated);
+        assert!(updated.diagnostics_dropped_count > first.diagnostics_dropped_count);
+        let output: serde_json::Value = serde_json::from_str(&updated.json).unwrap();
+        assert!(
+            output["diagnostics"]["providerDataOriginalBytes"]
+                .as_u64()
+                .unwrap()
+                > HARD_LIMIT_BYTES as u64
+        );
+        assert_eq!(
+            output["diagnostics"]["providerDataFinalBytes"],
+            updated.json.len()
+        );
     }
 
     #[test]

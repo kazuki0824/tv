@@ -144,14 +144,7 @@ internal class EpgPublicationPolicy {
             candidateTexts.mapTo(seenLanguages) { it.languageCode }
             candidateItems.mapTo(seenLanguages) { it.languageCode }
         }
-        val shortLanguage =
-            basic.descriptors.shortEvents
-                .firstOrNull()
-                ?.languageCode
-        val language = shortLanguage ?: texts.firstOrNull()?.languageCode
-        val description = texts.firstOrNull { it.languageCode == language }?.text.orEmpty()
         return basic.copy(
-            extendedDescription = description,
             descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
         )
     }

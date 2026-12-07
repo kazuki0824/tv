@@ -2000,7 +2000,11 @@ class TisR51FixedPlanAcceptanceTest {
                     listOf(instance, instance.copy(tableId = 0x58)),
                 ).events
                 .single()
-        check(projected.extendedDescription.isEmpty())
+        check(
+            projected.descriptors.extendedTexts
+                .single()
+                .languageCode == "eng",
+        )
         check(
             projected.descriptors.extendedTexts
                 .single()
@@ -2019,7 +2023,6 @@ class TisR51FixedPlanAcceptanceTest {
                     listOf(instance, instance.copy(tableId = 0x58)),
                 ).events
                 .single()
-        check(combined.extendedDescription == japanese.text)
         check(
             combined.descriptors.extendedTexts
                 .map { it.languageCode }
@@ -2069,7 +2072,7 @@ class TisR51FixedPlanAcceptanceTest {
             )
         val supplementalEvent = supplemental.events.single()
         check(supplementalEvent.source == otherPf.source)
-        check(supplementalEvent.extendedDescription == "詳細" && supplementalEvent.descriptors.extendedTexts == details)
+        check(supplementalEvent.descriptors.extendedTexts == details)
         check(supplemental.windows.isEmpty() && supplemental.authoritativeProgramKeysByService.isEmpty())
         val otherTables = listOf(instance.copy(tableId = 0x4f), instance.copy(tableId = 0x60))
         val coverage = com.maleicacid.tvinput.aribsi.EpgSectionPolicy
