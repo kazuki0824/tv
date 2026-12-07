@@ -2139,7 +2139,6 @@ class TunerController(
                     }
                 }
             }
-            if (facts?.disposition == NativeAribCaptionFactParser.Disposition.INVALID) return@captionPes
 
             if (isSuperimpose && captionStreamsByPid[pid]?.captionTiming == 0x02) {
                 when (facts?.disposition) {
@@ -2175,7 +2174,9 @@ class TunerController(
                 }
                 return@captionPes
             }
-            callback(generation, trackId, pesData, timestamp, null)
+            if (facts?.disposition != NativeAribCaptionFactParser.Disposition.INVALID) {
+                callback(generation, trackId, pesData, timestamp, null)
+            }
         }
     }
 
