@@ -311,7 +311,7 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 
 字幕PESはprogram-synchronous経路として`TYPE_TS / SUBTYPE_PES`、字幕PID、ARIB利用設定の`streamId=0xBD`（`private_stream_1`）で取得し、独立PES dataの`data_identifier=0x80`を検証する。文字スーパーPESはasynchronous経路として同じAOSP PES filter APIを使うが、文字スーパーPID、`streamId=0xBF`（`private_stream_2`）、`data_identifier=0x81`を別契約として検証する。captionとsuperimposeを同じparser/filter pathへ流用しない。これらはTISが選ぶARIB利用設定であり、Tuner HALのPES capability・受理値域・wildcard契約は `../TUNER_HAL_DESIGN_JA.md` を正とし、本書では再掲しない。
 
-同一PIDでもPMTの字幕種別・入力構成が変わった場合は、新FilterのPESを処理する前に旧fact parser、言語、文字スーパーのtimingを失効させる。AV再開始条件が変わらない場合は、既存の再生ownerで構成が変わったPES Filterだけを交換し、同一のAV再生世代を維持する。交換の開始成功時に、同じownerで再開用の選択情報も更新する。失敗時はその選択情報を維持し、次のSI再評価で交換を再試行する。言語は新しい入力構成の管理PESから取得して公開する。完全な現サービスのPMTから字幕ESが外れた場合は、そのFilterを退役させ、管理PES・公開言語・失効期限を破棄する。同じPIDが再び現れた場合は管理PESを受けてから言語を公開する。同じESがPMTに残る場合は同一構成のAV再開でparserと言語を維持し、入力不連続には既存のリセットを適用する。
+現サービスの完全なPMTで字幕ESが外れた場合や同一PIDの字幕種別・入力構成が変わった場合は、SessionのSI更新より先に旧Filter・管理PES・公開言語・失効期限を退役させる。直前に照合した確定PMTとPID・受信内容が同じ場合は字幕退役用の登録snapshot取得を省く。PMTの購読終了や再選局でその照合を失効させる。AV再開始条件が変わらない場合は、既存の再生ownerで構成が変わったPES Filterだけを交換し、同一のAV再生世代を維持する。交換の開始成功時に、同じownerで再開用の選択情報も更新する。失敗時はその選択情報を維持し、次のSI再評価で交換を再試行する。言語は新しい入力構成の管理PESから取得して公開する。SI更新が集約されてAV再開始条件が元と同じでも、選択した字幕・文字スーパーのFilterが欠けていればその入力だけを開き直し、新しい管理PESを受けてから言語を公開する。同じESがPMTに残る場合は同一構成のAV再開でparserと言語を維持し、入力不連続には既存のリセットを適用する。
 
 `arib_si_engine_rs` の自前ARIB文字列decoderはサービス名・番組名・番組説明など字幕以外のSI/EPG文字列に限定し、字幕/文字スーパーPES本文を渡さない。libaribcaptionはC APIのみを使用し、独自C/C++薄層は書かない。Kotlinから直接C APIを呼ばず、TIS Kotlin → Rust JNI boundary → 安全なRustラッパー → libaribcaption C APIの順に接続する。BML / data broadcast実行環境、双方向データ放送UI、データ放送UIは恒久対象外である。
 

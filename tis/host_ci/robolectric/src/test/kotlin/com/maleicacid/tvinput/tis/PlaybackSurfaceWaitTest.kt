@@ -422,7 +422,8 @@ class PlaybackSurfaceWaitTest {
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
             val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
-            val caption = service.streams.single { it.isCaption }
+            val caption = service.streams.single { it.isCaption }.copy(dataComponentId = 0x08, captionTiming = 0x01)
+            val captionService = service.copy(streams = service.streams.filterNot { it.isCaption } + caption)
             val superimpose = caption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x02)
             val createFilter =
                 PlaybackPipeline::class.java.declaredMethods
@@ -494,7 +495,7 @@ class PlaybackSurfaceWaitTest {
             check(controller.superimposeTrackFor(listOf(superimpose))?.language == "eng")
 
             pipeline.stop()
-            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, captionService.streams)
             val channel =
                 TunerController.ResolvedChannel(
                     uri = null,
@@ -518,14 +519,14 @@ class PlaybackSurfaceWaitTest {
                 ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
                     session,
                     "playbackSignatureFor",
-                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, captionService),
                     ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
                 )
             val generation = initial.generation
             val playing = PlaybackStartState.Started(signature, generation)
             ReflectionHelpers.setField(session, "playbackState", playing)
             val newCaption = caption.copy(componentTag = 0x31)
-            val newService = service.copy(streams = service.streams - caption + newCaption)
+            val newService = captionService.copy(streams = captionService.streams - caption + newCaption)
             val started =
                 ReflectionHelpers.callInstanceMethod<Boolean>(
                     session,
@@ -588,7 +589,82 @@ class PlaybackSurfaceWaitTest {
             val returnedTrack = controller.tracksFor(listOf(newCaption)).single()
             check(returnedTrack.language == "eng")
             check(returnedTrack.captionFactParser !== newTrack.captionFactParser)
+
+            verifyCoalescedCaptionUpdates(session, controller, pipeline, newService, signature)
+            val superOnSamePid = newCaption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x00)
+            val superSelection = selection.copy(subtitle = null, superimpose = superOnSamePid)
+            check(pipeline.start(tuner, channel, superSelection).startedAudio)
+            verifyCoalescedSuperimposeUpdates(controller, pipeline, superSelection, pmtPid)
         }
+    }
+
+    private fun verifyCoalescedCaptionUpdates(
+        session: MaleicacidLiveSession,
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        service: AribService,
+        signature: AvPlaybackSignature,
+    ) {
+        val pmtPid = TsPid(0x100)
+        val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
+        val playing = PlaybackStartState.Started(signature, generation)
+        ReflectionHelpers.setField(session, "playbackState", playing)
+        val updates =
+            listOf(
+                "02b01f0001c70000e101f00003e101f00006e110f008520131fd03000801659d1774" to
+                    "02b01f0001c90000e101f00003e101f00006e114f008520131fd030008015c2306df",
+                "02b01f0001cb0000e101f00003e101f00006e114f008520132fd03000801ee82a58a" to
+                    "02b01f0001cd0000e101f00003e101f00006e114f008520131fd03000801675172d2",
+                "02b01f0001cf0000e101f00003e101f00006e114f008520131fd03000800fc49dbb8" to
+                    "02b01f0001d10000e101f00003e101f00006e114f008520131fd03000801c70e3ef1",
+            )
+        for ((intermediate, current) in updates) {
+            val before = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+            controller.onSection(pmtPid, sectionBytes(intermediate))
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(before).closes == 1)
+            controller.onSection(pmtPid, sectionBytes(current))
+            check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+            check(
+                ReflectionHelpers.callInstanceMethod<Boolean>(
+                    session,
+                    "maybeStartPlayback",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                ),
+            )
+            checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter"))
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+            controller.onSection(pmtPid, sectionBytes(current))
+            val reconciled = checkNotNull(ReflectionHelpers.getField<Any?>(controller, "lastCheckedCaptionPmt"))
+            controller.onSection(pmtPid, sectionBytes(current))
+            check(ReflectionHelpers.getField<Any>(controller, "lastCheckedCaptionPmt") === reconciled)
+        }
+    }
+
+    private fun verifyCoalescedSuperimposeUpdates(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+    ) {
+        val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001d30000e101f00003e101f00006e114f008520131fd030008005c16979b"),
+        )
+        val before = ReflectionHelpers.getField<Filter>(pipeline, "superimposeFilter")
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001d50000e101f00003e101f00006e114f008520131fd03000801fc7c4afc"),
+        )
+        check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(before).closes == 1)
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001d70000e101f00003e101f00006e114f008520131fd030008006764e396"),
+        )
+        check(ReflectionHelpers.getField<Filter?>(pipeline, "superimposeFilter") == null)
+        controller.refreshCaptionInputs(selection, generation)
+        checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "superimposeFilter"))
+        check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == generation)
     }
 
     private fun prepareCaptionPmtUpdates(

@@ -154,6 +154,12 @@ impl SectionTracker {
         self.seen_sections.insert(section_number);
     }
 
+    pub(crate) fn has_complete_payload(&self, version: u8, number: u8, payload: &[u8]) -> bool {
+        self.version == Some(version)
+            && self.is_complete()
+            && self.payloads.get(&number).is_some_and(|bytes| bytes == payload)
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         if self.inconsistent {
             return false;

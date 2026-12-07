@@ -1125,11 +1125,11 @@ class PlaybackPipeline(
         }
 
     fun retireCaptionInputs(
-        removed: List<AribElementaryStream>,
+        removed: () -> List<AribElementaryStream>,
         forgetManagement: (TsPid) -> Unit,
     ) {
         runOnPlaybackExecutorBlocking {
-            for (stream in removed) {
+            for (stream in removed()) {
                 val pid = stream.elementaryPid
                 val superimposed = TunerSelectionPolicy.isSuperimposeStream(stream)
                 val selection = activeSelection
@@ -1165,8 +1165,12 @@ class PlaybackPipeline(
         runOnPlaybackExecutorBlocking {
             if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
             val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking
-            subtitle?.let { replaceCaptionInput(tuner, it, superimpose = false) }
-            superimpose?.let { replaceCaptionInput(tuner, it, superimpose = true) }
+            subtitle
+                ?.takeIf { subtitleFilter == null || !it.sameCaptionSource(activeSelection?.subtitle) }
+                ?.let { replaceCaptionInput(tuner, it, superimpose = false) }
+            superimpose
+                ?.takeIf { superimposeFilter == null || !it.sameCaptionSource(activeSelection?.superimpose) }
+                ?.let { replaceCaptionInput(tuner, it, superimpose = true) }
         }
     }
 

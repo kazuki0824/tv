@@ -1146,6 +1146,25 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeHasCompletePmtSection(
+    env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    pid: jint,
+    section: JByteArray<'_>,
+) -> jint {
+    if !(0..=0x1fff).contains(&pid) {
+        return STATUS_INVALID_PID;
+    }
+    let Ok(section) = env.convert_byte_array(section) else {
+        return STATUS_JNI_ERROR;
+    };
+    with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
+        jint::from(state.collector.has_complete_pmt_section(pid as u16, &section))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSetDiscoveryProfile(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,

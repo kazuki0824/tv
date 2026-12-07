@@ -154,7 +154,10 @@ class SectionIngestController(
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = engine.broadcastClockSnapshot()
 
-    internal fun registrationSnapshot(): ServiceRegistrationSnapshot = engine.serviceRegistrationSnapshot()
+    internal fun registrationForCompletePmt(
+        pid: TsPid,
+        section: ByteArray,
+    ): ServiceRegistrationSnapshot? = engine.registrationForCompletePmt(pid, section)
 
     internal fun tryRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
 

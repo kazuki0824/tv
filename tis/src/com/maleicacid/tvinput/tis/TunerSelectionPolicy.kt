@@ -8,6 +8,12 @@ import com.maleicacid.tvinput.aribsi.SiParseStatus
 import com.maleicacid.tvinput.common.StreamSelector
 import com.maleicacid.tvinput.common.StreamSelectorType
 
+internal fun AribElementaryStream.sameCaptionSource(other: AribElementaryStream?): Boolean =
+    other != null && elementaryPid == other.elementaryPid && streamType == other.streamType &&
+        componentTag == other.componentTag && dataComponentId == other.dataComponentId &&
+        captionTiming == other.captionTiming &&
+        TunerSelectionPolicy.captionKind(this) == TunerSelectionPolicy.captionKind(other)
+
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
 
 /** stream/track選択の純粋policy。Android Tuner資源は[TunerController]が所有する。 */
