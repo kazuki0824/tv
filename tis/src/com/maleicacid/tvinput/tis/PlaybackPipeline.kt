@@ -266,6 +266,7 @@ class PlaybackPipeline(
 
     private data class AudioOutput(
         val codec: MediaCodec,
+        val codecReclaimed: AtomicReference<MediaCodec.CodecException?>,
         val index: Int,
         val frame: MediaCodec.OutputFrame,
         val block: MediaCodec.LinearBlock,
@@ -1458,16 +1459,25 @@ class PlaybackPipeline(
 
     private fun releaseAudioOutput(bufferId: Int): MediaCodec.CodecException? {
         val output = outstandingAudioOutputs[bufferId]
-        val decoder = audioDecoder?.takeIf { output != null && it.ownsCodec(output.codec) }
-        val reclaimed = decoder?.hasReclaimedCodec() == true
-        if (output == null || reclaimed || !pendingAudioOutputReleases.add(bufferId)) return null
+        if (output == null || output.codecReclaimed.get() != null ||
+            !pendingAudioOutputReleases.add(bufferId)
+        ) {
+            return null
+        }
         val result =
-            releaseDecoderOutput(resourceCleanup, output.codec, onReclaimed = { decoder?.markCodecReclaimed(it) }) {
-                output.codec.releaseOutputBuffer(output.index, false)
-                if (outstandingAudioOutputs[bufferId] === output) {
-                    outstandingAudioOutputs.remove(bufferId)
+            releaseDecoderOutput(
+                resourceCleanup,
+                output.codec,
+                onReclaimed = { output.codecReclaimed.compareAndSet(null, it) },
+            ) {
+                // 解放を再試行する間にも回収は到着する。PCM参照は親Codecの解放成功時に破棄する。
+                if (output.codecReclaimed.get() == null) {
+                    output.codec.releaseOutputBuffer(output.index, false)
+                    if (outstandingAudioOutputs[bufferId] === output) {
+                        outstandingAudioOutputs.remove(bufferId)
+                    }
+                    pendingAudioOutputReleases.remove(bufferId)
                 }
-                pendingAudioOutputReleases.remove(bufferId)
             }
         return result.exceptionOrNull() as? MediaCodec.CodecException
     }
@@ -1769,9 +1779,7 @@ class PlaybackPipeline(
     // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
     @Suppress("TooManyFunctions")
     private abstract inner class DecoderPipeline : AutoCloseable {
-        private val codecReclaimed = AtomicReference<MediaCodec.CodecException?>(null)
-
-        fun ownsCodec(owner: MediaCodec): Boolean = codec === owner
+        protected val codecReclaimed = AtomicReference<MediaCodec.CodecException?>(null)
 
         fun hasReclaimedCodec(): Boolean = codecReclaimed.get() != null
 
@@ -2114,6 +2122,8 @@ class PlaybackPipeline(
                             codec: MediaCodec,
                             error: MediaCodec.CodecException,
                         ) {
+                            // callback発生元のCodecだけに、workerからも読める終端を先に記録する。
+                            if (codec === decoder) markCodecReclaimed(error)
                             enqueuePlaybackControl {
                                 if (generation == playbackGeneration && this@DecoderPipeline.codec === codec) {
                                     val video = this@DecoderPipeline as? VideoDecoderPipeline
@@ -2816,7 +2826,8 @@ class PlaybackPipeline(
                 return
             }
             val bufferId = allocateAudioBufferId()
-            outstandingAudioOutputs[bufferId] = AudioOutput(codec, index, frame, block, bytes, info.size, info.presentationTimeUs)
+            outstandingAudioOutputs[bufferId] =
+                AudioOutput(codec, codecReclaimed, index, frame, block, bytes, info.size, info.presentationTimeUs)
             val audioQueueAtNs =
                 if (Log.isLoggable(LogTags.TIS, Log.DEBUG) && bufferId % AUDIO_DIAGNOSTIC_SAMPLE_INTERVAL.toInt() == 0) {
                     System.nanoTime()

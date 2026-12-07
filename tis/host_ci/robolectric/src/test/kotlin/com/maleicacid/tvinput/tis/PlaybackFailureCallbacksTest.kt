@@ -1187,6 +1187,7 @@ class PlaybackFailureCallbacksTest {
         val output =
             outputType.declaredConstructors.single().apply { isAccessible = true }.newInstance(
                 codec,
+                AtomicReference<MediaCodec.CodecException?>(),
                 0,
                 ReflectionHelpers.callConstructor(MediaCodec.OutputFrame::class.java),
                 ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java),

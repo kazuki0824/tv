@@ -2191,25 +2191,31 @@ class PlaybackFilterAdmissionTest {
             ShadowMediaCodecList.reset()
             fixture.decoder()
             fixture.attachCodec()
-            val codec = fixture.prepareConsumedAudioOutput()
+            val codec = fixture.prepareConsumedAudioOutput(outputCount = 2)
             val native = Shadow.extract<NativeCodec>(codec)
+            var outputAttempts = 0
+            native.onDiscard = { outputAttempts++ }
             native.nextDiscardFailure = codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
-            native.onDecoderRelease = { if (native.decoderReleases == 1) error("最初のCodec本体解放に失敗") }
+            native.onDecoderRelease = { if (native.decoderReleases <= 2) error("Codec本体解放に失敗") }
             fixture.postAudioConsumed()
             assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
             fixture.drain()
 
             val retained = ReflectionHelpers.getField<Map<Int, *>>(fixture.pipeline, "outstandingAudioOutputs")
-            assertEquals(1, retained.size)
+            assertEquals(2, retained.size)
             assertEquals(1, native.decoderReleases)
             assertTrue(native.releasedIndexes.isEmpty())
             assertEquals(
                 PlaybackPipeline.PlaybackUnavailableReason.PLAYBACK_RECOVERY_FAILED,
                 fixture.unavailable.single().reason,
             )
+            kotlin.test.assertFailsWith<IllegalStateException> { fixture.pipeline.stop() }
+            assertEquals(2, retained.size)
+            assertEquals(2, native.decoderReleases)
             fixture.pipeline.stop()
             assertTrue(retained.isEmpty())
-            assertEquals(2, native.decoderReleases)
+            assertEquals(3, native.decoderReleases)
+            assertEquals(1, outputAttempts)
             assertTrue(native.releasedIndexes.isEmpty())
         }
     }
@@ -2229,12 +2235,18 @@ class PlaybackFilterAdmissionTest {
         verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
         verifyRenderWithQueuedInput(reclaimSecond = false)
         verifyRenderWithQueuedInput(reclaimSecond = true)
+        verifyRenderWithQueuedInput(reclaimSecond = false, callbackReclaim = true)
+        verifyAsyncReclaimBeforeOwner(reclaimAudio = false)
+        verifyAsyncReclaimBeforeOwner(reclaimAudio = true)
         verifyAudioReclaimDuringFailure(retryOnly = false)
         verifyAudioReclaimDuringFailure(retryOnly = true)
     }
 
     @Suppress("LongMethod")
-    private fun verifyRenderWithQueuedInput(reclaimSecond: Boolean) {
+    private fun verifyRenderWithQueuedInput(
+        reclaimSecond: Boolean,
+        callbackReclaim: Boolean = false,
+    ) {
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
@@ -2266,10 +2278,11 @@ class PlaybackFilterAdmissionTest {
                     check(resumeOwner.await(5, TimeUnit.SECONDS))
                 }
                 assertTrue(ownerWaiting.await(5, TimeUnit.SECONDS))
+                if (callbackReclaim) deliverRenderErrorCallback(fixture, codec, MediaCodec.CodecException.ERROR_RECLAIMED)
                 resumeWorker.countDown()
                 awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
-                assertEquals(2, rendered)
-                assertEquals(if (reclaimSecond) 1L else 0L, native.inputQueued.count)
+                assertEquals(if (callbackReclaim) 1 else 2, rendered)
+                assertEquals(if (reclaimSecond || callbackReclaim) 1L else 0L, native.inputQueued.count)
             } finally {
                 resumeWorker.countDown()
                 resumeOwner.countDown()
@@ -2277,7 +2290,7 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             val failure = fixture.unavailable.single()
             val expected =
-                if (reclaimSecond) {
+                if (reclaimSecond || callbackReclaim) {
                     PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
                 } else {
                     PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
@@ -2286,6 +2299,38 @@ class PlaybackFilterAdmissionTest {
             assertEquals(7L, failure.generation)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
             assertEquals(1, native.decoderReleases)
+        }
+    }
+
+    private fun verifyAsyncReclaimBeforeOwner(reclaimAudio: Boolean) {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder()
+            val video = fixture.attachCodec()
+            val audio = fixture.prepareConsumedAudioOutput()
+            fixture.audioSelection()
+            val ownerWaiting = CountDownLatch(1)
+            val resumeOwner = CountDownLatch(1)
+            fixture.executor.executeControl {
+                ownerWaiting.countDown()
+                check(resumeOwner.await(5, TimeUnit.SECONDS))
+            }
+            try {
+                assertTrue(ownerWaiting.await(5, TimeUnit.SECONDS))
+                val first = if (reclaimAudio) video else audio
+                val reclaimed = if (reclaimAudio) audio else video
+                val actionCode = if (reclaimAudio) 2 else 0
+                postCodecCallback(first, 3, 0, codecException(-13, actionCode))
+                postCodecCallback(reclaimed, 3, 0, codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0))
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                assertEquals(7L, ReflectionHelpers.getField<Long>(fixture.pipeline, "playbackGeneration"))
+            } finally {
+                resumeOwner.countDown()
+            }
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            assertEquals(7L, failure.generation)
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED, failure.reason)
         }
     }
 
@@ -2877,30 +2922,36 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun Fixture.prepareConsumedAudioOutput(): MediaCodec {
+    private fun Fixture.prepareConsumedAudioOutput(outputCount: Int = 1): MediaCodec {
         decoder(audio = true)
         // 映像Codec作成時の一覧キャッシュを破棄してから音声Codecを登録する。
         ShadowMediaCodecList.reset()
         val codec = attachCodec(audio = true)
         armCompatibilityAvailability(7L)
         // MediaSyncが保持しているPCMの所有だけを準備し、返却処理は本番経路を通す。
-        val output =
-            Class
-                .forName("com.maleicacid.tvinput.tis.PlaybackPipeline\$AudioOutput")
+        val owner = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+        val reclaimed = ReflectionHelpers.getField<Any>(owner, "codecReclaimed")
+        val constructor =
+            PlaybackPipeline::class.java.declaredClasses
+                .single { it.simpleName == "AudioOutput" }
                 .declaredConstructors
                 .single()
                 .apply { isAccessible = true }
-                .newInstance(
-                    codec,
-                    0,
-                    ReflectionHelpers.callConstructor(MediaCodec.OutputFrame::class.java),
-                    ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java),
-                    ByteBuffer.allocate(4),
-                    4,
-                    0L,
-                )
         executor.callControl(5_000L) {
-            ReflectionHelpers.getField<MutableMap<Int, Any>>(pipeline, "outstandingAudioOutputs")[32] = output
+            val outputs = ReflectionHelpers.getField<MutableMap<Int, Any>>(pipeline, "outstandingAudioOutputs")
+            repeat(outputCount) { index ->
+                outputs[32 + index] =
+                    constructor.newInstance(
+                        codec,
+                        reclaimed,
+                        index * 8,
+                        ReflectionHelpers.callConstructor(MediaCodec.OutputFrame::class.java),
+                        ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java),
+                        ByteBuffer.allocate(4),
+                        4,
+                        0L,
+                    )
+            }
         }
         return codec
     }
