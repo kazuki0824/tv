@@ -2410,6 +2410,22 @@ class PlaybackPipeline(
         private fun isObsoleteSurface(error: RuntimeException?): Boolean =
             error is MediaCodec.CodecException && error.errorCode == CODEC_RENDER_NO_INIT
 
+        private fun discardAfterRenderFailure(
+            submission: RenderSubmission,
+            failure: RuntimeException,
+        ): MediaCodec.CodecException? {
+            if (isObsoleteSurface(failure) || isOutputOwnershipLost(failure) || hasReclaimedCodec()) return null
+            Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
+            return releaseDecoderOutput(
+                resourceCleanup,
+                submission.codec,
+                isReclaimed = ::hasReclaimedCodec,
+                onReclaimed = ::markCodecReclaimed,
+            ) {
+                submission.codec.releaseOutputBuffer(submission.index, false)
+            }.exceptionOrNull() as? MediaCodec.CodecException
+        }
+
         // 完了と失敗の処理はplayback owner上で行い、native render threadでは状態を変更しない。
         private fun consumeRenderSubmission(
             submission: RenderSubmission,
@@ -2419,20 +2435,7 @@ class PlaybackPipeline(
             val failure = submission.completed.getNow(null)
             val obsoleteSurface = isObsoleteSurface(failure)
             if (isCodecReclaim(failure)) resourceCleanup.completeOwnedBy(submission.codec)
-            val discardFailure =
-                if (failure != null && !obsoleteSurface && !hasReclaimedCodec()) {
-                    Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
-                    releaseDecoderOutput(
-                        resourceCleanup,
-                        submission.codec,
-                        isReclaimed = ::hasReclaimedCodec,
-                        onReclaimed = ::markCodecReclaimed,
-                    ) {
-                        submission.codec.releaseOutputBuffer(submission.index, false)
-                    }.exceptionOrNull() as? MediaCodec.CodecException
-                } else {
-                    null
-                }
+            val discardFailure = failure?.let { discardAfterRenderFailure(submission, it) }
 
             if (!stopping && generation == playbackGeneration && codec === submission.codec) {
                 val codecFailure = failure as? MediaCodec.CodecException
@@ -3893,6 +3896,9 @@ class PlaybackPipeline(
     companion object {
         // Android 15 MediaCodec::onReleaseOutputBuffer: obsolete Surface の NO_INIT。
         private const val CODEC_RENDER_NO_INIT = -19
+
+        // MediaCodec::onReleaseOutputBuffer: クライアントが所有していない、またはbufferがない出力。
+        private const val CODEC_OUTPUT_EACCES = -13
         private const val CODEC_UNKNOWN_ERROR = Int.MIN_VALUE
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
@@ -3946,6 +3952,9 @@ class PlaybackPipeline(
         private fun isCodecReclaim(error: Throwable?): Boolean =
             error is MediaCodec.CodecException && error.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED
 
+        private fun isOutputOwnershipLost(error: Throwable?): Boolean =
+            error is MediaCodec.CodecException && error.errorCode == CODEC_OUTPUT_EACCES
+
         internal fun releaseDecoderOutput(
             cleanup: ResourceCleanup,
             owner: Any? = null,
@@ -3961,11 +3970,22 @@ class PlaybackPipeline(
                     try {
                         release()
                     } catch (error: MediaCodec.CodecException) {
-                        if (!isCodecReclaim(error)) throw error
-                        // 終端Codecにindexを返す義務は失効する。参照の破棄はCodec本体の解放成功まで行わない。
-                        terminal = error
-                        onReclaimed(error)
-                        owner?.let(cleanup::completeOwnedBy)
+                        when {
+                            isCodecReclaim(error) -> {
+                                terminal = error
+                                onReclaimed(error)
+                                owner?.let(cleanup::completeOwnedBy)
+                            }
+
+                            // このindexの再返却は不要。PCM参照はCodec本体の解放成功まで保持する。
+                            isOutputOwnershipLost(error) -> {
+                                terminal = error
+                            }
+
+                            else -> {
+                                throw error
+                            }
+                        }
                     }
                 }
             return terminal?.let { Result.failure(it) } ?: result
