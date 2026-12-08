@@ -208,7 +208,8 @@ class FailureCodec : ShadowMediaCodec() {
         index: Int,
         render: Boolean,
     ) {
-        check(!rejectOutputRelease) { "注入したコーデック出力解放失敗" }
+        // 再試行可能な解放失敗を注入する。Codecの実行状態違反は別の試験で扱う。
+        if (rejectOutputRelease) throw UnsupportedOperationException("注入したコーデック出力解放失敗")
     }
 }
 
