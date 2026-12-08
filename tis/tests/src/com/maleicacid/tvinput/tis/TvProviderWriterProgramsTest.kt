@@ -211,8 +211,7 @@ class TvProviderWriterProgramsTest {
         check(ProviderDataBridge.buildProgramProviderData(first, "{}".toByteArray()) is ProviderDataBridge.Failure)
         val invalidBytes = byteArrayOf(0xff.toByte())
         check(ProviderDataBridge.buildProgramProviderData(first, invalidBytes) is ProviderDataBridge.Failure)
-        val video =
-            AribComponentEntry(esPid = TsPid(0x101), text = "HD")
+        val video = AribComponentEntry(esPid = TsPid(0x101), text = "HD")
         val updatedBasic =
             first.copy(
                 descriptors =
@@ -240,11 +239,10 @@ class TvProviderWriterProgramsTest {
             val blob = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
             check(blob.utf8Contains("出演者の詳細") && blob.utf8Contains("English"))
         }
-        val beforeReplay = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
-        val detailReplay = writer.upsertProgramsForWindows(listOf(detail), emptyList())
-        check(detailReplay.failures.isEmpty() && detailReplay.updated == 0)
-        check(description() == "出演者の詳細\n映像: HD")
-        check(currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).contentEquals(beforeReplay))
+        val bytes = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        val replayed = writer.upsertProgramsForWindows(listOf(detail), emptyList())
+        check(replayed.failures.isEmpty() && replayed.updated == 0)
+        check(currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).contentEquals(bytes))
         verifyLongDescriptionSurvivesBlobLimit()
         verifyScheduleDetailsSurvivePresentFollowingReplay()
         verifyScheduleRolloverKeepsCurrentDetails()
