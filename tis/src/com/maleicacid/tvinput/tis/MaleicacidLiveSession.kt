@@ -225,7 +225,7 @@ class MaleicacidLiveSession(
             if (!input.isCurrent) return@enqueueSessionAction
             val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
             // Rust字幕JNIが確定した管理言語は、AV停止後に通知が届いても公開する。
-            if (managementReceived || acceptsGeneration) latestService?.let(::updateTracks)
+            if (managementReceived) latestService?.let(::updateTracks)
             if (acceptsGeneration) {
                 val trackId = input.sourceId
                 if (trackId.startsWith("superimpose:")) {

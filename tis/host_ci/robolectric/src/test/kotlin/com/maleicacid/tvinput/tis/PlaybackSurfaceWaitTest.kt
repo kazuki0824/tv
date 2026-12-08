@@ -471,7 +471,7 @@ class PlaybackSurfaceWaitTest {
             deliver(session, sourceId, statement.copy(payload = corrupt))
             awaitCaption()
             check(overlayPixels(overlay).all { it == 0 })
-            deliver(session, sourceId, statement)
+            deliverStatementWithoutTrackProjection(session, service, sourceId, statement)
             awaitCaption()
             val actual = overlayPixels(overlay)
             val expected = referencePixels(viewport, statement, management)
@@ -535,6 +535,32 @@ class PlaybackSurfaceWaitTest {
 
     private fun captionAlarms(): ShadowAlarmManager =
         Shadows.shadowOf(checkNotNull(RuntimeEnvironment.getApplication().getSystemService(AlarmManager::class.java)))
+
+    private fun deliverStatementWithoutTrackProjection(
+        session: MaleicacidLiveSession,
+        service: AribService,
+        sourceId: String,
+        statement: RealTsCaptionFactTest.CaptionPes,
+    ) {
+        val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        var streamReads = 0
+        val streams =
+            object : AbstractList<AribElementaryStream>() {
+                override val size: Int get() = service.streams.size
+
+                override fun get(index: Int): AribElementaryStream {
+                    streamReads++
+                    return service.streams[index]
+                }
+            }
+        set(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service.copy(streams = streams))))
+        try {
+            deliver(session, sourceId, statement)
+            check(streamReads == 0)
+        } finally {
+            set(session, "latestLiveSnapshot", snapshot)
+        }
+    }
 
     private fun retireCaptionSource(
         session: MaleicacidLiveSession,
