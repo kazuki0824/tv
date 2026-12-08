@@ -4,12 +4,12 @@ use crate::registry::{
     DemuxRegistryEntry, DemuxRuntimeId, DvrRegistryEntry, FilterRegistryEntry, FrontendRuntimeId,
     RegistryCommitError,
 };
+use crate::LedgerId;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, HalError, HalInternalKind, HalInvalidStateKind,
 };
 use maleicacid_tuner_hal2_device::FrontendRuntimeState;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
-use maleicacid_tuner_hal2_resource_ledger::LedgerId;
 
 use crate::object_table::{RuntimeObjectDiagnosticSnapshot, RuntimeObjectLifecycleSnapshot};
 
@@ -1356,6 +1356,7 @@ mod demux_frontend_source_diagnostic_tests {
         FrontendCapabilitySnapshot, FrontendScalarCapability, IsdbtSegmentCapability,
         SatellitePowerTopology,
     };
+    use crate::LedgerId;
     use maleicacid_tuner_hal2_common::{
         FrontendBackendKind, FrontendSystem, HalError, HalInvalidStateKind,
     };
@@ -1366,7 +1367,6 @@ mod demux_frontend_source_diagnostic_tests {
     use maleicacid_tuner_hal2_domain_request::{
         AidlObjectGeneration, AidlObjectId, AidlObjectKind,
     };
-    use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
     use std::path::PathBuf;
 
     fn runtime_with_bound_frontend() -> (TunerServiceRuntime, DemuxRuntimeId) {
@@ -1401,7 +1401,6 @@ mod demux_frontend_source_diagnostic_tests {
                 object_id: AidlObjectId(1126),
                 generation: AidlObjectGeneration(7),
                 ledger_id: LedgerId(1_000_000),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1415,7 +1414,6 @@ mod demux_frontend_source_diagnostic_tests {
                 object_id: AidlObjectId(2200),
                 generation: AidlObjectGeneration(9),
                 ledger_id: LedgerId(i64::from(demux.id.0)),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })

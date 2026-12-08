@@ -83,8 +83,8 @@ use crate::registry::{
     FrontendRuntimeId, LnbRegistryEntry, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError,
     RuntimeRegistry, SatellitePowerTopology,
 };
+use crate::LedgerId;
 use crate::ServiceState;
-use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
 // operation実装はboot child moduleに置き、field visibilityを広げず
 // TunerServiceRuntimeのprivate stateを使用できるようにする。
@@ -1346,7 +1346,6 @@ mod raw_filter_event_projection_tests {
                 object_id: demux_object_id,
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(i64::from(demux.id.0)),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1359,7 +1358,6 @@ mod raw_filter_event_projection_tests {
                 object_id: AidlObjectId(20_000 + i64::from(filter.id.0)),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(i64::from(filter.id.0)),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Demux {
                     demux: demux_object_id,
                     generation: AidlObjectGeneration(1),
@@ -2533,7 +2531,6 @@ impl TunerServiceRuntime {
             object_id,
             generation,
             ledger_id: LedgerId(runtime_id),
-            ledger_generation: LedgerGeneration(generation.0),
             owner,
             lifecycle: RuntimeObjectLifecycle::Prepared,
         };
@@ -4049,7 +4046,6 @@ impl TunerServiceRuntime {
             object_id,
             generation,
             ledger_id: LedgerId(public_runtime_id),
-            ledger_generation: LedgerGeneration(generation.0 as u64),
             owner,
             lifecycle: RuntimeObjectLifecycle::Live,
         };

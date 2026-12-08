@@ -260,7 +260,7 @@ impl TunerServiceRuntime {
             .object_table
             .active_entry_for_runtime(
                 maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
-                maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(id)),
+                crate::LedgerId(i64::from(id)),
             )
             .is_some_and(|entry| entry.last_reference_ended);
         let release_only_backing = demux_runtime

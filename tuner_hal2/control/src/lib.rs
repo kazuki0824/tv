@@ -580,26 +580,18 @@ impl WorkerRuntimeWakeHandle {
 pub struct WorkerRuntime<T = ()> {
     owner_id: i64,
     generation: u64,
-    handle: Option<WorkerHandle<WorkerTerminalResult<T>, ()>>,
+    handle: WorkerHandle<WorkerTerminalResult<T>, ()>,
 }
 
 impl<T> WorkerRuntime<T> {
-    pub fn wake_handle(
-        &self,
-    ) -> Result<WorkerRuntimeWakeHandle, maleicacid_tuner_hal2_common::HalError> {
-        let handle =
-            self.handle
-                .as_ref()
-                .ok_or(maleicacid_tuner_hal2_common::HalError::NotInitialized {
-                    resource: "ワーカーハンドル",
-                })?;
-        Ok(WorkerRuntimeWakeHandle {
-            wake: handle.context.wake.clone(),
-        })
+    pub fn wake_handle(&self) -> WorkerRuntimeWakeHandle {
+        WorkerRuntimeWakeHandle {
+            wake: self.handle.context.wake.clone(),
+        }
     }
 
     pub fn wake(&self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        self.wake_handle()?.wake()
+        self.wake_handle().wake()
     }
     pub const fn owner_id(&self) -> i64 {
         self.owner_id
@@ -608,15 +600,10 @@ impl<T> WorkerRuntime<T> {
         self.generation
     }
     pub fn is_finished(&self) -> bool {
-        self.handle
-            .as_ref()
-            .map(|handle| handle.is_thread_finished())
-            .unwrap_or(true)
+        self.handle.is_thread_finished()
     }
     pub fn request_stop(&self) {
-        if let Some(handle) = self.handle.as_ref() {
-            handle.request_stop();
-        }
+        self.handle.request_stop();
     }
 
     pub fn join(self) -> WorkerTerminalResult<T> {
@@ -626,13 +613,8 @@ impl<T> WorkerRuntime<T> {
         }
     }
 
-    pub fn join_with_result(
-        mut self,
-    ) -> Result<WorkerTerminalResult<T>, WorkerRuntimeOwnerFailure> {
-        let Some(handle) = self.handle.take() else {
-            return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
-        };
-        match handle.join_after_stop() {
+    pub fn join_with_result(self) -> Result<WorkerTerminalResult<T>, WorkerRuntimeOwnerFailure> {
+        match self.handle.join_after_stop() {
             Ok(Ok(result)) => Ok(result),
             Err(failure) => Err(failure),
             Ok(Err(())) => Err(WorkerRuntimeOwnerFailure::MissingReport),
@@ -1017,7 +999,7 @@ impl WorkerRuntime<()> {
         Ok(WorkerRuntime {
             owner_id,
             generation,
-            handle: Some(handle),
+            handle,
         })
     }
 
@@ -2598,12 +2580,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        worker
-            .handle
-            .as_ref()
-            .unwrap()
-            .wait_until_finished(None)
-            .unwrap();
+        worker.handle.wait_until_finished(None).unwrap();
         assert!(matches!(worker.wake(), Err(HalError::CleanupFailed { .. })));
         assert_eq!(worker.join(), WorkerTerminalResult::Normal(()));
     }
@@ -3196,7 +3173,7 @@ mod tests {
                 || {},
             )
             .unwrap();
-            let handle = worker.handle.as_ref().unwrap();
+            let handle = &worker.handle;
             let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match lock {
                 WorkerLockKind::Result => {
                     let _guard = handle.result.lock().unwrap();
