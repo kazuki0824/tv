@@ -2126,29 +2126,32 @@ class TunerController(
         val current = CaptionPmt(pid, section.copyOf(), captionByPid)
         val previous = lastCheckedCaptionPmt
         val reconciled = previous?.takeIf { it.section != null }
-        if (reconciled?.pid == pid && reconciled.sources.size == captionByPid.size &&
+        if (reconciled?.pid == pid &&
             reconciled.sources.all { (sourcePid, stream) -> stream.sameCaptionSource(captionByPid[sourcePid]) }
         ) {
             lastCheckedCaptionPmt = current
             return
         }
-        val pending = CaptionPmt(pid, null, captionByPid)
-        if (captionByPid.isEmpty()) {
-            // 字幕なしは開設中の入力にも先に見せ、退役が終わるまで再送を省略しない。
-            lastCheckedCaptionPmt = pending
-            if (captionStreamsByPid.isEmpty()) {
-                lastCheckedCaptionPmt = current
-                return
-            }
+        if (captionByPid.isEmpty() && captionStreamsByPid.isEmpty()) {
+            // 登録済みの入力がなければ、開設中のFilter自身の照合で閉じる。
+            lastCheckedCaptionPmt = current
+            return
         }
         val pendingPrevious = previous?.takeIf { it.section == null }
+        // 退役前に再登場しても、途中で外れた旧入力の配送を再開しない。
+        val allowedDuringRetirement =
+            if (pendingPrevious == null) {
+                captionByPid
+            } else {
+                captionByPid.filter { (sourcePid, stream) ->
+                    stream.sameCaptionSource(pendingPrevious.sources[sourcePid])
+                }
+            }
+        lastCheckedCaptionPmt = CaptionPmt(pid, null, allowedDuringRetirement)
         playbackPipeline.retireCaptionInputs(
             {
-                lastCheckedCaptionPmt = pending
                 captionStreamsByPid.values.filter { stream ->
-                    val retiredByPrevious =
-                        pendingPrevious?.let { !stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: false
-                    retiredByPrevious || !isCaptionInputCurrent(stream)
+                    !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
                 }
             },
             ::forgetCaptionInput,

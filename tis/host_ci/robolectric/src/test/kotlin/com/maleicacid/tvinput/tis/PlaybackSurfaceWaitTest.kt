@@ -654,6 +654,7 @@ class PlaybackSurfaceWaitTest {
             check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
             verifyAudioPmtUpdateWithBusyPlayback(controller, pipeline, selection, pmtPid)
             verifyUnchangedPmtRetriesCaptionRetirement(controller, pipeline, pmtPid)
+            verifyReturningCaptionStaysRetiredAfterTimeout(controller, pipeline, selection, pmtPid)
         }
     }
 
@@ -666,7 +667,7 @@ class PlaybackSurfaceWaitTest {
         val nativeFilter = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(active)
         // 初回PMTより後に字幕入力が成立し、PMT照合キャッシュがまだない状態を再現する。
         ReflectionHelpers.setField(controller, "lastCheckedCaptionPmt", null)
-        val noCaption = sectionBytes("02b0120001c90000e101f00003e101f000b2482c21")
+        val noCaption = sectionBytes("02b0120001cb0000e101f00003e101f000bda5ea2d")
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         val busy = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -690,6 +691,66 @@ class PlaybackSurfaceWaitTest {
         check(registrations.isEmpty())
     }
 
+    @Suppress("LongMethod", "MaxLineLength")
+    private fun verifyReturningCaptionStaysRetiredAfterTimeout(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+    ) {
+        val caption = checkNotNull(selection.subtitle)
+        val superimpose =
+            caption.copy(elementaryPid = TsPid(0x115), componentTag = 0x38, captionTiming = 2, isCaption = false, isSuperimpose = true)
+        val both = sectionBytes("02b02c0001cd0000e101f00003e101f00006e114f008520131fd0300080106e115f008520138fd030008026eba83e3")
+        val changed = sectionBytes("02b02c0001cf0000e101f00003e101f00006e110f008520131fd0300080106e115f008520138fd03000802de26f241")
+        val returned = sectionBytes("02b02c0001d30000e101f00003e101f00006e114f008520131fd0300080106e115f008520138fd0300080286ce7a73")
+        val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
+        controller.onSection(pmtPid, both)
+        val restoredSelection = selection.copy(superimpose = superimpose)
+        controller.refreshCaptionInputs(restoredSelection, generation)
+        val subtitle = checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter"))
+        val retained = checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "superimposeFilter"))
+        val nativeSubtitle = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(subtitle)
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        val busy = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        executor.executeData {
+            busy.countDown()
+            check(resume.await(15, TimeUnit.SECONDS))
+        }
+        try {
+            check(busy.await(5, TimeUnit.SECONDS))
+            for (section in listOf(changed, returned)) {
+                val error = runCatching { controller.onSection(pmtPid, section) }.exceptionOrNull()
+                check(error?.cause is TimeoutException)
+                check(nativeSubtitle.closes == 0)
+                // 旧Filterへの遅着callbackを投入してもFMQを読まない。
+                val event =
+                    PesEvent::class.java.declaredConstructors
+                        .single { it.parameterCount == 3 }
+                        .apply { isAccessible = true }
+                        .newInstance(0, 1, 0) as PesEvent
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    subtitle,
+                    "onFilterEvent",
+                    ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+                )
+            }
+        } finally {
+            resume.countDown()
+        }
+        val drained = CountDownLatch(1)
+        executor.executeData { drained.countDown() }
+        check(drained.await(5, TimeUnit.SECONDS))
+        check(nativeSubtitle.readSizes.isEmpty())
+        controller.onSection(pmtPid, returned)
+        check(nativeSubtitle.closes == 1)
+        controller.refreshCaptionInputs(restoredSelection, generation)
+        check(checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter")) !== subtitle)
+        check(ReflectionHelpers.getField<Filter>(pipeline, "superimposeFilter") === retained)
+        check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(retained).closes == 0)
+    }
+
     private fun verifyAudioPmtUpdateWithBusyPlayback(
         controller: TunerController,
         pipeline: PlaybackPipeline,
@@ -710,6 +771,17 @@ class PlaybackSurfaceWaitTest {
             controller.onSection(
                 pmtPid,
                 sectionBytes("02b01f0001c70000e101f00003e101f00006e114f008520131fd030008018e6c2e15"),
+            )
+        }
+        check(notified)
+        check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
+        notified = false
+        executor.callControl(5_000L) {
+            controller.onSection(
+                pmtPid,
+                sectionBytes(
+                    "02b02c0001c90000e102f00003e102f00006e114f008520131fd0300080106e115f008520138fd0300080282caf831",
+                ),
             )
         }
         check(notified)
