@@ -2159,6 +2159,7 @@ class PlaybackFilterAdmissionTest {
     ) {
         Fixture().use { fixture ->
             ShadowMediaCodecList.reset()
+            fixture.audioSelection()
             fixture.decoder(audio = audio)
             val codec = fixture.attachCodec(audio = audio)
             val native = Shadow.extract<NativeCodec>(codec)
@@ -2174,7 +2175,8 @@ class PlaybackFilterAdmissionTest {
                 )
             }
             native.onDiscard = { outputAttempts++ }
-            native.nextDiscardFailure = codecException(-13, 2)
+            // Android 15の同期出力返却はEACCESに既定の終端区分を使う。
+            native.nextDiscardFailure = codecException(-13, 0)
             postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 0, 0L, 0) })
             assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
             fixture.drain()
@@ -2183,10 +2185,10 @@ class PlaybackFilterAdmissionTest {
             assertEquals(if (reclaim) emptyList() else listOf(13), native.releasedIndexes)
             assertEquals(1, native.decoderReleases)
             val expected =
-                if (reclaim) {
-                    PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
-                } else {
-                    PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR
+                when {
+                    reclaim -> PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+                    audio -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
+                    else -> PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
                 }
             assertEquals(expected, fixture.unavailable.single().reason)
         }
