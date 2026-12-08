@@ -4,6 +4,8 @@ import android.app.job.JobParameters
 import android.app.job.JobService
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.db.ChannelRecord
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -82,10 +84,18 @@ open class BootEpgSyncJobService : JobService() {
     }
 
     // periodic jobは次の定期枠で再試行し、Direct Bootの保留情報に触れない。
+    // TvInputManagerはBinderの例外をRuntimeExceptionで呼出元に返す。
+    @Suppress("TooGenericExceptionCaught")
     private fun startRefresh(run: RunContext) {
         ChannelScanManager.prepareEpgRefresh {
             if (activeRun.get() !== run || run.stopped.get()) return@prepareEpgRefresh
-            val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
+            val inputId =
+                try {
+                    TisInputIdResolver.resolveOwnInputId(applicationContext)
+                } catch (error: RuntimeException) {
+                    Log.w(LogTags.TIS, "EPG同期のTV入力一覧を取得できません", error)
+                    null
+                }
             if (inputId == null) {
                 mainHandler.post {
                     if (activeRun.get() === run && !run.stopped.get()) {

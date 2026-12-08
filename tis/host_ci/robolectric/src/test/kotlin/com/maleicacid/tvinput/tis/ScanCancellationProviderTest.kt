@@ -13,6 +13,7 @@ import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import android.net.Uri
 import android.os.Looper
+import android.os.TransactionTooLargeException
 import android.os.UserManager
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
@@ -179,6 +180,19 @@ class ScanCancellationProviderTest {
 
     @Test
     fun periodicJobCanStopWhileInputIdLookupIsBlocked() {
+        verifyPeriodicLookup(stopDuringLookup = true, failLookup = false)
+    }
+
+    @Test
+    fun periodicJobFinishesOrDiscardsFailedInputIdLookup() {
+        verifyPeriodicLookup(stopDuringLookup = false, failLookup = true)
+        verifyPeriodicLookup(stopDuringLookup = true, failLookup = true)
+    }
+
+    private fun verifyPeriodicLookup(
+        stopDuringLookup: Boolean,
+        failLookup: Boolean,
+    ) {
         val service = Robolectric.buildService(PeriodicEpgRefreshJobService::class.java).create().get()
         val context = service.applicationContext
         val app = shadowOf(RuntimeEnvironment.getApplication())
@@ -195,6 +209,7 @@ class ScanCancellationProviderTest {
                             check(Looper.myLooper() !== Looper.getMainLooper())
                             entered.countDown()
                             check(release.await(5, TimeUnit.SECONDS))
+                            if (failLookup) throw TransactionTooLargeException("試験用の入力一覧照会失敗")
                         }
                         return listOf(input)
                     }
@@ -211,7 +226,7 @@ class ScanCancellationProviderTest {
                 blockLookup.set(true)
                 assertTrue(service.onStartJob(params))
                 assertTrue(entered.await(5, TimeUnit.SECONDS))
-                assertFalse(service.onStopJob(params))
+                if (stopDuringLookup) assertFalse(service.onStopJob(params))
             } finally {
                 release.countDown()
             }
@@ -219,7 +234,7 @@ class ScanCancellationProviderTest {
             assertTrue(drained.await(5, TimeUnit.SECONDS))
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals(before, generation.get())
-            assertFalse(Shadow.extract<ShadowJobService>(service).getIsJobFinished())
+            assertEquals(!stopDuringLookup, Shadow.extract<ShadowJobService>(service).getIsJobFinished())
         } finally {
             app.removeSystemService(Context.TV_INPUT_SERVICE)
         }

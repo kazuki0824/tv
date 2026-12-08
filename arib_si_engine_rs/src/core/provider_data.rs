@@ -729,8 +729,15 @@ pub fn build_program_provider_data(
         } else {
             None
         };
-        let (retained_counts, detail_drops) =
-            retained_program_drops(&mut previous, &updated_languages, update_only_extended);
+        let retain_short_events = retain_missing_short_events
+            && data.short_events.is_empty()
+            && !previous.short_events.is_empty();
+        let (retained_counts, detail_drops) = retained_program_drops(
+            &mut previous,
+            &updated_languages,
+            update_only_extended,
+            retain_short_events,
+        );
         previous
             .extended_texts
             .retain(|text| !updated_languages.contains(text.language_code.as_str()));
@@ -743,7 +750,7 @@ pub fn build_program_provider_data(
             previous.extended_texts = data.extended_texts;
             previous.extended_items = data.extended_items;
             data = previous;
-        } else if retain_missing_short_events && data.short_events.is_empty() {
+        } else if retain_short_events {
             // 同じ放送回の部分更新では、標準列と同じ短形式の言語選択を保持する。
             data.short_events = previous.short_events;
         }
@@ -777,6 +784,7 @@ fn retained_program_drops(
     previous: &mut ProgramProviderDataV1,
     updated_languages: &BTreeSet<&str>,
     retained_basic: bool,
+    retained_short_events: bool,
 ) -> (
     BTreeMap<String, i64>,
     BTreeMap<String, BTreeMap<String, i64>>,
@@ -808,11 +816,10 @@ fn retained_program_drops(
             }
         }
     }
-    if retained_basic {
-        counts.retain(|_, count| *count > 0);
-    } else {
-        counts.clear();
-    }
+    // 言語別の詳細欠落を除いた旧schemaの長文集計は、短形式と他の基本文面を区別できない。
+    counts.retain(|kind, count| {
+        *count > 0 && (retained_basic || (retained_short_events && kind == "longTextUtf8Bytes"))
+    });
     details.retain(|language, _| {
         language.is_empty() || !updated_languages.contains(language.as_str())
     });
@@ -1947,10 +1954,24 @@ mod provider_data_tests {
         assert_eq!(bytes["extendedTexts"], serde_json::json!([]));
         assert_eq!(bytes["extendedItems"], serde_json::json!([]));
         let existing = serde_json::to_vec(&bytes).unwrap();
+        let before = &bytes["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"];
+        assert!(before.as_i64().is_some_and(|count| count > 0));
+        let mut omitted = minimal_program_request_value();
+        omitted["retainMissingShortEvents"] = serde_json::json!(true);
+        let retained = build_program_provider_data(&omitted.to_string(), Some(&existing));
+        assert!(retained.success && retained.truncated);
+        let retained: serde_json::Value = serde_json::from_str(&retained.json).unwrap();
+        assert_eq!(retained["shortEvents"], bytes["shortEvents"]);
+        assert_eq!(
+            &retained["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"],
+            before
+        );
+
         basic["shortEvents"][0]["languageCode"] = serde_json::json!("eng");
         let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
         assert!(merged.success && merged.truncated);
         let stored: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
+        assert!(stored["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"].is_null());
         assert_eq!(
             stored["diagnostics"]["providerDataFinalBytes"],
             merged.json.len()
