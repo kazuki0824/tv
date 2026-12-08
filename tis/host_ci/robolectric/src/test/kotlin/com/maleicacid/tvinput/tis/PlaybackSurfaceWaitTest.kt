@@ -153,7 +153,7 @@ class PlaybackSurfaceWaitTest {
                 ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, stream),
             )
             val retiredAlarm =
-                resumedManagement?.let { retireCaptionSource(session, pipeline, management) }
+                resumedManagement?.let { retireCaptionSource(session, controller, pipeline, stream, management) }
             deliver(session, sourceId, management)
             val subtitles = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(subtitles.single().id == trackId && subtitles.single().language == "jpn")
@@ -261,11 +261,19 @@ class PlaybackSurfaceWaitTest {
 
     private fun retireCaptionSource(
         session: MaleicacidLiveSession,
+        controller: TunerController,
         pipeline: PlaybackPipeline,
+        liveStream: AribElementaryStream,
         management: RealTsCaptionFactTest.CaptionPes,
     ): ShadowAlarmManager.ScheduledAlarm {
+        val previousStream = liveStream.copy(elementaryPid = TsPid(0x110))
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            controller,
+            "beginCaptionInput",
+            ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, previousStream),
+        )
         ReflectionHelpers.setField(pipeline, "playbackGeneration", 6L)
-        deliver(session, "subtitle:272", management, generation = 6L)
+        deliver(session, TunerSelectionPolicy.subtitleSourceId(previousStream), management, generation = 6L)
         val alarms = captionAlarms()
         val retired = alarms.scheduledAlarms.single { it.tag == "字幕管理" }
         pipeline.stop()
