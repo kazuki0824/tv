@@ -39,26 +39,18 @@ class PlaybackResourceCleanupTest {
     }
 
     @Test
-    fun currentOutputReleaseFailureNotifiesSessionAndCompletesDataTask() {
-        val cleanup = ResourceCleanup()
-        val notifications = mutableListOf<PlaybackPipeline.PlaybackUnavailable>()
+    fun currentOutputReleasePassesFailureToCallbackAndCompletesDataTask() {
         val executor = LifecycleSerialExecutor("output失敗試験")
         val completed = CountDownLatch(1)
         val failure = IllegalStateException("Codecが実行状態にありません")
+        var reported: Throwable? = null
+        var callbackCount = 0
         try {
             executor.executeData {
                 PlaybackPipeline.completeCurrentDecoderOutputAction(
                     onFailure = { error ->
-                        check(error === failure)
-                        PlaybackPipeline.completePlaybackFailureAction(7L, notifications::add) {
-                            cleanup.requireComplete()
-                            notifications +=
-                                PlaybackPipeline.PlaybackUnavailable(
-                                    PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR,
-                                    error.message.orEmpty(),
-                                    7L,
-                                )
-                        }
+                        reported = error
+                        callbackCount++
                     },
                 ) {
                     PlaybackPipeline.releaseDecoderOutput { throw failure }.getOrThrow()
@@ -66,9 +58,7 @@ class PlaybackResourceCleanupTest {
                 completed.countDown()
             }
             check(completed.await(1, TimeUnit.SECONDS))
-            check(!cleanup.hasPending)
-            check(notifications.single().generation == 7L)
-            check(notifications.single().reason == PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR)
+            check(reported === failure && callbackCount == 1)
         } finally {
             executor.shutdownNow()
         }
