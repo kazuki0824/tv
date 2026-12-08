@@ -884,7 +884,9 @@ fn schedule_detail_observations(
         });
     }
     let mut sources = Vec::new();
-    let details = data.schedule_detail_sources.get_or_insert_with(BTreeMap::new);
+    let details = data
+        .schedule_detail_sources
+        .get_or_insert_with(BTreeMap::new);
     for observation in observed {
         let source = observation.source();
         if !source.is_valid() || !observation.languages.is_subset(&languages) {
