@@ -184,8 +184,12 @@ class ScanCancellationProviderTest {
     }
 
     @Test
-    fun periodicJobFinishesOrDiscardsFailedInputIdLookup() {
+    fun periodicJobFinishesFailedInputIdLookup() {
         verifyPeriodicLookup(stopDuringLookup = false, failLookup = true)
+    }
+
+    @Test
+    fun periodicJobDiscardsFailedInputIdLookupAfterStop() {
         verifyPeriodicLookup(stopDuringLookup = true, failLookup = true)
     }
 
