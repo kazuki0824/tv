@@ -78,6 +78,7 @@ class TunerFrontendLeaseTransitionTest {
 
             val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
             ReflectionHelpers.setField(controller, "tuner", tuner)
+            ReflectionHelpers.setField(controller, "tuneAccepted", true)
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
             val openPesFilter =
@@ -117,6 +118,13 @@ class TunerFrontendLeaseTransitionTest {
             captionInput.languages = emptyList()
             superimposeInput.languages = emptyList()
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
+            ReflectionHelpers.callInstanceMethod<Unit>(controller, "invalidateTuneOnController")
+            check(!captionInput.isCurrent && !superimposeInput.isCurrent)
+            owner.callControl(5_000L) {
+                val sourceId = TunerSelectionPolicy.subtitleSourceId(caption)
+                check(runCatching { openPesFilter.invoke(pipeline, tuner, caption, sourceId, false) }.isFailure)
+            }
+            check(captionInputsOf(controller).isEmpty())
         } finally {
             controller.release()
         }

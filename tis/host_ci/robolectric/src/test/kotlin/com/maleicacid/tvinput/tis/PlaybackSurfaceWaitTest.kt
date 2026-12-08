@@ -1332,6 +1332,10 @@ class PlaybackSurfaceWaitTest {
             )
             set(session, "currentService", key)
             set(session, "latestLiveSnapshot", snapshot)
+            if (caption) {
+                val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+                set(controller, "tuneAccepted", true)
+            }
             block(session, service)
         } finally {
             session.onRelease()

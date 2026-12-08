@@ -320,7 +320,7 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 | 開設中にPMTが入力を削除・置換・復帰 | SDK開設前にidentityを登録し、失効時に索引から外す。SDK開始後に同じidentityを再検査し、失効済みの登録を拒否 | 取得済みFilterは巻き戻して閉じる。復帰した入力は別のidentityで開設する |
 | 稼働中または管理保持中にPMTが削除・置換 | 索引からidentityを外す時点で配送・管理PES利用・言語公開・期限通知が失効 | 旧identityに結び付いたFilter・parser・期限を非同期で回収する。別identityの資源には作用しない |
 | 確定PMTを維持した通常AV停止・再開 | Filterの配送は停止し、同じ構成を開設すると有効なidentityと管理を引き継ぐ。入力不連続時は管理をリセットする | 新しいSDK Filterで開き直す。期限は同じidentityに対して継続する |
-| 退役済みの構成がPMTで復帰、または再選局 | 復帰・次の選局では新しいidentityを開設時に登録する。再選局は全入力と照合を失効させる | 旧Filter、管理PES、アラームのcallbackやclose完了は新しい入力に遷移させない |
+| 退役済みの構成がPMTで復帰、または再選局 | 復帰・次の選局では新しいidentityを開設時に登録する。再選局は新規開設を止め、全入力と照合を失効させる | 旧Filter、管理PES、アラームのcallbackやclose完了は新しい入力に遷移させない |
 | 各回収で再生ownerが使用中／空き、close成功／失敗 | いずれも既に確定したPMTの照合結果、track通知、入力identityに影響しない | 使用中なら既存のcontrol投入を待ち、空き次第回収する。成功で解放完了、失敗で既存ResourceCleanupに義務を保持し、PMT再送や既存の再開・停止処理で再試行する |
 
 稼働中と管理保持中の差はFilterの有無であり、管理の有無は入力を退役させる条件にしない。SDK操作中にPMTが変わり得るため、Controllerは再生ownerとの相互待機をせず、SDKのopen/start/closeは索引のロック外で行う。AVの再開条件が変わらなければ字幕PES Filterだけを交換し、開始成功時に再開用の字幕選択を更新する。別の音声・映像trackの通知には、この交換や旧Filterの枠回復を要求しない。PMT購読の終了時には次回のPMT照合を再度行う。

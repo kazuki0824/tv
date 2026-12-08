@@ -1979,7 +1979,7 @@ class TunerController(
         }
 
     private fun captionInputFor(stream: AribElementaryStream): PlaybackPipeline.CaptionInput? =
-        captionInputs[stream.elementaryPid]?.takeIf { stream.sameCaptionSource(it.stream) }
+        captionInputs[stream.elementaryPid]?.takeIf { it.isCurrent && stream.sameCaptionSource(it.stream) }
 
     private fun captionTracksFor(
         streams: List<AribElementaryStream>,
@@ -2102,8 +2102,10 @@ class TunerController(
         playbackPipeline.retireCaptionInputs(retired)
     }
 
-    private fun captionInputAllowed(stream: AribElementaryStream): Boolean =
-        lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
+    private fun captionInputAllowed(stream: AribElementaryStream): Boolean {
+        if (!tuneAccepted) return false
+        return lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
+    }
 
     private fun clearCaptionInputs() {
         val retired =
@@ -2116,7 +2118,7 @@ class TunerController(
 
     private fun beginCaptionInput(stream: AribElementaryStream): PlaybackPipeline.CaptionInput {
         val pid = stream.elementaryPid
-        val input = PlaybackPipeline.CaptionInput(stream) { captionInputs[pid] === it }
+        val input = PlaybackPipeline.CaptionInput(stream) { tuneAccepted && captionInputs[pid] === it }
         val previous =
             synchronized(captionInputs) {
                 check(captionInputAllowed(stream)) { "確定PMTにない字幕入力です pid=$pid" }
