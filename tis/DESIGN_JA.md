@@ -313,6 +313,8 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 
 字幕入力の有効性は、ControllerのPID索引が指す入力identityで決まる。入力構成は現サービスの確定PMTで照合し、同じPID・構成が復帰しても、索引から外れたidentityは復活しない。管理PESを持つparser・公開言語・期限はこのidentityに属する。再生ownerはSDK Filterと入力identityを組にして所有し、データ到着と容量拒否ではFilterと再生世代も照合する。Section側は確定PMTの照合で失効を確定し、SI更新は再生ownerを待たずに通知する。Sessionへ配送済みのPESと期限通知も利用前にidentityを検査する。
 
+字幕選択は受付時点で直前の要求とトラックID・パーサー同一性を比較し、変更だけを字幕ownerの制御キューに投入する。公開IDが同じでもパーサーが変われば再結合する。
+
 | 操作と入力の状態 | 論理上の確定点 | 再生ownerと資源回収 |
 |---|---|---|
 | 確定PMTが不変。候補のみ、開設中、稼働中、管理保持中のいずれでも同じ | PID・受信内容が直前と同じなら既存の照合を利用する。異なるPMTでも入力構成が同じidentityは有効 | Filterと期限を保持。未解放義務がある場合は既存の再試行を投入する |

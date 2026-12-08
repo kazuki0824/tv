@@ -11,10 +11,10 @@ import java.util.PriorityQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-// 同じ状態・境界を扱う操作群を一つの所有者に保つ。
+// PES受付順と表示の失効境界を同じ所有者に保つ。
 
 /** ARIB字幕/文字スーパーのnative generation、表示時刻、RGBA overlayを直列化する。 */
-@Suppress("TooManyFunctions")
+@Suppress("LargeClass", "TooManyFunctions")
 class AribCaptionController(
     private val overlayView: CaptionOverlayView,
     private val mediaClock: () -> PlaybackPipeline.MediaClockSnapshot?,
@@ -78,6 +78,8 @@ class AribCaptionController(
     // UI clearと入力失効を分離する。受付番号はlock、失効下限は既存ownerが所有する。
     private val pesAdmissionLock = Any()
 
+    // 適用待ちの選択も重複投入しないよう、同じ受付lockで最後の要求を保持する。
+    private var requestedTrack: TunerController.TisTrack? = null
     private var pesAdmissionSequence = 0L
     private var minimumPesSequence = 0L
     private val boundaries =
@@ -221,14 +223,19 @@ class AribCaptionController(
             true
         }
 
-    fun selectTrack(track: TunerController.TisTrack?) =
-        enqueuePresentationChange {
-            val normalized = track?.takeIf { it.type == TvTrackInfo.TYPE_SUBTITLE }
-            val sameInput = normalized?.captionFactParser === selectedTrack?.captionFactParser
-            if (sameInput && normalized?.id == selectedTrack?.id) return@enqueuePresentationChange false
-            selectedTrack = normalized
-            true
+    fun selectTrack(track: TunerController.TisTrack?) {
+        val subtitle = track?.takeIf { it.type == TvTrackInfo.TYPE_SUBTITLE }
+        synchronized(pesAdmissionLock) {
+            if (released.get()) return
+            val sameParser = subtitle?.captionFactParser === requestedTrack?.captionFactParser
+            if (sameParser && subtitle?.id == requestedTrack?.id) return
+            requestedTrack = subtitle
+            enqueuePresentationChange {
+                selectedTrack = subtitle
+                true
+            }
         }
+    }
 
     fun beginPlaybackGeneration(
         generation: Long,

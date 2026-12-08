@@ -3,6 +3,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.media.tv.TvTrackInfo
+import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.TsPid
@@ -124,6 +125,7 @@ class CaptionInputContinuityTest {
 
     @Test
     fun unchangedRequestsDoNotDiscardAlreadyAcceptedPes() {
+        verifyUnchangedSelectionDoesNotDelayOff()
         fixture { controller, owner ->
             blocked(owner) {
                 controller.onBroadcastTimedPesData("caption", byteArrayOf(0x22), AribBroadcastClock.StatementTime(1L))
@@ -155,6 +157,31 @@ class CaptionInputContinuityTest {
         }
     }
 
+    private fun verifyUnchangedSelectionDoesNotDelayOff() {
+        fixture { controller, owner ->
+            val previous = ReflectionHelpers.getField<TunerController.TisTrack>(controller, "selectedTrack")
+            NativeAribCaptionFactParser(false).use { parser ->
+                val replacement = previous.copy(captionFactParser = parser)
+                blocked(owner) {
+                    repeat(96) { controller.selectTrack(previous) }
+                    assertEquals(0, owner.queue.size)
+                    controller.selectTrack(replacement)
+                    repeat(96) { controller.selectTrack(replacement) }
+                    assertEquals(1, owner.queue.size)
+                }
+                drain(owner)
+                assertEquals(replacement, ReflectionHelpers.getField(controller, "selectedTrack"))
+                blocked(owner) {
+                    repeat(96) { controller.selectTrack(replacement) }
+                    controller.selectTrack(null)
+                    assertEquals(1, owner.queue.size)
+                }
+                drain(owner)
+                assertEquals(null, ReflectionHelpers.getField<TunerController.TisTrack?>(controller, "selectedTrack"))
+            }
+        }
+    }
+
     private fun fixture(action: (AribCaptionController, LifecycleSerialExecutor) -> Unit) {
         val controller =
             AribCaptionController(
@@ -165,14 +192,12 @@ class CaptionInputContinuityTest {
             )
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(controller, "executor")
         try {
+            controller.selectTrack(
+                TunerController.TisTrack("caption", TvTrackInfo.TYPE_SUBTITLE, TsPid(0x103), 6, null, null, null),
+            )
             owner.callControl(5_000L) {
                 ReflectionHelpers.setField(controller, "enabled", true)
                 ReflectionHelpers.setField(controller, "playbackGeneration", 7L)
-                ReflectionHelpers.setField(
-                    controller,
-                    "selectedTrack",
-                    TunerController.TisTrack("caption", TvTrackInfo.TYPE_SUBTITLE, TsPid(0x103), 6, null, null, null),
-                )
                 ReflectionHelpers.setField(
                     controller,
                     "viewport",
