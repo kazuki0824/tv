@@ -2102,10 +2102,9 @@ class TunerController(
         playbackPipeline.retireCaptionInputs(retired)
     }
 
-    private fun captionInputAllowed(stream: AribElementaryStream): Boolean {
-        if (!tuneAccepted) return false
-        return lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
-    }
+    private fun captionInputAllowed(stream: AribElementaryStream): Boolean =
+        tuneAccepted &&
+            (lastCheckedCaptionPmt?.let { pmt -> stream.sameCaptionSource(pmt.sources[stream.elementaryPid]) } ?: true)
 
     private fun clearCaptionInputs() {
         val retired =
