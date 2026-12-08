@@ -18,10 +18,9 @@ class AribSiEngine(
     fun ingestSection(
         pid: TsPid,
         section: ByteArray,
-        scheduleReception: Long = NativeAribSiParser.captureScheduleReception(section),
     ): SiIngestResult =
         lock.withLock {
-            val status = nativeParser.ingestSection(pid, section, scheduleReception)
+            val status = nativeParser.ingestSection(pid, section)
             if (status != SiStatus.OK) {
                 Log.w(LogTags.ARIBSI, "section 取り込み異常 pid=${pid.value} size=${section.size} status=$status")
             }

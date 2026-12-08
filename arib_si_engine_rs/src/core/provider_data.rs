@@ -74,70 +74,50 @@ struct SourceV1 {
     last_section_number: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScheduleRevision {
-    epoch: i64,
-    sequence: i64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScheduleDetailSourceV1 {
     pid: i64,
     table_id: i64,
-    version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     section_number: Option<i64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    absent: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    revision: Option<ScheduleRevision>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    incomplete_languages: BTreeSet<String>,
+    languages_not_withdrawn: BTreeSet<String>,
 }
 
 impl ScheduleDetailSourceV1 {
     fn is_valid(&self) -> bool {
         (0..=8191).contains(&self.pid)
             && matches!(self.table_id, 0x58..=0x5f | 0x68..=0x6f)
-            && (0..=31).contains(&self.version)
             && self
                 .section_number
                 .map_or(true, |section| (0..=255).contains(&section))
-            && self
-                .revision
-                .map_or(true, |revision| revision.epoch > 0 && revision.sequence > 0)
     }
 
     fn same_family(&self, previous: &Self) -> bool {
         self.pid == previous.pid && self.table_id >> 4 == previous.table_id >> 4
     }
+
     fn coverage_key(&self) -> String {
         format!("{}:{:x}", self.pid, self.table_id >> 4)
     }
 
-    fn may_update(&self, previous: &Self) -> bool {
-        // 同一放送回なので、開始日を足さずに掲載周期の順序を比較できる。
+    fn may_update(&self, previous: &Self, table_complete: bool) -> bool {
+        // 同一放送回の掲載周期は日欄とtable_idから比較できる。
         let cycle = |source: &Self| {
             source
                 .section_number
                 .map(|section| -(source.table_id & 7) * 4 - section / 64)
         };
-        match cycle(self).zip(cycle(previous)) {
-            Some((current, stored)) if current != stored => current > stored,
-            _ => match self.revision.zip(previous.revision) {
-                Some((current, stored)) if current.epoch == stored.epoch => {
-                    current.sequence > stored.sequence
-                        || (current.sequence == stored.sequence && !previous.absent)
+        if self.same_family(previous) {
+            if let Some((current, stored)) = cycle(self).zip(cycle(previous)) {
+                if current != stored {
+                    return current > stored;
                 }
-                _ => {
-                    self.table_id != previous.table_id
-                        || self.version != previous.version
-                        || !previous.absent
-                }
-            },
+            }
         }
+        // 新旧を確定できない場合は既存値を保持し、次の完全表で再構成する。
+        table_complete
     }
 }
 
@@ -146,11 +126,8 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
         Self {
             pid: source.pid,
             table_id: source.table_id,
-            version: source.version,
             section_number: Some(source.section_number),
-            absent: false,
-            revision: None,
-            incomplete_languages: BTreeSet::new(),
+            languages_not_withdrawn: BTreeSet::new(),
         }
     }
 }
@@ -160,14 +137,12 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
 struct ScheduleDetailObservationV1 {
     pid: i64,
     table_id: i64,
-    version: i64,
     #[serde(default)]
     section_number: Option<i64>,
     languages: BTreeSet<String>,
     complete: bool,
+    table_complete: bool,
     present_languages: BTreeSet<String>,
-    #[serde(default)]
-    revision: Option<ScheduleRevision>,
     #[serde(default)]
     incomplete_languages: BTreeSet<String>,
 }
@@ -177,11 +152,8 @@ impl ScheduleDetailObservationV1 {
         ScheduleDetailSourceV1 {
             pid: self.pid,
             table_id: self.table_id,
-            version: self.version,
             section_number: self.section_number,
-            absent: false,
-            revision: self.revision,
-            incomplete_languages: BTreeSet::new(),
+            languages_not_withdrawn: BTreeSet::new(),
         }
     }
 
@@ -189,20 +161,13 @@ impl ScheduleDetailObservationV1 {
         !self.complete || self.incomplete_languages.contains(language)
     }
 
-    fn languages_present(&self) -> &BTreeSet<String> {
-        &self.present_languages
-    }
-
     fn replaces(&self, previous: &ScheduleDetailSourceV1, language: &str) -> bool {
-        // 明示の欠落を再受信した場合は、同版でも現プロセスの順序を引き継ぐ。
-        let previous = ScheduleDetailSourceV1 {
-            absent: false,
-            ..previous.clone()
-        };
-        !self.incomplete(language)
-            && !self.languages_present().contains(language)
-            && self.source().same_family(&previous)
-            && self.source().may_update(&previous)
+        let source = self.source();
+        self.table_complete
+            && !self.incomplete(language)
+            && !self.present_languages.contains(language)
+            && source.same_family(previous)
+            && source.may_update(previous, true)
     }
 }
 
@@ -638,8 +603,6 @@ struct ProgramProviderDataV1 {
     extended_items: Vec<ExtendedItemV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schedule_detail_sources: Option<BTreeMap<String, ScheduleDetailSourceV1>>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    legacy_unattributed_languages: BTreeSet<String>,
     components: ComponentsV1,
     diagnostics: DiagnosticsV1,
     #[serde(default, flatten)]
@@ -874,7 +837,6 @@ pub fn build_program_provider_data(
             previous.extended_texts = data.extended_texts;
             previous.extended_items = data.extended_items;
             previous.schedule_detail_sources = data.schedule_detail_sources;
-            previous.legacy_unattributed_languages = data.legacy_unattributed_languages;
             data = previous;
         } else if retain_short_events {
             // 同じ放送回の部分更新では、標準列と同じ短形式の言語選択を保持する。
@@ -972,16 +934,19 @@ fn schedule_detail_observations(
             || !observation.languages.is_subset(&languages)
             || !observation
                 .languages
-                .is_subset(observation.languages_present())
+                .is_subset(&observation.present_languages)
         {
             return None;
         }
-        if observation.complete && source.section_number.is_some() {
-            // 旧表を排除できる言語と、破損で有無を確定できない言語を区別する。
+        if observation.complete && observation.table_complete && source.section_number.is_some() {
             details.insert(
                 source.coverage_key(),
                 ScheduleDetailSourceV1 {
-                    incomplete_languages: observation.incomplete_languages.clone(),
+                    languages_not_withdrawn: observation
+                        .present_languages
+                        .union(&observation.incomplete_languages)
+                        .cloned()
+                        .collect(),
                     ..source.clone()
                 },
             );
@@ -1008,117 +973,86 @@ fn updated_detail_languages(
     observed: &[ScheduleDetailObservationV1],
 ) -> BTreeSet<String> {
     let mut updated = detail_languages(incoming);
-    let mut preserved = BTreeSet::new();
+    let mut discard_incoming = BTreeSet::new();
+    let mut preserve_stored = BTreeSet::new();
     let details = incoming
         .schedule_detail_sources
         .get_or_insert_with(BTreeMap::new);
-    if let Some(previous) = &stored.schedule_detail_sources {
-        details.retain(|language, source| {
-            if let Some(coverage) = previous.get(&source.coverage_key()) {
-                if language != &source.coverage_key()
-                    && !coverage.incomplete_languages.contains(language)
-                    && !source.may_update(coverage)
-                {
-                    preserved.insert(language.clone());
-                    return false;
-                }
-            }
-            true
-        });
-    }
-    for (language, source) in stored.schedule_detail_sources.iter().flatten() {
-        if *language == source.coverage_key() {
-            let newer = details
-                .get(language)
-                .is_some_and(|current| current.may_update(source));
-            if !newer {
-                details.insert(language.clone(), source.clone());
-            }
-            continue;
-        }
-        let accepted = details
-            .get(language)
-            .is_some_and(|current| !current.same_family(source) || current.may_update(source));
-        if accepted {
-            continue;
-        }
-        if let Some(absence) = observed.iter().find(|current| {
-            current.replaces(source, language)
-                && stored
-                    .schedule_detail_sources
-                    .as_ref()
-                    .and_then(|previous| previous.get(&source.coverage_key()))
-                    .map_or(true, |coverage| current.source().may_update(coverage))
-        }) {
-            // 受信が分かれても、確認した消失を古い表や基本表の再送で取り消さない。
-            details.insert(
-                language.clone(),
-                ScheduleDetailSourceV1 {
-                    absent: true,
-                    ..absence.source()
-                },
-            );
-            if !source.absent {
-                updated.insert(language.clone());
-            }
-            incoming
-                .extended_texts
-                .retain(|text| &text.language_code != language);
-            incoming
-                .extended_items
-                .retain(|item| &item.language_code != language);
-        } else {
-            details.insert(language.clone(), source.clone());
-            preserved.insert(language.clone());
-        }
-    }
-    // 送出元が分からない言語でも、不完全な拡張表や同じ基本表の再送では既存の集合を維持する。
-    let stored_languages = detail_languages(stored);
-    let unattributed = if stored.schedule_detail_sources.is_none() {
-        &stored_languages
-    } else {
-        &stored.legacy_unattributed_languages
+    let complete = |source: &ScheduleDetailSourceV1, language: &str| {
+        observed.iter().any(|observation| {
+            observation.table_complete
+                && observation.languages.contains(language)
+                && observation.source() == *source
+        })
     };
-    preserved.extend(
-        updated
-            .iter()
-            .filter(|language| {
-                !details.contains_key(*language)
-                    && stored_languages.contains(*language)
-                    && (observed
-                        .iter()
-                        .any(|observation| observation.incomplete(language))
-                        || (unattributed.contains(*language)
-                            && incoming.source == stored.source
-                            && incoming
-                                .extended_texts
-                                .iter()
-                                .filter(|text| &text.language_code == *language)
-                                .all(|text| stored.extended_texts.contains(text))
-                            && incoming
-                                .extended_items
-                                .iter()
-                                .filter(|item| &item.language_code == *language)
-                                .all(|item| stored.extended_items.contains(item))))
+
+    if let Some(previous) = &stored.schedule_detail_sources {
+        details.retain(|key, source| {
+            if *key == source.coverage_key() {
+                return true;
+            }
+            let blocked = previous
+                .get(&source.coverage_key())
+                .is_some_and(|coverage| {
+                    !coverage.languages_not_withdrawn.contains(key)
+                        && !source.may_update(coverage, complete(source, key))
+                });
+            if blocked {
+                discard_incoming.insert(key.clone());
+                preserve_stored.insert(key.clone());
+            }
+            !blocked
+        });
+
+        for (key, source) in previous {
+            if *key == source.coverage_key() {
+                if !details
+                    .get(key)
+                    .is_some_and(|current| current.may_update(source, true))
+                {
+                    details.insert(key.clone(), source.clone());
+                }
+                continue;
+            }
+            if details
+                .get(key)
+                .is_some_and(|current| current.may_update(source, complete(current, key)))
+            {
+                continue;
+            }
+            if observed.iter().any(|current| {
+                current.replaces(source, key)
+                    && previous
+                        .get(&source.coverage_key())
+                        .map_or(true, |coverage| current.source().may_update(coverage, true))
+            }) {
+                details.remove(key);
+                preserve_stored.remove(key);
+                updated.insert(key.clone());
+            } else {
+                details.insert(key.clone(), source.clone());
+                preserve_stored.insert(key.clone());
+            }
+            discard_incoming.insert(key.clone());
+        }
+    }
+    // 完全な拡張表で未掲載を確認した言語を、基本表だけの再送で再掲載しない。
+    for language in &updated {
+        if !details.contains_key(language)
+            && details.iter().any(|(key, source)| {
+                *key == source.coverage_key() && !source.languages_not_withdrawn.contains(language)
             })
-            .cloned(),
-    );
+        {
+            discard_incoming.insert(language.clone());
+        }
+    }
     incoming
         .extended_texts
-        .retain(|text| !preserved.contains(&text.language_code));
+        .retain(|text| !discard_incoming.contains(&text.language_code));
     incoming
         .extended_items
-        .retain(|item| !preserved.contains(&item.language_code));
-    updated.retain(|language| !preserved.contains(language));
-    incoming.legacy_unattributed_languages = unattributed.difference(&updated).cloned().collect();
-    if stored.schedule_detail_sources.is_none()
-        && details.is_empty()
-        && !stored_languages.is_subset(&updated)
-    {
-        // 旧BLOBの帰属不明な詳細を保持している間は、出所を確定済みにしない。
-        incoming.schedule_detail_sources = None;
-        incoming.legacy_unattributed_languages.clear();
-    }
+        .retain(|item| !discard_incoming.contains(&item.language_code));
+    updated.retain(|language| !preserve_stored.contains(language));
     updated
 }
 
@@ -1320,7 +1254,6 @@ fn program_data_from_request(
         extended_texts: request.extended_texts,
         extended_items: request.extended_items,
         schedule_detail_sources: Some(BTreeMap::new()),
-        legacy_unattributed_languages: BTreeSet::new(),
         components: request.components,
         diagnostics: DiagnosticsV1 {
             descriptor_facts: match request.diagnostics.descriptor_facts_canonical_json {
@@ -1745,19 +1678,15 @@ fn valid_program_provider_data(data: &ProgramProviderDataV1) -> bool {
             .all(|(key, source)| {
                 source.is_valid()
                     && if *key == source.coverage_key() {
-                        !source.absent
+                        source.section_number.is_some()
                             && source
-                                .incomplete_languages
+                                .languages_not_withdrawn
                                 .iter()
                                 .all(|language| valid_iso639(language))
                     } else {
-                        valid_iso639(key) && source.incomplete_languages.is_empty()
+                        valid_iso639(key) && source.languages_not_withdrawn.is_empty()
                     }
             })
-        && data
-            .legacy_unattributed_languages
-            .iter()
-            .all(|language| valid_iso639(language))
         && valid_components(&data.components)
         && data
             .diagnostics
@@ -2462,7 +2391,7 @@ mod provider_data_tests {
                 "parseStatus":"OK","languageCode":"jpn","description":"司会","text":"司会者"
             }));
         combined["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x58,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
         ]);
         let saved = build_program_provider_data(&combined.to_string(), None);
         assert!(saved.success, "{saved:?}");
@@ -2475,18 +2404,18 @@ mod provider_data_tests {
             combined["extendedItems"]
         );
 
-        let mut older_blob = stored;
-        older_blob
+        // baseのp/f行は受理したp/fイベント自体の詳細だけを持つ。
+        let base_pf = build_program_provider_data(&pf.to_string(), None);
+        let mut base_blob: serde_json::Value = serde_json::from_str(&base_pf.json).unwrap();
+        base_blob
             .as_object_mut()
             .unwrap()
             .remove("scheduleDetailSources");
-        let legacy = build_program_provider_data(
-            &pf.to_string(),
-            Some(&serde_json::to_vec(&older_blob).unwrap()),
-        );
+        let legacy =
+            build_program_provider_data(&pf.to_string(), Some(base_blob.to_string().as_bytes()));
         assert!(legacy.success, "{legacy:?}");
         let legacy: serde_json::Value = serde_json::from_str(&legacy.json).unwrap();
-        assert_eq!(legacy["extendedItems"], combined["extendedItems"]);
+        assert_eq!(legacy["extendedItems"], pf["extendedItems"]);
 
         // 出所を記録する前の拡張schedule単独行は、行のsourceから詳細の出所が分かる。
         let mut schedule_only = combined.clone();
@@ -2512,6 +2441,10 @@ mod provider_data_tests {
         update["source"]["tableId"] = serde_json::json!(0x58);
         update["source"]["version"] = serde_json::json!(2);
         update["updateOnlyExtended"] = serde_json::json!(true);
+        update["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,
+             "complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+        ]);
         let smaller =
             build_program_provider_data(&update.to_string(), Some(replay.json.as_bytes()));
         assert!(smaller.success, "{smaller:?}");
@@ -2524,7 +2457,7 @@ mod provider_data_tests {
 
         update["extendedItems"] = serde_json::json!([]);
         update["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":3,"complete":false,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x58,"tableComplete":true,"complete":false,"languages":[],"presentLanguages":[]}
         ]);
         let malformed =
             build_program_provider_data(&update.to_string(), Some(smaller.json.as_bytes()));
@@ -2545,7 +2478,7 @@ mod provider_data_tests {
         // 日送りでtable_idが変わり、版番号が同じでも、確定した同系列の詳細に従う。
         let mut rolled = pf.clone();
         rolled["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x59,"version":1,"complete":true,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x59,"tableComplete":true,"complete":true,"languages":[],"presentLanguages":[]}
         ]);
         let rolled = build_program_provider_data(&rolled.to_string(), Some(replay.json.as_bytes()));
         assert!(rolled.success, "{rolled:?}");
@@ -2576,7 +2509,7 @@ mod provider_data_tests {
         });
         request["extendedItems"] = serde_json::json!([production.clone(), director.clone()]);
         request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
         ]);
         let previous = build_program_provider_data(&request.to_string(), None);
         assert!(previous.success, "{previous:?}");
@@ -2584,7 +2517,6 @@ mod provider_data_tests {
         let mut updated_production = production.clone();
         updated_production["text"] = serde_json::json!("制作人乙");
         request["extendedItems"] = serde_json::json!([updated_production.clone()]);
-        request["observedScheduleDetails"][0]["version"] = serde_json::json!(2);
         request["observedScheduleDetails"][0]["complete"] = serde_json::json!(false);
         let partial =
             build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
@@ -2647,80 +2579,13 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn released_v1_keeps_details_on_basic_replay() {
-        let mut request = minimal_program_request_value();
-        let production = serde_json::json!({
-            "parseStatus":"OK","languageCode":"jpn","description":"制作","text":"制作人甲"
-        });
-        let director = serde_json::json!({
-            "parseStatus":"OK","languageCode":"jpn","description":"監督","text":"監督者乙"
-        });
-        request["extendedItems"] = serde_json::json!([production, director]);
-        let original = build_program_provider_data(&request.to_string(), None);
-        assert!(original.success, "{original:?}");
-        let mut legacy: serde_json::Value = serde_json::from_str(&original.json).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("scheduleDetailSources");
-
-        request["extendedItems"] = serde_json::json!([production]);
-        let replay =
-            build_program_provider_data(&request.to_string(), Some(legacy.to_string().as_bytes()));
-        assert!(replay.success, "{replay:?}");
-        let stored: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
-        assert_eq!(stored["extendedItems"], legacy["extendedItems"]);
-
-        let basic_replay = request.clone();
-        request["extendedTexts"] = serde_json::json!([
-            {"parseStatus":"OK","languageCode":"eng","text":"English description"}
-        ]);
-        request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,
-             "languages":["eng"],"presentLanguages":["eng"],"incompleteLanguages":["jpn"]}
-        ]);
-        let partial =
-            build_program_provider_data(&request.to_string(), Some(legacy.to_string().as_bytes()));
-        assert!(partial.success, "{partial:?}");
-        let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
-        assert_eq!(stored["extendedTexts"], request["extendedTexts"]);
-        assert_eq!(stored["extendedItems"], legacy["extendedItems"]);
-        assert_eq!(
-            partial.description_merge.unwrap()["extendedItems"],
-            legacy["extendedItems"]
-        );
-
-        let after_replay =
-            build_program_provider_data(&basic_replay.to_string(), Some(partial.json.as_bytes()));
-        assert!(after_replay.success, "{after_replay:?}");
-        let stored: serde_json::Value = serde_json::from_str(&after_replay.json).unwrap();
-        assert_eq!(stored["extendedTexts"], request["extendedTexts"]);
-        assert_eq!(stored["extendedItems"], legacy["extendedItems"]);
-        assert_eq!(
-            after_replay.description_merge.unwrap()["extendedItems"],
-            legacy["extendedItems"]
-        );
-
-        request["observedScheduleDetails"][0]["version"] = serde_json::json!(2);
-        request["observedScheduleDetails"][0]["languages"] = serde_json::json!(["eng", "jpn"]);
-        request["observedScheduleDetails"][0]["presentLanguages"] =
-            serde_json::json!(["eng", "jpn"]);
-        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!([]);
-        let complete =
-            build_program_provider_data(&request.to_string(), Some(after_replay.json.as_bytes()));
-        assert!(complete.success, "{complete:?}");
-        let stored: serde_json::Value = serde_json::from_str(&complete.json).unwrap();
-        assert_eq!(stored["extendedItems"], request["extendedItems"]);
-    }
-
-    #[test]
     fn unconfirmed_absence_preserves_details_but_confirmed_absence_removes_them() {
         let mut request = minimal_program_request_value();
         request["extendedItems"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"jpn","description":"監督","text":"監督者乙"}
         ]);
         request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":64,"revision":{"epoch":1,"sequence":1},"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
         ]);
         let previous = build_program_provider_data(&request.to_string(), None);
         assert!(previous.success, "{previous:?}");
@@ -2728,7 +2593,7 @@ mod provider_data_tests {
         let mut empty = request.clone();
         empty["extendedItems"] = serde_json::json!([]);
         empty["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":2,"sectionNumber":64,"revision":{"epoch":1,"sequence":2},"complete":false,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":false,"languages":[],"presentLanguages":[]}
         ]);
         let other_day =
             build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
@@ -2762,6 +2627,7 @@ mod provider_data_tests {
         assert!(same_day.success, "{same_day:?}");
         let stored: serde_json::Value = serde_json::from_str(&same_day.json).unwrap();
         assert_eq!(stored["extendedItems"], empty["extendedItems"]);
+        request["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
         let replay =
             build_program_provider_data(&request.to_string(), Some(same_day.json.as_bytes()));
         assert!(replay.success, "{replay:?}");
@@ -2775,9 +2641,8 @@ mod provider_data_tests {
             (0x59, 0, 0x58, 0xc0),
             (0x58, 0x80, 0x58, 0x40),
             (0x69, 0, 0x68, 0xc0),
-            (0x58, 0, 0x58, 0),
         ] {
-            let request = |table, section, version, details: Option<&str>| {
+            let request = |table, section, details: Option<&str>| {
                 let mut record = minimal_program_request_value();
                 record["shortEvents"] = serde_json::json!([
                     {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
@@ -2788,19 +2653,18 @@ mod provider_data_tests {
                     ]);
                 }
                 record["observedScheduleDetails"] = serde_json::json!([
-                    {"pid":18,"tableId":table,"version":version,"sectionNumber":section,
-                     "complete":true,"languages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>(),
-                     "presentLanguages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>(),
-                     "revision":{"epoch":1,"sequence":if version == 31 { 1 } else { 2 }}}
+                    {"pid":18,"tableId":table,"sectionNumber":section,
+                     "tableComplete":true,"complete":true,"languages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>(),
+                     "presentLanguages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>()}
                 ]);
                 record
             };
-            let old = request(old_table, old_section, 31, Some("制作人甲"));
-            let old_empty = request(old_table, old_section, 31, None);
+            let old = request(old_table, old_section, Some("制作人甲"));
+            let old_empty = request(old_table, old_section, None);
             let old_row = build_program_provider_data(&old.to_string(), None);
             assert!(old_row.success, "{old_row:?}");
 
-            let empty_first = request(new_table, new_section, 0, None);
+            let empty_first = request(new_table, new_section, None);
             let empty_row = build_program_provider_data(&empty_first.to_string(), None);
             assert!(empty_row.success, "{empty_row:?}");
             let replay =
@@ -2832,7 +2696,7 @@ mod provider_data_tests {
             }
 
             for details in [Some("制作人乙"), None] {
-                let new = request(new_table, new_section, 0, details);
+                let new = request(new_table, new_section, details);
                 let new_row =
                     build_program_provider_data(&new.to_string(), Some(old_row.json.as_bytes()));
                 assert!(new_row.success, "{new_row:?}");
@@ -2854,97 +2718,51 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn accepted_schedule_revision_can_advance_by_more_than_half_a_version_cycle() {
-        let mut old = minimal_program_request_value();
-        old["extendedTexts"] = serde_json::json!([
-            {"parseStatus":"OK","languageCode":"jpn","text":"旧情報"}
+    fn ambiguous_same_cycle_holds_partial_and_refreshes_from_a_complete_table() {
+        let mut current = minimal_program_request_value();
+        current["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","text":"新版"}
         ]);
-        old["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0xc0,"complete":true,
-             "languages":["jpn"],"presentLanguages":["jpn"],"revision":{"epoch":1,"sequence":1}}
+        current["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0xc0,"complete":true,
+             "tableComplete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
         ]);
-        let previous = build_program_provider_data(&old.to_string(), None);
-        assert!(previous.success, "{previous:?}");
-        for (version, sequence) in [(16, 16), (17, 17), (31, 31), (1, 33)] {
-            let mut new = old.clone();
-            let observation = &mut new["observedScheduleDetails"][0];
-            observation["version"] = serde_json::json!(version);
-            observation["revision"]["sequence"] = serde_json::json!(sequence);
-            new["extendedTexts"][0]["text"] = serde_json::json!("訂正");
-            let corrected =
-                build_program_provider_data(&new.to_string(), Some(previous.json.as_bytes()));
-            assert!(corrected.success, "{corrected:?}");
-            let stored: serde_json::Value = serde_json::from_str(&corrected.json).unwrap();
-            assert_eq!(stored["extendedTexts"], new["extendedTexts"]);
+        let mut old = current.clone();
+        old["extendedTexts"][0]["text"] = serde_json::json!("旧版");
+        let mut withdrawn = current.clone();
+        withdrawn["observedScheduleDetails"][0]["languages"] = serde_json::json!([]);
+        withdrawn["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
+        withdrawn["extendedTexts"] = serde_json::json!([]);
+        for expected in [&current, &withdrawn] {
+            let baseline = build_program_provider_data(&expected.to_string(), None);
+            assert!(baseline.success, "{baseline:?}");
+            for delayed in [&old, &withdrawn] {
+                let mut partial = delayed.clone();
+                partial["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
+                let retained = build_program_provider_data(
+                    &partial.to_string(),
+                    Some(baseline.json.as_bytes()),
+                );
+                assert!(retained.success, "{retained:?}");
+                let blob: serde_json::Value = serde_json::from_str(&retained.json).unwrap();
+                assert_eq!(blob["extendedTexts"], expected["extendedTexts"]);
+                assert_eq!(
+                    retained.description_merge.unwrap()["extendedTexts"],
+                    expected["extendedTexts"]
+                );
+            }
+            let refreshed =
+                build_program_provider_data(&old.to_string(), Some(baseline.json.as_bytes()));
+            assert!(refreshed.success, "{refreshed:?}");
+            let blob: serde_json::Value = serde_json::from_str(&refreshed.json).unwrap();
+            assert_eq!(blob["extendedTexts"], old["extendedTexts"]);
 
-            let observation = &mut new["observedScheduleDetails"][0];
-            observation["languages"] = serde_json::json!([]);
-            observation["presentLanguages"] = serde_json::json!([]);
-            new["extendedTexts"] = serde_json::json!([]);
-            let withdrawn =
-                build_program_provider_data(&new.to_string(), Some(previous.json.as_bytes()));
-            assert!(withdrawn.success, "{withdrawn:?}");
-            let stored: serde_json::Value = serde_json::from_str(&withdrawn.json).unwrap();
-            assert_eq!(stored["extendedTexts"], new["extendedTexts"]);
-
-            let mut reissued = old.clone();
-            reissued["observedScheduleDetails"][0]["version"] = serde_json::json!(version);
-            reissued["observedScheduleDetails"][0]["revision"]["sequence"] =
-                serde_json::json!(sequence + 32);
-            let restored =
-                build_program_provider_data(&reissued.to_string(), Some(withdrawn.json.as_bytes()));
-            assert!(restored.success, "{restored:?}");
-            let stored: serde_json::Value = serde_json::from_str(&restored.json).unwrap();
-            assert_eq!(stored["extendedTexts"], old["extendedTexts"]);
+            let converged =
+                build_program_provider_data(&expected.to_string(), Some(refreshed.json.as_bytes()));
+            assert!(converged.success, "{converged:?}");
+            let blob: serde_json::Value = serde_json::from_str(&converged.json).unwrap();
+            assert_eq!(blob["extendedTexts"], expected["extendedTexts"]);
         }
-    }
-
-    #[test]
-    fn confirmed_withdrawal_reanchors_a_wrapped_version_after_a_process_restart() {
-        let mut old = minimal_program_request_value();
-        old["extendedTexts"] = serde_json::json!([
-            {"parseStatus":"OK","languageCode":"jpn","text":"旧情報"}
-        ]);
-        old["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":0,"sectionNumber":0xc0,"complete":true,
-             "languages":["jpn"],"presentLanguages":["jpn"],"revision":{"epoch":1,"sequence":1}}
-        ]);
-        let previous = build_program_provider_data(&old.to_string(), None);
-        let mut empty = old.clone();
-        empty["extendedTexts"] = serde_json::json!([]);
-        empty["observedScheduleDetails"][0]["languages"] = serde_json::json!([]);
-        empty["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
-        empty["observedScheduleDetails"][0]["version"] = serde_json::json!(1);
-        empty["observedScheduleDetails"][0]["revision"]["sequence"] = serde_json::json!(2);
-        let withdrawn =
-            build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
-        assert!(withdrawn.success, "{withdrawn:?}");
-
-        empty["observedScheduleDetails"][0]["revision"] =
-            serde_json::json!({"epoch":2,"sequence":1});
-        let reaffirmed =
-            build_program_provider_data(&empty.to_string(), Some(withdrawn.json.as_bytes()));
-        assert!(reaffirmed.success, "{reaffirmed:?}");
-        let stored: serde_json::Value = serde_json::from_str(&reaffirmed.json).unwrap();
-        assert_eq!(
-            stored["scheduleDetailSources"]["jpn"]["revision"],
-            empty["observedScheduleDetails"][0]["revision"]
-        );
-
-        let mut reissued = old;
-        reissued["extendedTexts"][0]["text"] = serde_json::json!("一周後");
-        reissued["observedScheduleDetails"][0]["version"] = serde_json::json!(1);
-        reissued["observedScheduleDetails"][0]["revision"] =
-            serde_json::json!({"epoch":2,"sequence":33});
-        let restored =
-            build_program_provider_data(&reissued.to_string(), Some(reaffirmed.json.as_bytes()));
-        assert!(restored.success, "{restored:?}");
-        let stored: serde_json::Value = serde_json::from_str(&restored.json).unwrap();
-        assert_eq!(stored["extendedTexts"], reissued["extendedTexts"]);
-        assert_eq!(
-            restored.description_merge.unwrap()["extendedTexts"],
-            reissued["extendedTexts"]
-        );
     }
 
     #[test]

@@ -257,7 +257,7 @@ class TvProviderWriterProgramsTest {
         val host = AribExtendedItem("jpn", "司会", "司会者")
         val pf = first.copy(descriptors = ProgramDescriptors(extendedItems = listOf(cast)))
         val schedule = pf.source.copy(tableId = 0x58, version = 1)
-        val observation = AribScheduleDetailObservation(setOf("jpn"), complete = true)
+        val observation = AribScheduleDetailObservation(setOf("jpn"), complete = true, tableComplete = true)
         val complete =
             pf.copy(
                 descriptors = pf.descriptors.copy(extendedItems = listOf(cast, host)),
@@ -276,7 +276,12 @@ class TvProviderWriterProgramsTest {
         hostIsStored(true)
         check(writer.upsertPrograms(listOf(pf)).failures.isEmpty())
         hostIsStored(true)
-        check(writer.upsertPrograms(listOf(pf.copy(source = schedule.copy(version = 2)))).failures.isEmpty())
+        val corrected =
+            pf.copy(
+                source = schedule.copy(version = 2),
+                observedScheduleDetails = mapOf(schedule.copy(version = 2) to observation),
+            )
+        check(writer.upsertPrograms(listOf(corrected)).failures.isEmpty())
         hostIsStored(false)
     }
 
@@ -323,7 +328,8 @@ class TvProviderWriterProgramsTest {
         val mapper = EventModelMapper()
 
         fun snapshot(detail: AribEvent): ProgramRecord {
-            val event = EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), emptyList()).single()
+            val instances = listOf(completeDetailTable(detail))
+            val event = EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), instances).single()
             return mapper
                 .toProgramRecords(listOf(event), SiDiscoveryProfile.BS)
                 .single()
@@ -417,11 +423,27 @@ class TvProviderWriterProgramsTest {
 
         val basicOnly = present.copy(descriptors = AribEventDescriptors())
         val completeCandidates = listOf(basicOnly, detail, oldDetail)
-        val completed = EpgScheduleDetails.merge(listOf(basicOnly), completeCandidates, emptyList()).single()
+        val instances = listOf(completeDetailTable(detail))
+        val completed = EpgScheduleDetails.merge(listOf(basicOnly), completeCandidates, instances).single()
         check(completed.observedScheduleDetails.keys == setOf(detail.source))
         publish(completed)
         checkWrittenDetail(null, "制作人乙")
     }
+
+    private fun completeDetailTable(event: AribEvent): EitInstanceState =
+        EitInstanceState(
+            serviceKey = event.serviceKey,
+            tableId = event.source.tableId,
+            version = event.source.version,
+            currentNextIndicator = true,
+            lastSectionNumber = event.source.sectionNumber,
+            receivedSections = listOf(event.source.sectionNumber),
+            missingSections = emptyList(),
+            safeSections = listOf(event.source.sectionNumber),
+            complete = true,
+            inconsistent = false,
+            pid = event.source.pid,
+        )
 
     private fun scheduleEvent(
         tableId: Int,

@@ -976,9 +976,7 @@ class TunerFrontendLeaseTransitionTest {
         fun ingestSection(
             pid: TsPid,
             section: ByteArray,
-            scheduleReception: Long,
         ): SiIngestResult {
-            check(scheduleReception == 0L)
             check(
                 (pid == WellKnownSectionPid.PAT && section.contentEquals(VALID_PAT)) ||
                     (

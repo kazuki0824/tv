@@ -248,8 +248,6 @@ pub struct EitInstanceDto {
     pub safe_sections: Vec<i32>,
     pub complete: bool,
     pub inconsistent: bool,
-    pub reception_epoch: i64,
-    pub reception_sequence: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

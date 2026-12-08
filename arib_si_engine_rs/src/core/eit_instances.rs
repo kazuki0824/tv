@@ -4,20 +4,7 @@ use crate::sections::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-static SCHEDULE_EPOCH: OnceLock<i64> = OnceLock::new();
-
-fn reception_epoch() -> i64 {
-    *SCHEDULE_EPOCH.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|time| i64::try_from(time.as_nanos()).ok())
-            .unwrap_or(0)
-    })
-}
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct TableKey(u8, u16, u16, u16, bool);
@@ -28,7 +15,6 @@ struct Instance {
     sections: BTreeMap<u8, Vec<EitEvent>>,
     safe: BTreeSet<u8>,
     segment_ends: BTreeMap<u8, u8>,
-    reception_sequence: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -47,8 +33,6 @@ pub struct EitInstanceState {
     pub safe_sections: Vec<u8>,
     pub complete: bool,
     pub inconsistent: bool,
-    pub reception_epoch: i64,
-    pub reception_sequence: i64,
 }
 
 /// 放送表の現版と次版を分けて保持する。公開可否や削除区間は所有しない。
@@ -155,10 +139,10 @@ impl EitInstances {
 
     #[cfg(test)]
     fn ingest(&mut self, section: &[u8]) {
-        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now(), 0);
+        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now());
     }
 
-    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant, schedule_reception: i64) {
+    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant) {
         let Some(header) = parse_section_header(section) else {
             return;
         };
@@ -194,9 +178,6 @@ impl EitInstances {
                 .tracker
                 .needs_reacquisition_at(version, number, section, now)
         {
-            if matches!(header.table_id, 0x58..=0x5f | 0x68..=0x6f) {
-                instance.reception_sequence = schedule_reception;
-            }
             instance.sections.clear();
             instance.safe.clear();
             instance.segment_ends.clear();
@@ -270,8 +251,6 @@ impl EitInstances {
                     last_section_number: value.tracker.last_section_number.unwrap_or(0),
                     complete: !value.tracker.inconsistent && missing.is_empty(),
                     inconsistent: value.tracker.inconsistent,
-                    reception_epoch: reception_epoch(),
-                    reception_sequence: value.reception_sequence,
                     received_sections: received.into_iter().collect(),
                     missing_sections: missing,
                     safe_sections: value.safe.iter().copied().collect(),
@@ -338,38 +317,6 @@ mod tests {
                 .version,
             16
         );
-    }
-
-    #[test]
-    fn schedule_freshness_is_read_order_even_if_collectors_parse_in_reverse() {
-        let schedule = |version, section_number| {
-            let mut bytes = section(version, true, section_number, 0xc8);
-            bytes.truncate(bytes.len() - 4);
-            bytes[0] = 0x58;
-            bytes[12] = section_number;
-            bytes[13] = 0x58;
-            bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
-            bytes
-        };
-        let now = Instant::now();
-        let mut live = EitInstances::default();
-        let mut periodic = EitInstances::default();
-        live.ingest_at(crate::eit::H_EIT_PID, &schedule(1, 0xc0), now, 20);
-        periodic.ingest_at(crate::eit::H_EIT_PID, &schedule(0, 0xc0), now, 10);
-        // 後続sectionや同版再送で最初に受信した順序を更新しない。
-        live.ingest_at(crate::eit::H_EIT_PID, &schedule(1, 0xc8), now, 30);
-        assert_eq!(live.states()[0].reception_sequence, 20);
-        assert_eq!(periodic.states()[0].reception_sequence, 10);
-        for (index, version) in (2..=31).chain([0, 1]).enumerate() {
-            live.ingest_at(
-                crate::eit::H_EIT_PID,
-                &schedule(version, 0xc0),
-                now,
-                40 + index as i64,
-            );
-        }
-        assert_eq!(live.states()[0].version, 1);
-        assert_eq!(live.states()[0].reception_sequence, 71);
     }
 
     #[test]

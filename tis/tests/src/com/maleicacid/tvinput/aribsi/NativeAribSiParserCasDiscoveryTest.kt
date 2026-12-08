@@ -709,7 +709,6 @@ class NativeAribSiParserCasDiscoveryTest {
     }
 
     @Test fun eitInstanceCompletionKeepsTransportScopesAndVersionsSeparate() {
-        verifyScheduleReadOrderAcrossParsers()
         verifyTerrestrialPfSources()
         NativeAribSiParser().use { parser ->
             fun body(
@@ -741,37 +740,6 @@ class NativeAribSiParserCasDiscoveryTest {
             val newer = parser.serviceRegistrationSnapshot().eitInstances.first()
             check(newer.version == 0 && !newer.complete)
             check(parser.takeProgramPublishSnapshot().updateWindows.isEmpty())
-        }
-    }
-
-    private fun verifyScheduleReadOrderAcrossParsers() {
-        fun schedule(version: Int): ByteArray =
-            section(
-                eitWithDescriptors(emptyList()).also {
-                    it[0] = 0x58
-                    it[5] = 0xc1 or (version shl 1)
-                    it[6] = 0xc0
-                    it[7] = 0xc0
-                    it[12] = 0xc0
-                    it[13] = 0x58
-                },
-            )
-
-        val old = schedule(0)
-        val oldReception = NativeAribSiParser.captureScheduleReception(old)
-        val updated = schedule(1)
-        val updatedReception = NativeAribSiParser.captureScheduleReception(updated)
-        NativeAribSiParser().use { live ->
-            NativeAribSiParser().use { periodic ->
-                check(live.ingestSection(TsPid.EIT, updated, updatedReception) == SiStatus.OK)
-                check(periodic.ingestSection(TsPid.EIT, old, oldReception) == SiStatus.OK)
-                val current = live.takeProgramPublishSnapshot().eitInstances.single()
-                val delayed = periodic.takeProgramPublishSnapshot().eitInstances.single()
-                check(current.receptionEpoch == delayed.receptionEpoch)
-                check(current.receptionSequence == updatedReception)
-                check(delayed.receptionSequence == oldReception)
-                check(current.receptionSequence > delayed.receptionSequence)
-            }
         }
     }
 

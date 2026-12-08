@@ -3,7 +3,6 @@ package com.maleicacid.tvinput.aribsi
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
-import java.util.concurrent.atomic.AtomicLong
 
 class NativeParserCleanupException(
     val status: Int,
@@ -67,10 +66,9 @@ class NativeAribSiParser : AutoCloseable {
     fun ingestSection(
         pid: TsPid,
         section: ByteArray,
-        scheduleReception: Long = captureScheduleReception(section),
     ): Int {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        return nativeIngestSection(handle, pid.value, section, scheduleReception)
+        return nativeIngestSection(handle, pid.value, section)
     }
 
     internal fun hasCompletePmtSection(
@@ -286,7 +284,6 @@ class NativeAribSiParser : AutoCloseable {
         handle: Long,
         pid: Int,
         section: ByteArray,
-        scheduleReception: Long,
     ): Int
 
     private external fun nativeHasCompletePmtSection(
@@ -312,13 +309,6 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeDecodeAribString(bytes: ByteArray): String?
 
     companion object {
-        private val scheduleReception = AtomicLong()
-
-        internal fun captureScheduleReception(section: ByteArray): Long {
-            val tableId = section.firstOrNull()?.toUByte()?.toInt() ?: return 0L
-            return if (EpgSectionPolicy.isExtendedSchedule(tableId)) scheduleReception.incrementAndGet() else 0L
-        }
-
         private fun requireNativeString(value: String?): String {
             if (value == null) {
                 throw NativeSiException("JNI_OUTPUT", "JNIが例外なしのnullを返しました")

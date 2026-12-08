@@ -202,8 +202,6 @@ private fun EitInstanceDto.toDomain(): EitInstanceState =
         safeSections = safeSections,
         complete = complete,
         inconsistent = inconsistent,
-        receptionEpoch = receptionEpoch,
-        receptionSequence = receptionSequence,
     )
 
 private fun DescriptorDiagnosticDto.toDomain(): DescriptorDiagnostic =
