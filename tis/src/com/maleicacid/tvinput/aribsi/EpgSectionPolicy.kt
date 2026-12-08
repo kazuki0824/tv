@@ -51,7 +51,7 @@ internal object EpgSectionPolicy {
 
     @Suppress("MagicNumber")
     fun coversOtherTransport(instances: List<EitInstanceState>): Boolean {
-        val safe = instances.filter(EitInstanceState::completeAndSafe)
+        val safe = instances.filter(EitInstanceState::isCompleteAndSafe)
         return safe.any { it.tableId == PF_OTHER } && safe.any { it.tableId == 0x60 }
     }
 

@@ -118,7 +118,7 @@ internal class EpgPublicationPolicy {
         val occurrences = selected.groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
         val completeSchedules =
             instances
-                .filter { EpgSectionPolicy.isExtendedSchedule(it.tableId) && it.completeAndSafe }
+                .filter { EpgSectionPolicy.isExtendedSchedule(it.tableId) && it.isCompleteAndSafe() }
                 .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
         val detailTableDays =
             selected
