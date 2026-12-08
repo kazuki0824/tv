@@ -334,6 +334,19 @@ struct ExtendedItemV1 {
     descriptor_position: Option<u16>,
 }
 
+impl ExtendedItemV1 {
+    fn same_content(&self, other: &Self) -> bool {
+        self.language_code == other.language_code
+            && self.description == other.description
+            && self.text == other.text
+    }
+
+    fn position(&self) -> Option<u16> {
+        // 旧BLOBでは上位バイトの下位4ビットに最終番号を格納していた。
+        self.descriptor_position.map(|position| position & 0xf0ff)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EventGroupReferenceV1 {
@@ -970,12 +983,12 @@ fn merge_partial_schedule_details(
             )
             .is_some_and(|(current, previous)| current.replaces(*previous));
         let replaced_at_same_position = same_schedule_family
-            && previous.descriptor_position.is_some()
-            && incoming
-                .extended_items
-                .iter()
-                .filter(same_heading)
-                .any(|item| item.descriptor_position == previous.descriptor_position);
+            && previous.position().is_some_and(|position| {
+                incoming.extended_items.iter().any(|item| {
+                    item.language_code == previous.language_code
+                        && item.position() == Some(position)
+                })
+            });
         let heading_is_unique = !previous.description.is_empty()
             && stored
                 .extended_items
@@ -999,9 +1012,9 @@ fn merge_partial_schedule_details(
                 .filter(same_heading)
                 .any(|item| {
                     item.text == previous.text
-                        && (item.descriptor_position.is_none()
-                            || previous.descriptor_position.is_none()
-                            || item.descriptor_position == previous.descriptor_position)
+                        && (item.position().is_none()
+                            || previous.position().is_none()
+                            || item.position() == previous.position())
                 })
     });
     let texts = texts.cloned().collect::<Vec<_>>();
@@ -1052,7 +1065,12 @@ fn updated_detail_languages(
                             .extended_items
                             .iter()
                             .filter(|item| &item.language_code == *language)
-                            .all(|item| stored.extended_items.contains(item))
+                            .all(|item| {
+                                stored
+                                    .extended_items
+                                    .iter()
+                                    .any(|previous| item.same_content(previous))
+                            })
                 })
                 .cloned(),
         );
@@ -2614,6 +2632,74 @@ mod provider_data_tests {
                 serde_json::json!([updated, retained])
             );
         }
+    }
+
+    #[test]
+    fn partial_details_replace_updated_positions_after_renaming_or_appending() {
+        let mut request = minimal_program_request_value();
+        let item = |position, heading, text| {
+            serde_json::json!({
+                "parseStatus":"OK", "languageCode":"jpn", "description":heading,
+                "text":text, "descriptorPosition":position
+            })
+        };
+        let first = item(0x0100, "制作", "制作人甲");
+        let second = item(0x1100, "制作", "制作人丙");
+        request["extendedItems"] = serde_json::json!([first, second]);
+        request["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,"languages":["jpn"]}
+        ]);
+        let initial = build_program_provider_data(&request.to_string(), None);
+        assert!(initial.success, "{initial:?}");
+
+        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["jpn"]);
+        request["observedScheduleDetails"][0]["version"] = serde_json::json!(2);
+        let renamed = item(0x0000, "撮影", "撮影者乙");
+        request["extendedItems"] = serde_json::json!([renamed]);
+        let updated =
+            build_program_provider_data(&request.to_string(), Some(initial.json.as_bytes()));
+        assert!(updated.success, "{updated:?}");
+        let stored: serde_json::Value = serde_json::from_str(&updated.json).unwrap();
+        assert_eq!(
+            stored["extendedItems"],
+            serde_json::json!([renamed, second])
+        );
+
+        let first = item(0x0000, "制作", "制作人乙");
+        let second = item(0x1000, "制作", "制作人丁");
+        request["extendedItems"] = serde_json::json!([first, second]);
+        let appended =
+            build_program_provider_data(&request.to_string(), Some(initial.json.as_bytes()));
+        assert!(appended.success, "{appended:?}");
+        let stored: serde_json::Value = serde_json::from_str(&appended.json).unwrap();
+        assert_eq!(stored["extendedItems"], request["extendedItems"]);
+    }
+
+    #[test]
+    fn legacy_program_keeps_details_when_a_replayed_item_adds_only_position() {
+        let mut request = minimal_program_request_value();
+        let production = serde_json::json!({
+            "parseStatus":"OK","languageCode":"jpn","description":"制作","text":"制作人甲"
+        });
+        let director = serde_json::json!({
+            "parseStatus":"OK","languageCode":"jpn","description":"監督","text":"監督者乙"
+        });
+        request["extendedItems"] = serde_json::json!([production, director]);
+        let original = build_program_provider_data(&request.to_string(), None);
+        assert!(original.success, "{original:?}");
+        let mut legacy: serde_json::Value = serde_json::from_str(&original.json).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("scheduleDetailSources");
+
+        request["extendedItems"] = serde_json::json!([production]);
+        request["extendedItems"][0]["descriptorPosition"] = serde_json::json!(0);
+        let replay =
+            build_program_provider_data(&request.to_string(), Some(legacy.to_string().as_bytes()));
+        assert!(replay.success, "{replay:?}");
+        let stored: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
+        assert_eq!(stored["extendedItems"], legacy["extendedItems"]);
     }
 
     #[test]

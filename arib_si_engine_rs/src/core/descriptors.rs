@@ -127,25 +127,38 @@ fn descriptor_diagnostic(
     offset: usize,
     declared_length: usize,
     remaining_length: usize,
-    raw_prefix: &[u8],
+    raw_body: &[u8],
     message: &str,
 ) -> DescriptorDiagnostic {
-    let raw_prefix = if tag != 0xff {
+    descriptor_diagnostic_from_prefix(
+        status,
+        tag,
+        offset,
+        declared_length,
+        remaining_length,
         [tag, declared_length as u8]
             .into_iter()
-            .chain(raw_prefix.iter().copied())
-            .take(16)
-            .collect()
-    } else {
-        raw_prefix.iter().take(16).copied().collect()
-    };
+            .chain(raw_body.iter().copied()),
+        message,
+    )
+}
+
+fn descriptor_diagnostic_from_prefix(
+    status: DescriptorParseStatus,
+    tag: u8,
+    offset: usize,
+    declared_length: usize,
+    remaining_length: usize,
+    prefix: impl Iterator<Item = u8>,
+    message: &str,
+) -> DescriptorDiagnostic {
     DescriptorDiagnostic {
         parse_status: status,
         descriptor_tag: tag,
         offset,
         declared_length,
         remaining_length,
-        raw_prefix,
+        raw_prefix: prefix.take(16).collect(),
         message: message.to_string(),
     }
 }
@@ -156,13 +169,13 @@ pub fn event_descriptor_loop_truncated_diagnostic(
     remaining_length: usize,
     raw_prefix: &[u8],
 ) -> DescriptorDiagnostic {
-    descriptor_diagnostic(
+    descriptor_diagnostic_from_prefix(
         DescriptorParseStatus::TruncatedDescriptor,
         0xff,
         offset,
         declared_length,
         remaining_length,
-        raw_prefix,
+        raw_prefix.iter().copied(),
         "EITのイベント記述子長がsection本文を超えています",
     )
 }
@@ -296,13 +309,13 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         if cursor + 2 > bytes.len() {
-            out.diagnostics.push(descriptor_diagnostic(
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 0xff,
                 cursor,
                 0,
                 bytes.len().saturating_sub(cursor),
-                &bytes[cursor..],
+                bytes[cursor..].iter().copied(),
                 "記述子ヘッダーが途中で切れています",
             ));
             break;
@@ -311,25 +324,25 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
         let len = bytes[cursor + 1] as usize;
         let body_start = cursor + 2;
         let Some(body_end) = body_start.checked_add(len) else {
-            out.diagnostics.push(descriptor_diagnostic(
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::MalformedLength,
                 tag,
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[body_start..],
+                bytes[cursor..].iter().copied(),
                 "記述子長がusizeの範囲を超えています",
             ));
             break;
         };
         if body_end > bytes.len() {
-            out.diagnostics.push(descriptor_diagnostic(
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 tag,
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[body_start..],
+                bytes[cursor..].iter().copied(),
                 "記述子本文がイベント記述子ループの範囲を超えています",
             ));
             if tag == 0x55 {
@@ -744,9 +757,9 @@ fn parse_extended_event_fragments(
                         &mut current_item_position,
                         &mut current_item_valid,
                     );
-                    // 開始断片の番号・最終番号・断片内の項目順を使い、継続断片では保持する。
+                    // 開始断片の番号と断片内の項目順を保持し、最終番号や継続断片に依存させない。
                     current_item_position = Some(u16::from_be_bytes([
-                        (fragment.descriptor_number << 4) | fragment.last_descriptor_number,
+                        fragment.descriptor_number << 4,
                         item_index as u8,
                     ]));
                     current_item_decoder = Some(AribStringDecoder::default());
@@ -2046,6 +2059,24 @@ mod mirakc_scope_extended_event_tests {
             &diagnostic.raw_prefix[..6],
             &[0x4e, 101, 0x4e, b'e', b'n', b'g']
         );
+    }
+
+    #[test]
+    fn truncated_descriptor_prefix_preserves_received_reserved_header() {
+        for input in [
+            &[0xff, 4, 0x12, 0x34][..],
+            &[0xff, 4],
+            &[0xff],
+            &[0xfe, 4, 0x12, 0x34],
+        ] {
+            let parsed = parse_event_descriptors(input);
+            let diagnostic = &parsed.diagnostics[0];
+            assert_eq!(
+                diagnostic.parse_status,
+                DescriptorParseStatus::TruncatedDescriptor
+            );
+            assert_eq!(diagnostic.raw_prefix, input);
+        }
     }
 
     #[test]

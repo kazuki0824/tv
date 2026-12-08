@@ -320,7 +320,7 @@ class TvProviderWriterProgramsTest {
         val descriptor = DescriptorDiagnosticDescriptor(0x4e, null, 0, 6, 6, "UNSUPPORTED_VALUE", "4e06006a706e")
         val scope = DescriptorDiagnosticScope(null, null, null, null, null, null, null, null, null)
         val diagnostic = DescriptorDiagnostic("descriptor", 1, "warning", "invalid-text", scope, descriptor, "")
-        val detail = scheduleEvent(0x58, 0, present.startTimeMillis)
+        val detail = scheduleEvent(0x58, 0xc0, present.startTimeMillis)
         val partial =
             detail.copy(
                 descriptors =
@@ -333,28 +333,47 @@ class TvProviderWriterProgramsTest {
         check(merged.observedScheduleDetails.getValue(partial.source).incompleteLanguages == setOf("jpn"))
 
         val mapper = EventModelMapper()
-        val records =
-            mapper
-                .toProgramRecords(listOf(merged), SiDiscoveryProfile.BS)
-                .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
-        check(writer.upsertPrograms(records).failures.isEmpty())
 
-        fun longDescription() =
-            store.programs.values
-                .single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId }
-                .getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
-        check(longDescription().lineSequence().first() == "【制作】制作人甲")
+        fun publish(event: AribEvent) {
+            val records =
+                mapper
+                    .toProgramRecords(listOf(event), SiDiscoveryProfile.BS)
+                    .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
+            check(writer.upsertPrograms(records).failures.isEmpty())
+        }
 
-        val complete = scheduleEvent(0x58, 0, present.startTimeMillis, "制作人乙")
-        val updated = EpgScheduleDetails.merge(listOf(present), listOf(present, complete), emptyList())
-        val corrected =
-            mapper
-                .toProgramRecords(updated, SiDiscoveryProfile.BS)
-                .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
-        check(writer.upsertPrograms(corrected).failures.isEmpty())
-        check(longDescription().lineSequence().first() == "【制作】制作人乙")
-        check(writer.upsertPrograms(records).failures.isEmpty())
-        check(longDescription().lineSequence().first() == "【制作】制作人乙")
+        fun checkWrittenDetail(
+            expected: String?,
+            removed: String? = null,
+        ) {
+            val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+            val row = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+            val text = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            if (expected != null) check(text.contains(expected) && blob.utf8Contains(expected))
+            if (removed != null) check(!text.contains(removed) && !blob.utf8Contains(removed))
+        }
+
+        publish(merged)
+        checkWrittenDetail("制作人甲")
+
+        val oldDetail = scheduleEvent(0x59, 0, present.startTimeMillis, "制作人乙")
+        val old = EpgScheduleDetails.merge(listOf(present), listOf(present, oldDetail), emptyList()).single()
+        publish(old)
+        checkWrittenDetail("制作人乙", "制作人甲")
+
+        val partialCandidates = listOf(present, partial, oldDetail)
+        val incomplete = EpgScheduleDetails.merge(listOf(present), partialCandidates, emptyList()).single()
+        check(incomplete.observedScheduleDetails.keys == setOf(partial.source))
+        publish(incomplete)
+        checkWrittenDetail("制作人乙", "制作人甲")
+
+        val basicOnly = present.copy(descriptors = AribEventDescriptors())
+        val completeCandidates = listOf(basicOnly, detail, oldDetail)
+        val completed = EpgScheduleDetails.merge(listOf(basicOnly), completeCandidates, emptyList()).single()
+        check(completed.observedScheduleDetails.keys == setOf(detail.source))
+        publish(completed)
+        checkWrittenDetail(null, "制作人乙")
     }
 
     private fun scheduleEvent(

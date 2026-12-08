@@ -39,13 +39,8 @@ internal object EpgScheduleDetails {
                     .filter { basis -> absent.keys.any { matchesBasicTable(it, basis.source) } }
                     .associate { scheduleFamily(it.source) to scheduleCycleStart(it) }
             val candidates =
-                sameOccurrence
-                    .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                    .filter { detail ->
-                        val absentCycle = absentCycles[scheduleFamily(detail.source)]
-                        absentCycle == null || !EpgSectionPolicy.isExtendedSchedule(detail.source.tableId) ||
-                            scheduleCycleStart(detail) >= absentCycle
-                    }.sortedWith(
+                detailCandidates(sameOccurrence, absentCycles)
+                    .sortedWith(
                         compareBy<AribEvent> { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
                             .thenBy {
                                 if (EpgSectionPolicy.isExtendedSchedule(it.source.tableId)) {
@@ -65,6 +60,26 @@ internal object EpgScheduleDetails {
                 merged
             } else {
                 merged.copy(observedScheduleDetails = absent + merged.observedScheduleDetails)
+            }
+        }
+    }
+
+    private fun detailCandidates(
+        events: List<AribEvent>,
+        absentCycles: Map<Pair<TsPid, Int>, Long>,
+    ): List<AribEvent> {
+        // 同じ放送回の新しい表だけを使う。不完全な新版からは既存行の削除を確定しない。
+        val latestCycles = absentCycles.toMutableMap()
+        events
+            .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+            .forEach { event ->
+                latestCycles.merge(scheduleFamily(event.source), scheduleCycleStart(event), ::maxOf)
+            }
+        return events.filter {
+            if (EpgSectionPolicy.isExtendedSchedule(it.source.tableId)) {
+                scheduleCycleStart(it) == latestCycles[scheduleFamily(it.source)]
+            } else {
+                it.descriptors.extendedItems.isNotEmpty() || it.descriptors.extendedTexts.isNotEmpty()
             }
         }
     }
@@ -154,7 +169,13 @@ internal object EpgScheduleDetails {
             seenLanguages += languages
             if (schedule) {
                 val observation = candidate.descriptors.scheduleDetailObservation(languages)
-                observedScheduleDetails[candidate.source] = observation
+                val unselectedLanguages =
+                    excluded.filterTo(mutableSetOf()) { language ->
+                        candidateTexts.any { it.languageCode == language } ||
+                            candidateItems.any { it.languageCode == language }
+                    }
+                observedScheduleDetails[candidate.source] =
+                    observation.copy(incompleteLanguages = observation.incompleteLanguages + unselectedLanguages)
                 incompleteScheduleLanguages += observation.incompleteLanguages
             }
         }
@@ -163,9 +184,6 @@ internal object EpgScheduleDetails {
             observedScheduleDetails = observedScheduleDetails,
         )
     }
-
-    private fun hasExtended(event: AribEvent): Boolean =
-        event.descriptors.extendedItems.isNotEmpty() || event.descriptors.extendedTexts.isNotEmpty()
 }
 
 @Suppress("MagicNumber")
