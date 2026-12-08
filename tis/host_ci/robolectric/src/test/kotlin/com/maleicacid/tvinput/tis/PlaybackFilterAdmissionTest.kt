@@ -2283,6 +2283,48 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
+    fun stoppingVideoLogsOutputReleaseFailureWithoutNotifyingSession() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val sync = MediaSync()
+            val nativeSync = Shadow.extract<PlaybackMediaSyncReleaseTest.NativeMediaSync>(sync)
+            ReflectionHelpers.setField(fixture.pipeline, "mediaSync", sync)
+            nativeSync.playing = true
+            val workerEntered = CountDownLatch(1)
+            val outputSubmitted = CountDownLatch(1)
+            val worker = ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler")
+            val failure = IllegalStateException("停止中の映像出力を返却できません")
+            var discardAttempts = 0
+            native.nextDiscardFailure = failure
+            native.onDiscard = { discardAttempts++ }
+            try {
+                worker.post {
+                    workerEntered.countDown()
+                    check(nativeSync.workerGate.await(15, TimeUnit.SECONDS))
+                }
+                assertTrue(workerEntered.await(5, TimeUnit.SECONDS))
+                postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                fixture.executor.executeData { outputSubmitted.countDown() }
+                assertTrue(outputSubmitted.await(5, TimeUnit.SECONDS))
+                fixture.pipeline.stop()
+                awaitHandler(worker)
+                fixture.drain()
+                val logs = ShadowLog.getLogsForTag(LogTags.TIS).filter { it.throwable === failure }
+                assertEquals("native映像bufferの返却に失敗しました index=13", logs.single().msg)
+                assertEquals(1, discardAttempts)
+                assertEquals(1, native.decoderReleases)
+                assertTrue(fixture.unavailable.isEmpty())
+            } finally {
+                nativeSync.workerGate.countDown()
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
     fun obsoleteRenderSurfaceHandlesBothCallbackOrdersAndReclaim() {
         val unknown = Int.MIN_VALUE
         val reclaimed = MediaCodec.CodecException.ERROR_RECLAIMED

@@ -2405,6 +2405,9 @@ class PlaybackPipeline(
         ) {
             if (!renderSubmissions.remove(submission)) return
             val failure = submission.completed.getNow(null)
+            if (failure != null) {
+                Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
+            }
             val obsoleteSurface = isObsoleteSurface(failure)
 
             if (!stopping && generation == playbackGeneration && codec === submission.codec) {
