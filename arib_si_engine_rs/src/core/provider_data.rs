@@ -865,15 +865,7 @@ pub fn build_program_provider_data(
             PROVIDER_SCHEMA_VERSION,
         );
     };
-    let Some(schedule_sources) =
-        schedule_detail_observations(&mut data, observed_schedule, coverage)
-    else {
-        return failure_result(
-            "PROGRAM_REQUEST_INVALID",
-            "番組詳細の拡張schedule送出元が不正です".to_string(),
-            PROVIDER_SCHEMA_VERSION,
-        );
-    };
+    register_schedule_detail_sources(&mut data, &observed_schedule, coverage);
     let mut previous_supplements = None;
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
@@ -895,11 +887,8 @@ pub fn build_program_provider_data(
                     .collect(),
             );
         }
-        let updated_languages = updated_detail_languages(
-            &mut data,
-            previous.schedule_detail_sources.as_ref(),
-            &schedule_sources,
-        );
+        let updated_languages =
+            updated_detail_languages(&mut data, Some(&previous), &observed_schedule);
         describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
         let retained_display = description_language(&previous)
             .filter(|language| !updated_languages.contains(*language))
@@ -940,7 +929,7 @@ pub fn build_program_provider_data(
             .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
             .map(|(_, supplements)| supplements);
     } else {
-        updated_detail_languages(&mut data, None, &schedule_sources);
+        updated_detail_languages(&mut data, None, &observed_schedule);
     }
     let description_merge = (previous_supplements.is_some()
         || !data.extended_texts.is_empty()
@@ -1112,55 +1101,29 @@ fn schedule_coverage(
     result
 }
 
-fn schedule_detail_observations(
+fn register_schedule_detail_sources(
     data: &mut ProgramProviderDataV1,
-    observed: Vec<ScheduleDetailObservationV1>,
-    coverage: BTreeMap<String, ScheduleDetailSourceV1>,
-) -> Option<Vec<ScheduleDetailObservationV1>> {
-    let languages = detail_languages(data);
+    observed: &[ScheduleDetailObservationV1],
+    mut sources: BTreeMap<String, ScheduleDetailSourceV1>,
+) {
     let row_source = ScheduleDetailSourceV1::from(&data.source);
-    let details = data
-        .schedule_detail_sources
-        .get_or_insert_with(BTreeMap::new);
-    details.extend(coverage);
     if observed.is_empty() && row_source.is_valid() {
-        // 旧要求から確定できるのは実際に含まれた言語の出所まで。
-        details.extend(
-            languages
-                .into_iter()
-                .map(|language| (language, row_source.clone())),
-        );
-        return Some(observed);
-    }
-    let mut incomplete_selected = BTreeSet::new();
-    for observation in &observed {
-        let source = observation.source();
-        let present_languages = &observation.present_languages;
-        if !source.is_valid()
-            || !observation.languages.is_subset(&languages)
-            || !observation.languages.is_subset(present_languages)
-        {
-            return None;
+        // 添付観測がない場合も、行が拡張scheduleなら詳細の出所を復元できる。
+        for language in detail_languages(data) {
+            sources.insert(language, row_source.clone());
         }
+    }
+    for observation in observed {
         for language in &observation.languages {
-            if observation.incomplete(language) {
-                incomplete_selected.insert(language.clone());
-            } else if details.insert(language.clone(), source.clone()).is_some() {
-                return None;
-            }
+            sources.insert(language.clone(), observation.source());
         }
     }
-    incomplete_selected.retain(|language| !details.contains_key(language));
-    data.extended_texts
-        .retain(|text| !incomplete_selected.contains(&text.language_code));
-    data.extended_items
-        .retain(|item| !incomplete_selected.contains(&item.language_code));
-    Some(observed)
+    data.schedule_detail_sources = Some(sources);
 }
 
 fn updated_detail_languages(
     incoming: &mut ProgramProviderDataV1,
-    previous: Option<&BTreeMap<String, ScheduleDetailSourceV1>>,
+    stored: Option<&ProgramProviderDataV1>,
     observed: &[ScheduleDetailObservationV1],
 ) -> BTreeSet<String> {
     let mut updated = detail_languages(incoming);
@@ -1177,7 +1140,7 @@ fn updated_detail_languages(
         })
     };
 
-    if let Some(previous) = previous {
+    if let Some(previous) = stored.and_then(|row| row.schedule_detail_sources.as_ref()) {
         details.retain(|key, source| {
             if *key == source.coverage_key() {
                 return true;
@@ -1241,19 +1204,23 @@ fn updated_detail_languages(
             discard_incoming.insert(key.clone());
         }
     }
-    // 完全な拡張表で未掲載を確認した言語を、基本表だけの再送で再掲載しない。
-    for language in &updated {
-        if !details.contains_key(language)
-            && details.iter().any(|(key, source)| {
-                *key == source.coverage_key()
-                    && source
-                        .confirmed_language(language)
-                        .is_some_and(|confirmed| !confirmed.present)
-            })
-        {
-            discard_incoming.insert(language.clone());
-        }
-    }
+    // 拡張表の未掲載は、基本表由来の詳細の受信候補と保存済み値に同じように適用する。
+    let stored_languages = stored.map(detail_languages).unwrap_or_default();
+    let withdrawn: Vec<_> = updated
+        .union(&stored_languages)
+        .filter(|language| {
+            !details.contains_key(*language)
+                && details.iter().any(|(key, source)| {
+                    *key == source.coverage_key()
+                        && source
+                            .confirmed_language(language)
+                            .is_some_and(|confirmed| !confirmed.present)
+                })
+        })
+        .cloned()
+        .collect();
+    discard_incoming.extend(withdrawn.iter().cloned());
+    updated.extend(withdrawn);
     incoming
         .extended_texts
         .retain(|text| !discard_incoming.contains(&text.language_code));

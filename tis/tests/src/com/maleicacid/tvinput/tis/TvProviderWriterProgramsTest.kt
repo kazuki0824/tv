@@ -382,6 +382,58 @@ class TvProviderWriterProgramsTest {
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作")
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", currentComplete = false, currentBroken = false)
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", expected = null, currentBroken = false)
+        verifyScheduleWithdrawsPreviouslyPublishedPfDetail()
+    }
+
+    private fun verifyScheduleWithdrawsPreviouslyPublishedPfDetail() {
+        fun publish(
+            complete: Boolean,
+            together: Boolean,
+        ): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val pf = scheduleEvent(0x4e, 0, first.startTimeMillis, "旧制作")
+            val basic =
+                pf.copy(
+                    stableIdentity = first.stableIdentity,
+                    descriptors = pf.descriptors.copy(shortEvents = listOf(AribShortEventText("jpn", "番組", ""))),
+                )
+            val detail = scheduleEvent(0x58, 0xc0, first.startTimeMillis)
+            val schedule =
+                detail.copy(
+                    stableIdentity = first.stableIdentity,
+                    source = detail.source.copy(lastSectionNumber = detail.source.sectionNumber),
+                    descriptors = AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText("eng", "English"))),
+                )
+            val tables = if (complete) listOf(completeDetailTable(schedule)) else emptyList()
+            val mapper = EventModelMapper()
+
+            fun write(event: AribEvent) {
+                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                val result = writer.upsertPrograms(listOf(withCas))
+                check(result.failures.isEmpty()) { result.failures.toString() }
+            }
+
+            if (together) {
+                write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, schedule), tables).single())
+            } else {
+                write(basic)
+                write(EpgScheduleDetails.merge(listOf(schedule), listOf(schedule), tables).single())
+            }
+            val row = store.programs.values.single()
+            val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(description.contains("旧制作") == !complete)
+            check(bytes.utf8Contains("旧制作") == !complete && bytes.utf8Contains("English"))
+            return description to bytes.toList()
+        }
+
+        for (complete in listOf(false, true)) {
+            check(publish(complete, together = false) == publish(complete, together = true))
+        }
     }
 
     private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(
