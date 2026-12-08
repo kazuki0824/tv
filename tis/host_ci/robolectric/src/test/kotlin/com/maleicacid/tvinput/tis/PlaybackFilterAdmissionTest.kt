@@ -2304,6 +2304,8 @@ class PlaybackFilterAdmissionTest {
             val resumeOwner = CountDownLatch(1)
             val sample = mappedMediaEvent()
             val info = MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) }
+            val expectReclaim = reclaimSecond || callbackReclaim
+            val callbackHandler = ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler")
             var rendered = 0
             native.onOutputRelease = {
                 check(resumeWorker.await(5, TimeUnit.SECONDS))
@@ -2316,29 +2318,37 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
                 postCodecCallback(codec, 2, 1, info)
                 deliver(fixture.avFilter(false), sample)
-                postCodecCallback(codec, 1, 0, null)
-                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                awaitHandler(callbackHandler)
                 val submitted = CountDownLatch(1)
                 fixture.executor.executeData { submitted.countDown() }
                 assertTrue(submitted.await(5, TimeUnit.SECONDS))
+                if (!expectReclaim) {
+                    postCodecCallback(codec, 1, 0, null)
+                    assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                }
                 fixture.executor.executeControl {
                     ownerWaiting.countDown()
                     check(resumeOwner.await(5, TimeUnit.SECONDS))
                 }
                 assertTrue(ownerWaiting.await(5, TimeUnit.SECONDS))
+                if (expectReclaim) {
+                    // 入力の処理はownerを解放するまで待たせ、先に回収を到着させる。
+                    postCodecCallback(codec, 1, 0, null)
+                    awaitHandler(callbackHandler)
+                }
                 if (callbackReclaim) deliverRenderErrorCallback(fixture, codec, MediaCodec.CodecException.ERROR_RECLAIMED)
                 resumeWorker.countDown()
                 awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
                 assertEquals(if (callbackReclaim) 1 else 2, rendered)
-                assertEquals(if (reclaimSecond || callbackReclaim) 1L else 0L, native.inputQueued.count)
             } finally {
                 resumeWorker.countDown()
                 resumeOwner.countDown()
             }
             fixture.drain()
+            assertEquals(if (expectReclaim) 1L else 0L, native.inputQueued.count)
             val failure = fixture.unavailable.single()
             val expected =
-                if (reclaimSecond || callbackReclaim) {
+                if (expectReclaim) {
                     PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
                 } else {
                     PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
