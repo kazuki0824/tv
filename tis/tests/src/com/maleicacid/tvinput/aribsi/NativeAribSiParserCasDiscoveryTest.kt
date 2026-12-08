@@ -247,9 +247,11 @@ class NativeAribSiParserCasDiscoveryTest {
                 val snapshot = parser.livePlaybackSnapshot().programs
                 val event = snapshot.events.single()
                 if (undefinedRange.isEmpty()) {
-                    val text = event.descriptors.extendedTexts.single()
                     val excluded = snapshot.excludedEventDescriptorFacts.single()
-                    check(text.text == "A" && excluded.source.tableId == 0x58)
+                    check(excluded.source.tableId == 0x58)
+                    val observation = event.observedScheduleDetails.getValue(excluded.source)
+                    check(observation.extendedTexts.single().text == "A")
+                    verifyScheduleDetailPublished(event, snapshot.discoveryProfile)
                 } else {
                     check(event.timingState == EitTimingState.UNDEFINED_TIME)
                 }
@@ -275,6 +277,23 @@ class NativeAribSiParserCasDiscoveryTest {
                 )
             }
         }
+    }
+
+    private fun verifyScheduleDetailPublished(
+        event: AribEvent,
+        profile: Int,
+    ) {
+        val program =
+            EventModelMapper()
+                .toProgramRecords(listOf(event), profile)
+                .single()
+                .copy(
+                    casFactsCanonicalJson =
+                        com.maleicacid.tvinput.tis
+                            .testCasFacts(),
+                )
+        val data = ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success
+        check(JSONObject(data.json).getJSONArray("extendedTexts").getJSONObject(0).getString("text") == "A")
     }
 
     @Test fun presentEmptyAuthorityIsIndependentOfFollowingAndWholeTableCompletion() {
