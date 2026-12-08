@@ -163,11 +163,11 @@ class MaleicacidLiveSession(
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
         tunerController.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
-            onSubtitleContinuityLost(generation, trackId, input)
+            onSubtitleInputInvalidated(generation, trackId, input)
         }
         tunerController.setOnSubtitlePesCallback(
             { generation, trackId, input ->
-                onSubtitleContinuityLost(generation, trackId, input, selectedSourceOnly = true)
+                onSubtitleInputInvalidated(generation, trackId, input, managementExpired = true)
             },
             ::onSubtitlePes,
         )
@@ -189,22 +189,25 @@ class MaleicacidLiveSession(
         registerParentalControlReceiver()
     }
 
-    private fun onSubtitleContinuityLost(
+    private fun onSubtitleInputInvalidated(
         generation: Long,
         trackId: String,
         input: PlaybackPipeline.CaptionInput,
-        selectedSourceOnly: Boolean = false,
+        managementExpired: Boolean = false,
     ) {
         enqueueSessionAction {
-            if (input.isCurrent && PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                val sourceId = trackId.takeIf { selectedSourceOnly }
+            if (!input.isCurrent) return@enqueueSessionAction
+            val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
+            if (acceptsGeneration) {
+                val sourceId = trackId.takeIf { managementExpired }
                 if (trackId.startsWith("superimpose:")) {
                     superimposeController.flushForSubtitleContinuityLoss(sourceId)
                 } else {
                     captionController.flushForSubtitleContinuityLoss(sourceId)
                 }
-                latestService?.let(::updateTracks)
             }
+            // 管理の有効期限は字幕入力に属し、映像・音声の停止中も公開言語を失効させる。
+            if (managementExpired || acceptsGeneration) latestService?.let(::updateTracks)
         }
     }
 

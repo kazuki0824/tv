@@ -201,6 +201,69 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
+    @Test
+    fun managementExpiresWithDetachedSurface() {
+        val payload = "80fff0000000000a3f011a6a706ea00000008736".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val management = RealTsCaptionFactTest.CaptionPes(payload, 1_000L)
+        withSurfaceWaitSession(audioOnly = false, caption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val stream = service.streams.single { it.isCaption }
+            val sourceId = TunerSelectionPolicy.subtitleSourceId(stream)
+            val trackId = TunerSelectionPolicy.trackIdForSubtitle(stream)
+            val published = mutableListOf<List<TvTrackInfo>>()
+            val selected = mutableListOf<String?>()
+            observeCaptionTracks(session, published, selected)
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
+                    session,
+                    "playbackSignatureFor",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                )
+            set(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            set(pipeline, "playbackGeneration", 7L)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
+            val input = beginCaptionInput(controller, stream)
+            deliver(session, sourceId, management)
+            val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
+            check(published.last().any { it.id == trackId } && selected.last() == trackId)
+
+            check(session.onSetSurface(null))
+            val stopped = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+            check(stopped == PlaybackStartState.Stopped)
+            check(input.isCurrent && input.languages.isNotEmpty())
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(181))
+            fireCaptionExpiry(due, session, pipeline)
+            check(input.languages.isEmpty())
+            check(published.last().none { it.id == trackId } && selected.last() == null)
+
+            val resumed = pipeline.playbackGeneration
+            set(session, "playbackState", PlaybackStartState.Started(signature, resumed))
+            check(beginCaptionInput(controller, stream) === input)
+            deliver(session, sourceId, management, generation = resumed)
+            check(published.last().any { it.id == trackId } && selected.last() == trackId)
+
+            ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
+            val replacement = beginCaptionInput(controller, stream)
+            check(!input.isCurrent && replacement.isCurrent)
+            deliver(session, sourceId, management, generation = resumed, input = replacement)
+            val previousCount = published.size
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "onSubtitleInputInvalidated",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, resumed),
+                ReflectionHelpers.ClassParameter.from(String::class.java, sourceId),
+                ReflectionHelpers.ClassParameter.from(PlaybackPipeline.CaptionInput::class.java, input),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+            )
+            awaitSession(session)
+            check(replacement.languages.isNotEmpty() && published.size == previousCount && selected.last() == trackId)
+        }
+    }
+
     private fun observeCaptionTracks(
         session: MaleicacidLiveSession,
         published: MutableList<List<TvTrackInfo>>,
