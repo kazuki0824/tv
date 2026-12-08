@@ -326,7 +326,6 @@ data class AribScheduleDetailObservation(
     val extendedItems: List<AribExtendedItem> = emptyList(),
     val tableComplete: Boolean = false,
     val incompleteLanguages: Set<String> = emptySet(),
-    val preferred: Boolean = false,
 )
 
 data class AribEventDescriptors(

@@ -21,18 +21,9 @@ internal object EpgScheduleDetails {
                 .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
                 .groupBy({ Triple(it.serviceKey, it.source.tableId, it.source.pid) }, ::scheduleFirstDay)
                 .mapValues { (_, days) -> days.toSet() }
-        val latestBasicCycles =
-            selected
-                .filter(::isTimedBasicSchedule)
-                .groupingBy { it.serviceKey to scheduleFamily(it.source) }
-                .fold(Long.MIN_VALUE) { latest, event -> maxOf(latest, scheduleCycleStart(event)) }
         return basics.map { basic ->
             val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
             val timedBasics = sameOccurrence.filter(::isTimedBasicSchedule)
-            val preferredBasics =
-                timedBasics.filter {
-                    scheduleCycleStart(it) == latestBasicCycles[it.serviceKey to scheduleFamily(it.source)]
-                }
             val absent = absentScheduleDetails(sameOccurrence, timedBasics, completeSchedules, detailTableDays)
             val observations =
                 sameOccurrence
@@ -43,33 +34,16 @@ internal object EpgScheduleDetails {
                     }.associate { event ->
                         val source = event.source
                         val table = completeSchedules[Triple(basic.serviceKey, source.tableId, source.pid)]
-                        val preferred =
-                            preferredBasics.any {
-                                matchesBasicTable(source, it.source) && scheduleFirstDay(event) == scheduleFirstDay(it)
-                            }
-                        source to
-                            event.descriptors.scheduleDetailObservation(
-                                tableComplete = table?.version == source.version,
-                                preferred = preferred,
-                            )
+                        source to event.descriptors.scheduleDetailObservation(tableComplete = table?.version == source.version)
                     }
             basic.copy(observedScheduleDetails = absent + observations)
         }
     }
 
     @Suppress("MagicNumber")
-    private fun scheduleFamily(source: AribProgramSource): Pair<TsPid, Int> = source.pid to (source.tableId shr 4)
-
-    @Suppress("MagicNumber")
     private fun isTimedBasicSchedule(event: AribEvent): Boolean =
         event.timingState == EitTimingState.DEFINED &&
             (event.source.tableId in 0x50..0x57 || event.source.tableId in 0x60..0x67)
-
-    @Suppress("MagicNumber")
-    private fun matchesBasicTable(
-        detail: AribProgramSource,
-        basic: AribProgramSource,
-    ): Boolean = detail.pid == basic.pid && detail.tableId == basic.tableId + 8
 
     // 取得済み番組から掲載初日を照合できる完全表だけで欠落を通知する。
     @Suppress("MagicNumber", "DestructuringDeclaration")
@@ -104,15 +78,10 @@ internal object EpgScheduleDetails {
         } else {
             null
         }
-
-    @Suppress("MagicNumber")
-    private fun scheduleCycleStart(event: AribEvent): Long =
-        scheduleFirstDay(event)?.minus((event.source.tableId and 7) * 4) ?: Long.MIN_VALUE
 }
 
 internal fun AribEventDescriptors.scheduleDetailObservation(
     tableComplete: Boolean = false,
-    preferred: Boolean = false,
 ): AribScheduleDetailObservation =
     AribScheduleDetailObservation(
         complete = extendedLanguagesComplete,
@@ -120,5 +89,4 @@ internal fun AribEventDescriptors.scheduleDetailObservation(
         extendedItems = extendedItems,
         tableComplete = tableComplete,
         incompleteLanguages = incompleteExtendedLanguages,
-        preferred = preferred,
     )

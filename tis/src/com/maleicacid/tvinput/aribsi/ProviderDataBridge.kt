@@ -245,8 +245,7 @@ object ProviderDataBridge {
                         "descriptors",
                         JSONObject()
                             .put("extendedTexts", toExtendedTextsArray(observation.extendedTexts))
-                            .put("extendedItems", toExtendedItemsArray(observation.extendedItems))
-                            .put("preferred", observation.preferred),
+                            .put("extendedItems", toExtendedItemsArray(observation.extendedItems)),
                     ).put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
                     .put("tableComplete", observation.tableComplete)
             },

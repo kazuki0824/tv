@@ -200,7 +200,6 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
 struct DetailCandidateV1 {
     extended_texts: Vec<ExtendedTextV1>,
     extended_items: Vec<ExtendedItemV1>,
-    preferred: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1047,7 +1046,6 @@ fn select_detail_candidates(
             source.is_valid(),
             source.cycle().filter(|_| source.is_valid()),
             observation.table_complete,
-            observation.descriptors.preferred,
         )
     });
     let mut selected = BTreeSet::new();
@@ -1168,8 +1166,10 @@ fn updated_detail_languages(
                 .get(&source.coverage_key())
                 .and_then(|coverage| coverage.confirmed_language(key))
                 .is_some_and(|confirmed| {
-                    !confirmed.present
-                        && !source.may_update_cycle(confirmed.cycle, complete(source, key))
+                    !source.may_update_cycle(
+                        confirmed.cycle,
+                        confirmed.present || complete(source, key),
+                    )
                 });
             if blocked {
                 discard_incoming.insert(key.clone());
@@ -2589,7 +2589,7 @@ mod provider_data_tests {
             let texts = std::mem::replace(&mut request["extendedTexts"], serde_json::json!([]));
             let items = std::mem::replace(&mut request["extendedItems"], serde_json::json!([]));
             request["observedScheduleDetails"][0]["descriptors"] = serde_json::json!({
-                "extendedTexts": texts, "extendedItems": items, "preferred": false
+                "extendedTexts": texts, "extendedItems": items
             });
         }
         build_program_provider_data(&request.to_string(), existing)
@@ -2813,7 +2813,7 @@ mod provider_data_tests {
         // 記述子候補が必要であり、旧形式では確定観測を報告できない。
         let mut obsolete = empty.clone();
         obsolete["observedScheduleDetails"][0]["descriptors"] = serde_json::json!({
-            "extendedTexts": [], "extendedItems": [], "preferred": false
+            "extendedTexts": [], "extendedItems": []
         });
         obsolete["observedScheduleDetails"][0]["languages"] = serde_json::json!([]);
         obsolete["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
@@ -2901,6 +2901,57 @@ mod provider_data_tests {
                         new["extendedItems"]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_complete_schedule_cannot_roll_back_details_saved_from_another_family() {
+        let request = |table, section, text: &str| {
+            let mut record = minimal_program_request_value();
+            record["shortEvents"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+            ]);
+            record["extendedTexts"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":"jpn","text":text}
+            ]);
+            record["extendedItems"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":text}
+            ]);
+            record["observedScheduleDetails"] = serde_json::json!([
+                {"pid":18,"tableId":table,"sectionNumber":section,
+                 "tableComplete":true,"complete":true}
+            ]);
+            record
+        };
+        for (family, other) in [(0x50, 0x60), (0x60, 0x50)] {
+            let stale = request(family + 9, 0, "制作人甲");
+            let correction = request(family + 8, 0xc0, "制作人乙");
+            let other_correction = request(other + 8, 0xc0, "制作人乙");
+            let mut broken = request(family + 8, 0x80, "不正な詳細");
+            broken["observedScheduleDetails"][0]["incompleteLanguages"] =
+                serde_json::json!(["jpn"]);
+            let latest = request(family + 8, 0x80, "制作人丙");
+            let mut previous = None::<ProviderDataResult>;
+            for (incoming, expected, source) in [
+                (&stale, &stale, family + 9),
+                (&correction, &correction, family + 8),
+                (&other_correction, &correction, other + 8),
+                (&broken, &correction, other + 8),
+                (&stale, &correction, other + 8),
+                (&latest, &latest, family + 8),
+            ] {
+                let existing = previous.as_ref().map(|result| result.json.as_bytes());
+                let result = build_schedule_fixture(incoming, existing);
+                assert!(result.success, "{result:?}");
+                let blob: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+                let description = result.description_merge.as_ref().unwrap();
+                assert_eq!(blob["scheduleDetailSources"]["jpn"]["tableId"], source);
+                for column in ["extendedTexts", "extendedItems"] {
+                    assert_eq!(blob[column], expected[column]);
+                    assert_eq!(description[column], expected[column]);
+                }
+                previous = Some(result);
             }
         }
     }
