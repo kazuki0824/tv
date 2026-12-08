@@ -1729,7 +1729,9 @@ fn prepare_frontend_worker_stop_object_ticket(
     let (frontend_id, _) =
         resolve_frontend_object_for_method(runtime, object_id, object_generation)?;
     let frontend_snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
-    let demux_rollback_tokens = runtime.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
+    let demux_rollback_tokens = runtime
+        .frontend_txn()
+        .prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let bound_demux_generations = bound_demux_generation_snapshot(&demux_rollback_tokens);
     let stop_ticket =
         runtime
@@ -4436,12 +4438,10 @@ pub(crate) fn start_frontend_backend_tune_worker(
         return Ok(());
     }
 
-    let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
-    let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
-    let generation = guard
+    let (generation, frontend_snapshot, demux_rollback_tokens) = guard
         .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id, kind)?;
+        .prepare_replacement_with_bound_demuxes(frontend_id, kind)?;
+    let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     if let Err(error) = guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)
@@ -4568,7 +4568,13 @@ pub(crate) fn start_frontend_backend_tune_worker(
                 Err(error) => {
                     guard.mark_service_critical();
                     drop(tickets);
-                    return Err(error);
+                    return maleicacid_tuner_hal2_common::fail_after_cleanup(
+                        "frontend replacement reservation and snapshot release failed",
+                        error,
+                        guard
+                            .frontend_txn()
+                            .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
+                    );
                 }
             };
             Err((tickets, reservation))
@@ -5235,7 +5241,9 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
     let candidates = guard.scan_candidates_for_frontend_entry(&entry, &request, scan_mode)?;
     let scan_request = (scan_mode, request);
-    let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    let (generation, frontend_snapshot, demux_rollback_tokens) = guard
+        .frontend_txn()
+        .prepare_replacement_with_bound_demuxes(frontend_id, FrontendWorkerKind::Scan)?;
     let is_locked_continuation = frontend_snapshot
         .scan_session
         .as_ref()
@@ -5243,11 +5251,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             session.phase() == FrontendScanPhase::LockedReported
                 && session.scan_request() == &scan_request
         });
-    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
-    let generation = guard
-        .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id, FrontendWorkerKind::Scan)?;
     if !is_locked_continuation
         && frontend_snapshot
             .scan_session
@@ -5363,7 +5367,13 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
                     Err(error) => {
                         guard.mark_service_critical();
                         drop(tickets);
-                        return Err(error);
+                        return maleicacid_tuner_hal2_common::fail_after_cleanup(
+                            "frontend replacement reservation and snapshot release failed",
+                            error,
+                            guard
+                                .frontend_txn()
+                                .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
+                        );
                     }
                 };
             Err((tickets, reservation))

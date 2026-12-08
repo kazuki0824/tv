@@ -1367,6 +1367,11 @@ impl DemuxRuntime {
         }
     }
 
+    #[cfg(feature = "rollback-test-support")]
+    pub fn pending_rollback_snapshot_count_for_test(&self) -> usize {
+        self.rollback_snapshots.len()
+    }
+
     pub fn rollback_token_from_typed_request(
         &mut self,
         request: DemuxRuntimeRollbackTokenPrepareRequest,
