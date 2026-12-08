@@ -242,7 +242,7 @@ object ProviderDataBridge {
                     .put("sectionNumber", source.sectionNumber)
                     .put("languages", JSONArray(observation.languages))
                     .put("complete", observation.complete)
-                    .put("requiresSameSectionDay", observation.requiresSameSectionDay)
+                    .put("presentLanguages", JSONArray(observation.presentLanguages))
                     .put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
             },
         )
@@ -423,17 +423,8 @@ object ProviderDataBridge {
                     },
                 supplements = parseDescriptionSupplements(obj.getJSONObject("supplements")),
             )
-        val previous =
-            obj.optJSONObject("previous")?.let {
-                ProgramDescription.Previous(
-                    language =
-                        it.opt("shortLanguage") as? String
-                            ?: it.opt("extendedTextLanguage") as? String
-                            ?: it.opt("extendedItemLanguage") as? String,
-                    supplements = parseDescriptionSupplements(it.getJSONObject("supplements")),
-                )
-            }
-        return ProgramDescription.Merge(current, previous)
+        val previousSupplements = obj.optJSONObject("previousSupplements")?.let(::parseDescriptionSupplements)
+        return ProgramDescription.Merge(current, previousSupplements)
     }
 
     private fun parseDescriptionSupplements(obj: JSONObject): ProgramDescription.Supplements {
@@ -482,7 +473,6 @@ object ProviderDataBridge {
                         .put("languageCode", item.languageCode)
                         .put("description", item.itemDescription)
                         .put("text", item.itemText)
-                        .put("descriptorPosition", item.descriptorPosition)
                         .put("parseStatus", "OK"),
                 )
             }

@@ -494,7 +494,6 @@ fn extended_items(desc: &EventDescriptors) -> Vec<ExtendedItemDto> {
             language_code: value.language_code.clone(),
             description: value.item_description.clone(),
             text: value.item_text.clone(),
-            descriptor_position: i32::from(value.descriptor_position),
         })
         .collect()
 }
@@ -794,6 +793,14 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
             short_events: short_events(&value.descriptors),
             extended_texts: extended_texts(&value.descriptors),
             extended_items: extended_items(&value.descriptors),
+            incomplete_extended_languages: value
+                .descriptors
+                .incomplete_extended_languages
+                .iter()
+                .cloned()
+                .collect(),
+            extended_languages_complete: !value.descriptors.unknown_extended_language
+                && value.descriptors.truncated_loop.is_none(),
             component_text: Some(
                 value
                     .descriptors

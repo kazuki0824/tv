@@ -82,6 +82,8 @@ struct ScheduleDetailSourceV1 {
     version: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     section_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    absent: bool,
 }
 
 impl ScheduleDetailSourceV1 {
@@ -94,9 +96,24 @@ impl ScheduleDetailSourceV1 {
                 .map_or(true, |section| (0..=255).contains(&section))
     }
 
-    fn replaces(self, previous: Self) -> bool {
-        // 確定した同一放送回は日送りや版の周回後も、同じPIDの自TS／他TS系列に属する。
+    fn same_family(self, previous: Self) -> bool {
         self.pid == previous.pid && self.table_id >> 4 == previous.table_id >> 4
+    }
+    fn may_update(self, previous: Self) -> bool {
+        // 同一放送回なので、開始日を足さずに掲載周期の順序を比較できる。
+        let cycle = |source: Self| {
+            source
+                .section_number
+                .map(|section| -(source.table_id & 7) * 4 - section / 64)
+        };
+        match cycle(self).zip(cycle(previous)) {
+            Some((current, stored)) if current != stored => current > stored,
+            Some(_) if self.table_id == previous.table_id => {
+                let elapsed = (self.version - previous.version).rem_euclid(32);
+                (1..=15).contains(&elapsed) || (elapsed == 0 && !previous.absent)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -107,6 +124,7 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
             table_id: source.table_id,
             version: source.version,
             section_number: Some(source.section_number),
+            absent: false,
         }
     }
 }
@@ -122,7 +140,7 @@ struct ScheduleDetailObservationV1 {
     languages: BTreeSet<String>,
     complete: bool,
     #[serde(default)]
-    requires_same_section_day: bool,
+    present_languages: Option<BTreeSet<String>>,
     #[serde(default)]
     incomplete_languages: BTreeSet<String>,
 }
@@ -134,20 +152,20 @@ impl ScheduleDetailObservationV1 {
             table_id: self.table_id,
             version: self.version,
             section_number: self.section_number,
+            absent: false,
         }
     }
 
     fn replaces(&self, previous: ScheduleDetailSourceV1, language: &str) -> bool {
-        let source = self.source();
         self.complete
             && !self.incomplete_languages.contains(language)
-            && source.replaces(previous)
-            && (!self.requires_same_section_day
-                || (source.table_id == previous.table_id
-                    && source
-                        .section_number
-                        .zip(previous.section_number)
-                        .is_some_and(|(current, stored)| current / 64 == stored / 64)))
+            && !self
+                .present_languages
+                .as_ref()
+                .unwrap_or(&self.languages)
+                .contains(language)
+            && self.source().same_family(previous)
+            && self.source().may_update(previous)
     }
 }
 
@@ -330,21 +348,6 @@ struct ExtendedItemV1 {
     description: String,
     text: String,
     pub(crate) parse_status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    descriptor_position: Option<u16>,
-}
-
-impl ExtendedItemV1 {
-    fn same_content(&self, other: &Self) -> bool {
-        self.language_code == other.language_code
-            && self.description == other.description
-            && self.text == other.text
-    }
-
-    fn position(&self) -> Option<u16> {
-        // 旧BLOBでは上位バイトの下位4ビットに最終番号を格納していた。
-        self.descriptor_position.map(|position| position & 0xf0ff)
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -784,7 +787,8 @@ pub fn build_program_provider_data(
             PROVIDER_SCHEMA_VERSION,
         );
     };
-    let mut description_merge = None;
+    let mut previous_supplements = None;
+    let mut describe = !schedule_sources.is_empty();
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
             valid_program_provider_data(previous) && previous.program_key == data.program_key
@@ -806,35 +810,10 @@ pub fn build_program_provider_data(
             );
         }
         let updated_languages = updated_detail_languages(&mut data, &previous, &schedule_sources);
-        merge_partial_schedule_details(&mut data, &previous, &schedule_sources);
-        let previous_language = previous
-            .short_events
-            .first()
-            .map(|text| text.language_code.as_str())
-            .or_else(|| {
-                previous
-                    .extended_texts
-                    .first()
-                    .map(|text| text.language_code.as_str())
-            })
-            .or_else(|| {
-                previous
-                    .extended_items
-                    .first()
-                    .map(|item| item.language_code.as_str())
-            });
-        let previous_description = if updated_languages.is_empty()
-            || previous_language.is_some_and(|language| !updated_languages.contains(language))
-        {
-            Some(serde_json::json!({
-                "shortLanguage": previous.short_events.first().map(|text| &text.language_code),
-                "extendedTextLanguage": previous.extended_texts.first().map(|text| &text.language_code),
-                "extendedItemLanguage": previous.extended_items.first().map(|item| &item.language_code),
-                "supplements": description_supplement_facts(&previous),
-            }))
-        } else {
-            None
-        };
+        describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
+        let retained_display = description_language(&previous)
+            .filter(|language| !updated_languages.contains(*language))
+            .map(|language| (language.to_owned(), description_supplement_facts(&previous)));
         let retain_short_events = retain_missing_short_events
             && data.short_events.is_empty()
             && !previous.short_events.is_empty();
@@ -867,20 +846,23 @@ pub fn build_program_provider_data(
         data.diagnostics.provider_data_detail_drops = has_retained_drops.then_some(detail_drops);
         // 更新前の非切詰めサイズは、統合後の内容には対応しない。
         data.diagnostics.provider_data_original_bytes = None;
-        if previous_description.is_some()
-            || !data.extended_texts.is_empty()
-            || !data.extended_items.is_empty()
-            || !updated_languages.is_empty()
-        {
-            description_merge = Some(serde_json::json!({
+        previous_supplements = retained_display
+            .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
+            .map(|(_, supplements)| supplements);
+    }
+    let description_merge = (previous_supplements.is_some()
+        || !data.extended_texts.is_empty()
+        || !data.extended_items.is_empty()
+        || describe)
+        .then(|| {
+            serde_json::json!({
                 "shortLanguage": data.short_events.first().map(|text| &text.language_code),
                 "extendedTexts": data.extended_texts,
                 "extendedItems": data.extended_items,
                 "supplements": description_supplement_facts(&data),
-                "previous": previous_description,
-            }));
-        }
-    }
+                "previousSupplements": previous_supplements,
+            })
+        });
     if data.extended_texts.is_empty()
         && data.extended_items.is_empty()
         && data
@@ -895,6 +877,22 @@ pub fn build_program_provider_data(
         result.description_merge = description_merge;
     }
     result
+}
+
+fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
+    data.short_events
+        .first()
+        .map(|text| text.language_code.as_str())
+        .or_else(|| {
+            data.extended_texts
+                .first()
+                .map(|text| text.language_code.as_str())
+        })
+        .or_else(|| {
+            data.extended_items
+                .first()
+                .map(|item| item.language_code.as_str())
+        })
 }
 
 fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
@@ -923,104 +921,34 @@ fn schedule_detail_observations(
         details.extend(languages.into_iter().map(|language| (language, row_source)));
         return Some(observed);
     }
+    let mut incomplete_selected = BTreeSet::new();
     for observation in &observed {
         let source = observation.source();
         if !source.is_valid()
             || !observation.languages.is_subset(&languages)
-            || (observation.requires_same_section_day
-                && (!observation.complete
-                    || !observation.languages.is_empty()
-                    || !observation.incomplete_languages.is_empty()))
+            || !observation.languages.is_subset(
+                observation
+                    .present_languages
+                    .as_ref()
+                    .unwrap_or(&observation.languages),
+            )
         {
             return None;
         }
         for language in &observation.languages {
-            if details.insert(language.clone(), source).is_some() {
+            if !observation.complete || observation.incomplete_languages.contains(language) {
+                incomplete_selected.insert(language.clone());
+            } else if details.insert(language.clone(), source).is_some() {
                 return None;
             }
         }
     }
+    incomplete_selected.retain(|language| !details.contains_key(language));
+    data.extended_texts
+        .retain(|text| !incomplete_selected.contains(&text.language_code));
+    data.extended_items
+        .retain(|item| !incomplete_selected.contains(&item.language_code));
     Some(observed)
-}
-
-fn merge_partial_schedule_details(
-    incoming: &mut ProgramProviderDataV1,
-    stored: &ProgramProviderDataV1,
-    observed: &[ScheduleDetailObservationV1],
-) {
-    // 不完全な言語は受理できた本文と項目だけを更新し、見えなかった既存項目を残す。
-    let partial = observed
-        .iter()
-        .flat_map(|observation| {
-            observation.languages.iter().filter(|language| {
-                !observation.complete || observation.incomplete_languages.contains(*language)
-            })
-        })
-        .collect::<BTreeSet<_>>();
-    let texts = stored.extended_texts.iter().filter(|previous| {
-        partial.contains(&previous.language_code)
-            && !incoming
-                .extended_texts
-                .iter()
-                .any(|text| text.language_code == previous.language_code)
-    });
-    let items = stored.extended_items.iter().filter(|previous| {
-        if !partial.contains(&previous.language_code) {
-            return false;
-        }
-        let same_heading = |item: &&ExtendedItemV1| {
-            item.language_code == previous.language_code && item.description == previous.description
-        };
-        let same_schedule_family = incoming
-            .schedule_detail_sources
-            .as_ref()
-            .and_then(|sources| sources.get(&previous.language_code))
-            .zip(
-                stored
-                    .schedule_detail_sources
-                    .as_ref()
-                    .and_then(|sources| sources.get(&previous.language_code)),
-            )
-            .is_some_and(|(current, previous)| current.replaces(*previous));
-        let replaced_at_same_position = same_schedule_family
-            && previous.position().is_some_and(|position| {
-                incoming.extended_items.iter().any(|item| {
-                    item.language_code == previous.language_code
-                        && item.position() == Some(position)
-                })
-            });
-        let heading_is_unique = !previous.description.is_empty()
-            && stored
-                .extended_items
-                .iter()
-                .filter(same_heading)
-                .take(2)
-                .count()
-                == 1
-            && incoming
-                .extended_items
-                .iter()
-                .filter(same_heading)
-                .take(2)
-                .count()
-                == 1;
-        !replaced_at_same_position
-            && !heading_is_unique
-            && !incoming
-                .extended_items
-                .iter()
-                .filter(same_heading)
-                .any(|item| {
-                    item.text == previous.text
-                        && (item.position().is_none()
-                            || previous.position().is_none()
-                            || item.position() == previous.position())
-                })
-    });
-    let texts = texts.cloned().collect::<Vec<_>>();
-    let items = items.cloned().collect::<Vec<_>>();
-    incoming.extended_texts.extend(texts);
-    incoming.extended_items.extend(items);
 }
 
 fn updated_detail_languages(
@@ -1034,13 +962,33 @@ fn updated_detail_languages(
         .schedule_detail_sources
         .get_or_insert_with(BTreeMap::new);
     for (language, source) in stored.schedule_detail_sources.iter().flatten() {
-        if details.contains_key(language)
-            || observed
-                .iter()
-                .any(|current| current.replaces(*source, language))
+        let accepted = details
+            .get(language)
+            .is_some_and(|current| !current.same_family(*source) || current.may_update(*source));
+        if accepted {
+            continue;
+        }
+        if let Some(absence) = observed
+            .iter()
+            .find(|current| current.replaces(*source, language))
         {
-            // 同じ送出元を再取得できたときは、言語の消失も反映する。
-            updated.insert(language.clone());
+            // 受信が分かれても、確認した消失を古い表や基本表の再送で取り消さない。
+            details.insert(
+                language.clone(),
+                ScheduleDetailSourceV1 {
+                    absent: true,
+                    ..absence.source()
+                },
+            );
+            if !source.absent {
+                updated.insert(language.clone());
+            }
+            incoming
+                .extended_texts
+                .retain(|text| &text.language_code != language);
+            incoming
+                .extended_items
+                .retain(|item| &item.language_code != language);
         } else {
             details.insert(language.clone(), *source);
             preserved.insert(language.clone());
@@ -1065,12 +1013,7 @@ fn updated_detail_languages(
                             .extended_items
                             .iter()
                             .filter(|item| &item.language_code == *language)
-                            .all(|item| {
-                                stored
-                                    .extended_items
-                                    .iter()
-                                    .any(|previous| item.same_content(previous))
-                            })
+                            .all(|item| stored.extended_items.contains(item))
                 })
                 .cloned(),
         );
@@ -2296,7 +2239,7 @@ mod provider_data_tests {
         );
         let facts = merged.description_merge.unwrap();
         assert_eq!(facts["shortLanguage"], "eng");
-        assert_eq!(facts["previous"]["shortLanguage"], "jpn");
+        assert!(facts["previousSupplements"].is_null());
         assert_eq!(facts["extendedItems"], serde_json::json!([]));
     }
 
@@ -2383,7 +2326,7 @@ mod provider_data_tests {
         assert_eq!(facts["shortLanguage"], "jpn");
         assert_eq!(facts["extendedTexts"], stored["extendedTexts"]);
         assert_eq!(facts["extendedItems"], stored["extendedItems"]);
-        assert_eq!(facts["previous"]["shortLanguage"], "jpn");
+        assert!(facts["previousSupplements"].is_object());
 
         // 基本表の更新にも別言語の拡張記述子がある場合、未更新言語を残す。
         update["updateOnlyExtended"] = serde_json::json!(false);
@@ -2396,10 +2339,7 @@ mod provider_data_tests {
         assert_eq!(stored["extendedTexts"][0]["text"], "English details");
         assert_eq!(stored["extendedTexts"][1]["text"], "日本語の詳細");
         assert_eq!(stored["extendedItems"][0]["languageCode"], "jpn");
-        assert_eq!(
-            basic.description_merge.unwrap()["previous"]["shortLanguage"],
-            "jpn"
-        );
+        assert!(basic.description_merge.unwrap()["previousSupplements"].is_object());
     }
 
     #[test]
@@ -2495,7 +2435,7 @@ mod provider_data_tests {
         let stored: serde_json::Value = serde_json::from_str(&removed.json).unwrap();
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
         assert_eq!(
-            removed.description_merge.unwrap()["previous"],
+            removed.description_merge.unwrap()["previousSupplements"],
             serde_json::Value::Null
         );
 
@@ -2507,7 +2447,7 @@ mod provider_data_tests {
         let rolled = build_program_provider_data(&rolled.to_string(), Some(replay.json.as_bytes()));
         assert!(rolled.success, "{rolled:?}");
         let stored: serde_json::Value = serde_json::from_str(&rolled.json).unwrap();
-        assert_eq!(stored["extendedItems"], pf["extendedItems"]);
+        assert_eq!(stored["extendedItems"], serde_json::json!([]));
 
         // 新形式のp/f単独行は同値版でも、解析器が受理した新しい詳細へ更新する。
         combined
@@ -2538,7 +2478,7 @@ mod provider_data_tests {
         let previous = build_program_provider_data(&request.to_string(), None);
         assert!(previous.success, "{previous:?}");
 
-        let mut updated_production = production;
+        let mut updated_production = production.clone();
         updated_production["text"] = serde_json::json!("制作人乙");
         request["extendedItems"] = serde_json::json!([updated_production.clone()]);
         request["observedScheduleDetails"][0]["version"] = serde_json::json!(2);
@@ -2549,7 +2489,7 @@ mod provider_data_tests {
         let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
         assert_eq!(
             stored["extendedItems"],
-            serde_json::json!([updated_production, director])
+            serde_json::json!([production, director])
         );
 
         request["observedScheduleDetails"][0]["complete"] = serde_json::json!(true);
@@ -2602,81 +2542,7 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn partial_details_replace_repeated_heading_at_the_same_descriptor_position() {
-        let mut request = minimal_program_request_value();
-        let item = |position, text| {
-            serde_json::json!({
-                "parseStatus":"OK","languageCode":"jpn","description":"制作",
-                "text":text,"descriptorPosition":position
-            })
-        };
-        let retained = item(0x1100, "制作人丙");
-        request["extendedItems"] = serde_json::json!([item(0x0100, "制作人甲"), retained]);
-        request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,"languages":["jpn"]}
-        ]);
-        let mut previous = build_program_provider_data(&request.to_string(), None);
-        assert!(previous.success, "{previous:?}");
-
-        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["jpn"]);
-        for (version, text) in [(2, "制作人乙"), (3, "制作人丁")] {
-            let updated = item(0x0100, text);
-            request["extendedItems"] = serde_json::json!([updated]);
-            request["observedScheduleDetails"][0]["version"] = serde_json::json!(version);
-            previous =
-                build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
-            assert!(previous.success, "{previous:?}");
-            let stored: serde_json::Value = serde_json::from_str(&previous.json).unwrap();
-            assert_eq!(
-                stored["extendedItems"],
-                serde_json::json!([updated, retained])
-            );
-        }
-    }
-
-    #[test]
-    fn partial_details_replace_updated_positions_after_renaming_or_appending() {
-        let mut request = minimal_program_request_value();
-        let item = |position, heading, text| {
-            serde_json::json!({
-                "parseStatus":"OK", "languageCode":"jpn", "description":heading,
-                "text":text, "descriptorPosition":position
-            })
-        };
-        let first = item(0x0100, "制作", "制作人甲");
-        let second = item(0x1100, "制作", "制作人丙");
-        request["extendedItems"] = serde_json::json!([first, second]);
-        request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,"languages":["jpn"]}
-        ]);
-        let initial = build_program_provider_data(&request.to_string(), None);
-        assert!(initial.success, "{initial:?}");
-
-        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["jpn"]);
-        request["observedScheduleDetails"][0]["version"] = serde_json::json!(2);
-        let renamed = item(0x0000, "撮影", "撮影者乙");
-        request["extendedItems"] = serde_json::json!([renamed]);
-        let updated =
-            build_program_provider_data(&request.to_string(), Some(initial.json.as_bytes()));
-        assert!(updated.success, "{updated:?}");
-        let stored: serde_json::Value = serde_json::from_str(&updated.json).unwrap();
-        assert_eq!(
-            stored["extendedItems"],
-            serde_json::json!([renamed, second])
-        );
-
-        let first = item(0x0000, "制作", "制作人乙");
-        let second = item(0x1000, "制作", "制作人丁");
-        request["extendedItems"] = serde_json::json!([first, second]);
-        let appended =
-            build_program_provider_data(&request.to_string(), Some(initial.json.as_bytes()));
-        assert!(appended.success, "{appended:?}");
-        let stored: serde_json::Value = serde_json::from_str(&appended.json).unwrap();
-        assert_eq!(stored["extendedItems"], request["extendedItems"]);
-    }
-
-    #[test]
-    fn legacy_program_keeps_details_when_a_replayed_item_adds_only_position() {
+    fn released_v1_keeps_details_on_basic_replay() {
         let mut request = minimal_program_request_value();
         let production = serde_json::json!({
             "parseStatus":"OK","languageCode":"jpn","description":"制作","text":"制作人甲"
@@ -2694,7 +2560,6 @@ mod provider_data_tests {
             .remove("scheduleDetailSources");
 
         request["extendedItems"] = serde_json::json!([production]);
-        request["extendedItems"][0]["descriptorPosition"] = serde_json::json!(0);
         let replay =
             build_program_provider_data(&request.to_string(), Some(legacy.to_string().as_bytes()));
         assert!(replay.success, "{replay:?}");
@@ -2703,7 +2568,7 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn undated_empty_schedule_does_not_replace_a_different_section_day() {
+    fn unconfirmed_absence_preserves_details_but_confirmed_absence_removes_them() {
         let mut request = minimal_program_request_value();
         request["extendedItems"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"jpn","description":"監督","text":"監督者乙"}
@@ -2717,7 +2582,7 @@ mod provider_data_tests {
         let mut empty = request.clone();
         empty["extendedItems"] = serde_json::json!([]);
         empty["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"version":2,"sectionNumber":0,"complete":true,"languages":[],"requiresSameSectionDay":true}
+            {"pid":18,"tableId":0x58,"version":2,"sectionNumber":64,"complete":false,"languages":[]}
         ]);
         let other_day =
             build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
@@ -2725,11 +2590,25 @@ mod provider_data_tests {
         let stored: serde_json::Value = serde_json::from_str(&other_day.json).unwrap();
         assert_eq!(stored["extendedItems"], request["extendedItems"]);
 
-        empty["observedScheduleDetails"][0]["sectionNumber"] = serde_json::json!(65);
+        empty["observedScheduleDetails"][0]["complete"] = serde_json::json!(true);
+        // 観測上は存在し、表示優先順位だけで落ちた言語を削除しない。
+        empty["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!(["jpn"]);
+        let not_selected =
+            build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
+        assert!(not_selected.success, "{not_selected:?}");
+        let stored: serde_json::Value = serde_json::from_str(&not_selected.json).unwrap();
+        assert_eq!(stored["extendedItems"], request["extendedItems"]);
+
+        empty["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
         let same_day =
             build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
         assert!(same_day.success, "{same_day:?}");
         let stored: serde_json::Value = serde_json::from_str(&same_day.json).unwrap();
+        assert_eq!(stored["extendedItems"], empty["extendedItems"]);
+        let replay =
+            build_program_provider_data(&request.to_string(), Some(same_day.json.as_bytes()));
+        assert!(replay.success, "{replay:?}");
+        let stored: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
         assert_eq!(stored["extendedItems"], empty["extendedItems"]);
     }
 
@@ -2887,7 +2766,7 @@ mod provider_data_tests {
         assert!(merged.success);
         let facts = merged.description_merge.unwrap();
         assert_eq!(facts["extendedTexts"], output["extendedTexts"]);
-        assert_eq!(facts["previous"]["extendedTextLanguage"], "jpn");
+        assert!(facts["previousSupplements"].is_object());
         assert_eq!(
             finalize_program(serde_json::from_str(&first.json).unwrap()).json,
             first.json
@@ -3152,7 +3031,6 @@ mod provider_data_tests {
             description: String::new(),
             text: "本文".to_string(),
             parse_status: "OK".to_string(),
-            descriptor_position: None,
         };
         assert!(valid_extended_item(&item));
     }
@@ -3316,7 +3194,6 @@ mod provider_data_tests {
                 description: String::new(),
                 text: format!("{}{}", i, "x".repeat(512)),
                 parse_status: "OK".to_string(),
-                descriptor_position: None,
             })
             .collect();
         let result = finalize_program(data);

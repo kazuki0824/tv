@@ -55,47 +55,23 @@ data class ProgramDescription(
                 ?.let { prefix + it }
     }
 
-    data class Previous(
-        val language: String?,
-        val supplements: Supplements,
-    ) {
-        fun retainedDetails(description: String): String? = stripSuffix(description, supplements.lines())
-
-        private fun stripSuffix(
-            description: String,
-            supplements: List<String>,
-        ): String? {
-            val suffix = supplements.joinToString("\n")
-            return when {
-                suffix.isEmpty() -> description
-                description == suffix -> ""
-                description.endsWith("\n$suffix") -> description.removeSuffix("\n$suffix")
-                else -> null
-            }
-        }
-    }
-
     data class Merge(
         val current: ProgramDescription,
-        val previous: Previous?,
+        val previousSupplements: Supplements?,
     ) {
         fun render(
             existing: String?,
             detailOnly: Boolean = false,
-        ): String? {
-            val retained =
-                if (existing != null && previous?.language != null && previous.language == current.language) {
-                    // 別言語の詳細更新では補足も変わらず、標準列にだけ残る切詰め前の本文全体を使える。
-                    if (detailOnly) return existing
-                    previous.retainedDetails(existing)
-                } else {
-                    null
-                }
-            val hasCurrentDetails = current.extendedTexts.isNotEmpty() || current.extendedItems.isNotEmpty()
+        ): String {
+            if (existing == null || previousSupplements == null) return current.render()
+            // Rustで表示言語の保持が確定済み。BLOBで切り詰められた本文は標準列の書式のまま使う。
+            val suffix = previousSupplements.lines().joinToString("\n")
             return when {
-                retained != null -> current.renderDetails(retained)
-                previous == null || hasCurrentDetails -> current.render()
-                else -> null
+                detailOnly -> existing
+                suffix.isEmpty() -> current.renderDetails(existing)
+                existing == suffix -> current.renderDetails("")
+                existing.endsWith("\n$suffix") -> current.renderDetails(existing.removeSuffix("\n$suffix"))
+                else -> existing
             }
         }
     }

@@ -50,12 +50,7 @@ internal object EpgScheduleDetails {
                                 }
                             }.thenBy { matchesBasicSchedule(it, preferredBasics) },
                     ).asReversed()
-            val merged =
-                if (candidates.isEmpty() || candidates.singleOrNull() === basic) {
-                    basic
-                } else {
-                    mergeExtendedLanguages(basic, candidates)
-                }
+            val merged = mergeExtendedLanguages(basic, candidates)
             if (absent.isEmpty()) {
                 merged
             } else {
@@ -106,7 +101,7 @@ internal object EpgScheduleDetails {
             matchesBasicTable(event.source, it.source) && scheduleFirstDay(it) == scheduleFirstDay(event)
         }
 
-    // 表の掲載初日が一致したとき、または空表が保存済み詳細と同じ掲載日欄を表すときに欠落を通知する。
+    // 取得済み番組から掲載初日を照合できる完全表だけで欠落を通知する。
     @Suppress("MagicNumber", "DestructuringDeclaration")
     private fun absentScheduleDetails(
         sameOccurrence: List<AribEvent>,
@@ -124,9 +119,9 @@ internal object EpgScheduleDetails {
                 val detail = completeSchedules[key] ?: return@mapNotNull null
                 val firstDay = scheduleFirstDay(event) ?: return@mapNotNull null
                 val days = detailTableDays[key]
-                if (days != null && days != setOf(firstDay)) return@mapNotNull null
+                if (days != setOf(firstDay)) return@mapNotNull null
                 source.copy(tableId = detail.tableId, version = detail.version) to
-                    AribScheduleDetailObservation(emptySet(), complete = true, requiresSameSectionDay = days == null)
+                    AribScheduleDetailObservation(emptySet(), complete = true)
             }.toMap()
     }
 
@@ -153,30 +148,24 @@ internal object EpgScheduleDetails {
         val texts = mutableListOf<AribExtendedEventText>()
         val items = mutableListOf<AribExtendedItem>()
         val seenLanguages = mutableSetOf<String>()
-        val incompleteScheduleLanguages = mutableSetOf<String>()
         val observedScheduleDetails = linkedMapOf<AribProgramSource, AribScheduleDetailObservation>()
         for (candidate in candidates) {
             val (_, candidateTexts, candidateItems) = candidate.descriptors
             // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
             val schedule = EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)
-            val excluded = if (schedule) seenLanguages + incompleteScheduleLanguages else seenLanguages
-            val selectedTexts = candidateTexts.filterNot { it.languageCode in excluded }
-            val selectedItems = candidateItems.filterNot { it.languageCode in excluded }
+            val descriptors = candidate.descriptors
+            val excluded = seenLanguages + descriptors.incompleteExtendedLanguages
+            val selectedTexts =
+                candidateTexts.filter { descriptors.extendedLanguagesComplete && it.languageCode !in excluded }
+            val selectedItems =
+                candidateItems.filter { descriptors.extendedLanguagesComplete && it.languageCode !in excluded }
             texts += selectedTexts
             items += selectedItems
             val languages = selectedTexts.map { it.languageCode }.toMutableSet()
             selectedItems.mapTo(languages) { it.languageCode }
             seenLanguages += languages
             if (schedule) {
-                val observation = candidate.descriptors.scheduleDetailObservation(languages)
-                val unselectedLanguages =
-                    excluded.filterTo(mutableSetOf()) { language ->
-                        candidateTexts.any { it.languageCode == language } ||
-                            candidateItems.any { it.languageCode == language }
-                    }
-                observedScheduleDetails[candidate.source] =
-                    observation.copy(incompleteLanguages = observation.incompleteLanguages + unselectedLanguages)
-                incompleteScheduleLanguages += observation.incompleteLanguages
+                observedScheduleDetails[candidate.source] = descriptors.scheduleDetailObservation(languages)
             }
         }
         return basic.copy(
@@ -186,24 +175,10 @@ internal object EpgScheduleDetails {
     }
 }
 
-@Suppress("MagicNumber")
-internal fun AribEventDescriptors.scheduleDetailObservation(languages: Set<String>): AribScheduleDetailObservation {
-    val unparsedLanguages =
-        diagnostics.descriptorDiagnostics
-            .filter { it.descriptor.tag == 0x4e || it.descriptor.tag == 0xff }
-            .map { it.descriptor.takeIf { descriptor -> descriptor.tag == 0x4e }?.extendedEventLanguage() }
-            .toSet()
-    return AribScheduleDetailObservation(
+internal fun AribEventDescriptors.scheduleDetailObservation(languages: Set<String>): AribScheduleDetailObservation =
+    AribScheduleDetailObservation(
         languages,
-        diagnostics.truncatedDescriptorLoop == null && null !in unparsedLanguages,
-        incompleteLanguages = unparsedLanguages.filterNotNull().toSet(),
+        complete = extendedLanguagesComplete,
+        presentLanguages = (extendedTexts.map { it.languageCode } + extendedItems.map { it.languageCode }).toSet(),
+        incompleteLanguages = incompleteExtendedLanguages,
     )
-}
-
-// STD-B10: tag・length・descriptor_number欄に続くISO 639の3バイトを診断の生prefixから取得する。
-@Suppress("MagicNumber", "ReturnCount")
-private fun DescriptorDiagnosticDescriptor.extendedEventLanguage(): String? {
-    val prefix = rawPrefixHex.takeIf { it.length >= 12 } ?: return null
-    val language = prefix.substring(6, 12).chunked(2).map { it.toIntOrNull(16)?.toChar() ?: return null }
-    return language.takeIf { it.all { letter -> letter in 'a'..'z' || letter in 'A'..'Z' } }?.joinToString("")
-}

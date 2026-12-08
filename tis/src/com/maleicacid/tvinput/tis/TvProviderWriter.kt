@@ -567,19 +567,17 @@ class TvProviderWriter private constructor(
                         if (!blocked && program.source.tableId != EIT_PF_ACTUAL) supplementalKeys += key
                         val writeValues = if (oldData != null && detailOnly) ContentValues() else ContentValues(values)
                         writeValues.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
-                        if (oldData != null) {
-                            encoded.descriptionMerge
-                                ?.render(
-                                    oldValues.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
-                                    detailOnly,
-                                )?.let {
-                                    if (it.isBlank()) {
-                                        writeValues.putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
-                                    } else {
-                                        writeValues.put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
-                                    }
+                        encoded.descriptionMerge
+                            ?.render(
+                                oldValues?.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
+                                detailOnly,
+                            )?.let {
+                                if (it.isBlank()) {
+                                    writeValues.putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                                } else {
+                                    writeValues.put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
                                 }
-                        }
+                            }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
                         if (existingEntry?.values?.let { programValuesMatch(writeValues, it) } == true) {
                             skippedUnchanged++

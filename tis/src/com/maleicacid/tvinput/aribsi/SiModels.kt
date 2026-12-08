@@ -160,7 +160,6 @@ data class AribExtendedItem(
     val languageCode: String,
     val itemDescription: String,
     val itemText: String,
-    val descriptorPosition: Int? = null,
 )
 
 data class AribShortEventText(
@@ -324,7 +323,7 @@ data class AribProgramSource(
 data class AribScheduleDetailObservation(
     val languages: Set<String>,
     val complete: Boolean,
-    val requiresSameSectionDay: Boolean = false,
+    val presentLanguages: Set<String> = languages,
     val incompleteLanguages: Set<String> = emptySet(),
 )
 
@@ -348,6 +347,8 @@ data class AribEventDescriptors(
     val parentalRatings: List<AribParentalRating> = emptyList(),
     val components: AribComponents = AribComponents(),
     val diagnostics: AribEventDiagnostics = AribEventDiagnostics(),
+    val incompleteExtendedLanguages: Set<String> = emptySet(),
+    val extendedLanguagesComplete: Boolean = true,
 )
 
 data class AribEvent(

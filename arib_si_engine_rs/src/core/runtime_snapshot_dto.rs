@@ -281,7 +281,6 @@ pub struct ExtendedItemDto {
     pub language_code: String,
     pub description: String,
     pub text: String,
-    pub descriptor_position: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -480,6 +479,8 @@ pub struct EventDescriptorsDto {
     pub short_events: Vec<ShortEventDto>,
     pub extended_texts: Vec<ExtendedTextDto>,
     pub extended_items: Vec<ExtendedItemDto>,
+    pub incomplete_extended_languages: Vec<String>,
+    pub extended_languages_complete: bool,
     pub component_text: Option<String>,
     pub audio_component_text: Option<String>,
     pub content_genres: Vec<ContentGenreDto>,

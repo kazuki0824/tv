@@ -338,8 +338,10 @@ private fun EventDescriptorsDto.toDomain(): AribEventDescriptors =
             },
         extendedItems =
             extendedItems.map {
-                AribExtendedItem(it.languageCode, it.description, it.text, it.descriptorPosition)
+                AribExtendedItem(it.languageCode, it.description, it.text)
             },
+        incompleteExtendedLanguages = incompleteExtendedLanguages.toSet(),
+        extendedLanguagesComplete = extendedLanguagesComplete,
         componentText = componentText,
         audioComponentText = audioComponentText,
         contentGenres = contentGenres.map { it.toDomain() },

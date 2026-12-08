@@ -23,9 +23,6 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribScheduleDetailObservation
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
-import com.maleicacid.tvinput.aribsi.DescriptorDiagnostic
-import com.maleicacid.tvinput.aribsi.DescriptorDiagnosticDescriptor
-import com.maleicacid.tvinput.aribsi.DescriptorDiagnosticScope
 import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.EpgScheduleDetails
 import com.maleicacid.tvinput.aribsi.EventModelMapper
@@ -295,10 +292,14 @@ class TvProviderWriterProgramsTest {
         val afterEmpty = EpgScheduleDetails.merge(listOf(basic), listOf(basic, newCycle), listOf(emptyDetail)).single()
         check(afterEmpty.observedScheduleDetails.isEmpty())
         val coveredOld = EpgScheduleDetails.merge(listOf(basic), listOf(basic), listOf(emptyDetail)).single()
+        check(coveredOld.observedScheduleDetails.isEmpty())
+        val otherEvent = scheduleEvent(0x59, 0, start).copy(eventId = 12)
+        val datedEmpty =
+            EpgScheduleDetails.merge(listOf(basic), listOf(basic, otherEvent), listOf(emptyDetail)).single()
         check(
-            coveredOld.observedScheduleDetails.values
+            datedEmpty.observedScheduleDetails.values
                 .single()
-                .requiresSameSectionDay,
+                .complete,
         )
 
         val selected = listOf(basic, newCycle, newDetail, oldDetail)
@@ -317,15 +318,12 @@ class TvProviderWriterProgramsTest {
         store.programs.clear()
         val present =
             scheduleEvent(0x4e, 0, first.startTimeMillis, "制作人甲").copy(stableIdentity = first.stableIdentity)
-        val descriptor = DescriptorDiagnosticDescriptor(0x4e, null, 0, 6, 6, "UNSUPPORTED_VALUE", "4e06006a706e")
-        val scope = DescriptorDiagnosticScope(null, null, null, null, null, null, null, null, null)
-        val diagnostic = DescriptorDiagnostic("descriptor", 1, "warning", "invalid-text", scope, descriptor, "")
         val detail = scheduleEvent(0x58, 0xc0, present.startTimeMillis)
         val partial =
             detail.copy(
                 descriptors =
                     detail.descriptors.copy(
-                        diagnostics = detail.descriptors.diagnostics.copy(descriptorDiagnostics = listOf(diagnostic)),
+                        incompleteExtendedLanguages = setOf("jpn"),
                     ),
             )
         val merged = EpgScheduleDetails.merge(listOf(present), listOf(present, partial), emptyList()).single()

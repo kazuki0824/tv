@@ -12,6 +12,8 @@ pub struct EventDescriptors {
     pub extended_description: String,
     pub short_events: Vec<ShortEventText>,
     pub extended_texts: Vec<ExtendedEventText>,
+    pub incomplete_extended_languages: std::collections::BTreeSet<String>,
+    pub unknown_extended_language: bool,
     pub contents: Vec<ContentDescriptorItem>,
     pub components: Vec<ComponentDescriptor>,
     pub audio_components: Vec<AudioComponentDescriptor>,
@@ -185,7 +187,6 @@ pub struct ExtendedEventItem {
     pub language_code: String,
     pub item_description: String,
     pub item_text: String,
-    pub descriptor_position: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -303,12 +304,25 @@ pub struct LinkageDescriptor {
     pub private_data: Vec<u8>,
 }
 
+fn record_incomplete_extended(body: &[u8], out: &mut EventDescriptors) {
+    match body
+        .get(1..4)
+        .filter(|code| code.iter().all(u8::is_ascii_alphabetic))
+    {
+        Some(code) => {
+            out.incomplete_extended_languages.insert(language(code));
+        }
+        None => out.unknown_extended_language = true,
+    }
+}
+
 pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
     let mut out = EventDescriptors::default();
     let mut extended_event_bodies: Vec<RawExtendedEventDescriptor> = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         if cursor + 2 > bytes.len() {
+            out.unknown_extended_language = true;
             out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 0xff,
@@ -336,6 +350,9 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
             break;
         };
         if body_end > bytes.len() {
+            if tag == 0x4e {
+                record_incomplete_extended(&bytes[body_start..], &mut out);
+            }
             out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 tag,
@@ -651,6 +668,8 @@ fn parse_extended_event_fragments(
             parse_extended_event_fragment(&raw.body, out, raw.tag, raw.offset, raw.declared_length)
         {
             fragments.push(fragment);
+        } else {
+            record_incomplete_extended(&raw.body, out);
         }
     }
     if fragments.is_empty() {
@@ -681,6 +700,8 @@ fn parse_extended_event_fragments(
                 .all(|fragment| seen.insert(fragment.descriptor_number))
             && (0..=expected_last).all(|number| seen.contains(&number));
         if !sequence_ok {
+            out.incomplete_extended_languages
+                .insert(language_code.clone());
             let first = &fragments[0];
             out.diagnostics.push(descriptor_diagnostic(
                 DescriptorParseStatus::InvalidSequence,
@@ -697,23 +718,17 @@ fn parse_extended_event_fragments(
         let mut current_item_description = String::new();
         let mut current_item_text = String::new();
         let mut current_item_decoder: Option<AribStringDecoder> = None;
-        let mut current_item_position = None;
         let mut current_item_valid = true;
         let flush_item = |out: &mut EventDescriptors,
                           description: &mut String,
                           item_text: &mut String,
                           decoder: &mut Option<AribStringDecoder>,
-                          position: &mut Option<u16>,
                           valid: &mut bool| {
-            if let Some(descriptor_position) = position
-                .take()
-                .filter(|_| *valid && (!description.is_empty() || !item_text.is_empty()))
-            {
+            if *valid && (!description.is_empty() || !item_text.is_empty()) {
                 out.extended_items.push(ExtendedEventItem {
                     language_code: language_code.clone(),
                     item_description: description.trim().to_string(),
                     item_text: item_text.trim().to_string(),
-                    descriptor_position,
                 });
             }
             description.clear();
@@ -746,7 +761,6 @@ fn parse_extended_event_fragments(
                     && previous_fragment_had_item
                     && previous_descriptor_number.and_then(|number: u8| number.checked_add(1))
                         == Some(fragment.descriptor_number)
-                    && current_item_position.is_some()
                     && current_item_decoder.is_some();
                 if !continues_previous {
                     flush_item(
@@ -754,14 +768,8 @@ fn parse_extended_event_fragments(
                         &mut current_item_description,
                         &mut current_item_text,
                         &mut current_item_decoder,
-                        &mut current_item_position,
                         &mut current_item_valid,
                     );
-                    // 開始断片の番号と断片内の項目順を保持し、最終番号や継続断片に依存させない。
-                    current_item_position = Some(u16::from_be_bytes([
-                        fragment.descriptor_number << 4,
-                        item_index as u8,
-                    ]));
                     current_item_decoder = Some(AribStringDecoder::default());
                     if !item.description.is_empty() {
                         let mut description_decoder = AribStringDecoder::default();
@@ -802,7 +810,6 @@ fn parse_extended_event_fragments(
             &mut current_item_description,
             &mut current_item_text,
             &mut current_item_decoder,
-            &mut current_item_position,
             &mut current_item_valid,
         );
         let text = decoded_text_fragments.join("");
@@ -845,6 +852,8 @@ fn decode_extended_event_field(
     match decoder.decode(bytes) {
         Ok(text) => Some(text),
         Err(error) => {
+            out.incomplete_extended_languages
+                .insert(language_code.to_owned());
             let text_diagnostic = decoder.lossy_diagnostic(bytes);
             out.diagnostics.push(descriptor_diagnostic(
                 DescriptorParseStatus::UnsupportedValue,
@@ -2025,6 +2034,8 @@ mod mirakc_scope_extended_event_tests {
         let mut body = vec![0x00, b'j', b'p', b'n', 0, malformed_text.len() as u8];
         body.extend_from_slice(&malformed_text);
         let parsed = parse_event_descriptors(&descriptor(0x4e, &body));
+        assert!(parsed.incomplete_extended_languages.contains("jpn"));
+        assert!(!parsed.unknown_extended_language);
         assert!(parsed.extended_description.is_empty());
         assert!(parsed.diagnostics.iter().any(|diagnostic| {
             diagnostic.parse_status == DescriptorParseStatus::UnsupportedValue
@@ -2047,6 +2058,7 @@ mod mirakc_scope_extended_event_tests {
             bytes.extend_from_slice(&descriptor(0x4e, &body));
         }
         let parsed = parse_event_descriptors(&bytes);
+        assert!(parsed.incomplete_extended_languages.contains("eng"));
         let diagnostic = parsed
             .diagnostics
             .iter()
@@ -2070,6 +2082,8 @@ mod mirakc_scope_extended_event_tests {
             &[0xfe, 4, 0x12, 0x34],
         ] {
             let parsed = parse_event_descriptors(input);
+            assert_eq!(parsed.unknown_extended_language, input.len() == 1);
+
             let diagnostic = &parsed.diagnostics[0];
             assert_eq!(
                 diagnostic.parse_status,
