@@ -37,6 +37,7 @@ import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramDescriptors
 import com.maleicacid.tvinput.db.ProgramRecord
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.time.Instant
@@ -383,22 +384,35 @@ class TvProviderWriterProgramsTest {
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", currentComplete = false, currentBroken = false)
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", expected = null, currentBroken = false)
         verifyScheduleWithdrawsPreviouslyPublishedPfDetail()
+        verifyStableScheduleDetailLanguage(usesText = true)
+        verifyStableScheduleDetailLanguage(usesText = false)
     }
 
     private fun verifyScheduleWithdrawsPreviouslyPublishedPfDetail() {
         fun publish(
             complete: Boolean,
             together: Boolean,
+            truncated: Boolean = false,
         ): Pair<String, List<Byte>> {
             val store = FakeStore()
             val writer = TvProviderWriter("input.test", store, testOnly = true)
             val (first, _) = seedPresentFollowing(writer)
             store.programs.clear()
             val pf = scheduleEvent(0x4e, 0, first.startTimeMillis, "旧制作")
+            val filler =
+                if (truncated) {
+                    List(448) { AribExtendedItem("eng", "Credits", "English credit ".repeat(12)) }
+                } else {
+                    emptyList()
+                }
             val basic =
                 pf.copy(
                     stableIdentity = first.stableIdentity,
-                    descriptors = pf.descriptors.copy(shortEvents = listOf(AribShortEventText("jpn", "番組", ""))),
+                    descriptors =
+                        pf.descriptors.copy(
+                            shortEvents = listOf(AribShortEventText("jpn", "番組", "")),
+                            extendedItems = filler + pf.descriptors.extendedItems,
+                        ),
                 )
             val detail = scheduleEvent(0x58, 0xc0, first.startTimeMillis)
             val schedule =
@@ -421,6 +435,7 @@ class TvProviderWriterProgramsTest {
                 write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, schedule), tables).single())
             } else {
                 write(basic)
+                if (truncated) verifyTruncatedJapaneseStillDisplays(store)
                 write(EpgScheduleDetails.merge(listOf(schedule), listOf(schedule), tables).single())
             }
             val row = store.programs.values.single()
@@ -428,12 +443,83 @@ class TvProviderWriterProgramsTest {
             val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
             check(description.contains("旧制作") == !complete)
             check(bytes.utf8Contains("旧制作") == !complete && bytes.utf8Contains("English"))
+            if (truncated) check(!bytes.utf8Contains("providerDataDetailDrops"))
             return description to bytes.toList()
         }
 
         for (complete in listOf(false, true)) {
             check(publish(complete, together = false) == publish(complete, together = true))
         }
+        check(publish(complete = true, together = false, truncated = true) == publish(complete = true, together = true))
+    }
+
+    private fun verifyTruncatedJapaneseStillDisplays(store: FakeStore) {
+        val row = store.programs.values.single()
+        val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).contains("旧制作"))
+        check(!bytes.utf8Contains("旧制作"))
+        val diagnostics = JSONObject(bytes.toString(Charsets.UTF_8)).getJSONObject("diagnostics")
+        val drops = diagnostics.getJSONObject("providerDataDetailDrops")
+        check(drops.getJSONObject("jpn").getInt("extendedItems") == 1)
+    }
+
+    private fun verifyStableScheduleDetailLanguage(usesText: Boolean) {
+        fun publish(together: Boolean): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val pf = scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+
+            fun descriptors(
+                language: String,
+                text: String,
+            ) = if (usesText) {
+                AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText(language, text)))
+            } else {
+                AribEventDescriptors(extendedItems = listOf(AribExtendedItem(language, "内容", text)))
+            }
+
+            val old = scheduleEvent(0x59, 0, first.startTimeMillis).copy(descriptors = descriptors("jpn", "旧制作"))
+            val current = scheduleEvent(0x58, 0xc0, first.startTimeMillis)
+            val newer =
+                current.copy(descriptors = descriptors("eng", "Music").copy(incompleteExtendedLanguages = setOf("jpn")))
+            val mapper = EventModelMapper()
+
+            fun write(schedules: List<AribEvent>) {
+                val event =
+                    EpgScheduleDetails
+                        .merge(listOf(pf), listOf(pf) + schedules, schedules.map(::completeDetailTable))
+                        .single()
+                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun stored(): Pair<String, List<Byte>> {
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(description.contains("Music") && !description.contains("旧制作"))
+                check(blob.utf8Contains("Music") && blob.utf8Contains("旧制作"))
+                return description to blob.toList()
+            }
+
+            if (together) {
+                write(listOf(newer, old))
+            } else {
+                write(listOf(newer))
+                write(listOf(old))
+            }
+            val initial = stored()
+            for (replay in listOf(listOf(old), listOf(newer), emptyList())) {
+                write(replay)
+                check(stored() == initial)
+            }
+            return initial
+        }
+
+        check(publish(together = false) == publish(together = true))
     }
 
     private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(

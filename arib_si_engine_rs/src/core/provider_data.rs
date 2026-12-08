@@ -866,7 +866,7 @@ pub fn build_program_provider_data(
         );
     };
     register_schedule_detail_sources(&mut data, &observed_schedule, coverage);
-    let mut previous_supplements = None;
+    let mut retained_display = None;
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
             valid_program_provider_data(previous) && previous.program_key == data.program_key
@@ -890,7 +890,7 @@ pub fn build_program_provider_data(
         let updated_languages =
             updated_detail_languages(&mut data, Some(&previous), &observed_schedule);
         describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
-        let retained_display = description_language(&previous)
+        retained_display = description_language(&previous)
             .filter(|language| !updated_languages.contains(*language))
             .map(|language| (language.to_owned(), description_supplement_facts(&previous)));
         let retain_short_events = retain_missing_short_events
@@ -925,12 +925,13 @@ pub fn build_program_provider_data(
         data.diagnostics.provider_data_detail_drops = has_retained_drops.then_some(detail_drops);
         // 更新前の非切詰めサイズは、統合後の内容には対応しない。
         data.diagnostics.provider_data_original_bytes = None;
-        previous_supplements = retained_display
-            .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
-            .map(|(_, supplements)| supplements);
     } else {
         updated_detail_languages(&mut data, None, &observed_schedule);
     }
+    order_schedule_details(&mut data);
+    let previous_supplements = retained_display
+        .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
+        .map(|(_, supplements)| supplements);
     let description_merge = (previous_supplements.is_some()
         || !data.extended_texts.is_empty()
         || !data.extended_items.is_empty()
@@ -958,6 +959,29 @@ pub fn build_program_provider_data(
         result.description_merge = description_merge;
     }
     result
+}
+
+fn order_schedule_details(data: &mut ProgramProviderDataV1) {
+    let Some(sources) = &data.schedule_detail_sources else {
+        return;
+    };
+    if !sources.keys().any(|key| valid_iso639(key)) {
+        return;
+    }
+    // 詳細本文と項目の順序を受信順から切り離し、同じ言語内の項目順は保つ。
+    let rank = |language: &str| {
+        let source = sources.get(language);
+        std::cmp::Reverse((
+            source.is_some(),
+            source.and_then(ScheduleDetailSourceV1::cycle),
+        ))
+    };
+    let compare =
+        |left: &str, right: &str| rank(left).cmp(&rank(right)).then_with(|| left.cmp(right));
+    data.extended_texts
+        .sort_by(|left, right| compare(&left.language_code, &right.language_code));
+    data.extended_items
+        .sort_by(|left, right| compare(&left.language_code, &right.language_code));
 }
 
 fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
@@ -1205,7 +1229,17 @@ fn updated_detail_languages(
         }
     }
     // 拡張表の未掲載は、基本表由来の詳細の受信候補と保存済み値に同じように適用する。
-    let stored_languages = stored.map(detail_languages).unwrap_or_default();
+    let mut stored_languages = stored.map(detail_languages).unwrap_or_default();
+    // 長い説明には、保存上限でBLOBから省いた言語も残り得る。
+    if let Some(drops) = stored.and_then(|row| row.diagnostics.provider_data_detail_drops.as_ref())
+    {
+        stored_languages.extend(
+            drops
+                .keys()
+                .filter(|language| valid_iso639(language))
+                .cloned(),
+        );
+    }
     let withdrawn: Vec<_> = updated
         .union(&stored_languages)
         .filter(|language| {
@@ -2731,7 +2765,7 @@ mod provider_data_tests {
         let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
         assert_eq!(
             stored["extendedItems"],
-            serde_json::json!([request["extendedItems"][0], english])
+            serde_json::json!([english, request["extendedItems"][0]])
         );
 
         let mut repeated = request.clone();
