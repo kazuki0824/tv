@@ -386,6 +386,8 @@ class TvProviderWriterProgramsTest {
         verifyScheduleWithdrawsPreviouslyPublishedPfDetail()
         verifyStableScheduleDetailLanguage(usesText = true)
         verifyStableScheduleDetailLanguage(usesText = false)
+        verifyStableBasicDetailLanguage(usesText = true)
+        verifyStableBasicDetailLanguage(usesText = false)
     }
 
     private fun verifyScheduleWithdrawsPreviouslyPublishedPfDetail() {
@@ -513,6 +515,70 @@ class TvProviderWriterProgramsTest {
             }
             val initial = stored()
             for (replay in listOf(listOf(old), listOf(newer), emptyList())) {
+                write(replay)
+                check(stored() == initial)
+            }
+            return initial
+        }
+
+        check(publish(together = false) == publish(together = true))
+    }
+
+    private fun verifyStableBasicDetailLanguage(usesText: Boolean) {
+        fun publish(together: Boolean): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+
+            fun event(
+                tableId: Int,
+                language: String,
+                text: String,
+            ): AribEvent {
+                val descriptors =
+                    if (usesText) {
+                        AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText(language, text)))
+                    } else {
+                        AribEventDescriptors(extendedItems = listOf(AribExtendedItem(language, "内容", text)))
+                    }
+                return scheduleEvent(tableId, 0, first.startTimeMillis).copy(
+                    stableIdentity = first.stableIdentity,
+                    descriptors = descriptors,
+                )
+            }
+
+            val pf = event(0x4e, "jpn", "旧制作")
+            val schedule = event(0x50, "eng", "Music")
+            val mapper = EventModelMapper()
+
+            fun write(
+                primary: AribEvent,
+                observations: List<AribEvent> = listOf(primary),
+            ) {
+                val merged = EpgScheduleDetails.merge(listOf(primary), observations, emptyList())
+                val program = mapper.toProgramRecords(merged, SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun stored(): Pair<String, List<Byte>> {
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(description.contains("Music") && !description.contains("旧制作"))
+                check(blob.utf8Contains("Music") && blob.utf8Contains("旧制作"))
+                return description to blob.toList()
+            }
+
+            if (together) {
+                write(pf, listOf(pf, schedule))
+            } else {
+                write(pf)
+                write(schedule)
+            }
+            val initial = stored()
+            for (replay in listOf(pf, schedule, pf)) {
                 write(replay)
                 check(stored() == initial)
             }

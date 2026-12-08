@@ -928,7 +928,7 @@ pub fn build_program_provider_data(
     } else {
         updated_detail_languages(&mut data, None, &observed_schedule);
     }
-    order_schedule_details(&mut data);
+    order_extended_details(&mut data);
     let previous_supplements = retained_display
         .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
         .map(|(_, supplements)| supplements);
@@ -961,16 +961,11 @@ pub fn build_program_provider_data(
     result
 }
 
-fn order_schedule_details(data: &mut ProgramProviderDataV1) {
-    let Some(sources) = &data.schedule_detail_sources else {
-        return;
-    };
-    if !sources.keys().any(|key| valid_iso639(key)) {
-        return;
-    }
+fn order_extended_details(data: &mut ProgramProviderDataV1) {
+    let sources = data.schedule_detail_sources.as_ref();
     // 詳細本文と項目の順序を受信順から切り離し、同じ言語内の項目順は保つ。
     let rank = |language: &str| {
-        let source = sources.get(language);
+        let source = sources.and_then(|sources| sources.get(language));
         std::cmp::Reverse((
             source.is_some(),
             source.and_then(ScheduleDetailSourceV1::cycle),
@@ -3154,13 +3149,18 @@ mod provider_data_tests {
         assert!(first.json.len() <= HARD_LIMIT_BYTES);
         assert_eq!(build_program_provider_data(&input, None).json, first.json);
         let output: serde_json::Value = serde_json::from_str(&first.json).unwrap();
-        for field in ["shortEvents", "extendedTexts"] {
-            assert_eq!(output[field].as_array().unwrap().len(), 2);
-            assert_eq!(output[field][0]["languageCode"], "jpn");
-            assert_eq!(output[field][1]["languageCode"], "eng");
-        }
-        assert_eq!(output["extendedTexts"][1]["text"], "");
+        assert_eq!(output["shortEvents"].as_array().unwrap().len(), 2);
+        assert_eq!(output["shortEvents"][0]["languageCode"], "jpn");
+        assert_eq!(output["shortEvents"][1]["languageCode"], "eng");
         assert_eq!(output["shortEvents"][0]["title"], "日本語");
+        assert_eq!(output["extendedTexts"].as_array().unwrap().len(), 2);
+        assert_eq!(output["extendedTexts"][0]["languageCode"], "eng");
+        assert_eq!(output["extendedTexts"][1]["languageCode"], "jpn");
+        assert_eq!(output["extendedTexts"][1]["text"], "");
+        assert_eq!(
+            first.description_merge.as_ref().unwrap()["shortLanguage"],
+            "jpn"
+        );
         let mut basic = minimal_program_request_value();
         let existing = serde_json::to_vec(&output).unwrap();
         basic["shortEvents"] = value["shortEvents"].clone();
