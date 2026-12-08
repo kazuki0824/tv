@@ -3686,6 +3686,7 @@ class PlaybackFilterAdmissionTest {
     class NativeFilter {
         var configureResult = Tuner.RESULT_SUCCESS
         var startResult = Tuner.RESULT_SUCCESS
+        var onStart: () -> Unit = {}
         var closes = 0
         var flushes = 0
         var closeThread: String? = null
@@ -3727,7 +3728,10 @@ class PlaybackFilterAdmissionTest {
         ): Int = configureResult
 
         @Implementation
-        fun nativeStartFilter(): Int = startResult
+        fun nativeStartFilter(): Int {
+            if (startResult == Tuner.RESULT_SUCCESS) onStart()
+            return startResult
+        }
 
         @Implementation
         fun nativeStopFilter(): Int = Tuner.RESULT_SUCCESS

@@ -655,6 +655,7 @@ class PlaybackSurfaceWaitTest {
             verifyAudioPmtUpdateWithBusyPlayback(controller, pipeline, selection, pmtPid)
             verifyUnchangedPmtRetriesCaptionRetirement(controller, pipeline, pmtPid)
             verifyReturningCaptionStaysRetiredAfterTimeout(controller, pipeline, selection, pmtPid)
+            verifyOpeningCaptionDoesNotResumeAfterReturning(controller, pipeline, selection, pmtPid, nativeTuner)
         }
     }
 
@@ -667,7 +668,7 @@ class PlaybackSurfaceWaitTest {
         val nativeFilter = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(active)
         // 初回PMTより後に字幕入力が成立し、PMT照合キャッシュがまだない状態を再現する。
         ReflectionHelpers.setField(controller, "lastCheckedCaptionPmt", null)
-        val noCaption = sectionBytes("02b0120001cb0000e101f00003e101f000bda5ea2d")
+        val noCaption = sectionBytes("02b0120001cd0000e101f00003e101f000ad93a039")
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         val busy = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -701,8 +702,8 @@ class PlaybackSurfaceWaitTest {
         val caption = checkNotNull(selection.subtitle)
         val superimpose =
             caption.copy(elementaryPid = TsPid(0x115), componentTag = 0x38, captionTiming = 2, isCaption = false, isSuperimpose = true)
-        val both = sectionBytes("02b02c0001cd0000e101f00003e101f00006e114f008520131fd0300080106e115f008520138fd030008026eba83e3")
-        val changed = sectionBytes("02b02c0001cf0000e101f00003e101f00006e110f008520131fd0300080106e115f008520138fd03000802de26f241")
+        val both = sectionBytes("02b02c0001cf0000e101f00003e101f00006e114f008520131fd0300080106e115f008520138fd030008028059993e")
+        val changed = sectionBytes("02b02c0001d10000e101f00003e101f00006e110f008520131fd0300080106e115f008520138fd0300080236520bd1")
         val returned = sectionBytes("02b02c0001d30000e101f00003e101f00006e114f008520131fd0300080106e115f008520138fd0300080286ce7a73")
         val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
         controller.onSection(pmtPid, both)
@@ -725,16 +726,7 @@ class PlaybackSurfaceWaitTest {
                 check(error?.cause is TimeoutException)
                 check(nativeSubtitle.closes == 0)
                 // 旧Filterへの遅着callbackを投入してもFMQを読まない。
-                val event =
-                    PesEvent::class.java.declaredConstructors
-                        .single { it.parameterCount == 3 }
-                        .apply { isAccessible = true }
-                        .newInstance(0, 1, 0) as PesEvent
-                ReflectionHelpers.callInstanceMethod<Unit>(
-                    subtitle,
-                    "onFilterEvent",
-                    ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
-                )
+                postCaptionPesEvent(subtitle, 1)
             }
         } finally {
             resume.countDown()
@@ -749,6 +741,69 @@ class PlaybackSurfaceWaitTest {
         check(checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter")) !== subtitle)
         check(ReflectionHelpers.getField<Filter>(pipeline, "superimposeFilter") === retained)
         check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(retained).closes == 0)
+    }
+
+    private fun verifyOpeningCaptionDoesNotResumeAfterReturning(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+        tuner: PlaybackFilterAdmissionTest.NativeTuner,
+    ) {
+        controller.onSection(pmtPid, sectionBytes("02b0120001d50000e101f00003e101f000ed4a8869"))
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001d70000e101f00003e101f00006e114f008520131fd0300080163a5fe21"),
+        )
+        val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
+        val management = RealTsCaptionFactTest().captionPayloads(fixture.readBytes()).first().payload
+        val header = byteArrayOf(0, 0, 1, 0xbd.toByte(), 0, (management.size + 3).toByte(), 0x80.toByte(), 0, 0)
+        val pes = header + management
+        lateinit var retired: PlaybackFilterAdmissionTest.NativeFilter
+        tuner.duringPesOpen = { filter ->
+            val native = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter)
+            retired = native
+            native.onStart = {
+                // 開設済みのFMQに旧管理と通知がある間に、PMTの削除と復帰が完了する。
+                native.offer(pes)
+                postCaptionPesEvent(filter, pes.size)
+                controller.onSection(pmtPid, sectionBytes("02b0120001d90000e101f00003e101f000cd261c41"))
+                controller.onSection(
+                    pmtPid,
+                    sectionBytes("02b01f0001db0000e101f00003e101f00006e114f008520131fd030008012e336236"),
+                )
+            }
+        }
+        val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
+        try {
+            controller.refreshCaptionInputs(selection, generation)
+        } finally {
+            tuner.duringPesOpen = null
+        }
+        val drained = CountDownLatch(1)
+        ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor").executeData { drained.countDown() }
+        check(drained.await(5, TimeUnit.SECONDS))
+        check(retired.closes == 1 && retired.readSizes.isEmpty() && retired.unreadBytes == 0)
+        check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+        controller.refreshCaptionInputs(selection, generation)
+        checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter"))
+        check(controller.tracksFor(listOf(checkNotNull(selection.subtitle))).isEmpty())
+    }
+
+    private fun postCaptionPesEvent(
+        filter: Filter,
+        length: Int,
+    ) {
+        val event =
+            PesEvent::class.java.declaredConstructors
+                .single { it.parameterCount == 3 }
+                .apply { isAccessible = true }
+                .newInstance(0, length, 0) as PesEvent
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            filter,
+            "onFilterEvent",
+            ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+        )
     }
 
     private fun verifyAudioPmtUpdateWithBusyPlayback(
@@ -766,26 +821,19 @@ class PlaybackSurfaceWaitTest {
         var notified = false
         controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
-        // 再生ownerの処理中にも、字幕構成が同じ音声変更はSIの通知まで完了する。
-        executor.callControl(5_000L) {
-            controller.onSection(
-                pmtPid,
-                sectionBytes("02b01f0001c70000e101f00003e101f00006e114f008520131fd030008018e6c2e15"),
+        // 字幕維持、未選択の文字スーパー追加、未開設の文字スーパー削除の順に音声とPCRも変更する。
+        val sections =
+            listOf(
+                "02b01f0001c70000e101f00003e101f00006e114f008520131fd030008018e6c2e15",
+                "02b02c0001c90000e102f00003e102f00006e114f008520131fd0300080106e115f008520138fd0300080282caf831",
+                "02b01f0001cb0000e101f00003e101f00006e114f008520131fd03000801c3fab202",
             )
+        for (section in sections) {
+            notified = false
+            executor.callControl(5_000L) { controller.onSection(pmtPid, sectionBytes(section)) }
+            check(notified)
+            check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
         }
-        check(notified)
-        check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
-        notified = false
-        executor.callControl(5_000L) {
-            controller.onSection(
-                pmtPid,
-                sectionBytes(
-                    "02b02c0001c90000e102f00003e102f00006e114f008520131fd0300080106e115f008520138fd0300080282caf831",
-                ),
-            )
-        }
-        check(notified)
-        check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
     }
 
     private fun verifyCoalescedCaptionUpdates(

@@ -45,9 +45,16 @@ class PlaybackPipeline(
     private val inputId: String,
     private val sessionId: String?,
     private val sessionContext: Context? = null,
-    private val onCaptionInputStarted: (AribElementaryStream) -> Unit = {},
+    private val onCaptionInputOpening: (AribElementaryStream) -> CaptionInputOpening = { CaptionInputOpening() },
     private val isCaptionInputCurrent: (AribElementaryStream) -> Boolean = { true },
 ) : AutoCloseable {
+    class CaptionInputOpening internal constructor(
+        val started: () -> Unit = {},
+        private val finished: () -> Unit = {},
+    ) : AutoCloseable {
+        override fun close() = finished()
+    }
+
     private val executor =
         LifecycleSerialExecutor(
             "maleicacid-playback-$inputId",
@@ -1207,9 +1214,6 @@ class PlaybackPipeline(
         }.onFailure { Log.w(LogTags.TIS, "字幕Filterの入力再開に失敗しました", it) }
     }
 
-    // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("CyclomaticComplexMethod", "MaxLineLength")
     private fun createAndStartCaptionPesFilter(
         tuner: Tuner,
         stream: AribElementaryStream,
@@ -1217,6 +1221,22 @@ class PlaybackPipeline(
         superimpose: Boolean,
     ): Result<Filter> =
         runCatching {
+            onCaptionInputOpening(stream).use { opening ->
+                openCaptionPesFilter(tuner, stream, trackId, superimpose, opening)
+            }
+        }
+
+    // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
+    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
+    @Suppress("CyclomaticComplexMethod", "MaxLineLength")
+    private fun openCaptionPesFilter(
+        tuner: Tuner,
+        stream: AribElementaryStream,
+        trackId: String,
+        superimpose: Boolean,
+        opening: CaptionInputOpening,
+    ): Filter =
+        run {
             val pid = stream.elementaryPid
             val pidValue = pid.value
             check(isCaptionInputCurrent(stream)) { "確定PMTにない字幕入力です pid=$pid" }
@@ -1339,7 +1359,7 @@ class PlaybackPipeline(
                         "字幕PES filterの開始に失敗しました result=$startResult pid=$pid"
                     }
                     // Eventは再生ownerへ配送されるため、先に現在の入力構成を確定できる。
-                    onCaptionInputStarted(stream)
+                    opening.started()
                 },
                 rollback = {
                     if (superimpose && superimposeFilter === filter) superimposeFilter = null

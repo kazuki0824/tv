@@ -311,6 +311,12 @@ class TunerController(
     private val captionLanguagesByPid = ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>()
     private val captionFactParsers = ConcurrentHashMap<TsPid, NativeAribCaptionFactParser>()
     private val captionStreamsByPid = ConcurrentHashMap<TsPid, AribElementaryStream>()
+    private val captionOpeningLock = Any()
+    private var captionOpening: CaptionOpening? = null
+
+    private class CaptionOpening(
+        val stream: AribElementaryStream,
+    )
 
     private class CaptionPmt(
         val pid: TsPid,
@@ -355,7 +361,7 @@ class TunerController(
             inputId,
             tvInputSessionId,
             sessionContext,
-            onCaptionInputStarted = ::prepareCaptionInput,
+            onCaptionInputOpening = ::beginCaptionInput,
             isCaptionInputCurrent = ::isCaptionInputCurrent,
         )
 
@@ -387,7 +393,7 @@ class TunerController(
     @Suppress("MaxLineLength")
     fun setSectionIngestController(controller: SectionIngestController?) =
         callOnController {
-            lastCheckedCaptionPmt = null
+            clearCaptionPmt()
             sectionIngestController = controller
         }
 
@@ -1115,7 +1121,7 @@ class TunerController(
     private fun invalidateTuneOnController() {
         currentTune = null
         tuneAccepted = false
-        lastCheckedCaptionPmt = null
+        clearCaptionPmt()
         failedDynamicPmtPids.clear()
         failedDynamicEcmPids.clear()
         failedDynamicEmmPids.clear()
@@ -2124,20 +2130,7 @@ class TunerController(
                 .filter { TunerSelectionPolicy.isCaptionStream(it) || TunerSelectionPolicy.isSuperimposeStream(it) }
                 .associateBy { it.elementaryPid }
         val current = CaptionPmt(pid, section.copyOf(), captionByPid)
-        val previous = lastCheckedCaptionPmt
-        val reconciled = previous?.takeIf { it.section != null }
-        if (reconciled?.pid == pid &&
-            reconciled.sources.all { (sourcePid, stream) -> stream.sameCaptionSource(captionByPid[sourcePid]) }
-        ) {
-            lastCheckedCaptionPmt = current
-            return
-        }
-        if (captionByPid.isEmpty() && captionStreamsByPid.isEmpty()) {
-            // 登録済みの入力がなければ、開設中のFilter自身の照合で閉じる。
-            lastCheckedCaptionPmt = current
-            return
-        }
-        val pendingPrevious = previous?.takeIf { it.section == null }
+        val pendingPrevious = lastCheckedCaptionPmt?.takeIf { it.section == null }
         // 退役前に再登場しても、途中で外れた旧入力の配送を再開しない。
         val allowedDuringRetirement =
             if (pendingPrevious == null) {
@@ -2147,7 +2140,24 @@ class TunerController(
                     stream.sameCaptionSource(pendingPrevious.sources[sourcePid])
                 }
             }
-        lastCheckedCaptionPmt = CaptionPmt(pid, null, allowedDuringRetirement)
+        val needsRetirement =
+            synchronized(captionOpeningLock) {
+                captionOpening?.let { opening ->
+                    val stream = opening.stream
+                    if (!stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])) {
+                        // 一度失効した開設は、後続PMTでPIDが戻っても復活させない。
+                        captionOpening = null
+                    }
+                }
+                val removesOpenInput =
+                    captionStreamsByPid.values.any { stream ->
+                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
+                    }
+                lastCheckedCaptionPmt =
+                    if (removesOpenInput) CaptionPmt(pid, null, allowedDuringRetirement) else current
+                removesOpenInput
+            }
+        if (!needsRetirement) return
         playbackPipeline.retireCaptionInputs(
             {
                 captionStreamsByPid.values.filter { stream ->
@@ -2161,6 +2171,34 @@ class TunerController(
 
     private fun isCaptionInputCurrent(stream: AribElementaryStream): Boolean =
         lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
+
+    private fun clearCaptionPmt() {
+        synchronized(captionOpeningLock) {
+            captionOpening = null
+            lastCheckedCaptionPmt = null
+        }
+    }
+
+    private fun beginCaptionInput(stream: AribElementaryStream): PlaybackPipeline.CaptionInputOpening {
+        val opening = CaptionOpening(stream)
+        synchronized(captionOpeningLock) {
+            check(isCaptionInputCurrent(stream)) { "確定PMTにない字幕入力です pid=${stream.elementaryPid}" }
+            captionOpening = opening
+        }
+        return PlaybackPipeline.CaptionInputOpening(
+            started = {
+                synchronized(captionOpeningLock) {
+                    check(captionOpening === opening) { "開設中に字幕PES入力が失効しました pid=${stream.elementaryPid}" }
+                    prepareCaptionInput(stream)
+                }
+            },
+            finished = {
+                synchronized(captionOpeningLock) {
+                    if (captionOpening === opening) captionOpening = null
+                }
+            },
+        )
+    }
 
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
