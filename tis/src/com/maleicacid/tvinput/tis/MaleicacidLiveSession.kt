@@ -100,7 +100,7 @@ class MaleicacidLiveSession(
     private var audioFallbackDisabled: Boolean = false
     private var dualMonoPresentation: PlaybackPipeline.DualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
     private var frontendSignalUnavailable: Boolean = false
-    private var selectedSubtitleTrackId: String? = null
+    private var selectedSubtitleTrack: TunerController.TisTrack? = null
     private var publishedSubtitleTrackId: String? = null
     private var subtitleExplicitlyDisabled: Boolean = false
     private var publishedTracks: Set<TvTrackInfo> = emptySet()
@@ -206,23 +206,27 @@ class MaleicacidLiveSession(
                     captionController.flushForSubtitleContinuityLoss(sourceId)
                 }
             }
-            // 管理の有効期限は字幕入力に属し、映像・音声の停止中も公開言語を失効させる。
-            if (managementExpired || acceptsGeneration) latestService?.let(::updateTracks)
+            // 管理の失効は字幕入力に属し、映像・音声の停止中も公開言語に反映する。
+            latestService?.let(::updateTracks)
         }
     }
 
+    // 配送元の世代、管理の受理、本文とその時刻を同じ通知で受け取る。
+    @Suppress("LongParameterList")
     private fun onSubtitlePes(
         generation: Long,
         input: PlaybackPipeline.CaptionInput,
         pesData: ByteArray,
         timestamp: CaptionTimestamp,
         broadcastStatementTime: AribBroadcastClock.StatementTime?,
+        managementReceived: Boolean,
     ) {
         enqueueSessionAction {
-            if (input.isCurrent && PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
-                // 新たに検出したlanguage_tagを選択できるよう、TIFのtrack一覧を再構築する。
-                latestService?.let(::updateTracks)
+            if (!input.isCurrent) return@enqueueSessionAction
+            val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
+            // Rust字幕JNIが確定した管理言語は、AV停止後に通知が届いても公開する。
+            if (managementReceived || acceptsGeneration) latestService?.let(::updateTracks)
+            if (acceptsGeneration) {
                 val trackId = input.sourceId
                 if (trackId.startsWith("superimpose:")) {
                     if (broadcastStatementTime != null) {
@@ -517,7 +521,7 @@ class MaleicacidLiveSession(
         audioFallbackDisabled = false
         dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
         frontendSignalUnavailable = false
-        selectedSubtitleTrackId = null
+        selectedSubtitleTrack = null
         publishedSubtitleTrackId = null
         subtitleExplicitlyDisabled = false
         captionController.setEnabled(captionEnabled)
@@ -704,7 +708,7 @@ class MaleicacidLiveSession(
                 service.pcrPid,
                 service.streams,
                 preferredAudioTrackId,
-                selectedSubtitleTrackId,
+                selectedSubtitleTrack,
                 audioExplicitlyDisabled = audioFallbackDisabled,
                 subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                 defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey),
@@ -927,7 +931,7 @@ class MaleicacidLiveSession(
                         service.pcrPid,
                         service.streams,
                         preferredAudioTrackId,
-                        selectedSubtitleTrackId,
+                        selectedSubtitleTrack,
                         audioExplicitlyDisabled = false,
                         subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                         defaultComponentGroupTags = defaultComponentGroupTags,
@@ -988,7 +992,7 @@ class MaleicacidLiveSession(
 
             TvTrackInfo.TYPE_SUBTITLE -> {
                 if (trackId == null) {
-                    selectedSubtitleTrackId = null
+                    selectedSubtitleTrack = null
                     subtitleExplicitlyDisabled = true
                     captionController.selectTrack(null)
                     notifySubtitleSelection(null)
@@ -996,7 +1000,7 @@ class MaleicacidLiveSession(
                     true
                 } else {
                     val subtitle = tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == trackId } ?: return false
-                    selectedSubtitleTrackId = subtitle.id
+                    selectedSubtitleTrack = subtitle
                     subtitleExplicitlyDisabled = false
                     captionController.selectTrack(subtitle)
                     if (captionEnabled) notifySubtitleSelection(subtitle.id)
@@ -1168,21 +1172,21 @@ class MaleicacidLiveSession(
         streams: List<AribElementaryStream>,
     ) {
         if (subtitleExplicitlyDisabled) {
-            selectedSubtitleTrackId = null
+            selectedSubtitleTrack = null
             captionController.selectTrack(null)
             return
         }
-        val wanted = selectedSubtitleTrackId
+        val wanted = selectedSubtitleTrack
         val pending = tunerController.pendingSubtitleStream(streams, wanted) != null
         val selected =
-            tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == wanted }
+            tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {
                     tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
                 } else {
                     null
                 }
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
-        if (!pending) selectedSubtitleTrackId = selected?.id
+        if (!pending) selectedSubtitleTrack = selected
         captionController.selectTrack(selected)
         val effective = selected?.id.takeIf { captionEnabled }
         if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
@@ -1817,7 +1821,7 @@ class MaleicacidLiveSession(
         currentChannelUri = null
         synchronized(tuneRequestLock) { pendingTuneUri = null }
         captionEnabled = false
-        selectedSubtitleTrackId = null
+        selectedSubtitleTrack = null
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         val pending = releaseCleanup

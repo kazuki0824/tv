@@ -111,7 +111,7 @@ class TunerFrontendLeaseTransitionTest {
             val tracks = controller.tracksFor(streams)
             check(tracks.map { it.captionLanguageId } == listOf(1, 2))
             for (track in tracks) {
-                check(controller.selectAvStreams(pending.serviceKey, null, streams, preferredSubtitleTrackId = track.id) == pending)
+                check(controller.selectAvStreams(pending.serviceKey, null, streams, preferredSubtitleTrack = track) == pending)
                 check(AribCaptionController.shouldDrawCaption(true, track.id, TunerSelectionPolicy.subtitleSourceId(caption)))
             }
             check(controller.superimposeTrackFor(streams)?.captionLanguageId == 2)

@@ -97,6 +97,74 @@ class PlaybackSurfaceWaitTest {
         verifySubtitleIntentAfterExpiry(removeInput = false)
         verifySubtitleIntentAfterExpiry(removeInput = true)
         verifySubtitleIntentAfterExpiry(removeInput = true, disableSubtitle = true)
+        verifyRetiredSubtitleIntentDoesNotFollowReturnedPid()
+    }
+
+    @Suppress("LongMethod", "MaxLineLength")
+    private fun verifyRetiredSubtitleIntentDoesNotFollowReturnedPid() {
+        val management = RealTsCaptionFactTest.CaptionPes(sectionBytes("80fff0000000000a3f011a6a706ea00000008736"), 1_000L)
+        withSurfaceWaitSession(
+            audioOnly = true,
+            caption = true,
+            secondCaption = true,
+            key = ServiceKey(0x22, 0x11, 1),
+        ) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val (other, wanted) =
+                service.streams.filter(TunerSelectionPolicy::isCaptionStream).mapIndexed { index, stream ->
+                    stream.copy(componentTag = 0x31 + index, dataComponentId = 8, captionTiming = 1)
+                }
+            val tuned = service.copy(streams = service.streams.filterNot(TunerSelectionPolicy::isCaptionStream) + listOf(other, wanted))
+            val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            set(session, "latestLiveSnapshot", snapshot.copy(services = listOf(tuned)))
+            val channel =
+                TunerController.ResolvedChannel(
+                    null,
+                    "surface-wait-test",
+                    service.serviceKey,
+                    0x01,
+                    "test",
+                    "1",
+                    "ISDB_T",
+                    FrequencyHz(473_000_000L),
+                    StreamSelector.NONE,
+                    null,
+                    null,
+                )
+            val pmtPid = TsPid(0x100)
+            prepareCaptionPmtUpdates(session, controller, channel, pmtPid)
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b02c0001c10000e101f00003e101f00006e114f008520131fd0300080106e115f008520132fd03000801e321b1aa"),
+            )
+            val published = mutableListOf<List<TvTrackInfo>>()
+            val selected = mutableListOf<String?>()
+            observeCaptionTracks(session, published, selected)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
+            beginCaptionInput(controller, other)
+            val original = beginCaptionInput(controller, wanted)
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(other), management)
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management)
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, TunerSelectionPolicy.trackIdForSubtitle(wanted)))
+            awaitSession(session)
+            check(selected.last() == TunerSelectionPolicy.trackIdForSubtitle(wanted))
+
+            controller.onSection(pmtPid, sectionBytes("02b01f0001c30000e101f00003e101f00006e114f008520131fd03000801b51e5a18"))
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b02c0001c50000e101f00003e101f00006e114f008520131fd0300080106e115f008520132fd030008013a2699a7"),
+            )
+            val returned = beginCaptionInput(controller, wanted)
+            check(!original.isCurrent && returned !== original)
+            val oldIntent = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
+            val av = controller.selectAvStreams(service.serviceKey, service.pcrPid, tuned.streams, preferredSubtitleTrack = oldIntent)
+            check(av.subtitle?.elementaryPid == other.elementaryPid)
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management, input = returned)
+            val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
+            check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 2)
+            check(selected.last() == otherId)
+        }
     }
 
     @Suppress("LongMethod")
@@ -149,13 +217,14 @@ class PlaybackSurfaceWaitTest {
             val remaining = controller.tracksFor(service.streams).filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(remaining.single().id == otherId)
             check(effective() == null)
-            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == wantedId)
+            val intent = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
+            check(intent?.id == wantedId)
             val duringExpiry =
                 controller.selectAvStreams(
                     service.serviceKey,
                     service.pcrPid,
                     service.streams,
-                    preferredSubtitleTrackId = wantedId,
+                    preferredSubtitleTrack = intent,
                 )
             check(duringExpiry.subtitle?.elementaryPid == wanted.elementaryPid)
 
@@ -188,7 +257,7 @@ class PlaybackSurfaceWaitTest {
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
             deliver(session, wantedSource, management)
             check(effective() == null)
-            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
+            check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == null)
 
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, wantedId))
             val withoutWanted = service.copy(streams = service.streams - wanted)
@@ -202,6 +271,7 @@ class PlaybackSurfaceWaitTest {
     }
 
     @Test
+    @Suppress("LongMethod")
     fun managementExpiresWithDetachedSurface() {
         val payload = "80fff0000000000a3f011a6a706ea00000008736".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val management = RealTsCaptionFactTest.CaptionPes(payload, 1_000L)
@@ -245,6 +315,16 @@ class PlaybackSurfaceWaitTest {
             check(beginCaptionInput(controller, stream) === input)
             deliver(session, sourceId, management, generation = resumed)
             check(published.last().any { it.id == trackId } && selected.last() == trackId)
+
+            check(session.onSetSurface(null))
+            val continuity: (Long, String, PlaybackPipeline.CaptionInput) -> Unit =
+                ReflectionHelpers.getField(pipeline, "onSubtitleContinuityLost")
+            continuity(resumed, sourceId, input)
+            awaitSession(session)
+            check(input.languages.isEmpty() && published.last().none { it.id == trackId } && selected.last() == null)
+            deliver(session, sourceId, management, generation = resumed)
+            check(published.last().any { it.id == trackId } && selected.last() == trackId)
+            set(session, "playbackState", PlaybackStartState.Started(signature, resumed))
 
             ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
             val replacement = beginCaptionInput(controller, stream)
@@ -521,9 +601,9 @@ class PlaybackSurfaceWaitTest {
         awaitSession(session)
         ShadowSystemClock.advanceBy(Duration.ofSeconds(181))
         awaitManagementExpiry(session, pipeline)
-        check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == second)
+        check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == second)
         deliver(session, sourceId, management)
-        check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == second)
+        check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == second)
     }
 
     @Test
@@ -550,7 +630,7 @@ class PlaybackSurfaceWaitTest {
             check(!retired.isCurrent)
             deliver(session, "subtitle:276:49", management, input = retired)
             check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
-            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
+            check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == null)
         }
     }
 
@@ -652,7 +732,7 @@ class PlaybackSurfaceWaitTest {
                 PlaybackPipeline::class.java.declaredMethods
                     .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
                     .apply { isAccessible = true }
-            controller.setOnSubtitlePesCallback({ _, _, _ -> }) { _, _, _, _, _ -> }
+            controller.setOnSubtitlePesCallback({ _, _, _ -> }) { _, _, _, _, _, _ -> }
 
             fun open(
                 stream: AribElementaryStream,
@@ -1317,12 +1397,8 @@ class PlaybackSurfaceWaitTest {
                 .getDeclaredMethod("updateTracks", AribService::class.java)
                 .apply { isAccessible = true }
                 .invoke(session, service)
-            val selected =
-                session.javaClass
-                    .getDeclaredField("selectedSubtitleTrackId")
-                    .apply { isAccessible = true }
-                    .get(session)
-            check(selected == TunerSelectionPolicy.trackIdForSubtitle(caption))
+            val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
+            check(selected?.id == TunerSelectionPolicy.trackIdForSubtitle(caption))
         }
     }
 

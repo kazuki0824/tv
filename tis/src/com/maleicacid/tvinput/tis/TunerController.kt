@@ -119,7 +119,11 @@ class TunerController(
         val automaticPresentationOnReception: Boolean? = null,
         val audioPresentation: PlaybackPipeline.DualMonoPresentation? = null,
         internal val captionFactParser: NativeAribCaptionFactParser? = null,
-    )
+        internal val captionInput: PlaybackPipeline.CaptionInput? = null,
+    ) {
+        internal fun matchesSubtitleIntent(wanted: TisTrack?): Boolean =
+            wanted != null && id == wanted.id && captionInput === wanted.captionInput && captionInput?.isCurrent == true
+    }
 
     private data class SectionFilterArtifact(
         val filter: Filter,
@@ -1891,7 +1895,7 @@ class TunerController(
         pcrPid: TsPid?,
         streams: List<AribElementaryStream>,
         preferredAudioTrackId: String? = null,
-        preferredSubtitleTrackId: String? = null,
+        preferredSubtitleTrack: TisTrack? = null,
         audioExplicitlyDisabled: Boolean = false,
         subtitleExplicitlyDisabled: Boolean = false,
         defaultComponentGroupTags: Set<Int>? = null,
@@ -1912,9 +1916,7 @@ class TunerController(
             if (subtitleExplicitlyDisabled) {
                 null
             } else {
-                preferredSubtitleTrackId?.let { wanted ->
-                    captionTracks.firstOrNull { it.id == wanted }
-                }
+                captionTracks.firstOrNull { it.matchesSubtitleIntent(preferredSubtitleTrack) }
                     ?: TunerSelectionPolicy.selectCaption(streams, defaultComponentGroupTags)?.let { defaultStream ->
                         captionTracks.firstOrNull {
                             it.pid ==
@@ -1922,7 +1924,7 @@ class TunerController(
                         }
                     }
             }
-        val pending = if (subtitleExplicitlyDisabled) null else pendingSubtitleStream(streams, preferredSubtitleTrackId)
+        val pending = if (subtitleExplicitlyDisabled) null else pendingSubtitleStream(streams, preferredSubtitleTrack)
         val subtitle =
             pending ?: selectedCaptionTrack?.let { track ->
                 streams.firstOrNull {
@@ -1981,17 +1983,11 @@ class TunerController(
 
     internal fun pendingSubtitleStream(
         streams: List<AribElementaryStream>,
-        wanted: String?,
+        wanted: TisTrack?,
     ): AribElementaryStream? {
-        if (wanted == null) return null
-        return streams.firstOrNull { stream ->
-            TunerSelectionPolicy.isCaptionStream(stream) &&
-                (
-                    wanted == TunerSelectionPolicy.trackIdForSubtitle(stream, 1) ||
-                        wanted == TunerSelectionPolicy.trackIdForSubtitle(stream, 2)
-                ) &&
-                captionInputAllowed(stream) && captionInputFor(stream)?.languages.isNullOrEmpty()
-        }
+        val input = wanted?.captionInput
+        if (input == null || !input.isCurrent || input.languages.isNotEmpty()) return null
+        return streams.firstOrNull { it.sameCaptionSource(input.stream) }
     }
 
     private fun captionInputFor(stream: AribElementaryStream): PlaybackPipeline.CaptionInput? =
@@ -2019,6 +2015,7 @@ class TunerController(
                             TunerSelectionPolicy.captionKind(stream),
                             languageId,
                             captionFactParser = input.parser,
+                            captionInput = input,
                         ),
                     )
                 }
@@ -2158,7 +2155,14 @@ class TunerController(
     @Suppress("LongMethod", "MagicNumber", "MaxLineLength")
     fun setOnSubtitlePesCallback(
         onManagementExpired: (Long, String, PlaybackPipeline.CaptionInput) -> Unit,
-        callback: (Long, PlaybackPipeline.CaptionInput, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
+        callback: (
+            Long,
+            PlaybackPipeline.CaptionInput,
+            ByteArray,
+            CaptionTimestamp,
+            AribBroadcastClock.StatementTime?,
+            Boolean,
+        ) -> Unit,
     ) {
         playbackPipeline.setOnSubtitlePesCallback captionPes@{ generation, trackId, input, pesData, timestamp ->
             val factParser = input.parserForPes() ?: return@captionPes
@@ -2189,6 +2193,7 @@ class TunerController(
                             pesData,
                             CaptionTimestamp.NoPts,
                             AribBroadcastClock.StatementTime(statement.millisOfDay),
+                            false,
                         )
                     }
 
@@ -2196,7 +2201,7 @@ class TunerController(
                     NativeAribCaptionFactParser.Disposition.FRAGMENT_PENDING,
                     -> {
                         // management data / linked途中fragmentはrenderer continuityだけを進め、表示deadlineは作らない。
-                        callback(generation, input, pesData, CaptionTimestamp.NoPts, null)
+                        callback(generation, input, pesData, CaptionTimestamp.NoPts, null, facts.management != null)
                     }
 
                     NativeAribCaptionFactParser.Disposition.STATEMENT_INVALID,
@@ -2214,7 +2219,7 @@ class TunerController(
                 return@captionPes
             }
             if (facts?.disposition != NativeAribCaptionFactParser.Disposition.INVALID) {
-                callback(generation, input, pesData, timestamp, null)
+                callback(generation, input, pesData, timestamp, null, facts?.management != null)
             }
         }
     }
