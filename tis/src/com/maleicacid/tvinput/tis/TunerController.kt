@@ -308,15 +308,7 @@ class TunerController(
     private val sectionPidsDeniedByTuner = mutableSetOf<TsPid>()
     private val casWarningCounts = linkedMapOf<String, Long>()
     private var casWarningGeneration = -1L
-    private val captionLanguagesByPid = ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>()
-    private val captionFactParsers = ConcurrentHashMap<TsPid, NativeAribCaptionFactParser>()
-    private val captionStreamsByPid = ConcurrentHashMap<TsPid, AribElementaryStream>()
-    private val captionOpeningLock = Any()
-    private var captionOpening: CaptionOpening? = null
-
-    private class CaptionOpening(
-        val stream: AribElementaryStream,
-    )
+    private val captionInputs = ConcurrentHashMap<TsPid, PlaybackPipeline.CaptionInput>()
 
     private class CaptionPmt(
         val pid: TsPid,
@@ -361,9 +353,8 @@ class TunerController(
             inputId,
             tvInputSessionId,
             sessionContext,
-            onCaptionInputOpening = ::beginCaptionInput,
-            forgetEmptyCaptionInput = ::forgetEmptyCaptionInput,
-            isCaptionInputCurrent = ::isCaptionInputCurrent,
+            openCaptionInput = ::beginCaptionInput,
+            captionInputAllowed = ::captionInputAllowed,
         )
 
     // close成功後の再生成失敗は次の公開操作で再試行する。閉鎖済みinstanceは再利用しない。
@@ -394,7 +385,7 @@ class TunerController(
     @Suppress("MaxLineLength")
     fun setSectionIngestController(controller: SectionIngestController?) =
         callOnController {
-            clearCaptionPmt()
+            clearCaptionInputs()
             sectionIngestController = controller
         }
 
@@ -489,18 +480,6 @@ class TunerController(
                         { cancelStreamIdDiscoveryOnController() },
                         { closeSectionFiltersOnController() },
                         { casController?.onTunerResourcesReclaimed() },
-                        {
-                            SectionFilterPolicy.completeCleanup(
-                                *captionFactParsers.entries
-                                    .map { (pid, parser) ->
-                                        {
-                                            parser.close()
-                                            captionFactParsers.remove(pid, parser)
-                                            Unit
-                                        }
-                                    }.toTypedArray(),
-                            )
-                        },
                     )
                 },
                 notifyLost = { onTunerResourceLostCallback?.invoke(lostGeneration) },
@@ -1122,7 +1101,7 @@ class TunerController(
     private fun invalidateTuneOnController() {
         currentTune = null
         tuneAccepted = false
-        clearCaptionPmt()
+        clearCaptionInputs()
         failedDynamicPmtPids.clear()
         failedDynamicEcmPids.clear()
         failedDynamicEmmPids.clear()
@@ -1130,23 +1109,7 @@ class TunerController(
         terrestrialEitPids = listOf(TsPid.EIT)
         failedTerrestrialEitPids.clear()
         sectionPidsDeniedByTuner.clear()
-        captionLanguagesByPid.clear()
-        captionStreamsByPid.clear()
         latestBroadcastClockAuthority = null
-    }
-
-    @Suppress("SpreadOperator")
-    private fun closeCaptionParsersOnController() {
-        SectionFilterPolicy.completeCleanup(
-            *captionFactParsers.entries
-                .map { (pid, parser) ->
-                    {
-                        parser.close()
-                        captionFactParsers.remove(pid, parser)
-                        Unit
-                    }
-                }.toTypedArray(),
-        )
     }
 
     private fun resetBeforeTune() =
@@ -1157,7 +1120,6 @@ class TunerController(
             { cancelStreamIdDiscoveryOnController() },
             { closeSectionFiltersOnController() },
             { casController?.clearForResourceLoss() },
-            { closeCaptionParsersOnController() },
         )
 
     private fun initializeAcceptedTune(
@@ -2016,13 +1978,8 @@ class TunerController(
             addAll(captionTracksFor(streams, defaultComponentGroupTags))
         }
 
-    private fun captionLanguagesFor(stream: AribElementaryStream): List<NativeAribCaptionFactParser.Language> {
-        val pid = stream.elementaryPid
-        val languages = captionLanguagesByPid[pid].orEmpty()
-        return languages
-            .takeIf { isCaptionInputCurrent(stream) && captionStreamsByPid[pid]?.sameCaptionSource(stream) == true }
-            .orEmpty()
-    }
+    private fun captionInputFor(stream: AribElementaryStream): PlaybackPipeline.CaptionInput? =
+        captionInputs[stream.elementaryPid]?.takeIf { stream.sameCaptionSource(it.stream) }
 
     private fun captionTracksFor(
         streams: List<AribElementaryStream>,
@@ -2030,8 +1987,8 @@ class TunerController(
     ): List<TisTrack> =
         buildList {
             TunerSelectionPolicy.orderedCaptionStreams(streams, defaultComponentGroupTags).forEach { stream ->
-                val languages = captionLanguagesFor(stream)
-                languages.filter { it.languageTag in 0..1 }.forEach { language ->
+                val input = captionInputFor(stream) ?: return@forEach
+                input.languages.filter { it.languageTag in 0..1 }.forEach { language ->
                     val languageId = language.languageTag + 1
                     add(
                         TisTrack(
@@ -2045,7 +2002,7 @@ class TunerController(
                             stream.dataComponentId,
                             TunerSelectionPolicy.captionKind(stream),
                             languageId,
-                            captionFactParser = captionFactParsers[stream.elementaryPid],
+                            captionFactParser = input.parser,
                         ),
                     )
                 }
@@ -2057,8 +2014,9 @@ class TunerController(
         defaultComponentGroupTags: Set<Int>? = null,
     ): TisTrack? =
         TunerSelectionPolicy.selectSuperimpose(streams, defaultComponentGroupTags)?.let { stream ->
+            val input = captionInputFor(stream) ?: return@let null
             val language =
-                captionLanguagesFor(stream)
+                input.languages
                     .filter { it.languageTag in 0..1 }
                     .minByOrNull { it.languageTag } ?: return@let null
             TisTrack(
@@ -2073,7 +2031,7 @@ class TunerController(
                 "superimpose",
                 language.languageTag + 1,
                 language.automaticPresentationOnReception,
-                captionFactParser = captionFactParsers[stream.elementaryPid],
+                captionFactParser = input.parser,
             )
         }
 
@@ -2124,175 +2082,93 @@ class TunerController(
         updateCaptionPmt(pid, section, facts.elementaryStreams)
     }
 
-    // 字幕の入力構成が変わった場合だけ、Filterの作成と同じ再生ownerで退役させる。
     private fun updateCaptionPmt(
         pid: TsPid,
         section: ByteArray,
         streams: List<AribElementaryStream>,
     ) {
-        val captionByPid =
+        val sources =
             streams
                 .filter { TunerSelectionPolicy.isCaptionStream(it) || TunerSelectionPolicy.isSuperimposeStream(it) }
                 .associateBy { it.elementaryPid }
-        val current = CaptionPmt(pid, section.copyOf(), captionByPid)
-        val pendingPrevious = lastCheckedCaptionPmt?.takeIf { it.section == null }
-        // 退役前に再登場しても、途中で外れた旧入力の配送を再開しない。
-        val allowedDuringRetirement =
-            if (pendingPrevious == null) {
-                captionByPid
-            } else {
-                captionByPid.filter { (sourcePid, stream) ->
-                    stream.sameCaptionSource(pendingPrevious.sources[sourcePid])
-                }
-            }
-        val needsRetirement =
-            synchronized(captionOpeningLock) {
-                captionOpening?.let { opening ->
-                    val stream = opening.stream
-                    if (!stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])) {
-                        // 一度失効した開設は、後続PMTでPIDが戻っても復活させない。
-                        captionOpening = null
-                    }
-                }
-                val needsCleanup =
-                    captionStreamsByPid.values.any { stream ->
-                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
-                    }
-                lastCheckedCaptionPmt =
-                    if (needsCleanup) CaptionPmt(pid, null, allowedDuringRetirement) else current
-                needsCleanup
-            }
-        if (!needsRetirement) {
-            playbackPipeline.retryPendingCaptionClose()
-            return
-        }
         val retired =
-            playbackPipeline.retireCaptionInputs(
-                {
-                    captionStreamsByPid.values.filter { stream ->
-                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
-                    }
-                },
-                ::forgetCaptionInput,
-            )
-        if (retired) lastCheckedCaptionPmt = current
+            synchronized(captionInputs) {
+                lastCheckedCaptionPmt = CaptionPmt(pid, section.copyOf(), sources)
+                captionInputs.values.filter { input ->
+                    val sourcePid = input.stream.elementaryPid
+                    !input.stream.sameCaptionSource(sources[sourcePid]) && captionInputs.remove(sourcePid, input)
+                }
+            }
+        playbackPipeline.retireCaptionInputs(retired)
     }
 
-    private fun isCaptionInputCurrent(stream: AribElementaryStream): Boolean =
+    private fun captionInputAllowed(stream: AribElementaryStream): Boolean =
         lastCheckedCaptionPmt?.let { stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: true
 
-    private fun clearCaptionPmt() {
-        synchronized(captionOpeningLock) {
-            captionOpening = null
-            lastCheckedCaptionPmt = null
-        }
+    private fun clearCaptionInputs() {
+        val retired =
+            synchronized(captionInputs) {
+                lastCheckedCaptionPmt = null
+                captionInputs.values.toList().also { captionInputs.clear() }
+            }
+        playbackPipeline.retireCaptionInputs(retired)
     }
 
-    private fun beginCaptionInput(stream: AribElementaryStream): PlaybackPipeline.CaptionInputOpening {
-        val opening = CaptionOpening(stream)
-        synchronized(captionOpeningLock) {
-            check(isCaptionInputCurrent(stream)) { "確定PMTにない字幕入力です pid=${stream.elementaryPid}" }
-            captionOpening = opening
-        }
-        return PlaybackPipeline.CaptionInputOpening(
-            started = {
-                synchronized(captionOpeningLock) {
-                    check(captionOpening === opening) { "開設中に字幕PES入力が失効しました pid=${stream.elementaryPid}" }
-                    prepareCaptionInput(stream)
-                }
-            },
-            finished = {
-                synchronized(captionOpeningLock) {
-                    if (captionOpening === opening) captionOpening = null
-                }
-            },
-        )
-    }
-
-    // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
-    private fun prepareCaptionInput(stream: AribElementaryStream) {
+    private fun beginCaptionInput(stream: AribElementaryStream): PlaybackPipeline.CaptionInput {
         val pid = stream.elementaryPid
-        if (captionStreamsByPid[pid]?.sameCaptionSource(stream) != true) {
-            forgetCaptionInput(pid)
-            captionStreamsByPid[pid] = stream
-        }
-    }
-
-    // 同じ番組の再開に使う管理・parserがなければ、Filterの解放で登録も終える。
-    private fun forgetEmptyCaptionInput(stream: AribElementaryStream) {
-        synchronized(captionOpeningLock) {
-            val pid = stream.elementaryPid
-            if (!captionFactParsers.containsKey(pid) && !captionLanguagesByPid.containsKey(pid)) {
-                captionStreamsByPid.remove(pid, stream)
+        val input = PlaybackPipeline.CaptionInput(stream) { captionInputs[pid] === it }
+        val previous =
+            synchronized(captionInputs) {
+                check(captionInputAllowed(stream)) { "確定PMTにない字幕入力です pid=$pid" }
+                captionInputFor(stream)?.let { return it }
+                captionInputs.put(pid, input)
             }
-        }
+        previous?.let { playbackPipeline.retireCaptionInputs(listOf(it)) }
+        return input
     }
 
-    private fun forgetCaptionInput(pid: TsPid) {
-        captionStreamsByPid.remove(pid)
-        captionLanguagesByPid.remove(pid)
-        captionFactParsers[pid]?.let { parser ->
-            parser.close()
-            captionFactParsers.remove(pid, parser)
-        }
-    }
-
-    private fun captionPidFrom(trackId: String): TsPid? =
-        trackId
-            .substringAfter(':', "")
-            .substringBefore(':')
-            .toIntOrNull()
-            ?.let(TsPid::fromOrNull)
-
-    fun setOnSubtitleContinuityLostCallback(callback: (Long, String) -> Unit) {
-        playbackPipeline.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            val pid = captionPidFrom(trackId)
-            if (pid != null) {
-                captionFactParsers[pid]?.reset()
-                captionLanguagesByPid.remove(pid)
+    fun setOnSubtitleContinuityLostCallback(callback: (Long, String, PlaybackPipeline.CaptionInput) -> Unit) {
+        playbackPipeline.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
+            if (input.isCurrent) {
+                input.parser?.reset()
+                input.languages = emptyList()
+                callback(generation, trackId, input)
             }
-            callback(generation, trackId)
         }
     }
 
     // 同じ入力の検証、期限更新と配送を再生owner上で順に処理する。
     @Suppress("LongMethod", "MagicNumber", "MaxLineLength")
     fun setOnSubtitlePesCallback(
-        onManagementExpired: (Long, String) -> Unit,
-        callback: (Long, String, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
+        onManagementExpired: (Long, String, PlaybackPipeline.CaptionInput) -> Unit,
+        callback: (Long, PlaybackPipeline.CaptionInput, ByteArray, CaptionTimestamp, AribBroadcastClock.StatementTime?) -> Unit,
     ) {
-        playbackPipeline.setOnSubtitlePesCallback captionPes@{ generation, trackId, pesData, timestamp ->
-            val pid = captionPidFrom(trackId)
-            if (pid == null) {
-                callback(generation, trackId, pesData, timestamp, null)
-                return@captionPes
-            }
-            val isSuperimpose = trackId.startsWith("superimpose:")
-            val factParser = captionFactParsers.computeIfAbsent(pid) { NativeAribCaptionFactParser(isSuperimpose) }
+        playbackPipeline.setOnSubtitlePesCallback captionPes@{ generation, trackId, input, pesData, timestamp ->
+            val factParser = input.parserForPes() ?: return@captionPes
             val receivedAtMillis = SystemClock.elapsedRealtime()
             val facts = factParser.ingest(pesData, receivedAtMillis)
+            if (!input.isCurrent) return@captionPes
             if (facts?.managementExpired == true) {
-                captionLanguagesByPid.remove(pid)
+                input.languages = emptyList()
                 // 管理失効は同じ入力順で既存の字幕continuity初期化へ配送する。
-                onManagementExpired(generation, trackId)
+                onManagementExpired(generation, trackId, input)
             }
             facts?.management?.let { management ->
-                captionLanguagesByPid[pid] = management.languages
-                playbackPipeline.scheduleCaptionManagementExpiry(trackId, receivedAtMillis) { currentGeneration ->
-                    if (captionFactParsers[pid] === factParser && captionLanguagesByPid.remove(pid) != null) {
-                        factParser.reset()
-                        onManagementExpired(currentGeneration, trackId)
-                    }
+                input.languages = management.languages
+                playbackPipeline.scheduleCaptionManagementExpiry(input, receivedAtMillis) { currentGeneration ->
+                    input.languages = emptyList()
+                    factParser.reset()
+                    onManagementExpired(currentGeneration, trackId, input)
                 }
             }
 
-            if (isSuperimpose && captionStreamsByPid[pid]?.captionTiming == 0x02) {
+            if (TunerSelectionPolicy.isSuperimposeStream(input.stream) && input.stream.captionTiming == 0x02) {
                 when (facts?.disposition) {
                     NativeAribCaptionFactParser.Disposition.STATEMENT_TIMED -> {
                         val statement = facts.statementTime ?: return@captionPes
                         callback(
                             generation,
-                            trackId,
+                            input,
                             pesData,
                             CaptionTimestamp.NoPts,
                             AribBroadcastClock.StatementTime(statement.millisOfDay),
@@ -2303,7 +2179,7 @@ class TunerController(
                     NativeAribCaptionFactParser.Disposition.FRAGMENT_PENDING,
                     -> {
                         // management data / linked途中fragmentはrenderer continuityだけを進め、表示deadlineは作らない。
-                        callback(generation, trackId, pesData, CaptionTimestamp.NoPts, null)
+                        callback(generation, input, pesData, CaptionTimestamp.NoPts, null)
                     }
 
                     NativeAribCaptionFactParser.Disposition.STATEMENT_INVALID,
@@ -2313,7 +2189,7 @@ class TunerController(
                     -> {
                         Log.w(
                             LogTags.TIS,
-                            "Timing=10 superimposeのinvalid/未分類data-groupをfail-closedで破棄します pid=$pid " +
+                            "Timing=10 superimposeのinvalid/未分類data-groupをfail-closedで破棄します pid=${input.stream.elementaryPid} " +
                                 "generation=$generation disposition=${facts?.disposition}",
                         )
                     }
@@ -2321,7 +2197,7 @@ class TunerController(
                 return@captionPes
             }
             if (facts?.disposition != NativeAribCaptionFactParser.Disposition.INVALID) {
-                callback(generation, trackId, pesData, timestamp, null)
+                callback(generation, input, pesData, timestamp, null)
             }
         }
     }
@@ -2500,14 +2376,6 @@ class TunerController(
         release { playbackPipeline.release() }
         release { cancelStreamIdDiscoveryOnController() }
         release { closeSectionFiltersOnController() }
-        captionLanguagesByPid.clear()
-        captionFactParsers.entries.toList().forEach { (pid, parser) ->
-            release {
-                parser.close()
-                captionFactParsers.remove(pid, parser)
-            }
-        }
-        captionStreamsByPid.clear()
         latestBroadcastClockAuthority = null
         release {
             casController?.close()

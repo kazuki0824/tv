@@ -1393,7 +1393,7 @@ class PlaybackFilterAdmissionTest {
             try {
                 fixture.whileOwnerBlocked { deliver(caption, Array(16 * 1024) { restartEvent() }) }
                 fixture.drain()
-                assertEquals(null, ReflectionHelpers.getField<Filter?>(fixture.pipeline, "subtitleFilter"))
+                assertEquals(null, captionFilterOf(fixture.pipeline))
                 assertEquals(1, nativeCaption.closes)
                 assertTrue(ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup").hasPending)
                 val videoEvent = mediaEvent(1L)
@@ -3218,13 +3218,13 @@ class PlaybackFilterAdmissionTest {
                 "onVideoUnavailable",
                 { failure: PlaybackPipeline.PlaybackUnavailable -> unavailable += failure },
             )
-            ReflectionHelpers.setField(pipeline, "onSubtitleContinuityLost", { _: Long, _: String ->
+            ReflectionHelpers.setField(pipeline, "onSubtitleContinuityLost", { _: Long, _: String, _: PlaybackPipeline.CaptionInput ->
                 captionDiscontinuities++
             })
             ReflectionHelpers.setField(
                 pipeline,
                 "onSubtitlePes",
-                { _: Long, _: String, payload: ByteArray, _: Any -> captionPayloads += payload },
+                { _: Long, _: String, _: PlaybackPipeline.CaptionInput, payload: ByteArray, _: Any -> captionPayloads += payload },
             )
         }
 
@@ -3249,11 +3249,6 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(session, "currentService", selection.serviceKey)
             ReflectionHelpers.setField(session, "publishedTracks", emptySet<TvTrackInfo>())
             ReflectionHelpers.setField(session, "latestVideoMetadataByProgramKey", linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>())
-            ReflectionHelpers.setField(
-                controller,
-                "captionLanguagesByPid",
-                java.util.concurrent.ConcurrentHashMap<TsPid, List<com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser.Language>>(),
-            )
             ReflectionHelpers.setField(session, "dualMonoPresentation", PlaybackPipeline.DualMonoPresentation.MAIN)
             ReflectionHelpers.setField(session, "preferredAudioTrackId", TunerSelectionPolicy.trackIdForAudio(selection.audio!!))
             val programs =
@@ -3385,7 +3380,7 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(pipeline, "videoAvailabilityMode", mode)
         }
 
-        fun currentCaptionFilter(): Filter = ReflectionHelpers.getField(pipeline, "subtitleFilter")
+        fun currentCaptionFilter(): Filter = checkNotNull(captionFilterOf(pipeline))
 
         fun avFilter(audio: Boolean): Filter {
             val stream =
@@ -3404,7 +3399,6 @@ class PlaybackFilterAdmissionTest {
         fun captionFilter(): Filter {
             val stream = AribElementaryStream(TsPid(0x103), 0x06, null, null, null, isCaption = true)
             val filter = invoke("createAndStartCaptionPesFilter", tuner, stream, "caption", false) as Filter
-            ReflectionHelpers.setField(pipeline, "subtitleFilter", filter)
             return filter
         }
 

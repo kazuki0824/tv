@@ -68,11 +68,6 @@ class TunerFrontendLeaseTransitionTest {
     fun captionManagementAloneDeterminesAdvertisedLanguages() {
         val controller = controller()
         try {
-            val languages =
-                ReflectionHelpers.getField<java.util.concurrent.ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>>(
-                    controller,
-                    "captionLanguagesByPid",
-                )
             val caption = AribElementaryStream(TsPid(0x130), 6, null, null, null, isCaption = true)
             val superimpose = caption.copy(elementaryPid = TsPid(0x138), isCaption = false, isSuperimpose = true)
             val streams = listOf(caption, superimpose)
@@ -103,12 +98,15 @@ class TunerFrontendLeaseTransitionTest {
             }
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
 
+            val captionInput = captionInputsOf(controller).getValue(caption.elementaryPid)
+            val superimposeInput = captionInputsOf(controller).getValue(superimpose.elementaryPid)
+
             fun language(tag: Int) = NativeAribCaptionFactParser.Language(tag, "jpn", 0, true, null, 0, 0, 0)
-            languages[caption.elementaryPid] = listOf(language(2))
-            languages[superimpose.elementaryPid] = listOf(language(7))
+            captionInput.languages = listOf(language(2))
+            superimposeInput.languages = listOf(language(7))
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
-            languages[caption.elementaryPid] = listOf(language(0), language(1), language(2))
-            languages[superimpose.elementaryPid] = listOf(language(1))
+            captionInput.languages = listOf(language(0), language(1), language(2))
+            superimposeInput.languages = listOf(language(1))
             val tracks = controller.tracksFor(streams)
             check(tracks.map { it.captionLanguageId } == listOf(1, 2))
             for (track in tracks) {
@@ -116,7 +114,8 @@ class TunerFrontendLeaseTransitionTest {
                 check(AribCaptionController.shouldDrawCaption(true, track.id, TunerSelectionPolicy.subtitleSourceId(caption)))
             }
             check(controller.superimposeTrackFor(streams)?.captionLanguageId == 2)
-            languages.clear()
+            captionInput.languages = emptyList()
+            superimposeInput.languages = emptyList()
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
         } finally {
             controller.release()

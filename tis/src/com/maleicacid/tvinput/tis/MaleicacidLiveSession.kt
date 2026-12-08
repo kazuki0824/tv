@@ -160,11 +160,13 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
-        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            onSubtitleContinuityLost(generation, trackId)
+        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
+            onSubtitleContinuityLost(generation, trackId, input)
         }
         tunerController.setOnSubtitlePesCallback(
-            { generation, trackId -> onSubtitleContinuityLost(generation, trackId, selectedSourceOnly = true) },
+            { generation, trackId, input ->
+                onSubtitleContinuityLost(generation, trackId, input, selectedSourceOnly = true)
+            },
             ::onSubtitlePes,
         )
         tunerController.setOnBroadcastClockUpdatedCallback {
@@ -188,10 +190,11 @@ class MaleicacidLiveSession(
     private fun onSubtitleContinuityLost(
         generation: Long,
         trackId: String,
+        input: PlaybackPipeline.CaptionInput,
         selectedSourceOnly: Boolean = false,
     ) {
         enqueueSessionAction {
-            if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+            if (input.isCurrent && PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
                 val sourceId = trackId.takeIf { selectedSourceOnly }
                 if (trackId.startsWith("superimpose:")) {
                     superimposeController.flushForSubtitleContinuityLoss(sourceId)
@@ -205,16 +208,17 @@ class MaleicacidLiveSession(
 
     private fun onSubtitlePes(
         generation: Long,
-        trackId: String,
+        input: PlaybackPipeline.CaptionInput,
         pesData: ByteArray,
         timestamp: CaptionTimestamp,
         broadcastStatementTime: AribBroadcastClock.StatementTime?,
     ) {
         enqueueSessionAction {
-            if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
+            if (input.isCurrent && PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
                 // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
                 // 新たに検出したlanguage_tagを選択できるよう、TIFのtrack一覧を再構築する。
                 latestService?.let(::updateTracks)
+                val trackId = input.sourceId
                 if (trackId.startsWith("superimpose:")) {
                     if (broadcastStatementTime != null) {
                         superimposeController.onBroadcastTimedPesData(trackId, pesData, broadcastStatementTime)
