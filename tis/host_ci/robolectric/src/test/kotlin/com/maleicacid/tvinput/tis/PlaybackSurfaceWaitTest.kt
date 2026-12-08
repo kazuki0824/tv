@@ -728,7 +728,14 @@ class PlaybackSurfaceWaitTest {
         check(cancelled.closes == 1 && cancelled.unreadBytes == 4 && pipeline.hasPendingCaptionClose())
         check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
         cancelled.closeResult = Tuner.RESULT_SUCCESS
-        controller.onSection(pmtPid, withoutCaption)
+        var notified = false
+        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        executor.callControl(5_000L) {
+            controller.onSection(pmtPid, sectionBytes("02b0120001ed0000e101f00003e101f000534fc0f9"))
+            check(notified && cancelled.closes == 1)
+        }
+        executor.callControl(5_000L) {}
         check(cancelled.closes == 2 && cancelled.unreadBytes == 0 && cancelled.readSizes.isEmpty())
         check(!pipeline.hasPendingCaptionClose())
         controller.onSection(pmtPid, withoutCaption)

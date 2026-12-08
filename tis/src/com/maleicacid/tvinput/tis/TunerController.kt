@@ -2152,15 +2152,17 @@ class TunerController(
                     }
                 }
                 val needsCleanup =
-                    playbackPipeline.hasPendingCaptionClose() ||
-                        captionStreamsByPid.values.any { stream ->
-                            !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
-                        }
+                    captionStreamsByPid.values.any { stream ->
+                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
+                    }
                 lastCheckedCaptionPmt =
                     if (needsCleanup) CaptionPmt(pid, null, allowedDuringRetirement) else current
                 needsCleanup
             }
-        if (!needsRetirement) return
+        if (!needsRetirement) {
+            playbackPipeline.retryPendingCaptionClose()
+            return
+        }
         val retired =
             playbackPipeline.retireCaptionInputs(
                 {

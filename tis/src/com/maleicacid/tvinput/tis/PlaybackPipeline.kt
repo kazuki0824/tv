@@ -123,6 +123,7 @@ class PlaybackPipeline(
     private var subtitleMissingPtsSamples: Int = 0
     private val released = AtomicBoolean(false)
     private val resourceCleanup = ResourceCleanup()
+    private val captionCloseRetryQueued = AtomicBoolean(false)
     private val dataPathProgress = PlaybackDataPathProgress()
     // DEBUG診断専用。再生制御・資源会計には使用しない。
 
@@ -1180,6 +1181,22 @@ class PlaybackPipeline(
         }
 
     fun hasPendingCaptionClose(): Boolean = resourceCleanup.hasPendingOwnedBy { it is AribElementaryStream }
+
+    fun retryPendingCaptionClose() {
+        if (!hasPendingCaptionClose() || !captionCloseRetryQueued.compareAndSet(false, true)) return
+        executor.executeCallback(
+            control = true,
+            isReleased = released::get,
+            onFailure = { Log.w(LogTags.TIS, "字幕Filterの解放再試行を投入できません", it) },
+            onDiscard = { captionCloseRetryQueued.set(false) },
+        ) {
+            try {
+                resourceCleanup.retryOwnedBy { it is AribElementaryStream }
+            } finally {
+                captionCloseRetryQueued.set(false)
+            }
+        }
+    }
 
     fun refreshCaptionInputs(
         generation: Long,
