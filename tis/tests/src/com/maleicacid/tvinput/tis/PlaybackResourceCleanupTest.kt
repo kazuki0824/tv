@@ -22,7 +22,7 @@ class PlaybackResourceCleanupTest {
             PlaybackPipeline.releaseDecoderOutput(cleanup, codecOwner) {
                 check(!codecClosed)
                 outputAttempts++
-                error("output解放失敗")
+                throw UnsupportedOperationException("output解放失敗")
             }
             PlaybackPipeline.completeDecoderRelease(cleanup, codecOwner, release = {
                 if (rejectParent) error("codec解放失敗")
@@ -53,7 +53,7 @@ class PlaybackResourceCleanupTest {
             executor.executeData {
                 PlaybackPipeline.completeCurrentDecoderOutputAction(
                     onFailure = { error ->
-                        check(error is IllegalStateException)
+                        check(error is UnsupportedOperationException)
                         PlaybackPipeline.completePlaybackFailureAction(7L, notifications::add) {
                             cleanup.requireComplete()
                         }
@@ -61,7 +61,7 @@ class PlaybackResourceCleanupTest {
                 ) {
                     val result =
                         PlaybackPipeline.releaseDecoderOutput(cleanup) {
-                            if (reject) error("output解放失敗")
+                            if (reject) throw UnsupportedOperationException("output解放失敗")
                             owned = false
                         }
                     result.getOrThrow()
@@ -89,14 +89,14 @@ class PlaybackResourceCleanupTest {
         var calls = 0
         val release = {
             calls++
-            if (reject) error("current output解放失敗")
+            if (reject) throw UnsupportedOperationException("current output解放失敗")
             owned = false
         }
         val failure =
             runCatching {
                 PlaybackPipeline.releaseDecoderOutput(cleanup, release = release).getOrThrow()
             }.exceptionOrNull()
-        check(failure is IllegalStateException && owned && cleanup.hasPending && calls == 1)
+        check(failure is UnsupportedOperationException && owned && cleanup.hasPending && calls == 1)
         reject = false
         cleanup.retry()
         cleanup.requireComplete()
@@ -113,7 +113,7 @@ class PlaybackResourceCleanupTest {
         var calls = 0
         PlaybackPipeline.releaseDecoderOutput(cleanup) {
             calls++
-            if (reject) error("stale output release失敗")
+            if (reject) throw UnsupportedOperationException("stale output release失敗")
             owned = false
         }
         check(owned && cleanup.hasPending && calls == 1)

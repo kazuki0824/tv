@@ -2146,22 +2146,29 @@ class PlaybackFilterAdmissionTest {
         checkReclaimedOutputRelease(consumedAudio = true, stale = false)
         checkReclaimedOutputRelease(consumedAudio = false, stale = false)
         checkReclaimedOutputRelease(consumedAudio = false, stale = true)
-        checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(MediaCodec.CodecException.ERROR_RECLAIMED)
-        checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(-13)
+        checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0))
+        checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(codecException(-13, 0))
+        val invalidOutputState = IllegalStateException("Codecが実行状態にありません")
+        checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(invalidOutputState)
         for (audio in listOf(false, true)) {
-            checkRejectedDirectOutputRelease(audio, reclaim = false)
-            checkRejectedDirectOutputRelease(audio, reclaim = true)
+            // Android 15の同期出力返却はEACCESに既定の終端区分を使う。
+            checkRejectedDirectOutputRelease(audio, codecException(-13, 0), reclaim = false)
+            checkRejectedDirectOutputRelease(audio, codecException(-13, 0), reclaim = true)
+            checkRejectedDirectOutputRelease(audio, invalidOutputState, reclaim = false)
+            checkRejectedDirectOutputRelease(audio, invalidOutputState, reclaim = false, flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
         }
     }
 
     private fun checkRejectedDirectOutputRelease(
         audio: Boolean,
+        failure: IllegalStateException,
         reclaim: Boolean,
+        flags: Int = 0,
     ) {
         Fixture().use { fixture ->
             ShadowMediaCodecList.reset()
             fixture.audioSelection()
-            fixture.decoder(audio = audio)
+            fixture.decoder(audio = audio, stopOnFailure = true)
             val codec = fixture.attachCodec(audio = audio)
             val native = Shadow.extract<NativeCodec>(codec)
             val cleanup = ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup")
@@ -2176,9 +2183,8 @@ class PlaybackFilterAdmissionTest {
                 )
             }
             native.onDiscard = { outputAttempts++ }
-            // Android 15の同期出力返却はEACCESに既定の終端区分を使う。
-            native.nextDiscardFailure = codecException(-13, 0)
-            postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 0, 0L, 0) })
+            native.nextDiscardFailure = failure
+            postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 0, 0L, flags) })
             assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertEquals(2, cleanupAttempts)
@@ -2188,6 +2194,7 @@ class PlaybackFilterAdmissionTest {
             val expected =
                 when {
                     reclaim -> PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
+                    audio && failure !is MediaCodec.CodecException -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_UNAVAILABLE
                     audio -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
                     else -> PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
                 }
@@ -2232,22 +2239,27 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(errorCode: Int) {
+    private fun checkRejectedAudioRetainsOutputUntilCodecReleaseSucceeds(outputFailure: IllegalStateException) {
         Fixture().use { fixture ->
             ShadowMediaCodecList.reset()
             fixture.decoder()
             fixture.attachCodec()
             // EACCESが失効させるのは該当indexだけ。Codec回収では別のindexも退役する。
+            val errorCode = (outputFailure as? MediaCodec.CodecException)?.errorCode
             val outputCount = if (errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) 2 else 1
             val codec = fixture.prepareConsumedAudioOutput(outputCount)
             val native = Shadow.extract<NativeCodec>(codec)
             var outputAttempts = 0
             native.onDiscard = { outputAttempts++ }
-            native.nextDiscardFailure = codecException(errorCode, 0)
+            native.nextDiscardFailure = outputFailure
             native.onDecoderRelease = { if (native.decoderReleases <= 2) error("Codec本体解放に失敗") }
             fixture.postAudioConsumed()
             assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
             fixture.drain()
+            if (errorCode == null) {
+                deliverRenderErrorCallback(fixture, codec, Int.MIN_VALUE)
+                fixture.drain()
+            }
 
             val retained = ReflectionHelpers.getField<Map<Int, *>>(fixture.pipeline, "outstandingAudioOutputs")
             assertEquals(outputCount, retained.size)
@@ -2481,7 +2493,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(7L, failure.generation)
             assertEquals(1, native.decoderReleases)
             assertTrue(native.releasedIndexes.isEmpty())
-            assertEquals(-13, native.nextDiscardFailure?.errorCode)
+            assertEquals(-13, (native.nextDiscardFailure as? MediaCodec.CodecException)?.errorCode)
         }
     }
 
@@ -3759,7 +3771,7 @@ class PlaybackFilterAdmissionTest {
 
         var onInputQueue: () -> Unit = {}
         var onOutputRelease: () -> Unit = {}
-        var nextDiscardFailure: MediaCodec.CodecException? = null
+        var nextDiscardFailure: IllegalStateException? = null
         var onDiscard: () -> Unit = {}
 
         companion object {

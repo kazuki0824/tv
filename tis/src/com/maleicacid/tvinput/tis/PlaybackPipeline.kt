@@ -1800,7 +1800,7 @@ class PlaybackPipeline(
                     release = release,
                 )
             result.getOrElse { error ->
-                if (error is MediaCodec.CodecException) throw error
+                if (error is MediaCodec.CodecException || isStateError(error)) throw error
                 throw IllegalStateException("MediaCodec出力bufferの解放が未完了です", error)
             }
         }
@@ -2419,8 +2419,7 @@ class PlaybackPipeline(
         ): MediaCodec.CodecException? {
             val outputNoLongerHeld = isObsoleteSurface(failure) || isOutputOwnershipLost(failure)
             // Executing状態を失ったCodecは同じindexの非描画返却も受理しない。
-            val invalidCodecState = failure is IllegalStateException && failure !is MediaCodec.CodecException
-            if (outputNoLongerHeld || invalidCodecState || hasReclaimedCodec()) return null
+            if (outputNoLongerHeld || isStateError(failure) || hasReclaimedCodec()) return null
             Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
             return releaseDecoderOutput(
                 resourceCleanup,
@@ -3961,6 +3960,8 @@ class PlaybackPipeline(
         private fun isOutputOwnershipLost(error: Throwable?): Boolean =
             error is MediaCodec.CodecException && error.errorCode == CODEC_OUTPUT_EACCES
 
+        private fun isStateError(err: Throwable) = err is IllegalStateException && err !is MediaCodec.CodecException
+
         internal fun releaseDecoderOutput(
             cleanup: ResourceCleanup,
             owner: Any? = null,
@@ -3968,7 +3969,7 @@ class PlaybackPipeline(
             onReclaimed: (MediaCodec.CodecException) -> Unit = {},
             release: () -> Unit,
         ): Result<Unit> {
-            var terminal: MediaCodec.CodecException? = null
+            var terminal: IllegalStateException? = null
             val result =
                 cleanup.releaseOwned("MediaCodec出力buffer", owner) {
                     // 他の資源の解放を待つ間にも回収通知は到着する。初回と再試行の両方で確認する。
@@ -3992,6 +3993,9 @@ class PlaybackPipeline(
                                 throw error
                             }
                         }
+                    } catch (error: IllegalStateException) {
+                        // 非実行状態では停止まで同じindexの返却を受理しない。
+                        terminal = error
                     }
                 }
             return terminal?.let { Result.failure(it) } ?: result
