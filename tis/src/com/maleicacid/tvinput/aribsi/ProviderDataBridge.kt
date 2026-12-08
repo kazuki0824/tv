@@ -243,6 +243,7 @@ object ProviderDataBridge {
                     .put("languages", JSONArray(observation.languages))
                     .put("complete", observation.complete)
                     .put("requiresSameSectionDay", observation.requiresSameSectionDay)
+                    .put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
             },
         )
 

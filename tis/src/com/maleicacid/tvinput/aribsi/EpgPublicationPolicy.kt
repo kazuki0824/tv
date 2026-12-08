@@ -2,7 +2,6 @@ package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
-import java.util.concurrent.TimeUnit
 
 /** 現在の収集に属する放送事実から、Program公開と削除の根拠を作る唯一のowner。 */
 internal class EpgPublicationPolicy {
@@ -76,7 +75,7 @@ internal class EpgPublicationPolicy {
         // 記述子の補完前に、元のeventを採否の判定に使う。
         val acceptedSources = accepted.toHashSet()
         return Publication(
-            mergeExtended(accepted, selected, currentInstances),
+            EpgScheduleDetails.merge(accepted, selected, currentInstances),
             windows,
             authoritative,
             events.filterNot(acceptedSources::contains),
@@ -108,108 +107,6 @@ internal class EpgPublicationPolicy {
             }
             accept
         }
-    }
-
-    private fun mergeExtended(
-        basics: List<AribEvent>,
-        selected: List<AribEvent>,
-        instances: List<EitInstanceState>,
-    ): List<AribEvent> {
-        val occurrences = selected.groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
-        val completeSchedules =
-            instances
-                .filter { EpgSectionPolicy.isExtendedSchedule(it.tableId) && it.isCompleteAndSafe() }
-                .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
-        val detailTableDays =
-            selected
-                .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                .groupBy({ Triple(it.serviceKey, it.source.tableId, it.source.pid) }, ::scheduleFirstDay)
-                .mapValues { (_, days) -> days.toSet() }
-        return basics.map { basic ->
-            val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
-            val candidates =
-                sameOccurrence
-                    .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                    .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                    .asReversed()
-            val merged =
-                if (candidates.isEmpty() || candidates.singleOrNull() === basic) {
-                    basic
-                } else {
-                    mergeExtendedLanguages(basic, candidates)
-                }
-            val absent = absentScheduleDetails(basic.serviceKey, sameOccurrence, completeSchedules, detailTableDays)
-            if (absent.isEmpty()) {
-                merged
-            } else {
-                merged.copy(observedScheduleDetails = absent + merged.observedScheduleDetails)
-            }
-        }
-    }
-
-    // 表の掲載初日が一致したとき、または空表が保存済み詳細と同じ掲載日欄を表すときに欠落を通知する。
-    @Suppress("MagicNumber", "DestructuringDeclaration")
-    private fun absentScheduleDetails(
-        serviceKey: ServiceKey,
-        sameOccurrence: List<AribEvent>,
-        completeSchedules: Map<Triple<ServiceKey, Int, TsPid>, EitInstanceState>,
-        detailTableDays: Map<Triple<ServiceKey, Int, TsPid>, Set<Long?>>,
-    ): Map<AribProgramSource, AribScheduleDetailObservation> {
-        val observed = sameOccurrence.mapTo(hashSetOf()) { it.source.pid to it.source.tableId }
-        return sameOccurrence
-            .filter { it.source.tableId in 0x50..0x57 || it.source.tableId in 0x60..0x67 }
-            .mapNotNull { event ->
-                val source = event.source
-                val detailTableId = source.tableId + 8
-                if (source.pid to detailTableId in observed) return@mapNotNull null
-                val key = Triple(serviceKey, detailTableId, source.pid)
-                val detail = completeSchedules[key] ?: return@mapNotNull null
-                val firstDay = scheduleFirstDay(event) ?: return@mapNotNull null
-                val days = detailTableDays[key]
-                if (days != null && days != setOf(firstDay)) return@mapNotNull null
-                source.copy(tableId = detail.tableId, version = detail.version) to
-                    AribScheduleDetailObservation(emptySet(), complete = true, requiresSameSectionDay = days == null)
-            }.toMap()
-    }
-
-    // TR-B15 表13-9。JSTの開始日と4日表内の64-sectionごとの日欄から表の掲載初日を求める。
-    @Suppress("MagicNumber")
-    private fun scheduleFirstDay(event: AribEvent): Long? =
-        if (event.timingState == EitTimingState.DEFINED) {
-            Math.floorDiv(event.startTimeMillis + TimeUnit.HOURS.toMillis(9), TimeUnit.DAYS.toMillis(1)) -
-                event.source.sectionNumber / 64
-        } else {
-            null
-        }
-
-    // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
-    @Suppress("DestructuringDeclaration")
-    private fun mergeExtendedLanguages(
-        basic: AribEvent,
-        candidates: List<AribEvent>,
-    ): AribEvent {
-        val texts = mutableListOf<AribExtendedEventText>()
-        val items = mutableListOf<AribExtendedItem>()
-        val seenLanguages = mutableSetOf<String>()
-        val observedScheduleDetails = linkedMapOf<AribProgramSource, AribScheduleDetailObservation>()
-        for (candidate in candidates) {
-            val (_, candidateTexts, candidateItems) = candidate.descriptors
-            // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
-            val selectedTexts = candidateTexts.filterNot { it.languageCode in seenLanguages }
-            val selectedItems = candidateItems.filterNot { it.languageCode in seenLanguages }
-            texts += selectedTexts
-            items += selectedItems
-            val languages = selectedTexts.map { it.languageCode }.toMutableSet()
-            selectedItems.mapTo(languages) { it.languageCode }
-            seenLanguages += languages
-            if (EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)) {
-                observedScheduleDetails[candidate.source] = candidate.descriptors.scheduleDetailObservation(languages)
-            }
-        }
-        return basic.copy(
-            descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
-            observedScheduleDetails = observedScheduleDetails,
-        )
     }
 
     private fun isDeclaredSource(
@@ -287,9 +184,6 @@ internal class EpgPublicationPolicy {
     companion object {
         private const val EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID = 0x4e
 
-        private fun hasExtended(event: AribEvent): Boolean =
-            event.descriptors.extendedItems.isNotEmpty() || event.descriptors.extendedTexts.isNotEmpty()
-
         private fun isActualPresentFollowing(instance: EitInstanceState): Boolean =
             instance.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && instance.currentNextIndicator
 
@@ -317,11 +211,3 @@ internal class EpgPublicationPolicy {
         private fun identity(event: AribEvent): String = ProviderDataBridge.buildProgramKey(event.serviceKey, event.eventId)
     }
 }
-
-@Suppress("MagicNumber")
-internal fun AribEventDescriptors.scheduleDetailObservation(languages: Set<String>): AribScheduleDetailObservation =
-    AribScheduleDetailObservation(
-        languages,
-        diagnostics.truncatedDescriptorLoop == null &&
-            diagnostics.descriptorDiagnostics.none { it.descriptor.tag == 0x4e },
-    )

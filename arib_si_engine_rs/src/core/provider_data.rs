@@ -123,6 +123,8 @@ struct ScheduleDetailObservationV1 {
     complete: bool,
     #[serde(default)]
     requires_same_section_day: bool,
+    #[serde(default)]
+    incomplete_languages: BTreeSet<String>,
 }
 
 impl ScheduleDetailObservationV1 {
@@ -135,9 +137,10 @@ impl ScheduleDetailObservationV1 {
         }
     }
 
-    fn replaces(&self, previous: ScheduleDetailSourceV1) -> bool {
+    fn replaces(&self, previous: ScheduleDetailSourceV1, language: &str) -> bool {
         let source = self.source();
         self.complete
+            && !self.incomplete_languages.contains(language)
             && source.replaces(previous)
             && (!self.requires_same_section_day
                 || (source.table_id == previous.table_id
@@ -910,7 +913,9 @@ fn schedule_detail_observations(
         if !source.is_valid()
             || !observation.languages.is_subset(&languages)
             || (observation.requires_same_section_day
-                && (!observation.complete || !observation.languages.is_empty()))
+                && (!observation.complete
+                    || !observation.languages.is_empty()
+                    || !observation.incomplete_languages.is_empty()))
         {
             return None;
         }
@@ -931,8 +936,11 @@ fn merge_partial_schedule_details(
     // 不完全な言語は受理できた本文と項目だけを更新し、見えなかった既存項目を残す。
     let partial = observed
         .iter()
-        .filter(|observation| !observation.complete)
-        .flat_map(|observation| &observation.languages)
+        .flat_map(|observation| {
+            observation.languages.iter().filter(|language| {
+                !observation.complete || observation.incomplete_languages.contains(*language)
+            })
+        })
         .collect::<BTreeSet<_>>();
     let texts = stored.extended_texts.iter().filter(|previous| {
         partial.contains(&previous.language_code)
@@ -942,13 +950,27 @@ fn merge_partial_schedule_details(
                 .any(|text| text.language_code == previous.language_code)
     });
     let items = stored.extended_items.iter().filter(|previous| {
+        let same_heading = |item: &&ExtendedItemV1| {
+            item.language_code == previous.language_code && item.description == previous.description
+        };
+        let heading_is_unique = !previous.description.is_empty()
+            && stored
+                .extended_items
+                .iter()
+                .filter(same_heading)
+                .take(2)
+                .count()
+                == 1
+            && incoming
+                .extended_items
+                .iter()
+                .filter(same_heading)
+                .take(2)
+                .count()
+                == 1;
         partial.contains(&previous.language_code)
-            && !incoming.extended_items.iter().any(|item| {
-                item == *previous
-                    || (!previous.description.is_empty()
-                        && item.language_code == previous.language_code
-                        && item.description == previous.description)
-            })
+            && !heading_is_unique
+            && !incoming.extended_items.contains(previous)
     });
     let texts = texts.cloned().collect::<Vec<_>>();
     let items = items.cloned().collect::<Vec<_>>();
@@ -968,7 +990,9 @@ fn updated_detail_languages(
         .get_or_insert_with(BTreeMap::new);
     for (language, source) in stored.schedule_detail_sources.iter().flatten() {
         if details.contains_key(language)
-            || observed.iter().any(|current| current.replaces(*source))
+            || observed
+                .iter()
+                .any(|current| current.replaces(*source, language))
         {
             // 同じ送出元を再取得できたときは、言語の消失も反映する。
             updated.insert(language.clone());
@@ -2484,6 +2508,47 @@ mod provider_data_tests {
         assert!(complete.success, "{complete:?}");
         let stored: serde_json::Value = serde_json::from_str(&complete.json).unwrap();
         assert_eq!(stored["extendedItems"], request["extendedItems"]);
+
+        let english = serde_json::json!({
+            "parseStatus":"OK","languageCode":"eng","description":"Music","text":"Performer"
+        });
+        let mut bilingual = request.clone();
+        bilingual["extendedItems"]
+            .as_array_mut()
+            .unwrap()
+            .extend([director, english.clone()]);
+        bilingual["observedScheduleDetails"][0]["languages"] = serde_json::json!(["jpn", "eng"]);
+        let previous = build_program_provider_data(&bilingual.to_string(), None);
+        assert!(previous.success, "{previous:?}");
+        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["eng"]);
+        let partial =
+            build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+        assert!(partial.success, "{partial:?}");
+        let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
+        assert_eq!(
+            stored["extendedItems"],
+            serde_json::json!([request["extendedItems"][0], english])
+        );
+
+        let mut repeated = request.clone();
+        let mut another_production = request["extendedItems"][0].clone();
+        another_production["text"] = serde_json::json!("制作人丙");
+        repeated["extendedItems"]
+            .as_array_mut()
+            .unwrap()
+            .push(another_production.clone());
+        repeated["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!([]);
+        let previous = build_program_provider_data(&repeated.to_string(), None);
+        assert!(previous.success, "{previous:?}");
+        request["observedScheduleDetails"][0]["complete"] = serde_json::json!(false);
+        let partial =
+            build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+        assert!(partial.success, "{partial:?}");
+        let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
+        assert_eq!(
+            stored["extendedItems"],
+            serde_json::json!([request["extendedItems"][0], another_production])
+        );
     }
 
     #[test]

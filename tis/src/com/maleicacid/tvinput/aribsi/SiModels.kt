@@ -324,6 +324,7 @@ data class AribScheduleDetailObservation(
     val languages: Set<String>,
     val complete: Boolean,
     val requiresSameSectionDay: Boolean = false,
+    val incompleteLanguages: Set<String> = emptySet(),
 )
 
 data class AribEventDescriptors(
