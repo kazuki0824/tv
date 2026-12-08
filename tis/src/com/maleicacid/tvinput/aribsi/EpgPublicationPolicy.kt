@@ -2,6 +2,7 @@ package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
+import java.util.concurrent.TimeUnit
 
 /** 現在の収集に属する放送事実から、Program公開と削除の根拠を作る唯一のowner。 */
 internal class EpgPublicationPolicy {
@@ -117,10 +118,13 @@ internal class EpgPublicationPolicy {
         val occurrences = selected.groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
         val completeSchedules =
             instances
-                .filter {
-                    it.currentNextIndicator && it.complete && !it.inconsistent &&
-                        EpgSectionPolicy.isExtendedSchedule(it.tableId)
-                }.associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
+                .filter { EpgSectionPolicy.isExtendedSchedule(it.tableId) && EpgSectionPolicy.isCompleteAndSafe(it) }
+                .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
+        val detailTableDays =
+            selected
+                .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+                .groupBy({ Triple(it.serviceKey, it.source.tableId, it.source.pid) }, ::scheduleFirstDay)
+                .mapValues { (_, days) -> days.toSet() }
         return basics.map { basic ->
             val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
             val candidates =
@@ -134,7 +138,7 @@ internal class EpgPublicationPolicy {
                 } else {
                     mergeExtendedLanguages(basic, candidates)
                 }
-            val absent = absentScheduleDetails(basic.serviceKey, sameOccurrence, completeSchedules)
+            val absent = absentScheduleDetails(basic.serviceKey, sameOccurrence, completeSchedules, detailTableDays)
             if (absent.isEmpty()) {
                 merged
             } else {
@@ -143,25 +147,40 @@ internal class EpgPublicationPolicy {
         }
     }
 
-    // 対応する基本scheduleが同じ放送回の掲載範囲を示し、詳細表の全sectionが受理された場合だけ欠落を通知する。
-    @Suppress("MagicNumber")
+    // 表の掲載初日が一致したとき、または空表が保存済み詳細と同じ掲載日欄を表すときに欠落を通知する。
+    @Suppress("MagicNumber", "DestructuringDeclaration")
     private fun absentScheduleDetails(
         serviceKey: ServiceKey,
         sameOccurrence: List<AribEvent>,
         completeSchedules: Map<Triple<ServiceKey, Int, TsPid>, EitInstanceState>,
+        detailTableDays: Map<Triple<ServiceKey, Int, TsPid>, Set<Long?>>,
     ): Map<AribProgramSource, AribScheduleDetailObservation> {
         val observed = sameOccurrence.mapTo(hashSetOf()) { it.source.pid to it.source.tableId }
         return sameOccurrence
-            .map(AribEvent::source)
-            .filter { it.tableId in 0x50..0x57 || it.tableId in 0x60..0x67 }
-            .mapNotNull { (pid, tableId) ->
-                val detailTableId = tableId + 8
-                if (pid to detailTableId in observed) return@mapNotNull null
-                val detail = completeSchedules[Triple(serviceKey, detailTableId, pid)] ?: return@mapNotNull null
-                AribProgramSource(pid = detail.pid, tableId = detail.tableId, version = detail.version) to
-                    AribScheduleDetailObservation(emptySet(), complete = true)
+            .filter { it.source.tableId in 0x50..0x57 || it.source.tableId in 0x60..0x67 }
+            .mapNotNull { event ->
+                val source = event.source
+                val detailTableId = source.tableId + 8
+                if (source.pid to detailTableId in observed) return@mapNotNull null
+                val key = Triple(serviceKey, detailTableId, source.pid)
+                val detail = completeSchedules[key] ?: return@mapNotNull null
+                val firstDay = scheduleFirstDay(event) ?: return@mapNotNull null
+                val days = detailTableDays[key]
+                if (days != null && days != setOf(firstDay)) return@mapNotNull null
+                source.copy(tableId = detail.tableId, version = detail.version) to
+                    AribScheduleDetailObservation(emptySet(), complete = true, requiresSameSectionDay = days == null)
             }.toMap()
     }
+
+    // TR-B15 表13-9。JSTの開始日と4日表内の64-sectionごとの日欄から表の掲載初日を求める。
+    @Suppress("MagicNumber")
+    private fun scheduleFirstDay(event: AribEvent): Long? =
+        if (event.timingState == EitTimingState.DEFINED) {
+            Math.floorDiv(event.startTimeMillis + TimeUnit.HOURS.toMillis(9), TimeUnit.DAYS.toMillis(1)) -
+                event.source.sectionNumber / 64
+        } else {
+            null
+        }
 
     // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
     @Suppress("DestructuringDeclaration")

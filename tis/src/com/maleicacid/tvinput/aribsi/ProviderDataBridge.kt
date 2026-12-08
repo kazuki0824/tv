@@ -239,8 +239,10 @@ object ProviderDataBridge {
                     .put("pid", source.pid.value)
                     .put("tableId", source.tableId)
                     .put("version", source.version)
+                    .put("sectionNumber", source.sectionNumber)
                     .put("languages", JSONArray(observation.languages))
                     .put("complete", observation.complete)
+                    .put("requiresSameSectionDay", observation.requiresSameSectionDay)
             },
         )
 

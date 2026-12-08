@@ -51,13 +51,13 @@ internal object EpgSectionPolicy {
 
     @Suppress("MagicNumber")
     fun coversOtherTransport(instances: List<EitInstanceState>): Boolean {
-        val safe =
-            instances.filter {
-                it.currentNextIndicator && it.complete && !it.inconsistent &&
-                    it.safeSections.containsAll(it.receivedSections)
-            }
+        val safe = instances.filter(::isCompleteAndSafe)
         return safe.any { it.tableId == PF_OTHER } && safe.any { it.tableId == 0x60 }
     }
+
+    fun isCompleteAndSafe(instance: EitInstanceState): Boolean =
+        instance.currentNextIndicator && instance.complete && !instance.inconsistent &&
+            instance.safeSections.containsAll(instance.receivedSections)
 
     @Suppress("MagicNumber")
     fun hasCompleteActualPf(

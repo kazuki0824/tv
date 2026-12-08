@@ -323,6 +323,7 @@ data class AribProgramSource(
 data class AribScheduleDetailObservation(
     val languages: Set<String>,
     val complete: Boolean,
+    val requiresSameSectionDay: Boolean = false,
 )
 
 data class AribEventDescriptors(
