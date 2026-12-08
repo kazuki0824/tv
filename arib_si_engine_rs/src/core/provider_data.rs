@@ -74,6 +74,13 @@ struct SourceV1 {
     last_section_number: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScheduleLanguageObservationV1 {
+    cycle: i64,
+    present: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScheduleDetailSourceV1 {
@@ -83,6 +90,8 @@ struct ScheduleDetailSourceV1 {
     section_number: Option<i64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     languages_not_withdrawn: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    undecoded_languages: BTreeMap<String, Option<ScheduleLanguageObservationV1>>,
 }
 
 impl ScheduleDetailSourceV1 {
@@ -102,22 +111,65 @@ impl ScheduleDetailSourceV1 {
         format!("{}:{:x}", self.pid, self.table_id >> 4)
     }
 
-    fn may_update(&self, previous: &Self, table_complete: bool) -> bool {
+    fn cycle(&self) -> Option<i64> {
         // 同一放送回の掲載周期は日欄とtable_idから比較できる。
-        let cycle = |source: &Self| {
-            source
-                .section_number
-                .map(|section| -(source.table_id & 7) * 4 - section / 64)
-        };
+        self.section_number
+            .map(|section| -(self.table_id & 7) * 4 - section / 64)
+    }
+
+    fn may_update_cycle(&self, previous_cycle: i64, table_complete: bool) -> bool {
+        match self.cycle() {
+            Some(current) if current != previous_cycle => current > previous_cycle,
+            // 新旧を確定できない場合は既存値を保持し、次の完全表で再構成する。
+            _ => table_complete,
+        }
+    }
+
+    fn may_update(&self, previous: &Self, table_complete: bool) -> bool {
         if self.same_family(previous) {
-            if let Some((current, stored)) = cycle(self).zip(cycle(previous)) {
-                if current != stored {
-                    return current > stored;
+            if let Some(cycle) = previous.cycle() {
+                return self.may_update_cycle(cycle, table_complete);
+            }
+        }
+        table_complete
+    }
+
+    fn confirmed_language(&self, language: &str) -> Option<ScheduleLanguageObservationV1> {
+        if let Some(last_confirmed) = self.undecoded_languages.get(language) {
+            return *last_confirmed;
+        }
+        Some(ScheduleLanguageObservationV1 {
+            cycle: self.cycle()?,
+            present: self.languages_not_withdrawn.contains(language),
+        })
+    }
+
+    fn fill_undecoded_languages(&mut self, other: &Self) {
+        // 破損した言語だけは、その言語を最後に判定できた完全表までさかのぼる。
+        for (language, confirmed) in &mut self.undecoded_languages {
+            if let Some(candidate) = other.confirmed_language(language) {
+                if confirmed.map_or(true, |current| candidate.cycle >= current.cycle) {
+                    *confirmed = Some(candidate);
                 }
             }
         }
-        // 新旧を確定できない場合は既存値を保持し、次の完全表で再構成する。
-        table_complete
+    }
+
+    fn valid_coverage(&self) -> bool {
+        self.cycle().is_some_and(|cycle| {
+            self.languages_not_withdrawn
+                .iter()
+                .all(|language| valid_iso639(language))
+                && self
+                    .undecoded_languages
+                    .iter()
+                    .all(|(language, confirmed)| {
+                        self.languages_not_withdrawn.contains(language)
+                            && confirmed.map_or(true, |observation| {
+                                (-31..=cycle).contains(&observation.cycle)
+                            })
+                    })
+        })
     }
 }
 
@@ -128,6 +180,7 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
             table_id: source.table_id,
             section_number: Some(source.section_number),
             languages_not_withdrawn: BTreeSet::new(),
+            undecoded_languages: BTreeMap::new(),
         }
     }
 }
@@ -154,6 +207,7 @@ impl ScheduleDetailObservationV1 {
             table_id: self.table_id,
             section_number: self.section_number,
             languages_not_withdrawn: BTreeSet::new(),
+            undecoded_languages: BTreeMap::new(),
         }
     }
 
@@ -947,6 +1001,12 @@ fn schedule_detail_observations(
                         .union(&observation.incomplete_languages)
                         .cloned()
                         .collect(),
+                    undecoded_languages: observation
+                        .incomplete_languages
+                        .iter()
+                        .cloned()
+                        .map(|language| (language, None))
+                        .collect(),
                     ..source.clone()
                 },
             );
@@ -993,9 +1053,10 @@ fn updated_detail_languages(
             }
             let blocked = previous
                 .get(&source.coverage_key())
-                .is_some_and(|coverage| {
-                    !coverage.languages_not_withdrawn.contains(key)
-                        && !source.may_update(coverage, complete(source, key))
+                .and_then(|coverage| coverage.confirmed_language(key))
+                .is_some_and(|confirmed| {
+                    !confirmed.present
+                        && !source.may_update_cycle(confirmed.cycle, complete(source, key))
                 });
             if blocked {
                 discard_incoming.insert(key.clone());
@@ -1006,11 +1067,13 @@ fn updated_detail_languages(
 
         for (key, source) in previous {
             if *key == source.coverage_key() {
-                if !details
-                    .get(key)
-                    .is_some_and(|current| current.may_update(source, true))
-                {
-                    details.insert(key.clone(), source.clone());
+                let current = details.entry(key.clone()).or_insert_with(|| source.clone());
+                if current.may_update(source, true) {
+                    current.fill_undecoded_languages(source);
+                } else {
+                    let mut newer = source.clone();
+                    newer.fill_undecoded_languages(current);
+                    *current = newer;
                 }
                 continue;
             }
@@ -1024,7 +1087,10 @@ fn updated_detail_languages(
                 current.replaces(source, key)
                     && previous
                         .get(&source.coverage_key())
-                        .map_or(true, |coverage| current.source().may_update(coverage, true))
+                        .and_then(|coverage| coverage.confirmed_language(key))
+                        .map_or(true, |confirmed| {
+                            current.source().may_update_cycle(confirmed.cycle, true)
+                        })
             }) {
                 details.remove(key);
                 preserve_stored.remove(key);
@@ -1040,7 +1106,10 @@ fn updated_detail_languages(
     for language in &updated {
         if !details.contains_key(language)
             && details.iter().any(|(key, source)| {
-                *key == source.coverage_key() && !source.languages_not_withdrawn.contains(language)
+                *key == source.coverage_key()
+                    && source
+                        .confirmed_language(language)
+                        .is_some_and(|confirmed| !confirmed.present)
             })
         {
             discard_incoming.insert(language.clone());
@@ -1678,13 +1747,11 @@ fn valid_program_provider_data(data: &ProgramProviderDataV1) -> bool {
             .all(|(key, source)| {
                 source.is_valid()
                     && if *key == source.coverage_key() {
-                        source.section_number.is_some()
-                            && source
-                                .languages_not_withdrawn
-                                .iter()
-                                .all(|language| valid_iso639(language))
+                        source.valid_coverage()
                     } else {
-                        valid_iso639(key) && source.languages_not_withdrawn.is_empty()
+                        valid_iso639(key)
+                            && source.languages_not_withdrawn.is_empty()
+                            && source.undecoded_languages.is_empty()
                     }
             })
         && valid_components(&data.components)
@@ -2712,6 +2779,76 @@ mod provider_data_tests {
                         replay.description_merge.unwrap()["extendedItems"],
                         new["extendedItems"]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_language_preserves_last_confirmed_schedule_observation() {
+        let request = |section, japanese: Option<&str>, broken| {
+            let mut record = minimal_program_request_value();
+            record["shortEvents"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+            ]);
+            let languages: Vec<_> = japanese.map(|_| "jpn").into_iter().collect();
+            if let Some(text) = japanese {
+                record["extendedItems"] = serde_json::json!([
+                    {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":text}
+                ]);
+            }
+            record["observedScheduleDetails"] = serde_json::json!([
+                {"pid":18,"tableId":0x58,"sectionNumber":section,"tableComplete":true,
+                 "complete":true,"languages":languages,"presentLanguages":languages,
+                 "incompleteLanguages":broken}
+            ]);
+            record
+        };
+        let old = request(0x80, Some("旧制作"), Vec::<&str>::new());
+        let mut broken = request(0, None, vec!["jpn"]);
+        broken["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","text":"English"}
+        ]);
+        broken["observedScheduleDetails"][0]["languages"] = serde_json::json!(["eng"]);
+        broken["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!(["eng"]);
+        let mut partial = old.clone();
+        partial["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
+        let mut pf = old.clone();
+        pf.as_object_mut()
+            .unwrap()
+            .remove("observedScheduleDetails");
+        let mut other = pf.clone();
+        other["source"]["tableId"] = serde_json::json!(0x4f);
+        let publish = |record: &serde_json::Value, stored: Option<&ProviderDataResult>| {
+            let result = build_program_provider_data(
+                &record.to_string(),
+                stored.map(|stored| stored.json.as_bytes()),
+            );
+            assert!(result.success, "{result:?}");
+            result
+        };
+        for mid in [None, Some("訂正制作")] {
+            let middle = request(0x40, mid, vec![]);
+            let old_row = publish(&old, None);
+            let expected = &middle["extendedItems"];
+            for base in [None, Some(&old_row)] {
+                for (first, second) in [(&middle, &broken), (&broken, &middle)] {
+                    let first_row = publish(first, base);
+                    let mut row = publish(second, Some(&first_row));
+                    for replay in [&pf, &other, &old, &partial] {
+                        row = publish(replay, Some(&row));
+                        let saved: serde_json::Value = serde_json::from_str(&row.json).unwrap();
+                        assert_eq!(&saved["extendedItems"], expected);
+                        assert_eq!(saved["extendedTexts"], broken["extendedTexts"]);
+                        assert_eq!(
+                            &row.description_merge.as_ref().unwrap()["extendedItems"],
+                            expected
+                        );
+                    }
+                    let restored = request(0, Some("再掲載"), vec![]);
+                    let row = publish(&restored, Some(&row));
+                    let saved: serde_json::Value = serde_json::from_str(&row.json).unwrap();
+                    assert_eq!(saved["extendedItems"], restored["extendedItems"]);
                 }
             }
         }

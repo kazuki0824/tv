@@ -365,6 +365,72 @@ class TvProviderWriterProgramsTest {
         check(live.upsertPrograms(listOf(snapshot(withdrawn))).failures.isEmpty())
         check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
         checkDetail(null)
+        verifyWithdrawnLanguageSurvivesAnUndecodableTable()
+    }
+
+    private fun verifyWithdrawnLanguageSurvivesAnUndecodableTable() {
+        for (brokenFirst in listOf(false, true)) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            val basic =
+                scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+            val old = scheduleEvent(0x58, 0x80, basic.startTimeMillis, "旧制作")
+            val withdrawn = scheduleEvent(0x58, 0x40, basic.startTimeMillis)
+            val current = scheduleEvent(0x58, 0, basic.startTimeMillis)
+            val broken =
+                current.copy(
+                    descriptors =
+                        AribEventDescriptors(
+                            extendedTexts = listOf(AribExtendedEventText("eng", "English")),
+                            incompleteExtendedLanguages = setOf("jpn"),
+                        ),
+                )
+            val mapper = EventModelMapper()
+
+            fun write(event: AribEvent) {
+                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun publish(
+                detail: AribEvent,
+                complete: Boolean = true,
+            ) {
+                val tables = if (complete) listOf(completeDetailTable(detail)) else emptyList()
+                write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), tables).single())
+            }
+
+            fun checkJapanese(
+                expected: String?,
+                removed: String,
+            ) {
+                val row =
+                    store.programs.values.single {
+                        it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId
+                    }
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(!description.contains(removed) && !bytes.utf8Contains(removed))
+                if (expected != null) check(description.contains(expected) && bytes.utf8Contains(expected))
+            }
+
+            publish(old)
+            if (brokenFirst) {
+                publish(broken)
+                publish(withdrawn)
+            } else {
+                publish(withdrawn)
+                publish(broken)
+            }
+            write(basic.copy(descriptors = old.descriptors))
+            publish(old)
+            publish(old, complete = false)
+            checkJapanese(null, "旧制作")
+            publish(scheduleEvent(0x58, 0, basic.startTimeMillis, "再掲載"))
+            checkJapanese("再掲載", "旧制作")
+        }
     }
 
     private fun verifyIncompleteScheduleUsesPresentFollowingDetails() {
