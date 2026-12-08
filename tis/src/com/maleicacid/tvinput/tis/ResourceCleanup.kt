@@ -20,7 +20,7 @@ internal class ResourceCleanup {
     fun release(
         name: String,
         action: () -> Unit,
-    ): Boolean = releaseOwned(name, null, action)
+    ) = releaseOwned(name, null, action)
 
     // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
     @Suppress("TooGenericExceptionCaught")
