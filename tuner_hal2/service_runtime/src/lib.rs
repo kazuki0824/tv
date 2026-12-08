@@ -3,12 +3,10 @@ mod callback_registry;
 mod capability_profile;
 mod capability_snapshot;
 mod cleanup_execution;
-mod command_dispatch;
 mod descrambler_key_table;
 mod descrambler_ops;
 mod descrambler_session;
 mod diagnostics;
-mod dispatch;
 mod error_mapping;
 mod frontend_ops;
 mod frontend_request_txn;
@@ -17,7 +15,6 @@ mod frontend_worker_txn;
 mod lnb_backend_adapter;
 mod lnb_control_txn;
 mod lnb_ops;
-mod method_dispatch;
 mod method_validation;
 mod object_close_txn;
 mod object_domain_cleanup;
@@ -31,7 +28,6 @@ mod queue_cleanup_use_case;
 mod registry;
 mod root_method_txn;
 mod root_object_ops;
-mod transaction_registry;
 mod worker_failure_classifier;
 mod worker_runtime;
 
@@ -46,17 +42,13 @@ pub use boot::{
     ServiceFailureSnapshot, ServiceFailureState, TunerServiceRuntime,
 };
 pub use capability_profile::{
-    configure_ip_cid_result, configure_monitor_event_result, failure_domain,
-    hal_generates_japanese_scan_plan, open_failed, scan_candidate_owner, transport_declared,
-    RuntimeFailureDomain, ScanCandidateOwner, TransportCapability,
+    failure_domain, hal_generates_japanese_scan_plan, open_failed, scan_candidate_owner,
+    transport_declared, RuntimeFailureDomain, ScanCandidateOwner, TransportCapability,
 };
 pub use capability_snapshot::{CapabilitySnapshot, PublicDemuxCapability};
 pub use cleanup_execution::{
     CleanupExecutionDiagnosticSnapshot, CleanupExecutionReport, CleanupExecutionStepOutcome,
     SharedCleanupDiagnostics,
-};
-pub use command_dispatch::{
-    RuntimeCommandDispatchError, RuntimeCommandDispatchPlan, RuntimeCommandDispatcher,
 };
 pub use diagnostics::{
     BoundedDiagnosticStore, CallbackArtifactRuntimeSplitDiagnosticRecord,
@@ -81,7 +73,6 @@ pub use diagnostics::{
     SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticKind, StartupDiagnosticPhase,
     StartupDiagnosticRecord, StartupDiagnosticSnapshot, WorkerFailureCategory,
 };
-pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
     set_frontend_lnb_object_use_case, FrontendOperationEvent, FrontendOperationEventAcceptance,
     FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
@@ -184,8 +175,7 @@ mod tests {
     use maleicacid_tuner_hal2_domain_request::{
         AidlApi, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind, FilterDelayHintKind,
-        FilterDelayHintRequest, OpenDvrRequest, RuntimeExecutableRequest, RuntimeTransactionName,
-        AIDL_TRANSACTION_TABLE,
+        FilterDelayHintRequest, OpenDvrRequest, RuntimeExecutableRequest,
     };
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -1368,7 +1358,7 @@ mod tests {
         )]);
 
         assert_eq!(outcome, ServiceBootOutcome::Ready);
-        let frontend = runtime.frontend_entry(2_000_001).unwrap();
+        let frontend = runtime.query().frontend_entry(2_000_001).unwrap();
         assert_eq!(
             frontend.lnb_profile,
             Some(LnbRegistryProfile::EarthPt1FixedLnb)
@@ -1576,44 +1566,6 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(report.packets_delivered, 3);
-    }
-
-    #[test]
-    fn every_binder_adapter_transaction_has_service_runtime_dispatch_target() {
-        for plan in AIDL_TRANSACTION_TABLE {
-            assert!(dispatch_target_for(plan.transaction()).is_some());
-        }
-    }
-
-    #[test]
-    fn dispatch_target_for_frontend_tune_is_frontend() {
-        assert_eq!(
-            dispatch_target_for(RuntimeTransactionName::FrontendTuneTxnApply),
-            Some(ServiceRuntimeDispatchTarget::Frontend),
-        );
-    }
-
-    #[test]
-    fn command_plan_reaches_service_runtime_dispatch_target() {
-        let command_plan = AIDL_TRANSACTION_TABLE
-            .iter()
-            .copied()
-            .find(|plan| plan.transaction() == RuntimeTransactionName::FrontendTuneTxnApply)
-            .expect("frontend tune transaction exists");
-        let plan =
-            RuntimeCommandDispatcher::plan(command_plan, None).expect("dispatch target exists");
-        assert_eq!(
-            plan.command_plan.transaction(),
-            RuntimeTransactionName::FrontendTuneTxnApply
-        );
-        assert_eq!(plan.target, ServiceRuntimeDispatchTarget::Frontend);
-    }
-
-    #[test]
-    fn every_runtime_contract_transaction_reaches_service_runtime_dispatch_target() {
-        for command_plan in AIDL_TRANSACTION_TABLE {
-            assert!(RuntimeCommandDispatcher::plan(*command_plan, None).is_ok());
-        }
     }
 
     #[test]

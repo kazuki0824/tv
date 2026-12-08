@@ -47,7 +47,7 @@
 - object close / owner-loss cleanup の runtime unregister や domain cleanup を `FnOnce` closure として AIDL 側から注入しない。runtime owner が typed command を発行し、AIDL executor は command execution bridge に限定する。
 - `TunerServiceRuntime::registry_mut()` のような raw mutation entry は owning domain transaction implementation だけから呼ぶ。service-level orchestration は専用 API / typed command を使う。
 - `RuntimeQuery<'a>` は read-only query 専用とし、mutable reference、transaction context、mutation closure を持たせない。
-- `transaction_registry.rs` は dispatch target の実装表に限定し、ownership、coverage、接続済み判定、公開 status semantics を第二の表として持たせない。
+- 公開メソッド識別子と対象オブジェクトはドメインの対応表で一度だけ照合する。実行先は型付きユースケースが所有する。
 - 静的検査は directory 名や `*_ops.rs` / `*_txn.rs` suffix だけで owner を判定せず、規範アンカーにない module が owner state を直接 mutation していないことと typed entry を迂回していないことを検査する。
 - A/B/C分類、persistent owner、call-local進行状態、retryable stateの帰属は `DESIGN_JA.md` の「共通化対象の A/B/C 分類境界」と `../TUNER_HAL_DESIGN_JA.md` の論理契約を正とする。
 - 実装では規範アンカーにないshadow persistent stateを追加せず、Bの補助状態を呼出し越しの第二ownerにしない。Rust上の具体的な格納形は、このowner境界を崩さない最小構造にする。
@@ -98,7 +98,6 @@ Wrapper を置いてよいのは、public API 境界、domain naming 隠蔽、AI
 - `PoisonTrackedMutex`の利用側は`LockPoisonDiagnostic`を汎用エラー文字列へ変換せず、`HalError::LockPoisoned`またはキュー・コールバックの型付き中間エラーに保持する。ロック種別は取得箇所の文字列から推測せず、構築時に指定する。検出回数の更新を各呼出し側へ複製しない。実装箇所は`DESIGN_JA.md`の「ロック汚染の実装境界」、失敗時の意味は`../TUNER_HAL_DESIGN_JA.md`の「ロック汚染の識別と伝達」を参照する。
 
 - query façade は registry entry、runtime state、signal state、mutable handle を AIDL 側へ返さず、snapshot DTO だけを返す。
-- `ObjectMethodDispatchProof` 等の dispatch capability は owner module 内で即時消費し、AIDL closure や top-level façadeへ渡さない。
 - validated typed id の raw 値 accessor を routing / validation / mutation に使わない。raw 変換は AIDL DTO 変換や low-level parser 直前など、必要な境界だけに限定する。
 - packet-derived PID と設定由来 PID を同じ raw integer helper 引数で混用しない。
 - packet-bearing ingress は `ValidatedTsPacket` 等の検証済み型を正本とし、raw byte wrapper は validation 境界だけに置く。

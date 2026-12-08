@@ -1,7 +1,7 @@
 use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::IFrontendCallback::IFrontendCallback;
 use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::ILnbCallback::ILnbCallback;
 use binder::{Result as BinderResult, Strong};
-use maleicacid_tuner_hal2_binder_adapter::{AidlFailureSource, AidlStatusMapper, TunerStatusCode};
+use maleicacid_tuner_hal2_binder_adapter::TunerStatusCode;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, HalError, HalInternalKind, HalInvalidArgumentKind,
 };
@@ -519,7 +519,7 @@ pub(crate) fn plan_unavailable_object_method_use_case<Build>(
 where
     Build: FnOnce() -> BinderResult<AidlMethodCall>,
 {
-    let api = ObjectMethodUseCase::preflight_after_live(
+    ObjectMethodUseCase::preflight_after_live(
         runtime,
         handle.object_id(),
         handle.generation(),
@@ -530,11 +530,10 @@ where
         ObjectMethodUseCaseBuildError::Runtime(error) => status_from_hal_error(error),
         ObjectMethodUseCaseBuildError::Builder(status) => status,
     })?;
-    let failure = AidlFailureSource::RuntimeDispatch(HalError::Unsupported(message));
-    let failures = [failure];
-    let status = AidlStatusMapper::resolve_failure_by_precedence(api, &failures, false)
-        .unwrap_or(TunerStatusCode::UnknownError);
-    Err(status_from_tuner_status(status, message))
+    Err(status_from_tuner_status(
+        TunerStatusCode::Unavailable,
+        message,
+    ))
 }
 
 pub fn execute_callback_unregistration_runtime_use_case(

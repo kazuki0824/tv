@@ -79,7 +79,7 @@ impl ILnb for LnbAidlObject {
         execute_shared_object_runtime_use_case(
             &self.runtime(),
             self.handle(),
-            AidlMethodCall::LnbSendDiseqc(diseqc_message.to_vec()),
+            AidlMethodCall::LnbSendDiseqc,
             |runtime, handle, dispatch_proof| {
                 super::send_lnb_diseqc_object_use_case(
                     runtime,

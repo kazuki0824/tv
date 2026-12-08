@@ -37,17 +37,13 @@ use maleicacid_tuner_hal2_device::{
     FrontendWorkerRegistry, FrontendWorkerStartError, FrontendWorkerStopOutcome,
 };
 use maleicacid_tuner_hal2_domain_request::{
-    AidlApi, AidlObjectGeneration, AidlObjectId, AidlObjectKind, CommandPlan, DvrConfigureKind,
+    AidlApi, AidlObjectGeneration, AidlObjectId, AidlObjectKind, DvrConfigureKind,
     DvrConfigureRequest, DvrOpenKind, FilterAvStreamKind, FilterAvStreamTypeRequest,
-    FilterDelayHintKind, FilterDelayHintRequest, OpenDvrRequest, RuntimeExecutableRequest,
-    RuntimeTransactionName,
+    FilterDelayHintKind, FilterDelayHintRequest, OpenDvrRequest,
 };
 
 use crate::callback_registry::{CallbackRegistryUpdate, RuntimeCallbackRegistry};
 use crate::capability_snapshot::{CapabilitySnapshot, CapacityLedger};
-use crate::command_dispatch::{
-    RuntimeCommandDispatchError, RuntimeCommandDispatchPlan, RuntimeCommandDispatcher,
-};
 use crate::descrambler_session::{
     DescramblerCleanupTxnError, DescramblerClearKeyOutcome, DescramblerClearKeyTxnError,
     DescramblerReplaceKeyOutcome, DescramblerReplaceKeyTxnError, DescramblerSessionFailureKind,
@@ -69,9 +65,6 @@ use crate::diagnostics::{
     QueueDescriptorQueryDiagnosticRecord, QueueDescriptorQueryDiagnosticSnapshot,
     SharedCallbackArtifactRuntimeSplitDiagnostics, SharedDvrPostCommitNotificationDiagnostics,
     SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticRecord, StartupDiagnosticSnapshot,
-};
-use crate::dispatch::{
-    dispatch_target_for, missing_adapter_transactions, ServiceRuntimeDispatchTarget,
 };
 use crate::frontend_worker_txn::{
     FrontendWorkerCleanupDiagnosticSnapshot, SharedFrontendWorkerCleanupDiagnostics,
@@ -3534,13 +3527,6 @@ impl TunerServiceRuntime {
         self.next_aidl_generation = 0;
         self.next_aidl_object_id = 0;
 
-        for transaction in missing_adapter_transactions() {
-            self.diagnostics
-                .push(StartupDiagnosticRecord::runtime_dispatch_missing(
-                    transaction,
-                ));
-        }
-
         let mut physical_group_by_path: BTreeMap<PathBuf, (FrontendBackendKind, i32)> =
             BTreeMap::new();
         let mut px4_path_by_group: BTreeMap<i32, PathBuf> = BTreeMap::new();
@@ -3780,20 +3766,6 @@ impl TunerServiceRuntime {
         }
     }
 
-    pub fn dispatch_target(
-        &mut self,
-        transaction: RuntimeTransactionName,
-    ) -> Option<ServiceRuntimeDispatchTarget> {
-        let target = dispatch_target_for(transaction);
-        if target.is_none() {
-            self.diagnostics
-                .push(StartupDiagnosticRecord::runtime_dispatch_missing(
-                    transaction,
-                ));
-        }
-        target
-    }
-
     fn allocate_aidl_generation(
         &mut self,
     ) -> Result<AidlObjectGeneration, RuntimeObjectTableError> {
@@ -4007,26 +3979,5 @@ impl TunerServiceRuntime {
             "public runtime unregister after Drop leak quarantine",
             "runtime entry missing during Drop leak terminalization",
         )
-    }
-    pub fn plan_command_dispatch(
-        &mut self,
-        command_plan: CommandPlan,
-        executable_request: Option<RuntimeExecutableRequest>,
-    ) -> Result<RuntimeCommandDispatchPlan, RuntimeCommandDispatchError> {
-        if self.state() == ServiceState::ServiceCritical {
-            return Err(RuntimeCommandDispatchError::ServiceCritical);
-        }
-        let plan = RuntimeCommandDispatcher::plan(command_plan, executable_request);
-        if let Err(
-            RuntimeCommandDispatchError::MissingDispatchTarget { transaction }
-            | RuntimeCommandDispatchError::RuntimeLockPoison { transaction },
-        ) = &plan
-        {
-            self.diagnostics
-                .push(StartupDiagnosticRecord::runtime_dispatch_missing(
-                    *transaction,
-                ));
-        }
-        plan
     }
 }

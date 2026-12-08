@@ -133,8 +133,11 @@ fn live_lnb_io_authority(
     generation: AidlObjectGeneration,
 ) -> Result<(i32, LnbPhysicalIoAuthority), HalError> {
     let guard = lock_shared_lnb_runtime(runtime)?;
-    let lnb_id =
-        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id = guard.query().public_runtime_id_for_object_method(
+        object_id,
+        generation,
+        AidlObjectKind::Lnb,
+    )?;
     let authority = guard
         .registry()
         .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
@@ -157,7 +160,7 @@ where
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
             dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-            let current_lnb_id = guard.public_runtime_id_for_object_method(
+            let current_lnb_id = guard.query().public_runtime_id_for_object_method(
                 object_id,
                 generation,
                 AidlObjectKind::Lnb,
@@ -225,7 +228,7 @@ pub fn send_lnb_diseqc_object_use_case(
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
             dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-            let current_lnb_id = guard.public_runtime_id_for_object_method(
+            let current_lnb_id = guard.query().public_runtime_id_for_object_method(
                 object_id,
                 generation,
                 AidlObjectKind::Lnb,
@@ -586,7 +589,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
         )?;
 
-        let lnb_id = self.public_runtime_id_for_object_method(
+        let lnb_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
@@ -607,7 +610,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
         )?;
 
-        let lnb_id = self.public_runtime_id_for_object_method(
+        let lnb_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,

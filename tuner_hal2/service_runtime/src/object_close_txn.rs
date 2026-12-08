@@ -7,7 +7,6 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlMethodAdapter, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
-    CommandPlan, RuntimeExecutableRequest,
 };
 use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
@@ -17,7 +16,7 @@ use crate::cleanup_execution::{
     SharedCleanupDiagnostics,
 };
 use crate::error_mapping::object_table_error_to_hal;
-use crate::method_dispatch::plan_object_method_dispatch;
+use crate::method_validation::validate_method_request;
 use crate::object_domain_cleanup::{
     ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,
     ObjectDomainCleanupOutcome,
@@ -1662,18 +1661,6 @@ fn finish_object_close_txn(
         .map_err(object_table_error_to_hal)
 }
 
-pub(crate) fn plan_object_close_method_dispatch(
-    runtime: &mut TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    object_kind: AidlObjectKind,
-    command_plan: CommandPlan,
-    executable_request: Option<RuntimeExecutableRequest>,
-) -> Result<AidlObjectCloseability, HalError> {
-    let closeability = aidl_object_closeable(runtime, object_id, generation, object_kind)?;
-    plan_object_method_dispatch(runtime, command_plan, executable_request).map(|_| closeability)
-}
-
 pub(crate) fn plan_and_begin_object_close_method_call_dispatch(
     runtime: &mut TunerServiceRuntime,
     object_id: AidlObjectId,
@@ -1683,34 +1670,9 @@ pub(crate) fn plan_and_begin_object_close_method_call_dispatch(
     step: CleanupStep,
 ) -> Result<CloseCleanupAuthority, HalError> {
     let method_plan = AidlMethodAdapter::plan(method)?;
-    plan_and_begin_object_close_command_dispatch(
-        runtime,
-        object_id,
-        generation,
-        object_kind,
-        method_plan.command_plan,
-        method_plan.executable_request.clone(),
-        step,
-    )
-}
-
-pub(crate) fn plan_and_begin_object_close_command_dispatch(
-    runtime: &mut TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    object_kind: AidlObjectKind,
-    command_plan: CommandPlan,
-    executable_request: Option<RuntimeExecutableRequest>,
-    step: CleanupStep,
-) -> Result<CloseCleanupAuthority, HalError> {
-    match plan_object_close_method_dispatch(
-        runtime,
-        object_id,
-        generation,
-        object_kind,
-        command_plan,
-        executable_request,
-    )? {
+    let closeability = aidl_object_closeable(runtime, object_id, generation, object_kind)?;
+    validate_method_request(runtime, method_plan.executable_request.as_ref())?;
+    match closeability {
         AidlObjectCloseability::BeginClose => {
             let (_, key) = runtime
                 .object_table_mut()
@@ -1974,7 +1936,7 @@ pub(crate) fn quarantine_object_cascade(
 mod tests {
     use super::*;
     use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
-    use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind, CommandPlan};
+    use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind};
     use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
     #[test]
@@ -3259,14 +3221,12 @@ mod tests {
             .commit_close_cascade(AidlObjectId(3), AidlObjectGeneration(1))
             .expect("commit close succeeds");
 
-        assert!(plan_and_begin_object_close_command_dispatch(
+        assert!(plan_and_begin_object_close_method_call_dispatch(
             &mut runtime,
             AidlObjectId(3),
             AidlObjectGeneration(1),
             AidlObjectKind::Demux,
-            CommandPlan::for_api(AidlObjectKind::Demux, AidlApi::DemuxClose)
-                .expect("close command plan exists"),
-            None,
+            AidlMethodCall::DemuxClose,
             CleanupStep::StopWorker,
         )
         .is_err());

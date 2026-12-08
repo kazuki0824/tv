@@ -231,7 +231,6 @@ mod tests {
     use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
         PlaybackSettings::PlaybackSettings, RecordSettings::RecordSettings,
     };
-    use maleicacid_tuner_hal2_common::{FrontendStreamIdKind, FrontendSystem, FrontendTuneRequest};
     use maleicacid_tuner_hal2_domain_request::{
         AidlMethodAdapter, AidlMethodCall, DvrFilterLinkRequest, FilterReleaseAvHandleRequest,
         FilterSetDataSourceRequest, RuntimeExecutableRequest,
@@ -239,9 +238,7 @@ mod tests {
 
     pub(crate) const AIDL_METHOD_CALL_VARIANT_COUNT_FOR_PLAN_COVERAGE: usize = 46;
 
-    pub(crate) fn all_aidl_method_call_variants_for_plan_coverage(
-        request: FrontendTuneRequest,
-    ) -> Vec<AidlMethodCall> {
+    pub(crate) fn all_aidl_method_call_variants_for_plan_coverage() -> Vec<AidlMethodCall> {
         vec![
             AidlMethodCall::PublicApi {
                 object: crate::AidlObjectKind::Tuner,
@@ -251,10 +248,10 @@ mod tests {
                 object: crate::AidlObjectKind::Tuner,
                 api: crate::AidlApi::TunerSetLna,
             },
-            AidlMethodCall::FrontendTune(request.clone()),
+            AidlMethodCall::FrontendTune,
             AidlMethodCall::FrontendSetLnb { lnb_id: 1 },
             AidlMethodCall::FrontendStopTune,
-            AidlMethodCall::FrontendScan(request),
+            AidlMethodCall::FrontendScan,
             AidlMethodCall::FrontendStopScan,
             AidlMethodCall::FrontendClose,
             AidlMethodCall::FrontendSetCallback,
@@ -318,7 +315,7 @@ mod tests {
             AidlMethodCall::DvrClose,
             AidlMethodCall::DvrSetStatusCheckIntervalHint(100),
             AidlMethodCall::DescramblerSetDemuxSource(1),
-            AidlMethodCall::DescramblerSetKeyToken(vec![1, 2, 3]),
+            AidlMethodCall::DescramblerSetKeyToken,
             AidlMethodCall::DescramblerAddPid(100),
             AidlMethodCall::DescramblerRemovePid(100),
             AidlMethodCall::DescramblerClose,
@@ -326,24 +323,9 @@ mod tests {
             AidlMethodCall::LnbSetVoltage(LnbVoltageRequest::None),
             AidlMethodCall::LnbSetTone(LnbToneRequest::None),
             AidlMethodCall::LnbSetSatellitePosition(LnbSetSatellitePositionRequest { position: 0 }),
-            AidlMethodCall::LnbSendDiseqc(vec![0xe0, 0x10]),
+            AidlMethodCall::LnbSendDiseqc,
             AidlMethodCall::LnbClose,
         ]
-    }
-
-    fn frontend_tune_request_for_test() -> FrontendTuneRequest {
-        FrontendTuneRequest {
-            system: FrontendSystem::IsdbT,
-            frequency: 473_142_857,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: Some(FrontendStreamIdKind::AbsoluteStreamId),
-            bandwidth_hz: Some(6_000_000),
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception:
-                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        }
     }
 
     #[test]
@@ -479,8 +461,7 @@ mod tests {
 
     #[test]
     fn all_aidl_method_call_variants_have_command_plan_entries() {
-        let methods =
-            all_aidl_method_call_variants_for_plan_coverage(frontend_tune_request_for_test());
+        let methods = all_aidl_method_call_variants_for_plan_coverage();
         assert_eq!(
             methods.len(),
             AIDL_METHOD_CALL_VARIANT_COUNT_FOR_PLAN_COVERAGE
