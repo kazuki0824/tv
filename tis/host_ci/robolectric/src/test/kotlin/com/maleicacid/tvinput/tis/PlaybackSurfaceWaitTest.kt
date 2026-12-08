@@ -46,6 +46,7 @@ import java.io.File
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -652,7 +653,41 @@ class PlaybackSurfaceWaitTest {
             check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(retired).closes == 1)
             check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
             verifyAudioPmtUpdateWithBusyPlayback(controller, pipeline, selection, pmtPid)
+            verifyUnchangedPmtRetriesCaptionRetirement(controller, pipeline, pmtPid)
         }
+    }
+
+    private fun verifyUnchangedPmtRetriesCaptionRetirement(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        pmtPid: TsPid,
+    ) {
+        val active = checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter"))
+        val nativeFilter = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(active)
+        // 初回PMTより後に字幕入力が成立し、PMT照合キャッシュがまだない状態を再現する。
+        ReflectionHelpers.setField(controller, "lastCheckedCaptionPmt", null)
+        val noCaption = sectionBytes("02b0120001c90000e101f00003e101f000b2482c21")
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        val busy = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        executor.executeData {
+            busy.countDown()
+            check(resume.await(15, TimeUnit.SECONDS))
+        }
+        try {
+            check(busy.await(5, TimeUnit.SECONDS))
+            val error = runCatching { controller.onSection(pmtPid, noCaption) }.exceptionOrNull()
+            check(error?.cause is TimeoutException)
+            check(nativeFilter.closes == 0)
+        } finally {
+            resume.countDown()
+        }
+        controller.onSection(pmtPid, noCaption)
+        check(nativeFilter.closes == 1)
+        check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+        val registrations =
+            ReflectionHelpers.getField<Map<TsPid, AribElementaryStream>>(controller, "captionStreamsByPid")
+        check(registrations.isEmpty())
     }
 
     private fun verifyAudioPmtUpdateWithBusyPlayback(

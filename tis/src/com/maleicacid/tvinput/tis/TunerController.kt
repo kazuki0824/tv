@@ -2012,7 +2012,9 @@ class TunerController(
     private fun captionLanguagesFor(stream: AribElementaryStream): List<NativeAribCaptionFactParser.Language> {
         val pid = stream.elementaryPid
         val languages = captionLanguagesByPid[pid].orEmpty()
-        return languages.takeIf { captionStreamsByPid[pid]?.sameCaptionSource(stream) == true }.orEmpty()
+        return languages
+            .takeIf { isCaptionInputCurrent(stream) && captionStreamsByPid[pid]?.sameCaptionSource(stream) == true }
+            .orEmpty()
     }
 
     private fun captionTracksFor(
@@ -2123,24 +2125,35 @@ class TunerController(
                 .associateBy { it.elementaryPid }
         val current = CaptionPmt(pid, section.copyOf(), captionByPid)
         val previous = lastCheckedCaptionPmt
-        if (previous?.pid == pid && previous.sources.size == captionByPid.size &&
-            previous.sources.all { (sourcePid, stream) -> stream.sameCaptionSource(captionByPid[sourcePid]) }
+        val reconciled = previous?.takeIf { it.section != null }
+        if (reconciled?.pid == pid && reconciled.sources.size == captionByPid.size &&
+            reconciled.sources.all { (sourcePid, stream) -> stream.sameCaptionSource(captionByPid[sourcePid]) }
         ) {
             lastCheckedCaptionPmt = current
             return
         }
-        if (captionByPid.isEmpty() && previous?.sources.isNullOrEmpty()) {
-            // 開始中のFilterは入力登録後にこのPMTを照合する。登録済みなら下で退役させる。
-            lastCheckedCaptionPmt = current
-            if (captionStreamsByPid.isEmpty()) return
+        val pending = CaptionPmt(pid, null, captionByPid)
+        if (captionByPid.isEmpty()) {
+            // 字幕なしは開設中の入力にも先に見せ、退役が終わるまで再送を省略しない。
+            lastCheckedCaptionPmt = pending
+            if (captionStreamsByPid.isEmpty()) {
+                lastCheckedCaptionPmt = current
+                return
+            }
         }
+        val pendingPrevious = previous?.takeIf { it.section == null }
         playbackPipeline.retireCaptionInputs(
             {
-                lastCheckedCaptionPmt = current
-                captionStreamsByPid.values.filter { !isCaptionInputCurrent(it) }
+                lastCheckedCaptionPmt = pending
+                captionStreamsByPid.values.filter { stream ->
+                    val retiredByPrevious =
+                        pendingPrevious?.let { !stream.sameCaptionSource(it.sources[stream.elementaryPid]) } ?: false
+                    retiredByPrevious || !isCaptionInputCurrent(stream)
+                }
             },
             ::forgetCaptionInput,
         )
+        lastCheckedCaptionPmt = current
     }
 
     private fun isCaptionInputCurrent(stream: AribElementaryStream): Boolean =

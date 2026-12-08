@@ -1240,6 +1240,7 @@ class PlaybackPipeline(
 
             fun sourceIsCurrent(filter: Filter): Boolean =
                 filterGeneration == playbackGeneration &&
+                    isCaptionInputCurrent(stream) &&
                     (if (superimpose) superimposeFilter === filter else subtitleFilter === filter)
             val filter =
                 tuner.openFilter(
