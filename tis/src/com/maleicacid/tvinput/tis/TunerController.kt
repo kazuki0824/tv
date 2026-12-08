@@ -2111,7 +2111,7 @@ class TunerController(
         updateCaptionPmt(pid, section, facts.elementaryStreams)
     }
 
-    // 確定PMTをFilterの作成・退役と同じownerで反映し、古いSession選択による復活を防ぐ。
+    // 字幕の入力構成が変わった場合だけ、Filterの作成と同じ再生ownerで退役させる。
     private fun updateCaptionPmt(
         pid: TsPid,
         section: ByteArray,
@@ -2122,9 +2122,17 @@ class TunerController(
                 .filter { TunerSelectionPolicy.isCaptionStream(it) || TunerSelectionPolicy.isSuperimposeStream(it) }
                 .associateBy { it.elementaryPid }
         val current = CaptionPmt(pid, section.copyOf(), captionByPid)
-        if (captionByPid.isEmpty() && lastCheckedCaptionPmt?.sources.isNullOrEmpty() && captionStreamsByPid.isEmpty()) {
+        val previous = lastCheckedCaptionPmt
+        if (previous?.pid == pid && previous.sources.size == captionByPid.size &&
+            previous.sources.all { (sourcePid, stream) -> stream.sameCaptionSource(captionByPid[sourcePid]) }
+        ) {
             lastCheckedCaptionPmt = current
             return
+        }
+        if (captionByPid.isEmpty() && previous?.sources.isNullOrEmpty()) {
+            // 開始中のFilterは入力登録後にこのPMTを照合する。登録済みなら下で退役させる。
+            lastCheckedCaptionPmt = current
+            if (captionStreamsByPid.isEmpty()) return
         }
         playbackPipeline.retireCaptionInputs(
             {
@@ -2141,9 +2149,14 @@ class TunerController(
     // PES入力の置換と同じ再生ownerで、旧種別のparserと管理情報を退役させる。
     private fun prepareCaptionInput(stream: AribElementaryStream) {
         val pid = stream.elementaryPid
-        if (captionStreamsByPid[pid]?.sameCaptionSource(stream) == true) return
-        forgetCaptionInput(pid)
-        captionStreamsByPid[pid] = stream
+        if (captionStreamsByPid[pid]?.sameCaptionSource(stream) != true) {
+            forgetCaptionInput(pid)
+            captionStreamsByPid[pid] = stream
+        }
+        if (!isCaptionInputCurrent(stream)) {
+            forgetCaptionInput(pid)
+            error("字幕PES Filterの開始中に確定PMTから外れました pid=$pid")
+        }
     }
 
     private fun forgetCaptionInput(pid: TsPid) {

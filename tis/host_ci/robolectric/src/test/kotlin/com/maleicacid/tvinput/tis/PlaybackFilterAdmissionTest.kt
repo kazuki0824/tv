@@ -3627,6 +3627,7 @@ class PlaybackFilterAdmissionTest {
         @RealObject private lateinit var actual: Tuner
 
         var failNextOpenAt: String? = null
+        var duringPesOpen: ((Filter) -> Unit)? = null
 
         @Implementation(methodName = "__constructor__")
         @Suppress("UNUSED_PARAMETER")
@@ -3676,6 +3677,7 @@ class PlaybackFilterAdmissionTest {
             val native = Shadow.extract<NativeFilter>(filter)
             if (failure == "configure") native.configureResult = Tuner.RESULT_UNKNOWN_ERROR
             if (failure == "start") native.startResult = Tuner.RESULT_UNKNOWN_ERROR
+            if (subtype == Filter.SUBTYPE_PES) duringPesOpen?.invoke(filter)
             return filter
         }
     }

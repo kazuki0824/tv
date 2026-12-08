@@ -602,6 +602,85 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
+    @Test
+    @Config(
+        shadows = [
+            PlaybackFilterAdmissionTest.NativeTuner::class,
+            PlaybackFilterAdmissionTest.NativeFilter::class,
+            PlaybackStartupCleanupTest.NativeMediaSync::class,
+        ],
+    )
+    fun completedPmtRetiresOpeningFilterWithoutBlockingOnUnchangedCaptionSources() {
+        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x22, 0x11, 1)) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
+            val nativeTuner = Shadow.extract<PlaybackFilterAdmissionTest.NativeTuner>(tuner)
+            val channel =
+                TunerController.ResolvedChannel(
+                    uri = null,
+                    inputId = "surface-wait-test",
+                    serviceKey = service.serviceKey,
+                    serviceType = checkNotNull(service.serviceType),
+                    displayName = checkNotNull(service.name),
+                    displayNumber = "1",
+                    deliverySystem = "ISDB_T",
+                    frequencyHz = FrequencyHz(473_000_000L),
+                    streamSelector = StreamSelector.NONE,
+                    physicalChannel = null,
+                    backendHint = null,
+                )
+            val pmtPid = TsPid(0x100)
+            prepareCaptionPmtUpdates(session, controller, channel, pmtPid)
+            val caption =
+                service.streams
+                    .single { it.isCaption }
+                    .copy(componentTag = 0x31, dataComponentId = 8, captionTiming = 1)
+            val selection =
+                controller.selectAvStreams(
+                    service.serviceKey,
+                    service.pcrPid,
+                    service.streams.filterNot { it.isCaption } + caption,
+                )
+            lateinit var retired: Filter
+            nativeTuner.duringPesOpen = { filter ->
+                retired = filter
+                controller.onSection(pmtPid, sectionBytes("02b0120001c30000e101f00003e101f0008212f21d"))
+            }
+            check(pipeline.start(tuner, channel, selection).startedAudio)
+            nativeTuner.duringPesOpen = null
+            check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(retired).closes == 1)
+            check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+            verifyAudioPmtUpdateWithBusyPlayback(controller, pipeline, selection, pmtPid)
+        }
+    }
+
+    private fun verifyAudioPmtUpdateWithBusyPlayback(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+    ) {
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001c50000e102f00003e102f00006e114f008520131fd030008012b6611e5"),
+        )
+        controller.refreshCaptionInputs(selection, ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration"))
+        val active = checkNotNull(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter"))
+        var notified = false
+        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        // 再生ownerの処理中にも、字幕構成が同じ音声変更はSIの通知まで完了する。
+        executor.callControl(5_000L) {
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001c70000e101f00003e101f00006e114f008520131fd030008018e6c2e15"),
+            )
+        }
+        check(notified)
+        check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
+    }
+
     private fun verifyCoalescedCaptionUpdates(
         session: MaleicacidLiveSession,
         controller: TunerController,
