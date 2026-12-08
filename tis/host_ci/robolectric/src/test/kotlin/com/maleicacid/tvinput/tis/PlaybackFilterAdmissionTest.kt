@@ -2295,7 +2295,11 @@ class PlaybackFilterAdmissionTest {
         verifyRenderCallback(codecException(reclaimed, 0), reclaimed, callbackFirst = false, expected = resourcesReclaimed)
         verifyRenderCallback(codecException(-13, 0), unknown, callbackFirst = true, expected = fatal)
         verifyRenderCallback(codecException(unknown, 0), unknown, callbackFirst = false, expected = fatal)
-        verifyRenderCallback(IllegalStateException("Codecが実行状態にありません"), unknown, callbackFirst = false, expected = fatal)
+        val invalidState = IllegalStateException("Codecが実行状態にありません")
+        val recoverable = PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR
+        verifyRenderCallback(invalidState, -110, callbackFirst = true, expected = recoverable, callbackAction = 2)
+        verifyRenderCallback(invalidState, -110, callbackFirst = false, expected = fatal, callbackAction = 2)
+        verifyRenderCallback(invalidState, unknown, callbackFirst = false, expected = fatal)
         verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
         verifyRenderWithQueuedInput(reclaimSecond = false)
         verifyRenderWithQueuedInput(reclaimSecond = true)
@@ -2463,6 +2467,7 @@ class PlaybackFilterAdmissionTest {
         callbackCode: Int,
         callbackFirst: Boolean,
         expected: PlaybackPipeline.PlaybackUnavailableReason,
+        callbackAction: Int = 0,
     ) {
         Fixture().use { fixture ->
             ShadowMediaCodecList.reset()
@@ -2479,7 +2484,7 @@ class PlaybackFilterAdmissionTest {
             postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
             try {
                 assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
-                if (callbackFirst) deliverRenderErrorCallback(fixture, codec, callbackCode)
+                if (callbackFirst) deliverRenderErrorCallback(fixture, codec, callbackCode, callbackAction)
                 if (callbackFirst && callbackCode == Int.MIN_VALUE) fixture.drain()
             } finally {
                 renderResume.countDown()
@@ -2487,7 +2492,7 @@ class PlaybackFilterAdmissionTest {
             awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
             fixture.drain()
             if (!callbackFirst) {
-                deliverRenderErrorCallback(fixture, codec, callbackCode)
+                deliverRenderErrorCallback(fixture, codec, callbackCode, callbackAction)
                 fixture.drain()
             }
             val failure = fixture.unavailable.single()
@@ -2503,8 +2508,9 @@ class PlaybackFilterAdmissionTest {
         fixture: Fixture,
         codec: MediaCodec,
         code: Int,
+        action: Int = 0,
     ) {
-        postCodecCallback(codec, 3, 0, codecException(code, 0))
+        postCodecCallback(codec, 3, 0, codecException(code, action))
         awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
     }
 

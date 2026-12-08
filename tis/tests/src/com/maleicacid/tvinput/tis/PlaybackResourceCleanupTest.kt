@@ -88,11 +88,11 @@ class PlaybackResourceCleanupTest {
         val cleanup = ResourceCleanup()
         val owner = Any()
         var calls = 0
-        val failure =
+        val released =
             cleanup.releaseOwned("Filter", owner) {
                 if (++calls == 1) error("Filterの初回解放失敗")
             }
-        check(failure.isFailure && cleanup.hasPending && calls == 1)
+        check(!released && cleanup.hasPending && calls == 1)
         check(runCatching { cleanup.requireComplete() }.isFailure)
         cleanup.retry()
         cleanup.requireComplete()

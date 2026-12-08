@@ -20,7 +20,7 @@ internal class ResourceCleanup {
     fun release(
         name: String,
         action: () -> Unit,
-    ): Boolean = releaseOwned(name, null, action).isSuccess
+    ): Boolean = releaseOwned(name, null, action)
 
     // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
     @Suppress("TooGenericExceptionCaught")
@@ -28,13 +28,14 @@ internal class ResourceCleanup {
         name: String,
         owner: Any?,
         action: () -> Unit,
-    ): Result<Unit> =
+    ): Boolean =
         try {
-            Result.success(action())
+            action()
+            true
         } catch (error: Throwable) {
             Log.w(LogTags.TIS, "資源の解放失敗を再試行まで保持します resource=$name", error)
             synchronized(pending) { pending += Pending(name, action, error, owner) }
-            Result.failure(error)
+            false
         }
 
     fun retry() {
