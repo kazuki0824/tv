@@ -1922,8 +1922,9 @@ class TunerController(
                         }
                     }
             }
+        val pending = if (subtitleExplicitlyDisabled) null else pendingSubtitleStream(streams, preferredSubtitleTrackId)
         val subtitle =
-            selectedCaptionTrack?.let { track ->
+            pending ?: selectedCaptionTrack?.let { track ->
                 streams.firstOrNull {
                     it.elementaryPid == track.pid &&
                         TunerSelectionPolicy.isCaptionStream(it)
@@ -1977,6 +1978,21 @@ class TunerController(
             }
             addAll(captionTracksFor(streams, defaultComponentGroupTags))
         }
+
+    internal fun pendingSubtitleStream(
+        streams: List<AribElementaryStream>,
+        wanted: String?,
+    ): AribElementaryStream? {
+        if (wanted == null) return null
+        return streams.firstOrNull { stream ->
+            TunerSelectionPolicy.isCaptionStream(stream) &&
+                (
+                    wanted == TunerSelectionPolicy.trackIdForSubtitle(stream, 1) ||
+                        wanted == TunerSelectionPolicy.trackIdForSubtitle(stream, 2)
+                ) &&
+                captionInputAllowed(stream) && captionInputFor(stream)?.languages.isNullOrEmpty()
+        }
+    }
 
     private fun captionInputFor(stream: AribElementaryStream): PlaybackPipeline.CaptionInput? =
         captionInputs[stream.elementaryPid]?.takeIf { it.isCurrent && stream.sameCaptionSource(it.stream) }

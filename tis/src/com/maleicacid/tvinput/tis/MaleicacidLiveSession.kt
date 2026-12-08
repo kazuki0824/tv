@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Surface
 import android.view.View
+import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -356,6 +357,7 @@ class MaleicacidLiveSession(
             latestService?.let {
                 updateSubtitleSelection(
                     tunerController.tracksFor(it.streams, currentDefaultComponentGroupTags(it.serviceKey)),
+                    it.streams,
                 )
             }
         }
@@ -1150,7 +1152,7 @@ class MaleicacidLiveSession(
             }
         }
         // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
-        updateSubtitleSelection(tracks, notifySelection = tracksChanged)
+        updateSubtitleSelection(tracks, service.streams, notifySelection = tracksChanged)
         updateSuperimposeSelection(service)
     }
 
@@ -1158,6 +1160,7 @@ class MaleicacidLiveSession(
     @Suppress("MaxLineLength")
     private fun updateSubtitleSelection(
         tracks: List<TunerController.TisTrack>,
+        streams: List<AribElementaryStream>,
         notifySelection: Boolean = true,
     ) {
         if (subtitleExplicitlyDisabled) {
@@ -1166,11 +1169,17 @@ class MaleicacidLiveSession(
             if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
             return
         }
+        val wanted = selectedSubtitleTrackId
+        val pending = tunerController.pendingSubtitleStream(streams, wanted) != null
         val selected =
-            selectedSubtitleTrackId?.let { wanted -> tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == wanted } }
-                ?: tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
+            tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == wanted }
+                ?: if (!pending) {
+                    tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
+                } else {
+                    null
+                }
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
-        if (selected != null) selectedSubtitleTrackId = selected.id
+        if (!pending) selectedSubtitleTrackId = selected?.id
         captionController.selectTrack(selected)
         if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
     }

@@ -91,6 +91,76 @@ class PlaybackSurfaceWaitTest {
         )
     }
 
+    @Test
+    fun subtitleIntentSurvivesExpiryWithAnotherAdvertisedInput() {
+        val payload = "80fff0000000000a3f011a6a706ea00000008736".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val management = RealTsCaptionFactTest.CaptionPes(payload, 1_000L)
+        withSurfaceWaitSession(audioOnly = false, caption = true, secondCaption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val caption = ReflectionHelpers.getField<AribCaptionController>(session, "captionController")
+            val (other, wanted) = service.streams.filter(TunerSelectionPolicy::isCaptionStream)
+            val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted)
+            val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
+            val wantedSource = TunerSelectionPolicy.subtitleSourceId(wanted)
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val signature =
+                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
+                    session,
+                    "playbackSignatureFor",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
+                )
+            set(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            set(pipeline, "playbackGeneration", 7L)
+
+            fun effective(): String? {
+                ReflectionHelpers.getField<LifecycleSerialExecutor>(caption, "executor").callControl(5_000L) {}
+                return ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack")?.id
+            }
+
+            beginCaptionInput(controller, wanted)
+            deliver(session, wantedSource, management)
+            val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(179))
+            beginCaptionInput(controller, other)
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(other), management)
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, wantedId))
+            check(effective() == wantedId)
+
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+            fireCaptionExpiry(due, session, pipeline)
+            val remaining = controller.tracksFor(service.streams).filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
+            check(remaining.single().id == otherId)
+            check(effective() == null)
+            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == wantedId)
+            val duringExpiry =
+                controller.selectAvStreams(
+                    service.serviceKey,
+                    service.pcrPid,
+                    service.streams,
+                    preferredSubtitleTrackId = wantedId,
+                )
+            check(duringExpiry.subtitle?.elementaryPid == wanted.elementaryPid)
+
+            deliver(session, wantedSource, management)
+            check(effective() == wantedId)
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
+            deliver(session, wantedSource, management)
+            check(effective() == null)
+            check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
+
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, wantedId))
+            val withoutWanted = service.copy(streams = service.streams - wanted)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "updateTracks",
+                ReflectionHelpers.ClassParameter.from(AribService::class.java, withoutWanted),
+            )
+            check(effective() == otherId)
+        }
+    }
+
     @Suppress("LongMethod", "MaxLineLength")
     private fun verifyTelevisionCaption(
         management: RealTsCaptionFactTest.CaptionPes,
@@ -1284,6 +1354,7 @@ class PlaybackSurfaceWaitTest {
         audioOnly: Boolean,
         caption: Boolean = false,
         key: ServiceKey = ServiceKey(4, 1, 1),
+        secondCaption: Boolean = false,
         block: (MaleicacidLiveSession, AribService) -> Unit,
     ) {
         val context = RuntimeEnvironment.getApplication()
@@ -1292,7 +1363,8 @@ class PlaybackSurfaceWaitTest {
             val stream = AribElementaryStream(TsPid(0x101), if (audioOnly) 0x03 else 0x02, null, null, null)
             val captionStreams =
                 if (caption) {
-                    listOf(AribElementaryStream(TsPid(0x114), 0x06, null, null, null, isCaption = true))
+                    val first = AribElementaryStream(TsPid(0x114), 0x06, null, null, null, isCaption = true)
+                    if (secondCaption) listOf(first, first.copy(elementaryPid = TsPid(0x115))) else listOf(first)
                 } else {
                     emptyList()
                 }
