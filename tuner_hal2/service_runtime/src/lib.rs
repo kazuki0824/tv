@@ -773,6 +773,179 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn failed_frontend_replacement_releases_all_prepared_demux_snapshots() {
+        let frontend = FrontendRuntimeId(1_000_000);
+        let mut runtime = TunerServiceRuntime::new();
+        runtime.boot_from_probe_results([available(
+            frontend.0,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendSystem::IsdbT,
+            "/dev/px4video0",
+            None,
+        )]);
+        let first = runtime.allocate_demux_runtime().unwrap().id;
+        let second = runtime.allocate_demux_runtime().unwrap().id;
+        for id in [first, second] {
+            runtime
+                .set_demux_frontend_data_source(id.0, frontend.0)
+                .unwrap();
+        }
+        let mut snapshot = runtime
+            .query()
+            .frontend_runtime_snapshot(frontend.0)
+            .unwrap();
+        let original = snapshot.clone();
+        snapshot.generation = u64::MAX;
+        runtime
+            .frontend_txn()
+            .restore_frontend_runtime_snapshot(frontend.0, snapshot)
+            .unwrap();
+        for kind in [
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
+        ] {
+            assert!(runtime
+                .frontend_txn()
+                .prepare_replacement_with_bound_demuxes(frontend.0, kind)
+                .is_err());
+            for id in [first, second] {
+                assert_eq!(
+                    runtime
+                        .registry()
+                        .demux_runtime(id)
+                        .unwrap()
+                        .pending_rollback_snapshot_count_for_test(),
+                    0
+                );
+            }
+        }
+        runtime
+            .frontend_txn()
+            .restore_frontend_runtime_snapshot(frontend.0, original)
+            .unwrap();
+        // 2台の準備が成功した直後に3台目の不整合を検出する。
+        let missing = crate::registry::DemuxRuntimeId(second.0 + 1);
+        let registry = runtime.registry_mut_for_test();
+        let binding = registry
+            .prepare_demux_frontend_binding_change(missing, Some(frontend))
+            .unwrap();
+        registry
+            .commit_prepared_demux_frontend_binding_change(binding)
+            .unwrap();
+        assert!(runtime
+            .frontend_txn()
+            .prepare_replacement_with_bound_demuxes(
+                frontend.0,
+                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune
+            )
+            .is_err());
+        for id in [first, second] {
+            let demux = runtime.registry().demux_runtime(id).unwrap();
+            assert_eq!(demux.pending_rollback_snapshot_count_for_test(), 0);
+            assert_eq!(
+                demux.state(),
+                maleicacid_tuner_hal2_demux::DemuxRuntimeState::Open
+            );
+        }
+    }
+
+    #[test]
+    fn settled_scan_failure_prevents_locked_continuation_and_survives_demux_restore() {
+        use maleicacid_tuner_hal2_device::{FrontendScanPhase, FrontendWorkerKind};
+
+        let frontend = FrontendRuntimeId(1_000_000);
+        let mut runtime = TunerServiceRuntime::new();
+        runtime.boot_from_probe_results([available(
+            frontend.0,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendSystem::IsdbT,
+            "/dev/px4video0",
+            None,
+        )]);
+        let demux = runtime.allocate_demux_runtime().unwrap().id;
+        runtime
+            .set_demux_frontend_data_source(demux.0, frontend.0)
+            .unwrap();
+        let generation = runtime
+            .frontend_txn()
+            .prepare_frontend_worker_generation(frontend.0, FrontendWorkerKind::Scan)
+            .unwrap();
+        runtime
+            .frontend_txn()
+            .install_frontend_live_reader_descriptor_for_generation(
+                frontend.0,
+                FrontendWorkerKind::Scan,
+                generation,
+            )
+            .unwrap();
+        let request = isdbt_request(473_142_857);
+        runtime
+            .frontend_txn()
+            .begin_frontend_scan_session(
+                frontend.0,
+                generation,
+                (
+                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                    request.clone(),
+                ),
+                vec![request],
+            )
+            .unwrap();
+        runtime
+            .frontend_txn()
+            .mark_frontend_scan_session_locked_reported(frontend.0, generation)
+            .unwrap();
+        start_frontend_worker_fixture(
+            &mut runtime,
+            frontend.0,
+            FrontendWorkerKind::Scan,
+            generation,
+            |_| {
+                Err(HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "scan worker failed after lock",
+                ))
+            },
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (_, snapshot, tokens) = runtime
+                .frontend_txn()
+                .prepare_replacement_with_bound_demuxes(frontend.0, FrontendWorkerKind::Scan)
+                .unwrap();
+            if runtime.registry().demux_runtime(demux).unwrap().state()
+                == maleicacid_tuner_hal2_demux::DemuxRuntimeState::Quarantined
+            {
+                assert_eq!(
+                    snapshot.scan_session.unwrap().phase(),
+                    FrontendScanPhase::FailedBackend
+                );
+                runtime
+                    .frontend_txn()
+                    .restore_bound_demux_runtime_rollback_tokens(tokens)
+                    .unwrap();
+                assert_eq!(
+                    runtime.registry().demux_runtime(demux).unwrap().state(),
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeState::Quarantined
+                );
+                break;
+            }
+            runtime
+                .frontend_txn()
+                .commit_bound_demux_runtime_rollback_tokens(tokens)
+                .unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scan worker did not finish"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn frontend_worker_prepare_reaps_completed_failure_before_replacement() {
         let mut runtime = TunerServiceRuntime::new();
