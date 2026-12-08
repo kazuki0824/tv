@@ -1235,6 +1235,10 @@ fn updated_detail_languages(
                 .cloned(),
         );
     }
+    // 旧v1の標準列にも短形式が示す言語の詳細が残り得る。
+    if let Some(short) = stored.and_then(|row| row.short_events.first()) {
+        stored_languages.insert(short.language_code.clone());
+    }
     let withdrawn: Vec<_> = updated
         .union(&stored_languages)
         .filter(|language| {

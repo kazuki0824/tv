@@ -310,6 +310,18 @@ class TvProviderWriterProgramsTest {
                 .complete,
         )
 
+        // 新周期と同時に届いても、掲載初日を確認した旧完全表の未掲載を失わない。
+        for (witness in listOf(otherEvent, otherEvent.copy(startTimeMillis = start + TimeUnit.DAYS.toMillis(1)))) {
+            val newBasic = scheduleEvent(0x50, 0x40, start)
+            val events = listOf(basic, newBasic, witness)
+            for (tables in listOf(listOf(emptyDetail), emptyList())) {
+                val merged = EpgScheduleDetails.merge(listOf(newBasic), events, tables).single()
+                val dated = witness == otherEvent && tables.isNotEmpty()
+                val source = witness.source.copy(version = emptyDetail.version)
+                check((source in merged.observedScheduleDetails) == dated)
+            }
+        }
+
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val (first, _) = seedPresentFollowing(writer)
@@ -380,6 +392,7 @@ class TvProviderWriterProgramsTest {
         checkDetail(null)
         verifyWithdrawnLanguageSurvivesAnUndecodableTable()
         verifyCombinedScheduleKeepsLastConfirmedLanguage(null)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage(null, omittedFromOldTable = true)
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作")
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", currentComplete = false, currentBroken = false)
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", expected = null, currentBroken = false)
@@ -395,6 +408,7 @@ class TvProviderWriterProgramsTest {
             complete: Boolean,
             together: Boolean,
             truncated: Boolean = false,
+            legacy: Boolean = false,
         ): Pair<String, List<Byte>> {
             val store = FakeStore()
             val writer = TvProviderWriter("input.test", store, testOnly = true)
@@ -437,15 +451,15 @@ class TvProviderWriterProgramsTest {
                 write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, schedule), tables).single())
             } else {
                 write(basic)
-                if (truncated) verifyTruncatedJapaneseStillDisplays(store)
+                if (truncated) verifyTruncatedJapaneseStillDisplays(store, legacy)
                 write(EpgScheduleDetails.merge(listOf(schedule), listOf(schedule), tables).single())
             }
             val row = store.programs.values.single()
             val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
             val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
             check(description.contains("旧制作") == !complete)
-            check(bytes.utf8Contains("旧制作") == !complete && bytes.utf8Contains("English"))
-            if (truncated) check(!bytes.utf8Contains("providerDataDetailDrops"))
+            check(bytes.utf8Contains("旧制作") == (!complete && !truncated) && bytes.utf8Contains("English"))
+            if (truncated && !legacy) check(!bytes.utf8Contains("providerDataDetailDrops"))
             return description to bytes.toList()
         }
 
@@ -453,16 +467,27 @@ class TvProviderWriterProgramsTest {
             check(publish(complete, together = false) == publish(complete, together = true))
         }
         check(publish(complete = true, together = false, truncated = true) == publish(complete = true, together = true))
+        for (complete in listOf(false, true)) {
+            publish(complete, together = false, truncated = true, legacy = true)
+        }
     }
 
-    private fun verifyTruncatedJapaneseStillDisplays(store: FakeStore) {
+    private fun verifyTruncatedJapaneseStillDisplays(
+        store: FakeStore,
+        legacy: Boolean,
+    ) {
         val row = store.programs.values.single()
         val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
         check(row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).contains("旧制作"))
         check(!bytes.utf8Contains("旧制作"))
-        val diagnostics = JSONObject(bytes.toString(Charsets.UTF_8)).getJSONObject("diagnostics")
+        val blob = JSONObject(bytes.toString(Charsets.UTF_8))
+        val diagnostics = blob.getJSONObject("diagnostics")
         val drops = diagnostics.getJSONObject("providerDataDetailDrops")
         check(drops.getJSONObject("jpn").getInt("extendedItems") == 1)
+        if (legacy) {
+            diagnostics.remove("providerDataDetailDrops")
+            row.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, blob.toString().toByteArray())
+        }
     }
 
     private fun verifyStableScheduleDetailLanguage(usesText: Boolean) {
@@ -588,11 +613,13 @@ class TvProviderWriterProgramsTest {
         check(publish(together = false) == publish(together = true))
     }
 
+    @Suppress("LongMethod")
     private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(
         japanese: String?,
         expected: String? = japanese,
         currentComplete: Boolean = true,
         currentBroken: Boolean = true,
+        omittedFromOldTable: Boolean = false,
     ) {
         val projected =
             listOf(false, true).map { combined ->
@@ -624,15 +651,31 @@ class TvProviderWriterProgramsTest {
                     check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
                 }
 
-                val details = listOf(confirmed, broken)
+                val replay = scheduleEvent(0x4e, 0, basic.startTimeMillis, "旧制作")
+                val present = basic.copy(descriptors = short.copy(extendedItems = replay.descriptors.extendedItems))
+                if (omittedFromOldTable) write(present)
+                val details = listOf(if (omittedFromOldTable) confirmed.copy(eventId = 11) else confirmed, broken)
                 val groups = if (combined) listOf(details) else details.map { listOf(it) }
                 for (group in groups) {
-                    val events = listOf(basic) + group
+                    val schedules =
+                        if (omittedFromOldTable) {
+                            group.map { detail ->
+                                basic.copy(source = detail.source.copy(tableId = detail.source.tableId - 8))
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    val events = listOf(basic) + schedules + group
                     val complete = group.filter { currentComplete || it.source != current.source }
                     write(EpgScheduleDetails.merge(listOf(basic), events, complete.map(::completeDetailTable)).single())
+                    if (omittedFromOldTable) {
+                        val row = store.programs.values.single()
+                        val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                        val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                        check(!description.contains("旧制作") && !bytes.utf8Contains("旧制作"))
+                    }
                 }
-                val replay = scheduleEvent(0x4e, 0, basic.startTimeMillis, "旧制作")
-                write(basic.copy(descriptors = short.copy(extendedItems = replay.descriptors.extendedItems)))
+                write(present)
                 val row = store.programs.values.single()
                 val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
                 val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)

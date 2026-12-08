@@ -28,12 +28,12 @@ internal object EpgScheduleDetails {
                 .fold(Long.MIN_VALUE) { latest, event -> maxOf(latest, scheduleCycleStart(event)) }
         return basics.map { basic ->
             val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
+            val timedBasics = sameOccurrence.filter(::isTimedBasicSchedule)
             val preferredBasics =
-                sameOccurrence.filter {
-                    isTimedBasicSchedule(it) &&
-                        scheduleCycleStart(it) == latestBasicCycles[it.serviceKey to scheduleFamily(it.source)]
+                timedBasics.filter {
+                    scheduleCycleStart(it) == latestBasicCycles[it.serviceKey to scheduleFamily(it.source)]
                 }
-            val absent = absentScheduleDetails(sameOccurrence, preferredBasics, completeSchedules, detailTableDays)
+            val absent = absentScheduleDetails(sameOccurrence, timedBasics, completeSchedules, detailTableDays)
             val observations =
                 sameOccurrence
                     .filter {
@@ -75,12 +75,12 @@ internal object EpgScheduleDetails {
     @Suppress("MagicNumber", "DestructuringDeclaration")
     private fun absentScheduleDetails(
         sameOccurrence: List<AribEvent>,
-        preferredBasics: List<AribEvent>,
+        timedBasics: List<AribEvent>,
         completeSchedules: Map<Triple<ServiceKey, Int, TsPid>, EitInstanceState>,
         detailTableDays: Map<Triple<ServiceKey, Int, TsPid>, Set<Long?>>,
     ): Map<AribProgramSource, AribScheduleDetailObservation> {
         val observed = sameOccurrence.mapTo(hashSetOf()) { it.source.pid to it.source.tableId }
-        return preferredBasics
+        return timedBasics
             .mapNotNull { event ->
                 val source = event.source
                 val detailTableId = source.tableId + 8
