@@ -623,7 +623,7 @@ class PlaybackPipeline(
             val video = videoDecoder
             val audio = audioDecoder
             stopOnPlaybackExecutor()
-            // Workerの完了や停止時のbuffer返却で判明した終端を、元の再生世代へ通知する。
+            // Workerの完了や停止中に判明した回収を、元の再生世代へ通知する。
             val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
             val failure =
                 if (reclaimed != null) {
@@ -1784,7 +1784,7 @@ class PlaybackPipeline(
         fun reclaimedCodecError(originGeneration: Long): MediaCodec.CodecException? =
             codecReclaimed.get().takeIf { generation == originGeneration }
 
-        fun markCodecReclaimed(error: RuntimeException) {
+        fun markCodecReclaimed(error: Throwable) {
             if (error is MediaCodec.CodecException && isCodecReclaim(error)) {
                 codecReclaimed.compareAndSet(null, error)
             }
@@ -2349,7 +2349,10 @@ class PlaybackPipeline(
             codec = null
             if (decoder != null) {
                 if (!hasReclaimedCodec()) {
-                    runCatching { decoder.stop() }.onFailure { Log.w(LogTags.TIS, "decoder stop に失敗しました", it) }
+                    runCatching { decoder.stop() }.onFailure {
+                        markCodecReclaimed(it)
+                        Log.w(LogTags.TIS, "decoder stop に失敗しました", it)
+                    }
                 }
                 completeDecoderRelease(resourceCleanup, decoder, decoder::release) {
                     decoderReleased = true
@@ -2414,7 +2417,10 @@ class PlaybackPipeline(
             submission: RenderSubmission,
             failure: RuntimeException,
         ): MediaCodec.CodecException? {
-            if (isObsoleteSurface(failure) || isOutputOwnershipLost(failure) || hasReclaimedCodec()) return null
+            val outputNoLongerHeld = isObsoleteSurface(failure) || isOutputOwnershipLost(failure)
+            // Executing状態を失ったCodecは同じindexの非描画返却も受理しない。
+            val invalidCodecState = failure is IllegalStateException && failure !is MediaCodec.CodecException
+            if (outputNoLongerHeld || invalidCodecState || hasReclaimedCodec()) return null
             Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
             return releaseDecoderOutput(
                 resourceCleanup,

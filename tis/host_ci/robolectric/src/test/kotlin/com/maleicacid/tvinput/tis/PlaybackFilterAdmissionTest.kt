@@ -2276,11 +2276,12 @@ class PlaybackFilterAdmissionTest {
         val renderFailed = PlaybackPipeline.PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED
         val resourcesReclaimed = PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
         val fatal = PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
-        verifyRenderCallback(-19, unknown, callbackFirst = true, expected = renderFailed)
-        verifyRenderCallback(-19, unknown, callbackFirst = false, expected = renderFailed)
-        verifyRenderCallback(-19, reclaimed, callbackFirst = true, expected = resourcesReclaimed)
-        verifyRenderCallback(reclaimed, reclaimed, callbackFirst = false, expected = resourcesReclaimed)
-        verifyRenderCallback(-13, unknown, callbackFirst = true, expected = fatal)
+        verifyRenderCallback(codecException(-19, 0), unknown, callbackFirst = true, expected = renderFailed)
+        verifyRenderCallback(codecException(-19, 0), unknown, callbackFirst = false, expected = renderFailed)
+        verifyRenderCallback(codecException(-19, 0), reclaimed, callbackFirst = true, expected = resourcesReclaimed)
+        verifyRenderCallback(codecException(reclaimed, 0), reclaimed, callbackFirst = false, expected = resourcesReclaimed)
+        verifyRenderCallback(codecException(-13, 0), unknown, callbackFirst = true, expected = fatal)
+        verifyRenderCallback(IllegalStateException("Codecが実行状態にありません"), unknown, callbackFirst = false, expected = fatal)
         verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
         verifyRenderWithQueuedInput(reclaimSecond = false)
         verifyRenderWithQueuedInput(reclaimSecond = true)
@@ -2288,6 +2289,7 @@ class PlaybackFilterAdmissionTest {
         verifyAsyncReclaimBeforeOwner(reclaimAudio = false)
         verifyAsyncReclaimBeforeOwner(reclaimAudio = true)
         verifyAudioReclaimDuringFailure()
+        verifyStopReclaimDuringFailure()
     }
 
     @Suppress("LongMethod")
@@ -2416,9 +2418,34 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    private fun verifyStopReclaimDuringFailure() {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val reclaimed = codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
+            var stops = 0
+            native.onDecoderStop = {
+                stops++
+                throw reclaimed
+            }
+            // 回収callbackを送らず、停止の同期例外でのみ回収を知らせる。
+            postCodecCallback(codec, 3, 0, codecException(Int.MIN_VALUE, 2))
+            awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED, failure.reason)
+            assertEquals(reclaimed.diagnosticInfo, failure.detail)
+            assertEquals(7L, failure.generation)
+            assertEquals(1, stops)
+            assertEquals(1, native.decoderReleases)
+        }
+    }
+
     @Suppress("LongMethod")
     private fun verifyRenderCallback(
-        renderCode: Int?,
+        renderFailure: RuntimeException?,
         callbackCode: Int,
         callbackFirst: Boolean,
         expected: PlaybackPipeline.PlaybackUnavailableReason,
@@ -2431,7 +2458,7 @@ class PlaybackFilterAdmissionTest {
             val renderResume = CountDownLatch(1)
             native.onOutputRelease = {
                 check(renderResume.await(5, TimeUnit.SECONDS))
-                renderCode?.let { throw codecException(it, 0) }
+                renderFailure?.let { throw it }
             }
             // 返却済みindexへ誤って触れた場合は試験で検知する。
             native.nextDiscardFailure = codecException(-13, 0)
@@ -3705,7 +3732,13 @@ class PlaybackFilterAdmissionTest {
         var outputBlock: MediaCodec.LinearBlock? = null
         val releasedIndexes = mutableListOf<Int>()
         var decoderReleases = 0
+        var onDecoderStop: () -> Unit = {}
         var onDecoderRelease: () -> Unit = {}
+
+        @Implementation(methodName = "native_stop")
+        fun stopDecoder() {
+            onDecoderStop()
+        }
 
         @Implementation(methodName = "release")
         fun releaseDecoder() {
