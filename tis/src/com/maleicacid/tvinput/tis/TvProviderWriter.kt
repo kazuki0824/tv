@@ -530,10 +530,12 @@ class TvProviderWriter private constructor(
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
                         val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended = program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty()
-                        val detailOnly = blocked || EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
+                        val extendedSchedule = EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
+                        val detailOnly = blocked || extendedSchedule
                         if (blocked) allProgramsStored = false
                         val missingDetailTarget = sameOccurrence == null && (blocked || existingEntry != null)
-                        val skipDetail = detailOnly && (!hasExtended || missingDetailTarget)
+                        val mayRemoveDetails = sameOccurrence != null && (extendedSchedule || program.observedScheduleDetails.isNotEmpty())
+                        val skipDetail = detailOnly && ((!hasExtended && !mayRemoveDetails) || missingDetailTarget)
                         val oldValues = sameOccurrence?.values?.takeUnless { skipDetail }
                         val oldData = oldValues?.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
                         val encoded =
@@ -559,7 +561,7 @@ class TvProviderWriter private constructor(
                                 }
                             }
                         if (skipDetail) {
-                            allProgramsStored = false
+                            if (hasExtended || !extendedSchedule) allProgramsStored = false
                             return@mapNotNull null
                         }
                         if (!blocked && program.source.tableId != EIT_PF_ACTUAL) supplementalKeys += key

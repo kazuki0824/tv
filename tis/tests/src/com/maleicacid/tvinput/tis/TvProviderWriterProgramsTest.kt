@@ -17,6 +17,7 @@ import com.maleicacid.tvinput.aribsi.AribExtendedItem
 import com.maleicacid.tvinput.aribsi.AribFreeCaMode
 import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.AribScheduleDetailObservation
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
@@ -234,15 +235,46 @@ class TvProviderWriterProgramsTest {
         }
         check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
         check(description() == "出演者の詳細\n映像: HD")
-        verifyLongDescriptionSurvivesBlobLimit(writer, store, first)
+        verifyLongDescriptionSurvivesBlobLimit()
+        verifyScheduleDetailsSurvivePresentFollowingReplay()
         verifyCurrentActualTimeChange(writer, store, first)
     }
 
-    private fun verifyLongDescriptionSurvivesBlobLimit(
-        writer: TvProviderWriter,
-        store: FakeStore,
-        first: ProgramRecord,
-    ) {
+    private fun verifyScheduleDetailsSurvivePresentFollowingReplay() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        val cast = AribExtendedItem("jpn", "出演", "出演者")
+        val host = AribExtendedItem("jpn", "司会", "司会者")
+        val pf = first.copy(descriptors = ProgramDescriptors(extendedItems = listOf(cast)))
+        val schedule = pf.source.copy(tableId = 0x58, version = 1)
+        val observation = AribScheduleDetailObservation(setOf("jpn"), complete = true)
+        val complete =
+            pf.copy(
+                descriptors = pf.descriptors.copy(extendedItems = listOf(cast, host)),
+                observedScheduleDetails = mapOf(schedule to observation),
+            )
+
+        fun hostIsStored(expected: Boolean) {
+            val row =
+                store.programs.values.single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId }
+            val text = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(text.contains("司会者") == expected)
+            check(blob.utf8Contains("司会者") == expected)
+        }
+        check(writer.upsertPrograms(listOf(complete)).failures.isEmpty())
+        hostIsStored(true)
+        check(writer.upsertPrograms(listOf(pf)).failures.isEmpty())
+        hostIsStored(true)
+        check(writer.upsertPrograms(listOf(pf.copy(source = schedule.copy(version = 2)))).failures.isEmpty())
+        hostIsStored(false)
+    }
+
+    private fun verifyLongDescriptionSurvivesBlobLimit() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
         val free = "放送種別: 無料放送"
         val short = AribShortEventText("jpn", "番組", "基本")
         val item = AribExtendedItem("jpn", "項", "目")

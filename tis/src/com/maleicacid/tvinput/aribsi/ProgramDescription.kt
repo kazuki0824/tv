@@ -91,9 +91,10 @@ data class ProgramDescription(
                 } else {
                     null
                 }
+            val hasCurrentDetails = current.extendedTexts.isNotEmpty() || current.extendedItems.isNotEmpty()
             return when {
                 retained != null -> current.renderDetails(retained)
-                current.extendedTexts.isNotEmpty() || current.extendedItems.isNotEmpty() -> current.render()
+                previous == null || hasCurrentDetails -> current.render()
                 else -> null
             }
         }

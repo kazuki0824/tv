@@ -320,6 +320,11 @@ data class AribProgramSource(
     val lastSectionNumber: Int = 0,
 )
 
+data class AribScheduleDetailObservation(
+    val languages: Set<String>,
+    val complete: Boolean,
+)
+
 data class AribEventDescriptors(
     val shortEvents: List<AribShortEventText> = emptyList(),
     val extendedTexts: List<AribExtendedEventText> = emptyList(),
@@ -357,6 +362,7 @@ data class AribEvent(
     val eventScope: String = "present_following",
     val source: AribProgramSource = AribProgramSource(),
     val descriptors: AribEventDescriptors = AribEventDescriptors(),
+    val observedScheduleDetails: Map<AribProgramSource, AribScheduleDetailObservation> = emptyMap(),
 )
 
 data class DescriptorDiagnosticScope(

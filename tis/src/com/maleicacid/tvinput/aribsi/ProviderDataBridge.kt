@@ -208,6 +208,7 @@ object ProviderDataBridge {
                 .put("seriesCandidatesCanonicalJson", descriptors.seriesCandidatesCanonicalJson ?: JSONObject.NULL)
                 .put("shortEvents", toShortEventsArray(descriptors.shortEvents))
                 .put("extendedTexts", toExtendedTextsArray(descriptors.extendedTexts))
+                .put("observedScheduleDetails", observedScheduleDetails(program))
                 .put(
                     "diagnostics",
                     JSONObject()
@@ -230,6 +231,18 @@ object ProviderDataBridge {
                 .put("retainMissingShortEvents", retainMissingShortEvents)
         return request.toString()
     }
+
+    private fun observedScheduleDetails(program: ProgramRecord): JSONArray =
+        JSONArray(
+            program.observedScheduleDetails.map { (source, observation) ->
+                JSONObject()
+                    .put("pid", source.pid.value)
+                    .put("tableId", source.tableId)
+                    .put("version", source.version)
+                    .put("languages", JSONArray(observation.languages))
+                    .put("complete", observation.complete)
+            },
+        )
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")

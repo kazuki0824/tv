@@ -413,6 +413,8 @@ ProviderDataResult {
 
 要求の `retainMissingShortEvents` が真で短形式候補を未受信の場合は、同一放送回の既存BLOBの短形式候補を元の順で保持する。この指定はTISが既存の番組名・概要列を維持する部分更新で行う。旧BLOBの長文欠落集計から言語別の詳細欠落を除いた分は、短形式を引き継ぐ間も保持する。旧形式では短形式と他の基本文面の欠落を個別に帰属できない。
 
+拡張scheduleの詳細を採用した言語は、既存のv1 BLOBに送出元のPID・table ID・版を `scheduleDetailSources` として保持する。同一放送回のp/fだけが後着しても、この詳細本文・項目と欠落情報を引き継ぐ。拡張scheduleで言語を更新した場合は同じ言語の本文・項目を置き換える。同じ送出元の新しい版を正常に受理して言語がなくなった場合は削除を反映し、記述子が不正または不完全な場合は未取得言語を削除しない。送出元を記録していない旧BLOBは同じ基本表の再送で内容を失わないよう、今回の詳細が既存内容に含まれる言語を引き継ぐ。
+
 番組の既存行と新着候補を統合した成功時だけ、表示候補として必要な構造化factを`descriptionMerge`に返せる。現在の短形式の先頭言語、切詰め前の拡張本文・項目、成分記述のテキスト・ジャンル名・freeCAを含む。基本情報だけを更新する場合は、旧BLOBの短形式・拡張本文・項目の各先頭言語、成分記述のテキスト・ジャンル名・freeCAも返す。応答の `truncated` は今回の保存結果を表す。TISがこのfactから言語を選択して標準列を組み立てる。保存用schemaにこの応答を含めず、標準列の表示文字列はJNIで受け渡さない。
 
 build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersion`を対象schema version、`truncated`と`diagnosticsDroppedCount`を実処理結果、`errorCode/errorMessage`を空文字とする。UTF-8/JSON/schema/値域/32 KiB上限などの失敗時は`success=false`、`bytes=""`、`truncated=false`、`diagnosticsDroppedCount=0`とし、安定した非空`errorCode`と診断用の非空`errorMessage`を返す。失敗を`{}`、成功形の空bytes、panic、JNI nullへ丸めない。Kotlinは`success=false`を保存可能データとして扱わず、`errorCode/errorMessage`をprovider書込み失敗診断へ渡す。field追加・削除・意味変更はJNI契約変更としてRust/Kotlin/設計を同時更新する。

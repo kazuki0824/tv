@@ -91,8 +91,7 @@ internal class EpgPublicationPolicy {
         val pfByService = actual.groupBy { it.serviceKey }.mapValues { it.value.toMutableList() }.toMutableMap()
         val candidates =
             selected.filter {
-                it.source.tableId != EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && isProgramRow(profile, it) &&
-                    (!EpgSectionPolicy.isExtendedSchedule(it.source.tableId) || hasExtended(it))
+                it.source.tableId != EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && isProgramRow(profile, it)
             }
         val priority = compareBy<AribEvent> { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
         val sorted = candidates.sortedWith(priority.thenBy { it.source.tableId })
@@ -116,7 +115,7 @@ internal class EpgPublicationPolicy {
     ): List<AribEvent> {
         val details =
             selected
-                .filter(::hasExtended)
+                .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
                 .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
                 .asReversed()
                 .groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
@@ -137,15 +136,24 @@ internal class EpgPublicationPolicy {
         val texts = mutableListOf<AribExtendedEventText>()
         val items = mutableListOf<AribExtendedItem>()
         val seenLanguages = mutableSetOf<String>()
-        for ((_, candidateTexts, candidateItems) in candidates.asSequence().map(AribEvent::descriptors)) {
+        val observedScheduleDetails = linkedMapOf<AribProgramSource, AribScheduleDetailObservation>()
+        for (candidate in candidates) {
+            val (_, candidateTexts, candidateItems) = candidate.descriptors
             // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
-            texts += candidateTexts.filterNot { it.languageCode in seenLanguages }
-            items += candidateItems.filterNot { it.languageCode in seenLanguages }
-            candidateTexts.mapTo(seenLanguages) { it.languageCode }
-            candidateItems.mapTo(seenLanguages) { it.languageCode }
+            val selectedTexts = candidateTexts.filterNot { it.languageCode in seenLanguages }
+            val selectedItems = candidateItems.filterNot { it.languageCode in seenLanguages }
+            texts += selectedTexts
+            items += selectedItems
+            val languages = selectedTexts.map { it.languageCode }.toMutableSet()
+            selectedItems.mapTo(languages) { it.languageCode }
+            seenLanguages += languages
+            if (EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)) {
+                observedScheduleDetails[candidate.source] = candidate.descriptors.scheduleDetailObservation(languages)
+            }
         }
         return basic.copy(
             descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
+            observedScheduleDetails = observedScheduleDetails,
         )
     }
 
@@ -254,3 +262,11 @@ internal class EpgPublicationPolicy {
         private fun identity(event: AribEvent): String = ProviderDataBridge.buildProgramKey(event.serviceKey, event.eventId)
     }
 }
+
+@Suppress("MagicNumber")
+internal fun AribEventDescriptors.scheduleDetailObservation(languages: Set<String>): AribScheduleDetailObservation =
+    AribScheduleDetailObservation(
+        languages,
+        diagnostics.truncatedDescriptorLoop == null &&
+            diagnostics.descriptorDiagnostics.none { it.descriptor.tag == 0x4e },
+    )
