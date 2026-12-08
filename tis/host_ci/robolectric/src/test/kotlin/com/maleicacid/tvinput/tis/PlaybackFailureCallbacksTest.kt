@@ -1180,13 +1180,14 @@ class PlaybackFailureCallbacksTest {
         val id = fixture.invoke("allocateAudioBufferId") as Int
         check(id == 1)
         val outputType = PlaybackPipeline::class.java.declaredClasses.single { it.simpleName == "AudioOutput" }
-        // 正規生成した出力に解放拒否を注入し、旧callbackが触れたらcleanup失敗を記録する。
+        // 正規生成した出力に返却拒否を注入し、遅着callbackが触れたかを直接数える。
         val codec = MediaCodec.createByCodecName("failure.codec")
         val native = Shadow.extract<FailureCodec>(codec)
         native.rejectOutputRelease = true
         val output =
             outputType.declaredConstructors.single().apply { isAccessible = true }.newInstance(
                 codec,
+                AtomicReference<MediaCodec.CodecException?>(),
                 0,
                 ReflectionHelpers.callConstructor(MediaCodec.OutputFrame::class.java),
                 ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java),
@@ -1198,13 +1199,13 @@ class PlaybackFailureCallbacksTest {
         fixture.set("outstandingAudioOutputs", outstanding)
         fixture.invoke("onAudioBufferConsumedOnPlaybackExecutor", oldSync, 6L, id)
         fixture.invoke("onAudioBufferConsumedOnPlaybackExecutor", currentSync, 6L, id)
-        check(outstanding[id] === output && !fixture.cleanup.hasPending)
+        check(outstanding[id] === output && native.outputReleaseAttempts == 0)
         fixture.invoke("onAudioBufferConsumedOnPlaybackExecutor", currentSync, 7L, id)
-        // 現callbackだけが出力解放を試み、poison codec失敗を既存cleanupへ保持する。
-        check(fixture.cleanup.hasPending)
-        native.rejectOutputRelease = false
+        // 現callbackだけが返却を試み、拒否後のPCM参照は親Codecの解放まで保持する。
+        check(outstanding[id] === output && native.outputReleaseAttempts == 1)
         fixture.cleanup.retry()
         fixture.cleanup.requireComplete()
+        check(native.outputReleaseAttempts == 1)
         codec.release()
     }
 

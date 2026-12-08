@@ -202,12 +202,15 @@ class FailureMediaEvent {
 @Implements(MediaCodec::class)
 class FailureCodec : ShadowMediaCodec() {
     var rejectOutputRelease = false
+    var outputReleaseAttempts = 0
+        private set
 
     @Implementation
     protected override fun releaseOutputBuffer(
         index: Int,
         render: Boolean,
     ) {
+        outputReleaseAttempts++
         check(!rejectOutputRelease) { "注入したコーデック出力解放失敗" }
     }
 }

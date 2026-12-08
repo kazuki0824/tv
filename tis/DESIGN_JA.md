@@ -408,6 +408,8 @@ videoは`MediaSync.setSurface(sessionSurface)`の後に`MediaSync.createInputSur
 
 audioはsession固有Contextで作った`AudioTrack`を`MediaSync.setAudioTrack()`へ設定し、audio decoderの現generation output PCMをPTS付き`MediaSync.queueAudio()`へ渡す。block model audio outputの`OutputFrame.getLinearBlock()`は必要範囲をmapし、返されたByteBufferをMediaSyncへ渡す。MediaSyncから`onAudioBufferConsumed(sync, buffer, bufferId)`が返るまで、該当codec output index、OutputFrame、LinearBlock、ByteBuffer、budget claimを保持し、変更・再利用・releaseしない。callback後に対応するcodec outputを非描画releaseし、所有権とclaimを返す。
 
+Android 15の `releaseOutputBuffer` は、実行状態違反・sticky error・回収・範囲外・無効な貸出しを拒否する。描画先喪失の `NO_INIT` が返る時点では貸出しは解除済みである。描画・非描画のどちらでも返却失敗後に同じindexを再返却せず、返った障害と既存callbackを使って回復区分を決め、元のCodecを停止・解放する。
+
 MediaSyncの再生開始前は、Codecから貸与された映像出力indexとそのPTSだけを同じVideoDecoderPipelineで保持し、停止中のMediaSync入力Surfaceへ同期renderしない。保持数はCodecが貸与する未返却出力buffer数に制約され、TIS独自の枠数・payload複製・別workerを追加しない。既存startup gateでspeed 1.0の設定が成功した後に保持出力を順番に渡す。開始前の停止は既存Codecのstop/releaseで未描画出力も回収し、開始失敗では旧世代の出力を後続世代へ渡さない。これによりrate 0でのbuffer返却待ちが同じownerの音声準備・開始・停止を塞ぐ循環を除去する。再生中の同期`releaseOutputBuffer(renderTimestampNs)`はnative内部で待機し得るため、playback ownerおよびCodec入力callback HandlerThreadとは別の、セッション固有の直列native映像出力HandlerThreadへ委譲する。Codecが貸与した出力indexが同時実行の上限を規定し、独立した件数上限やpayload複製は設けない。映像出力結果・失敗と資源参照は同じplayback ownerへ戻して消費し、別threadはnative呼出し以外の世代/再生状態を変更しない。停止時はVideoDecoderPipelineのatomic停止フラグを先に立て、未実行の投入を既存worker上で非描画返却する。未完の投入があればMediaSyncをflushして実行中のnative待機を解除し、全投入の終了後にのみpause/flushと資源切断へ進む。フラグ検査直後に停止と競合した1件も、完了までMediaSyncの再生状態を維持するためpause後の入力待ちへ入らない。flushを後着frameの永続的な通行許可として扱わない。未完の出力がすべて終了するまでCodec・MediaSyncを解放しない。既存playback control待機期限を超えた場合は停止失敗として同じownerに未解放参照を保持し、次のreleaseで再試行する。外部stop・releaseは従来のatomic snapshotとCodec callback HandlerThreadからのflushを使って起床を促す。render workerが成功しても最終Surface present成功を意味しない。
 
 MediaSyncは生成時のplayback rate 0を用いて必要な有限prefillを行い、視聴制限gate、Surface有効性、decoder開始、最小startup条件成立後に`PlaybackParams`のspeed 1.0で開始する。video-onlyではAudioTrackを設定せずMediaSync video経路を使い、audio-onlyではSurfaceとvideo decoderを設定せずMediaSync audio経路を使う。MediaSync errorは`MEDIASYNC_ERROR_SURFACE_FAIL`と`MEDIASYNC_ERROR_AUDIOTRACK_FAIL`を区別する。surface失敗はvideo経路を持つサービスだけでvideo unavailableへ写像する。audio失敗は、audio-videoサービスでvideo経路を継続可能な場合でも旧MediaSyncを再利用せず、旧AudioTrack/audio decoderを含む現playback generationを終了し、MediaSync・video decoder・video filterを新generationとしてvideo-only構成で再生成する。診断に`MEDIASYNC_ERROR_AUDIOTRACK_FAIL`を残す。audio-onlyサービスでは代替video経路が存在しないためvideo-onlyへ遷移せず、audio decoder、AudioTrack、MediaSyncと未返却bufferを回収して現generationを再生不能状態へ遷移し、`VIDEO_UNAVAILABLE_REASON_AUDIO_ONLY`は映像が存在しないというサービス属性の通知にだけ使用してAudioTrack失敗理由と混同しない。video-onlyサービスはAudioTrackを設定しないため`MEDIASYNC_ERROR_AUDIOTRACK_FAIL`遷移を持たない。
@@ -700,12 +702,16 @@ Sessionの通常再生開始は、選択済みAVに映像がある場合、有�
 | 障害・条件 | 停止完了後の方針 |
 |---|---|
 | 構成済みCodecへの圧縮入力欠落 | 同じ選局の最新構成で再試行可能 |
-| 現行Codecのrecoverable/transientエラー（ERROR_RECLAIMEDを除く） | 全再生世代を再試行可能 |
+| 現再生世代のCodec生成・入出力で同期例外またはcallbackが示すrecoverable/transientエラー（ERROR_RECLAIMEDを除く） | 全再生世代を再試行可能 |
 | Codec構成期限、初回出力期限、映像出力失敗 | 再試行可能 |
 | 回復不能な音声経路障害で映像あり | 音声を無効にし映像のみで再開。自動的な音声再有効化はしない |
 | 回復不能な映像障害、音声のみサービスの回復不能音声障害、非対応構成 | 終了 |
 | ERROR_RECLAIMED、資源喪失、CAS未準備・エラー、Surface無効、視聴禁止 | 障害timerでは再取得・再開しない。既存の外部条件更新経路に従う |
 | 停止・解放失敗、予約投入失敗 | 終了。未解放資源の所有を維持し、新世代を作らない |
+
+`MediaCodec.stop()` の同期例外で初めて資源回収が判明した場合も、親Codecの解放を行い、停止完了後に元の再試行理由より同じ世代の回収を優先する。
+
+通常の `IllegalStateException` にCodecの回復区分は含まれない。現世代の `onError` を先に処理できた場合は、その例外が示す回復区分を用いる。映像の同期状態違反だけで停止を開始した場合は、後着したcallbackと同期例外の対応を推測せず、終了した世代を再開しない。
 
 再試行の受付時と予約実行時は、失敗したAV署名の映像PIDが存在する場合だけ有効なSurfaceを必須とする。音声のみの再生は映像Surface未設定・無効を理由に回復可能なCodec障害の再試行を拒否しない。失敗世代とtune generationの照合は従来どおり維持し、再開時の現行service・SI・CAS・選択trackは通常の開始入口で再評価する。
 
@@ -926,7 +932,7 @@ AV callback配列の途中処理が失敗した場合、現在eventがdecoderへ
 
 
 汎用executeはdata配送に限定し、controlは明示入口から同じqueueへ投入する。Futureの型をmarkerで再分類しない。LifecycleのControlFutureTaskは開始前取消しと開始後結果不明の区別だけを担う。
-MediaCodecのrelease成功を、そのcodecに従属するoutput bufferの解放義務の終端とする。成功前は既存ResourceCleanupが子outputと親codecの失敗を保持する。成功後は同codec ownerの子actionと保持audio参照を完了し、閉鎖済みcodecへoutput releaseをretryしない。旧DecoderPipelineに遅着したoutput callbackも親release済みなら新たな子義務を作らない。他codecやMediaEventの未解放義務は同時に完了扱いにしない。
+MediaCodecのrelease成功を、そのcodecに従属するoutput bufferの寿命の終端とする。返却に失敗したPCM参照は親Codecの解放成功まで保持する。ResourceCleanupでは親Codecと他の資源の解放失敗を再試行する。閉鎖済みの親Codecへ到着した旧DecoderPipelineの出力callbackは返却しない。他codecやMediaEventの未解放義務は同時に完了扱いにしない。
 
 MediaEvent解放の初回失敗では既存released fenceを立て、PLAYBACK_RECOVERY_FAILEDを通知し、既存terminal cleanupを同じplayback ownerへ一度投入する。通常AV入力の処理を継続せず、Filter closeによるcallback解除と有限の受理済みqueueの破棄を行う。AOSP Filter.closeはnative close失敗前にもcallbackを解除するため、保持量は既に受理したevent・decoder予算と既存資源の解放義務に閉じる。未解放義務は捨てず、同じResourceCleanupの再試行まで保持する。
 
