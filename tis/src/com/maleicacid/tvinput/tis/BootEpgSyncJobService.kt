@@ -83,12 +83,20 @@ open class BootEpgSyncJobService : JobService() {
 
     // periodic jobは次の定期枠で再試行し、Direct Bootの保留情報に触れない。
     private fun startRefresh(run: RunContext) {
-        val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
-        if (inputId == null) {
-            deferBootWork("TV_INPUT_ID_UNRESOLVED")
-            return finish(run, needsReschedule = true)
+        ChannelScanManager.prepareEpgRefresh {
+            if (activeRun.get() !== run || run.stopped.get()) return@prepareEpgRefresh
+            val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
+            if (inputId == null) {
+                mainHandler.post {
+                    if (activeRun.get() === run && !run.stopped.get()) {
+                        deferBootWork("TV_INPUT_ID_UNRESOLVED")
+                        finish(run, needsReschedule = true)
+                    }
+                }
+            } else {
+                readTargets(run, inputId, TvProviderWriter(applicationContext, inputId)::existingChannelsResult)
+            }
         }
-        readTargets(run, inputId, TvProviderWriter(applicationContext, inputId)::existingChannelsResult)
     }
 
     private fun readTargets(
@@ -96,12 +104,10 @@ open class BootEpgSyncJobService : JobService() {
         inputId: String,
         readChannels: () -> Result<List<ChannelRecord>>,
     ) {
-        ChannelScanManager.prepareEpgRefresh {
-            if (activeRun.get() !== run || run.stopped.get()) return@prepareEpgRefresh
-            val channels = readChannels()
-            mainHandler.post {
-                if (activeRun.get() === run && !run.stopped.get()) startScan(run, inputId, channels)
-            }
+        if (activeRun.get() !== run || run.stopped.get()) return
+        val channels = readChannels()
+        mainHandler.post {
+            if (activeRun.get() === run && !run.stopped.get()) startScan(run, inputId, channels)
         }
     }
 

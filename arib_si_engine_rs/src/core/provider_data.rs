@@ -524,6 +524,8 @@ struct ProgramRequestDiagnosticsV1 {
 struct ProgramProviderDataRequestV1 {
     #[serde(default)]
     update_only_extended: bool,
+    #[serde(default)]
+    retain_missing_short_events: bool,
     schema: String,
     schema_version: i64,
     program_key: ProgramKeyV1,
@@ -670,6 +672,7 @@ pub fn build_program_provider_data(
         None => None,
     };
     let update_only_extended = request.update_only_extended;
+    let retain_missing_short_events = request.retain_missing_short_events;
     let Some(mut data) = program_data_from_request(request) else {
         return failure_result(
             "PROGRAM_REQUEST_INVALID",
@@ -740,6 +743,9 @@ pub fn build_program_provider_data(
             previous.extended_texts = data.extended_texts;
             previous.extended_items = data.extended_items;
             data = previous;
+        } else if retain_missing_short_events && data.short_events.is_empty() {
+            // 同じ放送回の部分更新では、標準列と同じ短形式の言語選択を保持する。
+            data.short_events = previous.short_events;
         }
         let has_retained_drops = !retained_counts.is_empty();
         data.diagnostics.provider_data_dropped_counts =
@@ -1953,6 +1959,50 @@ mod provider_data_tests {
         assert_eq!(facts["shortLanguage"], "eng");
         assert_eq!(facts["previous"]["shortLanguage"], "jpn");
         assert_eq!(facts["extendedItems"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn basic_update_without_short_descriptors_keeps_description_language() {
+        let mut initial = minimal_program_request_value();
+        initial["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"春の特集","text":"番組概要"},
+            {"parseStatus":"OK","languageCode":"eng","title":"Spring","text":"Summary"}
+        ]);
+        initial["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","text":"English details"},
+            {"parseStatus":"OK","languageCode":"jpn","text":"日本語の詳細"}
+        ]);
+        let existing = build_program_provider_data(&initial.to_string(), None);
+        assert!(existing.success, "{existing:?}");
+        let mut update = minimal_program_request_value();
+        update["source"]["tableId"] = serde_json::json!(0x50);
+        update["retainMissingShortEvents"] = serde_json::json!(true);
+        update["eventGroups"] = serde_json::json!([{
+            "groupType":1,"events":[{"serviceId":2,"eventId":3}],
+            "otherNetworkEvents":[],"privateDataHex":"","parseStatus":"OK"
+        }]);
+        let merged = build_program_provider_data(&update.to_string(), Some(existing.json.as_bytes()));
+        assert!(merged.success, "{merged:?}");
+        let stored: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
+        assert_eq!(stored["shortEvents"], initial["shortEvents"]);
+        assert_eq!(stored["eventGroups"], update["eventGroups"]);
+        assert_eq!(merged.description_merge.unwrap()["shortLanguage"], "jpn");
+
+        update["retainMissingShortEvents"] = serde_json::json!(false);
+        let authoritative = build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
+        assert!(authoritative.success, "{authoritative:?}");
+        let stored: serde_json::Value = serde_json::from_str(&authoritative.json).unwrap();
+        assert_eq!(stored["shortEvents"], serde_json::json!([]));
+
+        update["retainMissingShortEvents"] = serde_json::json!(true);
+        update["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","title":"","text":""}
+        ]);
+        let explicit = build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
+        assert!(explicit.success, "{explicit:?}");
+        let stored: serde_json::Value = serde_json::from_str(&explicit.json).unwrap();
+        assert_eq!(stored["shortEvents"], update["shortEvents"]);
+        assert_eq!(explicit.description_merge.unwrap()["shortLanguage"], "eng");
     }
 
     #[test]

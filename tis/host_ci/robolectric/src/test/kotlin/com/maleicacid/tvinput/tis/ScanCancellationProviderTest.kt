@@ -123,7 +123,10 @@ class ScanCancellationProviderTest {
         val manager =
             TvInputManager(
                 object : ITvInputManager.Default() {
-                    override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
+                    override fun getTvInputList(userId: Int): List<TvInputInfo> {
+                        check(Looper.myLooper() !== Looper.getMainLooper())
+                        return listOf(input)
+                    }
                 },
                 0,
             )
@@ -174,6 +177,49 @@ class ScanCancellationProviderTest {
             service.onStopJob(params)
             app.removeSystemService(Context.TV_INPUT_SERVICE)
             provider.database.close()
+        }
+    }
+
+    @Test
+    fun periodicJobCanStopWhileInputIdLookupIsBlocked() {
+        val service = Robolectric.buildService(PeriodicEpgRefreshJobService::class.java).create().get()
+        val context = service.applicationContext
+        val app = shadowOf(RuntimeEnvironment.getApplication())
+        val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        val manager =
+            TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<TvInputInfo> {
+                        check(Looper.myLooper() !== Looper.getMainLooper())
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                        return listOf(input)
+                    }
+                },
+                0,
+            )
+        val params = Shadow.newInstanceOf(JobParameters::class.java)
+        val generation = ReflectionHelpers.getField<AtomicInteger>(ChannelScanManager, "nextGeneration")
+        val before = generation.get()
+        app.setSystemService(Context.TV_INPUT_SERVICE, manager)
+        try {
+            try {
+                assertTrue(service.onStartJob(params))
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertFalse(service.onStopJob(params))
+            } finally {
+                release.countDown()
+            }
+            ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+            assertTrue(drained.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(before, generation.get())
+            assertFalse(Shadow.extract<ShadowJobService>(service).getIsJobFinished())
+        } finally {
+            app.removeSystemService(Context.TV_INPUT_SERVICE)
         }
     }
 
@@ -263,7 +309,7 @@ class ScanCancellationProviderTest {
         }
         val readTargets = BootEpgSyncJobService::class.java.declaredMethods.single { it.name == "readTargets" }
         readTargets.isAccessible = true
-        readTargets.invoke(service, run, "input.test", query)
+        ChannelScanManager.prepareEpgRefresh { readTargets.invoke(service, run, "input.test", query) }
         try {
             assertTrue(entered.await(1, TimeUnit.SECONDS))
             assertFalse(service.onStopJob(stop))

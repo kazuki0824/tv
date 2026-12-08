@@ -155,10 +155,11 @@ object ProviderDataBridge {
         program: ProgramRecord,
         existing: ByteArray? = null,
         updateOnlyExtended: Boolean = false,
+        retainMissingShortEvents: Boolean = false,
     ): ProviderDataResult {
         val request =
             runCatching {
-                programRequest(program, updateOnlyExtended)
+                programRequest(program, updateOnlyExtended, retainMissingShortEvents)
             }.getOrElse { error ->
                 return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
             }
@@ -170,6 +171,7 @@ object ProviderDataBridge {
     private fun programRequest(
         program: ProgramRecord,
         updateOnlyExtended: Boolean,
+        retainMissingShortEvents: Boolean,
     ): String {
         val descriptors = program.descriptors
         runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
@@ -225,6 +227,7 @@ object ProviderDataBridge {
                         .put("lastSectionNumber", program.source.lastSectionNumber),
                 ).put("malformedCaDescriptorCount", program.malformedCaDescriptorCount.coerceAtLeast(0))
                 .put("updateOnlyExtended", updateOnlyExtended)
+                .put("retainMissingShortEvents", retainMissingShortEvents)
         return request.toString()
     }
 

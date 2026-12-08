@@ -542,7 +542,10 @@ class TvProviderWriter private constructor(
                                     ProviderDataBridge.buildProgramProviderData(
                                         program,
                                         oldData,
-                                        detailOnly && oldData != null,
+                                        updateOnlyExtended = detailOnly && oldData != null,
+                                        retainMissingShortEvents =
+                                            !values.containsKey(TvContract.Programs.COLUMN_TITLE) &&
+                                                !values.containsKey(TvContract.Programs.COLUMN_SHORT_DESCRIPTION),
                                     )
                             ) {
                                 is ProviderDataBridge.Success -> {
