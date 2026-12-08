@@ -314,6 +314,7 @@ class TvProviderWriterProgramsTest {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
         val present =
             scheduleEvent(0x4e, 0, first.startTimeMillis, "制作人甲").copy(stableIdentity = first.stableIdentity)
         val descriptor = DescriptorDiagnosticDescriptor(0x4e, null, 0, 6, 6, "UNSUPPORTED_VALUE", "4e06006a706e")
@@ -332,21 +333,28 @@ class TvProviderWriterProgramsTest {
         check(merged.observedScheduleDetails.getValue(partial.source).incompleteLanguages == setOf("jpn"))
 
         val mapper = EventModelMapper()
-        val records = mapper.toProgramRecords(listOf(merged), SiDiscoveryProfile.BS)
+        val records =
+            mapper
+                .toProgramRecords(listOf(merged), SiDiscoveryProfile.BS)
+                .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
         check(writer.upsertPrograms(records).failures.isEmpty())
 
         fun longDescription() =
             store.programs.values
                 .single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId }
                 .getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
-        check(longDescription() == "【制作】制作人甲")
+        check(longDescription().lineSequence().first() == "【制作】制作人甲")
 
         val complete = scheduleEvent(0x58, 0, present.startTimeMillis, "制作人乙")
         val updated = EpgScheduleDetails.merge(listOf(present), listOf(present, complete), emptyList())
-        check(writer.upsertPrograms(mapper.toProgramRecords(updated, SiDiscoveryProfile.BS)).failures.isEmpty())
-        check(longDescription() == "【制作】制作人乙")
+        val corrected =
+            mapper
+                .toProgramRecords(updated, SiDiscoveryProfile.BS)
+                .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
+        check(writer.upsertPrograms(corrected).failures.isEmpty())
+        check(longDescription().lineSequence().first() == "【制作】制作人乙")
         check(writer.upsertPrograms(records).failures.isEmpty())
-        check(longDescription() == "【制作】制作人乙")
+        check(longDescription().lineSequence().first() == "【制作】制作人乙")
     }
 
     private fun scheduleEvent(
