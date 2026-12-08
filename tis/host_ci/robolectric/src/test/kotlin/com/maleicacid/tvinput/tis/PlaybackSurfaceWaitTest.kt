@@ -19,6 +19,7 @@ import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
@@ -93,6 +94,16 @@ class PlaybackSurfaceWaitTest {
 
     @Test
     fun subtitleIntentSurvivesExpiryWithAnotherAdvertisedInput() {
+        verifySubtitleIntentAfterExpiry(removeInput = false)
+        verifySubtitleIntentAfterExpiry(removeInput = true)
+        verifySubtitleIntentAfterExpiry(removeInput = true, disableSubtitle = true)
+    }
+
+    @Suppress("LongMethod")
+    private fun verifySubtitleIntentAfterExpiry(
+        removeInput: Boolean,
+        disableSubtitle: Boolean = false,
+    ) {
         val payload = "80fff0000000000a3f011a6a706ea00000008736".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val management = RealTsCaptionFactTest.CaptionPes(payload, 1_000L)
         withSurfaceWaitSession(audioOnly = false, caption = true, secondCaption = true) { session, service ->
@@ -102,6 +113,11 @@ class PlaybackSurfaceWaitTest {
             val (other, wanted) = service.streams.filter(TunerSelectionPolicy::isCaptionStream)
             val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted)
             val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
+            val published = mutableListOf<List<TvTrackInfo>>()
+            val selected = mutableListOf<String?>()
+            observeCaptionTracks(session, published, selected)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
             val wantedSource = TunerSelectionPolicy.subtitleSourceId(wanted)
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
             val signature =
@@ -143,6 +159,30 @@ class PlaybackSurfaceWaitTest {
                 )
             check(duringExpiry.subtitle?.elementaryPid == wanted.elementaryPid)
 
+            val remainingTracks = published.last().filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
+            check(remainingTracks.single().id == otherId)
+            check(selected.last() == null)
+
+            if (removeInput) {
+                if (disableSubtitle) check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
+                awaitSession(session)
+                selected.clear()
+                val before = published.size
+                val withoutWanted = service.copy(streams = service.streams - wanted)
+                val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+                set(session, "latestLiveSnapshot", snapshot.copy(services = listOf(withoutWanted)))
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateTracks",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, withoutWanted),
+                )
+                check(effective() == otherId.takeUnless { disableSubtitle })
+                deliver(session, TunerSelectionPolicy.subtitleSourceId(other), management)
+                check(published.size == before)
+                check(selected == if (disableSubtitle) emptyList() else listOf(otherId))
+                return@withSurfaceWaitSession
+            }
+
             deliver(session, wantedSource, management)
             check(effective() == wantedId)
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
@@ -161,6 +201,27 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
+    private fun observeCaptionTracks(
+        session: MaleicacidLiveSession,
+        published: MutableList<List<TvTrackInfo>>,
+        selected: MutableList<String?>,
+    ) {
+        val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
+        val callback =
+            java.lang.reflect.Proxy.newProxyInstance(
+                callbackType.classLoader,
+                arrayOf(callbackType),
+            ) { _, method, args ->
+                when (method.name) {
+                    "onTracksChanged" -> published += (args!![0] as List<*>).filterIsInstance<TvTrackInfo>()
+                    "onTrackSelected" -> if (args!![0] == TvTrackInfo.TYPE_SUBTITLE) selected += args[1] as String?
+                }
+                null
+            }
+        ReflectionHelpers.setField(session, "mSessionCallback", callback)
+        ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+    }
+
     @Suppress("LongMethod", "MaxLineLength")
     private fun verifyTelevisionCaption(
         management: RealTsCaptionFactTest.CaptionPes,
@@ -175,17 +236,7 @@ class PlaybackSurfaceWaitTest {
             val trackId = TunerSelectionPolicy.trackIdForSubtitle(stream)
             val published = mutableListOf<List<TvTrackInfo>>()
             val selected = mutableListOf<String?>()
-            val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
-            val callback =
-                java.lang.reflect.Proxy.newProxyInstance(callbackType.classLoader, arrayOf(callbackType)) { _, method, args ->
-                    when (method.name) {
-                        "onTracksChanged" -> published += (args!![0] as List<*>).filterIsInstance<TvTrackInfo>()
-                        "onTrackSelected" -> if (args!![0] == TvTrackInfo.TYPE_SUBTITLE) selected += args[1] as String?
-                    }
-                    null
-                }
-            ReflectionHelpers.setField(session, "mSessionCallback", callback)
-            ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+            observeCaptionTracks(session, published, selected)
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
             val signature =
                 checkNotNull(

@@ -101,6 +101,7 @@ class MaleicacidLiveSession(
     private var dualMonoPresentation: PlaybackPipeline.DualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
     private var frontendSignalUnavailable: Boolean = false
     private var selectedSubtitleTrackId: String? = null
+    private var publishedSubtitleTrackId: String? = null
     private var subtitleExplicitlyDisabled: Boolean = false
     private var publishedTracks: Set<TvTrackInfo> = emptySet()
     private val captionOverlayView = CaptionOverlayView(appContext)
@@ -514,6 +515,7 @@ class MaleicacidLiveSession(
         dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
         frontendSignalUnavailable = false
         selectedSubtitleTrackId = null
+        publishedSubtitleTrackId = null
         subtitleExplicitlyDisabled = false
         captionController.setEnabled(captionEnabled)
         captionController.selectTrack(null)
@@ -986,7 +988,7 @@ class MaleicacidLiveSession(
                     selectedSubtitleTrackId = null
                     subtitleExplicitlyDisabled = true
                     captionController.selectTrack(null)
-                    notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
+                    notifySubtitleSelection(null)
                     maybeStartPlayback(service)
                     true
                 } else {
@@ -994,7 +996,7 @@ class MaleicacidLiveSession(
                     selectedSubtitleTrackId = subtitle.id
                     subtitleExplicitlyDisabled = false
                     captionController.selectTrack(subtitle)
-                    if (captionEnabled) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, subtitle.id)
+                    if (captionEnabled) notifySubtitleSelection(subtitle.id)
                     maybeStartPlayback(service)
                     true
                 }
@@ -1133,7 +1135,7 @@ class MaleicacidLiveSession(
         if (tracksChanged) {
             publishedTracks = projectedTrackSet
             notifyTracksChanged(projectedTracks)
-            // トラック集合が変わらないSI更新では、選択通知も繰り返さない。
+            // 映像・音声の選択通知はトラック集合の更新時に行う。
             // 明示的な選択操作はonSelectTrackで別途通知する。
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_VIDEO }?.let { notifyTrackSelected(TvTrackInfo.TYPE_VIDEO, it.id) }
             val selectedAudio =
@@ -1152,7 +1154,7 @@ class MaleicacidLiveSession(
             }
         }
         // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
-        updateSubtitleSelection(tracks, service.streams, notifySelection = tracksChanged)
+        updateSubtitleSelection(tracks, service.streams)
         updateSuperimposeSelection(service)
     }
 
@@ -1161,12 +1163,10 @@ class MaleicacidLiveSession(
     private fun updateSubtitleSelection(
         tracks: List<TunerController.TisTrack>,
         streams: List<AribElementaryStream>,
-        notifySelection: Boolean = true,
     ) {
         if (subtitleExplicitlyDisabled) {
             selectedSubtitleTrackId = null
             captionController.selectTrack(null)
-            if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
             return
         }
         val wanted = selectedSubtitleTrackId
@@ -1181,7 +1181,13 @@ class MaleicacidLiveSession(
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
         if (!pending) selectedSubtitleTrackId = selected?.id
         captionController.selectTrack(selected)
-        if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
+        val effective = selected?.id.takeIf { captionEnabled }
+        if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
+    }
+
+    private fun notifySubtitleSelection(trackId: String?) {
+        publishedSubtitleTrackId = trackId
+        notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, trackId)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
