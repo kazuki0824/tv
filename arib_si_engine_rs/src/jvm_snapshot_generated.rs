@@ -896,11 +896,12 @@ fn build_extended_item<'local>(
     let result = new_generated(
         env,
         "ExtendedItemDto",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
         &[
             JValue::Object(&language),
             JValue::Object(&description),
             JValue::Object(&text),
+            JValue::Int(value.descriptor_position),
         ],
     );
     for object in [language, description, text] {

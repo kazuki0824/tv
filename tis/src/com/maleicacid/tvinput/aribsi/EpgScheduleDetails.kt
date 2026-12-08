@@ -21,24 +21,39 @@ internal object EpgScheduleDetails {
                 .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
                 .groupBy({ Triple(it.serviceKey, it.source.tableId, it.source.pid) }, ::scheduleFirstDay)
                 .mapValues { (_, days) -> days.toSet() }
+        val latestBasicCycles =
+            selected
+                .filter(::isTimedBasicSchedule)
+                .groupingBy { it.serviceKey to scheduleFamily(it.source) }
+                .fold(Long.MIN_VALUE) { latest, event -> maxOf(latest, scheduleCycleStart(event)) }
         return basics.map { basic ->
             val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
-            val preferredBasics = latestBasicSchedule(sameOccurrence)
+            val preferredBasics =
+                sameOccurrence.filter {
+                    isTimedBasicSchedule(it) &&
+                        scheduleCycleStart(it) == latestBasicCycles[it.serviceKey to scheduleFamily(it.source)]
+                }
             val absent = absentScheduleDetails(sameOccurrence, preferredBasics, completeSchedules, detailTableDays)
+            val absentCycles =
+                preferredBasics
+                    .filter { basis -> absent.keys.any { matchesBasicTable(it, basis.source) } }
+                    .associate { scheduleFamily(it.source) to scheduleCycleStart(it) }
             val candidates =
                 sameOccurrence
                     .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                    .let { details -> detailCandidates(details, preferredBasics, absent.keys) }
-                    .sortedWith(
+                    .filter { detail ->
+                        val absentCycle = absentCycles[scheduleFamily(detail.source)]
+                        absentCycle == null || !EpgSectionPolicy.isExtendedSchedule(detail.source.tableId) ||
+                            scheduleCycleStart(detail) >= absentCycle
+                    }.sortedWith(
                         compareBy<AribEvent> { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                            .thenBy { matchesBasicSchedule(it, preferredBasics) }
                             .thenBy {
                                 if (EpgSectionPolicy.isExtendedSchedule(it.source.tableId)) {
                                     scheduleCycleStart(it)
                                 } else {
                                     Long.MIN_VALUE
                                 }
-                            },
+                            }.thenBy { matchesBasicSchedule(it, preferredBasics) },
                     ).asReversed()
             val merged =
                 if (candidates.isEmpty() || candidates.singleOrNull() === basic) {
@@ -54,41 +69,26 @@ internal object EpgScheduleDetails {
         }
     }
 
-    private fun detailCandidates(
-        candidates: List<AribEvent>,
-        basics: List<AribEvent>,
-        absent: Set<AribProgramSource>,
-    ): List<AribEvent> {
-        val current = candidates.filter { matchesBasicSchedule(it, basics) }.map(AribEvent::source) + absent
-        val coveredFamilies = current.mapTo(hashSetOf(), ::scheduleFamily)
-        return candidates.filter {
-            !EpgSectionPolicy.isExtendedSchedule(it.source.tableId) ||
-                scheduleFamily(it.source) !in coveredFamilies || matchesBasicSchedule(it, basics)
-        }
-    }
-
     @Suppress("MagicNumber")
     private fun scheduleFamily(source: AribProgramSource): Pair<TsPid, Int> = source.pid to (source.tableId shr 4)
 
-    // 日送りの前後に同じ放送回が残る場合は、同じPID・自TS／他TS系列の最新の日程だけを基本表に使う。
     @Suppress("MagicNumber")
-    private fun latestBasicSchedule(events: List<AribEvent>): List<AribEvent> =
-        events
-            .filter {
-                it.timingState == EitTimingState.DEFINED &&
-                    (it.source.tableId in 0x50..0x57 || it.source.tableId in 0x60..0x67)
-            }.groupBy { scheduleFamily(it.source) }
-            .values
-            .map { it.maxBy(::scheduleCycleStart) }
+    private fun isTimedBasicSchedule(event: AribEvent): Boolean =
+        event.timingState == EitTimingState.DEFINED &&
+            (event.source.tableId in 0x50..0x57 || event.source.tableId in 0x60..0x67)
 
     @Suppress("MagicNumber")
+    private fun matchesBasicTable(
+        detail: AribProgramSource,
+        basic: AribProgramSource,
+    ): Boolean = detail.pid == basic.pid && detail.tableId == basic.tableId + 8
+
     private fun matchesBasicSchedule(
         event: AribEvent,
         basics: List<AribEvent>,
     ): Boolean =
         basics.any {
-            it.source.pid == event.source.pid && it.source.tableId + 8 == event.source.tableId &&
-                scheduleFirstDay(it) == scheduleFirstDay(event)
+            matchesBasicTable(event.source, it.source) && scheduleFirstDay(it) == scheduleFirstDay(event)
         }
 
     // 表の掲載初日が一致したとき、または空表が保存済み詳細と同じ掲載日欄を表すときに欠落を通知する。
@@ -127,11 +127,7 @@ internal object EpgScheduleDetails {
 
     @Suppress("MagicNumber")
     private fun scheduleCycleStart(event: AribEvent): Long =
-        if (EpgSectionPolicy.isSchedule(event.source.tableId)) {
-            scheduleFirstDay(event)?.minus((event.source.tableId and 7) * 4) ?: Long.MIN_VALUE
-        } else {
-            Long.MIN_VALUE
-        }
+        scheduleFirstDay(event)?.minus((event.source.tableId and 7) * 4) ?: Long.MIN_VALUE
 
     // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
     @Suppress("DestructuringDeclaration")
@@ -142,21 +138,24 @@ internal object EpgScheduleDetails {
         val texts = mutableListOf<AribExtendedEventText>()
         val items = mutableListOf<AribExtendedItem>()
         val seenLanguages = mutableSetOf<String>()
+        val incompleteScheduleLanguages = mutableSetOf<String>()
         val observedScheduleDetails = linkedMapOf<AribProgramSource, AribScheduleDetailObservation>()
         for (candidate in candidates) {
             val (_, candidateTexts, candidateItems) = candidate.descriptors
             // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
-            val selectedTexts = candidateTexts.filterNot { it.languageCode in seenLanguages }
-            val selectedItems = candidateItems.filterNot { it.languageCode in seenLanguages }
+            val schedule = EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)
+            val excluded = if (schedule) seenLanguages + incompleteScheduleLanguages else seenLanguages
+            val selectedTexts = candidateTexts.filterNot { it.languageCode in excluded }
+            val selectedItems = candidateItems.filterNot { it.languageCode in excluded }
             texts += selectedTexts
             items += selectedItems
             val languages = selectedTexts.map { it.languageCode }.toMutableSet()
             selectedItems.mapTo(languages) { it.languageCode }
             seenLanguages += languages
-            if (EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)) {
+            if (schedule) {
                 val observation = candidate.descriptors.scheduleDetailObservation(languages)
                 observedScheduleDetails[candidate.source] = observation
-                seenLanguages += observation.incompleteLanguages
+                incompleteScheduleLanguages += observation.incompleteLanguages
             }
         }
         return basic.copy(

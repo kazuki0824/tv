@@ -330,6 +330,8 @@ struct ExtendedItemV1 {
     description: String,
     text: String,
     pub(crate) parse_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    descriptor_position: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -950,9 +952,30 @@ fn merge_partial_schedule_details(
                 .any(|text| text.language_code == previous.language_code)
     });
     let items = stored.extended_items.iter().filter(|previous| {
+        if !partial.contains(&previous.language_code) {
+            return false;
+        }
         let same_heading = |item: &&ExtendedItemV1| {
             item.language_code == previous.language_code && item.description == previous.description
         };
+        let same_schedule_family = incoming
+            .schedule_detail_sources
+            .as_ref()
+            .and_then(|sources| sources.get(&previous.language_code))
+            .zip(
+                stored
+                    .schedule_detail_sources
+                    .as_ref()
+                    .and_then(|sources| sources.get(&previous.language_code)),
+            )
+            .is_some_and(|(current, previous)| current.replaces(*previous));
+        let replaced_at_same_position = same_schedule_family
+            && previous.descriptor_position.is_some()
+            && incoming
+                .extended_items
+                .iter()
+                .filter(same_heading)
+                .any(|item| item.descriptor_position == previous.descriptor_position);
         let heading_is_unique = !previous.description.is_empty()
             && stored
                 .extended_items
@@ -968,9 +991,18 @@ fn merge_partial_schedule_details(
                 .take(2)
                 .count()
                 == 1;
-        partial.contains(&previous.language_code)
+        !replaced_at_same_position
             && !heading_is_unique
-            && !incoming.extended_items.contains(previous)
+            && !incoming
+                .extended_items
+                .iter()
+                .filter(same_heading)
+                .any(|item| {
+                    item.text == previous.text
+                        && (item.descriptor_position.is_none()
+                            || previous.descriptor_position.is_none()
+                            || item.descriptor_position == previous.descriptor_position)
+                })
     });
     let texts = texts.cloned().collect::<Vec<_>>();
     let items = items.cloned().collect::<Vec<_>>();
@@ -2552,6 +2584,39 @@ mod provider_data_tests {
     }
 
     #[test]
+    fn partial_details_replace_repeated_heading_at_the_same_descriptor_position() {
+        let mut request = minimal_program_request_value();
+        let item = |position, text| {
+            serde_json::json!({
+                "parseStatus":"OK","languageCode":"jpn","description":"制作",
+                "text":text,"descriptorPosition":position
+            })
+        };
+        let retained = item(0x1100, "制作人丙");
+        request["extendedItems"] = serde_json::json!([item(0x0100, "制作人甲"), retained]);
+        request["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"version":1,"sectionNumber":0,"complete":true,"languages":["jpn"]}
+        ]);
+        let mut previous = build_program_provider_data(&request.to_string(), None);
+        assert!(previous.success, "{previous:?}");
+
+        request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["jpn"]);
+        for (version, text) in [(2, "制作人乙"), (3, "制作人丁")] {
+            let updated = item(0x0100, text);
+            request["extendedItems"] = serde_json::json!([updated]);
+            request["observedScheduleDetails"][0]["version"] = serde_json::json!(version);
+            previous =
+                build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+            assert!(previous.success, "{previous:?}");
+            let stored: serde_json::Value = serde_json::from_str(&previous.json).unwrap();
+            assert_eq!(
+                stored["extendedItems"],
+                serde_json::json!([updated, retained])
+            );
+        }
+    }
+
+    #[test]
     fn undated_empty_schedule_does_not_replace_a_different_section_day() {
         let mut request = minimal_program_request_value();
         request["extendedItems"] = serde_json::json!([
@@ -3001,6 +3066,7 @@ mod provider_data_tests {
             description: String::new(),
             text: "本文".to_string(),
             parse_status: "OK".to_string(),
+            descriptor_position: None,
         };
         assert!(valid_extended_item(&item));
     }
@@ -3164,6 +3230,7 @@ mod provider_data_tests {
                 description: String::new(),
                 text: format!("{}{}", i, "x".repeat(512)),
                 parse_status: "OK".to_string(),
+                descriptor_position: None,
             })
             .collect();
         let result = finalize_program(data);

@@ -494,6 +494,7 @@ fn extended_items(desc: &EventDescriptors) -> Vec<ExtendedItemDto> {
             language_code: value.language_code.clone(),
             description: value.item_description.clone(),
             text: value.item_text.clone(),
+            descriptor_position: i32::from(value.descriptor_position),
         })
         .collect()
 }

@@ -482,6 +482,7 @@ object ProviderDataBridge {
                         .put("languageCode", item.languageCode)
                         .put("description", item.itemDescription)
                         .put("text", item.itemText)
+                        .put("descriptorPosition", item.descriptorPosition)
                         .put("parseStatus", "OK"),
                 )
             }

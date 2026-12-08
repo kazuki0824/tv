@@ -10,17 +10,27 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribContentGenre
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
 import com.maleicacid.tvinput.aribsi.AribEventGroup
 import com.maleicacid.tvinput.aribsi.AribEventGroupReference
 import com.maleicacid.tvinput.aribsi.AribExtendedEventText
 import com.maleicacid.tvinput.aribsi.AribExtendedItem
 import com.maleicacid.tvinput.aribsi.AribFreeCaMode
 import com.maleicacid.tvinput.aribsi.AribParentalRating
+import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribScheduleDetailObservation
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
+import com.maleicacid.tvinput.aribsi.DescriptorDiagnostic
+import com.maleicacid.tvinput.aribsi.DescriptorDiagnosticDescriptor
+import com.maleicacid.tvinput.aribsi.DescriptorDiagnosticScope
+import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.EpgScheduleDetails
+import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.NetworkId16
 import com.maleicacid.tvinput.common.ServiceId16
@@ -237,6 +247,8 @@ class TvProviderWriterProgramsTest {
         check(description() == "出演者の詳細\n映像: HD")
         verifyLongDescriptionSurvivesBlobLimit()
         verifyScheduleDetailsSurvivePresentFollowingReplay()
+        verifyScheduleRolloverKeepsCurrentDetails()
+        verifyIncompleteScheduleUsesPresentFollowingDetails()
         verifyCurrentActualTimeChange(writer, store, first)
     }
 
@@ -270,6 +282,93 @@ class TvProviderWriterProgramsTest {
         check(writer.upsertPrograms(listOf(pf.copy(source = schedule.copy(version = 2)))).failures.isEmpty())
         hostIsStored(false)
     }
+
+    private fun verifyScheduleRolloverKeepsCurrentDetails() {
+        val start = Instant.parse("2023-11-14T16:00:00Z").toEpochMilli()
+        val basic = scheduleEvent(0x51, 0, start)
+        val newCycle = scheduleEvent(0x50, 0, start - TimeUnit.DAYS.toMillis(3)).copy(eventId = 11)
+        val oldDetail = scheduleEvent(0x59, 0, start, "制作人甲")
+        val newDetail = scheduleEvent(0x58, 0xc0, start, "制作人乙")
+        val emptyDetail =
+            EitInstanceState(key, 0x59, 1, true, 0, listOf(0), emptyList(), listOf(0), true, false)
+
+        val afterEmpty = EpgScheduleDetails.merge(listOf(basic), listOf(basic, newCycle), listOf(emptyDetail)).single()
+        check(afterEmpty.observedScheduleDetails.isEmpty())
+        val coveredOld = EpgScheduleDetails.merge(listOf(basic), listOf(basic), listOf(emptyDetail)).single()
+        check(
+            coveredOld.observedScheduleDetails.values
+                .single()
+                .requiresSameSectionDay,
+        )
+
+        val selected = listOf(basic, newCycle, newDetail, oldDetail)
+        val afterOldBasic = EpgScheduleDetails.merge(listOf(basic), selected, emptyList()).single()
+        check(
+            afterOldBasic.descriptors.extendedItems
+                .single()
+                .itemText == "制作人乙",
+        )
+    }
+
+    private fun verifyIncompleteScheduleUsesPresentFollowingDetails() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        val present =
+            scheduleEvent(0x4e, 0, first.startTimeMillis, "制作人甲").copy(stableIdentity = first.stableIdentity)
+        val descriptor = DescriptorDiagnosticDescriptor(0x4e, null, 0, 6, 6, "UNSUPPORTED_VALUE", "4e06006a706e")
+        val scope = DescriptorDiagnosticScope(null, null, null, null, null, null, null, null, null)
+        val diagnostic = DescriptorDiagnostic("descriptor", 1, "warning", "invalid-text", scope, descriptor, "")
+        val detail = scheduleEvent(0x58, 0, present.startTimeMillis)
+        val partial =
+            detail.copy(
+                descriptors =
+                    detail.descriptors.copy(
+                        diagnostics = detail.descriptors.diagnostics.copy(descriptorDiagnostics = listOf(diagnostic)),
+                    ),
+            )
+        val merged = EpgScheduleDetails.merge(listOf(present), listOf(present, partial), emptyList()).single()
+        check(merged.descriptors.extendedItems == present.descriptors.extendedItems)
+        check(merged.observedScheduleDetails.getValue(partial.source).incompleteLanguages == setOf("jpn"))
+
+        val mapper = EventModelMapper()
+        val records = mapper.toProgramRecords(listOf(merged), SiDiscoveryProfile.BS)
+        check(writer.upsertPrograms(records).failures.isEmpty())
+
+        fun longDescription() =
+            store.programs.values
+                .single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId }
+                .getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+        check(longDescription() == "【制作】制作人甲")
+
+        val complete = scheduleEvent(0x58, 0, present.startTimeMillis, "制作人乙")
+        val updated = EpgScheduleDetails.merge(listOf(present), listOf(present, complete), emptyList())
+        check(writer.upsertPrograms(mapper.toProgramRecords(updated, SiDiscoveryProfile.BS)).failures.isEmpty())
+        check(longDescription() == "【制作】制作人乙")
+        check(writer.upsertPrograms(records).failures.isEmpty())
+        check(longDescription() == "【制作】制作人乙")
+    }
+
+    private fun scheduleEvent(
+        tableId: Int,
+        sectionNumber: Int,
+        start: Long,
+        detail: String? = null,
+    ): AribEvent =
+        AribEvent(
+            serviceKey = key,
+            stableIdentity = null,
+            eventId = 10,
+            startTimeMillis = start,
+            durationMillis = 1_800_000,
+            title = "番組",
+            description = "",
+            source = AribProgramSource(tableId = tableId, sectionNumber = sectionNumber),
+            descriptors =
+                AribEventDescriptors(
+                    extendedItems = listOfNotNull(detail?.let { AribExtendedItem("jpn", "制作", it) }),
+                ),
+        )
 
     private fun verifyLongDescriptionSurvivesBlobLimit() {
         val store = FakeStore()

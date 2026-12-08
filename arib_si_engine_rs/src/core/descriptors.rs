@@ -130,10 +130,7 @@ fn descriptor_diagnostic(
     raw_prefix: &[u8],
     message: &str,
 ) -> DescriptorDiagnostic {
-    let raw_prefix = if tag != 0xff
-        && !(raw_prefix.first() == Some(&tag)
-            && raw_prefix.get(1) == Some(&(declared_length as u8)))
-    {
+    let raw_prefix = if tag != 0xff {
         [tag, declared_length as u8]
             .into_iter()
             .chain(raw_prefix.iter().copied())
@@ -175,6 +172,7 @@ pub struct ExtendedEventItem {
     pub language_code: String,
     pub item_description: String,
     pub item_text: String,
+    pub descriptor_position: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -319,7 +317,7 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[cursor..],
+                &bytes[body_start..],
                 "記述子長がusizeの範囲を超えています",
             ));
             break;
@@ -331,7 +329,7 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[cursor..],
+                &bytes[body_start..],
                 "記述子本文がイベント記述子ループの範囲を超えています",
             ));
             if tag == 0x55 {
@@ -686,25 +684,28 @@ fn parse_extended_event_fragments(
         let mut current_item_description = String::new();
         let mut current_item_text = String::new();
         let mut current_item_decoder: Option<AribStringDecoder> = None;
-        let mut current_item_active = false;
+        let mut current_item_position = None;
         let mut current_item_valid = true;
         let flush_item = |out: &mut EventDescriptors,
                           description: &mut String,
                           item_text: &mut String,
                           decoder: &mut Option<AribStringDecoder>,
-                          active: &mut bool,
+                          position: &mut Option<u16>,
                           valid: &mut bool| {
-            if *active && *valid && (!description.is_empty() || !item_text.is_empty()) {
+            if let Some(descriptor_position) = position
+                .take()
+                .filter(|_| *valid && (!description.is_empty() || !item_text.is_empty()))
+            {
                 out.extended_items.push(ExtendedEventItem {
                     language_code: language_code.clone(),
                     item_description: description.trim().to_string(),
                     item_text: item_text.trim().to_string(),
+                    descriptor_position,
                 });
             }
             description.clear();
             item_text.clear();
             *decoder = None;
-            *active = false;
             *valid = true;
         };
         let mut decoded_text_fragments = Vec::new();
@@ -732,7 +733,7 @@ fn parse_extended_event_fragments(
                     && previous_fragment_had_item
                     && previous_descriptor_number.and_then(|number: u8| number.checked_add(1))
                         == Some(fragment.descriptor_number)
-                    && current_item_active
+                    && current_item_position.is_some()
                     && current_item_decoder.is_some();
                 if !continues_previous {
                     flush_item(
@@ -740,10 +741,14 @@ fn parse_extended_event_fragments(
                         &mut current_item_description,
                         &mut current_item_text,
                         &mut current_item_decoder,
-                        &mut current_item_active,
+                        &mut current_item_position,
                         &mut current_item_valid,
                     );
-                    current_item_active = true;
+                    // 開始断片の番号・最終番号・断片内の項目順を使い、継続断片では保持する。
+                    current_item_position = Some(u16::from_be_bytes([
+                        (fragment.descriptor_number << 4) | fragment.last_descriptor_number,
+                        item_index as u8,
+                    ]));
                     current_item_decoder = Some(AribStringDecoder::default());
                     if !item.description.is_empty() {
                         let mut description_decoder = AribStringDecoder::default();
@@ -784,7 +789,7 @@ fn parse_extended_event_fragments(
             &mut current_item_description,
             &mut current_item_text,
             &mut current_item_decoder,
-            &mut current_item_active,
+            &mut current_item_position,
             &mut current_item_valid,
         );
         let text = decoded_text_fragments.join("");
@@ -2014,6 +2019,33 @@ mod mirakc_scope_extended_event_tests {
                 && diagnostic.message.contains("field=text")
                 && diagnostic.message.contains("field_offset=")
         }));
+    }
+
+    #[test]
+    fn extended_event_diagnostic_prefix_includes_header_even_when_body_matches_it() {
+        let mut bytes = Vec::new();
+        for number in 0..=14 {
+            let mut body = vec![(number << 4) | 14, b'e', b'n', b'g', 0, 0];
+            if number == 4 {
+                body[5] = 95;
+                body.extend(std::iter::repeat(b' ').take(94));
+                body.push(0x1b);
+            }
+            bytes.extend_from_slice(&descriptor(0x4e, &body));
+        }
+        let parsed = parse_event_descriptors(&bytes);
+        let diagnostic = parsed
+            .diagnostics
+            .iter()
+            .find(|entry| {
+                entry.parse_status == DescriptorParseStatus::UnsupportedValue
+                    && entry.message.contains("descriptor_number=4")
+            })
+            .unwrap();
+        assert_eq!(
+            &diagnostic.raw_prefix[..6],
+            &[0x4e, 101, 0x4e, b'e', b'n', b'g']
+        );
     }
 
     #[test]

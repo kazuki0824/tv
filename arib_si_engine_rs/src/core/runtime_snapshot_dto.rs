@@ -281,6 +281,7 @@ pub struct ExtendedItemDto {
     pub language_code: String,
     pub description: String,
     pub text: String,
+    pub descriptor_position: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

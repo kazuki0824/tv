@@ -160,6 +160,7 @@ data class AribExtendedItem(
     val languageCode: String,
     val itemDescription: String,
     val itemText: String,
+    val descriptorPosition: Int? = null,
 )
 
 data class AribShortEventText(
