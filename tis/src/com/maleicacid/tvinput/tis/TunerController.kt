@@ -25,6 +25,7 @@ import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.NativeAribSiParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
@@ -1419,6 +1420,8 @@ class TunerController(
         val generation = handle.generation
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
+        // Filter読取順はcontrollerのキュー待ちと独立させる。
+        val scheduleReception = if (tableId != null) NativeAribSiParser.captureScheduleReception(section) else 0L
         runCatching {
             postOnControllerData({
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
@@ -1431,7 +1434,7 @@ class TunerController(
                 ) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
-                        onSectionFromFilter(pid, section, generation, filter)
+                        onSectionFromFilter(pid, section, generation, filter, scheduleReception)
                     }
 
                     SectionFilterPolicy.ReadDecision.SHORT_READ -> {
@@ -1737,23 +1740,28 @@ class TunerController(
         pid: TsPid,
         section: ByteArray,
         generation: Long = tuneGeneration,
-    ): Unit = callOnController { onSectionOnController(pid, section, generation) }
+    ) {
+        val scheduleReception = NativeAribSiParser.captureScheduleReception(section)
+        callOnController { onSectionOnController(pid, section, generation, scheduleReception) }
+    }
 
     private fun onSectionFromFilter(
         pid: TsPid,
         section: ByteArray,
         generation: Long,
         filter: Filter,
+        scheduleReception: Long,
     ) {
         if (!isCurrentSectionFilter(pid, generation, filter)) return
-        onSectionOnController(pid, section, generation)
+        onSectionOnController(pid, section, generation, scheduleReception)
     }
 
     @Suppress("MaxLineLength")
     private fun onSectionOnController(
         pid: TsPid,
         section: ByteArray,
-        generation: Long = tuneGeneration,
+        generation: Long,
+        scheduleReception: Long,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
@@ -1763,7 +1771,7 @@ class TunerController(
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
-                val result = sectionIngestController?.onSection(pid, section)
+                val result = sectionIngestController?.onSection(pid, section, scheduleReception)
                 val accepted = result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK
                 retireCaptionInputsAfterPmt(pid, section, accepted)
                 var registrationSnapshot: ServiceRegistrationSnapshot? = null

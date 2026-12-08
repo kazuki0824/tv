@@ -127,9 +127,10 @@ class SectionIngestController(
     fun onSection(
         pid: TsPid,
         section: ByteArray,
+        scheduleReception: Long = NativeAribSiParser.captureScheduleReception(section),
     ): SiIngestResult {
         val tableId = section.firstOrNull()?.toInt()?.and(0xff) ?: -1
-        val result = engine.ingestSection(pid, section)
+        val result = engine.ingestSection(pid, section, scheduleReception)
         record(pid, tableId, result.status)
         return result
     }

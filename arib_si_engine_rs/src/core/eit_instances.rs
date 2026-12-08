@@ -4,11 +4,9 @@ use crate::sections::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-static SCHEDULE_REVISION: AtomicI64 = AtomicI64::new(0);
 static SCHEDULE_EPOCH: OnceLock<i64> = OnceLock::new();
 
 fn reception_epoch() -> i64 {
@@ -157,10 +155,10 @@ impl EitInstances {
 
     #[cfg(test)]
     fn ingest(&mut self, section: &[u8]) {
-        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now());
+        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now(), 0);
     }
 
-    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant) {
+    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant, schedule_reception: i64) {
         let Some(header) = parse_section_header(section) else {
             return;
         };
@@ -197,7 +195,7 @@ impl EitInstances {
                 .needs_reacquisition_at(version, number, section, now)
         {
             if matches!(header.table_id, 0x58..=0x5f | 0x68..=0x6f) {
-                instance.reception_sequence = SCHEDULE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+                instance.reception_sequence = schedule_reception;
             }
             instance.sections.clear();
             instance.safe.clear();
@@ -340,6 +338,38 @@ mod tests {
                 .version,
             16
         );
+    }
+
+    #[test]
+    fn schedule_freshness_is_read_order_even_if_collectors_parse_in_reverse() {
+        let schedule = |version, section_number| {
+            let mut bytes = section(version, true, section_number, 0xc8);
+            bytes.truncate(bytes.len() - 4);
+            bytes[0] = 0x58;
+            bytes[12] = section_number;
+            bytes[13] = 0x58;
+            bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
+            bytes
+        };
+        let now = Instant::now();
+        let mut live = EitInstances::default();
+        let mut periodic = EitInstances::default();
+        live.ingest_at(crate::eit::H_EIT_PID, &schedule(1, 0xc0), now, 20);
+        periodic.ingest_at(crate::eit::H_EIT_PID, &schedule(0, 0xc0), now, 10);
+        // 後続sectionや同版再送で最初に受信した順序を更新しない。
+        live.ingest_at(crate::eit::H_EIT_PID, &schedule(1, 0xc8), now, 30);
+        assert_eq!(live.states()[0].reception_sequence, 20);
+        assert_eq!(periodic.states()[0].reception_sequence, 10);
+        for (index, version) in (2..=31).chain([0, 1]).enumerate() {
+            live.ingest_at(
+                crate::eit::H_EIT_PID,
+                &schedule(version, 0xc0),
+                now,
+                40 + index as i64,
+            );
+        }
+        assert_eq!(live.states()[0].version, 1);
+        assert_eq!(live.states()[0].reception_sequence, 71);
     }
 
     #[test]

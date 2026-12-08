@@ -149,7 +149,17 @@ impl ParserState {
             || (table_id == 0x02 && self.collector.is_known_pmt_pid(pid))
     }
 
+    #[cfg(test)]
     fn ingest_section(&mut self, pid: u16, section: &[u8]) -> jint {
+        self.ingest_received_section(pid, section, 0)
+    }
+
+    fn ingest_received_section(
+        &mut self,
+        pid: u16,
+        section: &[u8],
+        schedule_reception: i64,
+    ) -> jint {
         let now = Instant::now();
         self.maintain_at(now);
         if self.identity_exhausted {
@@ -186,7 +196,8 @@ impl ParserState {
                 self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                 return self.last_status;
             }
-            self.eit_instances.ingest_at(pid, section, now);
+            self.eit_instances
+                .ingest_at(pid, section, now, schedule_reception);
         }
         let Some(next_sections_seen) = self.sections_seen.checked_add(1) else {
             self.mark_identity_exhausted();
@@ -1148,6 +1159,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     handle: jlong,
     pid: jint,
     section: JByteArray<'_>,
+    schedule_reception: jlong,
 ) -> jint {
     if !(0..=0x1fff).contains(&pid) {
         return STATUS_INVALID_PID;
@@ -1157,7 +1169,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         Err(_) => return STATUS_JNI_ERROR,
     };
     with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
-        state.ingest_section(pid as u16, &section)
+        state.ingest_received_section(pid as u16, &section, schedule_reception)
     })
 }
 
