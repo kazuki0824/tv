@@ -469,17 +469,9 @@ mod tests {
             FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest, OpenFilterRequest,
             PesSettings,
         };
-        use maleicacid_tuner_hal2_descrambler::{
-            multi2_encrypt_payload, DescramblerKeySlot, DescramblerKeyToken, DescramblerPidClaim,
-            KeyParity, Multi2KeyMaterial,
-        };
-        let slot = DescramblerKeySlot::empty()
-            .try_with_even(Multi2KeyMaterial::new([0x12; 32], [0x34; 8], [0x56; 8]))
-            .unwrap();
-        let clear = clear_packet();
-        let mut encrypted = clear;
-        multi2_encrypt_payload(&mut encrypted[4..], slot.key_for(KeyParity::Even).unwrap());
-        encrypted[3] = 0x90;
+        use maleicacid_tuner_hal2_descrambler::{DescramblerKeyToken, DescramblerPidClaim};
+        let (slot, clear, encrypted) =
+            crate::descrambler_key_table::tests::even_key_packet_fixture(100);
         for (has_key, concurrent_failure) in [(true, false), (false, false), (false, true)] {
             let mut registry = RuntimeRegistry::default();
             let descrambler = registry.allocate_descrambler().unwrap();

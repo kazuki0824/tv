@@ -6,66 +6,6 @@ use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
 use crate::ts_core::parse_pes_header_summary;
 
-#[derive(Clone, Debug)]
-pub(crate) struct RecordIndexParser {
-    processed_packets: u64,
-}
-
-impl RecordIndexParser {
-    pub(crate) fn new() -> Self {
-        Self {
-            processed_packets: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn processed_packets(&self) -> u64 {
-        self.processed_packets
-    }
-
-    #[cfg(test)]
-    fn push_ts_packet(
-        &mut self,
-        packet: &[u8],
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Option<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        let validated_packet = ValidatedTsPacket::validate(packet).ok()?;
-        build_ts_record_event_data_from_validated(
-            &validated_packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-    }
-
-    pub(crate) fn push_validated_ts_packet(
-        &mut self,
-        packet: &ValidatedTsPacket<'_>,
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Option<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        build_ts_record_event_data_from_validated(
-            packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecordStartCodeInfo {
     pub(crate) mask: i32,
@@ -264,7 +204,7 @@ fn build_ts_record_event_data(
     )
 }
 
-fn build_ts_record_event_data_from_validated(
+pub(crate) fn build_ts_record_event_data_from_validated(
     validated_packet: &ValidatedTsPacket<'_>,
     cumulative_bytes: u64,
     configured_ts_index_mask: i32,
@@ -334,11 +274,14 @@ fn build_ts_record_event_data_from_validated(
         let pts = record_state
             .observe_pts(packet_payload, packet_view.payload_unit_start())
             .unwrap_or(RECORD_INDEX_PTS_ABSENT);
-        let sc_payload = record_state.payload_with_sc_carry(packet_payload);
-        (
-            pts,
-            record_sc_info(&sc_payload, sc_index_type, configured_sc_index_mask_bits),
-        )
+        let sc_info = if sc_index_type == RECORD_SC_TYPE_NONE || configured_sc_index_mask_bits == 0
+        {
+            None
+        } else {
+            let sc_payload = record_state.payload_with_sc_carry(packet_payload);
+            record_sc_info(&sc_payload, sc_index_type, configured_sc_index_mask_bits)
+        };
+        (pts, sc_info)
     } else {
         record_state.reset_payload_state();
         (RECORD_INDEX_PTS_ABSENT, None)
@@ -372,14 +315,11 @@ pub(crate) fn record_packet_pts(payload: &[u8]) -> Option<i64> {
     }
 }
 
-pub(crate) fn record_sc_info(
+fn record_sc_info(
     payload: &[u8],
     sc_index_type: i32,
     configured_mask: i32,
 ) -> Option<RecordStartCodeInfo> {
-    if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 {
-        return None;
-    }
     let es_payload = match pes_payload_kind(payload) {
         PesPayloadKind::ElementaryStream(bytes) => bytes,
         PesPayloadKind::NotPes => payload,
@@ -572,7 +512,7 @@ pub(crate) fn pes_time_fields(payload: &[u8]) -> (Option<u64>, Option<u64>) {
 #[cfg(test)]
 mod adaptation_field_contract_tests {
     use super::{
-        RecordEventState, RecordIndexParser, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
+        build_ts_record_event_data, RecordEventState, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
         DEMUX_TS_INDEX_OPCR, DEMUX_TS_INDEX_PCR, DEMUX_TS_INDEX_PRIVATE_DATA,
         DEMUX_TS_INDEX_SPLICING_POINT, RECORD_SC_TYPE_NONE,
     };
@@ -591,19 +531,17 @@ mod adaptation_field_contract_tests {
     }
 
     fn event_mask(packet: &[u8; TS_PACKET_SIZE], mask: i32) -> i32 {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
-        parser
-            .push_ts_packet(
-                packet,
-                TS_PACKET_SIZE as u64,
-                mask,
-                RECORD_SC_TYPE_NONE,
-                0,
-                &mut state,
-            )
-            .map(|event| event.ts_index_mask)
-            .unwrap_or(0)
+        build_ts_record_event_data(
+            packet,
+            TS_PACKET_SIZE as u64,
+            mask,
+            RECORD_SC_TYPE_NONE,
+            0,
+            &mut state,
+        )
+        .map(|event| event.ts_index_mask)
+        .unwrap_or(0)
     }
 
     #[test]
@@ -674,16 +612,56 @@ mod record_start_code_boundary_tests {
     }
 
     #[test]
+    fn disabled_start_code_index_preserves_split_pts_and_ts_index() {
+        let mut first = payload_packet(0x100, 0, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0x80]);
+        first[1] |= 0x40;
+        let mut second = payload_packet(0x100, 1, &[5, 0x21, 0, 5, 0xbf, 0x21]);
+        second[1] |= 0x20;
+        for (sc_type, mask) in [
+            (RECORD_SC_TYPE_NONE, 1),
+            (RECORD_SC_TYPE_SC, 0),
+            (RECORD_SC_TYPE_SC_AVC, 0),
+            (RECORD_SC_TYPE_SC_HEVC, 0),
+            (RECORD_SC_TYPE_SC_VVC, 0),
+        ] {
+            let mut state = RecordEventState::default();
+            assert!(build_ts_record_event_data(
+                &first,
+                0,
+                DEMUX_TS_INDEX_PRIORITY,
+                sc_type,
+                mask,
+                &mut state
+            )
+            .is_none());
+            let event = build_ts_record_event_data(
+                &second,
+                188,
+                DEMUX_TS_INDEX_PRIORITY,
+                sc_type,
+                mask,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(event.ts_index_mask, DEMUX_TS_INDEX_PRIORITY);
+            assert_eq!(event.byte_number, 188);
+            assert_eq!(event.pts, 90_000);
+            assert_eq!(event.sc_index_mask_bits, 0);
+            assert_eq!(event.first_mb_in_slice, INVALID_FIRST_MB_IN_SLICE);
+        }
+    }
+
+    #[test]
     fn start_code_prefix_carry_crosses_ts_payload_boundary() {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
         let first = payload_packet(0x0100, 0, &[0x00, 0x00]);
-        assert!(parser
-            .push_ts_packet(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
-            .is_none());
+        assert!(
+            build_ts_record_event_data(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
+                .is_none()
+        );
 
         let second = payload_packet(0x0100, 1, &[0x01, 0xb3]);
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &second,
             TS_PACKET_SIZE as u64,
             0,
@@ -916,7 +894,6 @@ mod scrambled_record_policy_tests {
     #[test]
     fn scrambled_record_packet_emits_only_ts_scrambling_metadata() {
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
         let packet = payload_packet(
             0x0100,
             2,
@@ -926,7 +903,7 @@ mod scrambled_record_policy_tests {
             ],
         );
         let mask = DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED | DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &packet,
             0,
             mask,
@@ -1005,9 +982,8 @@ mod validated_packet_boundary_tests {
         packet[3] = 0x10;
         let validated = ValidatedTsPacket::validate(&packet).expect("packet validates once");
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
 
-        let event = parser.push_validated_ts_packet(
+        let event = build_ts_record_event_data_from_validated(
             &validated,
             0,
             DEMUX_TS_INDEX_FIRST_PACKET | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
@@ -1017,7 +993,6 @@ mod validated_packet_boundary_tests {
         );
 
         assert!(event.is_some());
-        assert_eq!(parser.processed_packets(), 1);
     }
 
     #[test]

@@ -167,8 +167,8 @@ mod tests {
         QueueRuntimeErrorKind,
     };
     use maleicacid_tuner_hal2_descrambler::{
-        multi2_encrypt_payload, CasKeyReference, CasKeyResolveError, DescramblerKeySlot,
-        DescramblerKeyToken, DescramblerPid, DescramblerPidClaim, Multi2KeyMaterial,
+        CasKeyReference, CasKeyResolveError, DescramblerKeySlot, DescramblerKeyToken,
+        DescramblerPid, DescramblerPidClaim,
     };
     use maleicacid_tuner_hal2_domain_request::{
         AidlApi, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
@@ -2386,37 +2386,6 @@ mod tests {
         packet
     }
 
-    fn sample_multi2_key(byte: u8) -> Multi2KeyMaterial {
-        let mut system_key = [0u8; 32];
-        for (i, value) in system_key.iter_mut().enumerate() {
-            *value = byte.wrapping_add(i as u8);
-        }
-        let mut iv = [0u8; 8];
-        for (i, value) in iv.iter_mut().enumerate() {
-            *value = 0xa0u8.wrapping_add(byte).wrapping_add(i as u8);
-        }
-        let mut data_key = [0u8; 8];
-        for (i, value) in data_key.iter_mut().enumerate() {
-            *value = 0x40u8.wrapping_add(byte).wrapping_add((i * 3) as u8);
-        }
-        Multi2KeyMaterial::new(system_key, iv, data_key)
-    }
-
-    fn encrypted_scrambled_payload_packet(
-        pid: u16,
-        key_slot: &DescramblerKeySlot,
-    ) -> [u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE] {
-        let mut packet = scrambled_payload_packet(pid);
-        packet[3] = 0x10;
-        packet[4..12].copy_from_slice(&[0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x80, 0x00]);
-        let even_key = key_slot
-            .key_for(maleicacid_tuner_hal2_descrambler::KeyParity::Even)
-            .expect("test key slot must contain an even key");
-        multi2_encrypt_payload(&mut packet[4..], even_key);
-        packet[3] = 0x90;
-        packet
-    }
-
     #[test]
     fn descrambler_key_clear_without_key_keeps_bound_demux_and_pid_claims() {
         let mut runtime = TunerServiceRuntime::new();
@@ -3006,16 +2975,15 @@ mod tests {
             .unwrap();
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
-        let key_slot = DescramblerKeySlot::empty()
-            .try_with_even(sample_multi2_key(1))
-            .unwrap();
+        let (key_slot, _, encrypted) =
+            crate::descrambler_key_table::tests::even_key_packet_fixture(200);
         let token_bytes = vec![0x10; 8];
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
         runtime
             .registry_mut_for_test()
             .publish_descrambler_key_resolution(
                 token.clone(),
-                Arc::new(SharedTestKeyReference(Mutex::new(Some(key_slot.clone())))),
+                Arc::new(SharedTestKeyReference(Mutex::new(Some(key_slot)))),
             )
             .unwrap();
         let descrambler = runtime.allocate_descrambler_runtime().unwrap();
@@ -3037,11 +3005,7 @@ mod tests {
             .registry_mut_for_test()
             .snapshot_descrambler_packet_keys(requests);
         let reports = runtime
-            .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
-                &encrypted_scrambled_payload_packet(200, &key_slot),
-                &packet_keys,
-            )
+            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &encrypted, &packet_keys)
             .unwrap();
         let report = reports.first().expect("bound demux report exists");
 
@@ -3090,14 +3054,11 @@ mod tests {
             .unwrap();
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
-        let current_key_slot = DescramblerKeySlot::empty()
-            .try_with_even(sample_multi2_key(7))
-            .unwrap();
+        let (current_key_slot, _, encrypted) =
+            crate::descrambler_key_table::tests::even_key_packet_fixture(200);
         let token_bytes = vec![0x10; 16];
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
-        let reference = Arc::new(SharedTestKeyReference(Mutex::new(Some(
-            current_key_slot.clone(),
-        ))));
+        let reference = Arc::new(SharedTestKeyReference(Mutex::new(Some(current_key_slot))));
         runtime
             .registry_mut_for_test()
             .publish_descrambler_key_resolution(token, reference.clone())
@@ -3113,7 +3074,6 @@ mod tests {
             .set_descrambler_key_token(descrambler.id.0, &token_bytes)
             .unwrap();
 
-        let encrypted = encrypted_scrambled_payload_packet(200, &current_key_slot);
         let runtime = Arc::new(Mutex::new(runtime));
         let mut sink = FrontendDemuxPacketSink::new(
             Arc::clone(&runtime),

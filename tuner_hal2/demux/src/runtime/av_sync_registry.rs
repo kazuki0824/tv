@@ -10,8 +10,13 @@ pub(crate) struct AvSyncRegistry {
 
 #[derive(Debug)]
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub(crate) struct PreparedAvSyncRegistryMutation {
-    candidate: AvSyncRegistry,
+pub(crate) struct PreparedAvSyncRegistryMutation(AvSyncMutation);
+
+#[derive(Debug)]
+enum AvSyncMutation {
+    RegisterPcr(i32),
+    RegisterMedia(i32),
+    Unregister(i32),
 }
 
 impl AvSyncRegistry {
@@ -19,37 +24,42 @@ impl AvSyncRegistry {
         &self,
         filter_id: i32,
     ) -> Result<PreparedAvSyncRegistryMutation, &'static str> {
-        let mut candidate = self.clone();
-        candidate.register_pcr_filter(filter_id)?;
-        Ok(PreparedAvSyncRegistryMutation { candidate })
+        if filter_id < 0 {
+            return Err("PCR filter id must be non-negative");
+        }
+        Ok(PreparedAvSyncRegistryMutation(AvSyncMutation::RegisterPcr(
+            filter_id,
+        )))
     }
 
     pub(crate) fn prepare_register_media_filter(
         &self,
         filter_id: i32,
     ) -> Result<PreparedAvSyncRegistryMutation, &'static str> {
-        let mut candidate = self.clone();
-        candidate.register_media_filter(filter_id)?;
-        Ok(PreparedAvSyncRegistryMutation { candidate })
+        if filter_id < 0 {
+            return Err("media filter id must be non-negative");
+        }
+        Ok(PreparedAvSyncRegistryMutation(
+            AvSyncMutation::RegisterMedia(filter_id),
+        ))
     }
 
     pub(crate) fn prepare_unregister_filter(
         &self,
         filter_id: i32,
     ) -> PreparedAvSyncRegistryMutation {
-        let mut candidate = self.clone();
-        candidate.unregister_filter(filter_id);
-        PreparedAvSyncRegistryMutation { candidate }
+        PreparedAvSyncRegistryMutation(AvSyncMutation::Unregister(filter_id))
     }
 
     pub(crate) fn commit(&mut self, prepared: PreparedAvSyncRegistryMutation) {
-        *self = prepared.candidate;
+        match prepared.0 {
+            AvSyncMutation::RegisterPcr(id) => self.register_pcr_filter(id),
+            AvSyncMutation::RegisterMedia(id) => self.register_media_filter(id),
+            AvSyncMutation::Unregister(id) => self.unregister_filter(id),
+        }
     }
 
-    pub(crate) fn register_pcr_filter(&mut self, filter_id: i32) -> Result<(), &'static str> {
-        if filter_id < 0 {
-            return Err("PCR filter id must be non-negative");
-        }
+    fn register_pcr_filter(&mut self, filter_id: i32) {
         self.pcr_filter_ids.insert(filter_id);
         let unbound_media = self
             .media_filter_ids
@@ -64,26 +74,18 @@ impl AvSyncRegistry {
         for media_filter_id in unbound_media {
             self.bind_media_filter(media_filter_id, filter_id);
         }
-        Ok(())
     }
 
-    pub(crate) fn register_media_filter(
-        &mut self,
-        filter_id: i32,
-    ) -> Result<Option<i32>, &'static str> {
-        if filter_id < 0 {
-            return Err("media filter id must be non-negative");
-        }
+    fn register_media_filter(&mut self, filter_id: i32) {
         self.remove_media_relation(filter_id);
         self.media_filter_ids.insert(filter_id);
         let hw_sync_id = self.pcr_filter_ids.first().copied();
         if let Some(hw_sync_id) = hw_sync_id {
             self.bind_media_filter(filter_id, hw_sync_id);
         }
-        Ok(hw_sync_id)
     }
 
-    pub(crate) fn unregister_filter(&mut self, filter_id: i32) {
+    fn unregister_filter(&mut self, filter_id: i32) {
         self.media_filter_ids.remove(&filter_id);
         self.remove_media_relation(filter_id);
         if !self.pcr_filter_ids.remove(&filter_id) {
@@ -148,10 +150,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_registrations_preserve_existing_relation() {
+        let mut registry = AvSyncRegistry::default();
+        let pcr = registry.prepare_register_pcr_filter(3).unwrap();
+        registry.commit(pcr);
+        let media = registry.prepare_register_media_filter(7).unwrap();
+        registry.commit(media);
+        assert!(registry.prepare_register_pcr_filter(-1).is_err());
+        assert!(registry.prepare_register_media_filter(-1).is_err());
+        assert_eq!(registry.hw_sync_id_for_media_filter(7), Some(3));
+    }
+
+    #[test]
     fn prepared_mutation_aborts_without_changing_relations() {
         let registry = AvSyncRegistry::default();
-        let prepared = registry.prepare_register_pcr_filter(4).unwrap();
-        drop(prepared);
+        let _ = registry.prepare_register_pcr_filter(4).unwrap();
         assert_eq!(registry.pcr_filter_id_for_hw_sync_id(4), None);
     }
 
@@ -173,10 +186,11 @@ mod tests {
     #[test]
     fn aborted_pcr_registration_preserves_existing_relation() {
         let mut registry = AvSyncRegistry::default();
-        registry.register_pcr_filter(9).unwrap();
-        registry.register_media_filter(10).unwrap();
-        let prepared = registry.prepare_register_pcr_filter(4).unwrap();
-        drop(prepared);
+        let prepared = registry.prepare_register_pcr_filter(9).unwrap();
+        registry.commit(prepared);
+        let prepared = registry.prepare_register_media_filter(10).unwrap();
+        registry.commit(prepared);
+        let _ = registry.prepare_register_pcr_filter(4).unwrap();
         assert_eq!(registry.hw_sync_id_for_media_filter(10), Some(9));
         assert_eq!(registry.pcr_filter_id_for_hw_sync_id(4), None);
     }
@@ -184,12 +198,14 @@ mod tests {
     #[test]
     fn aborted_unregister_preserves_relation_and_commit_rebinds_it() {
         let mut registry = AvSyncRegistry::default();
-        registry.register_pcr_filter(9).unwrap();
-        registry.register_media_filter(10).unwrap();
-        registry.register_pcr_filter(4).unwrap();
+        let prepared = registry.prepare_register_pcr_filter(9).unwrap();
+        registry.commit(prepared);
+        let prepared = registry.prepare_register_media_filter(10).unwrap();
+        registry.commit(prepared);
+        let prepared = registry.prepare_register_pcr_filter(4).unwrap();
+        registry.commit(prepared);
 
-        let prepared = registry.prepare_unregister_filter(9);
-        drop(prepared);
+        let _ = registry.prepare_unregister_filter(9);
         assert_eq!(registry.hw_sync_id_for_media_filter(10), Some(9));
         assert_eq!(registry.pcr_filter_id_for_hw_sync_id(9), Some(9));
 

@@ -149,6 +149,8 @@ live readerとPlayback DVRの入力は `TsPacketCompletionBuffer` でバイト�
 
 Demuxの `PacketPipeline` は完成パケットを受け取る。Filterのstop/startでは組み立て途中のPESを保持し、flushでは当該FilterのSECTION/PESと録画indexの部分状態を消去する。FMQの容量不足は書込み前に判定し、書込み後は確定バイト数と起床結果を処理する。
 
+録画indexの確定入口は、Record DVRへの書込みが確定したパケットと累積バイト数を受け取る。Filterごとの `RecordEventState` にPESヘッダーの端数を保持し、開始コード検出が有効なときだけ対応する末尾を保持する。
+
 ## 公開メソッドの接続規則
 
 静的inventory／capability参照メソッドはservice_runtimeのcapability/query ownerからAIDL応答変換へ接続し、動的な`IFrontend.getStatus()`／`getFrontendStatusReadiness()`はfrontend status query ownerからAIDL応答変換へ接続する。`CapabilitySnapshot`と`FrontendStatusSnapshot`の値、更新・無効化条件、同期/非同期read条件、公開statusは`../TUNER_HAL_DESIGN_JA.md`の該当契約を正とし、本書では再定義しない。
@@ -411,6 +413,7 @@ flowchart LR
 - Frontend LNB assignment use-caseは`FrontendLnbRelationTxn`へ接続し、LNB resource ownerのlease台帳内部を直接変更しない。
 - Filter/DVR `flush()` use-caseは`QueueCleanupUseCase`へ接続し、同ownerからFilter側`FilterProducerDrainGate`またはDVR側`QueueEpochProtocol`のtyped入口を使用する。
 - Filter / Record DVR / Playback DVRのwatermark評価は単一`WatermarkClassifier`へ接続する。各domain ownerは評価開始時に`../TUNER_HAL_DESIGN_JA.md`の正本契約とcommit済みsettingsから変更不能`WatermarkPolicy`を構成してclassifier constructorへ渡し、同一評価のqueue snapshotだけを分類入口へ渡す。`WatermarkDecision`の公開statusへの射影も同書の正本契約に従い、classifierに比較条件の第二正本、直前status、statusMask、callback配送、DATA_READY/OVERFLOW、queue stateを持たせない。
+- `AvSyncRegistry`はprepare時に対象IDを検証し、commit時にその登録または解除を正引き・逆引きの両表へ適用する。
 - filter lifecycle use-caseは`AvSyncRegistry`、stream boundary側は`PcrClockAnchorStore`のtyped invalidation入口へ接続し、各store内部へ直接アクセスしない。
 - post-commit callback failureを受けたdomain completion use-caseは、`WorkerFailureClassifier`で分類済みのtyped callback failureだけを`PostCommitCallbackFailureTxn`へ渡す。callbackを伴わない正常completionまたは別種failureは同Txnへ接続しない。
 - domain worker ownerは`WorkerRuntime`のtyped入口と`WorkerFailureClassifier`を使用し、必要な場合に`WorkerRuntime`が発行・管理する従属`WorkerHandle`を使用する。`WorkerHandle`をgeneric lifecycle ownerとして扱わず、generic runtime/classifierを再実装しない。フロントエンド固有の終了手順は`FrontendWorkerTerminationUseCase`へ接続し、同手順が汎用寿命管理機構を所有しない。
