@@ -94,9 +94,9 @@ VTS XML/profileで使用する機能とcapabilityで宣言する機能は一致�
 
 本製品の product-default `DemuxCapabilities.numSectionFilter` は **16** とする。この値は PID 数ではなく同時に Live にできる Section Filter object 数であり、同一 PID に対して条件の異なる Filter object を複数開く場合は各 object を1件として数える。TIS が各用途で何個の Filter object を同時所有するかという具体的 runtime 構成は `tis/DESIGN_JA.md` を正とし、本書では再定義しない。
 
-product-default の能力閉包は、16件の Section Filter を公開したまま既存の非Section能力を縮退させないことを要件とする。そのため `CapabilitySnapshot` の共有資源候補は Section tracker 16件、FMQ runtime budget **288 MiB**、cleanup/reaper の基礎capacity **176** を一体で確保する。8 frontend を公開する構成では TS=32、SECTION=16、PCR=4、PES=4、AUDIO=1、VIDEO=1、Playback DVR=8、Record DVR=6 を同時に閉じる。frontend が少ない構成では解放された共有枠に応じて Record DVR は6を超えてよく、frontend 0件では Record DVR=8 を許容する。SECTION能力の拡張だけを理由に、同じfrontend構成で従来確保できていた非Section能力を追加で縮退させない。
+product-default の能力閉包は、16件の Section Filter を公開したまま既存の非Section能力を縮退させないことを要件とする。製品の上限はFMQ **288 MiB**、後片付け **176枠**である。起動時は公開SECTION数に対応する追跡数と、選択した各用途の個数に応じたbyte予算を算出する。Frontendが0〜6件ならFMQは288 MiB、7件なら284 MiB、8件なら280 MiBとなる。8 frontend を公開する構成では TS=32、SECTION=16、PCR=4、PES=4、AUDIO=1、VIDEO=1、Playback DVR=8、Record DVR=6 を同時に閉じる。frontend が少ない構成では解放された共有枠に応じて Record DVR は6を超えてよく、frontend 0件では Record DVR=8 を許容する。SECTION能力の拡張だけを理由に、同じfrontend構成で従来確保できていた非Section能力を追加で縮退させない。
 
-Playback DVRの能力選択における`PlaybackBytes` claimは、実行時`PlaybackConsumeTxn`のprocessing bufferと同じ`min(FMQ容量, 188×256)` bytesを対象とする。能力選択ではFMQ容量未確定のため上限48,128 bytes/Playback DVRを使用し、product-default最大8件に対する共有予算は385,024 bytesとする。実行時の`CapacityLedger.reserve_playback_processing()`はconfigure後の実FMQ容量に応じた必要量だけを予約する。旧1件8MiBの固定課金は実際のprocessing buffer割当に対応しないため使用せず、DVR FMQ本体の予算は従来どおり別の`FmqBytes`で扱う。
+Playback DVRの起動時処理予算は、実行時`PlaybackConsumeTxn`のprocessing bufferと同じ`min(FMQ容量, 188×256)` bytesを対象とする。能力選択ではFMQ容量未確定のため上限48,128 bytes/Playback DVRを使用し、product-default最大8件に対する共有予算は385,024 bytesとする。実行時の`CapacityLedger.reserve_playback_processing()`はconfigure後の実FMQ容量に応じた必要量だけを予約する。DVR FMQ本体の予算は処理予算と別に管理する。
 
 Section Filter の使用数が公開 `numSectionFilter` に達した後の追加 `openFilter(TYPE_TS, SUBTYPE_SECTION, ...)` は `UNAVAILABLE` とし、既存filterを破壊せず過剰予約しない。TIS の dynamic filter 購読・open失敗時の再要求は `tis/DESIGN_JA.md`、B1 の ECM-only 契約は `開発規則.md` を正とし、本書では再定義しない。
 
@@ -471,7 +471,7 @@ cleanupの再試行登録失敗では、対象の世代・完了状態、既存�
 | packet pipeline | `PacketPipeline` | `soft_demux` | packet validation・origin分類・data-path dispatchを担当し、continuity / generation stateを各canonical ownerを迂回して更新しない |
 | AV allocation | `AvSharedBacking` | `FilterHal` | イベント専用領域とactive tokenを所有する。FD番号をallocation同一性として使わない |
 
-製品既定は公開Demux 8、Filter 58、DVR 16の計82個、cleanup reaperの予約group上限は176である。予約group上限は未完実行の受付とメモリ消費を有界に保つschedulerの制御であり、物理cleanupの同時実行本数を規定しない。`ObjectCloseTxn`は世代付きのcleanup義務・物理実行権限の正本、`WorkerRuntimeReaperPending`は実際に受理されたgroupと所属キーの配送状態だけを持つ。予約groupが満杯なら型付き`Busy`を返し、未受付義務は既存`ObjectCloseTxn`へ残す。キュー投入は同じgroup予約を通るため、通信channelに別の容量上限を設けず、二重の満杯判定や第二の義務正本を作らない。公開能力の同時上限は旧世代の予約保持数の上限と同じではないため、容量不足を全体破損と同義にしない。能力選択時の1 objectあたり2枠は製品プロファイルの配分であり、旧世代を含む同時予約数は、この配分から推定せず実行時の予約上限で制限する。176は既存製品の滞留枠を維持するための容量であり、全負荷で枯渇しないという保証はない。公開能力の2倍を必須とする検証は置かず、容量の正値を検証する。製品で容量を変更する場合は、並行close時の保留ピークと枯渇後の回復を測定する。
+Frontend未検出時は公開Demux 8、Filter 58、DVR 16の計82個となり、cleanup reaperの予約group上限は164となる。検出数に応じて1台につき2枠増え、6〜8台では上限176となる。予約group上限は未完実行の受付とメモリ消費を有界に保つschedulerの制御であり、物理cleanupの同時実行本数を規定しない。`ObjectCloseTxn`は世代付きのcleanup義務・物理実行権限の正本、`WorkerRuntimeReaperPending`は実際に受理されたgroupと所属キーの配送状態だけを持つ。予約groupが満杯なら型付き`Busy`を返し、未受付義務は既存`ObjectCloseTxn`へ残す。キュー投入は同じgroup予約を通るため、通信channelに別の容量上限を設けず、二重の満杯判定や第二の義務正本を作らない。公開能力の同時上限は旧世代の予約保持数の上限と同じではないため、容量不足を全体破損と同義にしない。能力選択時の1 objectあたり2枠は製品プロファイルの配分であり、旧世代を含む同時予約数は、この配分から推定せず実行時の予約上限で制限する。176は既存製品の滞留枠を維持するための容量であり、全負荷で枯渇しないという保証はない。公開能力の2倍を必須とする検証は置かず、容量の正値を検証する。製品で容量を変更する場合は、並行close時の保留ピークと枯渇後の回復を測定する。
 予約groupの返却単位は同じgroupに付加した世代付きキー全体とする。単一objectのClosed確定は、親子の未完義務、隔離報告待ち、runnerによる関連ownerの再処理まで終わったことを保証しない。Closed時点で返却するには、全キーの実行・移管完了と今後のキー追加がないことを予約ownerと同期して確定し、世代再利用と予約の競合、およびrunner側の二重返却を防ぐ必要がある。現行方式はrunner帰還時の一括返却を維持する。帰還から返却までの窓を縮めても、別groupが実行中または予約中の満杯は残るため、その競合は非同期受付で扱う。
 
 WorkerRuntimeのcleanup reaperは起動時に実行laneを2本用意し、予約枠が1件の構成では1本だけを用いる。2本は、独立した1件の回収が停止待ちでも別の1件を処理できる最小本数である。CPU数・保留予約数による増員は行わない。全laneが占有されれば残りは待機し、未完義務を保持する。予約待機と物理回収の実行を区別し、受付済みでもlane未実行なら、待機時間だけで全体停止しない。実行期限はlaneが既存予約に開始時刻を記録した時点から測る。開始後に同世代の物理回収や安全な移管を確定できない場合は、サービス全体の利用停止契約に従う。起動時に必要なlaneを確保できない回収器は公開しない。
@@ -1290,7 +1290,7 @@ DVB backend は frontend index と同じ demux index / dvr index を使う。`ad
 
 機器探索における不在、対応対象外、ファイル操作の失敗は区別する。存在確認・リンク解決・実体パス解決の失敗は探索段階の診断へ、操作、対象パス、取得できたOSエラー番号とともに渡す。読み取れなかった機器を対応対象外として分類したり、利用可能として公開したりしない。
 
-能力選択の診断では失敗理由と資源を返却した順序を、FMQ配送の診断では容量不足・queue runtime障害・書込み失敗・短い書込み・起床失敗・分類不能を識別できること。パケット配送の詳細履歴を有界保持する場合も、同一診断ownerの原因別累積件数を保持して、古い履歴の脱落によって総件数が不可視にならないこと。配送失敗後の取消しも失敗した場合は、元の配送失敗と取消し失敗の両方を観測可能とする。ワーカー生成失敗では取得できたOSエラー情報を診断材料として残す。これらの診断情報によって公開AIDLの戻り値分類を変更しない。型付き情報の伝達と複合エラーの実装規約は`tuner_hal2/CODE_CONVENTION.md`の§1・§12・§13を参照する。
+能力選択の診断では失敗理由を、FMQ配送の診断では容量不足・queue runtime障害・書込み失敗・短い書込み・起床失敗・分類不能を識別できること。パケット配送の詳細履歴を有界保持する場合も、同一診断ownerの原因別累積件数を保持して、古い履歴の脱落によって総件数が不可視にならないこと。配送失敗後の取消しも失敗した場合は、元の配送失敗と取消し失敗の両方を観測可能とする。ワーカー生成失敗では取得できたOSエラー情報を診断材料として残す。これらの診断情報によって公開AIDLの戻り値分類を変更しない。型付き情報の伝達と複合エラーの実装規約は`tuner_hal2/CODE_CONVENTION.md`の§1・§12・§13を参照する。
 
 サービス診断snapshotは診断領域ごとに取得結果を保持し、一つの診断領域の取得失敗を理由に、取得に成功した他領域の記録を破棄しない。取得失敗した領域は正常な空結果へ読み替えず、対象領域を識別できる型付き取得失敗として、取得済みの他領域の記録と同じsnapshotに保持する。
 
@@ -1625,7 +1625,7 @@ PES filterは、外形検証の後に`stream_id`で通常optional-header構文�
 ## 対応能力・キュー・ARIB境界
 
 - Filter / SharedFilter の producer drain は 0-S-3B の `FilterProducerDrainGate`、DVR の queue epoch / transaction token は `QueueEpochProtocol`、Filter / DVR `flush()` の共通 cleanup orchestration は `QueueCleanupUseCase` を唯一の正本とする。本節では対象 domain、公開結果、資源要求だけを定め、内部 state、permit / token、phase、commit / rollback を再定義しない。
-- demux、型別filter、DVRの個数とbyte予算は、frontend/backend/電源、demux base、main type別filter/FMQ、PES、AV、playback/record DVR、worker/callback/reaper/cleanup共有枠の`CapabilityClosure`ごとに原子的に検証・予約する。各閉包の失敗は、その閉包を必要とする能力だけを非公開にし、依存しないfrontend、filter種別、DVR種別へ波及させない。選択済み閉包を合成した後、query/openの同一性、`numDemux`、`filterCaps`、用途別個数、全byte台帳の横断不変条件を一括検証し、変更不能な`CapabilitySnapshot`として確定する。PES assemblerは全ての有効な明示PES `streamId` 0..255とwildcard `0xFFFF`を同じPES閉包で扱い、宣言長ありPESと映像stream IDの長さ0 PESを`MAX_PES_BUFFER_BYTES`および`pesRuntimeBudgetBytes`内で保持する。Tuner VTSは別途起動前環境へ結び付け、入力元、PID、経路、queue容量、memory予算が定義されるまで`DESIGN_HOLD_VTS_ENVIRONMENT_UNDECLARED`とする。
+- demux、型別filter、DVRの個数とbyte予算は、frontend/backend/電源、demux base、main type別filter/FMQ、PES、AV、playback/record DVR、worker/callback/reaper/cleanup共有枠の`CapabilityClosure`ごとに算出し、公開前に検証する。各閉包の失敗は、その閉包を必要とする能力だけを非公開にし、依存しないfrontend、filter種別、DVR種別へ波及させない。選択済み閉包を合成した後、query/openの同一性、`numDemux`、`filterCaps`、用途別個数、全byte台帳の横断不変条件を一括検証し、変更不能な`CapabilitySnapshot`として確定する。PES assemblerは全ての有効な明示PES `streamId` 0..255とwildcard `0xFFFF`を同じPES閉包で扱い、宣言長ありPESと映像stream IDの長さ0 PESを`MAX_PES_BUFFER_BYTES`および`pesRuntimeBudgetBytes`内で保持する。Tuner VTSは別途起動前環境へ結び付け、入力元、PID、経路、queue容量、memory予算が定義されるまで`DESIGN_HOLD_VTS_ENVIRONMENT_UNDECLARED`とする。
 - AV配送の資源管理は「AV割り当て」を正とする。AUDIO/VIDEO Filterは通常Filter FMQを所有せず、`openFilter(type, bufferSize, cb)`の`bufferSize`をFMQ byte台帳へ予約しない。
 - ARIB STD-B10 5.13-E1 Part 2 5.2.4〜5.2.17・Part 3 5.1.1〜5.1.3を表ごとのsection上限1021/4093の根拠とし、STD-B32 3.11-E1 Fascicle 3 Chapter 3 3.1をPES構文、Fascicle 1 Chapter 5 5.1.1・Attachment 2 Chapter 5 5.1・Attachment 5 Chapter 5 5.1.1を製品対象video PESのPTS明示、Fascicle 2 Chapter 5.2.2をMPEG-2 AAC LC ADTSのsampling frequencyと1 raw-data-block/frameというexact frame duration、Fascicle 2 Attachment Chapter 2 2.1をaudioでは特定境界の先頭frameにPTSを要求するだけで全PESへの明示保証ではないことの証拠本文とする。Fascicle 3がoptional PES headerを委ねるITU-T H.222.0 2.4.3.7は、audio PTSが当該PES内で開始する最初のaudio access unitへ対応することの根拠とする。B32を4093の独立した上限根拠として使用しない。B25は公式英訳6.7-E1全文を精読基準とする。Part 1 §4.9のproduct-level適合判断は `開発規則.md` を参照し、本書はSTD-B25デコード能力の実鍵組数、実PID数、pool共有単位、枯渇時のHAL結果だけを製品profileの事実として定義する。AOSPに公開欄は追加せず、session間で共有する同じ内部台帳で受付と解放を強制する。
 - 対象ドライバーと上流Linuxの証跡は、AOSP契約とは独立した根拠として扱う。
@@ -1650,7 +1650,7 @@ ARIB依存の規範主張は、**現行日本語版の版番号**と、**今回�
 
 ### `CapabilitySnapshot` の依存閉包合成
 
-`ProductProfile`は全能力を一個の候補vectorとして一括採否せず、次の`CapabilityClosure`ごとに優先順を持つ有限候補を宣言する。候補値は任意の非負整数とし、実資源を2の冪へ丸めない。
+製品は次の依存関係を持つ。各能力の公開数は、検出結果、製品上限、共有枠の残量から固定優先順で決定する。
 
 | 閉包 | 原子的に確定する内容 | 依存先 | 失敗時の縮退範囲 |
 |---|---|---|---|
@@ -1662,7 +1662,7 @@ ARIB依存の規範主張は、**現行日本語版の版番号**と、**今回�
 | DVR playback / record | 用途別object数、FMQ、処理中buffer、worker、callback | demux base、共有worker基盤 | 当該DVR用途だけを非公開 |
 | shared runtime | worker、callback、reaper、cleanup authority、診断台帳の共有上限 | なし | 依存する閉包だけを候補から除外 |
 
-各閉包は、必要な共有runtime claimを含む全依存資源を同一transactionで仮予約し、全て成功した候補だけを選ぶ。ある閉包の失敗を理由に、依存関係のない閉包を落としてはならない。共有枠が複数閉包で競合する場合は`ProductProfile`の固定優先順で候補を評価し、先に確定したclaimを後続候補が越えないようにする。候補間の数値を無制約に組み合わせるのではなく、各閉包自身の内部不変条件と明示した依存辺を保ったまま合成する。
+製品では選択する各objectに後片付け枠を2つ配分する。Frontend（ID昇順）、Demux、TS、SECTION、PCR、PES、音声、映像、Playback、Recordの順に、この予算に収まる個数を選ぶ。FilterとDVRにはDemuxが必要で、PES、Playback、Recordの各個数はDemux数以下とする。現行製品ではworker、callback、reaperの共有上限はこの配分を満たし、SECTION追跡数は公開SECTION数で決まる。FMQ、PES、Playbackのbyte予算は選択個数から算出する。
 
 全閉包の選択後、次を一括検証して変更不能な`CapabilitySnapshot`を確定する。
 
@@ -1672,13 +1672,13 @@ ARIB依存の規範主張は、**現行日本語版の版番号**と、**今回�
 - FMQ、PES、AV、playback処理中buffer、callback、worker、reaper、cleanupの各台帳上限が、選択済み閉包の合計claim以上である。
 - capability query、open、configure、start、配送の受付判定が、同じsnapshotと台帳残量だけを入力にする。
 
-合成後の横断検証に失敗した場合はsnapshotを公開せず、全仮予約を逆順に返却する。サービス寿命中にsnapshotの個数または能力集合を部分更新しない。open/配送時の実領域はsnapshotの閉包別台帳残量から割り当てる。
+合成後の横断検証に失敗した場合は未公開の計算結果を破棄し、失敗理由を返す。サービス寿命中にsnapshotの個数または能力集合を部分更新しない。open/配送時の実領域はsnapshotの閉包別台帳残量から割り当てる。
 
 ### サービスオブジェクトの上限
 
-サービスオブジェクトの公開個数、FMQ・PESの各byte上限とSECTION one-shot追跡上限、worker・callback・reaper・cleanup枠は、選択済み`CapabilityClosure`のclaimから導出する。ある閉包候補を予約できない場合は、その閉包と推移的に依存する能力だけを候補から除外し、依存しないfrontend、filter main type、DVR用途を0へ落とさない。`ProductProfile`の優先順は共有資源を競合する閉包候補の選択順にだけ使用し、全能力を含む単一vectorの採否またはquery-only一括縮退へ使用しない。
+サービスオブジェクトの公開個数と各受付上限は「`CapabilitySnapshot` の依存閉包合成」に従う。ある閉包に共有枠を配分できない場合は、その閉包と推移的に依存する能力だけを候補から除外し、依存しないfrontend、filter main type、DVR用途を0へ落とさない。`ProductProfile`の優先順は共有資源を競合する閉包候補の選択順にだけ使用し、全能力を含む単一vectorの採否またはquery-only一括縮退へ使用しない。
 
-全閉包の合成後にquery/open、`numDemux`、`filterCaps`、用途別個数、全byte台帳の横断不変条件を検証する。整合したsnapshotを構成できない場合は全仮予約を戻してserviceを登録しないが、AV、PES、SECTION、DVR等の局所閉包不足だけを理由に、整合して残せる無関係な能力を全0にしてserviceを登録する状態は設けない。変更不能なsnapshotを個数、依存枠、byte予算、受付可否の正本とし、`CleanupPending`または`Quarantined`は解放完了まで使用中と数える。
+全閉包の合成後にquery/open、`numDemux`、`filterCaps`、用途別個数、全byte台帳の横断不変条件を検証する。整合したsnapshotを構成できない場合は失敗理由を返してserviceを登録しないが、AV、PES、SECTION、DVR等の局所閉包不足だけを理由に、整合して残せる無関係な能力を全0にしてserviceを登録する状態は設けない。変更不能なsnapshotを個数、依存枠、byte予算、受付可否の正本とし、`CleanupPending`または`Quarantined`は解放完了まで使用中と数える。
 
 | 資源 | 範囲 | `ProductProfile`上限 | 公開数 | 最小解放数 | 所有者別上限 | 保証しない事項 |
 |---|---|---:|---|---:|---|---|

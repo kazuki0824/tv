@@ -12,7 +12,6 @@ from .model import ProfileError, RECORD_FILTER_FMQ_PROBE_VARIANT
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HOST_CI = _REPO_ROOT / "tuner_hal2/host_ci"
-_CAPABILITY_SELECTION_SOURCE = _REPO_ROOT / "tuner_hal2/service_runtime/src/capability_selection.rs"
 DEFAULT_CAPABILITY_SOURCE = _REPO_ROOT / "tuner_hal2/service_runtime/src/capability_snapshot.rs"
 DEFAULT_FILTER_CONFIG_SOURCE = _REPO_ROOT / "tuner_hal2/demux/src/config.rs"
 DEFAULT_PES_SOURCE = _REPO_ROOT / "tuner_hal2/demux/src/parser/ts_core.rs"
@@ -172,9 +171,6 @@ def _program(
 
 use maleicacid_tuner_hal2_common::HalError;
 pub use profile_demux::*;
-
-#[path = {json.dumps(str(_CAPABILITY_SELECTION_SOURCE), ensure_ascii=False)}]
-mod capability_selection;
 
 pub const TS_PACKET_SIZE: usize = {ts_packet_size};
 
