@@ -39,7 +39,16 @@ internal class ResourceCleanup {
         }
 
     fun retry() {
-        val previous = synchronized(pending) { pending.toList() }
+        retryMatching { true }
+    }
+
+    fun retryOwnedBy(owner: Any): Boolean {
+        retryMatching { it.owner === owner }
+        return synchronized(pending) { pending.none { it.owner === owner } }
+    }
+
+    private fun retryMatching(matches: (Pending) -> Boolean) {
+        val previous = synchronized(pending) { pending.filter(matches) }
         previous.forEach {
             if (synchronized(pending) { pending.remove(it) }) releaseOwned(it.name, it.owner, it.release)
         }

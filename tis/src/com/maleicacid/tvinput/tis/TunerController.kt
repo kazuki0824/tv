@@ -2159,15 +2159,16 @@ class TunerController(
                 removesOpenInput
             }
         if (!needsRetirement) return
-        playbackPipeline.retireCaptionInputs(
-            {
-                captionStreamsByPid.values.filter { stream ->
-                    !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
-                }
-            },
-            ::forgetCaptionInput,
-        )
-        lastCheckedCaptionPmt = current
+        val retired =
+            playbackPipeline.retireCaptionInputs(
+                {
+                    captionStreamsByPid.values.filter { stream ->
+                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
+                    }
+                },
+                ::forgetCaptionInput,
+            )
+        if (retired) lastCheckedCaptionPmt = current
     }
 
     private fun isCaptionInputCurrent(stream: AribElementaryStream): Boolean =

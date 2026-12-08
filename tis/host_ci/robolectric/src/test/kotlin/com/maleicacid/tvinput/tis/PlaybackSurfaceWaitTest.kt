@@ -657,7 +657,32 @@ class PlaybackSurfaceWaitTest {
             verifyReturningCaptionStaysRetiredAfterTimeout(controller, pipeline, selection, pmtPid)
             verifyOpeningCaptionDoesNotResumeAfterReturning(controller, pipeline, selection, pmtPid, nativeTuner)
             verifyClosedEmptyCaptionDoesNotDelaySi(controller, pipeline, selection, pmtPid)
+            verifyPmtReplayRetriesFailedCaptionClose(controller, pipeline, pmtPid)
         }
+    }
+
+    private fun verifyPmtReplayRetriesFailedCaptionClose(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        pmtPid: TsPid,
+    ) {
+        val filter = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+        val native = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter)
+        native.offer(byteArrayOf(0, 0, 1, 0))
+        native.closeResult = Tuner.RESULT_UNKNOWN_ERROR
+        val withoutCaption = sectionBytes("02b0120001e10000e102f00003e102f0009da8c406")
+        var notifications = 0
+        controller.setOnSectionIngestedCallback { pid, _ -> if (pid == pmtPid) notifications++ }
+        controller.onSection(pmtPid, withoutCaption)
+        check(notifications == 1 && native.closes == 1 && native.unreadBytes == 4)
+        check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+        postCaptionPesEvent(filter, 4)
+
+        native.closeResult = Tuner.RESULT_SUCCESS
+        controller.onSection(pmtPid, withoutCaption)
+        check(native.closes == 2 && native.unreadBytes == 0 && native.readSizes.isEmpty())
+        controller.onSection(pmtPid, withoutCaption)
+        check(native.closes == 2)
     }
 
     private fun verifyClosedEmptyCaptionDoesNotDelaySi(

@@ -1136,24 +1136,29 @@ class PlaybackPipeline(
     fun retireCaptionInputs(
         removed: () -> List<AribElementaryStream>,
         forgetManagement: (TsPid) -> Unit,
-    ) {
+    ): Boolean =
         runOnPlaybackExecutorBlocking {
+            var complete = true
             for (stream in removed()) {
                 val pid = stream.elementaryPid
                 val superimposed = TunerSelectionPolicy.isSuperimposeStream(stream)
                 val selection = activeSelection
-                if (superimposed && selection?.superimpose?.elementaryPid == pid) {
-                    val filter = superimposeFilter
-                    superimposeFilter = null
-                    activeSelection = selection.copy(superimpose = null)
-                    closeFilter(filter)
-                }
-                if (!superimposed && selection?.subtitle?.elementaryPid == pid) {
-                    val filter = subtitleFilter
-                    subtitleFilter = null
-                    activeSelection = selection.copy(subtitle = null)
-                    closeFilter(filter)
-                }
+                val filter =
+                    when {
+                        superimposed && selection?.superimpose?.elementaryPid == pid -> {
+                            activeSelection = selection.copy(superimpose = null)
+                            superimposeFilter.also { superimposeFilter = null }
+                        }
+
+                        !superimposed && selection?.subtitle?.elementaryPid == pid -> {
+                            activeSelection = selection.copy(subtitle = null)
+                            subtitleFilter.also { subtitleFilter = null }
+                        }
+
+                        else -> {
+                            null
+                        }
+                    }
                 val sourceId =
                     if (superimposed) {
                         TunerSelectionPolicy.trackIdForSuperimpose(stream)
@@ -1161,10 +1166,16 @@ class PlaybackPipeline(
                         TunerSelectionPolicy.subtitleSourceId(stream)
                     }
                 cancelCaptionManagementExpiry(sourceId)
-                forgetManagement(pid)
+                val closed =
+                    if (filter == null) resourceCleanup.retryOwnedBy(stream) else closeFilter(filter, owner = stream)
+                if (closed) {
+                    forgetManagement(pid)
+                } else {
+                    complete = false
+                }
             }
+            complete
         }
-    }
 
     fun refreshCaptionInputs(
         generation: Long,
@@ -3908,15 +3919,16 @@ class PlaybackPipeline(
 
     private fun closeFilter(
         filter: Filter?,
+        owner: Any? = null,
         onClosed: () -> Unit = {},
-    ) {
+    ): Boolean {
         if (filter ==
             null
         ) {
-            return
+            return true
         }
         runCatching { filter.stop() }.onFailure { Log.w(LogTags.TIS, "AV filter stop に失敗しました", it) }
-        resourceCleanup.release("AV/PES Filter") {
+        return resourceCleanup.releaseOwned("AV/PES Filter", owner) {
             filter.close()
             onClosed()
         }
