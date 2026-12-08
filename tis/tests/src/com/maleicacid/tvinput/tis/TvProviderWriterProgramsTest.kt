@@ -240,8 +240,11 @@ class TvProviderWriterProgramsTest {
             val blob = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
             check(blob.utf8Contains("出演者の詳細") && blob.utf8Contains("English"))
         }
-        check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
+        val beforeReplay = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        val detailReplay = writer.upsertProgramsForWindows(listOf(detail), emptyList())
+        check(detailReplay.failures.isEmpty() && detailReplay.updated == 0)
         check(description() == "出演者の詳細\n映像: HD")
+        check(currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).contentEquals(beforeReplay))
         verifyLongDescriptionSurvivesBlobLimit()
         verifyScheduleDetailsSurvivePresentFollowingReplay()
         verifyScheduleRolloverKeepsCurrentDetails()
