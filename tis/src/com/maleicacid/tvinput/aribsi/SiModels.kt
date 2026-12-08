@@ -666,4 +666,7 @@ data class EitInstanceState(
     val complete: Boolean,
     val inconsistent: Boolean,
     val pid: TsPid = TsPid.EIT,
-)
+) {
+    internal val completeAndSafe: Boolean
+        get() = currentNextIndicator && complete && !inconsistent && safeSections.containsAll(receivedSections)
+}
