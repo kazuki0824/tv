@@ -2237,7 +2237,9 @@ class PlaybackFilterAdmissionTest {
             ShadowMediaCodecList.reset()
             fixture.decoder()
             fixture.attachCodec()
-            val codec = fixture.prepareConsumedAudioOutput(outputCount = 2)
+            // EACCESが失効させるのは該当indexだけ。Codec回収では別のindexも退役する。
+            val outputCount = if (errorCode == MediaCodec.CodecException.ERROR_RECLAIMED) 2 else 1
+            val codec = fixture.prepareConsumedAudioOutput(outputCount)
             val native = Shadow.extract<NativeCodec>(codec)
             var outputAttempts = 0
             native.onDiscard = { outputAttempts++ }
@@ -2248,7 +2250,7 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
 
             val retained = ReflectionHelpers.getField<Map<Int, *>>(fixture.pipeline, "outstandingAudioOutputs")
-            assertEquals(2, retained.size)
+            assertEquals(outputCount, retained.size)
             assertEquals(1, native.decoderReleases)
             assertTrue(native.releasedIndexes.isEmpty())
             assertEquals(
@@ -2256,7 +2258,7 @@ class PlaybackFilterAdmissionTest {
                 fixture.unavailable.single().reason,
             )
             kotlin.test.assertFailsWith<IllegalStateException> { fixture.pipeline.stop() }
-            assertEquals(2, retained.size)
+            assertEquals(outputCount, retained.size)
             assertEquals(2, native.decoderReleases)
             fixture.pipeline.stop()
             assertTrue(retained.isEmpty())
