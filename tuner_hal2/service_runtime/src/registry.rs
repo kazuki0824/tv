@@ -1150,11 +1150,6 @@ impl RuntimeRegistry {
         self.lnb_registry.runtimes.get(&id)
     }
 
-    #[cfg(test)]
-    fn lnb_runtime_mut(&mut self, id: LnbRuntimeId) -> Option<&mut LnbRuntime> {
-        self.lnb_registry.runtimes.get_mut(&id)
-    }
-
     pub(crate) fn prepare_lnb_state_apply(
         &mut self,
         id: LnbRuntimeId,
@@ -1532,14 +1527,6 @@ impl RuntimeRegistry {
             .assignment_leases
             .insert(frontend_id, LnbAssignmentLease { lnb_id, token });
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn unbind_lnb_from_frontend(&mut self, frontend_id: FrontendRuntimeId) -> Option<LnbRuntimeId> {
-        if let Some(lease) = self.lnb_registry.assignment_leases.remove(&frontend_id) {
-            let _ = self.lnb_registry.release_rail_reference(lease.lnb_id);
-        }
-        self.frontend_lnb_bindings.remove(&frontend_id)
     }
 
     pub fn register_lnb(&mut self, entry: LnbRegistryEntry) -> Result<(), RegistryCommitError> {

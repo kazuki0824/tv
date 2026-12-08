@@ -134,7 +134,7 @@ impl LnbControlTxn<'_> {
         self.runtime
             .registry()
             .lnb_runtime(lnb_key)
-            .map(|runtime| runtime.registry_state())
+            .map(|runtime| runtime.committed_state())
             .ok_or_else(missing_lnb_error)
     }
 
