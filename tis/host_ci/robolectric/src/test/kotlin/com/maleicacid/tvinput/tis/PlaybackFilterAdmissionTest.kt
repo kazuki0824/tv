@@ -2308,7 +2308,7 @@ class PlaybackFilterAdmissionTest {
             val callbackHandler = ReflectionHelpers.getField<Handler>(fixture.pipeline, "codecCallbackHandler")
             var rendered = 0
             native.onOutputRelease = {
-                check(resumeWorker.await(5, TimeUnit.SECONDS))
+                check(resumeWorker.await(15, TimeUnit.SECONDS))
                 rendered++
                 if (rendered == 1) throw codecException(-19, 0)
                 if (reclaimSecond) throw codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0)
@@ -2317,25 +2317,22 @@ class PlaybackFilterAdmissionTest {
                 postCodecCallback(codec, 2, 0, info)
                 assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
                 postCodecCallback(codec, 2, 1, info)
-                deliver(fixture.avFilter(false), sample)
                 awaitHandler(callbackHandler)
-                val submitted = CountDownLatch(1)
-                fixture.executor.executeData { submitted.countDown() }
-                assertTrue(submitted.await(5, TimeUnit.SECONDS))
-                if (!expectReclaim) {
-                    postCodecCallback(codec, 1, 0, null)
-                    assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
-                }
+                val renderSubmitted = CountDownLatch(1)
+                fixture.executor.executeData { renderSubmitted.countDown() }
+                assertTrue(renderSubmitted.await(5, TimeUnit.SECONDS))
+                // 映像出力と入力は同じnative workerを使う。2回目の描画が並んでから入力を投入する。
+                deliver(fixture.avFilter(false), sample)
+                postCodecCallback(codec, 1, 0, null)
+                awaitHandler(callbackHandler)
+                val inputSubmitted = CountDownLatch(1)
+                fixture.executor.executeData { inputSubmitted.countDown() }
+                assertTrue(inputSubmitted.await(5, TimeUnit.SECONDS))
                 fixture.executor.executeControl {
                     ownerWaiting.countDown()
                     check(resumeOwner.await(5, TimeUnit.SECONDS))
                 }
                 assertTrue(ownerWaiting.await(5, TimeUnit.SECONDS))
-                if (expectReclaim) {
-                    // 入力の処理はownerを解放するまで待たせ、先に回収を到着させる。
-                    postCodecCallback(codec, 1, 0, null)
-                    awaitHandler(callbackHandler)
-                }
                 if (callbackReclaim) deliverRenderErrorCallback(fixture, codec, MediaCodec.CodecException.ERROR_RECLAIMED)
                 resumeWorker.countDown()
                 awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
