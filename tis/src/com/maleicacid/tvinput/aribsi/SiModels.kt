@@ -325,6 +325,8 @@ data class AribScheduleDetailObservation(
     val complete: Boolean,
     val presentLanguages: Set<String> = languages,
     val incompleteLanguages: Set<String> = emptySet(),
+    val receptionEpoch: Long = 0L,
+    val receptionSequence: Long = 0L,
 )
 
 data class AribEventDescriptors(
@@ -669,6 +671,8 @@ data class EitInstanceState(
     val complete: Boolean,
     val inconsistent: Boolean,
     val pid: TsPid = TsPid.EIT,
+    val receptionEpoch: Long = 0L,
+    val receptionSequence: Long = 0L,
 ) {
     internal fun isCompleteAndSafe(): Boolean =
         currentNextIndicator && complete && !inconsistent && safeSections.containsAll(receivedSections)

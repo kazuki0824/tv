@@ -311,6 +311,55 @@ class TvProviderWriterProgramsTest {
         )
     }
 
+    @Test
+    fun delayedScheduleSnapshotsDoNotRestoreObsoleteDetails() {
+        val store = FakeStore()
+        val live = TvProviderWriter("input.test", store, testOnly = true)
+        val periodic = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(live)
+        val basic = scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+        val old = scheduleEvent(0x59, 0, basic.startTimeMillis, "制作人甲")
+        val updated = scheduleEvent(0x58, 0xc0, basic.startTimeMillis, "制作人乙")
+        val mapper = EventModelMapper()
+
+        fun snapshot(detail: AribEvent): ProgramRecord {
+            val event = EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), emptyList()).single()
+            return mapper
+                .toProgramRecords(listOf(event), SiDiscoveryProfile.BS)
+                .single()
+                .copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+        }
+
+        fun checkDetail(expected: String?) {
+            val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+            val row = store.programs.values.single { it.getAsInteger(eventColumn) == basic.eventId }
+            val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            for (text in listOf("制作人甲", "制作人乙")) {
+                check(description.contains(text) == (text == expected))
+                check(blob.utf8Contains(text) == (text == expected))
+            }
+        }
+
+        val oldSnapshot = snapshot(old)
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        checkDetail("制作人甲")
+        check(live.upsertPrograms(listOf(snapshot(updated))).failures.isEmpty())
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        val oldEmpty = snapshot(old.copy(descriptors = AribEventDescriptors()))
+        check(periodic.upsertPrograms(listOf(oldEmpty)).failures.isEmpty())
+        checkDetail("制作人乙")
+
+        val withdrawn =
+            updated.copy(
+                source = updated.source.copy(version = 1),
+                descriptors = AribEventDescriptors(),
+            )
+        check(live.upsertPrograms(listOf(snapshot(withdrawn))).failures.isEmpty())
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        checkDetail(null)
+    }
+
     private fun verifyIncompleteScheduleUsesPresentFollowingDetails() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)

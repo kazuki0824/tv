@@ -352,6 +352,8 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
         if body_end > bytes.len() {
             if tag == 0x4e {
                 record_incomplete_extended(&bytes[body_start..], &mut out);
+            } else {
+                out.unknown_extended_language = true;
             }
             out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
@@ -2046,6 +2048,43 @@ mod mirakc_scope_extended_event_tests {
     }
 
     #[test]
+    fn either_damaged_item_marks_the_whole_language_incomplete() {
+        let item = |number: u8, heading: u8, text: &[u8]| {
+            let name = [0x1b, b'(', b'B', heading];
+            let mut body = vec![
+                (number << 4) | 1,
+                b'j',
+                b'p',
+                b'n',
+                (2 + name.len() + text.len()) as u8,
+                name.len() as u8,
+            ];
+            body.extend_from_slice(&name);
+            body.push(text.len() as u8);
+            body.extend_from_slice(text);
+            body.push(0);
+            descriptor(0x4e, &body)
+        };
+        let first = [0x1b, b'(', b'B', b'B'];
+        let second = [0x1b, b'(', b'B', b'D'];
+        let damaged = [0x1b, b'('];
+        for (first, second, count) in [
+            (&first[..], &second[..], 2),
+            (&damaged[..], &second[..], 1),
+            (&first[..], &damaged[..], 1),
+        ] {
+            let mut bytes = item(0, b'C', first);
+            bytes.extend(item(1, b'A', second));
+            let parsed = parse_event_descriptors(&bytes);
+            assert_eq!(
+                parsed.incomplete_extended_languages.contains("jpn"),
+                count == 1
+            );
+            assert_eq!(parsed.extended_items.len(), count);
+        }
+    }
+
+    #[test]
     fn extended_event_diagnostic_prefix_includes_header_even_when_body_matches_it() {
         let mut bytes = Vec::new();
         for number in 0..=14 {
@@ -2074,6 +2113,21 @@ mod mirakc_scope_extended_event_tests {
     }
 
     #[test]
+    fn complete_unknown_descriptors_do_not_invalidate_extended_languages() {
+        for tag in [0xfe, 0xff] {
+            for body in [&[][..], &[0x11, 0x22][..]] {
+                let parsed = parse_event_descriptors(&descriptor(tag, body));
+                assert!(!parsed.unknown_extended_language);
+                assert!(parsed.incomplete_extended_languages.is_empty());
+                assert_eq!(
+                    parsed.diagnostics[0].parse_status,
+                    DescriptorParseStatus::UnsupportedValue
+                );
+            }
+        }
+    }
+
+    #[test]
     fn truncated_descriptor_prefix_preserves_received_reserved_header() {
         for input in [
             &[0xff, 4, 0x12, 0x34][..],
@@ -2082,7 +2136,7 @@ mod mirakc_scope_extended_event_tests {
             &[0xfe, 4, 0x12, 0x34],
         ] {
             let parsed = parse_event_descriptors(input);
-            assert_eq!(parsed.unknown_extended_language, input.len() == 1);
+            assert!(parsed.unknown_extended_language);
 
             let diagnostic = &parsed.diagnostics[0];
             assert_eq!(

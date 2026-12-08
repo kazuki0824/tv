@@ -111,6 +111,7 @@ jobs:
             --tests com.maleicacid.tvinput.tis.TvProviderWriterDescriptorSchemaTest \
             --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.multipleProgramsUseOneProviderIndexQueryPerService \
             --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.concurrentLiveAndDailyPublicationKeepsOnePresentRow \
+            --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.delayedScheduleSnapshotsDoNotRestoreObsoleteDetails \
             --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.obsoletePfBlocksOtherUntilAuthoritativeReplacement \
             --tests com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest \
             --tests com.maleicacid.tvinput.tis.TerrestrialEitFilterBudgetTest \

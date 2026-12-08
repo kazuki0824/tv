@@ -244,6 +244,16 @@ object ProviderDataBridge {
                     .put("complete", observation.complete)
                     .put("presentLanguages", JSONArray(observation.presentLanguages))
                     .put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
+                    .apply {
+                        if (observation.receptionEpoch > 0L && observation.receptionSequence > 0L) {
+                            put(
+                                "revision",
+                                JSONObject()
+                                    .put("epoch", observation.receptionEpoch)
+                                    .put("sequence", observation.receptionSequence),
+                            )
+                        }
+                    }
             },
         )
 

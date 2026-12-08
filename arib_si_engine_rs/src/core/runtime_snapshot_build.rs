@@ -366,6 +366,8 @@ pub fn eit_instance(value: &EitInstanceState) -> EitInstanceDto {
         safe_sections: value.safe_sections.iter().copied().map(i32::from).collect(),
         complete: value.complete,
         inconsistent: value.inconsistent,
+        reception_epoch: value.reception_epoch,
+        reception_sequence: value.reception_sequence,
     }
 }
 

@@ -14,5 +14,7 @@ data class EitInstanceDto(
     val missingSections: List<Int>,
     val safeSections: List<Int>,
     val complete: Boolean,
-    val inconsistent: Boolean
+    val inconsistent: Boolean,
+    val receptionEpoch: Long,
+    val receptionSequence: Long
 )

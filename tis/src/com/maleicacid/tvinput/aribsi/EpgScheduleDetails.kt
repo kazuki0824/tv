@@ -16,6 +16,10 @@ internal object EpgScheduleDetails {
             instances
                 .filter { EpgSectionPolicy.isExtendedSchedule(it.tableId) && it.isCompleteAndSafe() }
                 .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
+        val scheduleInstances =
+            instances
+                .filter { it.currentNextIndicator && EpgSectionPolicy.isExtendedSchedule(it.tableId) }
+                .associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
         val detailTableDays =
             selected
                 .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
@@ -51,11 +55,16 @@ internal object EpgScheduleDetails {
                             }.thenBy { matchesBasicSchedule(it, preferredBasics) },
                     ).asReversed()
             val merged = mergeExtendedLanguages(basic, candidates)
-            if (absent.isEmpty()) {
-                merged
-            } else {
-                merged.copy(observedScheduleDetails = absent + merged.observedScheduleDetails)
-            }
+            val observations =
+                (absent + merged.observedScheduleDetails).mapValues { (source, details) ->
+                    val state = scheduleInstances[Triple(basic.serviceKey, source.tableId, source.pid)]
+                    if (state?.version == source.version) {
+                        details.copy(receptionEpoch = state.receptionEpoch, receptionSequence = state.receptionSequence)
+                    } else {
+                        details
+                    }
+                }
+            merged.copy(observedScheduleDetails = observations)
         }
     }
 

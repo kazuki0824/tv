@@ -4,7 +4,22 @@ use crate::sections::{
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static SCHEDULE_REVISION: AtomicI64 = AtomicI64::new(0);
+static SCHEDULE_EPOCH: OnceLock<i64> = OnceLock::new();
+
+fn reception_epoch() -> i64 {
+    *SCHEDULE_EPOCH.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|time| i64::try_from(time.as_nanos()).ok())
+            .unwrap_or(0)
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct TableKey(u8, u16, u16, u16, bool);
@@ -15,6 +30,7 @@ struct Instance {
     sections: BTreeMap<u8, Vec<EitEvent>>,
     safe: BTreeSet<u8>,
     segment_ends: BTreeMap<u8, u8>,
+    reception_sequence: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -33,6 +49,8 @@ pub struct EitInstanceState {
     pub safe_sections: Vec<u8>,
     pub complete: bool,
     pub inconsistent: bool,
+    pub reception_epoch: i64,
+    pub reception_sequence: i64,
 }
 
 /// 放送表の現版と次版を分けて保持する。公開可否や削除区間は所有しない。
@@ -178,6 +196,9 @@ impl EitInstances {
                 .tracker
                 .needs_reacquisition_at(version, number, section, now)
         {
+            if matches!(header.table_id, 0x58..=0x5f | 0x68..=0x6f) {
+                instance.reception_sequence = SCHEDULE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+            }
             instance.sections.clear();
             instance.safe.clear();
             instance.segment_ends.clear();
@@ -251,6 +272,8 @@ impl EitInstances {
                     last_section_number: value.tracker.last_section_number.unwrap_or(0),
                     complete: !value.tracker.inconsistent && missing.is_empty(),
                     inconsistent: value.tracker.inconsistent,
+                    reception_epoch: reception_epoch(),
+                    reception_sequence: value.reception_sequence,
                     received_sections: received.into_iter().collect(),
                     missing_sections: missing,
                     safe_sections: value.safe.iter().copied().collect(),
