@@ -2290,7 +2290,8 @@ mod provider_data_tests {
         update["source"]["tableId"] = serde_json::json!(0x58);
         update["source"]["version"] = serde_json::json!(2);
         update["updateOnlyExtended"] = serde_json::json!(true);
-        let smaller = build_program_provider_data(&update.to_string(), Some(replay.json.as_bytes()));
+        let smaller =
+            build_program_provider_data(&update.to_string(), Some(replay.json.as_bytes()));
         assert!(smaller.success, "{smaller:?}");
         let stored: serde_json::Value = serde_json::from_str(&smaller.json).unwrap();
         assert_eq!(stored["extendedItems"], pf["extendedItems"]);
