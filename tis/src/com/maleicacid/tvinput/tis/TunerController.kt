@@ -362,6 +362,7 @@ class TunerController(
             tvInputSessionId,
             sessionContext,
             onCaptionInputOpening = ::beginCaptionInput,
+            onCaptionInputClosed = ::forgetEmptyCaptionInput,
             isCaptionInputCurrent = ::isCaptionInputCurrent,
         )
 
@@ -2207,9 +2208,15 @@ class TunerController(
             forgetCaptionInput(pid)
             captionStreamsByPid[pid] = stream
         }
-        if (!isCaptionInputCurrent(stream)) {
-            forgetCaptionInput(pid)
-            error("字幕PES Filterの開始中に確定PMTから外れました pid=$pid")
+    }
+
+    // 同じ番組の再開に使う管理・parserがなければ、Filterの解放で登録も終える。
+    private fun forgetEmptyCaptionInput(stream: AribElementaryStream) {
+        synchronized(captionOpeningLock) {
+            val pid = stream.elementaryPid
+            if (!captionFactParsers.containsKey(pid) && !captionLanguagesByPid.containsKey(pid)) {
+                captionStreamsByPid.remove(pid, stream)
+            }
         }
     }
 

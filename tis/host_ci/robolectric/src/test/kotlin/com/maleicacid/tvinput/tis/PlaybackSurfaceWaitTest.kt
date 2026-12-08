@@ -656,7 +656,39 @@ class PlaybackSurfaceWaitTest {
             verifyUnchangedPmtRetriesCaptionRetirement(controller, pipeline, pmtPid)
             verifyReturningCaptionStaysRetiredAfterTimeout(controller, pipeline, selection, pmtPid)
             verifyOpeningCaptionDoesNotResumeAfterReturning(controller, pipeline, selection, pmtPid, nativeTuner)
+            verifyClosedEmptyCaptionDoesNotDelaySi(controller, pipeline, selection, pmtPid)
         }
+    }
+
+    private fun verifyClosedEmptyCaptionDoesNotDelaySi(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+    ) {
+        val previous = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+        controller.onSection(
+            pmtPid,
+            sectionBytes(
+                "02b02c0001dd0000e101f00003e101f00006e114f008520131fd03000801" +
+                    "06e112f008520130fd030008013623e4f3",
+            ),
+        )
+        val preferred = checkNotNull(selection.subtitle).copy(elementaryPid = TsPid(0x112), componentTag = 0x30)
+        controller.refreshCaptionInputs(selection.copy(subtitle = preferred), pipeline.playbackGeneration)
+        check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(previous).closes == 1)
+        val active = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+        check(active !== previous)
+        var notified = false
+        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor").callControl(5_000L) {
+            controller.onSection(
+                pmtPid,
+                sectionBytes("02b01f0001df0000e102f00003e102f00006e112f008520130fd0300080128d3bb64"),
+            )
+        }
+        check(notified)
+        check(ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter") === active)
     }
 
     private fun verifyUnchangedPmtRetriesCaptionRetirement(

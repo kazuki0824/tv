@@ -46,6 +46,7 @@ class PlaybackPipeline(
     private val sessionId: String?,
     private val sessionContext: Context? = null,
     private val onCaptionInputOpening: (AribElementaryStream) -> CaptionInputOpening = { CaptionInputOpening() },
+    private val onCaptionInputClosed: (AribElementaryStream) -> Unit = {},
     private val isCaptionInputCurrent: (AribElementaryStream) -> Boolean = { true },
 ) : AutoCloseable {
     class CaptionInputOpening internal constructor(
@@ -1198,10 +1199,11 @@ class PlaybackPipeline(
             }
         // bytesと通知を同じFilter寿命で退役させ、旧FMQを新通知で読まない。
         val source = if (superimpose) superimposeFilter else subtitleFilter
+        val previous = activeSelection?.let { if (superimpose) it.superimpose else it.subtitle }
         if (superimpose) superimposeFilter = null else subtitleFilter = null
         runCatching {
             resourceCleanup.retry()
-            closeFilter(source)
+            closeFilter(source) { previous?.let(onCaptionInputClosed) }
             cancelCaptionManagementExpiry(trackId)
             onSubtitleContinuityLost(playbackGeneration, trackId)
             resourceCleanup.requireComplete()
@@ -3813,8 +3815,9 @@ class PlaybackPipeline(
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=FILTERS")
         closeFilter(previousVideoFilter)
         closeFilter(previousAudioFilter)
-        closeFilter(previousSubtitleFilter)
-        closeFilter(previousSuperimposeFilter)
+        val selection = activeSelection
+        closeFilter(previousSubtitleFilter) { selection?.subtitle?.let(onCaptionInputClosed) }
+        closeFilter(previousSuperimposeFilter) { selection?.superimpose?.let(onCaptionInputClosed) }
         executor.discardDataCallbacks()
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=MEDIASYNC")
         val sync = mediaSync
@@ -3903,14 +3906,20 @@ class PlaybackPipeline(
         clearAudioBackpressureIfDrained()
     }
 
-    private fun closeFilter(filter: Filter?) {
+    private fun closeFilter(
+        filter: Filter?,
+        onClosed: () -> Unit = {},
+    ) {
         if (filter ==
             null
         ) {
             return
         }
         runCatching { filter.stop() }.onFailure { Log.w(LogTags.TIS, "AV filter stop に失敗しました", it) }
-        resourceCleanup.release("AV/PES Filter") { filter.close() }
+        resourceCleanup.release("AV/PES Filter") {
+            filter.close()
+            onClosed()
+        }
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
