@@ -204,7 +204,7 @@ mod tests {
         );
         let ticket = runtime
             .frontend_txn()
-            .prepare_backend_submit(kind, plan, None)
+            .prepare_backend_submit(kind, plan)
             .unwrap();
         runtime
             .frontend_txn()
@@ -888,9 +888,8 @@ mod tests {
                 generation,
                 (
                     maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
-                    request.clone(),
+                    request,
                 ),
-                vec![request],
             )
             .unwrap();
         runtime
@@ -1299,7 +1298,6 @@ mod tests {
                         maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                         isdbt_request(473_142_857),
                     ),
-                    vec![isdbt_request(473_142_857)],
                 )
                 .unwrap();
             start_frontend_worker_fixture(

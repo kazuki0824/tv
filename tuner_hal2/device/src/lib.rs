@@ -8,7 +8,6 @@ mod runtime;
 
 pub use runtime::{
     apply_frontend_backend_lnb_voltage, apply_frontend_backend_lnb_voltage_classified,
-    run_frontend_backend_tune_worker, run_frontend_backend_tune_worker_with_previous,
     BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep,
     FrontendBackendFailureDiagnostic, FrontendBackendLnbApplyOutcome, FrontendBackendLnbApplyPlan,
     FrontendBackendSession, FrontendBackendSessionKind, FrontendBackendSubmitFailure,
