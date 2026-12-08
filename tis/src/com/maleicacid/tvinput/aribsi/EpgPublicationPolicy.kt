@@ -75,7 +75,7 @@ internal class EpgPublicationPolicy {
         // 記述子の補完前に、元のeventを採否の判定に使う。
         val acceptedSources = accepted.toHashSet()
         return Publication(
-            mergeExtended(accepted, selected),
+            mergeExtended(accepted, selected, currentInstances),
             windows,
             authoritative,
             events.filterNot(acceptedSources::contains),
@@ -112,21 +112,55 @@ internal class EpgPublicationPolicy {
     private fun mergeExtended(
         basics: List<AribEvent>,
         selected: List<AribEvent>,
+        instances: List<EitInstanceState>,
     ): List<AribEvent> {
-        val details =
-            selected
-                .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                .asReversed()
-                .groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
+        val occurrences = selected.groupBy { Triple(it.serviceKey, it.eventId, it.startTimeMillis) }
+        val completeSchedules =
+            instances
+                .filter {
+                    it.currentNextIndicator && it.complete && !it.inconsistent &&
+                        EpgSectionPolicy.isExtendedSchedule(it.tableId)
+                }.associateBy { Triple(it.serviceKey, it.tableId, it.pid) }
         return basics.map { basic ->
-            val candidates = details[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)]
-            if (candidates == null || candidates.singleOrNull() === basic) {
-                basic
+            val sameOccurrence = occurrences[Triple(basic.serviceKey, basic.eventId, basic.startTimeMillis)].orEmpty()
+            val candidates =
+                sameOccurrence
+                    .filter { hasExtended(it) || EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+                    .sortedBy { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
+                    .asReversed()
+            val merged =
+                if (candidates.isEmpty() || candidates.singleOrNull() === basic) {
+                    basic
+                } else {
+                    mergeExtendedLanguages(basic, candidates)
+                }
+            val absent = absentScheduleDetails(basic.serviceKey, sameOccurrence, completeSchedules)
+            if (absent.isEmpty()) {
+                merged
             } else {
-                mergeExtendedLanguages(basic, candidates)
+                merged.copy(observedScheduleDetails = absent + merged.observedScheduleDetails)
             }
         }
+    }
+
+    // 対応する基本scheduleが同じ放送回の掲載範囲を示し、詳細表の全sectionが受理された場合だけ欠落を通知する。
+    @Suppress("MagicNumber")
+    private fun absentScheduleDetails(
+        serviceKey: ServiceKey,
+        sameOccurrence: List<AribEvent>,
+        completeSchedules: Map<Triple<ServiceKey, Int, TsPid>, EitInstanceState>,
+    ): Map<AribProgramSource, AribScheduleDetailObservation> {
+        val observed = sameOccurrence.mapTo(hashSetOf()) { it.source.pid to it.source.tableId }
+        return sameOccurrence
+            .map(AribEvent::source)
+            .filter { it.tableId in 0x50..0x57 || it.tableId in 0x60..0x67 }
+            .mapNotNull { (pid, tableId) ->
+                val detailTableId = tableId + 8
+                if (pid to detailTableId in observed) return@mapNotNull null
+                val detail = completeSchedules[Triple(serviceKey, detailTableId, pid)] ?: return@mapNotNull null
+                AribProgramSource(pid = detail.pid, tableId = detail.tableId, version = detail.version) to
+                    AribScheduleDetailObservation(emptySet(), complete = true)
+            }.toMap()
     }
 
     // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
