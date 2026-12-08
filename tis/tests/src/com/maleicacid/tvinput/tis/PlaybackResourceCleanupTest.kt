@@ -11,20 +11,20 @@ import java.util.concurrent.TimeUnit
 @Suppress("TooManyFunctions")
 class PlaybackResourceCleanupTest {
     @Test
-    fun successfulParentCodecReleaseRetiresFailedOutputBeforeRetry() {
+    fun parentCodecReleaseRetainsReferencesWithoutRetryingOutput() {
         for (failParentFirst in listOf(false, true)) {
             val cleanup = ResourceCleanup()
-            val codecOwner = Any()
             var codecClosed = false
             var outputAttempts = 0
             var rejectParent = failParentFirst
             var childReferencesRetained = true
-            PlaybackPipeline.releaseDecoderOutput(cleanup, codecOwner) {
-                check(!codecClosed)
-                outputAttempts++
-                throw UnsupportedOperationException("output解放失敗")
-            }
-            PlaybackPipeline.completeDecoderRelease(cleanup, codecOwner, release = {
+            val failure =
+                PlaybackPipeline.releaseDecoderOutput {
+                    outputAttempts++
+                    error("Codecが実行状態にありません")
+                }
+            check(failure.isFailure && !cleanup.hasPending)
+            PlaybackPipeline.completeDecoderRelease(cleanup, release = {
                 if (rejectParent) error("codec解放失敗")
                 codecClosed = true
             }) { childReferencesRetained = false }
@@ -33,11 +33,8 @@ class PlaybackResourceCleanupTest {
                 rejectParent = false
                 cleanup.retry()
             }
-            check(codecClosed && !childReferencesRetained && !cleanup.hasPending)
-            val attemptsAtParentRelease = outputAttempts
-            cleanup.retry()
             cleanup.requireComplete()
-            check(outputAttempts == attemptsAtParentRelease)
+            check(codecClosed && !childReferencesRetained && outputAttempts == 1)
         }
     }
 
@@ -47,81 +44,59 @@ class PlaybackResourceCleanupTest {
         val notifications = mutableListOf<PlaybackPipeline.PlaybackUnavailable>()
         val executor = LifecycleSerialExecutor("output失敗試験")
         val completed = CountDownLatch(1)
-        var reject = true
-        var owned = true
+        val failure = IllegalStateException("Codecが実行状態にありません")
         try {
             executor.executeData {
                 PlaybackPipeline.completeCurrentDecoderOutputAction(
                     onFailure = { error ->
-                        check(error is UnsupportedOperationException)
+                        check(error === failure)
                         PlaybackPipeline.completePlaybackFailureAction(7L, notifications::add) {
                             cleanup.requireComplete()
+                            notifications +=
+                                PlaybackPipeline.PlaybackUnavailable(
+                                    PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR,
+                                    error.message.orEmpty(),
+                                    7L,
+                                )
                         }
                     },
                 ) {
-                    val result =
-                        PlaybackPipeline.releaseDecoderOutput(cleanup) {
-                            if (reject) throw UnsupportedOperationException("output解放失敗")
-                            owned = false
-                        }
-                    result.getOrThrow()
+                    PlaybackPipeline.releaseDecoderOutput { throw failure }.getOrThrow()
                 }
                 completed.countDown()
             }
             check(completed.await(1, TimeUnit.SECONDS))
-            check(owned && cleanup.hasPending)
+            check(!cleanup.hasPending)
             check(notifications.single().generation == 7L)
-            check(notifications.single().reason == PlaybackPipeline.PlaybackUnavailableReason.PLAYBACK_RECOVERY_FAILED)
-            reject = false
-            cleanup.retry()
-            cleanup.requireComplete()
-            check(!owned)
+            check(notifications.single().reason == PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR)
         } finally {
             executor.shutdownNow()
         }
     }
 
     @Test
-    fun currentDecoderOutputReleaseFailuresRemainOwnedAndRejectCompletion() {
-        val cleanup = ResourceCleanup()
-        var owned = true
-        var reject = true
-        var calls = 0
-        val release = {
-            calls++
-            if (reject) throw UnsupportedOperationException("current output解放失敗")
-            owned = false
-        }
-        val failure =
-            runCatching {
-                PlaybackPipeline.releaseDecoderOutput(cleanup, release = release).getOrThrow()
-            }.exceptionOrNull()
-        check(failure is UnsupportedOperationException && owned && cleanup.hasPending && calls == 1)
-        reject = false
-        cleanup.retry()
-        cleanup.requireComplete()
-        check(!owned && calls == 2)
-        check(PlaybackPipeline.releaseDecoderOutput(cleanup) { calls++ }.isSuccess)
-        check(calls == 3 && !cleanup.hasPending)
+    fun reclaimedDecoderSkipsOutputRelease() {
+        val result =
+            PlaybackPipeline.releaseDecoderOutput(isReclaimed = { true }) {
+                error("回収済みCodecへ返却してはいけません")
+            }
+        check(result.isSuccess)
     }
 
     @Test
-    fun staleDecoderOutputReleaseRetainsCallbackOwnershipUntilStopRetry() {
+    fun ownedResourceReleaseStillRetriesAfterFailure() {
         val cleanup = ResourceCleanup()
-        var owned = true
-        var reject = true
+        val owner = Any()
         var calls = 0
-        PlaybackPipeline.releaseDecoderOutput(cleanup) {
-            calls++
-            if (reject) throw UnsupportedOperationException("stale output release失敗")
-            owned = false
-        }
-        check(owned && cleanup.hasPending && calls == 1)
+        val failure =
+            cleanup.releaseOwned("Filter", owner) {
+                if (++calls == 1) error("Filterの初回解放失敗")
+            }
+        check(failure.isFailure && cleanup.hasPending && calls == 1)
         check(runCatching { cleanup.requireComplete() }.isFailure)
-        reject = false
         cleanup.retry()
         cleanup.requireComplete()
-        check(!owned && !cleanup.hasPending && calls == 2)
+        check(calls == 2 && !cleanup.hasPending)
     }
 
     @Test

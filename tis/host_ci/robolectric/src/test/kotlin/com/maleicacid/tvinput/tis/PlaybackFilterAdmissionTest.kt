@@ -2156,6 +2156,7 @@ class PlaybackFilterAdmissionTest {
             checkRejectedDirectOutputRelease(audio, codecException(-13, 0), reclaim = true)
             checkRejectedDirectOutputRelease(audio, invalidOutputState, reclaim = false)
             checkRejectedDirectOutputRelease(audio, invalidOutputState, reclaim = false, flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+            checkRejectedDirectOutputRelease(audio, codecException(Int.MIN_VALUE, 0), reclaim = false)
         }
     }
 
@@ -2293,6 +2294,7 @@ class PlaybackFilterAdmissionTest {
         verifyRenderCallback(codecException(-19, 0), reclaimed, callbackFirst = true, expected = resourcesReclaimed)
         verifyRenderCallback(codecException(reclaimed, 0), reclaimed, callbackFirst = false, expected = resourcesReclaimed)
         verifyRenderCallback(codecException(-13, 0), unknown, callbackFirst = true, expected = fatal)
+        verifyRenderCallback(codecException(unknown, 0), unknown, callbackFirst = false, expected = fatal)
         verifyRenderCallback(IllegalStateException("Codecが実行状態にありません"), unknown, callbackFirst = false, expected = fatal)
         verifyRenderCallback(null, unknown, callbackFirst = true, expected = fatal)
         verifyRenderWithQueuedInput(reclaimSecond = false)
