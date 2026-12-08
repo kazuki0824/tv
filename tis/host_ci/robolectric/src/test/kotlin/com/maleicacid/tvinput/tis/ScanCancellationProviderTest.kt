@@ -123,10 +123,7 @@ class ScanCancellationProviderTest {
         val manager =
             TvInputManager(
                 object : ITvInputManager.Default() {
-                    override fun getTvInputList(userId: Int): List<TvInputInfo> {
-                        check(Looper.myLooper() !== Looper.getMainLooper())
-                        return listOf(input)
-                    }
+                    override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
                 },
                 0,
             )
@@ -189,13 +186,16 @@ class ScanCancellationProviderTest {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val drained = CountDownLatch(1)
+        val blockLookup = AtomicBoolean()
         val manager =
             TvInputManager(
                 object : ITvInputManager.Default() {
                     override fun getTvInputList(userId: Int): List<TvInputInfo> {
-                        check(Looper.myLooper() !== Looper.getMainLooper())
-                        entered.countDown()
-                        check(release.await(5, TimeUnit.SECONDS))
+                        if (blockLookup.get()) {
+                            check(Looper.myLooper() !== Looper.getMainLooper())
+                            entered.countDown()
+                            check(release.await(5, TimeUnit.SECONDS))
+                        }
                         return listOf(input)
                     }
                 },
@@ -207,6 +207,8 @@ class ScanCancellationProviderTest {
         app.setSystemService(Context.TV_INPUT_SERVICE, manager)
         try {
             try {
+                // TvInputManagerの生成時にも一覧取得が走る。ジョブ開始後の呼出しを待たせる。
+                blockLookup.set(true)
                 assertTrue(service.onStartJob(params))
                 assertTrue(entered.await(5, TimeUnit.SECONDS))
                 assertFalse(service.onStopJob(params))
