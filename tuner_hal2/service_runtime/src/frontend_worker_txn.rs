@@ -2258,7 +2258,9 @@ fn resolve_frontend_object_for_method(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
 ) -> Result<(i32, FrontendRegistryEntry), HalError> {
-    let entry = runtime.frontend_entry_for_aidl_object(object_id, generation)?;
+    let entry = runtime
+        .query()
+        .frontend_entry_for_aidl_object(object_id, generation)?;
     Ok((entry.id.0, entry))
 }
 
@@ -2585,7 +2587,7 @@ fn frontend_uses_tmcc_stream_id_list(
         runtime,
         "service runtime lock poisoned while checking TMCC stream-id support",
     )?;
-    let entry = guard.frontend_entry(frontend_id).ok_or_else(|| {
+    let entry = guard.query().frontend_entry(frontend_id).ok_or_else(|| {
         HalError::internal(
             HalInternalKind::InvariantViolation,
             "frontend registry entry is missing while checking TMCC stream-id support",
@@ -6520,7 +6522,7 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
     let (frontend_id, cleanup_diagnostic_sink) = {
         let guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
         let frontend_id = aidl_frontend_public_runtime_id_for_domain_cleanup(&guard, &command)?;
-        if guard.frontend_entry(frontend_id).is_none() {
+        if guard.query().frontend_entry(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend runtime entry is not available",
             ));

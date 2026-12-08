@@ -1,6 +1,22 @@
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_domain_request::{DomainProfileSupport, RuntimeExecutableRequest};
 
+use crate::{ServiceState, TunerServiceRuntime};
+
+pub(crate) fn validate_method_request(
+    runtime: &TunerServiceRuntime,
+    request: Option<&RuntimeExecutableRequest>,
+) -> Result<(), HalError> {
+    validate_runtime_executable_request(request)?;
+    if runtime.state() == ServiceState::ServiceCritical {
+        return Err(HalError::internal(
+            maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+            "service runtime is terminal after an unfenced cleanup failure",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_runtime_executable_request(
     request: Option<&RuntimeExecutableRequest>,
 ) -> Result<(), HalError> {

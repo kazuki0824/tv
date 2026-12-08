@@ -98,7 +98,6 @@ pub enum AidlApi {
 pub enum RuntimeTransactionName {
     TunerPublicApiTxn,
     FrontendPublicApiTxn,
-    DemuxPublicApiTxn,
     TunerUnsupportedPublicApiTxn,
     FrontendUnsupportedPublicApiTxn,
     DemuxUnsupportedPublicApiTxn,
@@ -709,12 +708,12 @@ pub enum AidlMethodCall {
         object: AidlObjectKind,
         api: AidlApi,
     },
-    FrontendTune(FrontendTuneRequest),
+    FrontendTune,
     FrontendSetLnb {
         lnb_id: i32,
     },
     FrontendStopTune,
-    FrontendScan(FrontendTuneRequest),
+    FrontendScan,
     FrontendStopScan,
     FrontendClose,
     FrontendSetCallback,
@@ -748,7 +747,7 @@ pub enum AidlMethodCall {
     DvrClose,
     DvrSetStatusCheckIntervalHint(i64),
     DescramblerSetDemuxSource(i32),
-    DescramblerSetKeyToken(Vec<u8>),
+    DescramblerSetKeyToken,
     DescramblerAddPid(u16),
     DescramblerRemovePid(u16),
     DescramblerClose,
@@ -756,7 +755,7 @@ pub enum AidlMethodCall {
     LnbSetVoltage(LnbVoltageRequest),
     LnbSetTone(LnbToneRequest),
     LnbSetSatellitePosition(LnbSetSatellitePositionRequest),
-    LnbSendDiseqc(Vec<u8>),
+    LnbSendDiseqc,
     LnbClose,
 }
 
@@ -764,10 +763,10 @@ impl AidlMethodCall {
     pub const fn api(&self) -> AidlApi {
         match self {
             Self::PublicApi { api, .. } | Self::UnsupportedPublicApi { api, .. } => *api,
-            Self::FrontendTune(_) => AidlApi::FrontendTune,
+            Self::FrontendTune => AidlApi::FrontendTune,
             Self::FrontendSetLnb { .. } => AidlApi::FrontendSetLnb,
             Self::FrontendStopTune => AidlApi::FrontendStopTune,
-            Self::FrontendScan(_) => AidlApi::FrontendScan,
+            Self::FrontendScan => AidlApi::FrontendScan,
             Self::FrontendStopScan => AidlApi::FrontendStopScan,
             Self::FrontendClose => AidlApi::FrontendClose,
             Self::FrontendSetCallback => AidlApi::FrontendSetCallback,
@@ -800,7 +799,7 @@ impl AidlMethodCall {
             Self::DvrClose => AidlApi::DvrClose,
             Self::DvrSetStatusCheckIntervalHint(_) => AidlApi::DvrSetStatusCheckIntervalHint,
             Self::DescramblerSetDemuxSource(_) => AidlApi::DescramblerSetDemuxSource,
-            Self::DescramblerSetKeyToken(_) => AidlApi::DescramblerSetKeyToken,
+            Self::DescramblerSetKeyToken => AidlApi::DescramblerSetKeyToken,
             Self::DescramblerAddPid(_) => AidlApi::DescramblerAddPid,
             Self::DescramblerRemovePid(_) => AidlApi::DescramblerRemovePid,
             Self::DescramblerClose => AidlApi::DescramblerClose,
@@ -808,7 +807,7 @@ impl AidlMethodCall {
             Self::LnbSetVoltage(_) => AidlApi::LnbSetVoltage,
             Self::LnbSetTone(_) => AidlApi::LnbSetTone,
             Self::LnbSetSatellitePosition(_) => AidlApi::LnbSetSatellitePosition,
-            Self::LnbSendDiseqc(_) => AidlApi::LnbSendDiseqc,
+            Self::LnbSendDiseqc => AidlApi::LnbSendDiseqc,
             Self::LnbClose => AidlApi::LnbClose,
         }
     }
@@ -816,10 +815,10 @@ impl AidlMethodCall {
     pub const fn object_kind(&self) -> AidlObjectKind {
         match self {
             Self::PublicApi { object, .. } | Self::UnsupportedPublicApi { object, .. } => *object,
-            Self::FrontendTune(_)
+            Self::FrontendTune
             | Self::FrontendSetLnb { .. }
             | Self::FrontendStopTune
-            | Self::FrontendScan(_)
+            | Self::FrontendScan
             | Self::FrontendStopScan
             | Self::FrontendClose
             | Self::FrontendSetCallback => AidlObjectKind::Frontend,
@@ -851,7 +850,7 @@ impl AidlMethodCall {
             | Self::DvrClose
             | Self::DvrSetStatusCheckIntervalHint(_) => AidlObjectKind::Dvr,
             Self::DescramblerSetDemuxSource(_)
-            | Self::DescramblerSetKeyToken(_)
+            | Self::DescramblerSetKeyToken
             | Self::DescramblerAddPid(_)
             | Self::DescramblerRemovePid(_)
             | Self::DescramblerClose => AidlObjectKind::Descrambler,
@@ -859,7 +858,7 @@ impl AidlMethodCall {
             | Self::LnbSetVoltage(_)
             | Self::LnbSetTone(_)
             | Self::LnbSetSatellitePosition(_)
-            | Self::LnbSendDiseqc(_)
+            | Self::LnbSendDiseqc
             | Self::LnbClose => AidlObjectKind::Lnb,
         }
     }
@@ -906,10 +905,10 @@ impl AidlMethodCall {
             }
             Self::PublicApi { .. }
             | Self::UnsupportedPublicApi { .. }
-            | Self::FrontendTune(_)
+            | Self::FrontendTune
             | Self::FrontendSetLnb { .. }
             | Self::FrontendStopTune
-            | Self::FrontendScan(_)
+            | Self::FrontendScan
             | Self::FrontendStopScan
             | Self::FrontendClose
             | Self::DemuxClose
@@ -928,11 +927,11 @@ impl AidlMethodCall {
             | Self::DvrClose
             | Self::DvrSetStatusCheckIntervalHint(_)
             | Self::DescramblerSetDemuxSource(_)
-            | Self::DescramblerSetKeyToken(_)
+            | Self::DescramblerSetKeyToken
             | Self::DescramblerAddPid(_)
             | Self::DescramblerRemovePid(_)
             | Self::DescramblerClose
-            | Self::LnbSendDiseqc(_)
+            | Self::LnbSendDiseqc
             | Self::LnbClose => None,
         }
     }
@@ -958,10 +957,6 @@ impl AidlMethodAdapter {
             command_plan,
             executable_request,
         })
-    }
-
-    pub fn frontend_tune(request: FrontendTuneRequest) -> Result<AidlMethodPlan, HalError> {
-        Self::plan(AidlMethodCall::FrontendTune(request))
     }
 }
 
@@ -1064,27 +1059,9 @@ impl RuntimeExecutableRequest {
 #[cfg(test)]
 mod method_contract_tests {
     use super::*;
-    use maleicacid_tuner_hal2_common::{
-        FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
-    };
-
-    fn tune_request() -> FrontendTuneRequest {
-        FrontendTuneRequest {
-            system: FrontendSystem::IsdbT,
-            frequency: 473_142_857,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: None,
-            bandwidth_hz: Some(6_000_000),
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        }
-    }
-
     #[test]
     fn pure_method_planner_preserves_frontend_tune_contract() {
-        let plan = AidlMethodAdapter::frontend_tune(tune_request()).unwrap();
+        let plan = AidlMethodAdapter::plan(AidlMethodCall::FrontendTune).unwrap();
         assert_eq!(plan.api, AidlApi::FrontendTune);
         assert_eq!(plan.command_plan.object(), AidlObjectKind::Frontend);
         assert_eq!(
