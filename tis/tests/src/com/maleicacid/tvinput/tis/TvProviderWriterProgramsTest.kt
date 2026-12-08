@@ -309,13 +309,13 @@ class TvProviderWriterProgramsTest {
                 .complete,
         )
 
-        val present = basic.copy(source = basic.source.copy(tableId = 0x4e))
-        val selected = listOf(present, basic, newCycle, newDetail, oldDetail)
-        val afterOldBasic = EpgScheduleDetails.merge(listOf(present), selected, emptyList()).single()
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         val (first, _) = seedPresentFollowing(writer)
         store.programs.clear()
+        val present = basic.copy(source = basic.source.copy(tableId = 0x4e), stableIdentity = first.stableIdentity)
+        val selected = listOf(present, basic, newCycle, newDetail, oldDetail)
+        val afterOldBasic = EpgScheduleDetails.merge(listOf(present), selected, emptyList()).single()
         val record =
             EventModelMapper()
                 .toProgramRecords(listOf(afterOldBasic), SiDiscoveryProfile.BS)
