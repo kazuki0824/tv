@@ -380,9 +380,16 @@ class TvProviderWriterProgramsTest {
         verifyWithdrawnLanguageSurvivesAnUndecodableTable()
         verifyCombinedScheduleKeepsLastConfirmedLanguage(null)
         verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作")
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", currentComplete = false, currentBroken = false)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", expected = null, currentBroken = false)
     }
 
-    private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(japanese: String?) {
+    private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(
+        japanese: String?,
+        expected: String? = japanese,
+        currentComplete: Boolean = true,
+        currentBroken: Boolean = true,
+    ) {
         val projected =
             listOf(false, true).map { combined ->
                 val store = FakeStore()
@@ -402,7 +409,7 @@ class TvProviderWriterProgramsTest {
                         descriptors =
                             AribEventDescriptors(
                                 extendedTexts = listOf(AribExtendedEventText("eng", "New English")),
-                                incompleteExtendedLanguages = setOf("jpn"),
+                                incompleteExtendedLanguages = if (currentBroken) setOf("jpn") else emptySet(),
                             ),
                     )
                 val mapper = EventModelMapper()
@@ -417,7 +424,8 @@ class TvProviderWriterProgramsTest {
                 val groups = if (combined) listOf(details) else details.map { listOf(it) }
                 for (group in groups) {
                     val events = listOf(basic) + group
-                    write(EpgScheduleDetails.merge(listOf(basic), events, group.map(::completeDetailTable)).single())
+                    val complete = group.filter { currentComplete || it.source != current.source }
+                    write(EpgScheduleDetails.merge(listOf(basic), events, complete.map(::completeDetailTable)).single())
                 }
                 val replay = scheduleEvent(0x4e, 0, basic.startTimeMillis, "旧制作")
                 write(basic.copy(descriptors = short.copy(extendedItems = replay.descriptors.extendedItems)))
@@ -425,7 +433,10 @@ class TvProviderWriterProgramsTest {
                 val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
                 val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
                 check(!description.contains("旧制作") && !bytes.utf8Contains("旧制作"))
-                if (japanese != null) check(description.contains(japanese) && bytes.utf8Contains(japanese))
+                if (japanese != null) {
+                    check(description.contains(japanese) == (expected != null))
+                    check(bytes.utf8Contains(japanese) == (expected != null))
+                }
                 check(bytes.utf8Contains("New English") && !bytes.utf8Contains("Old English"))
                 description to bytes.toList()
             }

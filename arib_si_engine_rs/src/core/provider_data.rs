@@ -195,7 +195,7 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DetailCandidateV1 {
     extended_texts: Vec<ExtendedTextV1>,
@@ -210,15 +210,13 @@ struct ScheduleDetailObservationV1 {
     table_id: i64,
     #[serde(default)]
     section_number: Option<i64>,
-    #[serde(default)]
-    #[cfg_attr(not(test), serde(skip_deserializing))]
-    languages: BTreeSet<String>,
     complete: bool,
     table_complete: bool,
-    #[cfg_attr(not(test), serde(skip_deserializing))]
-    present_languages: Option<BTreeSet<String>>,
-    #[serde(default)]
-    descriptors: Option<DetailCandidateV1>,
+    descriptors: DetailCandidateV1,
+    #[serde(skip)]
+    languages: BTreeSet<String>,
+    #[serde(skip)]
+    present_languages: BTreeSet<String>,
     #[serde(default)]
     incomplete_languages: BTreeSet<String>,
 }
@@ -242,10 +240,7 @@ impl ScheduleDetailObservationV1 {
         let source = self.source();
         self.table_complete
             && !self.incomplete(language)
-            && self
-                .present_languages
-                .as_ref()
-                .is_some_and(|languages| !languages.contains(language))
+            && !self.present_languages.contains(language)
             && source.same_family(previous)
             && source.may_update(previous, true)
     }
@@ -1011,18 +1006,8 @@ fn select_detail_candidates(
     if observed.is_empty() {
         return Some(BTreeMap::new());
     }
-    #[cfg(test)]
-    if observed
-        .iter()
-        .all(|observation| observation.descriptors.is_none())
-    {
-        return schedule_coverage(observed);
-    }
     if observed.iter().any(|observation| {
-        observation.descriptors.is_none()
-            || observation.present_languages.is_some()
-            || !observation.languages.is_empty()
-            || !(0..=8191).contains(&observation.pid)
+        !(0..=8191).contains(&observation.pid)
             || !(0x4e..=0x6f).contains(&observation.table_id)
             || !observation
                 .section_number
@@ -1033,64 +1018,44 @@ fn select_detail_candidates(
         return None;
     }
 
-    // 全観測から系列別の最新掲載周期を求め、表示候補とは独立して確定事実を保持する。
-    let mut latest = BTreeMap::<_, i64>::new();
     for observation in observed.iter_mut() {
-        let source = observation.source();
-        if let Some(cycle) = source.cycle().filter(|_| source.is_valid()) {
-            latest
-                .entry(source.coverage_key())
-                .and_modify(|current| *current = (*current).max(cycle))
-                .or_insert(cycle);
-        }
-        let candidate = observation.descriptors.as_ref()?;
-        observation.present_languages = Some(
-            candidate
-                .extended_texts
-                .iter()
-                .map(|text| text.language_code.clone())
-                .chain(
-                    candidate
-                        .extended_items
-                        .iter()
-                        .map(|item| item.language_code.clone()),
-                )
-                .collect(),
-        );
+        let candidate = &observation.descriptors;
+        observation.present_languages = candidate
+            .extended_texts
+            .iter()
+            .map(|text| text.language_code.clone())
+            .chain(
+                candidate
+                    .extended_items
+                    .iter()
+                    .map(|item| item.language_code.clone()),
+            )
+            .collect();
     }
-    let coverage = schedule_coverage(observed)?;
+    let coverage = schedule_coverage(observed);
     observed.sort_by_key(|observation| {
         let source = observation.source();
         (
             source.is_valid(),
             source.cycle().filter(|_| source.is_valid()),
-            observation
-                .descriptors
-                .as_ref()
-                .is_some_and(|candidate| candidate.preferred),
+            observation.table_complete,
+            observation.descriptors.preferred,
         )
     });
     let mut selected = BTreeSet::new();
     for observation in observed.iter_mut().rev() {
         let source = observation.source();
-        let candidate = observation.descriptors.take()?;
-        let key = source.coverage_key();
-        let cycle = source.cycle();
-        let current = !source.is_valid() || cycle.as_ref() == latest.get(&key);
+        let candidate = std::mem::take(&mut observation.descriptors);
+        let confirmed = coverage.get(&source.coverage_key());
+        // 部分表と復号不能な言語は欠落を確定しない。掲載が確認できた候補を、その言語の最後の確定事実と照合する。
         let can_select = |language: &str| {
             !selected.contains(language)
                 && !observation.incomplete(language)
-                && (current
-                    || observation.table_complete
-                        && coverage.get(&key).is_some_and(|table| {
-                            table.cycle().as_ref() == latest.get(&key)
-                                && table.undecoded_languages.contains_key(language)
-                                && table
-                                    .confirmed_language(language)
-                                    .is_some_and(|confirmation| {
-                                        confirmation.present && Some(confirmation.cycle) == cycle
-                                    })
-                        }))
+                && confirmed
+                    .and_then(|table| table.confirmed_language(language))
+                    .map_or(true, |fact| {
+                        source.may_update_cycle(fact.cycle, fact.present)
+                    })
         };
         let mut chosen = BTreeSet::new();
         for text in candidate.extended_texts {
@@ -1114,11 +1079,11 @@ fn select_detail_candidates(
 
 fn schedule_coverage(
     observed: &[ScheduleDetailObservationV1],
-) -> Option<BTreeMap<String, ScheduleDetailSourceV1>> {
+) -> BTreeMap<String, ScheduleDetailSourceV1> {
     let mut result = BTreeMap::<_, ScheduleDetailSourceV1>::new();
     for observation in observed {
         let source = observation.source();
-        let present = observation.present_languages.as_ref()?;
+        let present = &observation.present_languages;
         if !source.is_valid()
             || !observation.complete
             || !observation.table_complete
@@ -1144,7 +1109,7 @@ fn schedule_coverage(
             .and_modify(|current| current.merge_coverage(&coverage))
             .or_insert(coverage);
     }
-    Some(result)
+    result
 }
 
 fn schedule_detail_observations(
@@ -1170,7 +1135,7 @@ fn schedule_detail_observations(
     let mut incomplete_selected = BTreeSet::new();
     for observation in &observed {
         let source = observation.source();
-        let present_languages = observation.present_languages.as_ref()?;
+        let present_languages = &observation.present_languages;
         if !source.is_valid()
             || !observation.languages.is_subset(&languages)
             || !observation.languages.is_subset(present_languages)
@@ -2615,6 +2580,21 @@ mod provider_data_tests {
         assert!(basic.description_merge.unwrap()["previousSupplements"].is_object());
     }
 
+    fn build_schedule_fixture(
+        fixture: &serde_json::Value,
+        existing: Option<&[u8]>,
+    ) -> ProviderDataResult {
+        let mut request = fixture.clone();
+        if request.get("observedScheduleDetails").is_some() {
+            let texts = std::mem::replace(&mut request["extendedTexts"], serde_json::json!([]));
+            let items = std::mem::replace(&mut request["extendedItems"], serde_json::json!([]));
+            request["observedScheduleDetails"][0]["descriptors"] = serde_json::json!({
+                "extendedTexts": texts, "extendedItems": items, "preferred": false
+            });
+        }
+        build_program_provider_data(&request.to_string(), existing)
+    }
+
     #[test]
     fn present_following_replay_preserves_schedule_details_until_their_source_updates() {
         let mut pf = minimal_program_request_value();
@@ -2632,11 +2612,11 @@ mod provider_data_tests {
                 "parseStatus":"OK","languageCode":"jpn","description":"司会","text":"司会者"
             }));
         combined["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x59,"sectionNumber":0,"tableComplete":true,"complete":true}
         ]);
-        let saved = build_program_provider_data(&combined.to_string(), None);
+        let saved = build_schedule_fixture(&combined, None);
         assert!(saved.success, "{saved:?}");
-        let replay = build_program_provider_data(&pf.to_string(), Some(saved.json.as_bytes()));
+        let replay = build_schedule_fixture(&pf, Some(saved.json.as_bytes()));
         assert!(replay.success, "{replay:?}");
         let stored: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
         assert_eq!(stored["extendedItems"], combined["extendedItems"]);
@@ -2646,14 +2626,13 @@ mod provider_data_tests {
         );
 
         // baseのp/f行は受理したp/fイベント自体の詳細だけを持つ。
-        let base_pf = build_program_provider_data(&pf.to_string(), None);
+        let base_pf = build_schedule_fixture(&pf, None);
         let mut base_blob: serde_json::Value = serde_json::from_str(&base_pf.json).unwrap();
         base_blob
             .as_object_mut()
             .unwrap()
             .remove("scheduleDetailSources");
-        let legacy =
-            build_program_provider_data(&pf.to_string(), Some(base_blob.to_string().as_bytes()));
+        let legacy = build_schedule_fixture(&pf, Some(base_blob.to_string().as_bytes()));
         assert!(legacy.success, "{legacy:?}");
         let legacy: serde_json::Value = serde_json::from_str(&legacy.json).unwrap();
         assert_eq!(legacy["extendedItems"], pf["extendedItems"]);
@@ -2662,7 +2641,7 @@ mod provider_data_tests {
         let mut schedule_only = combined.clone();
         schedule_only["source"]["tableId"] = serde_json::json!(0x58);
         schedule_only["source"]["version"] = serde_json::json!(1);
-        let saved_schedule = build_program_provider_data(&schedule_only.to_string(), None);
+        let saved_schedule = build_schedule_fixture(&schedule_only, None);
         assert!(saved_schedule.success, "{saved_schedule:?}");
         let mut legacy_schedule: serde_json::Value =
             serde_json::from_str(&saved_schedule.json).unwrap();
@@ -2670,10 +2649,8 @@ mod provider_data_tests {
             .as_object_mut()
             .unwrap()
             .remove("scheduleDetailSources");
-        let replay_legacy_schedule = build_program_provider_data(
-            &pf.to_string(),
-            Some(&serde_json::to_vec(&legacy_schedule).unwrap()),
-        );
+        let replay_legacy_schedule =
+            build_schedule_fixture(&pf, Some(&serde_json::to_vec(&legacy_schedule).unwrap()));
         assert!(replay_legacy_schedule.success, "{replay_legacy_schedule:?}");
         let stored: serde_json::Value = serde_json::from_str(&replay_legacy_schedule.json).unwrap();
         assert_eq!(stored["extendedItems"], combined["extendedItems"]);
@@ -2684,10 +2661,9 @@ mod provider_data_tests {
         update["updateOnlyExtended"] = serde_json::json!(true);
         update["observedScheduleDetails"] = serde_json::json!([
             {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,
-             "complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+             "complete":true}
         ]);
-        let smaller =
-            build_program_provider_data(&update.to_string(), Some(replay.json.as_bytes()));
+        let smaller = build_schedule_fixture(&update, Some(replay.json.as_bytes()));
         assert!(smaller.success, "{smaller:?}");
         let stored: serde_json::Value = serde_json::from_str(&smaller.json).unwrap();
         assert_eq!(stored["extendedItems"], pf["extendedItems"]);
@@ -2698,16 +2674,14 @@ mod provider_data_tests {
 
         update["extendedItems"] = serde_json::json!([]);
         update["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"tableComplete":true,"complete":false,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":false}
         ]);
-        let malformed =
-            build_program_provider_data(&update.to_string(), Some(smaller.json.as_bytes()));
+        let malformed = build_schedule_fixture(&update, Some(smaller.json.as_bytes()));
         assert!(malformed.success, "{malformed:?}");
         let stored: serde_json::Value = serde_json::from_str(&malformed.json).unwrap();
         assert_eq!(stored["extendedItems"], pf["extendedItems"]);
         update["observedScheduleDetails"][0]["complete"] = serde_json::json!(true);
-        let removed =
-            build_program_provider_data(&update.to_string(), Some(malformed.json.as_bytes()));
+        let removed = build_schedule_fixture(&update, Some(malformed.json.as_bytes()));
         assert!(removed.success, "{removed:?}");
         let stored: serde_json::Value = serde_json::from_str(&removed.json).unwrap();
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
@@ -2718,10 +2692,11 @@ mod provider_data_tests {
 
         // 日送りでtable_idが変わり、版番号が同じでも、確定した同系列の詳細に従う。
         let mut rolled = pf.clone();
+        rolled["extendedItems"] = serde_json::json!([]);
         rolled["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x59,"tableComplete":true,"complete":true,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true}
         ]);
-        let rolled = build_program_provider_data(&rolled.to_string(), Some(replay.json.as_bytes()));
+        let rolled = build_schedule_fixture(&rolled, Some(replay.json.as_bytes()));
         assert!(rolled.success, "{rolled:?}");
         let stored: serde_json::Value = serde_json::from_str(&rolled.json).unwrap();
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
@@ -2731,9 +2706,9 @@ mod provider_data_tests {
             .as_object_mut()
             .unwrap()
             .remove("observedScheduleDetails");
-        let pf_only = build_program_provider_data(&combined.to_string(), None);
+        let pf_only = build_schedule_fixture(&combined, None);
         assert!(pf_only.success, "{pf_only:?}");
-        let new_pf = build_program_provider_data(&pf.to_string(), Some(pf_only.json.as_bytes()));
+        let new_pf = build_schedule_fixture(&pf, Some(pf_only.json.as_bytes()));
         assert!(new_pf.success, "{new_pf:?}");
         let stored: serde_json::Value = serde_json::from_str(&new_pf.json).unwrap();
         assert_eq!(stored["extendedItems"], pf["extendedItems"]);
@@ -2750,17 +2725,16 @@ mod provider_data_tests {
         });
         request["extendedItems"] = serde_json::json!([production.clone(), director.clone()]);
         request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true}
         ]);
-        let previous = build_program_provider_data(&request.to_string(), None);
+        let previous = build_schedule_fixture(&request, None);
         assert!(previous.success, "{previous:?}");
 
         let mut updated_production = production.clone();
         updated_production["text"] = serde_json::json!("制作人乙");
         request["extendedItems"] = serde_json::json!([updated_production.clone()]);
         request["observedScheduleDetails"][0]["complete"] = serde_json::json!(false);
-        let partial =
-            build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+        let partial = build_schedule_fixture(&request, Some(previous.json.as_bytes()));
         assert!(partial.success, "{partial:?}");
         let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
         assert_eq!(
@@ -2769,8 +2743,7 @@ mod provider_data_tests {
         );
 
         request["observedScheduleDetails"][0]["complete"] = serde_json::json!(true);
-        let complete =
-            build_program_provider_data(&request.to_string(), Some(partial.json.as_bytes()));
+        let complete = build_schedule_fixture(&request, Some(partial.json.as_bytes()));
         assert!(complete.success, "{complete:?}");
         let stored: serde_json::Value = serde_json::from_str(&complete.json).unwrap();
         assert_eq!(stored["extendedItems"], request["extendedItems"]);
@@ -2783,14 +2756,10 @@ mod provider_data_tests {
             .as_array_mut()
             .unwrap()
             .extend([director, english.clone()]);
-        bilingual["observedScheduleDetails"][0]["languages"] = serde_json::json!(["jpn", "eng"]);
-        bilingual["observedScheduleDetails"][0]["presentLanguages"] =
-            serde_json::json!(["jpn", "eng"]);
-        let previous = build_program_provider_data(&bilingual.to_string(), None);
+        let previous = build_schedule_fixture(&bilingual, None);
         assert!(previous.success, "{previous:?}");
         request["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!(["eng"]);
-        let partial =
-            build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+        let partial = build_schedule_fixture(&request, Some(previous.json.as_bytes()));
         assert!(partial.success, "{partial:?}");
         let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
         assert_eq!(
@@ -2806,11 +2775,10 @@ mod provider_data_tests {
             .unwrap()
             .push(another_production.clone());
         repeated["observedScheduleDetails"][0]["incompleteLanguages"] = serde_json::json!([]);
-        let previous = build_program_provider_data(&repeated.to_string(), None);
+        let previous = build_schedule_fixture(&repeated, None);
         assert!(previous.success, "{previous:?}");
         request["observedScheduleDetails"][0]["complete"] = serde_json::json!(false);
-        let partial =
-            build_program_provider_data(&request.to_string(), Some(previous.json.as_bytes()));
+        let partial = build_schedule_fixture(&request, Some(previous.json.as_bytes()));
         assert!(partial.success, "{partial:?}");
         let stored: serde_json::Value = serde_json::from_str(&partial.json).unwrap();
         assert_eq!(
@@ -2826,51 +2794,40 @@ mod provider_data_tests {
             {"parseStatus":"OK","languageCode":"jpn","description":"監督","text":"監督者乙"}
         ]);
         request["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":true}
         ]);
-        let previous = build_program_provider_data(&request.to_string(), None);
+        let previous = build_schedule_fixture(&request, None);
         assert!(previous.success, "{previous:?}");
 
         let mut empty = request.clone();
         empty["extendedItems"] = serde_json::json!([]);
         empty["observedScheduleDetails"] = serde_json::json!([
-            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":false,"languages":[],"presentLanguages":[]}
+            {"pid":18,"tableId":0x58,"sectionNumber":64,"tableComplete":true,"complete":false}
         ]);
-        let other_day =
-            build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
+        let other_day = build_schedule_fixture(&empty, Some(previous.json.as_bytes()));
         assert!(other_day.success, "{other_day:?}");
         let stored: serde_json::Value = serde_json::from_str(&other_day.json).unwrap();
         assert_eq!(stored["extendedItems"], request["extendedItems"]);
 
         empty["observedScheduleDetails"][0]["complete"] = serde_json::json!(true);
-        // 観測上は存在し、表示優先順位だけで落ちた言語を削除しない。
-        empty["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!(["jpn"]);
-        let mut missing_presence = empty.clone();
-        missing_presence["observedScheduleDetails"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("presentLanguages");
-        let invalid = build_program_provider_data(
-            &missing_presence.to_string(),
-            Some(previous.json.as_bytes()),
-        );
+        // 記述子候補が必要であり、旧形式では確定観測を報告できない。
+        let mut obsolete = empty.clone();
+        obsolete["observedScheduleDetails"][0]["descriptors"] = serde_json::json!({
+            "extendedTexts": [], "extendedItems": [], "preferred": false
+        });
+        obsolete["observedScheduleDetails"][0]["languages"] = serde_json::json!([]);
+        obsolete["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
+        let invalid =
+            build_program_provider_data(&obsolete.to_string(), Some(previous.json.as_bytes()));
         assert!(!invalid.success);
         assert_eq!(invalid.error_code, "PROGRAM_REQUEST_PARSE_FAILED");
-        let not_selected =
-            build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
-        assert!(not_selected.success, "{not_selected:?}");
-        let stored: serde_json::Value = serde_json::from_str(&not_selected.json).unwrap();
-        assert_eq!(stored["extendedItems"], request["extendedItems"]);
 
-        empty["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
-        let same_day =
-            build_program_provider_data(&empty.to_string(), Some(previous.json.as_bytes()));
+        let same_day = build_schedule_fixture(&empty, Some(previous.json.as_bytes()));
         assert!(same_day.success, "{same_day:?}");
         let stored: serde_json::Value = serde_json::from_str(&same_day.json).unwrap();
         assert_eq!(stored["extendedItems"], empty["extendedItems"]);
         request["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
-        let replay =
-            build_program_provider_data(&request.to_string(), Some(same_day.json.as_bytes()));
+        let replay = build_schedule_fixture(&request, Some(same_day.json.as_bytes()));
         assert!(replay.success, "{replay:?}");
         let stored: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
         assert_eq!(stored["extendedItems"], empty["extendedItems"]);
@@ -2895,21 +2852,19 @@ mod provider_data_tests {
                 }
                 record["observedScheduleDetails"] = serde_json::json!([
                     {"pid":18,"tableId":table,"sectionNumber":section,
-                     "tableComplete":true,"complete":true,"languages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>(),
-                     "presentLanguages":details.map(|_| "jpn").into_iter().collect::<Vec<_>>()}
+                     "tableComplete":true,"complete":true}
                 ]);
                 record
             };
             let old = request(old_table, old_section, Some("制作人甲"));
             let old_empty = request(old_table, old_section, None);
-            let old_row = build_program_provider_data(&old.to_string(), None);
+            let old_row = build_schedule_fixture(&old, None);
             assert!(old_row.success, "{old_row:?}");
 
             let empty_first = request(new_table, new_section, None);
-            let empty_row = build_program_provider_data(&empty_first.to_string(), None);
+            let empty_row = build_schedule_fixture(&empty_first, None);
             assert!(empty_row.success, "{empty_row:?}");
-            let replay =
-                build_program_provider_data(&old.to_string(), Some(empty_row.json.as_bytes()));
+            let replay = build_schedule_fixture(&old, Some(empty_row.json.as_bytes()));
             assert!(replay.success, "{replay:?}");
             let blob: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
             assert_eq!(blob["extendedItems"], empty_first["extendedItems"]);
@@ -2918,17 +2873,13 @@ mod provider_data_tests {
             english["extendedTexts"] = serde_json::json!([
                 {"parseStatus":"OK","languageCode":"eng","text":"English description"}
             ]);
-            english["observedScheduleDetails"][0]["languages"] = serde_json::json!(["eng"]);
-            english["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!(["eng"]);
+
             for broken in [serde_json::json!([]), serde_json::json!(["fra"])] {
                 english["observedScheduleDetails"][0]["incompleteLanguages"] = broken;
                 for base in [None, Some(old_row.json.as_bytes())] {
-                    let english_row = build_program_provider_data(&english.to_string(), base);
+                    let english_row = build_schedule_fixture(&english, base);
                     assert!(english_row.success, "{english_row:?}");
-                    let replay = build_program_provider_data(
-                        &old.to_string(),
-                        Some(english_row.json.as_bytes()),
-                    );
+                    let replay = build_schedule_fixture(&old, Some(english_row.json.as_bytes()));
                     assert!(replay.success, "{replay:?}");
                     let blob: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
                     assert_eq!(blob["extendedItems"], english["extendedItems"]);
@@ -2938,14 +2889,10 @@ mod provider_data_tests {
 
             for details in [Some("制作人乙"), None] {
                 let new = request(new_table, new_section, details);
-                let new_row =
-                    build_program_provider_data(&new.to_string(), Some(old_row.json.as_bytes()));
+                let new_row = build_schedule_fixture(&new, Some(old_row.json.as_bytes()));
                 assert!(new_row.success, "{new_row:?}");
                 for delayed in [&old, &old_empty] {
-                    let replay = build_program_provider_data(
-                        &delayed.to_string(),
-                        Some(new_row.json.as_bytes()),
-                    );
+                    let replay = build_schedule_fixture(delayed, Some(new_row.json.as_bytes()));
                     assert!(replay.success, "{replay:?}");
                     let blob: serde_json::Value = serde_json::from_str(&replay.json).unwrap();
                     assert_eq!(blob["extendedItems"], new["extendedItems"]);
@@ -2965,7 +2912,6 @@ mod provider_data_tests {
             record["shortEvents"] = serde_json::json!([
                 {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
             ]);
-            let languages: Vec<_> = japanese.map(|_| "jpn").into_iter().collect();
             if let Some(text) = japanese {
                 record["extendedItems"] = serde_json::json!([
                     {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":text}
@@ -2973,7 +2919,7 @@ mod provider_data_tests {
             }
             record["observedScheduleDetails"] = serde_json::json!([
                 {"pid":18,"tableId":0x58,"sectionNumber":section,"tableComplete":true,
-                 "complete":true,"languages":languages,"presentLanguages":languages,
+                 "complete":true,
                  "incompleteLanguages":broken}
             ]);
             record
@@ -2983,8 +2929,7 @@ mod provider_data_tests {
         broken["extendedTexts"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"eng","text":"English"}
         ]);
-        broken["observedScheduleDetails"][0]["languages"] = serde_json::json!(["eng"]);
-        broken["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!(["eng"]);
+
         let mut partial = old.clone();
         partial["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
         let mut pf = old.clone();
@@ -2994,10 +2939,8 @@ mod provider_data_tests {
         let mut other = pf.clone();
         other["source"]["tableId"] = serde_json::json!(0x4f);
         let publish = |record: &serde_json::Value, stored: Option<&ProviderDataResult>| {
-            let result = build_program_provider_data(
-                &record.to_string(),
-                stored.map(|stored| stored.json.as_bytes()),
-            );
+            let result =
+                build_schedule_fixture(record, stored.map(|stored| stored.json.as_bytes()));
             assert!(result.success, "{result:?}");
             result
         };
@@ -3036,24 +2979,20 @@ mod provider_data_tests {
         ]);
         current["observedScheduleDetails"] = serde_json::json!([
             {"pid":18,"tableId":0x58,"sectionNumber":0xc0,"complete":true,
-             "tableComplete":true,"languages":["jpn"],"presentLanguages":["jpn"]}
+             "tableComplete":true}
         ]);
         let mut old = current.clone();
         old["extendedTexts"][0]["text"] = serde_json::json!("旧版");
         let mut withdrawn = current.clone();
-        withdrawn["observedScheduleDetails"][0]["languages"] = serde_json::json!([]);
-        withdrawn["observedScheduleDetails"][0]["presentLanguages"] = serde_json::json!([]);
+
         withdrawn["extendedTexts"] = serde_json::json!([]);
         for expected in [&current, &withdrawn] {
-            let baseline = build_program_provider_data(&expected.to_string(), None);
+            let baseline = build_schedule_fixture(expected, None);
             assert!(baseline.success, "{baseline:?}");
             for delayed in [&old, &withdrawn] {
                 let mut partial = delayed.clone();
                 partial["observedScheduleDetails"][0]["tableComplete"] = serde_json::json!(false);
-                let retained = build_program_provider_data(
-                    &partial.to_string(),
-                    Some(baseline.json.as_bytes()),
-                );
+                let retained = build_schedule_fixture(&partial, Some(baseline.json.as_bytes()));
                 assert!(retained.success, "{retained:?}");
                 let blob: serde_json::Value = serde_json::from_str(&retained.json).unwrap();
                 assert_eq!(blob["extendedTexts"], expected["extendedTexts"]);
@@ -3062,14 +3001,12 @@ mod provider_data_tests {
                     expected["extendedTexts"]
                 );
             }
-            let refreshed =
-                build_program_provider_data(&old.to_string(), Some(baseline.json.as_bytes()));
+            let refreshed = build_schedule_fixture(&old, Some(baseline.json.as_bytes()));
             assert!(refreshed.success, "{refreshed:?}");
             let blob: serde_json::Value = serde_json::from_str(&refreshed.json).unwrap();
             assert_eq!(blob["extendedTexts"], old["extendedTexts"]);
 
-            let converged =
-                build_program_provider_data(&expected.to_string(), Some(refreshed.json.as_bytes()));
+            let converged = build_schedule_fixture(expected, Some(refreshed.json.as_bytes()));
             assert!(converged.success, "{converged:?}");
             let blob: serde_json::Value = serde_json::from_str(&converged.json).unwrap();
             assert_eq!(blob["extendedTexts"], expected["extendedTexts"]);
