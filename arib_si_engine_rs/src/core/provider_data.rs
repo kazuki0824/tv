@@ -155,6 +155,16 @@ impl ScheduleDetailSourceV1 {
         }
     }
 
+    fn merge_coverage(&mut self, incoming: &Self) {
+        if incoming.may_update(self, true) {
+            let mut newer = incoming.clone();
+            newer.fill_undecoded_languages(self);
+            *self = newer;
+        } else {
+            self.fill_undecoded_languages(incoming);
+        }
+    }
+
     fn valid_coverage(&self) -> bool {
         self.cycle().is_some_and(|cycle| {
             self.languages_not_withdrawn
@@ -187,15 +197,28 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DetailCandidateV1 {
+    extended_texts: Vec<ExtendedTextV1>,
+    extended_items: Vec<ExtendedItemV1>,
+    preferred: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScheduleDetailObservationV1 {
     pid: i64,
     table_id: i64,
     #[serde(default)]
     section_number: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(not(test), serde(skip_deserializing))]
     languages: BTreeSet<String>,
     complete: bool,
     table_complete: bool,
-    present_languages: BTreeSet<String>,
+    #[cfg_attr(not(test), serde(skip_deserializing))]
+    present_languages: Option<BTreeSet<String>>,
+    #[serde(default)]
+    descriptors: Option<DetailCandidateV1>,
     #[serde(default)]
     incomplete_languages: BTreeSet<String>,
 }
@@ -219,7 +242,10 @@ impl ScheduleDetailObservationV1 {
         let source = self.source();
         self.table_complete
             && !self.incomplete(language)
-            && !self.present_languages.contains(language)
+            && self
+                .present_languages
+                .as_ref()
+                .is_some_and(|languages| !languages.contains(language))
             && source.same_family(previous)
             && source.may_update(previous, true)
     }
@@ -828,7 +854,15 @@ pub fn build_program_provider_data(
     };
     let update_only_extended = request.update_only_extended;
     let retain_missing_short_events = request.retain_missing_short_events;
-    let observed_schedule = std::mem::take(&mut request.observed_schedule_details);
+    let mut observed_schedule = std::mem::take(&mut request.observed_schedule_details);
+    let mut describe = !observed_schedule.is_empty();
+    let Some(coverage) = select_detail_candidates(&mut request, &mut observed_schedule) else {
+        return failure_result(
+            "PROGRAM_REQUEST_PARSE_FAILED",
+            "番組詳細の観測が不正です".to_string(),
+            PROVIDER_SCHEMA_VERSION,
+        );
+    };
     let Some(mut data) = program_data_from_request(request) else {
         return failure_result(
             "PROGRAM_REQUEST_INVALID",
@@ -836,7 +870,9 @@ pub fn build_program_provider_data(
             PROVIDER_SCHEMA_VERSION,
         );
     };
-    let Some(schedule_sources) = schedule_detail_observations(&mut data, observed_schedule) else {
+    let Some(schedule_sources) =
+        schedule_detail_observations(&mut data, observed_schedule, coverage)
+    else {
         return failure_result(
             "PROGRAM_REQUEST_INVALID",
             "番組詳細の拡張schedule送出元が不正です".to_string(),
@@ -844,7 +880,6 @@ pub fn build_program_provider_data(
         );
     };
     let mut previous_supplements = None;
-    let mut describe = !schedule_sources.is_empty();
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
             valid_program_provider_data(previous) && previous.program_key == data.program_key
@@ -865,7 +900,11 @@ pub fn build_program_provider_data(
                     .collect(),
             );
         }
-        let updated_languages = updated_detail_languages(&mut data, &previous, &schedule_sources);
+        let updated_languages = updated_detail_languages(
+            &mut data,
+            previous.schedule_detail_sources.as_ref(),
+            &schedule_sources,
+        );
         describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
         let retained_display = description_language(&previous)
             .filter(|language| !updated_languages.contains(*language))
@@ -905,6 +944,8 @@ pub fn build_program_provider_data(
         previous_supplements = retained_display
             .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
             .map(|(_, supplements)| supplements);
+    } else {
+        updated_detail_languages(&mut data, None, &schedule_sources);
     }
     let description_merge = (previous_supplements.is_some()
         || !data.extended_texts.is_empty()
@@ -963,15 +1004,160 @@ fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
         .collect()
 }
 
+fn select_detail_candidates(
+    request: &mut ProgramProviderDataRequestV1,
+    observed: &mut Vec<ScheduleDetailObservationV1>,
+) -> Option<BTreeMap<String, ScheduleDetailSourceV1>> {
+    if observed.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    #[cfg(test)]
+    if observed
+        .iter()
+        .all(|observation| observation.descriptors.is_none())
+    {
+        return schedule_coverage(observed);
+    }
+    if observed.iter().any(|observation| {
+        observation.descriptors.is_none()
+            || observation.present_languages.is_some()
+            || !observation.languages.is_empty()
+            || !(0..=8191).contains(&observation.pid)
+            || !(0x4e..=0x6f).contains(&observation.table_id)
+            || !observation
+                .section_number
+                .is_some_and(|section| (0..=255).contains(&section))
+    }) || !request.extended_texts.is_empty()
+        || !request.extended_items.is_empty()
+    {
+        return None;
+    }
+
+    // 全観測から系列別の最新掲載周期を求め、表示候補とは独立して確定事実を保持する。
+    let mut latest = BTreeMap::<_, i64>::new();
+    for observation in observed.iter_mut() {
+        let source = observation.source();
+        if let Some(cycle) = source.cycle().filter(|_| source.is_valid()) {
+            latest
+                .entry(source.coverage_key())
+                .and_modify(|current| *current = (*current).max(cycle))
+                .or_insert(cycle);
+        }
+        let candidate = observation.descriptors.as_ref()?;
+        observation.present_languages = Some(
+            candidate
+                .extended_texts
+                .iter()
+                .map(|text| text.language_code.clone())
+                .chain(
+                    candidate
+                        .extended_items
+                        .iter()
+                        .map(|item| item.language_code.clone()),
+                )
+                .collect(),
+        );
+    }
+    let coverage = schedule_coverage(observed)?;
+    observed.sort_by_key(|observation| {
+        let source = observation.source();
+        (
+            source.is_valid(),
+            source.cycle().filter(|_| source.is_valid()),
+            observation
+                .descriptors
+                .as_ref()
+                .is_some_and(|candidate| candidate.preferred),
+        )
+    });
+    let mut selected = BTreeSet::new();
+    for observation in observed.iter_mut().rev() {
+        let source = observation.source();
+        let candidate = observation.descriptors.take()?;
+        let key = source.coverage_key();
+        let cycle = source.cycle();
+        let current = !source.is_valid() || cycle.as_ref() == latest.get(&key);
+        let can_select = |language: &str| {
+            !selected.contains(language)
+                && !observation.incomplete(language)
+                && (current
+                    || observation.table_complete
+                        && coverage.get(&key).is_some_and(|table| {
+                            table.cycle().as_ref() == latest.get(&key)
+                                && table.undecoded_languages.contains_key(language)
+                                && table
+                                    .confirmed_language(language)
+                                    .is_some_and(|confirmation| {
+                                        confirmation.present && Some(confirmation.cycle) == cycle
+                                    })
+                        }))
+        };
+        let mut chosen = BTreeSet::new();
+        for text in candidate.extended_texts {
+            if can_select(&text.language_code) {
+                chosen.insert(text.language_code.clone());
+                request.extended_texts.push(text);
+            }
+        }
+        for item in candidate.extended_items {
+            if can_select(&item.language_code) {
+                chosen.insert(item.language_code.clone());
+                request.extended_items.push(item);
+            }
+        }
+        selected.extend(chosen.iter().cloned());
+        observation.languages = chosen;
+    }
+    observed.retain(|observation| observation.source().is_valid());
+    Some(coverage)
+}
+
+fn schedule_coverage(
+    observed: &[ScheduleDetailObservationV1],
+) -> Option<BTreeMap<String, ScheduleDetailSourceV1>> {
+    let mut result = BTreeMap::<_, ScheduleDetailSourceV1>::new();
+    for observation in observed {
+        let source = observation.source();
+        let present = observation.present_languages.as_ref()?;
+        if !source.is_valid()
+            || !observation.complete
+            || !observation.table_complete
+            || source.cycle().is_none()
+        {
+            continue;
+        }
+        let coverage = ScheduleDetailSourceV1 {
+            languages_not_withdrawn: present
+                .union(&observation.incomplete_languages)
+                .cloned()
+                .collect(),
+            undecoded_languages: observation
+                .incomplete_languages
+                .iter()
+                .cloned()
+                .map(|language| (language, None))
+                .collect(),
+            ..source
+        };
+        result
+            .entry(coverage.coverage_key())
+            .and_modify(|current| current.merge_coverage(&coverage))
+            .or_insert(coverage);
+    }
+    Some(result)
+}
+
 fn schedule_detail_observations(
     data: &mut ProgramProviderDataV1,
     observed: Vec<ScheduleDetailObservationV1>,
+    coverage: BTreeMap<String, ScheduleDetailSourceV1>,
 ) -> Option<Vec<ScheduleDetailObservationV1>> {
     let languages = detail_languages(data);
     let row_source = ScheduleDetailSourceV1::from(&data.source);
     let details = data
         .schedule_detail_sources
         .get_or_insert_with(BTreeMap::new);
+    details.extend(coverage);
     if observed.is_empty() && row_source.is_valid() {
         // 旧要求から確定できるのは実際に含まれた言語の出所まで。
         details.extend(
@@ -984,32 +1170,12 @@ fn schedule_detail_observations(
     let mut incomplete_selected = BTreeSet::new();
     for observation in &observed {
         let source = observation.source();
+        let present_languages = observation.present_languages.as_ref()?;
         if !source.is_valid()
             || !observation.languages.is_subset(&languages)
-            || !observation
-                .languages
-                .is_subset(&observation.present_languages)
+            || !observation.languages.is_subset(present_languages)
         {
             return None;
-        }
-        if observation.complete && observation.table_complete && source.section_number.is_some() {
-            details.insert(
-                source.coverage_key(),
-                ScheduleDetailSourceV1 {
-                    languages_not_withdrawn: observation
-                        .present_languages
-                        .union(&observation.incomplete_languages)
-                        .cloned()
-                        .collect(),
-                    undecoded_languages: observation
-                        .incomplete_languages
-                        .iter()
-                        .cloned()
-                        .map(|language| (language, None))
-                        .collect(),
-                    ..source.clone()
-                },
-            );
         }
         for language in &observation.languages {
             if observation.incomplete(language) {
@@ -1029,7 +1195,7 @@ fn schedule_detail_observations(
 
 fn updated_detail_languages(
     incoming: &mut ProgramProviderDataV1,
-    stored: &ProgramProviderDataV1,
+    previous: Option<&BTreeMap<String, ScheduleDetailSourceV1>>,
     observed: &[ScheduleDetailObservationV1],
 ) -> BTreeSet<String> {
     let mut updated = detail_languages(incoming);
@@ -1046,7 +1212,7 @@ fn updated_detail_languages(
         })
     };
 
-    if let Some(previous) = &stored.schedule_detail_sources {
+    if let Some(previous) = previous {
         details.retain(|key, source| {
             if *key == source.coverage_key() {
                 return true;
@@ -1065,31 +1231,39 @@ fn updated_detail_languages(
             !blocked
         });
 
-        for (key, source) in previous {
-            if *key == source.coverage_key() {
-                let current = details.entry(key.clone()).or_insert_with(|| source.clone());
-                if current.may_update(source, true) {
-                    current.fill_undecoded_languages(source);
-                } else {
-                    let mut newer = source.clone();
-                    newer.fill_undecoded_languages(current);
-                    *current = newer;
-                }
-                continue;
-            }
+        for (key, source) in previous
+            .iter()
+            .filter(|(key, source)| **key == source.coverage_key())
+        {
+            details
+                .entry(key.clone())
+                .and_modify(|incoming| {
+                    let mut merged = source.clone();
+                    merged.merge_coverage(incoming);
+                    *incoming = merged;
+                })
+                .or_insert_with(|| source.clone());
+        }
+        for (key, source) in previous
+            .iter()
+            .filter(|(key, source)| **key != source.coverage_key())
+        {
             if details
                 .get(key)
                 .is_some_and(|current| current.may_update(source, complete(current, key)))
             {
                 continue;
             }
+            let coverage = details.get(&source.coverage_key());
             if observed.iter().any(|current| {
                 current.replaces(source, key)
-                    && previous
-                        .get(&source.coverage_key())
-                        .and_then(|coverage| coverage.confirmed_language(key))
+                    && current
+                        .source()
+                        .cycle()
+                        .and_then(|_| coverage?.confirmed_language(key))
                         .map_or(true, |confirmed| {
-                            current.source().may_update_cycle(confirmed.cycle, true)
+                            !confirmed.present
+                                && current.source().may_update_cycle(confirmed.cycle, true)
                         })
             }) {
                 details.remove(key);

@@ -321,11 +321,12 @@ data class AribProgramSource(
 )
 
 data class AribScheduleDetailObservation(
-    val languages: Set<String>,
     val complete: Boolean,
-    val presentLanguages: Set<String> = languages,
+    val extendedTexts: List<AribExtendedEventText> = emptyList(),
+    val extendedItems: List<AribExtendedItem> = emptyList(),
     val tableComplete: Boolean = false,
     val incompleteLanguages: Set<String> = emptySet(),
+    val preferred: Boolean = false,
 )
 
 data class AribEventDescriptors(

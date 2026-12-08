@@ -258,11 +258,12 @@ class TvProviderWriterProgramsTest {
         val host = AribExtendedItem("jpn", "司会", "司会者")
         val pf = first.copy(descriptors = ProgramDescriptors(extendedItems = listOf(cast)))
         val schedule = pf.source.copy(tableId = 0x58, version = 1)
-        val observation = AribScheduleDetailObservation(setOf("jpn"), complete = true, tableComplete = true)
+        val observation =
+            AribScheduleDetailObservation(complete = true, tableComplete = true)
+                .copy(extendedItems = listOf(cast))
         val complete =
             pf.copy(
-                descriptors = pf.descriptors.copy(extendedItems = listOf(cast, host)),
-                observedScheduleDetails = mapOf(schedule to observation),
+                observedScheduleDetails = mapOf(schedule to observation.copy(extendedItems = listOf(cast, host))),
             )
 
         fun hostIsStored(expected: Boolean) {
@@ -308,13 +309,24 @@ class TvProviderWriterProgramsTest {
                 .complete,
         )
 
-        val selected = listOf(basic, newCycle, newDetail, oldDetail)
-        val afterOldBasic = EpgScheduleDetails.merge(listOf(basic), selected, emptyList()).single()
-        check(
-            afterOldBasic.descriptors.extendedItems
+        val present = basic.copy(source = basic.source.copy(tableId = 0x4e))
+        val selected = listOf(present, basic, newCycle, newDetail, oldDetail)
+        val afterOldBasic = EpgScheduleDetails.merge(listOf(present), selected, emptyList()).single()
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val record =
+            EventModelMapper()
+                .toProgramRecords(listOf(afterOldBasic), SiDiscoveryProfile.BS)
                 .single()
-                .itemText == "制作人乙",
-        )
+                .copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+        check(writer.upsertPrograms(listOf(record)).failures.isEmpty())
+        val bytes =
+            store.programs.values
+                .single()
+                .getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(bytes.utf8Contains("制作人乙") && !bytes.utf8Contains("制作人甲"))
     }
 
     @Test
@@ -366,6 +378,58 @@ class TvProviderWriterProgramsTest {
         check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
         checkDetail(null)
         verifyWithdrawnLanguageSurvivesAnUndecodableTable()
+        verifyCombinedScheduleKeepsLastConfirmedLanguage(null)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作")
+    }
+
+    private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(japanese: String?) {
+        val projected =
+            listOf(false, true).map { combined ->
+                val store = FakeStore()
+                val writer = TvProviderWriter("input.test", store, testOnly = true)
+                val (first, _) = seedPresentFollowing(writer)
+                store.programs.clear()
+                val short = AribEventDescriptors(shortEvents = listOf(AribShortEventText("jpn", "番組", "")))
+                val basic =
+                    scheduleEvent(0x4e, 0, first.startTimeMillis)
+                        .copy(stableIdentity = first.stableIdentity, descriptors = short)
+                val old = scheduleEvent(0x59, 0, basic.startTimeMillis, japanese)
+                val current = scheduleEvent(0x58, 0xc0, basic.startTimeMillis)
+                val oldEnglish = AribExtendedEventText("eng", "Old English")
+                val confirmed = old.copy(descriptors = old.descriptors.copy(extendedTexts = listOf(oldEnglish)))
+                val broken =
+                    current.copy(
+                        descriptors =
+                            AribEventDescriptors(
+                                extendedTexts = listOf(AribExtendedEventText("eng", "New English")),
+                                incompleteExtendedLanguages = setOf("jpn"),
+                            ),
+                    )
+                val mapper = EventModelMapper()
+
+                fun write(event: AribEvent) {
+                    val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                    val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                    check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+                }
+
+                val details = listOf(confirmed, broken)
+                val groups = if (combined) listOf(details) else details.map { listOf(it) }
+                for (group in groups) {
+                    val events = listOf(basic) + group
+                    write(EpgScheduleDetails.merge(listOf(basic), events, group.map(::completeDetailTable)).single())
+                }
+                val replay = scheduleEvent(0x4e, 0, basic.startTimeMillis, "旧制作")
+                write(basic.copy(descriptors = short.copy(extendedItems = replay.descriptors.extendedItems)))
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(!description.contains("旧制作") && !bytes.utf8Contains("旧制作"))
+                if (japanese != null) check(description.contains(japanese) && bytes.utf8Contains(japanese))
+                check(bytes.utf8Contains("New English") && !bytes.utf8Contains("Old English"))
+                description to bytes.toList()
+            }
+        check(projected.distinct().size == 1)
     }
 
     private fun verifyWithdrawnLanguageSurvivesAnUndecodableTable() {
@@ -484,7 +548,6 @@ class TvProviderWriterProgramsTest {
 
         val partialCandidates = listOf(present, partial, oldDetail)
         val incomplete = EpgScheduleDetails.merge(listOf(present), partialCandidates, emptyList()).single()
-        check(incomplete.observedScheduleDetails.keys == setOf(partial.source))
         publish(incomplete)
         checkWrittenDetail("制作人乙", "制作人甲")
 
@@ -492,7 +555,6 @@ class TvProviderWriterProgramsTest {
         val completeCandidates = listOf(basicOnly, detail, oldDetail)
         val instances = listOf(completeDetailTable(detail))
         val completed = EpgScheduleDetails.merge(listOf(basicOnly), completeCandidates, instances).single()
-        check(completed.observedScheduleDetails.keys == setOf(detail.source))
         publish(completed)
         checkWrittenDetail(null, "制作人乙")
     }

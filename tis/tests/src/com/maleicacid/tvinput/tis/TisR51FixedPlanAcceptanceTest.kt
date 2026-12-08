@@ -1972,7 +1972,7 @@ class TisR51FixedPlanAcceptanceTest {
         )
     }
 
-    @Test fun mergedScheduleDetailUsesBasicDisplayLanguage() {
+    @Test fun scheduleAndBasicDetailsReachTheProviderTogether() {
         val basic =
             aribEvent().let {
                 it.copy(
@@ -2001,15 +2001,12 @@ class TisR51FixedPlanAcceptanceTest {
                 ).events
                 .single()
         check(
-            projected.descriptors.extendedTexts
+            projected.descriptors.shortEvents
                 .single()
-                .languageCode == "eng",
+                .languageCode == "jpn",
         )
-        check(
-            projected.descriptors.extendedTexts
-                .single()
-                .text == "English",
-        )
+        val schedule = projected.observedScheduleDetails.getValue(detail.source)
+        check(schedule.extendedTexts == detail.descriptors.extendedTexts)
 
         val japanese = AribExtendedEventText("jpn", "日本語の詳細")
         val basicWithDetails =
@@ -2023,11 +2020,8 @@ class TisR51FixedPlanAcceptanceTest {
                     listOf(instance, instance.copy(tableId = 0x58)),
                 ).events
                 .single()
-        check(
-            combined.descriptors.extendedTexts
-                .map { it.languageCode }
-                .toSet() == setOf("jpn", "eng"),
-        )
+        check(combined.observedScheduleDetails.getValue(basic.source).extendedTexts == listOf(japanese))
+        check(combined.observedScheduleDetails.getValue(detail.source).extendedTexts == schedule.extendedTexts)
     }
 
     @Test fun partialSchedulePublishesFutureEventsWithoutExtendingPfDeletionAuthority() {
@@ -2072,7 +2066,7 @@ class TisR51FixedPlanAcceptanceTest {
             )
         val supplementalEvent = supplemental.events.single()
         check(supplementalEvent.source == otherPf.source)
-        check(supplementalEvent.descriptors.extendedTexts == details)
+        check(supplementalEvent.observedScheduleDetails.getValue(detailSource).extendedTexts == details)
         check(supplemental.windows.isEmpty() && supplemental.authoritativeProgramKeysByService.isEmpty())
         val otherTables = listOf(instance.copy(tableId = 0x4f), instance.copy(tableId = 0x60))
         val coverage = com.maleicacid.tvinput.aribsi.EpgSectionPolicy

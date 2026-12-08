@@ -34,49 +34,26 @@ internal object EpgScheduleDetails {
                         scheduleCycleStart(it) == latestBasicCycles[it.serviceKey to scheduleFamily(it.source)]
                 }
             val absent = absentScheduleDetails(sameOccurrence, preferredBasics, completeSchedules, detailTableDays)
-            val absentCycles =
-                preferredBasics
-                    .filter { basis -> absent.keys.any { matchesBasicTable(it, basis.source) } }
-                    .associate { scheduleFamily(it.source) to scheduleCycleStart(it) }
-            val candidates =
-                detailCandidates(sameOccurrence, absentCycles)
-                    .sortedWith(
-                        compareBy<AribEvent> { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-                            .thenBy {
-                                if (EpgSectionPolicy.isExtendedSchedule(it.source.tableId)) {
-                                    scheduleCycleStart(it)
-                                } else {
-                                    Long.MIN_VALUE
-                                }
-                            }.thenBy { matchesBasicSchedule(it, preferredBasics) },
-                    ).asReversed()
-            val merged = mergeExtendedLanguages(basic, candidates)
             val observations =
-                (absent + merged.observedScheduleDetails).mapValues { (source, details) ->
-                    val table = completeSchedules[Triple(basic.serviceKey, source.tableId, source.pid)]
-                    details.copy(tableComplete = table?.version == source.version)
-                }
-            merged.copy(observedScheduleDetails = observations)
-        }
-    }
-
-    private fun detailCandidates(
-        events: List<AribEvent>,
-        absentCycles: Map<Pair<TsPid, Int>, Long>,
-    ): List<AribEvent> {
-        // 同じ放送回の新しい表だけを使う。不完全な新版からは既存行の削除を確定しない。
-        val latestCycles = absentCycles.toMutableMap()
-        events
-            .filter { EpgSectionPolicy.isExtendedSchedule(it.source.tableId) }
-            .forEach { event ->
-                latestCycles.merge(scheduleFamily(event.source), scheduleCycleStart(event), ::maxOf)
-            }
-        return events.filter {
-            if (EpgSectionPolicy.isExtendedSchedule(it.source.tableId)) {
-                scheduleCycleStart(it) == latestCycles[scheduleFamily(it.source)]
-            } else {
-                it.descriptors.extendedItems.isNotEmpty() || it.descriptors.extendedTexts.isNotEmpty()
-            }
+                sameOccurrence
+                    .filter {
+                        EpgSectionPolicy.isExtendedSchedule(it.source.tableId) ||
+                            it.descriptors.extendedTexts.isNotEmpty() ||
+                            it.descriptors.extendedItems.isNotEmpty()
+                    }.associate { event ->
+                        val source = event.source
+                        val table = completeSchedules[Triple(basic.serviceKey, source.tableId, source.pid)]
+                        val preferred =
+                            preferredBasics.any {
+                                matchesBasicTable(source, it.source) && scheduleFirstDay(event) == scheduleFirstDay(it)
+                            }
+                        source to
+                            event.descriptors.scheduleDetailObservation(
+                                tableComplete = table?.version == source.version,
+                                preferred = preferred,
+                            )
+                    }
+            basic.copy(observedScheduleDetails = absent + observations)
         }
     }
 
@@ -93,14 +70,6 @@ internal object EpgScheduleDetails {
         detail: AribProgramSource,
         basic: AribProgramSource,
     ): Boolean = detail.pid == basic.pid && detail.tableId == basic.tableId + 8
-
-    private fun matchesBasicSchedule(
-        event: AribEvent,
-        basics: List<AribEvent>,
-    ): Boolean =
-        basics.any {
-            matchesBasicTable(event.source, it.source) && scheduleFirstDay(it) == scheduleFirstDay(event)
-        }
 
     // 取得済み番組から掲載初日を照合できる完全表だけで欠落を通知する。
     @Suppress("MagicNumber", "DestructuringDeclaration")
@@ -122,7 +91,7 @@ internal object EpgScheduleDetails {
                 val days = detailTableDays[key]
                 if (days != setOf(firstDay)) return@mapNotNull null
                 source.copy(tableId = detail.tableId, version = detail.version) to
-                    AribScheduleDetailObservation(emptySet(), complete = true)
+                    AribScheduleDetailObservation(complete = true, tableComplete = true)
             }.toMap()
     }
 
@@ -139,47 +108,17 @@ internal object EpgScheduleDetails {
     @Suppress("MagicNumber")
     private fun scheduleCycleStart(event: AribEvent): Long =
         scheduleFirstDay(event)?.minus((event.source.tableId and 7) * 4) ?: Long.MIN_VALUE
-
-    // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
-    @Suppress("DestructuringDeclaration")
-    private fun mergeExtendedLanguages(
-        basic: AribEvent,
-        candidates: List<AribEvent>,
-    ): AribEvent {
-        val texts = mutableListOf<AribExtendedEventText>()
-        val items = mutableListOf<AribExtendedItem>()
-        val seenLanguages = mutableSetOf<String>()
-        val observedScheduleDetails = linkedMapOf<AribProgramSource, AribScheduleDetailObservation>()
-        for (candidate in candidates) {
-            val (_, candidateTexts, candidateItems) = candidate.descriptors
-            // 同じ言語の本文と項目は同じ記述子群から採り、別言語は残す。
-            val schedule = EpgSectionPolicy.isExtendedSchedule(candidate.source.tableId)
-            val descriptors = candidate.descriptors
-            val excluded = seenLanguages + descriptors.incompleteExtendedLanguages
-            val selectedTexts =
-                candidateTexts.filter { descriptors.extendedLanguagesComplete && it.languageCode !in excluded }
-            val selectedItems =
-                candidateItems.filter { descriptors.extendedLanguagesComplete && it.languageCode !in excluded }
-            texts += selectedTexts
-            items += selectedItems
-            val languages = selectedTexts.map { it.languageCode }.toMutableSet()
-            selectedItems.mapTo(languages) { it.languageCode }
-            seenLanguages += languages
-            if (schedule) {
-                observedScheduleDetails[candidate.source] = descriptors.scheduleDetailObservation(languages)
-            }
-        }
-        return basic.copy(
-            descriptors = basic.descriptors.copy(extendedItems = items, extendedTexts = texts),
-            observedScheduleDetails = observedScheduleDetails,
-        )
-    }
 }
 
-internal fun AribEventDescriptors.scheduleDetailObservation(languages: Set<String>): AribScheduleDetailObservation =
+internal fun AribEventDescriptors.scheduleDetailObservation(
+    tableComplete: Boolean = false,
+    preferred: Boolean = false,
+): AribScheduleDetailObservation =
     AribScheduleDetailObservation(
-        languages,
         complete = extendedLanguagesComplete,
-        presentLanguages = (extendedTexts.map { it.languageCode } + extendedItems.map { it.languageCode }).toSet(),
+        extendedTexts = extendedTexts,
+        extendedItems = extendedItems,
+        tableComplete = tableComplete,
         incompleteLanguages = incompleteExtendedLanguages,
+        preferred = preferred,
     )

@@ -529,7 +529,11 @@ class TvProviderWriter private constructor(
                         val existingEntry = matchingExistingEntry(program)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
                         val blocked = blockedByPf(program, existingEntry, pfRows)
-                        val hasExtended = program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty()
+                        val hasExtended =
+                            program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty() ||
+                                program.observedScheduleDetails.values.any {
+                                    it.extendedTexts.isNotEmpty() || it.extendedItems.isNotEmpty()
+                                }
                         val extendedSchedule = EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
                         val detailOnly = blocked || extendedSchedule
                         if (blocked) allProgramsStored = false

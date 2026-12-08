@@ -159,6 +159,8 @@ object ProviderDataBridge {
     ): ProviderDataResult {
         val request =
             runCatching {
+                runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
+                    .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
                 programRequest(program, updateOnlyExtended, retainMissingShortEvents)
             }.getOrElse { error ->
                 return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
@@ -174,8 +176,7 @@ object ProviderDataBridge {
         retainMissingShortEvents: Boolean,
     ): String {
         val descriptors = program.descriptors
-        runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
-            .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
+        val hasCandidates = program.observedScheduleDetails.isNotEmpty()
         val request =
             JSONObject()
                 .put("schema", "maleicacid.tv.programRequest")
@@ -199,7 +200,7 @@ object ProviderDataBridge {
                         .put("requiresCas", program.requiresCas)
                         .put("source", "SI_SEMANTICS"),
                 ).put("casFactsCanonicalJson", program.casFactsCanonicalJson ?: JSONObject.NULL)
-                .put("extendedItems", toExtendedItemsArray(descriptors.extendedItems))
+                .put("extendedItems", if (hasCandidates) JSONArray() else toExtendedItemsArray(descriptors.extendedItems))
                 .put("genres", genresJson(program))
                 .put("eventGroups", toEventGroupsArray(descriptors.eventGroups))
                 .put("linkage", toLinkageArray(descriptors.linkage))
@@ -207,7 +208,7 @@ object ProviderDataBridge {
                 .put("series", toSeriesObject(descriptors))
                 .put("seriesCandidatesCanonicalJson", descriptors.seriesCandidatesCanonicalJson ?: JSONObject.NULL)
                 .put("shortEvents", toShortEventsArray(descriptors.shortEvents))
-                .put("extendedTexts", toExtendedTextsArray(descriptors.extendedTexts))
+                .put("extendedTexts", if (hasCandidates) JSONArray() else toExtendedTextsArray(descriptors.extendedTexts))
                 .put("observedScheduleDetails", observedScheduleDetails(program))
                 .put(
                     "diagnostics",
@@ -239,10 +240,14 @@ object ProviderDataBridge {
                     .put("pid", source.pid.value)
                     .put("tableId", source.tableId)
                     .put("sectionNumber", source.sectionNumber)
-                    .put("languages", JSONArray(observation.languages))
                     .put("complete", observation.complete)
-                    .put("presentLanguages", JSONArray(observation.presentLanguages))
-                    .put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
+                    .put(
+                        "descriptors",
+                        JSONObject()
+                            .put("extendedTexts", toExtendedTextsArray(observation.extendedTexts))
+                            .put("extendedItems", toExtendedItemsArray(observation.extendedItems))
+                            .put("preferred", observation.preferred),
+                    ).put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
                     .put("tableComplete", observation.tableComplete)
             },
         )
