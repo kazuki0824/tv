@@ -540,7 +540,11 @@ class TvProviderWriter private constructor(
                         val missingDetailTarget = sameOccurrence == null && (blocked || existingEntry != null)
                         val mayRemoveDetails = sameOccurrence != null && (extendedSchedule || program.observedScheduleDetails.isNotEmpty())
                         val skipDetail = detailOnly && ((!hasExtended && !mayRemoveDetails) || missingDetailTarget)
-                        val oldValues = sameOccurrence?.values?.takeUnless { skipDetail }
+                        if (skipDetail) {
+                            if (hasExtended || !extendedSchedule) allProgramsStored = false
+                            return@mapNotNull null
+                        }
+                        val oldValues = sameOccurrence?.values
                         val oldData = oldValues?.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
                         val encoded =
                             when (
@@ -564,10 +568,6 @@ class TvProviderWriter private constructor(
                                     return@mapNotNull null
                                 }
                             }
-                        if (skipDetail) {
-                            if (hasExtended || !extendedSchedule) allProgramsStored = false
-                            return@mapNotNull null
-                        }
                         if (!blocked && program.source.tableId != EIT_PF_ACTUAL) supplementalKeys += key
                         val writeValues = if (oldData != null && detailOnly) ContentValues() else ContentValues(values)
                         writeValues.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)

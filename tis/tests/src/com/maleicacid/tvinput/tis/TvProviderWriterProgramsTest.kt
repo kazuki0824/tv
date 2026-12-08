@@ -878,7 +878,26 @@ class TvProviderWriterProgramsTest {
         )
         verifyStoredPresentRatingWinsOverlappingSchedule()
         verifyStoredExtendedScheduleCannotMaskRating()
+        verifyBlockedProgramDoesNotAbortServiceWrite()
         verifyExplicitEmptySupplementalColumns()
+    }
+
+    private fun verifyBlockedProgramDoesNotAbortServiceWrite() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blocked =
+            second.copy(
+                eventId = 12,
+                stableIdentity = second.stableIdentity.replace("\"eventId\":11", "\"eventId\":12"),
+                source = second.source.copy(tableId = 0x4f),
+                casFactsCanonicalJson = "{broken",
+            )
+        val result = writer.upsertPrograms(listOf(first.copy(title = "改題"), blocked))
+        check(result.failures.isEmpty() && result.inserted == 0 && result.updated == 1)
+        check(first.serviceKey !in result.succeededServiceKeys)
+        val titles = store.programs.values.map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
+        check(titles.toSet() == setOf("改題", second.title))
     }
 
     private fun verifyExplicitEmptySupplementalColumns() {
@@ -1212,12 +1231,7 @@ class TvProviderWriterProgramsTest {
         check(store.programUpdateCount == 0)
         check(store.programs == before)
 
-        val invalid =
-            second.copy(
-                startTimeMillis = first.startTimeMillis,
-                source = second.source.copy(tableId = 0x60),
-                casFactsCanonicalJson = "{broken",
-            )
+        val invalid = second.copy(casFactsCanonicalJson = "{broken")
         val window =
             ProgramPublishCoordinator.EpgUpdateWindow(
                 first.serviceKey,
