@@ -1981,7 +1981,8 @@ mod provider_data_tests {
             "groupType":1,"events":[{"serviceId":2,"eventId":3}],
             "otherNetworkEvents":[],"privateDataHex":"","parseStatus":"OK"
         }]);
-        let merged = build_program_provider_data(&update.to_string(), Some(existing.json.as_bytes()));
+        let merged =
+            build_program_provider_data(&update.to_string(), Some(existing.json.as_bytes()));
         assert!(merged.success, "{merged:?}");
         let stored: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
         assert_eq!(stored["shortEvents"], initial["shortEvents"]);
@@ -1989,7 +1990,8 @@ mod provider_data_tests {
         assert_eq!(merged.description_merge.unwrap()["shortLanguage"], "jpn");
 
         update["retainMissingShortEvents"] = serde_json::json!(false);
-        let authoritative = build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
+        let authoritative =
+            build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
         assert!(authoritative.success, "{authoritative:?}");
         let stored: serde_json::Value = serde_json::from_str(&authoritative.json).unwrap();
         assert_eq!(stored["shortEvents"], serde_json::json!([]));
@@ -1998,7 +2000,8 @@ mod provider_data_tests {
         update["shortEvents"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"eng","title":"","text":""}
         ]);
-        let explicit = build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
+        let explicit =
+            build_program_provider_data(&update.to_string(), Some(merged.json.as_bytes()));
         assert!(explicit.success, "{explicit:?}");
         let stored: serde_json::Value = serde_json::from_str(&explicit.json).unwrap();
         assert_eq!(stored["shortEvents"], update["shortEvents"]);

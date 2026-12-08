@@ -623,6 +623,7 @@ object ProviderDataBridge {
         program: ProgramRecord,
         existing: ByteArray? = null,
         updateOnlyExtended: Boolean = false,
+        retainMissingShortEvents: Boolean = false,
     ): ProviderDataResult
     fun extractProgramKeyResult(rawBytes: ByteArray): ProgramKeyResult?
     fun buildChannelProviderData(channel: ChannelRecord): ProviderDataResult

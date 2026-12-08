@@ -398,23 +398,34 @@ class TvProviderWriterProgramsTest {
                 source = first.source.copy(tableId = table),
                 title = "春の特集",
                 shortDescription = "番組概要",
-                descriptors = ProgramDescriptors(shortEvents = listOf(AribShortEventText("jpn", "春の特集", "番組概要"))),
+                description = "日本語の詳細",
+                descriptors =
+                    ProgramDescriptors(
+                        shortEvents = listOf(AribShortEventText("jpn", "春の特集", "番組概要")),
+                        extendedTexts =
+                            listOf(
+                                AribExtendedEventText("eng", "English details"),
+                                AribExtendedEventText("jpn", "日本語の詳細"),
+                            ),
+                    ),
             )
         check(writer.upsertProgramsForWindows(listOf(baseline), emptyList()).inserted == 1)
-        val missing = baseline.copy(title = "", shortDescription = "", descriptors = ProgramDescriptors())
+        val missing =
+            baseline.copy(
+                source = baseline.source.copy(version = baseline.source.version + 1),
+                title = "",
+                shortDescription = "",
+                description = "",
+                descriptors = ProgramDescriptors(),
+            )
         check(writer.upsertProgramsForWindows(listOf(missing), emptyList()).updated == 1)
+        check(writer.upsertProgramsForWindows(listOf(missing), emptyList()).skippedUnchanged == 1)
         val titleColumn = TvContract.Programs.COLUMN_TITLE
         val summaryColumn = TvContract.Programs.COLUMN_SHORT_DESCRIPTION
-        check(
-            store.programs.values
-                .single()
-                .getAsString(titleColumn) == baseline.title,
-        )
-        check(
-            store.programs.values
-                .single()
-                .getAsString(summaryColumn) == baseline.shortDescription,
-        )
+        val preserved = store.programs.values.single()
+        check(preserved.getAsString(titleColumn) == baseline.title)
+        check(preserved.getAsString(summaryColumn) == baseline.shortDescription)
+        check(preserved.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == baseline.description)
 
         val title = if (clearTitle) "" else "新しい番組名"
         val summary = if (clearTitle) "新しい概要" else ""
