@@ -362,7 +362,7 @@ class TunerController(
             tvInputSessionId,
             sessionContext,
             onCaptionInputOpening = ::beginCaptionInput,
-            onCaptionInputClosed = ::forgetEmptyCaptionInput,
+            forgetEmptyCaptionInput = ::forgetEmptyCaptionInput,
             isCaptionInputCurrent = ::isCaptionInputCurrent,
         )
 
@@ -2111,7 +2111,10 @@ class TunerController(
         if (!accepted || section.firstOrNull() != PMT) return
         val previous = lastCheckedCaptionPmt
         val previouslyChecked = previous?.pid == pid && section.contentEquals(previous.section)
-        if (previouslyChecked && !playbackPipeline.hasPendingCaptionClose()) return
+        if (previouslyChecked) {
+            playbackPipeline.retryPendingCaptionClose()
+            return
+        }
         val channel = currentTune?.takeIf { it.uri != null || tvInputSessionId != null } ?: return
         val snapshot =
             sectionIngestController?.registrationForCompletePmt(pid, channel.serviceKey.serviceId, section) ?: return

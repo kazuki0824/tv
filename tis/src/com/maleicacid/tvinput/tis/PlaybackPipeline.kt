@@ -46,7 +46,7 @@ class PlaybackPipeline(
     private val sessionId: String?,
     private val sessionContext: Context? = null,
     private val onCaptionInputOpening: (AribElementaryStream) -> CaptionInputOpening = { CaptionInputOpening() },
-    private val onCaptionInputClosed: (AribElementaryStream) -> Unit = {},
+    private val forgetEmptyCaptionInput: (AribElementaryStream) -> Unit = {},
     private val isCaptionInputCurrent: (AribElementaryStream) -> Boolean = { true },
 ) : AutoCloseable {
     class CaptionInputOpening internal constructor(
@@ -1235,7 +1235,8 @@ class PlaybackPipeline(
         if (superimpose) superimposeFilter = null else subtitleFilter = null
         runCatching {
             resourceCleanup.retry()
-            closeFilter(source, owner = previous) { previous?.let(onCaptionInputClosed) }
+            if (source != null) previous?.let(forgetEmptyCaptionInput)
+            closeFilter(source, owner = previous)
             cancelCaptionManagementExpiry(trackId)
             onSubtitleContinuityLost(playbackGeneration, trackId)
             resourceCleanup.requireComplete()
@@ -3848,8 +3849,8 @@ class PlaybackPipeline(
         closeFilter(previousVideoFilter)
         closeFilter(previousAudioFilter)
         val selection = activeSelection
-        closeFilter(previousSubtitleFilter, owner = selection?.subtitle) { selection?.subtitle?.let(onCaptionInputClosed) }
-        closeFilter(previousSuperimposeFilter, owner = selection?.superimpose) { selection?.superimpose?.let(onCaptionInputClosed) }
+        closeFilter(previousSubtitleFilter, owner = selection?.subtitle) { selection?.subtitle?.let(forgetEmptyCaptionInput) }
+        closeFilter(previousSuperimposeFilter, owner = selection?.superimpose) { selection?.superimpose?.let(forgetEmptyCaptionInput) }
         executor.discardDataCallbacks()
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=MEDIASYNC")
         val sync = mediaSync

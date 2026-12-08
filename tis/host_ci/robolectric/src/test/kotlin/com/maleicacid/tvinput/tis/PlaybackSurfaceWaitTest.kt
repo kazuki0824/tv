@@ -690,8 +690,15 @@ class PlaybackSurfaceWaitTest {
         check(native.closes == 1 && native.unreadBytes == 4 && pipeline.hasPendingCaptionClose())
         postCaptionPesEvent(filter, 4)
         native.closeResult = Tuner.RESULT_SUCCESS
-        val withoutCaption = sectionBytes("02b0120001e70000e102f00003e102f0008d9e8e12")
-        controller.onSection(pmtPid, withoutCaption)
+        val withoutCaption = sectionBytes("02b0120001e70000e101f00003e101f00063151ec5")
+        var notified = false
+        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        executor.callControl(5_000L) {
+            controller.onSection(pmtPid, withoutCaption)
+            check(notified && native.closes == 1)
+        }
+        executor.callControl(5_000L) {}
         check(native.closes == 2 && native.unreadBytes == 0 && native.readSizes.isEmpty())
         check(!pipeline.hasPendingCaptionClose())
         controller.onSection(pmtPid, withoutCaption)
@@ -732,8 +739,15 @@ class PlaybackSurfaceWaitTest {
         controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         executor.callControl(5_000L) {
-            controller.onSection(pmtPid, sectionBytes("02b0120001ed0000e101f00003e101f000534fc0f9"))
+            val updated = sectionBytes("02b0120001ed0000e101f00003e101f000534fc0f9")
+            controller.onSection(pmtPid, updated)
             check(notified && cancelled.closes == 1)
+            val checked = checkNotNull(ReflectionHelpers.getField<Any?>(controller, "lastCheckedCaptionPmt"))
+            repeat(4) {
+                controller.onSection(pmtPid, updated)
+                check(ReflectionHelpers.getField<Any>(controller, "lastCheckedCaptionPmt") === checked)
+            }
+            check(cancelled.closes == 1)
         }
         executor.callControl(5_000L) {}
         check(cancelled.closes == 2 && cancelled.unreadBytes == 0 && cancelled.readSizes.isEmpty())
