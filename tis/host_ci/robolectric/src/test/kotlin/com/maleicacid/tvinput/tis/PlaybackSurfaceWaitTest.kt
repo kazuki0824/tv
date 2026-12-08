@@ -212,7 +212,20 @@ class PlaybackSurfaceWaitTest {
             val actual = overlayPixels(overlay)
             val expected = referencePixels(viewport, statement, management)
             check(expected.any { it ushr 24 != 0 } && actual.contentEquals(expected))
-            if (distinguishUnprimed) check(!actual.contentEquals(referencePixels(viewport, statement, null)))
+            if (distinguishUnprimed) {
+                check(!actual.contentEquals(referencePixels(viewport, statement, null)))
+                val publications = published.size
+                val selections = selected.size
+                ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
+                val replacement = beginCaptionInput(controller, stream)
+                deliver(session, sourceId, management, input = replacement)
+                awaitCaption()
+                val rebound = ReflectionHelpers.getField<TunerController.TisTrack?>(caption, "selectedTrack")
+                checkNotNull(replacement.parser)
+                check(rebound?.captionFactParser === replacement.parser)
+                check(published.size == publications)
+                check(selected.size == selections)
+            }
             if (resumedManagement != null) {
                 fireCaptionExpiry(checkNotNull(retiredAlarm), session, pipeline)
                 awaitCaption()
@@ -346,24 +359,41 @@ class PlaybackSurfaceWaitTest {
                     ),
                 )
             ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
-            deliver(session, "subtitle:276", management)
+            val removed = AribElementaryStream(TsPid(0x114), 0x06, 0x31, null, null, isCaption = true)
+            set(controller, "tuneAccepted", true)
+            val retired = beginCaptionInput(controller, removed)
+            ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
+            check(!retired.isCurrent)
+            deliver(session, "subtitle:276:49", management, input = retired)
             check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
             check(ReflectionHelpers.getField<String?>(session, "selectedSubtitleTrackId") == null)
         }
     }
+
+    private fun beginCaptionInput(
+        controller: TunerController,
+        stream: AribElementaryStream,
+    ): PlaybackPipeline.CaptionInput =
+        ReflectionHelpers.callInstanceMethod(
+            controller,
+            "beginCaptionInput",
+            ReflectionHelpers.ClassParameter.from(AribElementaryStream::class.java, stream),
+        )
 
     private fun deliver(
         session: MaleicacidLiveSession,
         sourceId: String,
         pes: RealTsCaptionFactTest.CaptionPes,
         generation: Long = 7L,
+        input: PlaybackPipeline.CaptionInput? = null,
     ) {
         val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
         val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
         val callback: (Long, String, PlaybackPipeline.CaptionInput, ByteArray, CaptionTimestamp) -> Unit =
             ReflectionHelpers.getField(pipeline, "onSubtitlePes")
-        val input = captionInputsOf(controller)[TsPid(sourceId.substringAfter(':').toInt())] ?: return
-        callback(generation, sourceId, input, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
+        val pid = TsPid(sourceId.substringAfter(':').substringBefore(':').toInt())
+        val source = input ?: captionInputsOf(controller).getValue(pid)
+        callback(generation, sourceId, source, pes.payload, CaptionTimestamp.Pts(CaptionPtsMillis(pes.ptsMillis)))
         awaitSession(session)
     }
 

@@ -1127,7 +1127,8 @@ class MaleicacidLiveSession(
                 builder.build()
             }
         val projectedTrackSet = projectedTracks.toSet()
-        if (projectedTrackSet != publishedTracks) {
+        val tracksChanged = projectedTrackSet != publishedTracks
+        if (tracksChanged) {
             publishedTracks = projectedTrackSet
             notifyTracksChanged(projectedTracks)
             // トラック集合が変わらないSI更新では、選択通知も繰り返さない。
@@ -1147,18 +1148,22 @@ class MaleicacidLiveSession(
                 it.audioPresentation?.let { presentation -> dualMonoPresentation = presentation }
                 notifyTrackSelected(TvTrackInfo.TYPE_AUDIO, it.id)
             }
-            updateSubtitleSelection(tracks)
         }
+        // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
+        updateSubtitleSelection(tracks, notifySelection = tracksChanged)
         updateSuperimposeSelection(service)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun updateSubtitleSelection(tracks: List<TunerController.TisTrack>) {
+    private fun updateSubtitleSelection(
+        tracks: List<TunerController.TisTrack>,
+        notifySelection: Boolean = true,
+    ) {
         if (subtitleExplicitlyDisabled) {
             selectedSubtitleTrackId = null
             captionController.selectTrack(null)
-            notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
+            if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
             return
         }
         val selected =
@@ -1167,7 +1172,7 @@ class MaleicacidLiveSession(
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
         if (selected != null) selectedSubtitleTrackId = selected.id
         captionController.selectTrack(selected)
-        notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
+        if (notifySelection) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
