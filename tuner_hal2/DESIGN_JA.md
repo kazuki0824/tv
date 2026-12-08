@@ -453,7 +453,7 @@ ISDB-S symbol-rateの公開capability値と入力受付条件は`../TUNER_HAL_DE
 | demuxとpacket処理 | `demux/` |
 | descrambler | `descrambler/` |
 | FMQ | `fmq/`、`fmq_shim/` |
-| 資源台帳 | `resource_ledger/` |
+| 公開オブジェクトの寿命・資源上限 | `service_runtime/src/object_table.rs`、`service_runtime/src/capability_snapshot.rs` |
 | 共通の値型 | `common/` |
 | Android公開設定 | `manifest/`、`init/`、`sepolicy/`、`config/` |
 
