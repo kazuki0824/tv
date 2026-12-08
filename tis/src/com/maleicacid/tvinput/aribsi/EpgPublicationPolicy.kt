@@ -129,6 +129,8 @@ internal class EpgPublicationPolicy {
         }
     }
 
+    // AribEventの多数の位置引数を飛ばす分解代入を避け、送出元と記述子を名前で参照する。
+    @Suppress("DestructuringDeclaration")
     private fun mergeExtendedLanguages(
         basic: AribEvent,
         candidates: List<AribEvent>,
