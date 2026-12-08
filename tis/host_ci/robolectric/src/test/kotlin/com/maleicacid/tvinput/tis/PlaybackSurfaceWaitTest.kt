@@ -658,7 +658,81 @@ class PlaybackSurfaceWaitTest {
             verifyOpeningCaptionDoesNotResumeAfterReturning(controller, pipeline, selection, pmtPid, nativeTuner)
             verifyClosedEmptyCaptionDoesNotDelaySi(controller, pipeline, selection, pmtPid)
             verifyPmtReplayRetriesFailedCaptionClose(controller, pipeline, pmtPid)
+            verifyPmtRetriesFailedCloseAfterSwitch(controller, pipeline, selection, pmtPid)
+            verifyPmtRetriesFailedCloseAfterOpening(controller, pipeline, selection, pmtPid, nativeTuner)
         }
+    }
+
+    private fun verifyPmtRetriesFailedCloseAfterSwitch(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+    ) {
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001e30000e102f00003e102f00006e114f008520131fd03000801509f6cea"),
+        )
+        controller.refreshCaptionInputs(selection, pipeline.playbackGeneration)
+        val filter = ReflectionHelpers.getField<Filter>(pipeline, "subtitleFilter")
+        val native = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter)
+        native.offer(byteArrayOf(0, 0, 1, 0))
+        native.closeResult = Tuner.RESULT_UNKNOWN_ERROR
+        controller.onSection(
+            pmtPid,
+            sectionBytes(
+                "02b02c0001e50000e102f00003e102f00006e114f008520131fd03000801" +
+                    "06e112f008520130fd030008010e7b71b6",
+            ),
+        )
+        val preferred = checkNotNull(selection.subtitle).copy(elementaryPid = TsPid(0x112), componentTag = 0x30)
+        controller.refreshCaptionInputs(selection.copy(subtitle = preferred), pipeline.playbackGeneration)
+        check(native.closes == 1 && native.unreadBytes == 4 && pipeline.hasPendingCaptionClose())
+        postCaptionPesEvent(filter, 4)
+        native.closeResult = Tuner.RESULT_SUCCESS
+        val withoutCaption = sectionBytes("02b0120001e70000e102f00003e102f0008d9e8e12")
+        controller.onSection(pmtPid, withoutCaption)
+        check(native.closes == 2 && native.unreadBytes == 0 && native.readSizes.isEmpty())
+        check(!pipeline.hasPendingCaptionClose())
+        controller.onSection(pmtPid, withoutCaption)
+        check(native.closes == 2)
+    }
+
+    private fun verifyPmtRetriesFailedCloseAfterOpening(
+        controller: TunerController,
+        pipeline: PlaybackPipeline,
+        selection: TunerController.AvStreamSelection,
+        pmtPid: TsPid,
+        tuner: PlaybackFilterAdmissionTest.NativeTuner,
+    ) {
+        controller.onSection(
+            pmtPid,
+            sectionBytes("02b01f0001e90000e102f00003e102f00006e114f008520131fd03000801b9a2302d"),
+        )
+        val withoutCaption = sectionBytes("02b0120001eb0000e102f00003e102f000adf21a3a")
+        lateinit var cancelled: PlaybackFilterAdmissionTest.NativeFilter
+        tuner.duringPesOpen = { filter ->
+            cancelled = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter)
+            cancelled.closeResult = Tuner.RESULT_UNKNOWN_ERROR
+            cancelled.onStart = {
+                cancelled.offer(byteArrayOf(0, 0, 1, 0))
+                postCaptionPesEvent(filter, 4)
+                controller.onSection(pmtPid, withoutCaption)
+            }
+        }
+        try {
+            controller.refreshCaptionInputs(selection, pipeline.playbackGeneration)
+        } finally {
+            tuner.duringPesOpen = null
+        }
+        check(cancelled.closes == 1 && cancelled.unreadBytes == 4 && pipeline.hasPendingCaptionClose())
+        check(ReflectionHelpers.getField<Filter?>(pipeline, "subtitleFilter") == null)
+        cancelled.closeResult = Tuner.RESULT_SUCCESS
+        controller.onSection(pmtPid, withoutCaption)
+        check(cancelled.closes == 2 && cancelled.unreadBytes == 0 && cancelled.readSizes.isEmpty())
+        check(!pipeline.hasPendingCaptionClose())
+        controller.onSection(pmtPid, withoutCaption)
+        check(cancelled.closes == 2)
     }
 
     private fun verifyPmtReplayRetriesFailedCaptionClose(

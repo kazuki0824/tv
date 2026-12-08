@@ -1138,7 +1138,7 @@ class PlaybackPipeline(
         forgetManagement: (TsPid) -> Unit,
     ): Boolean =
         runOnPlaybackExecutorBlocking {
-            var complete = true
+            resourceCleanup.retryOwnedBy { it is AribElementaryStream }
             for (stream in removed()) {
                 val pid = stream.elementaryPid
                 val superimposed = TunerSelectionPolicy.isSuperimposeStream(stream)
@@ -1167,15 +1167,19 @@ class PlaybackPipeline(
                     }
                 cancelCaptionManagementExpiry(sourceId)
                 val closed =
-                    if (filter == null) resourceCleanup.retryOwnedBy(stream) else closeFilter(filter, owner = stream)
-                if (closed) {
-                    forgetManagement(pid)
-                } else {
-                    complete = false
-                }
+                    if (filter != null) {
+                        closeFilter(filter, owner = stream)
+                    } else {
+                        !resourceCleanup.hasPendingOwnedBy { owner ->
+                            owner is AribElementaryStream && stream.sameCaptionSource(owner)
+                        }
+                    }
+                if (closed) forgetManagement(pid)
             }
-            complete
+            !hasPendingCaptionClose()
         }
+
+    fun hasPendingCaptionClose(): Boolean = resourceCleanup.hasPendingOwnedBy { it is AribElementaryStream }
 
     fun refreshCaptionInputs(
         generation: Long,
@@ -1214,7 +1218,7 @@ class PlaybackPipeline(
         if (superimpose) superimposeFilter = null else subtitleFilter = null
         runCatching {
             resourceCleanup.retry()
-            closeFilter(source) { previous?.let(onCaptionInputClosed) }
+            closeFilter(source, owner = previous) { previous?.let(onCaptionInputClosed) }
             cancelCaptionManagementExpiry(trackId)
             onSubtitleContinuityLost(playbackGeneration, trackId)
             resourceCleanup.requireComplete()
@@ -1377,7 +1381,7 @@ class PlaybackPipeline(
                 rollback = {
                     if (superimpose && superimposeFilter === filter) superimposeFilter = null
                     if (!superimpose && subtitleFilter === filter) subtitleFilter = null
-                    closeFilter(filter)
+                    closeFilter(filter, owner = stream)
                 },
             )
             filter
@@ -3827,8 +3831,8 @@ class PlaybackPipeline(
         closeFilter(previousVideoFilter)
         closeFilter(previousAudioFilter)
         val selection = activeSelection
-        closeFilter(previousSubtitleFilter) { selection?.subtitle?.let(onCaptionInputClosed) }
-        closeFilter(previousSuperimposeFilter) { selection?.superimpose?.let(onCaptionInputClosed) }
+        closeFilter(previousSubtitleFilter, owner = selection?.subtitle) { selection?.subtitle?.let(onCaptionInputClosed) }
+        closeFilter(previousSuperimposeFilter, owner = selection?.superimpose) { selection?.superimpose?.let(onCaptionInputClosed) }
         executor.discardDataCallbacks()
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=MEDIASYNC")
         val sync = mediaSync

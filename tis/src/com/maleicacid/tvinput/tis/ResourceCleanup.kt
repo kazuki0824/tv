@@ -42,9 +42,13 @@ internal class ResourceCleanup {
         retryMatching { true }
     }
 
-    fun retryOwnedBy(owner: Any): Boolean {
-        retryMatching { it.owner === owner }
-        return synchronized(pending) { pending.none { it.owner === owner } }
+    fun hasPendingOwnedBy(matches: (Any?) -> Boolean): Boolean =
+        synchronized(pending) {
+            pending.any { matches(it.owner) }
+        }
+
+    fun retryOwnedBy(matches: (Any?) -> Boolean) {
+        retryMatching { matches(it.owner) }
     }
 
     private fun retryMatching(matches: (Pending) -> Boolean) {

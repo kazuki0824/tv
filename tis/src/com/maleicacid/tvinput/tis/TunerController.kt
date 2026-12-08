@@ -2110,7 +2110,8 @@ class TunerController(
     ) {
         if (!accepted || section.firstOrNull() != PMT) return
         val previous = lastCheckedCaptionPmt
-        if (previous?.pid == pid && section.contentEquals(previous.section)) return
+        val previouslyChecked = previous?.pid == pid && section.contentEquals(previous.section)
+        if (previouslyChecked && !playbackPipeline.hasPendingCaptionClose()) return
         val channel = currentTune?.takeIf { it.uri != null || tvInputSessionId != null } ?: return
         val snapshot =
             sectionIngestController?.registrationForCompletePmt(pid, channel.serviceKey.serviceId, section) ?: return
@@ -2150,13 +2151,14 @@ class TunerController(
                         captionOpening = null
                     }
                 }
-                val removesOpenInput =
-                    captionStreamsByPid.values.any { stream ->
-                        !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
-                    }
+                val needsCleanup =
+                    playbackPipeline.hasPendingCaptionClose() ||
+                        captionStreamsByPid.values.any { stream ->
+                            !stream.sameCaptionSource(allowedDuringRetirement[stream.elementaryPid])
+                        }
                 lastCheckedCaptionPmt =
-                    if (removesOpenInput) CaptionPmt(pid, null, allowedDuringRetirement) else current
-                removesOpenInput
+                    if (needsCleanup) CaptionPmt(pid, null, allowedDuringRetirement) else current
+                needsCleanup
             }
         if (!needsRetirement) return
         val retired =
