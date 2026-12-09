@@ -1962,10 +1962,13 @@ class PlaybackPipeline(
         failPlayback(playbackGeneration, failure, detail)
     }
 
-    private fun onCompressedInputQueued(sample: MediaSample) {
+    private fun onCompressedInputQueued(
+        sample: MediaSample,
+        verifiedAacFormat: MediaFormat?,
+    ) {
         if (sample.isAudio) {
             audioInputQueued = true
-            audioDecoder?.onAacInputQueued(sample)
+            audioDecoder?.onAacInputQueued(verifiedAacFormat)
         } else {
             videoInputQueued = true
         }
@@ -2690,6 +2693,12 @@ class PlaybackPipeline(
             inputSubmission = null
             val sample = submission.sample
             if (submission.queued) {
+                val verifiedAacFormat =
+                    sample.verifiedAacFormat.takeIf {
+                        !stopping && sample.verifiedAacInputCurrent?.invoke() == true
+                    }
+                sample.verifiedAacInputCurrent = null
+                sample.verifiedAacFormat = null
                 queuedSamples[submission.index] = sample
                 if (!stopping) {
                     backpressureStartedAtMs = null
@@ -2709,7 +2718,7 @@ class PlaybackPipeline(
                                 "inputCount=$inputCount returnedCount=$returnedCount",
                         )
                     }
-                    onCompressedInputQueued(sample)
+                    onCompressedInputQueued(sample, verifiedAacFormat)
                 }
             } else {
                 releaseMediaSample(sample)
@@ -3312,11 +3321,9 @@ class PlaybackPipeline(
                 }
         }
 
-        fun onAacInputQueued(sample: MediaSample) {
+        fun onAacInputQueued(verifiedFormat: MediaFormat?) {
             // 受信しただけのPCEを、Codecに適用済みの構成として扱わない。
-            val format = sample.verifiedAacFormat.takeIf { sample.verifiedAacInputCurrent?.invoke() == true }
-            sample.verifiedAacInputCurrent = null
-            val asc = format?.let(::aacAsc) ?: return
+            val asc = verifiedFormat?.let(::aacAsc) ?: return
             submittedAacAsc = asc.takeUnless { it.contentEquals(configuredAacAsc) }
         }
 
@@ -4264,13 +4271,15 @@ class PlaybackPipeline(
             saved: AacFramePresentationDto?,
             verified: MediaFormat?,
         ): AacConfigurationMatchDto {
+            checkHeldAacHeader(frame, saved)
+            val confirmed = verified?.let(::aacAsc)
+            if (saved?.status != AacProbeStatusDto.Invalid) {
+                confirmed?.let { confirmedCoreMismatch(it, asc) }?.let { return startupAacMatch(it) }
+            }
             val observed = saved ?: observeStartupHeader(frame)
-            if (observed != null) checkHeldAacHeader(frame, observed)
             if (observed?.status == AacProbeStatusDto.Invalid && observed.configuration != null) {
                 return AacConfigurationMatchDto.Corrupt
             }
-            val confirmed = verified?.let(::aacAsc)
-            confirmed?.let { confirmedCoreMismatch(it, asc) }?.let { return startupAacMatch(it) }
             val mayContainPce = observed == null || observed.hasProgramConfig
             if (mayContainPce && confirmed == null) {
                 // PMT付きprobeの候補ASCはPMT自身。PCEは元イベントから確認した値だけを使う。
@@ -4306,13 +4315,18 @@ class PlaybackPipeline(
                 ?: inspectInheritedAacConfiguration(frame, asc)
         }
 
-        fun checkHeldAacHeader(
+        private fun checkHeldAacHeader(
             frame: ByteArray,
             observed: AacFramePresentationDto?,
         ) {
             val asc = stream.codecFacts.audioConfigHex ?: return
-            val error = observedSignaledHeaderError(frame, asc, observed) ?: return
-            throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+            val error =
+                if (observed != null) {
+                    observedSignaledHeaderError(frame, asc, observed)
+                } else {
+                    signaledStartupHeaderError(frame, asc)
+                }
+            if (error != null) throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
         }
 
         private fun startupAacMatch(mismatch: Boolean): AacConfigurationMatchDto =

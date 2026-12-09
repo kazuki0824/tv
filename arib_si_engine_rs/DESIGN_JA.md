@@ -383,7 +383,7 @@ ADTSヘッダは起動probe・構文走査・固定構成の確認で共通に�
 
 `nativeKeepsFixedAdts` は確認済み固定構成の継続可否を真偽値で返す。先頭数byteと実入力長から、宣言長・ADTS規格フィールドの一致、単一raw data block、先頭PCEの不在を確認する。本文の健全性は判定しない。
 
-`AacFramePresentationDto.fixedAdtsConfiguration` は、PCEのないMPEG-2 AAC-LC固定構成1〜6とMPEG-4 AAC-LC固定構成1〜7で、音声要素を構文解析で確認できた場合に真とする。構成0は本文の音声要素とPCEまたは確認済みの配置を照合する。製品HALが配送するADTSはMPEG-2の単一raw data blockであり、MPEG-4 ADTS専用のPNS走査は行わない。外部指定のHE-AAC ASCはLCコアとSBRを従来どおり解釈する。
+`AacFramePresentationDto.fixedAdtsConfiguration` は、製品HALが配送するMPEG-2 AAC-LCの単一raw data blockについて、PCEのない固定構成1〜6の音声要素を確認できた場合に真とする。構成0では音声要素とPCEまたは確認済みの配置を照合する。製品経路の本文走査はこのMPEG-2 ADTSに適用する。ヘッダの規格フィールドの取得と外部指定のHE-AAC ASCの解釈は引き続き行う。
 
 Rust は少なくとも以下の JNI API 相当を提供する。
 
