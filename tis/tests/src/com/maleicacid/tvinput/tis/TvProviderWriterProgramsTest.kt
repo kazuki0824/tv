@@ -1071,13 +1071,14 @@ class TvProviderWriterProgramsTest {
         val next =
             program.copy(
                 eventId = 12,
-                stableIdentity = program.stableIdentity.replace("" eventId ":10", "" eventId ":12"),
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 12),
                 startTimeMillis = program.startTimeMillis + program.durationMillis,
                 source = program.source.copy(tableId = 0x50),
             )
         val detail =
             program.copy(
                 startTimeMillis = next.startTimeMillis + next.durationMillis,
+                descriptors = ProgramDescriptors(extendedTexts = listOf(AribExtendedEventText("jpn", "別放送回の詳細"))),
                 source = program.source.copy(tableId = 0x58),
             )
         val partial =
