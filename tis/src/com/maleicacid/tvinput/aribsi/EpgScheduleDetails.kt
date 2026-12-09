@@ -34,7 +34,8 @@ internal object EpgScheduleDetails {
                     }.associate { event ->
                         val source = event.source
                         val table = completeSchedules[Triple(basic.serviceKey, source.tableId, source.pid)]
-                        source to event.descriptors.scheduleDetailObservation(tableComplete = table?.version == source.version)
+                        val tableComplete = table?.version == source.version
+                        source to event.descriptors.scheduleDetailObservation(tableComplete = tableComplete)
                     }
             basic.copy(observedScheduleDetails = absent + observations)
         }
@@ -80,9 +81,7 @@ internal object EpgScheduleDetails {
         }
 }
 
-internal fun AribEventDescriptors.scheduleDetailObservation(
-    tableComplete: Boolean = false,
-): AribScheduleDetailObservation =
+internal fun AribEventDescriptors.scheduleDetailObservation(tableComplete: Boolean = false) =
     AribScheduleDetailObservation(
         complete = extendedLanguagesComplete,
         extendedTexts = extendedTexts,
