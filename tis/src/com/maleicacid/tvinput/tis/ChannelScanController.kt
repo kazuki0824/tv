@@ -744,14 +744,21 @@ class ChannelScanController(
                         updateWindows.filter { it.deletionAuthoritative }.mapTo(this) { it.serviceKey }
                         addAll(verifiedEmptyServiceKeys)
                     }.intersect(transaction.authoritativeProgramKeysByService.keys)
-                result.committedServiceKeys.filterTo(linkedSetOf()) {
+                val publishedActualPf = result.committedActualPfServiceKeys.intersect(completedPf)
+                val publishedSchedule =
+                    allPrograms
+                        .filter { EpgSectionPolicy.isSchedule(it.source.tableId) && !EpgSectionPolicy.isOtherTransport(it.source.tableId) }
+                        .map { it.serviceKey }
+                        .toSet()
+                        .intersect(result.committedServiceKeys)
+                (publishedActualPf + publishedSchedule).filterTo(linkedSetOf()) {
                     val registrationReady =
                         ServicePolicyEvaluator
                             .evaluate(
                                 facts = registrationSnapshot?.semanticFactsByServiceKey?.get(it),
                                 expectedSmdBroadcastSystem = currentCandidate?.let(::expectedSmdBroadcastSystem),
                             ).registrationReady
-                    registrationReady && (it in completedPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true)
+                    registrationReady && (it in publishedActualPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true)
                 }
             } else {
                 result.committedServiceKeys

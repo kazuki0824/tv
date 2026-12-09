@@ -1924,10 +1924,10 @@ class TisR51FixedPlanAcceptanceTest {
                 .EpgPublicationPolicy()
         val event = aribEvent().let { it.copy(source = it.source.copy(version = 1)) }
         val complete = eitInstance(key)
-        val highOnly = mapOf(key to 4)
+        val highOnly = mapOf(key to semanticFacts().copy(eitLayerFlags = 4))
         val low = complete.copy(pid = TsPid.L_EIT)
         val lowOnlyEvent = event.copy(eventId = event.eventId + 1, source = event.source.copy(pid = TsPid.L_EIT))
-        val both = mapOf(key to 5)
+        val both = mapOf(key to semanticFacts().copy(eitLayerFlags = 5))
         val prior = policy.project(SiDiscoveryProfile.ISDB_T, 0, listOf(event, lowOnlyEvent), listOf(complete, low), both)
         check(prior.authoritativeProgramKeysByService.getValue(key).size == 2)
         val early = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete), both)
@@ -1970,6 +1970,50 @@ class TisR51FixedPlanAcceptanceTest {
                 .single()
                 .deletionAuthoritative,
         )
+    }
+
+    @Test
+    fun scheduleSurvivesUnidentifiedOrUntimedPfAndFollowsCompletedSdt() {
+        val instance = eitInstance(key)
+        val pf = aribEvent().let { it.copy(source = it.source.copy(version = instance.version)) }
+        val schedule = pf.copy(source = pf.source.copy(tableId = 0x50))
+        val tables = listOf(instance, instance.copy(tableId = 0x50))
+
+        fun published(
+            current: AribEvent,
+            scheduled: AribEvent,
+            facts: Map<ServiceKey, ServiceSemanticFacts> = emptyMap(),
+        ): List<AribEvent> =
+            EpgPublicationPolicy()
+                .project(SiDiscoveryProfile.ISDB_T, 1, listOf(current, scheduled), tables, facts)
+                .events
+                .filter { EpgPublicationPolicy.isProgramRow(SiDiscoveryProfile.ISDB_T, it) }
+
+        val unknown =
+            pf.copy(
+                stableIdentity = null,
+                timingState = com.maleicacid.tvinput.aribsi.EitTimingState.BOTH_TIMING_UNDEFINED,
+                startTimeMillis = 0,
+                durationMillis = 0,
+            )
+        check(published(unknown, schedule) == listOf(schedule))
+        val withoutDuration =
+            pf.copy(
+                timingState = com.maleicacid.tvinput.aribsi.EitTimingState.UNDEFINED_TIME,
+                startTimeMillis = pf.startTimeMillis + 1,
+                durationMillis = 0,
+            )
+        val other = schedule.copy(eventId = schedule.eventId + 1)
+        check(published(withoutDuration, other) == listOf(other))
+        check(published(withoutDuration, schedule).isEmpty())
+        check(published(pf, other) == listOf(pf))
+
+        val facts = semanticFacts().copy(eitPresentFollowing = false, eitSchedule = true)
+        check(published(pf, other, mapOf(key to facts)) == listOf(other))
+        val withoutSchedule = facts.copy(eitPresentFollowing = true, eitSchedule = false)
+        val future = other.copy(startTimeMillis = pf.startTimeMillis + pf.durationMillis)
+        check(published(pf, future, mapOf(key to withoutSchedule)) == listOf(pf))
+        check(published(pf, future) == listOf(pf, future))
     }
 
     @Test fun scheduleAndBasicDetailsReachTheProviderTogether() {
@@ -2041,7 +2085,14 @@ class TisR51FixedPlanAcceptanceTest {
                 safeSections = received,
             )
         val events = listOf(future, duplicate, pf)
-        val published = policy.project(SiDiscoveryProfile.ISDB_T, 1, events, listOf(partial, instance), mapOf(key to 4))
+        val published =
+            policy.project(
+                SiDiscoveryProfile.ISDB_T,
+                1,
+                events,
+                listOf(partial, instance),
+                mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
+            )
         check(published.events == listOf(pf, future))
         check(published.windows.single().windowEndMillis == future.startTimeMillis)
         val other = future.copy(source = future.source.copy(tableId = 0x60))
@@ -2098,7 +2149,7 @@ class TisR51FixedPlanAcceptanceTest {
                     ),
                 ),
                 listOf(complete.copy(version = version)),
-                mapOf(key to 4),
+                mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             ).windows
             .single()
         check(publish(1, 1000).windowStartMillis == 1000L)

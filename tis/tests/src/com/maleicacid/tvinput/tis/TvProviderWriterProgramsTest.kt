@@ -25,6 +25,7 @@ import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
 import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.EpgScheduleDetails
+import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
@@ -403,6 +404,16 @@ class TvProviderWriterProgramsTest {
         verifyStableBasicDetailLanguage(usesText = false)
     }
 
+    private fun scheduleRow(event: AribEvent): List<AribEvent> {
+        val events = listOf(event)
+        val extended = EpgSectionPolicy.isExtendedSchedule(event.source.tableId)
+        return if (extended && event.observedScheduleDetails.isEmpty()) {
+            EpgScheduleDetails.merge(events, events, emptyList())
+        } else {
+            events
+        }
+    }
+
     private fun verifyScheduleWithdrawsPreviouslyPublishedPfDetail() {
         fun publish(
             complete: Boolean,
@@ -441,7 +452,7 @@ class TvProviderWriterProgramsTest {
             val mapper = EventModelMapper()
 
             fun write(event: AribEvent) {
-                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
                 val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
                 val result = writer.upsertPrograms(listOf(withCas))
                 check(result.failures.isEmpty()) { result.failures.toString() }
@@ -518,7 +529,7 @@ class TvProviderWriterProgramsTest {
                     EpgScheduleDetails
                         .merge(listOf(pf), listOf(pf) + schedules, schedules.map(::completeDetailTable))
                         .single()
-                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
                 val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
                 check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
             }
@@ -646,7 +657,7 @@ class TvProviderWriterProgramsTest {
                 val mapper = EventModelMapper()
 
                 fun write(event: AribEvent) {
-                    val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                    val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
                     val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
                     check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
                 }
@@ -711,7 +722,7 @@ class TvProviderWriterProgramsTest {
             val mapper = EventModelMapper()
 
             fun write(event: AribEvent) {
-                val program = mapper.toProgramRecords(listOf(event), SiDiscoveryProfile.BS).single()
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
                 val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
                 check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
             }
@@ -779,7 +790,7 @@ class TvProviderWriterProgramsTest {
         fun publish(event: AribEvent) {
             val records =
                 mapper
-                    .toProgramRecords(listOf(event), SiDiscoveryProfile.BS)
+                    .toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS)
                     .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
             check(writer.upsertPrograms(records).failures.isEmpty())
         }
@@ -988,6 +999,7 @@ class TvProviderWriterProgramsTest {
         verifyStoredPresentRatingWinsOverlappingSchedule()
         verifyStoredExtendedScheduleCannotMaskRating()
         verifyBlockedProgramDoesNotAbortServiceWrite()
+        verifyPastScheduleDoesNotBlockActualPfCommit()
         verifyExplicitEmptySupplementalColumns()
     }
 
@@ -1007,6 +1019,31 @@ class TvProviderWriterProgramsTest {
         check(first.serviceKey !in result.succeededServiceKeys)
         val titles = store.programs.values.map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
         check(titles.toSet() == setOf("改題", second.title))
+    }
+
+    private fun verifyPastScheduleDoesNotBlockActualPfCommit() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (past, next) = seedPresentFollowing(writer)
+        val current = next.copy(title = "current")
+        val pastSchedule = past.copy(source = past.source.copy(tableId = 0x50), title = "past schedule")
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                current.serviceKey,
+                current.startTimeMillis,
+                current.startTimeMillis + current.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(current)),
+                deletionAuthoritative = true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(pastSchedule, current), listOf(window))
+        check(result.failures.isEmpty() && result.updated == 1 && result.deleted == 0)
+        check(current.serviceKey in result.succeededActualPfServiceKeys)
+        check(current.serviceKey !in result.succeededServiceKeys)
+        val titles =
+            store.programs.values
+                .map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
+                .toSet()
+        check(titles == setOf(past.title, current.title))
     }
 
     private fun verifyExplicitEmptySupplementalColumns() {

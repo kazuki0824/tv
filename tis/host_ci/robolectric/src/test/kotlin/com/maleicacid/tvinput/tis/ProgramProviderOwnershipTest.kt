@@ -131,7 +131,7 @@ class ProgramProviderOwnershipTest {
         val values = writer.programValues(1L, program, true)
         val publication =
             TvProviderWriter.PreparedProgramPublication(
-                listOf(TvProviderWriter.PreparedServicePrograms(key, 1L, listOf(program to values), emptyList())),
+                listOf(TvProviderWriter.PreparedServicePrograms(key, 1L, listOf(program to values), emptyList(), false)),
                 emptyList(),
             )
         val first = writer.upsertPreparedPrograms(publication)

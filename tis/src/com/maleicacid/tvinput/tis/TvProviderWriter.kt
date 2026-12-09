@@ -59,6 +59,7 @@ class TvProviderWriter private constructor(
         val genreDiagnostics: List<GenreReadbackDiagnostic> = emptyList(),
         val insertedChannelIds: Map<ServiceKey, Long> = emptyMap(),
         val initialBrowsablePendingChannelIds: Map<ServiceKey, Long> = emptyMap(),
+        val succeededActualPfServiceKeys: Set<ServiceKey> = emptySet(),
     )
 
     data class ExistingProgramIndexEntry(
@@ -302,6 +303,7 @@ class TvProviderWriter private constructor(
         val channelId: Long,
         val programs: List<Pair<ProgramRecord, ContentValues>>,
         val windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
+        val verifiedEmptyActualPf: Boolean,
     )
 
     internal class PreparedProgramPublication(
@@ -365,7 +367,7 @@ class TvProviderWriter private constructor(
                 if (failures.any { it.serviceKey == key }) {
                     null
                 } else {
-                    PreparedServicePrograms(key, channelId, rows, windowsByService[key].orEmpty())
+                    PreparedServicePrograms(key, channelId, rows, windowsByService[key].orEmpty(), key in verifiedEmptyServiceKeys)
                 }
             }
         return PreparedProgramPublication(services, failures)
@@ -411,6 +413,7 @@ class TvProviderWriter private constructor(
         val failures = publication.failures.toMutableList()
         val genreDiagnostics = mutableListOf<GenreReadbackDiagnostic>()
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
+        val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
         publication.services.forEach { service ->
             val serviceStartedAtNs = System.nanoTime()
             val serviceKey = service.serviceKey
@@ -461,9 +464,14 @@ class TvProviderWriter private constructor(
                     val values: ContentValues,
                     val existingId: Long?,
                 )
-                val incomingPf = sortedPrograms.map { it.first }.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
+                val incomingPf =
+                    sortedPrograms.map { it.first }.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
+                val pfKeys = incomingPf.associate { it.eventId to programIdentity(it) }
 
-                fun matchingExistingEntry(program: ProgramRecord): ExistingProgramIndexEntry? {
+                fun matchingExistingEntry(
+                    program: ProgramRecord,
+                    key: String,
+                ): ExistingProgramIndexEntry? {
                     val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
                     val guardStart =
                         runCatching { Math.subtractExact(program.startTimeMillis, EVENT_ID_REUSE_GUARD_MS) }
@@ -471,7 +479,7 @@ class TvProviderWriter private constructor(
                     val guardEnd =
                         runCatching { Math.addExact(programEnd, EVENT_ID_REUSE_GUARD_MS) }
                             .getOrDefault(Long.MAX_VALUE)
-                    return existingPrograms[programIdentity(program)]
+                    return existingPrograms[key]
                         .orEmpty()
                         .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
                         .maxByOrNull { it.programId }
@@ -510,7 +518,7 @@ class TvProviderWriter private constructor(
                 val replacedPfRowIds =
                     incomingPf
                         .mapNotNull { program ->
-                            val entry = matchingExistingEntry(program) ?: return@mapNotNull null
+                            val entry = matchingExistingEntry(program, pfKeys.getValue(program.eventId)) ?: return@mapNotNull null
                             entry
                                 .takeIf {
                                     it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
@@ -521,12 +529,12 @@ class TvProviderWriter private constructor(
                 val publicationKeys = linkedSetOf<String>()
                 val writes =
                     sortedPrograms.mapNotNull { (program, values) ->
-                        val key = programIdentity(program)
+                        val key = pfKeys[program.eventId] ?: programIdentity(program)
                         if (!publicationKeys.add(key)) {
                             failures += Diagnostic(serviceKey, "program-batch", "同一publication内に重複program keyがあります key=$key")
                             return@mapNotNull null
                         }
-                        val existingEntry = matchingExistingEntry(program)
+                        val existingEntry = matchingExistingEntry(program, key)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
                         val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended =
@@ -663,8 +671,13 @@ class TvProviderWriter private constructor(
                     }
                 }
             }
-            if (allProgramsStored && !preparationFailed && failures.size == failureCountBeforeService) {
-                succeededServiceKeys += serviceKey
+            if (!preparationFailed && failures.size == failureCountBeforeService) {
+                if (allProgramsStored) succeededServiceKeys += serviceKey
+                if (service.verifiedEmptyActualPf || serviceWindows.any { it.deletionAuthoritative } ||
+                    sortedPrograms.any { it.first.source.tableId == EIT_PF_ACTUAL }
+                ) {
+                    succeededActualPfServiceKeys += serviceKey
+                }
             }
             val serviceElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - serviceStartedAtNs)
             if (serviceElapsedMs >= SLOW_PROVIDER_OPERATION_MS) {
@@ -679,6 +692,7 @@ class TvProviderWriter private constructor(
             deleted = deleted,
             skippedUnchanged = skippedUnchanged,
             succeededServiceKeys = succeededServiceKeys,
+            succeededActualPfServiceKeys = succeededActualPfServiceKeys,
             genreDiagnostics = genreDiagnostics,
         )
     }

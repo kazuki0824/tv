@@ -169,13 +169,14 @@ class NativeAribSiParser : AutoCloseable {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun buildProgramPublishSnapshot(snapshot: NativeSiSnapshot): ProgramPublishSnapshot {
+        val serviceFacts = snapshot.serviceSemanticFacts.associateBy { it.serviceKey }
         val publication =
             epgPublication.project(
                 discoveryProfile,
                 snapshot.collectionGeneration,
                 snapshot.events,
                 snapshot.eitInstances,
-                snapshot.serviceSemanticFacts.filter { it.eitPresentFollowing == true }.associate { it.serviceKey to it.eitLayerFlags },
+                serviceFacts,
             )
         // PMT由来のSID別診断は一意に確認できた受信TSのサービスにだけ対応させる。
         val actual = snapshot.transportSemanticFacts.singleOrNull { it.sdtActual }
@@ -197,7 +198,7 @@ class NativeAribSiParser : AutoCloseable {
                 publication.excludedEvents.map { event ->
                     ExcludedEventDescriptorFacts(event.serviceKey, event.stableIdentity, event.eventId, event.source, event.descriptors)
                 },
-            semanticFactsByServiceKey = snapshot.serviceSemanticFacts.associateBy { it.serviceKey },
+            semanticFactsByServiceKey = serviceFacts,
             descriptorDiagnostics = descriptorDiagnosticsFromEvents(snapshot.events),
             parserDiagnostics = snapshot.parserDiagnostics,
             malformedCaDescriptorCountByServiceKey = malformedCaCounts,

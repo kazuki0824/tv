@@ -41,6 +41,7 @@ class ProgramPublishCoordinator(
         val eligibleTargetCount: Int = 0,
         val committedServiceCount: Int = 0,
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
+        val committedActualPfServiceKeys: Set<ServiceKey> = emptySet(),
     ) {
         val changed: Int get() = inserted + updated + deleted
         val hasCommittedTarget: Boolean
@@ -204,12 +205,13 @@ class ProgramPublishCoordinator(
                 windows.filter { it.serviceKey in failedServiceKeys }
             }
         // 通常upsertの成功だけでは、旧要求の廃止行削除が完了したとはいえない。
-        val succeededWindows =
+        val committedActualPfServiceKeys =
             if (result.failures.any { it.serviceKey == null }) {
-                emptyList()
+                emptySet()
             } else {
-                authoritativeWindows.filter { it.serviceKey in result.succeededServiceKeys && it.serviceKey !in failedServiceKeys }
+                result.succeededActualPfServiceKeys.intersect(eligibleTargetServiceKeys) - failedServiceKeys
             }
+        val succeededWindows = authoritativeWindows.filter { it.serviceKey in committedActualPfServiceKeys }
         val committedEligibleServiceKeys =
             if (result.failures.any { it.serviceKey == null }) {
                 emptySet()
@@ -229,8 +231,9 @@ class ProgramPublishCoordinator(
             skippedUnchanged = result.skippedUnchanged,
             failures = result.failures,
             eligibleTargetCount = eligibleTargetCount,
-            committedServiceCount = committedEligibleServiceKeys.size,
+            committedServiceCount = (committedEligibleServiceKeys + committedActualPfServiceKeys).size,
             committedServiceKeys = committedEligibleServiceKeys,
+            committedActualPfServiceKeys = committedActualPfServiceKeys,
         )
     }
 

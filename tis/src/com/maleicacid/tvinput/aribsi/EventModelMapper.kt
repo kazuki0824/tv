@@ -76,17 +76,11 @@ class EventModelMapper {
                             )
                         },
                     malformedCaDescriptorCount = malformedCaDescriptorCountByServiceKey[event.serviceKey] ?: 0,
-                    observedScheduleDetails = scheduleDetails(event),
+                    observedScheduleDetails = event.observedScheduleDetails,
                 )
             }
         }
     }
-
-    private fun scheduleDetails(event: AribEvent): Map<AribProgramSource, AribScheduleDetailObservation> =
-        event.observedScheduleDetails.ifEmpty {
-            if (!EpgSectionPolicy.isExtendedSchedule(event.source.tableId)) return@ifEmpty emptyMap()
-            mapOf(event.source to event.descriptors.scheduleDetailObservation())
-        }
 
     private fun providerDescription(event: AribEvent): String {
         val d = event.descriptors

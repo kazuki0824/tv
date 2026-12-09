@@ -866,6 +866,7 @@ pub fn build_program_provider_data(
     };
     register_schedule_detail_sources(&mut data, &observed_schedule, coverage);
     let mut retained_display = None;
+    let mut retain_unidentified_display = false;
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
             valid_program_provider_data(previous) && previous.program_key == data.program_key
@@ -900,8 +901,12 @@ pub fn build_program_provider_data(
             .provider_data_detail_drops
             .take()
             .unwrap_or_default();
+        describe |= detail_drops.keys().any(|language| valid_iso639(language));
         detail_drops
             .retain(|language, _| valid_iso639(language) && !updated_languages.contains(language));
+        // すべての表示候補が落ちた行には表示言語の記録がない。どの候補にも変更がなければ旧列を維持する。
+        retain_unidentified_display =
+            previous_display.is_none() && detail_drops.len() > 1 && updated_languages.is_empty();
         if let Some(language) =
             previous_display.filter(|language| !updated_languages.contains(language))
         {
@@ -913,10 +918,7 @@ pub fn build_program_provider_data(
                 .is_some_and(|counts| {
                     counts.contains_key("extendedItems")
                         || (counts.contains_key("longTextUtf8Bytes")
-                            && previous
-                                .extended_texts
-                                .iter()
-                                .any(|text| text.language_code == language))
+                            && legacy_extended_text_may_be_shortened(&previous, &language))
                 });
             if detail_drops.contains_key(&language) || (legacy_detail_drops && legacy_drops) {
                 detail_drops.entry(language.clone()).or_default();
@@ -956,8 +958,11 @@ pub fn build_program_provider_data(
         updated_detail_languages(&mut data, None, &observed_schedule);
     }
     order_extended_details(&mut data);
-    let retain_existing_description =
-        retained_display.is_some() && retained_display.as_deref() == description_language(&data);
+    let display_language = description_language(&data);
+    let retain_existing_description = match retained_display.as_deref() {
+        Some(language) => display_language == Some(language),
+        None => retain_unidentified_display && display_language.is_none(),
+    };
     let description_merge = (retain_existing_description
         || !data.extended_texts.is_empty()
         || !data.extended_items.is_empty()
@@ -1024,6 +1029,18 @@ fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
             let first = languages.next()?;
             (valid_iso639(first) && languages.next().is_none()).then_some(first.as_str())
         })
+}
+
+fn legacy_extended_text_may_be_shortened(data: &ProgramProviderDataV1, language: &str) -> bool {
+    // 旧v1では後ろの拡張本文を空にしてから前の本文へ進む。最後の空でない本文より前は完全。
+    let texts = &data.extended_texts;
+    let first_possible = texts
+        .iter()
+        .rposition(|text| !text.text.is_empty())
+        .unwrap_or(0);
+    texts[first_possible..]
+        .iter()
+        .any(|text| text.language_code == language)
 }
 
 fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
@@ -1158,13 +1175,6 @@ fn register_schedule_detail_sources(
     observed: &[ScheduleDetailObservationV1],
     mut sources: BTreeMap<String, ScheduleDetailSourceV1>,
 ) {
-    let row_source = ScheduleDetailSourceV1::from(&data.source);
-    if observed.is_empty() && row_source.is_valid() {
-        // 添付観測がない場合も、行が拡張scheduleなら詳細の出所を復元できる。
-        for language in detail_languages(data) {
-            sources.insert(language, row_source.clone());
-        }
-    }
     for observation in observed {
         for language in &observation.languages {
             sources.insert(language.clone(), observation.source());
@@ -2461,6 +2471,68 @@ mod provider_data_tests {
     }
 
     #[test]
+    fn multiple_omitted_detail_languages_retain_display_until_there_is_new_evidence() {
+        let mut initial = minimal_program_request_value();
+        initial["extendedItems"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","description":"Credits","text":"x".repeat(HARD_LIMIT_BYTES)},
+            {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":"x".repeat(HARD_LIMIT_BYTES)}
+        ]);
+        let first = build_program_provider_data(&initial.to_string(), None);
+        assert!(first.success && first.truncated, "{first:?}");
+        let blob: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        assert_eq!(blob["extendedItems"], serde_json::json!([]));
+        let omissions = &blob["diagnostics"]["providerDataDetailDrops"];
+        assert!(omissions["eng"].is_object() && omissions["jpn"].is_object());
+        let mut partial = minimal_program_request_value();
+        let retained =
+            build_program_provider_data(&partial.to_string(), Some(first.json.as_bytes()));
+        assert_eq!(
+            retained.description_merge.unwrap()["retainExistingDescription"],
+            true
+        );
+        partial["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+        ]);
+        let changed =
+            build_program_provider_data(&partial.to_string(), Some(retained.json.as_bytes()));
+        assert_eq!(
+            changed.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
+    }
+
+    #[test]
+    fn legacy_truncation_of_later_language_does_not_freeze_complete_display_language() {
+        let mut request = minimal_program_request_value();
+        request["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+        ]);
+        let first = build_program_provider_data(&request.to_string(), None);
+        assert!(first.success, "{first:?}");
+        let mut legacy: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        legacy["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","text":"日本語の本文"},
+            {"parseStatus":"OK","languageCode":"eng","text":"Clipped English"}
+        ]);
+        legacy["diagnostics"]["providerDataDroppedCounts"] =
+            serde_json::json!({"longTextUtf8Bytes": 329});
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let merged = build_program_provider_data(&request.to_string(), Some(&bytes));
+        assert_eq!(
+            merged.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
+
+        legacy["extendedTexts"][1]["text"] = serde_json::json!("");
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        let possibly_shortened = build_program_provider_data(&request.to_string(), Some(&bytes));
+        assert_eq!(
+            possibly_shortened.description_merge.unwrap()["retainExistingDescription"],
+            true
+        );
+    }
+
+    #[test]
     fn legacy_short_text_truncation_alone_does_not_preserve_old_description() {
         let mut initial = minimal_program_request_value();
         initial["shortEvents"] = serde_json::json!([
@@ -2596,11 +2668,13 @@ mod provider_data_tests {
         let mut update = minimal_program_request_value();
         update["updateOnlyExtended"] = serde_json::json!(true);
         update["source"]["tableId"] = serde_json::json!(0x58);
+        update["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":false,"complete":true}
+        ]);
         update["extendedTexts"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"eng","text":"English details"}
         ]);
-        let result =
-            build_program_provider_data(&update.to_string(), Some(previous.json.as_bytes()));
+        let result = build_schedule_fixture(&update, Some(previous.json.as_bytes()));
         assert!(result.success, "{result:?}");
         let stored: serde_json::Value = serde_json::from_str(&result.json).unwrap();
         assert_eq!(stored["extendedTexts"][0]["text"], "English details");
@@ -2616,6 +2690,10 @@ mod provider_data_tests {
 
         // 基本表の更新にも別言語の拡張記述子がある場合、未更新言語を残す。
         update["updateOnlyExtended"] = serde_json::json!(false);
+        update
+            .as_object_mut()
+            .unwrap()
+            .remove("observedScheduleDetails");
         update["source"]["tableId"] = serde_json::json!(0x4e);
         update["shortEvents"] = initial["shortEvents"].clone();
         let basic =
@@ -3178,11 +3256,13 @@ mod provider_data_tests {
         let mut update = minimal_program_request_value();
         update["updateOnlyExtended"] = serde_json::json!(true);
         update["source"]["tableId"] = serde_json::json!(0x58);
+        update["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":false,"complete":true}
+        ]);
         update["extendedTexts"] = serde_json::json!([
             {"parseStatus":"OK","languageCode":"eng","text":"English details"}
         ]);
-        let retained =
-            build_program_provider_data(&update.to_string(), Some(first.json.as_bytes()));
+        let retained = build_schedule_fixture(&update, Some(first.json.as_bytes()));
         assert!(
             retained.success
                 && retained.diagnostics_dropped_count < first.diagnostics_dropped_count
@@ -3191,8 +3271,7 @@ mod provider_data_tests {
         assert!(stored["diagnostics"]["providerDataDetailDrops"]["jpn"].is_object());
 
         update["extendedTexts"][0]["languageCode"] = serde_json::json!("jpn");
-        let replaced =
-            build_program_provider_data(&update.to_string(), Some(retained.json.as_bytes()));
+        let replaced = build_schedule_fixture(&update, Some(retained.json.as_bytes()));
         assert!(replaced.success && !replaced.truncated);
         assert_eq!(replaced.diagnostics_dropped_count, 0);
         let stored: serde_json::Value = serde_json::from_str(&replaced.json).unwrap();
@@ -3582,6 +3661,9 @@ mod provider_data_tests {
         let detail = "a".repeat(2_200);
         request["updateOnlyExtended"] = serde_json::json!(true);
         request["source"]["tableId"] = serde_json::json!(0x58);
+        request["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":false,"complete":true}
+        ]);
         request["extendedTexts"] =
             serde_json::json!([{"parseStatus":"OK","languageCode":"jpn","text":detail}]);
 
@@ -3592,7 +3674,7 @@ mod provider_data_tests {
             let bytes = existing.to_string();
             assert!(bytes.len() <= HARD_LIMIT_BYTES);
             assert!(extract_program_key_result(bytes.as_bytes()).is_some());
-            let result = build_program_provider_data(&request.to_string(), Some(bytes.as_bytes()));
+            let result = build_schedule_fixture(&request, Some(bytes.as_bytes()));
             assert!(result.success, "{}", result.error_message);
             let value: serde_json::Value = serde_json::from_str(&result.json).unwrap();
             let diagnostics = &value["diagnostics"];
