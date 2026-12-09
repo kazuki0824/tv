@@ -1244,7 +1244,9 @@ class TunerController(
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
         tuneGeneration = generation
         completeTuneInitialization(
-            prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null) },
+            prepare = {
+                prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null)
+            },
             commit = {
                 if (isSetupCancelled()) return@completeTuneInitialization
                 currentTune = channel
