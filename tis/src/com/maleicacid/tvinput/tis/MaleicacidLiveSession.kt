@@ -1730,6 +1730,7 @@ class MaleicacidLiveSession(
                     .filterNot { it == key }
                     .toSet()
             }
+        val pfNotBroadcast = snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys
         val result =
             programPublishCoordinator.publishWithUpdates(
                 mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
@@ -1741,6 +1742,7 @@ class MaleicacidLiveSession(
                         emptyList()
                     },
                 allowedServiceKeys = allowed,
+                pfNotBroadcast = pfNotBroadcast,
             )
         if (result.failures.isNotEmpty()) {
             android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "live Programs 更新失敗=${result.failures}")

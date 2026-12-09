@@ -72,7 +72,6 @@ fn si_module_is_healthy() -> bool {
 }
 
 struct ParserState {
-    collection_generation: i64,
     identity_exhausted: bool,
     collector: ServiceDiscoveryCollector,
     eit_instances: EitInstances,
@@ -112,7 +111,6 @@ impl InvalidSectionReason {
 impl Default for ParserState {
     fn default() -> Self {
         Self {
-            collection_generation: 0,
             identity_exhausted: false,
             eit_instances: EitInstances::default(),
             collector: ServiceDiscoveryCollector::default(),
@@ -134,18 +132,8 @@ impl ParserState {
         self.last_status = STATUS_INTERNAL_ERROR;
     }
 
-    fn advance_collection_generation(&mut self) {
-        if let Some(next) = self.collection_generation.checked_add(1) {
-            self.collection_generation = next;
-        } else {
-            self.mark_identity_exhausted();
-        }
-    }
-
     fn maintain_at(&mut self, now: Instant) {
-        if self.eit_instances.expire_at(now) {
-            self.advance_collection_generation();
-        }
+        self.eit_instances.expire_at(now);
     }
 
     fn is_section_for_discovery(&self, pid: u16, table_id: u8) -> bool {
@@ -377,7 +365,6 @@ fn build_si_collection_snapshot(state: &mut ParserState) -> SiCollectionSnapshot
 
 fn build_bulk_snapshot(state: &mut ParserState) -> BulkSnapshotDto {
     let facts = build_collection_projection_facts(state);
-    let collection_generation = state.collection_generation;
     let ingest_sequence = state.sections_seen;
     let collection_state = state.collector.state();
     let snapshot = &collection_state.snapshot;
@@ -398,7 +385,6 @@ fn build_bulk_snapshot(state: &mut ParserState) -> BulkSnapshotDto {
         .collect();
 
     BulkSnapshotDto {
-        collection_generation,
         ingest_sequence,
         discovery_stage: facts.discovery_stage,
         broadcast_clock: state.latest_broadcast_clock.map(|clock| BroadcastClockDto {
@@ -1664,7 +1650,6 @@ mod tests {
             assert_eq!(after.service_semantic_facts, before.service_semantic_facts);
             assert_eq!(after.broadcast_clock, before.broadcast_clock);
             assert_eq!(after.cat_ca_metadata, before.cat_ca_metadata);
-            assert_eq!(after.collection_generation, before.collection_generation);
             let bounded = build_si_collection_snapshot(&mut state);
             assert_eq!(
                 bounded.service_semantic_facts,
@@ -1996,33 +1981,40 @@ mod tests {
     }
 
     #[test]
-    fn eit_expiry_advances_publication_epoch_without_clearing_live_facts() {
+    fn eit_expiry_reacquires_only_the_retired_table() {
         let mut state = populated_live_parser();
-        let before = build_bulk_snapshot(&mut state);
         assert_eq!(
             state.ingest_section(0x12, &eit_section(1, 31, 0, 0)),
             STATUS_OK
         );
-        state.maintain_at(Instant::now() + std::time::Duration::from_secs(61));
         assert_eq!(
-            state.ingest_section(0x12, &eit_section(1, 16, 0, 0)),
+            state.ingest_section(0x12, &eit_section(2, 31, 0, 0)),
+            STATUS_OK
+        );
+        let before = build_bulk_snapshot(&mut state);
+        let now = Instant::now();
+        state.eit_instances.ingest_at(
+            0x12,
+            &eit_section(2, 31, 0, 0),
+            now + std::time::Duration::from_secs(30),
+            state.sections_seen,
+        );
+        state.maintain_at(now + std::time::Duration::from_secs(61));
+        assert_eq!(
+            state.ingest_section(0x12, &eit_section(1, 31, 0, 0)),
             STATUS_OK
         );
         let after = build_bulk_snapshot(&mut state);
-        assert_eq!(
-            after.collection_generation,
-            before.collection_generation + 1
+        assert_ne!(
+            after.eit_instances[0].acquisition_sequence,
+            before.eit_instances[0].acquisition_sequence
         );
-        assert_eq!(after.eit_instances[0].version, 16);
+        assert_eq!(
+            after.eit_instances[1].acquisition_sequence,
+            before.eit_instances[1].acquisition_sequence
+        );
         assert_eq!(after.service_semantic_facts, before.service_semantic_facts);
         assert_eq!(after.broadcast_clock, before.broadcast_clock);
-        state.collection_generation = i64::MAX;
-        state.maintain_at(Instant::now() + std::time::Duration::from_secs(61));
-        assert!(state.identity_exhausted);
-        assert_eq!(
-            state.ingest_section(0x12, &eit_section(1, 0, 0, 0)),
-            STATUS_INTERNAL_ERROR
-        );
     }
 
     #[test]

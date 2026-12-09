@@ -1928,15 +1928,15 @@ class TisR51FixedPlanAcceptanceTest {
         val low = complete.copy(pid = TsPid.L_EIT)
         val lowOnlyEvent = event.copy(eventId = event.eventId + 1, source = event.source.copy(pid = TsPid.L_EIT))
         val both = mapOf(key to semanticFacts().copy(eitLayerFlags = 5))
-        val prior = policy.project(SiDiscoveryProfile.ISDB_T, 0, listOf(event, lowOnlyEvent), listOf(complete, low), both)
+        val prior = policy.project(SiDiscoveryProfile.ISDB_T, listOf(event, lowOnlyEvent), listOf(complete, low), both)
         check(prior.authoritativeProgramKeysByService.getValue(key).size == 2)
-        val early = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete), both)
+        val early = policy.project(SiDiscoveryProfile.ISDB_T, listOf(event), listOf(complete), both)
         check(early.events == listOf(event) && early.authoritativeProgramKeysByService.isEmpty())
         check(early.windows.none { it.deletionAuthoritative })
-        val first = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(event), listOf(complete), highOnly)
+        val first = policy.project(SiDiscoveryProfile.ISDB_T, listOf(event), listOf(complete), highOnly)
         check(first.windows.single().deletionAuthoritative)
         val incomplete = complete.copy(version = 2, receivedSections = listOf(0), missingSections = listOf(1), complete = false)
-        val pending = policy.project(SiDiscoveryProfile.ISDB_T, 1, emptyList(), listOf(incomplete), highOnly)
+        val pending = policy.project(SiDiscoveryProfile.ISDB_T, emptyList(), listOf(incomplete), highOnly)
         check(pending.windows.isEmpty() && pending.authoritativeProgramKeysByService.isEmpty())
         val undefined =
             event.copy(
@@ -1944,32 +1944,76 @@ class TisR51FixedPlanAcceptanceTest {
                 startTimeMillis = 0,
                 source = event.source.copy(version = 2),
             )
-        val current = policy.project(SiDiscoveryProfile.ISDB_T, 1, listOf(undefined), listOf(complete.copy(version = 2)), highOnly)
+        val current = policy.project(SiDiscoveryProfile.ISDB_T, listOf(undefined), listOf(complete.copy(version = 2)), highOnly)
         check(current.windows.single().deletionAuthoritative)
         check(
             current.windows
                 .single()
                 .validProgramStableIdentities.size == 1,
         )
-        val reset = policy.project(SiDiscoveryProfile.ISDB_T, 2, emptyList(), listOf(complete), highOnly)
+        val reset =
+            policy.project(
+                SiDiscoveryProfile.ISDB_T,
+                emptyList(),
+                listOf(complete.copy(acquisitionSequence = 1L)),
+                highOnly,
+            )
         check(reset.windows.isEmpty() && reset.authoritativeProgramKeysByService[key] == emptySet<String>())
         val unsafe =
             policy.project(
                 SiDiscoveryProfile.ISDB_T,
-                2,
                 listOf(event),
-                listOf(complete.copy(safeSections = emptyList())),
+                listOf(complete.copy(safeSections = emptyList(), acquisitionSequence = 1L)),
                 highOnly,
             )
         check(unsafe.events.isEmpty() && unsafe.windows.isEmpty())
         val satellite = complete.copy(lastSectionNumber = 7, missingSections = (2..7).toList(), complete = false)
         check(
             policy
-                .project(SiDiscoveryProfile.BS, 3, listOf(event), listOf(satellite))
+                .project(SiDiscoveryProfile.BS, listOf(event), listOf(satellite))
                 .windows
                 .single()
                 .deletionAuthoritative,
         )
+    }
+
+    @Test
+    fun duplicateDisplayAndOtherServiceRetirementDoNotDropTheContinuingPidHistory() {
+        val policy = EpgPublicationPolicy()
+        val otherKey = ServiceKey(key.originalNetworkId, key.transportStreamId, key.serviceId + 1)
+        val high = eitInstance(key)
+        val low = high.copy(pid = TsPid.L_EIT)
+        val other = high.copy(serviceKey = otherKey)
+        val prior = aribEvent().let { it.copy(source = it.source.copy(version = high.version)) }
+        val duplicate = prior.copy(source = prior.source.copy(pid = TsPid.L_EIT))
+        val otherPrior = prior.copy(serviceKey = otherKey)
+        val first =
+            policy.project(
+                SiDiscoveryProfile.ISDB_T,
+                listOf(prior, duplicate, otherPrior),
+                listOf(high, low, other),
+                mapOf(
+                    key to semanticFacts().copy(eitLayerFlags = 5),
+                    otherKey to semanticFacts().copy(eitLayerFlags = 4),
+                ),
+            )
+        check(first.events.count { it.serviceKey == key } == 1)
+        val revised =
+            prior.copy(
+                eventId = prior.eventId + 1,
+                startTimeMillis = prior.startTimeMillis + 2 * prior.durationMillis,
+                source = prior.source.copy(version = high.version + 1),
+            )
+        val after =
+            policy.project(
+                SiDiscoveryProfile.ISDB_T,
+                listOf(revised),
+                listOf(high.copy(version = revised.source.version)),
+                mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
+            )
+        check(after.windows.single().windowStartMillis == prior.startTimeMillis)
+        check(after.windows.single().windowEndMillis == revised.startTimeMillis + revised.durationMillis)
+        check(after.authoritativeProgramKeysByService.keys == setOf(key))
     }
 
     @Test
@@ -1985,7 +2029,7 @@ class TisR51FixedPlanAcceptanceTest {
             facts: Map<ServiceKey, ServiceSemanticFacts> = emptyMap(),
         ): List<AribEvent> =
             EpgPublicationPolicy()
-                .project(SiDiscoveryProfile.ISDB_T, 1, listOf(current, scheduled), tables, facts)
+                .project(SiDiscoveryProfile.ISDB_T, listOf(current, scheduled), tables, facts)
                 .events
                 .filter { EpgPublicationPolicy.isProgramRow(SiDiscoveryProfile.ISDB_T, it) }
 
@@ -2039,7 +2083,6 @@ class TisR51FixedPlanAcceptanceTest {
             EpgPublicationPolicy()
                 .project(
                     SiDiscoveryProfile.BS,
-                    3,
                     listOf(detail, basic),
                     listOf(instance, instance.copy(tableId = 0x58)),
                 ).events
@@ -2059,7 +2102,6 @@ class TisR51FixedPlanAcceptanceTest {
             EpgPublicationPolicy()
                 .project(
                     SiDiscoveryProfile.BS,
-                    3,
                     listOf(detail, basicWithDetails),
                     listOf(instance, instance.copy(tableId = 0x58)),
                 ).events
@@ -2088,7 +2130,6 @@ class TisR51FixedPlanAcceptanceTest {
         val published =
             policy.project(
                 SiDiscoveryProfile.ISDB_T,
-                1,
                 events,
                 listOf(partial, instance),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
@@ -2096,7 +2137,7 @@ class TisR51FixedPlanAcceptanceTest {
         check(published.events == listOf(pf, future))
         check(published.windows.single().windowEndMillis == future.startTimeMillis)
         val other = future.copy(source = future.source.copy(tableId = 0x60))
-        val otherOnly = policy.project(SiDiscoveryProfile.BS, 2, listOf(other), listOf(partial.copy(tableId = 0x60)))
+        val otherOnly = policy.project(SiDiscoveryProfile.BS, listOf(other), listOf(partial.copy(tableId = 0x60)))
         check(otherOnly.events == listOf(other) && otherOnly.windows.isEmpty())
         val otherPf = pf.copy(source = pf.source.copy(tableId = 0x4f))
         val detailSource = duplicate.source.copy(tableId = 0x68)
@@ -2111,7 +2152,6 @@ class TisR51FixedPlanAcceptanceTest {
         val supplemental =
             policy.project(
                 SiDiscoveryProfile.BS,
-                3,
                 listOf(extended, otherPf),
                 listOf(partial.copy(tableId = 0x68), partial.copy(tableId = 0x4f)),
             )
@@ -2140,7 +2180,6 @@ class TisR51FixedPlanAcceptanceTest {
         ) = policy
             .project(
                 SiDiscoveryProfile.ISDB_T,
-                1,
                 listOf(
                     event.copy(
                         startTimeMillis = start,

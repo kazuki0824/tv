@@ -1089,6 +1089,45 @@ class TvProviderWriterProgramsTest {
             )
         check(partial.failures.isEmpty() && partial.inserted == 1 && partial.committedServiceKeys.isEmpty())
         check(partial.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        check(partial.hasCommittedTarget && partial.committedServiceCount == 1)
+    }
+
+    @Test
+    fun actualScheduleRequiresBothRowsAndRetiredPfCannotBlockThem() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (program, following) = seedPresentFollowing(writer)
+        val coordinator = ProgramPublishCoordinator(writer)
+        val overlapping =
+            program.copy(
+                eventId = 15,
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 15),
+                source = program.source.copy(tableId = 0x50),
+            )
+        val next =
+            overlapping.copy(
+                eventId = 16,
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 16),
+                startTimeMillis = following.startTimeMillis + following.durationMillis,
+            )
+        val blocked =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(overlapping, next),
+                setOf(program.serviceKey),
+            )
+        check(blocked.inserted == 1 && blocked.committedActualScheduleServiceKeys.isEmpty())
+        check(!blocked.hasCommittedTarget)
+        val retired =
+            coordinator.publishWithUpdates(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(overlapping, next),
+                emptyList(),
+                setOf(program.serviceKey),
+                pfNotBroadcast = setOf(program.serviceKey),
+            )
+        check(retired.inserted == 1 && retired.skippedUnchanged == 1)
+        check(retired.committedActualScheduleServiceKeys == setOf(program.serviceKey) && retired.hasCommittedTarget)
     }
 
     private fun verifyExplicitEmptySupplementalColumns() {

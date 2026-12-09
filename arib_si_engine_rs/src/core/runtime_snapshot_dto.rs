@@ -538,7 +538,6 @@ pub struct EventDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkSnapshotDto {
-    pub collection_generation: i64,
     pub ingest_sequence: i64,
     pub discovery_stage: i32,
     pub broadcast_clock: Option<BroadcastClockDto>,

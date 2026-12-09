@@ -726,6 +726,7 @@ class ChannelScanController(
                 updateWindows,
                 allowedServiceKeys,
                 verifiedEmptyServiceKeys,
+                transaction.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
             )
         if (result.skippedNoChannel > 0) Log.d(LogTags.TIS, "$mode で未登録channelのeventをskipしました skipped=${result.skippedNoChannel}")
         if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "TvProvider program 登録失敗=${result.failures}")
@@ -745,7 +746,11 @@ class ChannelScanController(
                         addAll(verifiedEmptyServiceKeys)
                     }.intersect(transaction.authoritativeProgramKeysByService.keys)
                 val publishedActualPf = result.committedActualPfServiceKeys.intersect(completedPf)
-                (publishedActualPf + result.committedActualScheduleServiceKeys).filterTo(linkedSetOf()) {
+                val completeSchedule =
+                    transaction.eitInstances
+                        .filter { it.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST && it.isCompleteAndSafe() }
+                        .mapTo(hashSetOf()) { it.serviceKey }
+                (publishedActualPf + result.committedActualScheduleServiceKeys.intersect(completeSchedule)).filterTo(linkedSetOf()) {
                     val registrationReady =
                         ServicePolicyEvaluator
                             .evaluate(
@@ -760,7 +765,7 @@ class ChannelScanController(
         return PublishSnapshotResult(
             result.changed,
             result.failures,
-            result.hasCommittedTarget,
+            if (mode == PublishMode.BOOT_EPG_SYNC) committedDirect.isNotEmpty() else result.hasCommittedTarget,
             committedDirect,
             covered,
         )

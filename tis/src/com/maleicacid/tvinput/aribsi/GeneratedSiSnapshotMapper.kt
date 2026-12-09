@@ -460,7 +460,6 @@ internal fun SiCollectionSnapshotDto.toDomainServiceRegistrationSnapshot(): Serv
 
 internal fun BulkSnapshotDto.toDomainSnapshot(): NativeSiSnapshot =
     NativeSiSnapshot(
-        collectionGeneration = collectionGeneration,
         ingestSequence = ingestSequence,
         discoveryStage = discoveryStage,
         broadcastClock =

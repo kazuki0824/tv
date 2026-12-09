@@ -866,6 +866,7 @@ pub fn build_program_provider_data(
     };
     register_schedule_detail_sources(&mut data, &observed_schedule, coverage);
     let mut retained_display = None;
+    let mut retained_unknown_display = false;
     if let Some(previous) = existing {
         let Some(mut previous) = normalize_program_extensions(previous).filter(|previous| {
             valid_program_provider_data(previous) && previous.program_key == data.program_key
@@ -888,18 +889,47 @@ pub fn build_program_provider_data(
         }
         let updated_languages =
             updated_detail_languages(&mut data, Some(&previous), &observed_schedule);
-        describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
-        let previous_display = description_language(&previous).map(str::to_owned);
         let legacy_detail_drops = previous
             .diagnostics
             .provider_data_detail_drops
             .as_ref()
             .map_or(true, |drops| drops.contains_key(""));
+        let previous_display = if legacy_detail_drops {
+            // 公開済みv1は配列の受信順で標準列を生成した。
+            previous
+                .short_events
+                .first()
+                .map(|text| text.language_code.as_str())
+                .or_else(|| {
+                    previous
+                        .extended_texts
+                        .first()
+                        .map(|text| text.language_code.as_str())
+                })
+                .or_else(|| {
+                    previous
+                        .extended_items
+                        .first()
+                        .map(|item| item.language_code.as_str())
+                })
+        } else {
+            description_language(&previous)
+        }
+        .map(str::to_owned);
+        describe |= !updated_languages.is_empty() || previous_display.is_some();
         let mut detail_drops = previous
             .diagnostics
             .provider_data_detail_drops
             .take()
             .unwrap_or_default();
+        let unknown_legacy_detail_loss = previous_display.is_none()
+            && (detail_drops.contains_key("")
+                || (legacy_detail_drops
+                    && previous
+                        .diagnostics
+                        .provider_data_dropped_counts
+                        .as_ref()
+                        .is_some_and(|counts| counts.contains_key("extendedItems"))));
         describe |= detail_drops.keys().any(|language| valid_iso639(language));
         detail_drops
             .retain(|language, _| valid_iso639(language) && !updated_languages.contains(language));
@@ -912,7 +942,9 @@ pub fn build_program_provider_data(
                 .provider_data_dropped_counts
                 .as_ref()
                 .is_some_and(|counts| {
-                    counts.contains_key("extendedItems")
+                    (counts.contains_key("extendedItems")
+                        && previous.extended_items.is_empty()
+                        && previous.extended_texts.is_empty())
                         || (counts.contains_key("longTextUtf8Bytes")
                             && legacy_extended_text_may_be_shortened(&previous, &language))
                 });
@@ -941,6 +973,15 @@ pub fn build_program_provider_data(
             // 同じ放送回の部分更新では、標準列と同じ短形式の言語選択を保持する。
             data.short_events = previous.short_events;
         }
+        if unknown_legacy_detail_loss
+            && updated_languages.is_empty()
+            && data.short_events.is_empty()
+            && data.extended_texts.is_empty()
+            && data.extended_items.is_empty()
+        {
+            retained_unknown_display = true;
+            detail_drops.entry(String::new()).or_default();
+        }
         for counts in detail_drops.values_mut() {
             // 未更新言語の欠落の有無だけを保持し、件数・バイト数は今回の切詰め分から求める。
             counts.clear();
@@ -955,8 +996,8 @@ pub fn build_program_provider_data(
     }
     order_extended_details(&mut data);
     let display_language = description_language(&data);
-    let retain_existing_description =
-        retained_display.is_some() && retained_display.as_deref() == display_language;
+    let retain_existing_description = retained_unknown_display
+        || (retained_display.is_some() && retained_display.as_deref() == display_language);
     let description_merge = (retain_existing_description
         || !data.extended_texts.is_empty()
         || !data.extended_items.is_empty()
@@ -2623,6 +2664,47 @@ mod provider_data_tests {
             possibly_shortened.description_merge.unwrap()["retainExistingDescription"],
             true
         );
+    }
+
+    #[test]
+    fn legacy_item_loss_does_not_keep_another_language_when_english_is_available() {
+        let initial =
+            build_program_provider_data(&minimal_program_request_value().to_string(), None);
+        let mut legacy: serde_json::Value = serde_json::from_str(&initial.json).unwrap();
+        legacy["diagnostics"]["providerDataDroppedCounts"] =
+            serde_json::json!({"extendedItems": 1});
+        for use_body in [false, true] {
+            if use_body {
+                legacy["extendedItems"] = serde_json::json!([]);
+                legacy["extendedTexts"] = serde_json::json!([
+                    {"parseStatus":"OK","languageCode":"jpn","text":"日本語本文"},
+                    {"parseStatus":"OK","languageCode":"eng","text":"English body"}
+                ]);
+            } else {
+                legacy["extendedItems"] = serde_json::json!([
+                    {"parseStatus":"OK","languageCode":"jpn","description":"","text":"日本語項目"},
+                    {"parseStatus":"OK","languageCode":"eng","description":"","text":"English item"}
+                ]);
+            }
+            let mut update = minimal_program_request_value();
+            update["shortEvents"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":"eng","title":"Title","text":""}
+            ]);
+            let merged = build_program_provider_data(
+                &update.to_string(),
+                Some(&serde_json::to_vec(&legacy).unwrap()),
+            );
+            assert!(merged.success, "{merged:?}");
+            let description = merged.description_merge.unwrap();
+            assert_eq!(description["shortLanguage"], "eng");
+            assert_eq!(description["retainExistingDescription"], false);
+            let field = if use_body {
+                "extendedTexts"
+            } else {
+                "extendedItems"
+            };
+            assert_eq!(description[field][0]["languageCode"], "eng");
+        }
     }
 
     #[test]

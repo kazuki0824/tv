@@ -195,7 +195,6 @@ class NativeAribSiParserCasDiscoveryTest {
                     .apply { isAccessible = true }
             val snapshot = snapshotMethod.invoke(parser, handleField.getLong(parser))
             check(snapshot is com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto)
-            check(snapshot.collectionGeneration >= 0L)
             check(snapshot.serviceSemanticFacts.isEmpty())
             check(
                 parser
@@ -492,7 +491,6 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(ecmCount == 9000 && emmCount == 9000 && refreshCount == 0) {
                     "ECM=$ecmCount EMM=$emmCount SI refresh=$refreshCount"
                 }
-                check(after.collectionGeneration == before.collectionGeneration)
                 check(after.ingestSequence == before.ingestSequence)
                 check(after.services == before.services && after.programs == before.programs)
                 // 不正SIはnativeで拒否し、反復しても確立済みSIと番組を消去しない。
@@ -512,7 +510,6 @@ class NativeAribSiParserCasDiscoveryTest {
                 }
                 check(refreshCount == 9000)
                 val afterMalformed = parser.livePlaybackSnapshot()
-                check(afterMalformed.collectionGeneration == before.collectionGeneration)
                 check(afterMalformed.services == before.services)
                 check(afterMalformed.programs.copy(parserDiagnostics = before.programs.parserDiagnostics) == before.programs)
                 check(afterMalformed.parserDiagnostics.any { it.code == "SECTION_LENGTH_MISMATCH" })

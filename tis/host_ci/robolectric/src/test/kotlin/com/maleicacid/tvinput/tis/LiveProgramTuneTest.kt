@@ -224,7 +224,6 @@ class LiveProgramTuneTest {
                 parserDiagnostics = emptyList(),
             )
         return LivePlaybackSnapshot(
-            collectionGeneration = 2L,
             programs = programs,
             ingestSequence = 1L,
             services = listOf(AribService(key, "局2", serviceType = 1, streams = listOf(video))),

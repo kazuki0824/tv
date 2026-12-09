@@ -129,8 +129,7 @@ internal class SiCollectionRequirements(
                 require(
                     Key("EIT_SCHEDULE_ACTUAL", key.originalNetworkId, key.transportStreamId, key.serviceId),
                     snapshot.eitInstances.any {
-                        it.serviceKey == key && it.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST && it.currentNextIndicator &&
-                            it.complete && !it.inconsistent && it.safeSections.containsAll(it.receivedSections)
+                        it.serviceKey == key && it.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST && it.isCompleteAndSafe()
                     },
                 )
             }

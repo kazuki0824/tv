@@ -577,7 +577,6 @@ data class CasDiscoverySnapshot(
 )
 
 data class LivePlaybackSnapshot(
-    val collectionGeneration: Long,
     val programs: ProgramPublishSnapshot,
     val ingestSequence: Long,
     val services: List<AribService>,

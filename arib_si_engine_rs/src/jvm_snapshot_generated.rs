@@ -1754,9 +1754,8 @@ pub(super) fn snapshot_to_java<'local>(
     let result = new_generated(
         env,
         "BulkSnapshotDto",
-        "(JJILcom/maleicacid/tvinput/aribsi/generated/BroadcastClockDto;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
+        "(JILcom/maleicacid/tvinput/aribsi/generated/BroadcastClockDto;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
         &[
-            JValue::Long(snapshot.collection_generation),
             JValue::Long(snapshot.ingest_sequence),
             JValue::Int(snapshot.discovery_stage),
             JValue::Object(&broadcast_clock),

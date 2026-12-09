@@ -70,7 +70,7 @@ XCS の実装方針は、実装上の先例として `xtne6f/EDCB` の `work-plu
 
 EITの通常bulk `eitInstances[]` はtable ID・ONID/TSID/SID・version・current_next_indicator・last_section_number・receivedSections・missingSections・safeSections・complete・inconsistentを返す。current/nextは独立したinstanceとし、nextはcurrent eventsへ混ぜない。p/fは放送された0..lastの全section、scheduleは8番号のsegmentごとの先頭から観測したsegment_last_section_numberまでを必要集合とする。未観測segmentは先頭section不足として残す。構文的な空event loopも受信済みsectionであり、event数を完成条件にしない。`safeSections`はevent loop完結かつ構造破損診断なしを表し、未知descriptorのUnsupportedValueを構造破損に変換しない。媒体別の公開section選択・requiredLast・deletionAuthoritativeはRust DTOへ含めない。segment構成の根拠は[ARIB公式TR-B15 4.6-E1 第4編13.3.1–13.3.2（誌面4-73–4-74）](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf)で、現行日本語原文との差は未証明のままとする。
 
-bulkの`collectionGeneration`は現在p/f actual表の受信断による退役時に更新する。Kotlinはこの値とprofileの変化で旧公開区間の根拠を破棄する。対象EITが失効し再取得までsnapshotされなかった場合も、同じ版番号の旧公開区間を再利用しないためである。この更新は一般SI・時計の消去を伴わず、他のEIT表もRust側で保持する。Kotlinの旧削除区間は保守的に全service分を破棄し、現在の完成表だけから再構成する。選局・明示的resetではparserとKotlinの投影状態を作り直す。Rust側に排出型の更新window queueを置かず、JNIのbulk snapshot入口は現在の放送事実だけを、Rustが直接構築した同一buildの型付き`NativeSiSnapshot`として返す。snapshotのrevision negotiationや旧DTO変換をこの入口の責務にしない。
+bulkの表別 `acquisitionSequence` はそのinstanceを最初に取得した入力順であり、継続受信中の版交替で変えない。p/f actualの受信断や完成SDTの非送出で退役するのは該当instanceだけである。同じ版を再取得した場合も取得順が異なり、Kotlinが旧公開区間を流用しない。他の局・PIDの受信と時計は継続する。選局・明示的resetではparserとKotlinの投影状態を作り直す。JNIのbulk snapshotは現在の放送事実を同一buildの型付き`NativeSiSnapshot`として返す。
 
 TIS向けJNI parserは選局・明示的reset・closeまで一般SIと放送時計を保持する。経過60秒、反復受信の回数、累積入力byte数だけで全消去しない。EITは受信表識別子（PID / table_id / ONID / TSID / service_id / current_next）ごとに最終採用入力を管理する。現在p/f actual（table_id=0x4e、current_next=1）だけは60秒入力が途切れた表を退役する。schedule、other TS、nextにはこの期限を適用せず、版交替または明示resetまで保持する。公開英訳ARIB TR-B14 3.8-E1 Fascicle 2 §31.1.2（印刷頁4-279〜280、[公式PDF](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v3_8-2p3-E1.pdf)）にもH-EIT scheduleの基本繰返し群360秒、p/fの3秒という送出例があるため、全EITの60秒不在を受信断と判断しない。この旧版の例を現行規格全体への適合証明とはせず、60秒は現在p/fに限定した製品の保守的失効方針とする。正常な同版反復でも当該表の受信時刻を更新し、常時受信している表の寿命を周期的に切らない。一般SIは既存の版交替・矛盾検出による対象scopeの失効を維持する。
 
@@ -351,7 +351,7 @@ canonical JSON は Rust `serde_json` で生成し、struct フィールド順序
 
 ### Runtime identity / collection generation の枯渇契約
 
-parserの `collection_generation` と `sections_seen` はsnapshotの世代・ingest順序を識別するruntime identityであり、`saturating_add`による最大値固定やwrap/reuseを行わない。checked incrementに失敗した時点で当該parserをidentity-exhaustedへ不可逆にfenceし、collection semantic facts / broadcast clockを破棄して以後のingestを `STATUS_INTERNAL_ERROR` とする。snapshot取得は空collectionを返さず `NativeSiException(reason=IDENTITY_EXHAUSTED)` として失敗する。
+parserの `sections_seen` はingest順序と表の取得開始を識別するruntime identityであり、`saturating_add`による最大値固定やwrap/reuseを行わない。checked incrementに失敗した時点で当該parserをidentity-exhaustedへ不可逆にfenceし、collection semantic facts / broadcast clockを破棄して以後のingestを `STATUS_INTERNAL_ERROR` とする。snapshot取得は空collectionを返さず `NativeSiException(reason=IDENTITY_EXHAUSTED)` として失敗する。
 
 JNI parser handleはprocess-local live object identityである。handle空間の末尾に達した場合は正数空間を巡回してよいが、registry内のlive handleとの衝突検査を必須とし、既存parserを上書きしない。空きhandleを得られない場合はcreateを失敗させる。parser handle、collection generation、ingest sequenceの再利用可否を相互に混同しない。
 
@@ -428,7 +428,7 @@ TvProviderへの公開が収集をまたぐ場合、5 bit版番号、Filter読�
 
 採用済み詳細の言語別送出元と、完全表で確認した送出系列の掲載周期・取り下げ対象外の言語を既存v1の `scheduleDetailSources` に保存する。PIDとtable_idは送出系列の照合に、section番号は掲載周期の算出に使う。言語別送出元はp/f再送で取得済み詳細を保ち、同系列の明示的な取り下げだけを反映するために必要となる。系列別の記録には観測済みまたは復号不能で未掲載と断定できない言語を保存し、初回が空集合や他言語だけでも旧周期・部分表・p/fの再送による再掲載を防ぐ。復号不能だった言語に限り、最後に掲載または未掲載を確定した掲載周期を系列別の記録に添える。その言語を正常に判断できる完全表を受けたら、系列別の通常の記録に戻る。記録の寿命は同じ放送回のキャッシュ行と一致し、収集順の採番や版番号は保持しない。BLOBから全項目を省いた言語も、言語別の欠落診断を使って取り下げの対象に含める。v1の短形式が示す表示言語も同じ判断を適用し、未掲載が確定した場合は標準列だけに残った旧詳細を引き継がない。本文群と項目群をそれぞれ既知の拡張scheduleの掲載周期順に並べ、同順位または拡張scheduleの出所がない言語同士は言語コード順に並べる。短形式の言語は引き続き優先する。同じ言語内の項目順は維持する。公開済みbaseのv1行は行の送出元が示す一つの放送イベントとして再利用する。未公開の中間版が異なる出所の詳細を混在させた行に対する復元は適用しない。
 
-番組の詳細がある場合や既存行の詳細を統合した場合、`descriptionMerge` は現在の表示言語候補、切詰め前の拡張本文・項目と補足を返す。同じ表示言語の更新が確定せず、保存BLOBに不足がある場合は、既存の長文列全体を維持するよう通知する。対象言語の訂正・取り下げまたは表示言語の変更が確定した時点で、構造化事実から長文列を再生成する。
+番組の詳細がある場合や既存行の詳細を統合した場合、`descriptionMerge` は現在の表示言語候補、切詰め前の拡張本文・項目と補足を返す。同じ表示言語の更新が確定せず、保存BLOBに不足がある場合は、既存の長文列全体を維持するよう通知する。対象言語の訂正・取り下げまたは表示言語の変更が確定した時点で、構造化事実から長文列を再生成する。 公開済み旧v1の表示選択は保存順の短形式・本文・項目で判明する範囲だけを使い、現行の言語順位で推定しない。帰属不明の項目欠落は、選択言語の内容を構造化事実から再生成できる場合の旧列保持理由にしない。32 KiB境界で詳細が全欠落し、後着入力にも詳細や言語選択がない場合は、帰属不明の欠落として旧列を正常取得までそのまま保持する。旧列の文字列から意味や補足を復元しない。
 
 build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersion`を対象schema version、`truncated`と`diagnosticsDroppedCount`を実処理結果、`errorCode/errorMessage`を空文字とする。UTF-8/JSON/schema/値域/32 KiB上限などの失敗時は`success=false`、`bytes=""`、`truncated=false`、`diagnosticsDroppedCount=0`とし、安定した非空`errorCode`と診断用の非空`errorMessage`を返す。失敗を`{}`、成功形の空bytes、panic、JNI nullへ丸めない。Kotlinは`success=false`を保存可能データとして扱わず、`errorCode/errorMessage`をprovider書込み失敗診断へ渡す。field追加・削除・意味変更はJNI契約変更としてRust/Kotlin/設計を同時更新する。
 

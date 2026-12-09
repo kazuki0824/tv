@@ -395,7 +395,7 @@ class ProgramPublishCoordinatorBk10CompletionTest {
         // NativeAribSiParserと同じ投影入口を毎回呼び、version/generation/入力eventを変えない。
         fun currentWindows() =
             policy
-                .project(SiDiscoveryProfile.BS, 1, events, instances)
+                .project(SiDiscoveryProfile.BS, events, instances)
                 .windows
                 .map(ProgramPublishCoordinator::EpgUpdateWindow)
 

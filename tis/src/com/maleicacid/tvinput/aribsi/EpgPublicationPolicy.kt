@@ -13,7 +13,7 @@ internal class EpgPublicationPolicy {
         val instances: List<EitInstanceState>,
     )
 
-    private var collection: Pair<Int, Long>? = null
+    private var observedProfile: Int? = null
 
     private data class VersionBounds(
         val version: Int,
@@ -26,47 +26,48 @@ internal class EpgPublicationPolicy {
 
     fun project(
         profile: Int,
-        generation: Long,
         events: List<AribEvent>,
         instances: List<EitInstanceState>,
         serviceFacts: Map<ServiceKey, ServiceSemanticFacts> = emptyMap(),
     ): Publication {
-        if (collection != (profile to generation)) {
+        if (observedProfile != profile) {
             observedBounds.clear()
-            collection = profile to generation
+            observedProfile = profile
         }
-        // SDT更新後の旧送出元は、解析器の保持期間内でも公開・完成判定から除く。
-        observedBounds.keys.removeAll { serviceFacts[it]?.eitPresentFollowing == false }
         val currentInstances =
             instances.filter { instance ->
                 val key = instance.serviceKey
                 isDeclaredSource(profile, instance, serviceFacts[key])
             }
-        val selected = resolvePfSources(safeEvents(profile, events, currentInstances), currentInstances, serviceFacts)
+        val facts = safeEvents(profile, events, currentInstances)
+        val selected = resolvePfSources(facts, currentInstances, serviceFacts)
         val presentFollowing = selected.filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
-        val byService = presentFollowing.groupBy { it.serviceKey }
+        val byService =
+            facts
+                .filter { it.source.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID }
+                .groupBy { it.serviceKey }
+        val tablesByService = currentInstances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }
+        observedBounds.keys.retainAll(tablesByService.keys)
         val authoritative = linkedMapOf<ServiceKey, Set<String>>()
         val windows = mutableListOf<AribEpgUpdateWindow>()
-        currentInstances.filter(::isActualPresentFollowing).groupBy { it.serviceKey }.forEach { (key, tables) ->
+        tablesByService.forEach { (key, tables) ->
             val current = byService[key].orEmpty()
+            val bySource = updateVersionBounds(profile, current, tables, observedBounds[key].orEmpty())
+            observedBounds[key] = bySource
             val complete = EpgSectionPolicy.hasCompleteActualPf(profile, tables, key, serviceFacts[key]?.eitLayerFlags)
-            val safe = complete && current.all(::preservesIdentity)
-            val keys = current.filter(::preservesIdentity).map { identity(it) }.toSet()
-            if (safe) authoritative[key] = keys
-            val bySource = versionBounds(profile, current, tables, observedBounds[key].orEmpty())
+            if (!complete || !current.all(::preservesIdentity)) return@forEach
+            val keys = current.map(::identity).toSet()
+            authoritative[key] = keys
             val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
             val bounds = unionBounds(ranges)
-            if (safe) {
-                observedBounds[key] = bySource
-            }
-            if (complete && bounds != null) {
+            if (bounds != null) {
                 windows +=
                     AribEpgUpdateWindow(
                         serviceKey = key,
                         windowStartMillis = bounds.first,
                         windowEndMillis = bounds.second,
                         validProgramStableIdentities = keys.toList().sorted(),
-                        deletionAuthoritative = safe,
+                        deletionAuthoritative = true,
                     )
             }
         }
@@ -198,19 +199,27 @@ internal class EpgPublicationPolicy {
         }
     }
 
-    private fun versionBounds(
+    private fun updateVersionBounds(
         profile: Int,
         current: List<AribEvent>,
         tables: List<EitInstanceState>,
         observed: Map<TsPid, VersionBounds>,
     ): Map<TsPid, VersionBounds> {
         val byPid = current.groupBy { it.source.pid }
-        return tables.associate { table ->
-            val prior = observed[table.pid]?.takeIf { it.acquisitionSequence == table.acquisitionSequence }
-            val previous = prior?.let { if (it.version == table.version) it.previous else it.current }
-            val ranges = byPid[table.pid].orEmpty().mapNotNull { timedInterval(profile, it) }
-            table.pid to VersionBounds(table.version, table.acquisitionSequence, unionBounds(ranges), previous)
-        }
+        return tables
+            .mapNotNull { table ->
+                val prior =
+                    observed[table.pid]?.takeIf {
+                        !table.inconsistent && it.acquisitionSequence == table.acquisitionSequence
+                    }
+                val events = byPid[table.pid].orEmpty()
+                if (!EpgSectionPolicy.isComplete(profile, table) || !events.all(::preservesIdentity)) {
+                    return@mapNotNull prior?.let { table.pid to it }
+                }
+                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }
+                val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
+                table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
+            }.toMap()
     }
 
     private fun unionBounds(ranges: List<Pair<Long, Long>>): Pair<Long, Long>? =

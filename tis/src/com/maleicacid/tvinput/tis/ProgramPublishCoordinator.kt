@@ -75,6 +75,7 @@ class ProgramPublishCoordinator(
         val programs: List<ProgramRecord>,
         val windows: List<EpgUpdateWindow>,
         val verifiedEmptyServiceKeys: Set<ServiceKey>,
+        val pfNotBroadcast: Set<ServiceKey>,
     )
 
     private var lastLivePublication: LivePublication? = null
@@ -106,13 +107,15 @@ class ProgramPublishCoordinator(
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "ReturnCount")
+    // 正常空の根拠と現SDTの非送出は、同じ公開に対する別の受信事実として受け取る。
+    @Suppress("CyclomaticComplexMethod", "LongMethod", "LongParameterList", "MaxLineLength", "ReturnCount")
     fun publishWithUpdates(
         mode: ChannelScanController.PublishMode,
         allPrograms: List<ProgramRecord>,
         updateWindows: List<EpgUpdateWindow>,
         allowedServiceKeys: Set<ServiceKey>?,
         verifiedEmptyServiceKeys: Set<ServiceKey> = emptySet(),
+        pfNotBroadcast: Set<ServiceKey> = emptySet(),
     ): ProgramPublishResult {
         if (mode == ChannelScanController.PublishMode.DIAGNOSTIC_ONLY) {
             return ProgramPublishResult(0, 0, skippedUnchanged = allPrograms.size)
@@ -149,6 +152,7 @@ class ProgramPublishCoordinator(
             }
         val allowed = filterServiceKeysForMode(mode, allServiceKeys, indexedChannels?.channelIds.orEmpty().keys, allowedServiceKeys)
         val verifiedEmptyForAllowed = verifiedEmptyServiceKeys.intersect(allowed)
+        val pfNotBroadcastForAllowed = pfNotBroadcast.intersect(allowed)
         val retryForAllowed = revalidateRetryWindows(allowed, updateWindows)
         val programs =
             allPrograms
@@ -179,6 +183,7 @@ class ProgramPublishCoordinator(
                     programs,
                     windows,
                     verifiedEmptyForAllowed,
+                    pfNotBroadcastForAllowed,
                 )
             } else {
                 null
@@ -188,7 +193,13 @@ class ProgramPublishCoordinator(
         }
         val publication =
             runCatching {
-                tvProviderWriter.prepareProgramPublication(programs, windows, verifiedEmptyForAllowed, indexedChannels)
+                tvProviderWriter.prepareProgramPublication(
+                    programs,
+                    windows,
+                    verifiedEmptyForAllowed,
+                    indexedChannels,
+                    pfNotBroadcastForAllowed,
+                )
             }.getOrElse { error ->
                 enqueueRetryWindows(windows, failureClass = FailureClass.PROGRAM_PREPARATION_FAILED)
                 return ProgramPublishResult(
@@ -227,6 +238,7 @@ class ProgramPublishCoordinator(
             } else {
                 result.storedActualScheduleServiceKeys.intersect(eligibleTargetServiceKeys) - failedServiceKeys
             }
+        val committedTargets = committedEligibleServiceKeys + committedActualPfServiceKeys + committedActualScheduleServiceKeys
         removeRetryWindows(succeededWindows)
         // 優先度によるLIVEの保存省略も正常評価とする。起動時取得の完了は実際に確定した対象だけを数える。
         if (live) lastLivePublication = livePublication.takeIf { result.failures.isEmpty() }
@@ -238,7 +250,7 @@ class ProgramPublishCoordinator(
             skippedUnchanged = result.skippedUnchanged,
             failures = result.failures,
             eligibleTargetCount = eligibleTargetCount,
-            committedServiceCount = (committedEligibleServiceKeys + committedActualPfServiceKeys).size,
+            committedServiceCount = committedTargets.size,
             committedServiceKeys = committedEligibleServiceKeys,
             committedActualPfServiceKeys = committedActualPfServiceKeys,
             committedActualScheduleServiceKeys = committedActualScheduleServiceKeys,

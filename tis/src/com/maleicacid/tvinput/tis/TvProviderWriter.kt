@@ -305,6 +305,7 @@ class TvProviderWriter private constructor(
         val programs: List<Pair<ProgramRecord, ContentValues>>,
         val windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
         val verifiedEmptyActualPf: Boolean,
+        val pfNotBroadcast: Boolean,
     )
 
     internal class PreparedProgramPublication(
@@ -320,6 +321,7 @@ class TvProviderWriter private constructor(
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
         verifiedEmptyServiceKeys: Set<ServiceKey> = emptySet(),
         indexedChannels: ExistingProgramChannelsResult.Success? = null,
+        pfNotBroadcast: Set<ServiceKey> = emptySet(),
     ): PreparedProgramPublication {
         val failures = mutableListOf<Diagnostic>()
         val programsByService = programs.groupBy { it.serviceKey }
@@ -368,7 +370,14 @@ class TvProviderWriter private constructor(
                 if (failures.any { it.serviceKey == key }) {
                     null
                 } else {
-                    PreparedServicePrograms(key, channelId, rows, windowsByService[key].orEmpty(), key in verifiedEmptyServiceKeys)
+                    PreparedServicePrograms(
+                        key,
+                        channelId,
+                        rows,
+                        windowsByService[key].orEmpty(),
+                        key in verifiedEmptyServiceKeys,
+                        key in pfNotBroadcast,
+                    )
                 }
             }
         return PreparedProgramPublication(services, failures)
@@ -423,7 +432,7 @@ class TvProviderWriter private constructor(
             val failureCountBeforeService = failures.size
             val preparationFailed = publication.failures.any { it.serviceKey == serviceKey }
             var allProgramsStored = true
-            var hasActualScheduleRow = false
+            var confirmedActualScheduleRows = 0
             val supplementalKeys = mutableSetOf<String>()
             val serviceWindows = service.windows
             if (!preparationFailed && service.programs.isEmpty() && serviceWindows.isEmpty()) {
@@ -490,7 +499,7 @@ class TvProviderWriter private constructor(
                 val existingPfRows =
                     existingPrograms.flatMap { (key, entries) ->
                         entries.filter { entry ->
-                            entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                            !service.pfNotBroadcast && entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
                                 serviceWindows.none { window ->
                                     window.deletionAuthoritative && key !in window.validProgramKeys &&
                                         entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
@@ -592,7 +601,7 @@ class TvProviderWriter private constructor(
                                 }
                             }
                         if (!blocked && program.source.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST) {
-                            hasActualScheduleRow = true
+                            confirmedActualScheduleRows++
                         }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
                         if (existingEntry?.values?.let { programValuesMatch(writeValues, it) } == true) {
@@ -679,7 +688,12 @@ class TvProviderWriter private constructor(
             }
             if (!preparationFailed && failures.size == failureCountBeforeService) {
                 if (allProgramsStored) succeededServiceKeys += serviceKey
-                if (hasActualScheduleRow) storedActualScheduleServiceKeys += serviceKey
+                if (confirmedActualScheduleRows > 0 &&
+                    confirmedActualScheduleRows ==
+                    sortedPrograms.count { it.first.source.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST }
+                ) {
+                    storedActualScheduleServiceKeys += serviceKey
+                }
                 if (service.verifiedEmptyActualPf || serviceWindows.any { it.deletionAuthoritative } ||
                     sortedPrograms.any { it.first.source.tableId == EIT_PF_ACTUAL }
                 ) {
