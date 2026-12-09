@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -66,8 +67,8 @@ impl CaptionFactBatch {
 }
 
 #[derive(Clone, Debug)]
-enum FragmentAcceptance {
-    Complete(Vec<u8>),
+enum FragmentAcceptance<'a> {
+    Complete(Cow<'a, [u8]>),
     Pending,
     Invalid,
 }
@@ -208,14 +209,14 @@ impl CaptionFactParser {
         out
     }
 
-    fn accept_fragment(
+    fn accept_fragment<'a>(
         &mut self,
         data_group_id: u8,
         version: u8,
         link_number: u8,
         last_link_number: u8,
-        body: &[u8],
-    ) -> FragmentAcceptance {
+        body: &'a [u8],
+    ) -> FragmentAcceptance<'a> {
         let key = (data_group_id, version);
         if link_number == 0 {
             self.assemblies.remove(&key);
@@ -223,7 +224,7 @@ impl CaptionFactParser {
                 return FragmentAcceptance::Invalid;
             }
             if last_link_number == 0 {
-                return FragmentAcceptance::Complete(body.to_vec());
+                return FragmentAcceptance::Complete(Cow::Borrowed(body));
             }
             self.assemblies.insert(
                 key,
@@ -255,7 +256,7 @@ impl CaptionFactParser {
         assembly.body.extend_from_slice(body);
         if link_number == last_link_number {
             return match self.assemblies.remove(&key) {
-                Some(completed) => FragmentAcceptance::Complete(completed.body),
+                Some(completed) => FragmentAcceptance::Complete(Cow::Owned(completed.body)),
                 None => FragmentAcceptance::Invalid,
             };
         }
@@ -418,6 +419,17 @@ mod tests {
     #[test]
     fn crc16_matches_ccitt_zero_known_vector() {
         assert_eq!(crc16_arib(b"123456789"), 0x31c3);
+    }
+
+    #[test]
+    fn single_caption_group_borrows_the_received_body() {
+        let mut parser = CaptionFactParser::new(false);
+        let body = [1, 2, 3];
+        assert!(matches!(
+            parser.accept_fragment(1, 0, 0, 0, &body),
+            FragmentAcceptance::Complete(Cow::Borrowed(value))
+                if std::ptr::eq(value, body.as_slice())
+        ));
     }
 
     #[test]

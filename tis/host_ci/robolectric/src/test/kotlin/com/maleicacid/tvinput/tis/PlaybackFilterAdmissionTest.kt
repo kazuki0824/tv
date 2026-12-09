@@ -3398,7 +3398,7 @@ class PlaybackFilterAdmissionTest {
 
         fun captionFilter(): Filter {
             val stream = AribElementaryStream(TsPid(0x103), 0x06, null, null, null, isCaption = true)
-            val filter = invoke("createAndStartCaptionPesFilter", tuner, stream, "caption", false) as Filter
+            val filter = invoke("createAndStartCaptionPesFilter", tuner, stream, false) as Filter
             return filter
         }
 

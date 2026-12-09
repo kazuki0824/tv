@@ -774,17 +774,10 @@ class PlaybackSurfaceWaitTest {
             fun open(
                 stream: AribElementaryStream,
                 superimposed: Boolean,
-            ): Filter {
-                val sourceId =
-                    if (superimposed) {
-                        TunerSelectionPolicy.trackIdForSuperimpose(stream)
-                    } else {
-                        TunerSelectionPolicy.subtitleSourceId(stream)
-                    }
-                return executor.callControl(5_000L) {
-                    createFilter.invoke(pipeline, tuner, stream, sourceId, superimposed) as Filter
+            ): Filter =
+                executor.callControl(5_000L) {
+                    createFilter.invoke(pipeline, tuner, stream, superimposed) as Filter
                 }
-            }
 
             fun deliverManagement(
                 filter: Filter,
@@ -1533,8 +1526,7 @@ class PlaybackSurfaceWaitTest {
                     set(pipeline, "activeTuner", tuner)
                     set(pipeline, "activeSelection", selection)
                     set(pipeline, "playbackGeneration", before.pipelineGeneration)
-                    val sourceId = TunerSelectionPolicy.subtitleSourceId(caption)
-                    createFilter.invoke(pipeline, tuner, caption, sourceId, false) as Filter
+                    createFilter.invoke(pipeline, tuner, caption, false) as Filter
                 }
             val japanese = NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0)
             captionInputsOf(controller).getValue(caption.elementaryPid).languages = listOf(japanese)

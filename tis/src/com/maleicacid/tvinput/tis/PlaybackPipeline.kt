@@ -54,13 +54,12 @@ class PlaybackPipeline(
     ) {
         val isCurrent: Boolean get() = admitted(this)
 
-        internal val sourceId: String
-            get() =
-                if (TunerSelectionPolicy.isSuperimposeStream(stream)) {
-                    TunerSelectionPolicy.trackIdForSuperimpose(stream)
-                } else {
-                    TunerSelectionPolicy.subtitleSourceId(stream)
-                }
+        internal val sourceId: String =
+            if (TunerSelectionPolicy.isSuperimposeStream(stream)) {
+                TunerSelectionPolicy.trackIdForSuperimpose(stream)
+            } else {
+                TunerSelectionPolicy.subtitleSourceId(stream)
+            }
 
         @Volatile internal var parser: NativeAribCaptionFactParser? = null
             private set
@@ -854,9 +853,8 @@ class PlaybackPipeline(
         }
         val subtitle = selection.subtitle
         if (subtitle != null) {
-            val trackId = TunerSelectionPolicy.subtitleSourceId(subtitle)
             val openedSubtitle =
-                createAndStartCaptionPesFilter(tuner, subtitle, trackId, superimpose = false)
+                createAndStartCaptionPesFilter(tuner, subtitle, superimpose = false)
                     .onFailure { error -> diagnostics += "字幕PES filterの開始に失敗しました: ${error.message}" }
                     .getOrNull()
             if (openedSubtitle != null) {
@@ -864,9 +862,8 @@ class PlaybackPipeline(
             }
         }
         selection.superimpose?.let { superimpose ->
-            val trackId = TunerSelectionPolicy.trackIdForSuperimpose(superimpose)
             val openedSuperimpose =
-                createAndStartCaptionPesFilter(tuner, superimpose, trackId, superimpose = true)
+                createAndStartCaptionPesFilter(tuner, superimpose, superimpose = true)
                     .onFailure { error -> diagnostics += "文字スーパーPES filterの開始に失敗しました: ${error.message}" }
                     .getOrNull()
             if (openedSuperimpose != null) {
@@ -1238,12 +1235,6 @@ class PlaybackPipeline(
         stream: AribElementaryStream,
         superimpose: Boolean,
     ) {
-        val trackId =
-            if (superimpose) {
-                TunerSelectionPolicy.trackIdForSuperimpose(stream)
-            } else {
-                TunerSelectionPolicy.subtitleSourceId(stream)
-            }
         // bytesと通知を同じFilter寿命で退役させ、旧FMQを新通知で読まない。
         val source = if (superimpose) superimposeFilter else subtitleFilter
         if (superimpose) superimposeFilter = null else subtitleFilter = null
@@ -1252,9 +1243,9 @@ class PlaybackPipeline(
             closeFilter(source?.filter, source?.input)
             val input = openCaptionInput(stream)
             cancelCaptionManagementExpiry(input)
-            onSubtitleContinuityLost(playbackGeneration, trackId, input)
+            onSubtitleContinuityLost(playbackGeneration, input.sourceId, input)
             resourceCleanup.requireComplete()
-            openCaptionPesFilter(tuner, input, trackId, superimpose)
+            openCaptionPesFilter(tuner, input, superimpose)
             // 後続の再生世代も、開始に成功した字幕入力から再開する。
             activeSelection =
                 activeSelection?.let {
@@ -1266,9 +1257,8 @@ class PlaybackPipeline(
     private fun createAndStartCaptionPesFilter(
         tuner: Tuner,
         stream: AribElementaryStream,
-        trackId: String,
         superimpose: Boolean,
-    ): Result<Filter> = runCatching { openCaptionPesFilter(tuner, openCaptionInput(stream), trackId, superimpose) }
+    ): Result<Filter> = runCatching { openCaptionPesFilter(tuner, openCaptionInput(stream), superimpose) }
 
     // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1276,10 +1266,10 @@ class PlaybackPipeline(
     private fun openCaptionPesFilter(
         tuner: Tuner,
         input: CaptionInput,
-        trackId: String,
         superimpose: Boolean,
     ): Filter =
         run {
+            val trackId = input.sourceId
             val stream = input.stream
             val pid = stream.elementaryPid
             val pidValue = pid.value
@@ -4008,7 +3998,6 @@ class PlaybackPipeline(
         private const val CODEC_UNKNOWN_ERROR = Int.MIN_VALUE
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
 
-        // TR-B14/B15の管理受信中断が3分を超える最初のミリ秒。
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 
         internal fun decodedVideoFormatInfo(
