@@ -105,9 +105,14 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/arib_si_engine_rs/host_ci/target/debug/deps
         run: |
           gradle --no-daemon -p tis/host_ci/robolectric testDebugUnitTest \
+            --tests com.maleicacid.tvinput.tis.DailyEpgScheduleTest \
             --tests com.maleicacid.tvinput.tis.DirectBootGuardR51FixTest \
             --tests com.maleicacid.tvinput.tis.RecordingDisabledR51Test \
             --tests com.maleicacid.tvinput.tis.TvProviderWriterDescriptorSchemaTest \
+            --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.multipleProgramsUseOneProviderIndexQueryPerService \
+            --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.concurrentLiveAndDailyPublicationKeepsOnePresentRow \
+            --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.delayedScheduleSnapshotsDoNotRestoreObsoleteDetails \
+            --tests com.maleicacid.tvinput.tis.TvProviderWriterProgramsTest.obsoletePfBlocksOtherUntilAuthoritativeReplacement \
             --tests com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest \
             --tests com.maleicacid.tvinput.tis.TerrestrialEitFilterBudgetTest \
             --tests com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest \
@@ -169,7 +174,7 @@ jobs:
           for case in playback.findall("testcase"):
               print(f"Android 15実SDK playback受付試験: {case.get('name')} success")
           resolver = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.CurrentProgramRatingResolverTest.xml")).getroot()
-          assert resolver.get("tests") == "4", resolver.attrib
+          assert resolver.get("tests") == "5", resolver.attrib
           assert resolver.get("failures") == "0" and resolver.get("errors") == "0", resolver.attrib
           assert resolver.get("skipped", "0") == "0", resolver.attrib
           lease = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.xml")).getroot()
@@ -214,7 +219,8 @@ jobs:
                              ("skipped", "failure", "error")) for case in cases), name
               if name == "RealTsHalSiIntegrationTest":
                   assert {case.get("name") for case in cases} == {"realTsProducesServiceAndProgramFacts", "realTsBurstLossAndRetransmissionStayWithinCandidate",
-                                                                "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation"}, name
+                                                                "setupScanCollectsAndRegistersSameServicesAfterCompletionAndCancellation",
+                                                                "initialScanRegistersTheSameCandidateAfterSdtRetransmission"}, name
               if name == "RealTsConsecutiveScanTest":
                   assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
                                                                   "previousCandidateSdtCallbackResumesDuringNextCollection"}, name
@@ -223,6 +229,9 @@ jobs:
                   caption_metrics = (suite.findtext("system-out") or "").splitlines()
                   print("\n".join(line for line in caption_metrics if line.startswith(("字幕受付", "字幕表示", "字幕Clear"))))
           PYRESULT
+
+      - name: 実TSのSection burst観測値を出力
+        run: cat tis/host_ci/robolectric/build/real-ts-diagnostics/section-burst.txt
 
       - name: 試験結果とHAL診断を保存
         if: always()

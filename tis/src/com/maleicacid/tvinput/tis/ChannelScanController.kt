@@ -9,6 +9,8 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
@@ -23,6 +25,7 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.db.ProgramRecord
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -130,10 +133,19 @@ class ChannelScanController(
         val failures: List<TvProviderWriter.Diagnostic> = emptyList(),
         val hasCommittedProgramTarget: Boolean = false,
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
+        val coveredOtherServices: Set<ServiceKey> = emptySet(),
         val insertedChannelIds: Set<Long> = emptySet(),
         val initialBrowsablePendingChannelIds: Set<Long> = emptySet(),
     ) {
         val success: Boolean get() = failures.isEmpty()
+
+        fun completedOnTune(
+            targets: Set<ServiceKey>,
+            satellite: Boolean,
+        ): Set<ServiceKey> {
+            val direct = committedServiceKeys.intersect(targets)
+            return if (satellite) direct + coveredOtherServices else direct
+        }
     }
 
     private val tunerController =
@@ -388,7 +400,7 @@ class ChannelScanController(
         runMaintenanceScan(
             targetChannels = targetChannels,
             mode = PublishMode.BOOT_EPG_SYNC,
-            failurePrefix = "boot後EPG同期",
+            failurePrefix = "登録済みチャンネルのEPG同期",
         )
 
     fun startBackgroundChannelMaintenance(): ScanResult {
@@ -421,6 +433,8 @@ class ChannelScanController(
                 .mapNotNull { channel ->
                     scanCandidateFromChannel(channel)?.let { it to channel.serviceKey }
                 }.groupBy { it.first.tuneKey }
+        val coveredOtherServices = mutableSetOf<ServiceKey>()
+        var scannedCandidates = 0
         val candidates = targetsByTune.values.map { it.first().first }
         terminalCancelObserved = cancelled.get()
         resetResourceLostState()
@@ -433,6 +447,11 @@ class ChannelScanController(
         for (candidate in candidates) {
             if (cancelled.get() || terminalResourceLostObserved) break
             val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
+            val satellite = candidate.kind.isSatellite()
+            if (satellite && coveredOtherServices.containsAll(requiredServiceKeys)) {
+                continue
+            }
+            scannedCandidates++
             currentCandidate = candidate
             var lossBaseline: SectionTransportLossSnapshot? = null
             // 初期Filter起動と失敗選局も観測する。旧世代cleanupを含む作業区間であり世代専用ではない。
@@ -492,7 +511,8 @@ class ChannelScanController(
                         diagnostics += resourceLostDiagnostic(candidate, tune.generation)
                         break
                     }
-                    committedServiceKeys += publishResult.committedServiceKeys
+                    if (satellite) coveredOtherServices += publishResult.coveredOtherServices
+                    committedServiceKeys += publishResult.completedOnTune(requiredServiceKeys, satellite)
                     val candidateSuccessfullyPublished =
                         collection.outcome == SiCollectionOutcome.COMPLETE &&
                             collection.registrationReadyServices > 0 &&
@@ -517,7 +537,7 @@ class ChannelScanController(
         return scanGenerationFence.finishScan {
             terminalCancelObserved = terminalCancelObserved || cancelled.get()
             ScanResult(
-                candidates.size,
+                scannedCandidates,
                 updated,
                 diagnostics,
                 successfulCandidates = successfulCandidates,
@@ -570,18 +590,7 @@ class ChannelScanController(
         if (mode == PublishMode.LIVE_TUNE_REFRESH || mode == PublishMode.BOOT_EPG_SYNC ||
             mode == PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
         ) {
-            val result = publishProgramsForRegisteredServices(mode, allowedServiceKeys)
-            Log.d(
-                LogTags.TIS,
-                "$mode では新規 channel row を追加しません changed=${result.changed} " +
-                    "skippedNoChannel=${result.skippedNoChannel} skippedUnchanged=${result.skippedUnchanged}",
-            )
-            return PublishSnapshotResult(
-                changed = result.changed,
-                failures = result.failures,
-                hasCommittedProgramTarget = result.hasCommittedTarget,
-                committedServiceKeys = result.committedServiceKeys,
-            )
+            return publishProgramsForRegisteredServices(mode, allowedServiceKeys, registrationSnapshot)
         }
         val candidate = currentCandidate ?: return PublishSnapshotResult(0)
         val transaction = registrationSnapshot ?: engine.serviceRegistrationSnapshot()
@@ -680,18 +689,19 @@ class ChannelScanController(
     }
 
     // 0x4eは受信table IDそのもの。長い型付き引数と診断はこの公開処理だけ行長を許容する。
-    @Suppress("MagicNumber", "MaxLineLength")
+    @Suppress("MagicNumber", "MaxLineLength", "LongMethod")
     private fun publishProgramsForRegisteredServices(
         mode: PublishMode,
         allowedServiceKeys: Set<ServiceKey>?,
-    ): ProgramPublishCoordinator.ProgramPublishResult {
+        registrationSnapshot: ServiceRegistrationSnapshot? = null,
+    ): PublishSnapshotResult {
         val transaction = engine.takeProgramPublishSnapshot()
         val allPrograms =
             EventModelMapper().toProgramRecords(
                 profile = transaction.discoveryProfile,
                 events = transaction.events,
                 semanticFactsByServiceKey = transaction.semanticFactsByServiceKey,
-                malformedCaDescriptorCountByServiceId = transaction.malformedCaDescriptorCountByServiceId,
+                malformedCaDescriptorCountByServiceKey = transaction.malformedCaDescriptorCountByServiceKey,
                 ratingProfileByServiceKey =
                     transaction.events.associate { event ->
                         event.serviceKey to AribRatingMapper.profileForDeliverySystem(currentCandidate?.deliverySystem)
@@ -716,11 +726,69 @@ class ChannelScanController(
                 updateWindows,
                 allowedServiceKeys,
                 verifiedEmptyServiceKeys,
+                transaction.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
             )
         if (result.skippedNoChannel > 0) Log.d(LogTags.TIS, "$mode で未登録channelのeventをskipしました skipped=${result.skippedNoChannel}")
         if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "TvProvider program 登録失敗=${result.failures}")
-        return result
+        // 直接選局では、完了したp/fの公開根拠か現在SDTのp/f非送出が必要。
+        val committedDirect =
+            if (mode == PublishMode.BOOT_EPG_SYNC) {
+                val completedPf =
+                    buildSet {
+                        allPrograms.filter { it.source.tableId == 0x4e }.mapTo(this) { it.serviceKey }
+                        updateWindows.filter { it.deletionAuthoritative }.mapTo(this) { it.serviceKey }
+                        addAll(verifiedEmptyServiceKeys)
+                    }.intersect(transaction.authoritativeProgramKeysByService.keys)
+                val publishedActualPf = result.committedActualPfServiceKeys.intersect(completedPf)
+                val completeSchedule =
+                    transaction.eitInstances
+                        .filter { it.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST && it.isCompleteAndSafe() }
+                        .mapTo(hashSetOf()) { it.serviceKey }
+                (publishedActualPf + result.committedActualScheduleServiceKeys.intersect(completeSchedule)).filterTo(linkedSetOf()) {
+                    val registrationReady =
+                        ServicePolicyEvaluator
+                            .evaluate(
+                                facts = registrationSnapshot?.semanticFactsByServiceKey?.get(it),
+                                expectedSmdBroadcastSystem = currentCandidate?.let(::expectedSmdBroadcastSystem),
+                            ).registrationReady
+                    registrationReady && (it in publishedActualPf || registrationSnapshot?.isActualPfNotBroadcast(it) == true)
+                }
+            } else {
+                result.committedServiceKeys
+            }
+        return PublishSnapshotResult(
+            result.changed,
+            result.failures,
+            if (mode == PublishMode.BOOT_EPG_SYNC) committedDirect.isNotEmpty() else result.hasCommittedTarget,
+            committedDirect,
+            coveredOtherTransportServices(mode, transaction.eitInstances, allPrograms, result.committedServiceKeys),
+        )
     }
+
+    private fun coveredOtherTransportServices(
+        mode: PublishMode,
+        instances: List<EitInstanceState>,
+        programs: List<ProgramRecord>,
+        committedServiceKeys: Set<ServiceKey>,
+    ): Set<ServiceKey> {
+        val maintenance = mode == PublishMode.BOOT_EPG_SYNC || mode == PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
+        if (!maintenance || !currentCandidate?.kind.isSatellite()) return emptySet()
+
+        val otherTables = instances.groupBy { it.serviceKey }
+        val otherPfKeys =
+            programs
+                .filter { it.source.tableId == EpgSectionPolicy.PF_OTHER }
+                .mapTo(mutableSetOf()) { it.serviceKey }
+        return committedServiceKeys.intersect(otherPfKeys).filterTo(mutableSetOf()) {
+            EpgSectionPolicy.coversOtherTransport(otherTables[it].orEmpty())
+        }
+    }
+
+    private fun ScanCandidateKind?.isSatellite(): Boolean =
+        when (this) {
+            ScanCandidateKind.ISDB_S_BS, ScanCandidateKind.ISDB_S_110CS -> true
+            else -> false
+        }
 
     private fun expectedSmdBroadcastSystem(candidate: ScanCandidate): BroadcastSystem =
         requireNotNull(ServicePolicyEvaluator.expectedSmdBroadcastSystem(discoveryProfile(candidate.kind)))
@@ -1403,6 +1471,7 @@ internal fun tunerPriorityHintUseCase(purpose: ScanPurpose): Int =
         ScanPurpose.SETUP_SCAN -> TvInputService.PRIORITY_HINT_USE_CASE_TYPE_SCAN
 
         ScanPurpose.BOOT_EPG_SYNC,
+        ScanPurpose.PERIODIC_EPG_REFRESH,
         ScanPurpose.BACKGROUND_MAINTENANCE,
         -> TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
     }

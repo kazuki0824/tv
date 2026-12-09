@@ -632,7 +632,6 @@ class PlaybackFilterAdmissionTest {
                     session,
                     "latestLiveSnapshot",
                     com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot(
-                        0L,
                         programs,
                         0L,
                         if (serviceAvailable) listOf(service) else emptyList(),
@@ -3273,7 +3272,6 @@ class PlaybackFilterAdmissionTest {
                 session,
                 "latestLiveSnapshot",
                 com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot(
-                    0L,
                     programs,
                     0L,
                     listOf(service),

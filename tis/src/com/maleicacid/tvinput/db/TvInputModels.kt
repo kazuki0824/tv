@@ -8,6 +8,7 @@ import com.maleicacid.tvinput.aribsi.AribFreeCaMode
 import com.maleicacid.tvinput.aribsi.AribLinkage
 import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribProgramSource
+import com.maleicacid.tvinput.aribsi.AribScheduleDetailObservation
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -87,4 +88,5 @@ data class ProgramRecord(
     val videoFormat: String? = null,
     val malformedCaDescriptorCount: Int = 0,
     val tvProviderProgramId: Long? = null,
+    val observedScheduleDetails: Map<AribProgramSource, AribScheduleDetailObservation> = emptyMap(),
 )

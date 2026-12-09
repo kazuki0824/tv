@@ -158,7 +158,6 @@ class NativeAribSiParserCasDiscoveryTest {
         NativeAribSiParser().use { parser ->
             for ((name, parameter) in listOf(
                 "nativeBuildChannelProviderData" to String::class.java,
-                "nativeBuildProgramProviderData" to String::class.java,
             )) {
                 val method = NativeAribSiParser::class.java.getDeclaredMethod(name, parameter)
                 method.isAccessible = true
@@ -168,6 +167,18 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(result.getString("errorCode") == "JNI_ERROR")
                 check(result.getString("errorMessage").isNotBlank())
             }
+            val method =
+                NativeAribSiParser::class.java.getDeclaredMethod(
+                    "nativeBuildProgramProviderData",
+                    String::class.java,
+                    ByteArray::class.java,
+                )
+            method.isAccessible = true
+            val result = JSONObject(method.invoke(parser, null, null) as String)
+            check(!result.getBoolean("success"))
+            check(result.getString("bytes").isEmpty())
+            check(result.getString("errorCode") == "JNI_ERROR")
+            check(result.getString("errorMessage").isNotBlank())
         }
     }
 
@@ -184,7 +195,6 @@ class NativeAribSiParserCasDiscoveryTest {
                     .apply { isAccessible = true }
             val snapshot = snapshotMethod.invoke(parser, handleField.getLong(parser))
             check(snapshot is com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto)
-            check(snapshot.collectionGeneration >= 0L)
             check(snapshot.serviceSemanticFacts.isEmpty())
             check(
                 parser
@@ -215,8 +225,8 @@ class NativeAribSiParserCasDiscoveryTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun nativeUntimedPresentRemainsRatingAuthority() {
-        for (undefinedRange in listOf(16..20, 21..23)) {
+    fun nativePresentRemainsRatingAuthorityWithMissingTimingOrScheduleDetails() {
+        for (undefinedRange in listOf(16..20, 21..23, IntRange.EMPTY)) {
             NativeAribSiParser().use { parser ->
                 val resolver =
                     com.maleicacid.tvinput.tis
@@ -227,8 +237,23 @@ class NativeAribSiParserCasDiscoveryTest {
                 val body = eitWithDescriptors(listOf(0x55, 4, 0x4a, 0x50, 0x4e, 0x0c))
                 for (index in undefinedRange) body[index] = 0xff
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
+                if (undefinedRange.isEmpty()) {
+                    val detail = eitWithDescriptors(listOf(0x4e, 10, 0, 0x6a, 0x70, 0x6e, 0, 4, 0x1b, 0x28, 0x42, 0x41))
+                    detail[0] = 0x58
+                    detail[13] = 0x58
+                    check(parser.ingestSection(TsPid(PID_EIT), section(detail)) == SiStatus.OK)
+                }
                 val snapshot = parser.livePlaybackSnapshot().programs
-                check(snapshot.events.single().timingState == com.maleicacid.tvinput.aribsi.EitTimingState.UNDEFINED_TIME)
+                val event = snapshot.events.single()
+                if (undefinedRange.isEmpty()) {
+                    val excluded = snapshot.excludedEventDescriptorFacts.single()
+                    check(excluded.source.tableId == 0x58)
+                    val observation = event.observedScheduleDetails.getValue(excluded.source)
+                    check(observation.extendedTexts.single().text == "A")
+                    verifyScheduleDetailPublished(event, snapshot.discoveryProfile)
+                } else {
+                    check(event.timingState == EitTimingState.UNDEFINED_TIME)
+                }
                 val authority = resolver.eitAuthority(snapshot, key)
                 check(authority is com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.PresentObserved)
                 check(authority.event?.eventId == 0x1234)
@@ -242,17 +267,32 @@ class NativeAribSiParserCasDiscoveryTest {
                         authority,
                     )
                         as com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.ResolveResult.Ratings
-                check(
-                    result.ratingSet.eventId == 0x1234 &&
-                        result.ratingSet.startTimeMillis == null &&
-                        result.ratingSet.endTimeMillis == null,
-                )
+                check(result.ratingSet.eventId == 0x1234)
+                check((result.ratingSet.startTimeMillis != null) == undefinedRange.isEmpty())
+                check((result.ratingSet.endTimeMillis != null) == undefinedRange.isEmpty())
                 check(
                     result.ratingSet.ratings.single() ==
                         AribRatingMapper.toTvContentRating(AribParentalRating("JPN", 0x0c), AribRatingMapper.BroadcastProfile.BS_CS),
                 )
             }
         }
+    }
+
+    private fun verifyScheduleDetailPublished(
+        event: AribEvent,
+        profile: Int,
+    ) {
+        val program =
+            EventModelMapper()
+                .toProgramRecords(listOf(event), profile)
+                .single()
+                .copy(
+                    casFactsCanonicalJson =
+                        com.maleicacid.tvinput.tis
+                            .testCasFacts(),
+                )
+        val data = ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success
+        check(JSONObject(data.json).getJSONArray("extendedTexts").getJSONObject(0).getString("text") == "A")
     }
 
     @Test fun presentEmptyAuthorityIsIndependentOfFollowingAndWholeTableCompletion() {
@@ -314,8 +354,7 @@ class NativeAribSiParserCasDiscoveryTest {
     @Test
     fun liveRefreshRetainsOneNativeTransactionAcrossPmtAndEitUpdates() {
         NativeAribSiParser().use { parser ->
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(emptyList()))) == SiStatus.OK)
             val refresh = parser.livePlaybackSnapshot()
@@ -452,7 +491,6 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(ecmCount == 9000 && emmCount == 9000 && refreshCount == 0) {
                     "ECM=$ecmCount EMM=$emmCount SI refresh=$refreshCount"
                 }
-                check(after.collectionGeneration == before.collectionGeneration)
                 check(after.ingestSequence == before.ingestSequence)
                 check(after.services == before.services && after.programs == before.programs)
                 // 不正SIはnativeで拒否し、反復しても確立済みSIと番組を消去しない。
@@ -472,7 +510,6 @@ class NativeAribSiParserCasDiscoveryTest {
                 }
                 check(refreshCount == 9000)
                 val afterMalformed = parser.livePlaybackSnapshot()
-                check(afterMalformed.collectionGeneration == before.collectionGeneration)
                 check(afterMalformed.services == before.services)
                 check(afterMalformed.programs.copy(parserDiagnostics = before.programs.parserDiagnostics) == before.programs)
                 check(afterMalformed.parserDiagnostics.any { it.code == "SECTION_LENGTH_MISMATCH" })
@@ -650,6 +687,8 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
+        verifyUnannouncedEitRequiresReacquisition()
+        verifyStoppedScheduleKeepsActualPfHistory()
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -678,11 +717,142 @@ class NativeAribSiParserCasDiscoveryTest {
                     }
                 check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
                 val after = parser.takeProgramPublishSnapshot()
-                check(after.eitInstances.any { it.pid == TsPid.L_EIT })
+                check(after.eitInstances.none { it.pid == TsPid.L_EIT })
+                check(parser.serviceRegistrationSnapshot().eitInstances.none { it.pid == TsPid.L_EIT })
                 check(after.events.size == 2 && after.events.all { it.source.pid == TsPid.EIT })
                 val window = after.updateWindows.single()
                 check(window.deletionAuthoritative && window.validProgramStableIdentities.size == 2)
+                send(TsPid.L_EIT, 0, 7)
+                sdt[5] = 0xc5
+                sdt[7] = 1
+                check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+                check(parser.takeProgramPublishSnapshot().events.none { it.source.pid == TsPid.L_EIT })
+                sdt[5] = 0xc7
+                sdt[7] = 0
+                sdt[13] = 0xf5
+                check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+                val waiting = parser.takeProgramPublishSnapshot()
+                check(waiting.eitInstances.none { it.pid == TsPid.L_EIT })
+                check(waiting.authoritativeProgramKeysByService.isEmpty())
+                send(TsPid.L_EIT, 0, 8)
+                send(TsPid.L_EIT, 1, 9)
+                val resumed = parser.takeProgramPublishSnapshot()
+                check(resumed.authoritativeProgramKeysByService.isNotEmpty())
+                val lowIds = resumed.events.filter { it.source.pid == TsPid.L_EIT }.map { it.eventId }
+                check(lowIds == listOf(0x1208, 0x1209))
             }
+        }
+    }
+
+    private fun verifyStoppedScheduleKeepsActualPfHistory() {
+        NativeAribSiParser().use { parser ->
+            val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also { it[13] = 0xf3 }
+            val pf = eitWithDescriptors(emptyList())
+            val emptySchedule =
+                pf
+                    .take(14)
+                    .toMutableList()
+                    .also {
+                        it[0] = 0x50
+                        it[13] = 0x50
+                        setSectionLength(it, 0xf0)
+                    }.toIntArray()
+            check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.EIT, section(pf)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.EIT, section(emptySchedule)) == SiStatus.OK)
+            val initial = parser.takeProgramPublishSnapshot().updateWindows.single()
+            pf[5] = 0xc3
+            pf[15] = 0x35
+            pf[18] = 0x13
+            check(parser.ingestSection(TsPid.EIT, section(pf)) == SiStatus.OK)
+            sdt[5] = 0xc3
+            sdt[13] = 0xf1
+            check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+            val updated = parser.takeProgramPublishSnapshot()
+            val window = updated.updateWindows.single()
+            check(updated.eitInstances.none { it.tableId == 0x50 })
+            check(window.deletionAuthoritative && window.windowStartMillis == initial.windowStartMillis)
+            check(window.windowEndMillis - window.windowStartMillis == 5_400_000L)
+        }
+    }
+
+    private fun verifyUnannouncedEitRequiresReacquisition() {
+        NativeAribSiParser().use { parser ->
+            val resolver =
+                com.maleicacid.tvinput.tis
+                    .CurrentProgramRatingResolver { _, _, _, _, _ -> error("authority lookup should not query") }
+            val key =
+                com.maleicacid.tvinput.common
+                    .ServiceKey(0x22, 0x11, 1)
+            val unconfirmed = com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.Unconfirmed
+            val pf = eitWithDescriptors(emptyList())
+            val schedule =
+                eitWithDescriptors(emptyList()).also {
+                    it[0] = 0x50
+                    it[13] = 0x50
+                    it[15] = 0x35
+                }
+
+            fun send(
+                pid: TsPid,
+                bytes: IntArray,
+            ) {
+                check(parser.ingestSection(pid, section(bytes)) == SiStatus.OK)
+            }
+
+            fun sdt(
+                version: Int,
+                flags: Int,
+                last: Int = 0,
+            ) {
+                val body = SDT_SCRAMBLED_SERVICE_BODY.copyOf()
+                body[5] = 0xc1 or (version shl 1)
+                body[7] = last
+                body[13] = 0xf0 or flags
+                send(TsPid(PID_SDT), body)
+            }
+
+            sdt(0, 3)
+            send(TsPid.EIT, pf)
+            send(TsPid.EIT, schedule)
+            check(
+                parser
+                    .takeProgramPublishSnapshot()
+                    .events
+                    .single()
+                    .eventId == 0x1234,
+            )
+            sdt(1, 2)
+            val stopped = parser.takeProgramPublishSnapshot()
+            val authority = resolver.eitAuthority(stopped, key)
+            check(authority == com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast)
+            val event = stopped.events.single()
+            val result =
+                resolver.resolveDetailed(
+                    channelUri = null,
+                    serviceKey = key,
+                    latestEvents = stopped.events,
+                    ratingProfile = AribRatingMapper.BroadcastProfile.BS_CS,
+                    nowMillis = event.startTimeMillis,
+                    eitAuthority = authority,
+                )
+            check(result is com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.ResolveResult.Ratings)
+            check(result.ratingSet.eventId == 0x1235)
+            // 送出停止後の放送データも、SDTの再開が確定するまで採用しない。
+            send(TsPid.EIT, pf)
+            sdt(2, 2, last = 1)
+            for (version in 2..3) {
+                if (version == 3) sdt(version, 3)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                check(snapshot.events.single().eventId == 0x1235)
+                check(snapshot.updateWindows.isEmpty())
+                check(resolver.eitAuthority(snapshot, key) == unconfirmed)
+            }
+            send(TsPid.EIT, pf)
+            val resumed = parser.takeProgramPublishSnapshot()
+            check(resumed.events.single().eventId == 0x1234)
+            check(resumed.updateWindows.single().deletionAuthoritative)
+            check(resolver.eitAuthority(resumed, key) != unconfirmed)
         }
     }
 
@@ -947,8 +1117,7 @@ class NativeAribSiParserCasDiscoveryTest {
     fun eitDescriptorFactsSurviveBulkSnapshotAndProgramProviderData() {
         val parser = NativeAribSiParser()
         try {
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(pmtWithComponentTagsBody())) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptorFactsBody())) == SiStatus.OK)
 
@@ -1239,8 +1408,7 @@ class NativeAribSiParserCasDiscoveryTest {
     fun eitDescriptorWithoutMatchingPmtTagRemainsCanonicalProviderData() {
         val parser = NativeAribSiParser()
         try {
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptorFactsBody())) == SiStatus.OK)
 

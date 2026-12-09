@@ -1,6 +1,5 @@
 package com.maleicacid.tvinput.aribsi
 
-import com.maleicacid.tvinput.common.ServiceId16
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ProgramDescriptors
 import com.maleicacid.tvinput.db.ProgramRecord
@@ -13,14 +12,16 @@ class EventModelMapper {
         events: List<AribEvent>,
         profile: Int,
         semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts> = emptyMap(),
-        malformedCaDescriptorCountByServiceId: Map<ServiceId16, Int> = emptyMap(),
+        malformedCaDescriptorCountByServiceKey: Map<ServiceKey, Int> = emptyMap(),
         ratingProfileByServiceKey: Map<ServiceKey, AribRatingMapper.BroadcastProfile> = emptyMap(),
     ): List<ProgramRecord> {
         return events.mapNotNull { event ->
             if (!EpgPublicationPolicy.isProgramRow(profile, event)) return@mapNotNull null
             val stableIdentity = event.stableIdentity ?: return@mapNotNull null
             val semanticFacts = semanticFactsByServiceKey[event.serviceKey]
-            if (semanticFactsByServiceKey.isNotEmpty() && semanticFacts == null) return@mapNotNull null
+            if (semanticFactsByServiceKey.isNotEmpty() && semanticFacts == null && event.source.tableId < EpgSectionPolicy.PF_OTHER) {
+                return@mapNotNull null
+            }
             val end =
                 runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }
                     .getOrElse { return@mapNotNull null }
@@ -74,7 +75,8 @@ class EventModelMapper {
                                 ratingProfileByServiceKey[event.serviceKey] ?: AribRatingMapper.BroadcastProfile.UNRESOLVED,
                             )
                         },
-                    malformedCaDescriptorCount = malformedCaDescriptorCountByServiceId[event.serviceKey.service] ?: 0,
+                    malformedCaDescriptorCount = malformedCaDescriptorCountByServiceKey[event.serviceKey] ?: 0,
+                    observedScheduleDetails = event.observedScheduleDetails,
                 )
             }
         }
@@ -82,32 +84,18 @@ class EventModelMapper {
 
     private fun providerDescription(event: AribEvent): String {
         val d = event.descriptors
-        val selectedLanguage =
-            d.shortEvents.firstOrNull()?.languageCode
-                ?: d.extendedTexts.firstOrNull()?.languageCode
-                ?: d.extendedItems.firstOrNull()?.languageCode
-        val extended =
-            d.extendedItems
-                .asSequence()
-                .filter { item -> selectedLanguage == null || item.languageCode == selectedLanguage }
-                .joinToString("\n") { item ->
-                    if (item.itemDescription.isBlank()) item.itemText else "【${item.itemDescription}】${item.itemText}"
-                }
-        val uiSupplements =
-            listOfNotNull(
-                d.componentText?.takeIf { it.isNotBlank() }?.let { "映像: $it" },
-                d.audioComponentText?.takeIf { it.isNotBlank() }?.let { "音声: $it" },
-                d.genreSupplementText?.takeIf { it.isNotBlank() }?.let { "ジャンル: $it" },
-                when (d.scrambled) {
-                    true -> "放送種別: 有料放送"
-                    false -> "放送種別: 無料放送"
-                    null -> null
-                },
-            )
-        return listOf(event.extendedDescription, extended)
-            .plus(uiSupplements)
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
+        return ProgramDescription(
+            shortLanguage = d.shortEvents.firstOrNull()?.languageCode,
+            extendedTexts = d.extendedTexts.map { it.languageCode to it.text },
+            extendedItems = d.extendedItems,
+            supplements =
+                ProgramDescription.Supplements(
+                    videoTexts = listOfNotNull(d.componentText),
+                    audioTexts = listOfNotNull(d.audioComponentText),
+                    genreNames = listOfNotNull(d.genreSupplementText),
+                    scrambled = d.scrambled,
+                ),
+        ).render()
     }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。

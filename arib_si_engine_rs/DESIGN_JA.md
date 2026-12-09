@@ -4,7 +4,7 @@
 
 本crateの`src/core/eit.rs`はEITのraw識別子・時刻状態・記述子・構文診断を解析し、`src/core/eit_instances.rs`が同一collectionの表ごとの受信事実を保持する。共通`SectionTracker`を用い、TIS固有の公開scope、永続キーの採用可否、旧Program保護、更新・削除区間は算出しない。`ServiceDiscoveryEngine` / `ServiceDiscoveryCollector`へEPG保存stateや公開gateを置かない。JNIは同じ放送事実を、Rust所有のtyped snapshot DTOからcodegen生成Kotlin DTOおよびnested DTOへ直接構築して渡す。完全snapshotは`BulkSnapshotDto`、反復参照する有限collection factは`SiCollectionSnapshotDto`とし、両者で共有する意味factは同じRust projection helperから生成する。Kotlinの`GeneratedSiSnapshotMapper`はこれらをTIS側domain snapshotへ機械的に投影する。Rust側のSI意味型・snapshot型をfield集合、意味、値域、nullable条件、enum、cross-field不変条件のSSOTとし、codegen生成Kotlin DTOと`GeneratedSiSnapshotMapper`は同一build内の機械的bindingに限定する。Kotlin側で同じ意味契約をvalidatorとして再定義しない。`../開発規則.md`の同時更新不変条件に従い、Rust→TISのruntime境界を異なるproduct build間で相互運用するversioned wire protocolにしない。Rust側DTOとKotlin側DTOは同一変更・同一buildで更新し、`schemaVersion` negotiation、旧snapshot DTO受理、片側差し替え互換を設けない。JSON Schemaを試験・診断用に保持する場合もruntime互換の規範正本にはしない。TISの公開判断の唯一のownerはKotlin `EpgPublicationPolicy` / `EpgSectionPolicy`であり、具体契約は`../tis/DESIGN_JA.md`の「TIS / EPG 公開境界」を正とする。
 
-現在の完成したSDT actualから、サービス単位でEITのp/f・schedule送出フラグを返す。受信していない局、不完全な版、同版矛盾では各値を未確定とする。SDT otherの受信ではactualの値を変更しない。
+現在の完成したSDT actualから、サービス単位でEITのp/f・schedule送出フラグを返す。受信していない局、不完全な版、同版矛盾では各値を未確定とする。SDT otherの受信ではactualの値を変更しない。完成SDT actualが非送出を宣言した表は受信保持から退役し、その後の未完成版では再開しない。次の完成版で送出を確認した後に受信したEITだけを保持する。地上波のp/fは完成SDTで停止と宣言されたH/M/LのPIDを個別に退役させる。再取得した表には新しい取得開始の入力順を付け、継続している表の取得開始順は維持する。
 
 collection snapshotにはblocking版とnon-blocking版を用意する。non-blocking版はparser state mutexを待たず、取得中なら「snapshot未取得」を返すだけとし、別cache・shadow state・別parserを作らない。mutex poison、invalid handle、JNI変換失敗はbusyへ丸めず従来どおりtyped failureにする。どのruntime phaseでblocking/non-blocking entryを使うかはTIS側の有限走査policyであり、本crateでは重複定義しない。scanでの利用方針は`../tis/DESIGN_JA.md`を正とする。
 
@@ -70,7 +70,7 @@ XCS の実装方針は、実装上の先例として `xtne6f/EDCB` の `work-plu
 
 EITの通常bulk `eitInstances[]` はtable ID・ONID/TSID/SID・version・current_next_indicator・last_section_number・receivedSections・missingSections・safeSections・complete・inconsistentを返す。current/nextは独立したinstanceとし、nextはcurrent eventsへ混ぜない。p/fは放送された0..lastの全section、scheduleは8番号のsegmentごとの先頭から観測したsegment_last_section_numberまでを必要集合とする。未観測segmentは先頭section不足として残す。構文的な空event loopも受信済みsectionであり、event数を完成条件にしない。`safeSections`はevent loop完結かつ構造破損診断なしを表し、未知descriptorのUnsupportedValueを構造破損に変換しない。媒体別の公開section選択・requiredLast・deletionAuthoritativeはRust DTOへ含めない。segment構成の根拠は[ARIB公式TR-B15 4.6-E1 第4編13.3.1–13.3.2（誌面4-73–4-74）](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf)で、現行日本語原文との差は未証明のままとする。
 
-bulkの`collectionGeneration`は現在p/f actual表の受信断による退役時に更新する。Kotlinはこの値とprofileの変化で旧公開区間の根拠を破棄する。対象EITが失効し再取得までsnapshotされなかった場合も、同じ版番号の旧公開区間を再利用しないためである。この更新は一般SI・時計の消去を伴わず、他のEIT表もRust側で保持する。Kotlinの旧削除区間は保守的に全service分を破棄し、現在の完成表だけから再構成する。選局・明示的resetではparserとKotlinの投影状態を作り直す。Rust側に排出型の更新window queueを置かず、JNIのbulk snapshot入口は現在の放送事実だけを、Rustが直接構築した同一buildの型付き`NativeSiSnapshot`として返す。snapshotのrevision negotiationや旧DTO変換をこの入口の責務にしない。
+bulkの表別 `acquisitionSequence` はそのinstanceを最初に取得した入力順であり、継続受信中の版交替で変えない。p/f actualの受信断や完成SDTの非送出で退役するのは該当instanceだけである。同じ版を再取得した場合も取得順が異なり、Kotlinが旧公開区間を流用しない。他の局・PIDの受信と時計は継続する。選局・明示的resetではparserとKotlinの投影状態を作り直す。JNIのbulk snapshotは現在の放送事実を同一buildの型付き`NativeSiSnapshot`として返す。
 
 TIS向けJNI parserは選局・明示的reset・closeまで一般SIと放送時計を保持する。経過60秒、反復受信の回数、累積入力byte数だけで全消去しない。EITは受信表識別子（PID / table_id / ONID / TSID / service_id / current_next）ごとに最終採用入力を管理する。現在p/f actual（table_id=0x4e、current_next=1）だけは60秒入力が途切れた表を退役する。schedule、other TS、nextにはこの期限を適用せず、版交替または明示resetまで保持する。公開英訳ARIB TR-B14 3.8-E1 Fascicle 2 §31.1.2（印刷頁4-279〜280、[公式PDF](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v3_8-2p3-E1.pdf)）にもH-EIT scheduleの基本繰返し群360秒、p/fの3秒という送出例があるため、全EITの60秒不在を受信断と判断しない。この旧版の例を現行規格全体への適合証明とはせず、60秒は現在p/fに限定した製品の保守的失効方針とする。正常な同版反復でも当該表の受信時刻を更新し、常時受信している表の寿命を周期的に切らない。一般SIは既存の版交替・矛盾検出による対象scopeの失効を維持する。
 
@@ -246,7 +246,7 @@ required field 欠落時に `0`、`false`、`jpn`、`UNKNOWN`、空文字で補�
 
 Programs / Channels のprovider-dataには、放送由来の意味事実だけを保存する。CASについて保存してよいのはCA descriptor/free_CA_mode等から導出した「CASを要する信号が存在するか」とその根拠・parse状態であり、`unsupportedCas`、`clearLivePlaybackSupported`、`channelRegistrationReady`、`epgPublishable`、`publishStateSource`のような現在の製品能力・TIF判断を保存しない。保存済みprovider-dataをcurrent policyのfallback sourceにしない。現在のchannel登録、EPG公開、CAS対応、ライブ再生可否はTISがcurrent `ServiceSemanticFacts`とcurrent product capabilityから決定する。
 
-CAS根拠は独立したtop-level `casFacts` containerへ保存し、既存closed `cas` DTOのfieldを増やさない。Rustの `CasFactsV1` とそのvalidationをProgram/Channel共通の形式正本とし、PMT PID、`OK / PMT_UNRESOLVED / CA_UNRESOLVED`の解析状態、SDT由来free_CA_mode、program/ES scopeごとのCA system ID・CA PID・ES PID・raw descriptorを保持する。`requiresCas`は前述のES単位の実効CA判定を正とし、raw CA descriptorの有無とは同一視しない。保存形式には全ESの一覧がないため、保存側はPROGRAM指定が全ESで上書きされているかを再計算せず、算出済みの意味factを保持する。形式検証では、`requiresCas=true`なのに非0x1FFFのCA PIDが一つもない場合、および`requiresCas=false`なのにES scopeに非0x1FFFのCA PIDがある場合を拒否する。PROGRAM ECMが全ESの非スクランブル指定で無効になった場合やESが存在しない場合は、raw記述子を残したまま`requiresCas=false`を保存できる。free_CA_modeだけからCAS方式や実スクランブル状態を推測しない。Program provider-dataでは旧保存値の`casFacts`欠落/nullをnormalizeして救済しない。Channel旧保存値のdecodeについてだけ、Channel更新互換契約に従って根拠が無い場合の`casFacts=null`を許し、根拠や解析成功を捏造しない。現行Program/Channel build requestは`casFactsCanonicalJson`を必須とし、欠落・null・不正・上記の形式検証で判別できるrequiresCasとの矛盾をtyped failureへ落とす。requiresCas=falseでもPMT/CA未解決はそのparseStatusとnull PID等で明示し、根拠なしの成功requestを生成しない。この放送fact containerはRustのServiceSemanticFactsからcanonical JSONとして生成し、Kotlinは同じ文字列をpublication requestへ透過保持する。現在の登録・公開・再生判断はcurrent snapshotを使い、保存済みcasFactsをfallbackへ使わない。CAS事実は32 KiB切詰め時の保護対象である。
+CAS根拠は独立したtop-level `casFacts` containerへ保存し、既存closed `cas` DTOのfieldを増やさない。Rustの `CasFactsV1` とそのvalidationをProgram/Channel共通の形式正本とし、PMT PID、`OK / PMT_UNRESOLVED / CA_UNRESOLVED`の解析状態、SDT由来free_CA_mode、program/ES scopeごとのCA system ID・CA PID・ES PID・raw descriptorを保持する。`requiresCas`は前述のES単位の実効CA判定を正とし、raw CA descriptorの有無とは同一視しない。保存形式には全ESの一覧がないため、保存側はPROGRAM指定が全ESで上書きされているかを再計算せず、算出済みの意味factを保持する。形式検証では、`requiresCas=true`なのに非0x1FFFのCA PIDが一つもない場合、および`requiresCas=false`なのにES scopeに非0x1FFFのCA PIDがある場合を拒否する。PROGRAM ECMが全ESの非スクランブル指定で無効になった場合やESが存在しない場合は、raw記述子を残したまま`requiresCas=false`を保存できる。free_CA_modeだけからCAS方式や実スクランブル状態を推測しない。Program provider-dataでは旧保存値の`casFacts`欠落/nullをnormalizeして救済しない。Channel旧保存値のdecodeについてだけ、Channel更新互換契約に従って根拠が無い場合の`casFacts=null`を許し、根拠や解析成功を捏造しない。現行Channelとp/f actual（0x4e）のProgram build requestでは、`casFactsCanonicalJson`の欠落・nullを拒否する。登録済み局のp/f other（0x4f）とschedule actual/other（0x50–0x6f）は対象サービスのPMTより先に届く場合がある。これらのProgram build requestで根拠が欠落またはnullかつ`requiresCas=false`なら、`parseStatus=PMT_UNRESOLVED`、PMT PID・SDT free_CA_modeはnull、記述子は空で保存する。受信したCAS根拠を優先し、不正JSON、書式不正、根拠とrequiresCasの矛盾、および根拠なしの`requiresCas=true`はtyped failureにする。この放送fact containerはRustのServiceSemanticFactsからcanonical JSONとして生成し、Kotlinは同じ文字列をpublication requestへ透過保持する。現在の登録・公開・再生判断はcurrent snapshotを使い、保存済みcasFactsをfallbackへ使わない。CAS事実は32 KiB切詰め時の保護対象である。
 
 provider-data 全体は canonical UTF-8で16 KiBを目安上限、32 KiBを絶対上限とする。絶対上限を超える場合は、各操作後にcanonical encodeし直してサイズを測りながら、`diagnostics.rawProviderDataExtensions`、`diagnostics.descriptorFacts.unknownDescriptors`、`diagnostics.descriptorFacts.parentalRatingDescriptors`、`diagnostics.descriptorDiagnostics`、`extendedItems`の順に配列末尾から要素を除く。次に`extendedTexts[].text`、`shortEvents[].text / title`、`diagnostics.parserDiagnostics[].message`、`genres[].aribName`、`series.name`、`linkage[].privateDataPrefixHex`、`components.video[].sourceDescriptor / profileLevel / aspect / scan / resolution`、`components.audio[].sourceDescriptor / samplingInfo / channelConfiguration`の順に長文を短縮する。各配列は末尾要素から、同一要素内は記載フィールド順とする。1回の短縮は現在のcanonical byte超過量だけ末尾を除き、UTF-8 scalar境界まで切り下げる。parser messageは少なくとも1 scalar、hex prefixは偶数桁を保持する。各操作後に切詰め診断を含めて再encodeし、上限内になった時点で終了する。`shortEvents` / `extendedTexts`の言語候補そのものを削除して1言語へ縮約しない。それでも32 KiB以下にならない場合はprovider-data生成を失敗させ、識別子、時刻、CAS意味事実、レーティングraw値を欠落させた結果を保存しない。切り詰めた結果には`PROVIDER_DATA_TRUNCATED`、種類別dropped count、短縮前後のbyte数を必ず保存する。この診断自体を加えた後にも再度32 KiB以下であることを検証する。
 
@@ -351,7 +351,7 @@ canonical JSON は Rust `serde_json` で生成し、struct フィールド順序
 
 ### Runtime identity / collection generation の枯渇契約
 
-parserの `collection_generation` と `sections_seen` はsnapshotの世代・ingest順序を識別するruntime identityであり、`saturating_add`による最大値固定やwrap/reuseを行わない。checked incrementに失敗した時点で当該parserをidentity-exhaustedへ不可逆にfenceし、collection semantic facts / broadcast clockを破棄して以後のingestを `STATUS_INTERNAL_ERROR` とする。snapshot取得は空collectionを返さず `NativeSiException(reason=IDENTITY_EXHAUSTED)` として失敗する。
+parserの `sections_seen` はingest順序と表の取得開始を識別するruntime identityであり、`saturating_add`による最大値固定やwrap/reuseを行わない。checked incrementに失敗した時点で当該parserをidentity-exhaustedへ不可逆にfenceし、collection semantic facts / broadcast clockを破棄して以後のingestを `STATUS_INTERNAL_ERROR` とする。snapshot取得は空collectionを返さず `NativeSiException(reason=IDENTITY_EXHAUSTED)` として失敗する。
 
 JNI parser handleはprocess-local live object identityである。handle空間の末尾に達した場合は正数空間を巡回してよいが、registry内のlive handleとの衝突検査を必須とし、既存parserを上書きしない。空きhandleを得られない場合はcreateを失敗させる。parser handle、collection generation、ingest sequenceの再利用可否を相互に混同しない。
 
@@ -382,7 +382,7 @@ Java VMが例外を保持している場合（メモリー不足など）は、�
 Rust は少なくとも以下の JNI API 相当を提供する。
 
 ```text
-buildProgramProviderData(inputJson) -> ProviderDataResult
+buildProgramProviderData(requestJson, existing: bytes?) -> ProviderDataResult
 extractProgramKey(rawBytes) -> ProgramKeyResult?
 buildChannelProviderData(inputJson) -> ProviderDataResult
 decodeChannelProviderData(rawBytes) -> ChannelProviderDataResult?
@@ -403,10 +403,32 @@ ProviderDataResult {
   schemaVersion: Int,
   truncated: Boolean,
   diagnosticsDroppedCount: Int,
+  descriptionMerge?: ProgramDescriptionFacts,
   errorCode: String,
   errorMessage: String
 }
 ```
+
+要求の `updateOnlyExtended` が真の詳細だけの後着更新では、今回受信した言語の拡張本文・項目を置き換え、受信していない言語は既存BLOBから保持する。`providerDataDetailDrops` は詳細が不足している言語を示す。空の内訳は過去の更新で失われた内容が残っていることを示し、件数・バイト数は今回の切り詰めからだけ記録する。旧v1の集計は標準列を保持できる場合に限り保持判断に用いる。
+
+要求の `retainMissingShortEvents` が真で短形式候補を未受信の場合は、同一放送回の既存BLOBの短形式候補を元の順で保持する。この指定はTISが既存の番組名・概要列を維持する部分更新で行う。
+
+拡張記述子番号は一つの言語内の断片連結に使う。同じ放送回でも版をまたぐ項目の同一性は保証されないため、番組更新の原子単位は一言語の完全な詳細集合とする。受信が不完全ならその言語の直前の集合を保持し、初回に限り取得済みの正常な下位候補を利用できる。
+
+| 確定点 | 条件 | 更新契約 |
+|---|---|---|
+| SI受理 | 同一放送回・送出系列の拡張表。同時受信または分割受信 | 各収集でEIT解析器がサブテーブルの版を受理する。掲載周期は版番号とは独立に比較する |
+| 記述子解析 | 欠落・重複・文字復号失敗・不明な言語 | Rustが不完全な言語、または言語を特定できない不完全性を型付きの事実として返す |
+| Android公開・観測の対応付け | 公開する番組行と同じ放送回を受信 | TISが番組行を選び、詳細記述子の全候補と安全な表完成の証拠を渡す。番組を含まない空表は、受信した基本表と詳細表の掲載初日を照合できる場合だけ対象放送回の観測に含める |
+| Rustの候補選択・統合 | 同一系列で言語の掲載を確認 | その言語の確定事実と候補の掲載周期を照合し、採用する本文と項目を一括置換する。新周期でも部分表の欠落や復号不能は、既存の確定事実を上書きしない |
+| Rustの候補選択・統合 | 同系列の正常な完全表で言語または対象放送回の未掲載を確認 | 最後の確定事実より古くない観測で旧集合を削除する。基本表由来の詳細は、今回の候補と保存済みの値の双方に同じ未掲載の判断を適用する。未受信や表示候補の不採用では削除しない |
+| 永続化 | 基本のみ・詳細のみ・同時更新・旧v1 | 同じ放送回の更新結果をBLOBと標準列に共通して使う。出所不明の旧行でも、不完全な言語は維持し、他の完全な言語は更新する |
+
+TvProviderへの公開が収集をまたぐ場合、5 bit版番号、Filter読み取り順、解析順から放送内容の新旧を推定しない。同一放送回・送出系列では、言語ごとに最後に確定した掲載または未掲載を基準にする。表示中の詳細の出所が他系列に移っても、到着した系列自身の確定事実で旧周期の候補を除外する。比較可能な周期でより新しい正常な観測が遅着した場合も反映する。同じ周期の部分表は既存の確定情報を覆さない。独立収集から届く同周期の完全表は受理でき、一時的な表示の差は次の正常な完全取得で収束させる。この方針は番組の詳細に適用する。p/fの番組行優先、部分収集時の番組行の削除禁止、視聴制限の判定は既存の公開規則に従う。
+
+採用済み詳細の言語別送出元と、完全表で確認した送出系列の掲載周期・取り下げ対象外の言語を既存v1の `scheduleDetailSources` に保存する。PIDとtable_idは送出系列の照合に、section番号は掲載周期の算出に使う。言語別送出元はp/f再送で取得済み詳細を保ち、同系列の明示的な取り下げだけを反映するために必要となる。系列別の記録には観測済みまたは復号不能で未掲載と断定できない言語を保存し、初回が空集合や他言語だけでも旧周期・部分表・p/fの再送による再掲載を防ぐ。復号不能だった言語に限り、最後に掲載または未掲載を確定した掲載周期を系列別の記録に添える。その言語を正常に判断できる完全表を受けたら、系列別の通常の記録に戻る。記録の寿命は同じ放送回のキャッシュ行と一致し、収集順の採番や版番号は保持しない。BLOBから全項目を省いた言語も、言語別の欠落診断を使って取り下げの対象に含める。v1の短形式が示す表示言語も同じ判断を適用し、未掲載が確定した場合は標準列だけに残った旧詳細を引き継がない。本文群と項目群をそれぞれ既知の拡張scheduleの掲載周期順に並べ、同順位または拡張scheduleの出所がない言語同士は言語コード順に並べる。短形式の言語は引き続き優先する。同じ言語内の項目順は維持する。公開済みbaseのv1行は行の送出元が示す一つの放送イベントとして再利用する。未公開の中間版が異なる出所の詳細を混在させた行に対する復元は適用しない。
+
+番組の詳細がある場合や既存行の詳細を統合した場合、`descriptionMerge` は現在の表示言語候補、切詰め前の拡張本文・項目と補足を返す。同じ表示言語の更新が確定せず、保存BLOBに不足がある場合は、既存の長文列全体を維持するよう通知する。対象言語の訂正・取り下げまたは表示言語の変更が確定した時点で、構造化事実から長文列を再生成する。 公開済み旧v1では短形式の言語を優先し、短形式がなければ本文の日本語優先（次いで先頭本文）、本文がなければ先頭項目の選択を使う。本文が空でも切詰め前の言語を示せる。旧v1の集計診断から項目欠落の言語は断定できず、旧表示と同じ言語を未更新のまま使う場合は、項目・本文の一部が保存済みでも旧列全体を保持する。表示言語が変わる場合や同言語の正常な訂正・取り下げが確定した場合は構造化事実から再生成する。32 KiB境界で詳細が全欠落し、後着入力にも詳細や言語選択がない場合は、帰属不明の欠落として旧列を正常取得までそのまま保持する。旧列の文字列から意味や補足を復元しない。
 
 build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersion`を対象schema version、`truncated`と`diagnosticsDroppedCount`を実処理結果、`errorCode/errorMessage`を空文字とする。UTF-8/JSON/schema/値域/32 KiB上限などの失敗時は`success=false`、`bytes=""`、`truncated=false`、`diagnosticsDroppedCount=0`とし、安定した非空`errorCode`と診断用の非空`errorMessage`を返す。失敗を`{}`、成功形の空bytes、panic、JNI nullへ丸めない。Kotlinは`success=false`を保存可能データとして扱わず、`errorCode/errorMessage`をprovider書込み失敗診断へ渡す。field追加・削除・意味変更はJNI契約変更としてRust/Kotlin/設計を同時更新する。
 

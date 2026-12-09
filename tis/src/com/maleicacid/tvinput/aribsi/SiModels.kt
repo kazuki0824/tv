@@ -320,6 +320,14 @@ data class AribProgramSource(
     val lastSectionNumber: Int = 0,
 )
 
+data class AribScheduleDetailObservation(
+    val complete: Boolean,
+    val extendedTexts: List<AribExtendedEventText> = emptyList(),
+    val extendedItems: List<AribExtendedItem> = emptyList(),
+    val tableComplete: Boolean = false,
+    val incompleteLanguages: Set<String> = emptySet(),
+)
+
 data class AribEventDescriptors(
     val shortEvents: List<AribShortEventText> = emptyList(),
     val extendedTexts: List<AribExtendedEventText> = emptyList(),
@@ -340,6 +348,8 @@ data class AribEventDescriptors(
     val parentalRatings: List<AribParentalRating> = emptyList(),
     val components: AribComponents = AribComponents(),
     val diagnostics: AribEventDiagnostics = AribEventDiagnostics(),
+    val incompleteExtendedLanguages: Set<String> = emptySet(),
+    val extendedLanguagesComplete: Boolean = true,
 )
 
 data class AribEvent(
@@ -357,6 +367,7 @@ data class AribEvent(
     val eventScope: String = "present_following",
     val source: AribProgramSource = AribProgramSource(),
     val descriptors: AribEventDescriptors = AribEventDescriptors(),
+    val observedScheduleDetails: Map<AribProgramSource, AribScheduleDetailObservation> = emptyMap(),
 )
 
 data class DescriptorDiagnosticScope(
@@ -531,7 +542,7 @@ data class ProgramPublishSnapshot(
     val semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts>,
     val descriptorDiagnostics: List<DescriptorDiagnostic>,
     val parserDiagnostics: List<ParserDiagnostic>,
-    val malformedCaDescriptorCountByServiceId: Map<ServiceId16, Int> = emptyMap(),
+    val malformedCaDescriptorCountByServiceKey: Map<ServiceKey, Int> = emptyMap(),
     val eitInstances: List<EitInstanceState> = emptyList(),
     val excludedEventDescriptorFacts: List<ExcludedEventDescriptorFacts> = emptyList(),
 )
@@ -566,7 +577,6 @@ data class CasDiscoverySnapshot(
 )
 
 data class LivePlaybackSnapshot(
-    val collectionGeneration: Long,
     val programs: ProgramPublishSnapshot,
     val ingestSequence: Long,
     val services: List<AribService>,
@@ -659,4 +669,8 @@ data class EitInstanceState(
     val complete: Boolean,
     val inconsistent: Boolean,
     val pid: TsPid = TsPid.EIT,
-)
+    val acquisitionSequence: Long = 0,
+) {
+    internal fun isCompleteAndSafe(): Boolean =
+        currentNextIndicator && complete && !inconsistent && safeSections.containsAll(receivedSections)
+}

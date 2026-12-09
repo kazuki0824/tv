@@ -12,6 +12,8 @@ pub struct EventDescriptors {
     pub extended_description: String,
     pub short_events: Vec<ShortEventText>,
     pub extended_texts: Vec<ExtendedEventText>,
+    pub incomplete_extended_languages: std::collections::BTreeSet<String>,
+    pub unknown_extended_language: bool,
     pub contents: Vec<ContentDescriptorItem>,
     pub components: Vec<ComponentDescriptor>,
     pub audio_components: Vec<AudioComponentDescriptor>,
@@ -127,28 +129,38 @@ fn descriptor_diagnostic(
     offset: usize,
     declared_length: usize,
     remaining_length: usize,
-    raw_prefix: &[u8],
+    raw_body: &[u8],
     message: &str,
 ) -> DescriptorDiagnostic {
-    let raw_prefix = if tag != 0xff
-        && !(raw_prefix.first() == Some(&tag)
-            && raw_prefix.get(1) == Some(&(declared_length as u8)))
-    {
+    descriptor_diagnostic_from_prefix(
+        status,
+        tag,
+        offset,
+        declared_length,
+        remaining_length,
         [tag, declared_length as u8]
             .into_iter()
-            .chain(raw_prefix.iter().copied())
-            .take(16)
-            .collect()
-    } else {
-        raw_prefix.iter().take(16).copied().collect()
-    };
+            .chain(raw_body.iter().copied()),
+        message,
+    )
+}
+
+fn descriptor_diagnostic_from_prefix(
+    status: DescriptorParseStatus,
+    tag: u8,
+    offset: usize,
+    declared_length: usize,
+    remaining_length: usize,
+    prefix: impl Iterator<Item = u8>,
+    message: &str,
+) -> DescriptorDiagnostic {
     DescriptorDiagnostic {
         parse_status: status,
         descriptor_tag: tag,
         offset,
         declared_length,
         remaining_length,
-        raw_prefix,
+        raw_prefix: prefix.take(16).collect(),
         message: message.to_string(),
     }
 }
@@ -159,13 +171,13 @@ pub fn event_descriptor_loop_truncated_diagnostic(
     remaining_length: usize,
     raw_prefix: &[u8],
 ) -> DescriptorDiagnostic {
-    descriptor_diagnostic(
+    descriptor_diagnostic_from_prefix(
         DescriptorParseStatus::TruncatedDescriptor,
         0xff,
         offset,
         declared_length,
         remaining_length,
-        raw_prefix,
+        raw_prefix.iter().copied(),
         "EITのイベント記述子長がsection本文を超えています",
     )
 }
@@ -292,19 +304,32 @@ pub struct LinkageDescriptor {
     pub private_data: Vec<u8>,
 }
 
+fn record_incomplete_extended(body: &[u8], out: &mut EventDescriptors) {
+    match body
+        .get(1..4)
+        .filter(|code| code.iter().all(u8::is_ascii_alphabetic))
+    {
+        Some(code) => {
+            out.incomplete_extended_languages.insert(language(code));
+        }
+        None => out.unknown_extended_language = true,
+    }
+}
+
 pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
     let mut out = EventDescriptors::default();
     let mut extended_event_bodies: Vec<RawExtendedEventDescriptor> = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         if cursor + 2 > bytes.len() {
-            out.diagnostics.push(descriptor_diagnostic(
+            out.unknown_extended_language = true;
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 0xff,
                 cursor,
                 0,
                 bytes.len().saturating_sub(cursor),
-                &bytes[cursor..],
+                bytes[cursor..].iter().copied(),
                 "記述子ヘッダーが途中で切れています",
             ));
             break;
@@ -313,25 +338,30 @@ pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
         let len = bytes[cursor + 1] as usize;
         let body_start = cursor + 2;
         let Some(body_end) = body_start.checked_add(len) else {
-            out.diagnostics.push(descriptor_diagnostic(
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::MalformedLength,
                 tag,
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[cursor..],
+                bytes[cursor..].iter().copied(),
                 "記述子長がusizeの範囲を超えています",
             ));
             break;
         };
         if body_end > bytes.len() {
-            out.diagnostics.push(descriptor_diagnostic(
+            if tag == 0x4e {
+                record_incomplete_extended(&bytes[body_start..], &mut out);
+            } else {
+                out.unknown_extended_language = true;
+            }
+            out.diagnostics.push(descriptor_diagnostic_from_prefix(
                 DescriptorParseStatus::TruncatedDescriptor,
                 tag,
                 cursor,
                 len,
                 bytes.len().saturating_sub(body_start),
-                &bytes[cursor..],
+                bytes[cursor..].iter().copied(),
                 "記述子本文がイベント記述子ループの範囲を超えています",
             ));
             if tag == 0x55 {
@@ -640,6 +670,8 @@ fn parse_extended_event_fragments(
             parse_extended_event_fragment(&raw.body, out, raw.tag, raw.offset, raw.declared_length)
         {
             fragments.push(fragment);
+        } else {
+            record_incomplete_extended(&raw.body, out);
         }
     }
     if fragments.is_empty() {
@@ -670,6 +702,8 @@ fn parse_extended_event_fragments(
                 .all(|fragment| seen.insert(fragment.descriptor_number))
             && (0..=expected_last).all(|number| seen.contains(&number));
         if !sequence_ok {
+            out.incomplete_extended_languages
+                .insert(language_code.clone());
             let first = &fragments[0];
             out.diagnostics.push(descriptor_diagnostic(
                 DescriptorParseStatus::InvalidSequence,
@@ -686,15 +720,13 @@ fn parse_extended_event_fragments(
         let mut current_item_description = String::new();
         let mut current_item_text = String::new();
         let mut current_item_decoder: Option<AribStringDecoder> = None;
-        let mut current_item_active = false;
         let mut current_item_valid = true;
         let flush_item = |out: &mut EventDescriptors,
                           description: &mut String,
                           item_text: &mut String,
                           decoder: &mut Option<AribStringDecoder>,
-                          active: &mut bool,
                           valid: &mut bool| {
-            if *active && *valid && (!description.is_empty() || !item_text.is_empty()) {
+            if *valid && (!description.is_empty() || !item_text.is_empty()) {
                 out.extended_items.push(ExtendedEventItem {
                     language_code: language_code.clone(),
                     item_description: description.trim().to_string(),
@@ -704,7 +736,6 @@ fn parse_extended_event_fragments(
             description.clear();
             item_text.clear();
             *decoder = None;
-            *active = false;
             *valid = true;
         };
         let mut decoded_text_fragments = Vec::new();
@@ -732,7 +763,6 @@ fn parse_extended_event_fragments(
                     && previous_fragment_had_item
                     && previous_descriptor_number.and_then(|number: u8| number.checked_add(1))
                         == Some(fragment.descriptor_number)
-                    && current_item_active
                     && current_item_decoder.is_some();
                 if !continues_previous {
                     flush_item(
@@ -740,10 +770,8 @@ fn parse_extended_event_fragments(
                         &mut current_item_description,
                         &mut current_item_text,
                         &mut current_item_decoder,
-                        &mut current_item_active,
                         &mut current_item_valid,
                     );
-                    current_item_active = true;
                     current_item_decoder = Some(AribStringDecoder::default());
                     if !item.description.is_empty() {
                         let mut description_decoder = AribStringDecoder::default();
@@ -784,7 +812,6 @@ fn parse_extended_event_fragments(
             &mut current_item_description,
             &mut current_item_text,
             &mut current_item_decoder,
-            &mut current_item_active,
             &mut current_item_valid,
         );
         let text = decoded_text_fragments.join("");
@@ -827,6 +854,8 @@ fn decode_extended_event_field(
     match decoder.decode(bytes) {
         Ok(text) => Some(text),
         Err(error) => {
+            out.incomplete_extended_languages
+                .insert(language_code.to_owned());
             let text_diagnostic = decoder.lossy_diagnostic(bytes);
             out.diagnostics.push(descriptor_diagnostic(
                 DescriptorParseStatus::UnsupportedValue,
@@ -2007,6 +2036,8 @@ mod mirakc_scope_extended_event_tests {
         let mut body = vec![0x00, b'j', b'p', b'n', 0, malformed_text.len() as u8];
         body.extend_from_slice(&malformed_text);
         let parsed = parse_event_descriptors(&descriptor(0x4e, &body));
+        assert!(parsed.incomplete_extended_languages.contains("jpn"));
+        assert!(!parsed.unknown_extended_language);
         assert!(parsed.extended_description.is_empty());
         assert!(parsed.diagnostics.iter().any(|diagnostic| {
             diagnostic.parse_status == DescriptorParseStatus::UnsupportedValue
@@ -2014,6 +2045,106 @@ mod mirakc_scope_extended_event_tests {
                 && diagnostic.message.contains("field=text")
                 && diagnostic.message.contains("field_offset=")
         }));
+    }
+
+    #[test]
+    fn either_damaged_item_marks_the_whole_language_incomplete() {
+        let item = |number: u8, heading: u8, text: &[u8]| {
+            let name = [0x1b, b'(', b'B', heading];
+            let mut body = vec![
+                (number << 4) | 1,
+                b'j',
+                b'p',
+                b'n',
+                (2 + name.len() + text.len()) as u8,
+                name.len() as u8,
+            ];
+            body.extend_from_slice(&name);
+            body.push(text.len() as u8);
+            body.extend_from_slice(text);
+            body.push(0);
+            descriptor(0x4e, &body)
+        };
+        let first = [0x1b, b'(', b'B', b'B'];
+        let second = [0x1b, b'(', b'B', b'D'];
+        let damaged = [0x1b, b'('];
+        for (first, second, count) in [
+            (&first[..], &second[..], 2),
+            (&damaged[..], &second[..], 1),
+            (&first[..], &damaged[..], 1),
+        ] {
+            let mut bytes = item(0, b'C', first);
+            bytes.extend(item(1, b'A', second));
+            let parsed = parse_event_descriptors(&bytes);
+            assert_eq!(
+                parsed.incomplete_extended_languages.contains("jpn"),
+                count == 1
+            );
+            assert_eq!(parsed.extended_items.len(), count);
+        }
+    }
+
+    #[test]
+    fn extended_event_diagnostic_prefix_includes_header_even_when_body_matches_it() {
+        let mut bytes = Vec::new();
+        for number in 0..=14 {
+            let mut body = vec![(number << 4) | 14, b'e', b'n', b'g', 0, 0];
+            if number == 4 {
+                body[5] = 95;
+                body.extend(std::iter::repeat(b' ').take(94));
+                body.push(0x1b);
+            }
+            bytes.extend_from_slice(&descriptor(0x4e, &body));
+        }
+        let parsed = parse_event_descriptors(&bytes);
+        assert!(parsed.incomplete_extended_languages.contains("eng"));
+        let diagnostic = parsed
+            .diagnostics
+            .iter()
+            .find(|entry| {
+                entry.parse_status == DescriptorParseStatus::UnsupportedValue
+                    && entry.message.contains("descriptor_number=4")
+            })
+            .unwrap();
+        assert_eq!(
+            &diagnostic.raw_prefix[..6],
+            &[0x4e, 101, 0x4e, b'e', b'n', b'g']
+        );
+    }
+
+    #[test]
+    fn complete_unknown_descriptors_do_not_invalidate_extended_languages() {
+        for tag in [0xfe, 0xff] {
+            for body in [&[][..], &[0x11, 0x22][..]] {
+                let parsed = parse_event_descriptors(&descriptor(tag, body));
+                assert!(!parsed.unknown_extended_language);
+                assert!(parsed.incomplete_extended_languages.is_empty());
+                assert_eq!(
+                    parsed.diagnostics[0].parse_status,
+                    DescriptorParseStatus::UnsupportedValue
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_descriptor_prefix_preserves_received_reserved_header() {
+        for input in [
+            &[0xff, 4, 0x12, 0x34][..],
+            &[0xff, 4],
+            &[0xff],
+            &[0xfe, 4, 0x12, 0x34],
+        ] {
+            let parsed = parse_event_descriptors(input);
+            assert!(parsed.unknown_extended_language);
+
+            let diagnostic = &parsed.diagnostics[0];
+            assert_eq!(
+                diagnostic.parse_status,
+                DescriptorParseStatus::TruncatedDescriptor
+            );
+            assert_eq!(diagnostic.raw_prefix, input);
+        }
     }
 
     #[test]

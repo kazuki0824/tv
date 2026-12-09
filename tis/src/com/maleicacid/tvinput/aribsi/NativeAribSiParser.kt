@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
 class NativeParserCleanupException(
@@ -37,8 +38,11 @@ class NativeAribSiParser : AutoCloseable {
         return requireNativeString(result)
     }
 
-    fun buildProgramProviderData(requestJson: String): String {
-        val result = nativeBuildProgramProviderData(requestJson)
+    fun buildProgramProviderData(
+        requestJson: String,
+        existing: ByteArray?,
+    ): String {
+        val result = nativeBuildProgramProviderData(requestJson, existing)
         return requireNativeString(result)
     }
 
@@ -143,7 +147,6 @@ class NativeAribSiParser : AutoCloseable {
     fun livePlaybackSnapshot(): LivePlaybackSnapshot {
         val snapshot = readNativeTransaction()
         return LivePlaybackSnapshot(
-            collectionGeneration = snapshot.collectionGeneration,
             programs = buildProgramPublishSnapshot(snapshot),
             ingestSequence = snapshot.ingestSequence,
             services = snapshot.services,
@@ -165,30 +168,38 @@ class NativeAribSiParser : AutoCloseable {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun buildProgramPublishSnapshot(snapshot: NativeSiSnapshot): ProgramPublishSnapshot {
+        val serviceFacts = snapshot.serviceSemanticFacts.associateBy { it.serviceKey }
         val publication =
             epgPublication.project(
                 discoveryProfile,
-                snapshot.collectionGeneration,
                 snapshot.events,
                 snapshot.eitInstances,
-                snapshot.serviceSemanticFacts.filter { it.eitPresentFollowing == true }.associate { it.serviceKey to it.eitLayerFlags },
+                serviceFacts,
             )
-        val publishedEvents = publication.events.toSet()
+        // PMT由来のSID別診断は一意に確認できた受信TSのサービスにだけ対応させる。
+        val actual = snapshot.transportSemanticFacts.singleOrNull { it.sdtActual }
+        val malformedCaCounts =
+            actual
+                ?.let { transport ->
+                    snapshot.malformedCaDescriptorCountByServiceId.entries.associate { (service, count) ->
+                        ServiceKey(transport.originalNetworkId, transport.transportStreamId, service.value) to count
+                    }
+                }.orEmpty()
         return ProgramPublishSnapshot(
             discoveryProfile = discoveryProfile,
             ingestSequence = snapshot.ingestSequence,
             events = publication.events,
             updateWindows = publication.windows,
             authoritativeProgramKeysByService = publication.authoritativeProgramKeysByService,
-            eitInstances = snapshot.eitInstances,
+            eitInstances = publication.instances,
             excludedEventDescriptorFacts =
-                snapshot.events.filter { it !in publishedEvents }.map { event ->
+                publication.excludedEvents.map { event ->
                     ExcludedEventDescriptorFacts(event.serviceKey, event.stableIdentity, event.eventId, event.source, event.descriptors)
                 },
-            semanticFactsByServiceKey = snapshot.serviceSemanticFacts.associateBy { it.serviceKey },
+            semanticFactsByServiceKey = serviceFacts,
             descriptorDiagnostics = descriptorDiagnosticsFromEvents(snapshot.events),
             parserDiagnostics = snapshot.parserDiagnostics,
-            malformedCaDescriptorCountByServiceId = snapshot.malformedCaDescriptorCountByServiceId,
+            malformedCaDescriptorCountByServiceKey = malformedCaCounts,
         )
     }
 
@@ -248,7 +259,10 @@ class NativeAribSiParser : AutoCloseable {
 
     private external fun nativeBuildChannelProviderData(requestJson: String): String?
 
-    private external fun nativeBuildProgramProviderData(requestJson: String): String?
+    private external fun nativeBuildProgramProviderData(
+        requestJson: String,
+        existing: ByteArray?,
+    ): String?
 
     private external fun nativeBuildProgramKey(
         onid: Int,

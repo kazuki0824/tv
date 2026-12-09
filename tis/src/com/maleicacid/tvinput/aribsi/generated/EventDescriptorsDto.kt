@@ -5,6 +5,8 @@ data class EventDescriptorsDto(
     val shortEvents: List<ShortEventDto>,
     val extendedTexts: List<ExtendedTextDto>,
     val extendedItems: List<ExtendedItemDto>,
+    val incompleteExtendedLanguages: List<String>,
+    val extendedLanguagesComplete: Boolean,
     val componentText: String?,
     val audioComponentText: String?,
     val contentGenres: List<ContentGenreDto>,

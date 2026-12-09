@@ -2,7 +2,6 @@ package com.maleicacid.tvinput.aribsi.generated
 
 
 data class BulkSnapshotDto(
-    val collectionGeneration: Long,
     val ingestSequence: Long,
     val discoveryStage: Int,
     val broadcastClock: BroadcastClockDto?,

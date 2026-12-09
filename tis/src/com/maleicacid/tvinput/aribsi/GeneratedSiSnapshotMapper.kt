@@ -195,6 +195,7 @@ private fun EitInstanceDto.toDomain(): EitInstanceState =
         serviceKey = ServiceKey(originalNetworkId, transportStreamId, serviceId),
         tableId = tableId,
         version = version,
+        acquisitionSequence = acquisitionSequence,
         currentNextIndicator = currentNextIndicator,
         lastSectionNumber = lastSectionNumber,
         receivedSections = receivedSections,
@@ -340,6 +341,8 @@ private fun EventDescriptorsDto.toDomain(): AribEventDescriptors =
             extendedItems.map {
                 AribExtendedItem(it.languageCode, it.description, it.text)
             },
+        incompleteExtendedLanguages = incompleteExtendedLanguages.toSet(),
+        extendedLanguagesComplete = extendedLanguagesComplete,
         componentText = componentText,
         audioComponentText = audioComponentText,
         contentGenres = contentGenres.map { it.toDomain() },
@@ -457,7 +460,6 @@ internal fun SiCollectionSnapshotDto.toDomainServiceRegistrationSnapshot(): Serv
 
 internal fun BulkSnapshotDto.toDomainSnapshot(): NativeSiSnapshot =
     NativeSiSnapshot(
-        collectionGeneration = collectionGeneration,
         ingestSequence = ingestSequence,
         discoveryStage = discoveryStage,
         broadcastClock =

@@ -80,6 +80,7 @@ class CurrentProgramRatingResolverTest {
     private fun programData(
         key: ServiceKey,
         eventId: Int,
+        tableId: Int = 0x4e,
     ): ByteArray {
         val program =
             ProgramRecord(
@@ -90,15 +91,53 @@ class CurrentProgramRatingResolverTest {
                 200L,
                 "番組",
                 "",
+                source = AribProgramSource(tableId = tableId),
                 casFactsCanonicalJson = testCasFacts(false),
             )
         return (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes
     }
 
     @Test
+    fun confirmedPfNonBroadcastRejectsBothCachedPfRows() {
+        val key = ServiceKey(4, 1, 1)
+        val resolver =
+            CurrentProgramRatingResolver { _, _, _, _, _ ->
+                candidateCursor().apply {
+                    addRow(arrayOf(3L, 21, 900L, 1_100L, "com.android.tv/ISDB/ISDB_4", programData(key, 21)))
+                    addRow(arrayOf(2L, 22, 900L, 1_100L, "com.android.tv/ISDB/ISDB_4", programData(key, 22, 0x4f)))
+                    addRow(arrayOf(1L, 23, 900L, 1_100L, "com.android.tv/ISDB/ISDB_15", programData(key, 23, 0x50)))
+                }
+            }
+        val cases =
+            listOf(
+                CurrentProgramRatingResolver.EitAuthority.Unconfirmed to (21 to "ISDB_4"),
+                CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast to (23 to "ISDB_15"),
+            )
+        for ((authority, expected) in cases) {
+            val result =
+                resolver.resolveDetailed(
+                    TvContract.buildChannelUri(7L),
+                    key,
+                    emptyList(),
+                    AribRatingMapper.BroadcastProfile.BS_CS,
+                    nowMillis = 1_000L,
+                    eitAuthority = authority,
+                ) as CurrentProgramRatingResolver.ResolveResult.Ratings
+            assertEquals(expected.first, result.ratingSet.eventId)
+            assertEquals(
+                expected.second,
+                result.ratingSet.ratings
+                    .single()
+                    .mainRating,
+            )
+        }
+    }
+
+    @Test
     fun firstCompatibleCurrentRowWinsWithoutReadingLaterMalformedRow() {
         val key = ServiceKey(4, 1, 1)
         val valid = programData(key, 21)
+        val storedRating = "com.android.tv/ISDB/ISDB_18"
         val cursor =
             candidateCursor().apply {
                 addRow(arrayOf(7L, 23, 900L, 1_100L, null, byteArrayOf(1)))
@@ -106,7 +145,7 @@ class CurrentProgramRatingResolverTest {
                 addRow(arrayOf(5L, 23, 900L, 1_100L, null, valid))
                 addRow(arrayOf(4L, null, 900L, 1_100L, null, valid))
                 addRow(arrayOf(3L, 21, 900L, 1_000L, null, valid))
-                addRow(arrayOf(2L, 21, 900L, 1_100L, null, valid))
+                addRow(arrayOf(2L, 21, 900L, 1_100L, storedRating, valid))
                 // 先頭の適格行を選んだら後続行は評価しない。
                 addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, valid))
             }
@@ -127,12 +166,25 @@ class CurrentProgramRatingResolverTest {
             resolver.resolveDetailed(
                 channelUri = channel,
                 serviceKey = key,
-                latestEvents = emptyList(),
-                ratingProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                latestEvents =
+                    listOf(
+                        AribEvent(
+                            serviceKey = key,
+                            stableIdentity = null,
+                            eventId = 21,
+                            startTimeMillis = 900L,
+                            durationMillis = 200L,
+                            title = "",
+                            description = "",
+                            source = AribProgramSource(tableId = 0x58),
+                        ),
+                    ),
+                ratingProfile = AribRatingMapper.BroadcastProfile.BS_CS,
                 nowMillis = 1_000L,
             )
         val ratings = (result as CurrentProgramRatingResolver.ResolveResult.Ratings).ratingSet
         assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, ratings.source)
+        assertEquals(storedRating, ratings.ratingsForBlocking().single().flattenToString())
         assertEquals(21, ratings.eventId)
         assertEquals(1_100L, ratings.endTimeMillis)
         assertTrue(cursor.isClosed)

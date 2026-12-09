@@ -4,20 +4,31 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentValues
+import android.database.MatrixCursor
 import android.media.tv.TvContract
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribContentGenre
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
 import com.maleicacid.tvinput.aribsi.AribEventGroup
 import com.maleicacid.tvinput.aribsi.AribEventGroupReference
 import com.maleicacid.tvinput.aribsi.AribExtendedEventText
 import com.maleicacid.tvinput.aribsi.AribExtendedItem
 import com.maleicacid.tvinput.aribsi.AribFreeCaMode
 import com.maleicacid.tvinput.aribsi.AribParentalRating
+import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.AribScheduleDetailObservation
 import com.maleicacid.tvinput.aribsi.AribSeries
 import com.maleicacid.tvinput.aribsi.AribShortEventText
+import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.EpgScheduleDetails
+import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
+import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.NetworkId16
 import com.maleicacid.tvinput.common.ServiceId16
@@ -27,10 +38,17 @@ import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramDescriptors
 import com.maleicacid.tvinput.db.ProgramRecord
+import org.json.JSONObject
 import org.junit.Test
+import org.junit.runner.RunWith
+import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 // 一つの契約の試験集合・時系列を保持し、検証シナリオを分断しない。
 @Suppress("LargeClass", "TooManyFunctions")
+@RunWith(AndroidJUnit4::class)
 class TvProviderWriterProgramsTest {
     @Test
     fun testStoreBatchFailureDoesNotCommitEarlierOperations() {
@@ -51,8 +69,10 @@ class TvProviderWriterProgramsTest {
     fun untimedProgramIndexFallbackFailsClosed() {
         val store =
             object : TvProviderWriter.ChannelStore {
-                override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
-                    Result.success(keys.associateWith { 1L })
+                override fun indexExistingChannelIds(
+                    keys: Set<ServiceKey>,
+                    satelliteServices: MutableSet<ServiceKey>?,
+                ): Result<Map<ServiceKey, Long>> = Result.success(keys.associateWith { 1L })
 
                 override fun insertChannel(values: ContentValues): Result<Long?> = Result.success(1L)
 
@@ -74,10 +94,7 @@ class TvProviderWriterProgramsTest {
     }
 
     @Suppress("MaxLineLength")
-    @Test
-    fun multipleProgramsUseOneProviderIndexQueryPerService() {
-        val store = FakeStore()
-        val writer = TvProviderWriter("input.test", store, testOnly = true)
+    private fun seedPresentFollowing(writer: TvProviderWriter): Pair<ProgramRecord, ProgramRecord> {
         writer.upsertChannels(
             listOf(
                 ChannelRecord(
@@ -111,43 +128,1352 @@ class TvProviderWriterProgramsTest {
             )
         val result = writer.upsertPrograms(listOf(first, second))
         check(result.inserted == 2) { result.toString() }
-        check(store.programWindowQueryCount == 1) { "queries=${store.programWindowQueryCount}" }
+        return first to second
     }
 
     @Test
-    fun duplicateExistingProgramKeyRejectsEntireServiceBatch() {
+    fun concurrentLiveAndDailyPublicationKeepsOnePresentRow() {
+        val store = FakeStore()
+        val live = TvProviderWriter("input.test", store, testOnly = true)
+        val daily = TvProviderWriter("input.test", store, testOnly = true)
+        val (present, _) = seedPresentFollowing(live)
+        store.programs.clear()
+        val schedule = present.copy(title = "schedule", source = present.source.copy(tableId = 0x50))
+        val liveIndexed = CountDownLatch(1)
+        val dailyStarted = CountDownLatch(1)
+        val dailyFinished = CountDownLatch(1)
+        store.afterProgramIndex = {
+            if (liveIndexed.count > 0) {
+                liveIndexed.countDown()
+                check(dailyStarted.await(5, TimeUnit.SECONDS))
+                // 直列化前の実装では、最初の照会後に別writerが空の同一区間へ挿入できる。
+                dailyFinished.await(1, TimeUnit.SECONDS)
+            }
+        }
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            val liveResult =
+                worker.submit<ProgramPublishCoordinator.ProgramPublishResult> {
+                    ProgramPublishCoordinator(live).publishWithUpdates(
+                        ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                        listOf(present),
+                        emptyList(),
+                        setOf(key),
+                    )
+                }
+            check(liveIndexed.await(5, TimeUnit.SECONDS))
+            dailyStarted.countDown()
+            val dailyResult =
+                ProgramPublishCoordinator(daily).publishWithUpdates(
+                    ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                    listOf(schedule),
+                    emptyList(),
+                    setOf(key),
+                )
+            dailyFinished.countDown()
+            val result = liveResult.get(5, TimeUnit.SECONDS)
+            check(result.failures.isEmpty() && dailyResult.failures.isEmpty())
+            check(result.inserted + dailyResult.inserted == 1)
+            check(
+                store.programs.values
+                    .single()
+                    .getAsString(TvContract.Programs.COLUMN_TITLE) == present.title,
+            )
+        } finally {
+            dailyStarted.countDown()
+            dailyFinished.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun multipleProgramsUseOneProviderIndexQueryPerService() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        check(store.programWindowQueryCount == 1) { "queries=${store.programWindowQueryCount}" }
+        val schedule = first.copy(title = "older schedule", source = first.source.copy(tableId = 0x60))
+        val replay = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
+        check(replay.failures.isEmpty() && replay.updated == 0 && replay.inserted == 0)
+        check(store.programs.values.any { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "first" })
+        val detail =
+            schedule.copy(
+                title = "",
+                description = "出演者の詳細",
+                descriptors = ProgramDescriptors(extendedTexts = listOf(AribExtendedEventText("jpn", "出演者の詳細"))),
+                source = schedule.source.copy(tableId = 0x68),
+            )
+        check(writer.upsertProgramsForWindows(listOf(detail), emptyList()).updated == 1)
+        check(writer.upsertProgramsForWindows(listOf(first.copy(title = "改題")), emptyList()).updated == 1)
+        val row = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "改題" }
+        check(row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == "出演者の詳細")
+        check(row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).utf8Contains("出演者の詳細"))
+        val storedBytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(ProviderDataBridge.buildProgramProviderData(first, storedBytes) is ProviderDataBridge.Success)
+        check(ProviderDataBridge.buildProgramProviderData(first, "{}".toByteArray()) is ProviderDataBridge.Failure)
+        val invalidBytes = byteArrayOf(0xff.toByte())
+        check(ProviderDataBridge.buildProgramProviderData(first, invalidBytes) is ProviderDataBridge.Failure)
+        val video = AribComponentEntry(esPid = TsPid(0x101), text = "HD")
+        val updatedBasic =
+            first.copy(
+                descriptors =
+                    first.descriptors.copy(
+                        shortEvents =
+                            listOf(
+                                AribShortEventText("jpn", "番組", ""),
+                            ),
+                        components = first.descriptors.components.copy(video = listOf(video)),
+                    ),
+            )
+        check(writer.upsertProgramsForWindows(listOf(updatedBasic), emptyList()).updated == 1)
+
+        val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+
+        fun currentRow() = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+
+        fun description() = currentRow().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+        check(description() == "出演者の詳細\n映像: HD")
+        val englishTexts = listOf(AribExtendedEventText("eng", "English"))
+        for (update in listOf(detail, updatedBasic.copy(title = "改訂基本"))) {
+            val english = update.copy(descriptors = update.descriptors.copy(extendedTexts = englishTexts))
+            check(writer.upsertProgramsForWindows(listOf(english), emptyList()).updated == 1)
+            check(description() == "出演者の詳細\n映像: HD")
+            val blob = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(blob.utf8Contains("出演者の詳細") && blob.utf8Contains("English"))
+        }
+        val bytes = currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        val replayed = writer.upsertProgramsForWindows(listOf(detail), emptyList())
+        check(replayed.failures.isEmpty() && replayed.updated == 0)
+        check(currentRow().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA).contentEquals(bytes))
+        verifyLongDescriptionSurvivesBlobLimit()
+        verifyScheduleDetailsSurvivePresentFollowingReplay()
+        verifyScheduleRolloverKeepsCurrentDetails()
+        verifyIncompleteScheduleUsesPresentFollowingDetails()
+        verifyCurrentActualTimeChange(writer, store, first)
+    }
+
+    private fun verifyScheduleDetailsSurvivePresentFollowingReplay() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        val cast = AribExtendedItem("jpn", "出演", "出演者")
+        val host = AribExtendedItem("jpn", "司会", "司会者")
+        val pf = first.copy(descriptors = ProgramDescriptors(extendedItems = listOf(cast)))
+        val schedule = pf.source.copy(tableId = 0x58, version = 1)
+        val observation =
+            AribScheduleDetailObservation(complete = true, tableComplete = true)
+                .copy(extendedItems = listOf(cast))
+        val complete =
+            pf.copy(
+                observedScheduleDetails = mapOf(schedule to observation.copy(extendedItems = listOf(cast, host))),
+            )
+
+        fun hostIsStored(expected: Boolean) {
+            val row =
+                store.programs.values.single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId }
+            val text = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(text.contains("司会者") == expected)
+            check(blob.utf8Contains("司会者") == expected)
+        }
+        check(writer.upsertPrograms(listOf(complete)).failures.isEmpty())
+        hostIsStored(true)
+        check(writer.upsertPrograms(listOf(pf)).failures.isEmpty())
+        hostIsStored(true)
+        val corrected =
+            pf.copy(
+                source = schedule.copy(version = 2),
+                observedScheduleDetails = mapOf(schedule.copy(version = 2) to observation),
+            )
+        check(writer.upsertPrograms(listOf(corrected)).failures.isEmpty())
+        hostIsStored(false)
+    }
+
+    private fun verifyScheduleRolloverKeepsCurrentDetails() {
+        val start = Instant.parse("2023-11-14T16:00:00Z").toEpochMilli()
+        val basic = scheduleEvent(0x51, 0, start)
+        val newCycle = scheduleEvent(0x50, 0, start - TimeUnit.DAYS.toMillis(3)).copy(eventId = 11)
+        val oldDetail = scheduleEvent(0x59, 0, start, "制作人甲")
+        val newDetail = scheduleEvent(0x58, 0xc0, start, "制作人乙")
+        val emptyDetail =
+            EitInstanceState(key, 0x59, 1, true, 0, listOf(0), emptyList(), listOf(0), true, false)
+
+        val afterEmpty = EpgScheduleDetails.merge(listOf(basic), listOf(basic, newCycle), listOf(emptyDetail)).single()
+        check(afterEmpty.observedScheduleDetails.isEmpty())
+        val coveredOld = EpgScheduleDetails.merge(listOf(basic), listOf(basic), listOf(emptyDetail)).single()
+        check(coveredOld.observedScheduleDetails.isEmpty())
+        val otherEvent = scheduleEvent(0x59, 0, start).copy(eventId = 12)
+        val datedEmpty =
+            EpgScheduleDetails.merge(listOf(basic), listOf(basic, otherEvent), listOf(emptyDetail)).single()
+        check(
+            datedEmpty.observedScheduleDetails.values
+                .single()
+                .complete,
+        )
+
+        // 新周期と同時に届いても、掲載初日を確認した旧完全表の未掲載を失わない。
+        for (witness in listOf(otherEvent, otherEvent.copy(startTimeMillis = start + TimeUnit.DAYS.toMillis(1)))) {
+            val newBasic = scheduleEvent(0x50, 0x40, start)
+            val events = listOf(basic, newBasic, witness)
+            for (tables in listOf(listOf(emptyDetail), emptyList())) {
+                val merged = EpgScheduleDetails.merge(listOf(newBasic), events, tables).single()
+                val dated = witness == otherEvent && tables.isNotEmpty()
+                val source = witness.source.copy(version = emptyDetail.version)
+                check((source in merged.observedScheduleDetails) == dated)
+            }
+        }
+
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val present = basic.copy(source = basic.source.copy(tableId = 0x4e), stableIdentity = first.stableIdentity)
+        val selected = listOf(present, basic, newCycle, newDetail, oldDetail)
+        val afterOldBasic = EpgScheduleDetails.merge(listOf(present), selected, emptyList()).single()
+        val record =
+            EventModelMapper()
+                .toProgramRecords(listOf(afterOldBasic), SiDiscoveryProfile.BS)
+                .single()
+                .copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+        check(writer.upsertPrograms(listOf(record)).failures.isEmpty())
+        val bytes =
+            store.programs.values
+                .single()
+                .getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(bytes.utf8Contains("制作人乙") && !bytes.utf8Contains("制作人甲"))
+    }
+
+    @Test
+    fun delayedScheduleSnapshotsDoNotRestoreObsoleteDetails() {
+        val store = FakeStore()
+        val live = TvProviderWriter("input.test", store, testOnly = true)
+        val periodic = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(live)
+        val basic = scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+        val old = scheduleEvent(0x59, 0, basic.startTimeMillis, "制作人甲")
+        val updated = scheduleEvent(0x58, 0xc0, basic.startTimeMillis, "制作人乙")
+        val mapper = EventModelMapper()
+
+        fun snapshot(detail: AribEvent): ProgramRecord {
+            val instances = listOf(completeDetailTable(detail))
+            val event = EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), instances).single()
+            return mapper
+                .toProgramRecords(listOf(event), SiDiscoveryProfile.BS)
+                .single()
+                .copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+        }
+
+        fun checkDetail(expected: String?) {
+            val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+            val row = store.programs.values.single { it.getAsInteger(eventColumn) == basic.eventId }
+            val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            for (text in listOf("制作人甲", "制作人乙")) {
+                check(description.contains(text) == (text == expected))
+                check(blob.utf8Contains(text) == (text == expected))
+            }
+        }
+
+        val oldSnapshot = snapshot(old)
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        checkDetail("制作人甲")
+        check(live.upsertPrograms(listOf(snapshot(updated))).failures.isEmpty())
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        val oldEmpty = snapshot(old.copy(descriptors = AribEventDescriptors()))
+        check(periodic.upsertPrograms(listOf(oldEmpty)).failures.isEmpty())
+        checkDetail("制作人乙")
+
+        val withdrawn =
+            updated.copy(
+                source = updated.source.copy(version = 1),
+                descriptors = AribEventDescriptors(),
+            )
+        check(live.upsertPrograms(listOf(snapshot(withdrawn))).failures.isEmpty())
+        check(periodic.upsertPrograms(listOf(oldSnapshot)).failures.isEmpty())
+        checkDetail(null)
+        verifyWithdrawnLanguageSurvivesAnUndecodableTable()
+        verifyCombinedScheduleKeepsLastConfirmedLanguage(null)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage(null, omittedFromOldTable = true)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作")
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", currentComplete = false, currentBroken = false)
+        verifyCombinedScheduleKeepsLastConfirmedLanguage("確定済み制作", expected = null, currentBroken = false)
+        verifyScheduleWithdrawsPreviouslyPublishedPfDetail()
+        verifyStableScheduleDetailLanguage(usesText = true)
+        verifyStableScheduleDetailLanguage(usesText = false)
+        verifyStableBasicDetailLanguage(usesText = true)
+        verifyStableBasicDetailLanguage(usesText = false)
+    }
+
+    private fun scheduleRow(event: AribEvent): List<AribEvent> {
+        val events = listOf(event)
+        val extended = EpgSectionPolicy.isExtendedSchedule(event.source.tableId)
+        return if (extended && event.observedScheduleDetails.isEmpty()) {
+            EpgScheduleDetails.merge(events, events, emptyList())
+        } else {
+            events
+        }
+    }
+
+    private fun verifyScheduleWithdrawsPreviouslyPublishedPfDetail() {
+        fun publish(
+            complete: Boolean,
+            together: Boolean,
+            truncated: Boolean = false,
+            legacy: Boolean = false,
+        ): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val pf = scheduleEvent(0x4e, 0, first.startTimeMillis, "旧制作")
+            val filler =
+                if (truncated) {
+                    List(448) { AribExtendedItem("eng", "Credits", "English credit ".repeat(12)) }
+                } else {
+                    emptyList()
+                }
+            val basic =
+                pf.copy(
+                    stableIdentity = first.stableIdentity,
+                    descriptors =
+                        pf.descriptors.copy(
+                            shortEvents = listOf(AribShortEventText("jpn", "番組", "")),
+                            extendedItems = filler + pf.descriptors.extendedItems,
+                        ),
+                )
+            val detail = scheduleEvent(0x58, 0xc0, first.startTimeMillis)
+            val schedule =
+                detail.copy(
+                    stableIdentity = first.stableIdentity,
+                    source = detail.source.copy(lastSectionNumber = detail.source.sectionNumber),
+                    descriptors = AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText("eng", "English"))),
+                )
+            val tables = if (complete) listOf(completeDetailTable(schedule)) else emptyList()
+            val mapper = EventModelMapper()
+
+            fun write(event: AribEvent) {
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                val result = writer.upsertPrograms(listOf(withCas))
+                check(result.failures.isEmpty()) { result.failures.toString() }
+            }
+
+            if (together) {
+                write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, schedule), tables).single())
+            } else {
+                write(basic)
+                if (truncated) verifyTruncatedJapaneseStillDisplays(store, legacy)
+                write(EpgScheduleDetails.merge(listOf(schedule), listOf(schedule), tables).single())
+            }
+            val row = store.programs.values.single()
+            val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            check(description.contains("旧制作") == !complete)
+            check(bytes.utf8Contains("旧制作") == (!complete && !truncated) && bytes.utf8Contains("English"))
+            if (truncated && !legacy) check(!bytes.utf8Contains("providerDataDetailDrops"))
+            return description to bytes.toList()
+        }
+
+        for (complete in listOf(false, true)) {
+            check(publish(complete, together = false) == publish(complete, together = true))
+        }
+        check(publish(complete = true, together = false, truncated = true) == publish(complete = true, together = true))
+        for (complete in listOf(false, true)) {
+            publish(complete, together = false, truncated = true, legacy = true)
+        }
+    }
+
+    private fun verifyTruncatedJapaneseStillDisplays(
+        store: FakeStore,
+        legacy: Boolean,
+    ) {
+        val row = store.programs.values.single()
+        val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+        check(row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).contains("旧制作"))
+        check(!bytes.utf8Contains("旧制作"))
+        val blob = JSONObject(bytes.toString(Charsets.UTF_8))
+        val diagnostics = blob.getJSONObject("diagnostics")
+        val drops = diagnostics.getJSONObject("providerDataDetailDrops")
+        check(drops.getJSONObject("jpn").getInt("extendedItems") == 1)
+        if (legacy) {
+            diagnostics.remove("providerDataDetailDrops")
+            row.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, blob.toString().toByteArray())
+        }
+    }
+
+    private fun verifyStableScheduleDetailLanguage(usesText: Boolean) {
+        fun publish(together: Boolean): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val pf = scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+
+            fun descriptors(
+                language: String,
+                text: String,
+            ) = if (usesText) {
+                AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText(language, text)))
+            } else {
+                AribEventDescriptors(extendedItems = listOf(AribExtendedItem(language, "内容", text)))
+            }
+
+            val old = scheduleEvent(0x59, 0, first.startTimeMillis).copy(descriptors = descriptors("jpn", "旧制作"))
+            val current = scheduleEvent(0x58, 0xc0, first.startTimeMillis)
+            val newer =
+                current.copy(descriptors = descriptors("eng", "Music").copy(incompleteExtendedLanguages = setOf("jpn")))
+            val mapper = EventModelMapper()
+
+            fun write(schedules: List<AribEvent>) {
+                val event =
+                    EpgScheduleDetails
+                        .merge(listOf(pf), listOf(pf) + schedules, schedules.map(::completeDetailTable))
+                        .single()
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun stored(): Pair<String, List<Byte>> {
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(description.contains("Music") && !description.contains("旧制作"))
+                check(blob.utf8Contains("Music") && blob.utf8Contains("旧制作"))
+                return description to blob.toList()
+            }
+
+            if (together) {
+                write(listOf(newer, old))
+            } else {
+                write(listOf(newer))
+                write(listOf(old))
+            }
+            val initial = stored()
+            for (replay in listOf(listOf(old), listOf(newer), emptyList())) {
+                write(replay)
+                check(stored() == initial)
+            }
+            return initial
+        }
+
+        check(publish(together = false) == publish(together = true))
+    }
+
+    private fun verifyStableBasicDetailLanguage(usesText: Boolean) {
+        fun publish(together: Boolean): Pair<String, List<Byte>> {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            store.programs.clear()
+
+            fun event(
+                tableId: Int,
+                language: String,
+                text: String,
+            ): AribEvent {
+                val descriptors =
+                    if (usesText) {
+                        AribEventDescriptors(extendedTexts = listOf(AribExtendedEventText(language, text)))
+                    } else {
+                        AribEventDescriptors(extendedItems = listOf(AribExtendedItem(language, "内容", text)))
+                    }
+                return scheduleEvent(tableId, 0, first.startTimeMillis).copy(
+                    stableIdentity = first.stableIdentity,
+                    descriptors = descriptors,
+                )
+            }
+
+            val pf = event(0x4e, "jpn", "旧制作")
+            val schedule = event(0x50, "eng", "Music")
+            val mapper = EventModelMapper()
+
+            fun write(
+                primary: AribEvent,
+                observations: List<AribEvent> = listOf(primary),
+            ) {
+                val merged = EpgScheduleDetails.merge(listOf(primary), observations, emptyList())
+                val program = mapper.toProgramRecords(merged, SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun stored(): Pair<String, List<Byte>> {
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
+                val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(description.contains("Music") && !description.contains("旧制作"))
+                check(blob.utf8Contains("Music") && blob.utf8Contains("旧制作"))
+                return description to blob.toList()
+            }
+
+            if (together) {
+                write(pf, listOf(pf, schedule))
+            } else {
+                write(pf)
+                write(schedule)
+            }
+            val initial = stored()
+            for (replay in listOf(pf, schedule, pf)) {
+                write(replay)
+                check(stored() == initial)
+            }
+            return initial
+        }
+
+        check(publish(together = false) == publish(together = true))
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyCombinedScheduleKeepsLastConfirmedLanguage(
+        japanese: String?,
+        expected: String? = japanese,
+        currentComplete: Boolean = true,
+        currentBroken: Boolean = true,
+        omittedFromOldTable: Boolean = false,
+    ) {
+        val projected =
+            listOf(false, true).map { combined ->
+                val store = FakeStore()
+                val writer = TvProviderWriter("input.test", store, testOnly = true)
+                val (first, _) = seedPresentFollowing(writer)
+                store.programs.clear()
+                val short = AribEventDescriptors(shortEvents = listOf(AribShortEventText("jpn", "番組", "")))
+                val basic =
+                    scheduleEvent(0x4e, 0, first.startTimeMillis)
+                        .copy(stableIdentity = first.stableIdentity, descriptors = short)
+                val old = scheduleEvent(0x59, 0, basic.startTimeMillis, japanese)
+                val current = scheduleEvent(0x58, 0xc0, basic.startTimeMillis)
+                val oldEnglish = AribExtendedEventText("eng", "Old English")
+                val confirmed = old.copy(descriptors = old.descriptors.copy(extendedTexts = listOf(oldEnglish)))
+                val broken =
+                    current.copy(
+                        descriptors =
+                            AribEventDescriptors(
+                                extendedTexts = listOf(AribExtendedEventText("eng", "New English")),
+                                incompleteExtendedLanguages = if (currentBroken) setOf("jpn") else emptySet(),
+                            ),
+                    )
+                val mapper = EventModelMapper()
+
+                fun write(event: AribEvent) {
+                    val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
+                    val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                    check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+                }
+
+                val replay = scheduleEvent(0x4e, 0, basic.startTimeMillis, "旧制作")
+                val present = basic.copy(descriptors = short.copy(extendedItems = replay.descriptors.extendedItems))
+                if (omittedFromOldTable) write(present)
+                val details = listOf(if (omittedFromOldTable) confirmed.copy(eventId = 11) else confirmed, broken)
+                val groups = if (combined) listOf(details) else details.map { listOf(it) }
+                for (group in groups) {
+                    val schedules =
+                        if (omittedFromOldTable) {
+                            group.map { detail ->
+                                basic.copy(source = detail.source.copy(tableId = detail.source.tableId - 8))
+                            }
+                        } else {
+                            emptyList()
+                        }
+                    val events = listOf(basic) + schedules + group
+                    val complete = group.filter { currentComplete || it.source != current.source }
+                    write(EpgScheduleDetails.merge(listOf(basic), events, complete.map(::completeDetailTable)).single())
+                    if (omittedFromOldTable) {
+                        val row = store.programs.values.single()
+                        val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                        val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                        check(!description.contains("旧制作") && !bytes.utf8Contains("旧制作"))
+                    }
+                }
+                write(present)
+                val row = store.programs.values.single()
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(!description.contains("旧制作") && !bytes.utf8Contains("旧制作"))
+                if (japanese != null) {
+                    check(description.contains(japanese) == (expected != null))
+                    check(bytes.utf8Contains(japanese) == (expected != null))
+                }
+                check(bytes.utf8Contains("New English") && !bytes.utf8Contains("Old English"))
+                description to bytes.toList()
+            }
+        check(projected.distinct().size == 1)
+    }
+
+    private fun verifyWithdrawnLanguageSurvivesAnUndecodableTable() {
+        for (brokenFirst in listOf(false, true)) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, _) = seedPresentFollowing(writer)
+            val basic =
+                scheduleEvent(0x4e, 0, first.startTimeMillis).copy(stableIdentity = first.stableIdentity)
+            val old = scheduleEvent(0x58, 0x80, basic.startTimeMillis, "旧制作")
+            val withdrawn = scheduleEvent(0x58, 0x40, basic.startTimeMillis)
+            val current = scheduleEvent(0x58, 0, basic.startTimeMillis)
+            val broken =
+                current.copy(
+                    descriptors =
+                        AribEventDescriptors(
+                            extendedTexts = listOf(AribExtendedEventText("eng", "English")),
+                            incompleteExtendedLanguages = setOf("jpn"),
+                        ),
+                )
+            val mapper = EventModelMapper()
+
+            fun write(event: AribEvent) {
+                val program = mapper.toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS).single()
+                val withCas = program.copy(casFactsCanonicalJson = first.casFactsCanonicalJson)
+                check(writer.upsertPrograms(listOf(withCas)).failures.isEmpty())
+            }
+
+            fun publish(
+                detail: AribEvent,
+                complete: Boolean = true,
+            ) {
+                val tables = if (complete) listOf(completeDetailTable(detail)) else emptyList()
+                write(EpgScheduleDetails.merge(listOf(basic), listOf(basic, detail), tables).single())
+            }
+
+            fun checkJapanese(
+                expected: String?,
+                removed: String,
+            ) {
+                val row =
+                    store.programs.values.single {
+                        it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == first.eventId
+                    }
+                val description = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+                val bytes = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+                check(!description.contains(removed) && !bytes.utf8Contains(removed))
+                if (expected != null) check(description.contains(expected) && bytes.utf8Contains(expected))
+            }
+
+            publish(old)
+            if (brokenFirst) {
+                publish(broken)
+                publish(withdrawn)
+            } else {
+                publish(withdrawn)
+                publish(broken)
+            }
+            write(basic.copy(descriptors = old.descriptors))
+            publish(old)
+            publish(old, complete = false)
+            checkJapanese(null, "旧制作")
+            publish(scheduleEvent(0x58, 0, basic.startTimeMillis, "再掲載"))
+            checkJapanese("再掲載", "旧制作")
+        }
+    }
+
+    private fun verifyIncompleteScheduleUsesPresentFollowingDetails() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val present =
+            scheduleEvent(0x4e, 0, first.startTimeMillis, "制作人甲").copy(stableIdentity = first.stableIdentity)
+        val detail = scheduleEvent(0x58, 0xc0, present.startTimeMillis)
+        val partial =
+            detail.copy(
+                descriptors =
+                    detail.descriptors.copy(
+                        incompleteExtendedLanguages = setOf("jpn"),
+                    ),
+            )
+        val merged = EpgScheduleDetails.merge(listOf(present), listOf(present, partial), emptyList()).single()
+        check(merged.descriptors.extendedItems == present.descriptors.extendedItems)
+        check(merged.observedScheduleDetails.getValue(partial.source).incompleteLanguages == setOf("jpn"))
+
+        val mapper = EventModelMapper()
+
+        fun publish(event: AribEvent) {
+            val records =
+                mapper
+                    .toProgramRecords(scheduleRow(event), SiDiscoveryProfile.BS)
+                    .map { it.copy(casFactsCanonicalJson = first.casFactsCanonicalJson) }
+            check(writer.upsertPrograms(records).failures.isEmpty())
+        }
+
+        fun checkWrittenDetail(
+            expected: String?,
+            removed: String? = null,
+        ) {
+            val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+            val row = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+            val text = row.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION).orEmpty()
+            val blob = row.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            if (expected != null) check(text.contains(expected) && blob.utf8Contains(expected))
+            if (removed != null) check(!text.contains(removed) && !blob.utf8Contains(removed))
+        }
+
+        publish(merged)
+        checkWrittenDetail("制作人甲")
+
+        val oldDetail = scheduleEvent(0x59, 0, present.startTimeMillis, "制作人乙")
+        val old = EpgScheduleDetails.merge(listOf(present), listOf(present, oldDetail), emptyList()).single()
+        publish(old)
+        checkWrittenDetail("制作人乙", "制作人甲")
+
+        val partialCandidates = listOf(present, partial, oldDetail)
+        val incomplete = EpgScheduleDetails.merge(listOf(present), partialCandidates, emptyList()).single()
+        publish(incomplete)
+        checkWrittenDetail("制作人乙", "制作人甲")
+
+        val basicOnly = present.copy(descriptors = AribEventDescriptors())
+        val completeCandidates = listOf(basicOnly, detail, oldDetail)
+        val instances = listOf(completeDetailTable(detail))
+        val completed = EpgScheduleDetails.merge(listOf(basicOnly), completeCandidates, instances).single()
+        publish(completed)
+        checkWrittenDetail(null, "制作人乙")
+    }
+
+    private fun completeDetailTable(event: AribEvent): EitInstanceState =
+        EitInstanceState(
+            serviceKey = event.serviceKey,
+            tableId = event.source.tableId,
+            version = event.source.version,
+            currentNextIndicator = true,
+            lastSectionNumber = event.source.sectionNumber,
+            receivedSections = listOf(event.source.sectionNumber),
+            missingSections = emptyList(),
+            safeSections = listOf(event.source.sectionNumber),
+            complete = true,
+            inconsistent = false,
+            pid = event.source.pid,
+        )
+
+    private fun scheduleEvent(
+        tableId: Int,
+        sectionNumber: Int,
+        start: Long,
+        detail: String? = null,
+    ): AribEvent =
+        AribEvent(
+            serviceKey = key,
+            stableIdentity = null,
+            eventId = 10,
+            startTimeMillis = start,
+            durationMillis = 1_800_000,
+            title = "番組",
+            description = "",
+            source = AribProgramSource(tableId = tableId, sectionNumber = sectionNumber),
+            descriptors =
+                AribEventDescriptors(
+                    extendedItems = listOfNotNull(detail?.let { AribExtendedItem("jpn", "制作", it) }),
+                ),
+        )
+
+    private fun verifyLongDescriptionSurvivesBlobLimit() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        val free = "放送種別: 無料放送"
+        val short = AribShortEventText("jpn", "番組", "基本")
+        val item = AribExtendedItem("jpn", "項", "目")
+        val eventColumn = TvContract.Programs.COLUMN_EVENT_ID
+        val descriptors = ProgramDescriptors(freeCaMode = AribFreeCaMode(0, false))
+        val basic = first.copy(description = free, descriptors = descriptors)
+        val cases =
+            listOf(
+                Triple(null, "x".repeat(32_768), null),
+                Triple("報道", null, "詳細".repeat(5_500)),
+            )
+        for ((genre, shortText, longText) in cases) {
+            val details = listOfNotNull(longText, "【項】目").joinToString("\n")
+            val full = listOfNotNull(details, genre?.let { "ジャンル: $it" }, free).joinToString("\n")
+            val initial =
+                basic.copy(
+                    description = full,
+                    descriptors =
+                        basic.descriptors.copy(
+                            shortEvents = listOf(short.copy(text = shortText ?: short.text)),
+                            extendedTexts = listOfNotNull(longText?.let { AribExtendedEventText("jpn", it) }),
+                            extendedItems = listOf(item),
+                            contentGenres = listOfNotNull(genre?.let { AribContentGenre(0, 0, aribName = it) }),
+                        ),
+                )
+            check(writer.upsertPrograms(listOf(initial)).updated == 1)
+
+            fun row() = store.programs.values.single { it.getAsInteger(eventColumn) == first.eventId }
+            val blob = row().getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA)
+            val facts = org.json.JSONObject(blob.toString(Charsets.UTF_8))
+            check(facts.getJSONObject("diagnostics").getBoolean("providerDataTruncated"))
+            check(facts.getJSONArray("extendedItems").length() == 0)
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
+
+            val englishText = AribExtendedEventText("eng", "English details")
+            val englishDetail =
+                initial.copy(
+                    source = initial.source.copy(tableId = 0x58),
+                    descriptors = ProgramDescriptors(extendedTexts = listOf(englishText)),
+                )
+            check(writer.upsertPrograms(listOf(englishDetail)).failures.isEmpty())
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
+
+            val refreshed = basic.copy(descriptors = basic.descriptors.copy(shortEvents = listOf(short)))
+            repeat(2) {
+                check(writer.upsertPrograms(listOf(refreshed)).failures.isEmpty())
+                check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
+            }
+            val frenchDescriptors = basic.descriptors.copy(shortEvents = listOf(short.copy(languageCode = "fra")))
+            val french = refreshed.copy(descriptors = frenchDescriptors)
+            check(writer.upsertPrograms(listOf(french)).updated == 1)
+            check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == free)
+        }
+    }
+
+    private fun verifyCurrentActualTimeChange(
+        writer: TvProviderWriter,
+        store: FakeStore,
+        first: ProgramRecord,
+    ) {
+        val start = Instant.parse("2023-11-15T10:00:00+09:00")
+        val ten = start.toEpochMilli()
+        val hour = 3_600_000L
+        val news = first.copy(startTimeMillis = ten, durationMillis = hour, title = "ニュース")
+        check(writer.upsertPrograms(listOf(news)).updated == 1)
+        val channelId = store.channels.keys.single()
+
+        fun programAt(time: Long) =
+            store
+                .indexExistingProgramEntriesForWindow(channelId, time, time + 1)
+                .getOrThrow()
+                .values
+                .flatten()
+                .singleOrNull()
+
+        val fiveMinutes = 300_000L
+        val originalId = checkNotNull(programAt(ten + fiveMinutes)).programId
+        val movie = news.copy(startTimeMillis = ten + 2 * hour, title = "映画", source = news.source.copy(tableId = 0x60))
+        val received = writer.upsertProgramsForWindows(listOf(movie), emptyList())
+        check(received.failures.isEmpty() && received.updated == 0 && received.inserted == 0)
+        val current = checkNotNull(programAt(ten + fiveMinutes))
+        check(current.programId == originalId)
+        check(current.values?.getAsString(TvContract.Programs.COLUMN_TITLE) == "ニュース")
+        val revised = movie.copy(source = news.source)
+        check(writer.upsertPrograms(listOf(revised)).updated == 1)
+        check(programAt(ten + fiveMinutes) == null)
+        val moved = checkNotNull(programAt(revised.startTimeMillis + fiveMinutes))
+        check(moved.programId == originalId && moved.values?.getAsString(TvContract.Programs.COLUMN_TITLE) == "映画")
+    }
+
+    @Test
+    fun obsoletePfBlocksOtherUntilAuthoritativeReplacement() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val other = second.copy(eventId = 12, title = "他TS番組", source = second.source.copy(tableId = 0x4f))
+        val coordinator = ProgramPublishCoordinator(writer)
+        val before = store.programWindowQueryCount
+        repeat(10) { index ->
+            val result = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, listOf(other), null)
+            check(result.failures.isEmpty() && result.changed == 0 && !result.hasCommittedTarget)
+            check(result.skippedUnchanged == if (index == 0) 0 else 1)
+        }
+        check(store.programWindowQueryCount == before + 1)
+        val boot = coordinator.publish(ChannelScanController.PublishMode.BOOT_EPG_SYNC, listOf(other), null)
+        check(boot.failures.isEmpty() && boot.changed == 0 && !boot.hasCommittedTarget)
+        check(store.programWindowQueryCount == before + 2)
+        coordinator.invalidateProviderState()
+        val reevaluated = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, listOf(other), null)
+        check(reevaluated.failures.isEmpty() && reevaluated.changed == 0)
+        check(store.programWindowQueryCount == before + 3)
+        check(store.programs.size == 2)
+        val replacement = other.copy(source = other.source.copy(tableId = 0x50))
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                first.startTimeMillis,
+                second.startTimeMillis + second.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first)),
+                true,
+            )
+        val replaced = writer.upsertProgramsForWindows(listOf(first, replacement), listOf(window))
+        check(replaced.failures.isEmpty() && replaced.inserted == 1 && replaced.deleted == 1)
+        check(
+            store.programs.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet() == setOf(10, 12),
+        )
+        verifyStoredPresentRatingWinsOverlappingSchedule()
+        verifyStoredExtendedScheduleCannotMaskRating()
+        verifyBlockedProgramDoesNotAbortServiceWrite()
+        verifyPastScheduleDoesNotBlockActualPfCommit()
+        verifyActualScheduleCommitRequiresProgramRow()
+        verifyExplicitEmptySupplementalColumns()
+    }
+
+    private fun verifyBlockedProgramDoesNotAbortServiceWrite() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blocked =
+            second.copy(
+                eventId = 12,
+                stableIdentity = second.stableIdentity.replace("\"eventId\":11", "\"eventId\":12"),
+                source = second.source.copy(tableId = 0x4f),
+                casFactsCanonicalJson = "{broken",
+            )
+        val result = writer.upsertPrograms(listOf(first.copy(title = "改題"), blocked))
+        check(result.failures.isEmpty() && result.inserted == 0 && result.updated == 1)
+        check(first.serviceKey !in result.succeededServiceKeys)
+        val titles = store.programs.values.map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
+        check(titles.toSet() == setOf("改題", second.title))
+    }
+
+    private fun verifyPastScheduleDoesNotBlockActualPfCommit() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (past, next) = seedPresentFollowing(writer)
+        val current = next.copy(title = "current")
+        val pastSchedule = past.copy(source = past.source.copy(tableId = 0x50), title = "past schedule")
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                current.serviceKey,
+                current.startTimeMillis,
+                current.startTimeMillis + current.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(current)),
+                deletionAuthoritative = true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(pastSchedule, current), listOf(window))
+        check(result.failures.isEmpty() && result.updated == 1 && result.deleted == 0)
+        check(current.serviceKey in result.succeededActualPfServiceKeys)
+        check(current.serviceKey !in result.succeededServiceKeys)
+        val titles =
+            store.programs.values
+                .map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
+                .toSet()
+        check(titles == setOf(past.title, current.title))
+    }
+
+    private fun verifyActualScheduleCommitRequiresProgramRow() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (program, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val coordinator = ProgramPublishCoordinator(writer)
+
+        fun publish(tableId: Int) =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(program.copy(source = program.source.copy(tableId = tableId))),
+                setOf(program.serviceKey),
+            )
+
+        val detailOnly = publish(0x58)
+        check(detailOnly.failures.isEmpty() && detailOnly.changed == 0 && store.programs.isEmpty())
+        check(detailOnly.committedActualScheduleServiceKeys.isEmpty())
+        val scheduled = publish(0x50)
+        check(scheduled.inserted == 1 && scheduled.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        val repeated = publish(0x50)
+        check(repeated.changed == 0 && repeated.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        val next =
+            program.copy(
+                eventId = 12,
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 12),
+                startTimeMillis = program.startTimeMillis + program.durationMillis,
+                source = program.source.copy(tableId = 0x50),
+            )
+        val detail =
+            program.copy(
+                startTimeMillis = next.startTimeMillis + next.durationMillis,
+                descriptors = ProgramDescriptors(extendedTexts = listOf(AribExtendedEventText("jpn", "別放送回の詳細"))),
+                source = program.source.copy(tableId = 0x58),
+            )
+        val partial =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(next, detail),
+                setOf(program.serviceKey),
+            )
+        check(partial.failures.isEmpty() && partial.inserted == 1 && partial.committedServiceKeys.isEmpty())
+        check(partial.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        check(partial.hasCommittedTarget && partial.committedServiceCount == 1)
+    }
+
+    @Test
+    fun actualScheduleRequiresBothRowsAndRetiredPfCannotBlockThem() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (program, following) = seedPresentFollowing(writer)
+        val coordinator = ProgramPublishCoordinator(writer)
+        val overlapping =
+            program.copy(
+                eventId = 15,
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 15),
+                source = program.source.copy(tableId = 0x50),
+            )
+        val next =
+            overlapping.copy(
+                eventId = 16,
+                stableIdentity = ProviderDataBridge.buildProgramKey(program.serviceKey, 16),
+                startTimeMillis = following.startTimeMillis + following.durationMillis,
+            )
+        val blocked =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(overlapping, next),
+                setOf(program.serviceKey),
+            )
+        check(blocked.inserted == 1 && blocked.committedActualScheduleServiceKeys.isEmpty())
+        check(!blocked.hasCommittedTarget)
+        val retired =
+            coordinator.publishWithUpdates(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(overlapping, next),
+                emptyList(),
+                setOf(program.serviceKey),
+                pfNotBroadcast = setOf(program.serviceKey),
+            )
+        check(retired.inserted == 1 && retired.skippedUnchanged == 1)
+        check(retired.committedActualScheduleServiceKeys == setOf(program.serviceKey) && retired.hasCommittedTarget)
+    }
+
+    private fun verifyExplicitEmptySupplementalColumns() {
+        val tables = listOf(0x4f) + (0x50..0x57) + (0x60..0x67)
+        for (table in tables) {
+            for (clearTitle in listOf(false, true)) {
+                verifyExplicitEmptySupplementalColumn(table, clearTitle)
+            }
+        }
+    }
+
+    private fun verifyExplicitEmptySupplementalColumn(
+        table: Int,
+        clearTitle: Boolean,
+    ) {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val baseline =
+            first.copy(
+                source = first.source.copy(tableId = table),
+                title = "春の特集",
+                shortDescription = "番組概要",
+                description = "日本語の詳細",
+                descriptors =
+                    ProgramDescriptors(
+                        shortEvents = listOf(AribShortEventText("jpn", "春の特集", "番組概要")),
+                        extendedTexts =
+                            listOf(
+                                AribExtendedEventText("eng", "English details"),
+                                AribExtendedEventText("jpn", "日本語の詳細"),
+                            ),
+                    ),
+            )
+        check(writer.upsertProgramsForWindows(listOf(baseline), emptyList()).inserted == 1)
+        val missing =
+            baseline.copy(
+                source = baseline.source.copy(version = baseline.source.version + 1),
+                title = "",
+                shortDescription = "",
+                description = "",
+                descriptors = ProgramDescriptors(),
+            )
+        check(writer.upsertProgramsForWindows(listOf(missing), emptyList()).updated == 1)
+        check(writer.upsertProgramsForWindows(listOf(missing), emptyList()).skippedUnchanged == 1)
+        val titleColumn = TvContract.Programs.COLUMN_TITLE
+        val summaryColumn = TvContract.Programs.COLUMN_SHORT_DESCRIPTION
+        val preserved = store.programs.values.single()
+        check(preserved.getAsString(titleColumn) == baseline.title)
+        check(preserved.getAsString(summaryColumn) == baseline.shortDescription)
+        check(preserved.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == baseline.description)
+
+        val title = if (clearTitle) "" else "新しい番組名"
+        val summary = if (clearTitle) "新しい概要" else ""
+        val explicit =
+            baseline.copy(
+                title = title,
+                shortDescription = summary,
+                descriptors = ProgramDescriptors(shortEvents = listOf(AribShortEventText("jpn", title, summary))),
+            )
+        check(writer.upsertProgramsForWindows(listOf(explicit), emptyList()).updated == 1)
+        val row = store.programs.values.single()
+        check(row.getAsString(titleColumn) == title.ifEmpty { null })
+        check(row.getAsString(summaryColumn) == summary.ifEmpty { null })
+    }
+
+    private fun verifyStoredPresentRatingWinsOverlappingSchedule() {
+        for (table in listOf(0x4e, 0x4f)) {
+            for (pfFirst in listOf(false, true)) {
+                verifyStoredPresentRating(table, pfFirst)
+            }
+        }
+    }
+
+    private fun verifyStoredPresentRating(
+        table: Int,
+        pfFirst: Boolean,
+    ) {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val rating = "com.android.tv/ISDB/ISDB_15"
+        val pf =
+            first.copy(
+                durationMillis = 3_600_000L,
+                source = first.source.copy(tableId = table),
+                contentRatings = listOf(rating),
+            )
+        val schedule = second.copy(source = second.source.copy(tableId = 0x60))
+        val arrivals = if (pfFirst) listOf(pf, schedule) else listOf(schedule, pf)
+        arrivals.forEach {
+            val published = writer.upsertProgramsForWindows(listOf(it), emptyList())
+            val expectedInsertions = if (pfFirst && it == schedule) 0 else 1
+            check(published.failures.isEmpty() && published.deleted == 0)
+            check(published.inserted == expectedInsertions)
+        }
+        check(store.programs.size == if (pfFirst) 1 else 2)
+        assertStoredPresentRating(store, pf, rating)
+    }
+
+    private fun verifyStoredExtendedScheduleCannotMaskRating() {
+        for (table in listOf(0x50, 0x60)) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            val (first, second) = seedPresentFollowing(writer)
+            store.programs.clear()
+            val rating = "com.android.tv/ISDB/ISDB_15"
+            val basic =
+                first.copy(
+                    durationMillis = 3_600_000L,
+                    source = first.source.copy(tableId = table),
+                    contentRatings = listOf(rating),
+                )
+            val extended =
+                second.copy(
+                    source = second.source.copy(tableId = table + 8),
+                    descriptors = ProgramDescriptors(extendedTexts = listOf(AribExtendedEventText("jpn", "番組詳細"))),
+                )
+            for (program in listOf(basic, extended)) {
+                val published = writer.upsertProgramsForWindows(listOf(program), emptyList())
+                check(published.failures.isEmpty() && published.inserted == 1)
+            }
+            check(store.programs.size == 2)
+            assertStoredPresentRating(store, basic, rating)
+        }
+    }
+
+    private fun assertStoredPresentRating(
+        store: FakeStore,
+        pf: ProgramRecord,
+        rating: String,
+    ) {
+        val resolver =
+            CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                MatrixCursor(projection).apply {
+                    store.programs.entries
+                        .sortedByDescending { it.value.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) }
+                        .forEach { (id, values) ->
+                            addRow(projection.map { if (it == TvContract.Programs._ID) id else values.get(it) })
+                        }
+                }
+            }
+        val result =
+            resolver.resolveDetailed(
+                TvContract.buildChannelUri(1L),
+                pf.serviceKey,
+                emptyList(),
+                AribRatingMapper.profileForDeliverySystem("ISDB_T"),
+                pf.startTimeMillis + 2_700_000L,
+            ) as CurrentProgramRatingResolver.ResolveResult.Ratings
+        check(result.ratingSet.eventId == pf.eventId)
+        check(
+            result.ratingSet.ratings
+                .single()
+                .flattenToString() == rating,
+        )
+    }
+
+    @Suppress("MaxLineLength")
+    @Test
+    fun movedPfFreesItsPreviousWindowForScheduleInSamePublication() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val secondId =
+            store.programs.entries
+                .single { it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 11 }
+                .key
+        val replacement =
+            second.copy(
+                eventId = 12,
+                stableIdentity =
+                    "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":12}",
+                title = "旧枠の別番組",
+                source = second.source.copy(tableId = 0x50),
+            )
+        val scheduleOnly = writer.upsertProgramsForWindows(listOf(replacement), emptyList())
+        check(scheduleOnly.inserted == 0 && scheduleOnly.updated == 0)
+
+        val moved = second.copy(startTimeMillis = second.startTimeMillis + second.durationMillis)
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                first.startTimeMillis,
+                moved.startTimeMillis + moved.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first), ProviderDataBridge.buildProgramKey(moved)),
+                true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(first, replacement, moved), listOf(window))
+        check(
+            result.failures.isEmpty() && result.inserted == 1 && result.updated == 1 && result.skippedUnchanged == 1,
+        ) { result.toString() }
+        check(key in result.succeededServiceKeys) { result.toString() }
+        check(
+            store.programs.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet() == setOf(10, 11, 12),
+        )
+        val updated = store.programs.getValue(secondId)
+        check(updated.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        val inserted = store.programs.values.single { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 12 }
+        check(inserted.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == second.startTimeMillis)
+    }
+
+    @Suppress("MaxLineLength")
+    @Test
+    fun movedOtherPfFreesOldSlotOnlyWhenHigherPriorityPfDoesNotBlockIt() {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         writer.upsertChannels(
             listOf(
-                ChannelRecord(
-                    key,
-                    0x01,
-                    "101",
-                    "NHK",
-                    FrequencyHz(473_142_857L),
-                    casFactsCanonicalJson = testCasFacts(false),
-                ),
+                ChannelRecord(key, 0x01, "101", "NHK", FrequencyHz(473_142_857L), casFactsCanonicalJson = testCasFacts(false)),
             ),
         )
-        val program =
+
+        fun identity(eventId: Int) =
+            "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":$eventId}"
+
+        val first =
             ProgramRecord(
                 key,
-                10,
-                "existing-event",
+                11,
+                identity(11),
                 1_700_000_000_000L,
                 1_800_000L,
-                "original",
-                "original",
+                "other",
+                "other",
                 casFactsCanonicalJson = testCasFacts(false),
             )
-        check(writer.upsertPrograms(listOf(program)).inserted == 1)
-        val before = ContentValues(store.programs.values.single())
-        val result = writer.upsertPrograms(listOf(program.copy(title = "first"), program.copy(title = "second")))
-        check(result.failures.any { it.operation == "program-batch" })
-        check(result.inserted == 0 && result.updated == 0)
+        val other = first.copy(source = first.source.copy(tableId = 0x4f))
+        check(writer.upsertPrograms(listOf(other)).inserted == 1)
+        val otherId = store.programs.keys.single()
+        val moved = other.copy(startTimeMillis = other.startTimeMillis + other.durationMillis)
+        val schedule = other.copy(eventId = 12, stableIdentity = identity(12), source = other.source.copy(tableId = 0x60))
+        val published = writer.upsertProgramsForWindows(listOf(schedule, moved), emptyList())
+        check(published.failures.isEmpty() && published.inserted == 1 && published.updated == 1) { published.toString() }
+        check(key in published.succeededServiceKeys)
+        check(store.programs.getValue(otherId).getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        check(store.programs.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 12 })
+
+        val blocker =
+            first.copy(
+                eventId = 13,
+                stableIdentity = identity(13),
+                startTimeMillis = moved.startTimeMillis + moved.durationMillis,
+            )
+        check(writer.upsertPrograms(listOf(blocker)).inserted == 1)
+        val blockedMove = moved.copy(startTimeMillis = blocker.startTimeMillis)
+        val nextSchedule = schedule.copy(eventId = 14, stableIdentity = identity(14), startTimeMillis = moved.startTimeMillis)
+        val blocked = writer.upsertProgramsForWindows(listOf(nextSchedule, blockedMove), emptyList())
+        check(blocked.failures.isEmpty() && blocked.inserted == 0 && blocked.updated == 0) { blocked.toString() }
+        check(key !in blocked.succeededServiceKeys)
+        check(store.programs.getValue(otherId).getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == moved.startTimeMillis)
+        check(store.programs.values.none { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 14 })
+    }
+
+    @Suppress("MaxLineLength")
+    @Test
+    fun shortenedOtherPfFreesTailOnlyWhenItsUpdateIsAccepted() {
+        fun verify(withActualBlocker: Boolean) {
+            val store = FakeStore()
+            val writer = TvProviderWriter("input.test", store, testOnly = true)
+            writer.upsertChannels(
+                listOf(ChannelRecord(key, 0x01, "101", "NHK", FrequencyHz(473_142_857L), casFactsCanonicalJson = testCasFacts(false))),
+            )
+
+            fun identity(eventId: Int) =
+                "{\"kind\":\"arib-event-v1\",\"originalNetworkId\":4,\"transportStreamId\":16625,\"serviceId\":101,\"eventId\":$eventId}"
+
+            val first =
+                ProgramRecord(
+                    key,
+                    11,
+                    identity(11),
+                    1_700_000_000_000L,
+                    3_600_000L,
+                    "other",
+                    "other",
+                    casFactsCanonicalJson = testCasFacts(false),
+                )
+            val other = first.copy(source = first.source.copy(tableId = 0x4f))
+            check(writer.upsertPrograms(listOf(other)).inserted == 1)
+            if (withActualBlocker) {
+                val actual =
+                    first.copy(
+                        eventId = 13,
+                        stableIdentity = identity(13),
+                        startTimeMillis = first.startTimeMillis + 300_000L,
+                        durationMillis = 300_000L,
+                    )
+                check(writer.upsertPrograms(listOf(actual)).inserted == 1)
+            }
+            val shortened = other.copy(durationMillis = 1_800_000L)
+            val schedule =
+                other.copy(
+                    eventId = 12,
+                    stableIdentity = identity(12),
+                    startTimeMillis = first.startTimeMillis + 1_800_000L,
+                    durationMillis = 1_800_000L,
+                    source = other.source.copy(tableId = 0x60),
+                )
+            val result = writer.upsertProgramsForWindows(listOf(shortened, schedule), emptyList())
+            check(result.failures.isEmpty()) { result.toString() }
+            check(result.updated == if (withActualBlocker) 0 else 1) { result.toString() }
+            check(result.inserted == if (withActualBlocker) 0 else 1) { result.toString() }
+            val atFortyFiveMinutes = first.startTimeMillis + 2_700_000L
+            val covering =
+                store.programs.values.filter { values ->
+                    values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) <= atFortyFiveMinutes &&
+                        atFortyFiveMinutes < values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+                }
+            check(covering.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) } == listOf(if (withActualBlocker) 11 else 12))
+        }
+
+        verify(withActualBlocker = false)
+        verify(withActualBlocker = true)
+    }
+
+    @Test
+    fun invalidProgramRejectsEntireServiceBatch() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val before = store.programs.mapValues { ContentValues(it.value) }
+        val changed = first.copy(title = "改題")
+        val duplicate = writer.upsertPrograms(listOf(changed, first))
+        check(duplicate.failures.any { it.operation == "program-batch" })
+        check(duplicate.inserted == 0 && duplicate.updated == 0)
         check(store.programUpdateCount == 0)
-        check(store.programs.values.single() == before)
+        check(store.programs == before)
+
+        val invalid = second.copy(casFactsCanonicalJson = "{broken")
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                first.serviceKey,
+                first.startTimeMillis,
+                second.startTimeMillis + second.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first)),
+                deletionAuthoritative = true,
+            )
+        val failed = writer.upsertProgramsForWindows(listOf(changed, invalid), listOf(window))
+        check(failed.failures.any { it.operation == "program-provider-data" })
+        check(failed.inserted == 0 && failed.updated == 0 && failed.deleted == 0)
+        check(store.programs == before)
     }
 
     private val key = ServiceKey(4, 16625, 101)
@@ -969,6 +2295,7 @@ class TvProviderWriterProgramsTest {
         private var nextProgramId = 100L
         val channels = LinkedHashMap<Long, ContentValues>()
         val programs = LinkedHashMap<Long, ContentValues>()
+        var afterProgramIndex: (() -> Unit)? = null
         var programWindowQueryCount = 0
         var programUpdateCount = 0
 
@@ -1001,7 +2328,10 @@ class TvProviderWriterProgramsTest {
                     }.toMap(),
             )
 
-        override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
+        override fun indexExistingChannelIds(
+            keys: Set<ServiceKey>,
+            satelliteServices: MutableSet<ServiceKey>?,
+        ): Result<Map<ServiceKey, Long>> =
             Result.success(
                 buildMap {
                     channels.forEach { (id, values) ->
@@ -1043,12 +2373,13 @@ class TvProviderWriterProgramsTest {
                 val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
                 if (end <= windowStartMs || start >= windowEndMs) return@forEach
                 val key =
-                    TvProviderWriter.parseProgramKey(
+                    ProviderDataBridge.extractProgramKeyResult(
                         values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
                     ) ?: return@forEach
-                out.getOrPut(key) { mutableListOf() } +=
-                    TvProviderWriter.ExistingProgramIndexEntry(id, start, end)
+                out.getOrPut(key.key) { mutableListOf() } +=
+                    TvProviderWriter.ExistingProgramIndexEntry(id, start, end, values, key.tableId)
             }
+            afterProgramIndex?.invoke()
             return Result.success(out)
         }
 

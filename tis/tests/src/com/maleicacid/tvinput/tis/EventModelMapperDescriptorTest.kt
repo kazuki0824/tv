@@ -147,5 +147,16 @@ class EventModelMapperDescriptorTest {
         check(record.descriptors.series?.episodeNumber == 3)
         check(record.descriptors.series?.lastEpisodeNumber == 12)
         check(record.descriptors.series?.name == "シリーズ")
+
+        val extendedOnly =
+            AribEventDescriptors(
+                extendedTexts = event.descriptors.extendedTexts.reversed(),
+                extendedItems = event.descriptors.extendedItems,
+            )
+        val withoutShort = event.copy(title = "", description = "", descriptors = extendedOnly)
+        val extendedRecord = EventModelMapper().toProgramRecords(listOf(withoutShort), profile = SiDiscoveryProfile.ISDB_T).single()
+        check(extendedRecord.description == "English details\n【Cast】B")
+        check(extendedRecord.descriptors.extendedTexts == extendedOnly.extendedTexts)
+        check(extendedRecord.descriptors.extendedItems == extendedOnly.extendedItems)
     }
 }

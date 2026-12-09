@@ -36,8 +36,10 @@ class ProgramProviderObserverTest {
         val reads = AtomicInteger()
         val store =
             object : TvProviderWriter.ChannelStore {
-                override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> =
-                    Result.success(mapOf(service to 1L).filterKeys { it in keys })
+                override fun indexExistingChannelIds(
+                    keys: Set<ServiceKey>,
+                    satelliteServices: MutableSet<ServiceKey>?,
+                ): Result<Map<ServiceKey, Long>> = Result.success(mapOf(service to 1L).filterKeys { it in keys })
 
                 override fun indexExistingProgramsForService(channelId: Long): Result<Map<String, Long>> {
                     check(channelId == 1L)
@@ -87,6 +89,7 @@ class ProgramProviderObserverTest {
                 "publishLivePrograms",
                 ReflectionHelpers.ClassParameter.from(List::class.java, emptyList<Any>()),
                 ReflectionHelpers.ClassParameter.from(ProgramPublishSnapshot::class.java, snapshot),
+                ReflectionHelpers.ClassParameter.from(ServiceKey::class.java, null),
             )
         }
 

@@ -9,8 +9,19 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct TableKey(u8, u16, u16, u16, bool);
 
+fn sdt_eit_mask(table_id: u8, pid: u16) -> u8 {
+    match (table_id, pid) {
+        (0x4e, crate::eit::H_EIT_PID) => 1 | 0x10,
+        (0x4e, crate::eit::M_EIT_PID) => 1 | 0x08,
+        (0x4e, crate::eit::L_EIT_PID) => 1 | 0x04,
+        (0x4e..=0x4f, _) => 1,
+        _ => 2,
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Instance {
+    acquisition_sequence: i64,
     tracker: SectionTracker,
     sections: BTreeMap<u8, Vec<EitEvent>>,
     safe: BTreeSet<u8>,
@@ -26,6 +37,7 @@ pub struct EitInstanceState {
     pub transport_stream_id: u16,
     pub service_id: u16,
     pub version: u8,
+    pub acquisition_sequence: i64,
     pub current_next_indicator: bool,
     pub last_section_number: u8,
     pub received_sections: Vec<u8>,
@@ -39,11 +51,53 @@ pub struct EitInstanceState {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EitInstances {
     instances: BTreeMap<(TableKey, u16), Instance>,
+    // 非送出の確定は、次の完成SDTで送出再開を確認するまで有効。
+    unannounced: BTreeMap<(u16, u16, u16), u8>,
     // 現在p/f actualの最も早い失効候補。表の所有・失効判定は既存trackerだけを正とする。
     next_expiry: Option<Instant>,
 }
 
 impl EitInstances {
+    pub fn apply_sdt_eit_flags(
+        &mut self,
+        tsid: u16,
+        onid: u16,
+        by_service: impl Iterator<Item = (u16, u8)>,
+    ) {
+        let mut disabled_more = false;
+        for (sid, flags) in by_service {
+            let key = (onid, tsid, sid);
+            let disabled = !flags & 0x1f;
+            if disabled == 0 {
+                self.unannounced.remove(&key);
+            } else {
+                let previous = self.unannounced.insert(key, disabled).unwrap_or(0);
+                disabled_more |= disabled & !previous != 0;
+            }
+        }
+        if disabled_more {
+            self.instances.retain(|(key, pid), _| {
+                self.unannounced
+                    .get(&(key.1, key.2, key.3))
+                    .map_or(true, |flags| flags & sdt_eit_mask(key.0, *pid) == 0)
+            });
+        }
+    }
+
+    pub fn is_section_announced(&self, pid: u16, section: &[u8]) -> bool {
+        let Some(header) = section.get(..12) else {
+            return true;
+        };
+        let key = (
+            u16::from_be_bytes([header[10], header[11]]),
+            u16::from_be_bytes([header[8], header[9]]),
+            u16::from_be_bytes([header[3], header[4]]),
+        );
+        self.unannounced
+            .get(&key)
+            .map_or(true, |flags| flags & sdt_eit_mask(header[0], pid) == 0)
+    }
+
     /// 受信が途切れた現在p/f actualだけを退役する。周期不明のschedule/other/nextに適用しない。
     pub fn expire_at(&mut self, now: Instant) -> bool {
         if self.next_expiry.map_or(true, |deadline| now < deadline) {
@@ -139,10 +193,10 @@ impl EitInstances {
 
     #[cfg(test)]
     fn ingest(&mut self, section: &[u8]) {
-        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now());
+        self.ingest_at(crate::eit::H_EIT_PID, section, Instant::now(), 0);
     }
 
-    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant) {
+    pub fn ingest_at(&mut self, pid: u16, section: &[u8], now: Instant, sequence: i64) {
         let Some(header) = parse_section_header(section) else {
             return;
         };
@@ -169,7 +223,13 @@ impl EitInstances {
             current,
         );
         // 保持量予測・派生factの失効・section証拠置換は同じ入力時刻で判定する。
-        let instance = self.instances.entry((key, pid)).or_default();
+        let instance = self
+            .instances
+            .entry((key, pid))
+            .or_insert_with(|| Instance {
+                acquisition_sequence: sequence,
+                ..Instance::default()
+            });
         if !instance.tracker.accepts_version_at(version, now) {
             return;
         }
@@ -247,6 +307,7 @@ impl EitInstances {
                     transport_stream_id: key.2,
                     service_id: key.3,
                     version: value.tracker.version.unwrap_or(0),
+                    acquisition_sequence: value.acquisition_sequence,
                     current_next_indicator: key.4,
                     last_section_number: value.tracker.last_section_number.unwrap_or(0),
                     complete: !value.tracker.inconsistent && missing.is_empty(),

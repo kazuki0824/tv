@@ -5,7 +5,6 @@ import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
 data class NativeSiSnapshot(
-    val collectionGeneration: Long,
     val ingestSequence: Long,
     val discoveryStage: Int,
     val broadcastClock: AribBroadcastClockFact?,

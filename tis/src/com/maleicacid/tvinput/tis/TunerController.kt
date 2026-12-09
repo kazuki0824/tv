@@ -582,7 +582,7 @@ class TunerController(
             }
         return tuneResolvedChannel(
             resolved,
-            eitPfActualOnly = true,
+            eitPfActualOnly = false,
             afterOldSectionFiltersClosed = afterOldSectionFiltersClosed,
         )
     }
@@ -2521,8 +2521,7 @@ class TunerController(
             pid: TsPid,
             eitPfActualOnly: Boolean = false,
         ): List<SectionSettingsWithSectionBits> {
-            // 現在TSのp/f actualだけがライブ/初期登録に必要。other/scheduleはEPG同期と保守で収集する。
-            // 地上波のM/L-EITではp/f actualだけを収集する。
+            // 初期登録と地上波のM/L-EITではp/f actualだけを収集する。
             val tableIds: List<Int?> =
                 when {
                     pid == WellKnownSectionPid.TDT -> listOf(0x70, 0x73)

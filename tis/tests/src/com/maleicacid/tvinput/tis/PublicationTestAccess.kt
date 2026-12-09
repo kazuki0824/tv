@@ -41,8 +41,12 @@ internal fun TvProviderWriter.programValuesForTest(
         channelId,
         program,
         clearAbsentOptionalColumns = true,
-        providerData = (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes,
-    )
+    ).apply {
+        put(
+            android.media.tv.TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+            (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes,
+        )
+    }
 
 internal fun programColumnsForTest(programs: List<ProgramRecord>): List<Map<String, Any?>> {
     val writer =
@@ -51,7 +55,10 @@ internal fun programColumnsForTest(programs: List<ProgramRecord>): List<Map<Stri
             object : TvProviderWriter.ChannelStore {
                 // 既存store契約の型を維持し、試験だけの別型を作らない。
                 @Suppress("MaxLineLength")
-                override fun indexExistingChannelIds(keys: Set<ServiceKey>): Result<Map<ServiceKey, Long>> = Result.success(emptyMap())
+                override fun indexExistingChannelIds(
+                    keys: Set<ServiceKey>,
+                    satelliteServices: MutableSet<ServiceKey>?,
+                ): Result<Map<ServiceKey, Long>> = Result.success(emptyMap())
 
                 override fun insertChannel(values: ContentValues): Result<Long?> = Result.success(null)
 

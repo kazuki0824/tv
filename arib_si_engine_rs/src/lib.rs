@@ -72,7 +72,6 @@ fn si_module_is_healthy() -> bool {
 }
 
 struct ParserState {
-    collection_generation: i64,
     identity_exhausted: bool,
     collector: ServiceDiscoveryCollector,
     eit_instances: EitInstances,
@@ -112,7 +111,6 @@ impl InvalidSectionReason {
 impl Default for ParserState {
     fn default() -> Self {
         Self {
-            collection_generation: 0,
             identity_exhausted: false,
             eit_instances: EitInstances::default(),
             collector: ServiceDiscoveryCollector::default(),
@@ -135,13 +133,7 @@ impl ParserState {
     }
 
     fn maintain_at(&mut self, now: Instant) {
-        if self.eit_instances.expire_at(now) {
-            if let Some(next) = self.collection_generation.checked_add(1) {
-                self.collection_generation = next;
-            } else {
-                self.mark_identity_exhausted();
-            }
-        }
+        self.eit_instances.expire_at(now);
     }
 
     fn is_section_for_discovery(&self, pid: u16, table_id: u8) -> bool {
@@ -177,16 +169,19 @@ impl ParserState {
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
                 return self.last_status;
             }
-            if !self.eit_instances.admits_section_at(
-                pid,
-                section,
-                now,
-                (MAX_RETAINED_SECTION_BYTES, MAX_RETAINED_SECTIONS),
-            ) {
-                self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
-                return self.last_status;
+            if self.eit_instances.is_section_announced(pid, section) {
+                if !self.eit_instances.admits_section_at(
+                    pid,
+                    section,
+                    now,
+                    (MAX_RETAINED_SECTION_BYTES, MAX_RETAINED_SECTIONS),
+                ) {
+                    self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
+                    return self.last_status;
+                }
+                self.eit_instances
+                    .ingest_at(pid, section, now, self.sections_seen);
             }
-            self.eit_instances.ingest_at(pid, section, now);
         }
         let Some(next_sections_seen) = self.sections_seen.checked_add(1) else {
             self.mark_identity_exhausted();
@@ -239,7 +234,12 @@ impl ParserState {
                 self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                 return self.last_status;
             }
-            self.collector.push_section_at(pid, section, now);
+            let changed = self.collector.push_section_at(pid, section, now);
+            if changed && table_id == 0x42 {
+                if let Some((tsid, onid, flags)) = self.collector.confirmed_sdt_eit_flags(section) {
+                    self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags);
+                }
+            }
             self.last_status = if malformed_descriptor_loop {
                 STATUS_MALFORMED_DESCRIPTOR
             } else {
@@ -365,7 +365,6 @@ fn build_si_collection_snapshot(state: &mut ParserState) -> SiCollectionSnapshot
 
 fn build_bulk_snapshot(state: &mut ParserState) -> BulkSnapshotDto {
     let facts = build_collection_projection_facts(state);
-    let collection_generation = state.collection_generation;
     let ingest_sequence = state.sections_seen;
     let collection_state = state.collector.state();
     let snapshot = &collection_state.snapshot;
@@ -386,7 +385,6 @@ fn build_bulk_snapshot(state: &mut ParserState) -> BulkSnapshotDto {
         .collect();
 
     BulkSnapshotDto {
-        collection_generation,
         ingest_sequence,
         discovery_stage: facts.discovery_stage,
         broadcast_clock: state.latest_broadcast_clock.map(|clock| BroadcastClockDto {
@@ -964,8 +962,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 fn provider_result_json(result: provider_data_api::ProviderDataResult) -> String {
+    let description = result
+        .description_merge
+        .as_ref()
+        .map(|facts| format!(",\"descriptionMerge\":{facts}"))
+        .unwrap_or_default();
     format!(
-        "{{\"success\":{},\"bytes\":{},\"schemaVersion\":{},\"truncated\":{},\"diagnosticsDroppedCount\":{},\"errorCode\":{},\"errorMessage\":{}}}",
+        "{{\"success\":{},\"bytes\":{},\"schemaVersion\":{},\"truncated\":{},\"diagnosticsDroppedCount\":{},\"errorCode\":{},\"errorMessage\":{}{description}}}",
         if result.success { "true" } else { "false" },
         json_string(&result.json),
         result.schema_version,
@@ -979,6 +982,7 @@ fn provider_result_json(result: provider_data_api::ProviderDataResult) -> String
 fn provider_jni_failure(error: jni::errors::Error) -> provider_data_api::ProviderDataResult {
     provider_data_api::ProviderDataResult {
         success: false,
+        description_merge: None,
         json: String::new(),
         schema_version: 1,
         truncated: false,
@@ -988,13 +992,22 @@ fn provider_jni_failure(error: jni::errors::Error) -> provider_data_api::Provide
     }
 }
 
+fn provider_input_failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> jstring {
+    // VMの保留例外がある場合は結果文字列を作らず、その例外を呼出元へ返す。
+    if !matches!(env.exception_check(), Ok(false)) {
+        return ptr::null_mut();
+    }
+    java_string(env, Ok(provider_result_json(provider_jni_failure(error))))
+}
+
 fn program_key_result_json(result: provider_data_api::ProgramKeyResult) -> String {
     format!(
-        "{{\"originalNetworkId\":{},\"transportStreamId\":{},\"serviceId\":{},\"eventId\":{},\"key\":{}}}",
+        "{{\"originalNetworkId\":{},\"transportStreamId\":{},\"serviceId\":{},\"eventId\":{},\"tableId\":{},\"key\":{}}}",
         result.original_network_id,
         result.transport_stream_id,
         result.service_id,
         result.event_id,
+        result.table_id,
         json_string(&result.key),
     )
 }
@@ -1007,7 +1020,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 ) -> jstring {
     let result = match env.get_string(&request_json) {
         Ok(request) => provider_data_api::build_channel_provider_data(&String::from(request)),
-        Err(error) => provider_jni_failure(error),
+        Err(error) => return provider_input_failure(&mut env, error),
     };
     java_string(&mut env, Ok(provider_result_json(result)))
 }
@@ -1034,11 +1047,21 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     request_json: JString<'_>,
+    existing: JByteArray<'_>,
 ) -> jstring {
-    let result = match env.get_string(&request_json) {
-        Ok(request) => provider_data_api::build_program_provider_data(&String::from(request)),
-        Err(error) => provider_jni_failure(error),
+    let request = match env.get_string(&request_json).map(String::from) {
+        Ok(request) => request,
+        Err(error) => return provider_input_failure(&mut env, error),
     };
+    let existing = if existing.is_null() {
+        None
+    } else {
+        match env.convert_byte_array(existing) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return provider_input_failure(&mut env, error),
+        }
+    };
+    let result = provider_data_api::build_program_provider_data(&request, existing.as_deref());
     java_string(&mut env, Ok(provider_result_json(result)))
 }
 
@@ -1573,7 +1596,7 @@ mod tests {
             (
                 0x11,
                 vec![
-                    0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xfc, 0xf0, 7, 0x48,
+                    0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xff, 0xf0, 7, 0x48,
                     5, 1, 0, 2, b'T', b'1',
                 ],
             ),
@@ -1627,7 +1650,6 @@ mod tests {
             assert_eq!(after.service_semantic_facts, before.service_semantic_facts);
             assert_eq!(after.broadcast_clock, before.broadcast_clock);
             assert_eq!(after.cat_ca_metadata, before.cat_ca_metadata);
-            assert_eq!(after.collection_generation, before.collection_generation);
             let bounded = build_si_collection_snapshot(&mut state);
             assert_eq!(
                 bounded.service_semantic_facts,
@@ -1959,33 +1981,40 @@ mod tests {
     }
 
     #[test]
-    fn eit_expiry_advances_publication_epoch_without_clearing_live_facts() {
+    fn eit_expiry_reacquires_only_the_retired_table() {
         let mut state = populated_live_parser();
-        let before = build_bulk_snapshot(&mut state);
         assert_eq!(
             state.ingest_section(0x12, &eit_section(1, 31, 0, 0)),
             STATUS_OK
         );
-        state.maintain_at(Instant::now() + std::time::Duration::from_secs(61));
         assert_eq!(
-            state.ingest_section(0x12, &eit_section(1, 16, 0, 0)),
+            state.ingest_section(0x12, &eit_section(2, 31, 0, 0)),
+            STATUS_OK
+        );
+        let before = build_bulk_snapshot(&mut state);
+        let now = Instant::now();
+        state.eit_instances.ingest_at(
+            0x12,
+            &eit_section(2, 31, 0, 0),
+            now + std::time::Duration::from_secs(30),
+            state.sections_seen,
+        );
+        state.maintain_at(now + std::time::Duration::from_secs(61));
+        assert_eq!(
+            state.ingest_section(0x12, &eit_section(1, 31, 0, 0)),
             STATUS_OK
         );
         let after = build_bulk_snapshot(&mut state);
-        assert_eq!(
-            after.collection_generation,
-            before.collection_generation + 1
+        assert_ne!(
+            after.eit_instances[0].acquisition_sequence,
+            before.eit_instances[0].acquisition_sequence
         );
-        assert_eq!(after.eit_instances[0].version, 16);
+        assert_eq!(
+            after.eit_instances[1].acquisition_sequence,
+            before.eit_instances[1].acquisition_sequence
+        );
         assert_eq!(after.service_semantic_facts, before.service_semantic_facts);
         assert_eq!(after.broadcast_clock, before.broadcast_clock);
-        state.collection_generation = i64::MAX;
-        state.maintain_at(Instant::now() + std::time::Duration::from_secs(61));
-        assert!(state.identity_exhausted);
-        assert_eq!(
-            state.ingest_section(0x12, &eit_section(1, 0, 0, 0)),
-            STATUS_INTERNAL_ERROR
-        );
     }
 
     #[test]

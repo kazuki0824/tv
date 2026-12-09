@@ -349,6 +349,7 @@ pub fn eit_instance(value: &EitInstanceState) -> EitInstanceDto {
         service_id: i32::from(value.service_id),
         table_id: i32::from(value.table_id),
         version: i32::from(value.version),
+        acquisition_sequence: value.acquisition_sequence,
         current_next_indicator: value.current_next_indicator,
         last_section_number: i32::from(value.last_section_number),
         received_sections: value
@@ -793,6 +794,14 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
             short_events: short_events(&value.descriptors),
             extended_texts: extended_texts(&value.descriptors),
             extended_items: extended_items(&value.descriptors),
+            incomplete_extended_languages: value
+                .descriptors
+                .incomplete_extended_languages
+                .iter()
+                .cloned()
+                .collect(),
+            extended_languages_complete: !value.descriptors.unknown_extended_language
+                && value.descriptors.truncated_loop.is_none(),
             component_text: Some(
                 value
                     .descriptors

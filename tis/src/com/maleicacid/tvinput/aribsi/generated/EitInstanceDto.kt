@@ -8,6 +8,7 @@ data class EitInstanceDto(
     val serviceId: Int,
     val tableId: Int,
     val version: Int,
+    val acquisitionSequence: Long,
     val currentNextIndicator: Boolean,
     val lastSectionNumber: Int,
     val receivedSections: List<Int>,

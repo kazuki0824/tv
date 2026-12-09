@@ -241,6 +241,7 @@ pub struct EitInstanceDto {
     pub service_id: i32,
     pub table_id: i32,
     pub version: i32,
+    pub acquisition_sequence: i64,
     pub current_next_indicator: bool,
     pub last_section_number: i32,
     pub received_sections: Vec<i32>,
@@ -479,6 +480,8 @@ pub struct EventDescriptorsDto {
     pub short_events: Vec<ShortEventDto>,
     pub extended_texts: Vec<ExtendedTextDto>,
     pub extended_items: Vec<ExtendedItemDto>,
+    pub incomplete_extended_languages: Vec<String>,
+    pub extended_languages_complete: bool,
     pub component_text: Option<String>,
     pub audio_component_text: Option<String>,
     pub content_genres: Vec<ContentGenreDto>,
@@ -535,7 +538,6 @@ pub struct EventDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BulkSnapshotDto {
-    pub collection_generation: i64,
     pub ingest_sequence: i64,
     pub discovery_stage: i32,
     pub broadcast_clock: Option<BroadcastClockDto>,

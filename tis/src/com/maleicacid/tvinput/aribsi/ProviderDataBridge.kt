@@ -18,6 +18,7 @@ object ProviderDataBridge {
         val schemaVersion: Int,
         val truncated: Boolean,
         val diagnosticsDroppedCount: Int,
+        val descriptionMerge: ProgramDescription.Merge? = null,
     ) : ProviderDataResult {
         val json: String get() = bytes.toString(Charsets.UTF_8)
 
@@ -27,7 +28,7 @@ object ProviderDataBridge {
             return bytes.contentEquals(other.bytes) &&
                 schemaVersion == other.schemaVersion &&
                 truncated == other.truncated &&
-                diagnosticsDroppedCount == other.diagnosticsDroppedCount
+                diagnosticsDroppedCount == other.diagnosticsDroppedCount && descriptionMerge == other.descriptionMerge
         }
 
         override fun hashCode(): Int {
@@ -35,7 +36,7 @@ object ProviderDataBridge {
             result = 31 * result + schemaVersion
             result = 31 * result + truncated.hashCode()
             result = 31 * result + diagnosticsDroppedCount
-            return result
+            return 31 * result + descriptionMerge.hashCode()
         }
     }
 
@@ -49,6 +50,7 @@ object ProviderDataBridge {
         val serviceKey: ServiceKey,
         val eventId: Int,
         val key: String,
+        val tableId: Int = -1,
     )
 
     data class ChannelTune(
@@ -149,20 +151,32 @@ object ProviderDataBridge {
             eventId,
         )
 
-    fun buildProgramProviderData(program: ProgramRecord): ProviderDataResult {
+    fun buildProgramProviderData(
+        program: ProgramRecord,
+        existing: ByteArray? = null,
+        updateOnlyExtended: Boolean = false,
+        retainMissingShortEvents: Boolean = false,
+    ): ProviderDataResult {
         val request =
-            runCatching { programRequest(program) }.getOrElse { error ->
+            runCatching {
+                runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
+                    .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
+                programRequest(program, updateOnlyExtended, retainMissingShortEvents)
+            }.getOrElse { error ->
                 return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
             }
-        return parseResult(native.buildProgramProviderData(request))
+        return parseResult(native.buildProgramProviderData(request, existing))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun programRequest(program: ProgramRecord): String {
+    private fun programRequest(
+        program: ProgramRecord,
+        updateOnlyExtended: Boolean,
+        retainMissingShortEvents: Boolean,
+    ): String {
         val descriptors = program.descriptors
-        runCatching { Math.addExact(program.startTimeMillis, program.durationMillis) }
-            .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
+        val hasCandidates = program.observedScheduleDetails.isNotEmpty()
         val request =
             JSONObject()
                 .put("schema", "maleicacid.tv.programRequest")
@@ -186,7 +200,7 @@ object ProviderDataBridge {
                         .put("requiresCas", program.requiresCas)
                         .put("source", "SI_SEMANTICS"),
                 ).put("casFactsCanonicalJson", program.casFactsCanonicalJson ?: JSONObject.NULL)
-                .put("extendedItems", toExtendedItemsArray(descriptors.extendedItems))
+                .put("extendedItems", if (hasCandidates) JSONArray() else toExtendedItemsArray(descriptors.extendedItems))
                 .put("genres", genresJson(program))
                 .put("eventGroups", toEventGroupsArray(descriptors.eventGroups))
                 .put("linkage", toLinkageArray(descriptors.linkage))
@@ -194,7 +208,8 @@ object ProviderDataBridge {
                 .put("series", toSeriesObject(descriptors))
                 .put("seriesCandidatesCanonicalJson", descriptors.seriesCandidatesCanonicalJson ?: JSONObject.NULL)
                 .put("shortEvents", toShortEventsArray(descriptors.shortEvents))
-                .put("extendedTexts", toExtendedTextsArray(descriptors.extendedTexts))
+                .put("extendedTexts", if (hasCandidates) JSONArray() else toExtendedTextsArray(descriptors.extendedTexts))
+                .put("observedScheduleDetails", observedScheduleDetails(program))
                 .put(
                     "diagnostics",
                     JSONObject()
@@ -213,8 +228,28 @@ object ProviderDataBridge {
                         .put("sectionNumber", program.source.sectionNumber)
                         .put("lastSectionNumber", program.source.lastSectionNumber),
                 ).put("malformedCaDescriptorCount", program.malformedCaDescriptorCount.coerceAtLeast(0))
+                .put("updateOnlyExtended", updateOnlyExtended)
+                .put("retainMissingShortEvents", retainMissingShortEvents)
         return request.toString()
     }
+
+    private fun observedScheduleDetails(program: ProgramRecord): JSONArray =
+        JSONArray(
+            program.observedScheduleDetails.map { (source, observation) ->
+                JSONObject()
+                    .put("pid", source.pid.value)
+                    .put("tableId", source.tableId)
+                    .put("sectionNumber", source.sectionNumber)
+                    .put("complete", observation.complete)
+                    .put(
+                        "descriptors",
+                        JSONObject()
+                            .put("extendedTexts", toExtendedTextsArray(observation.extendedTexts))
+                            .put("extendedItems", toExtendedItemsArray(observation.extendedItems)),
+                    ).put("incompleteLanguages", JSONArray(observation.incompleteLanguages))
+                    .put("tableComplete", observation.tableComplete)
+            },
+        )
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
@@ -229,7 +264,7 @@ object ProviderDataBridge {
         val invalidProgramKey =
             onid < 0 || tsid < 0 || sid < 0 || eventId < 0 || key.isBlank()
         if (invalidProgramKey) return null
-        return ProgramKeyResult(ServiceKey(onid, tsid, sid), eventId, key)
+        return ProgramKeyResult(ServiceKey(onid, tsid, sid), eventId, key, obj.optInt("tableId", -1))
     }
 
     fun extractProgramKey(providerData: ByteArray?): String? = extractProgramKeyResult(providerData)?.key
@@ -336,7 +371,13 @@ object ProviderDataBridge {
         val invalid = Failure("PROVIDER_DATA_RESULT_INVALID", "provider-data JNI result envelope is invalid")
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return invalid
         val fields = setOf("success", "bytes", "schemaVersion", "truncated", "diagnosticsDroppedCount", "errorCode", "errorMessage")
-        if (obj.keys().asSequence().toSet() != fields) return invalid
+        val merge =
+            if (obj.has("descriptionMerge")) {
+                runCatching { parseDescriptionMerge(obj.getJSONObject("descriptionMerge")) }.getOrNull() ?: return invalid
+            } else {
+                null
+            }
+        if (obj.keys().asSequence().toSet() - "descriptionMerge" != fields) return invalid
         val success = obj.opt("success") as? Boolean ?: return invalid
         val json = obj.opt("bytes") as? String ?: return invalid
         val version = obj.opt("schemaVersion") as? Int ?: return invalid
@@ -351,17 +392,55 @@ object ProviderDataBridge {
             if (invalidSuccessEnvelope) {
                 invalid
             } else {
-                Success(json.toByteArray(Charsets.UTF_8), version, truncated, dropped)
+                Success(json.toByteArray(Charsets.UTF_8), version, truncated, dropped, merge)
             }
         } else {
             val invalidFailureEnvelope =
-                json.isNotEmpty() || truncated || dropped != 0 || code.isBlank() || message.isBlank()
+                merge != null || json.isNotEmpty() || truncated || dropped != 0 || code.isBlank() || message.isBlank()
             if (invalidFailureEnvelope) {
                 invalid
             } else {
                 Failure(code, message, version)
             }
         }
+    }
+
+    private fun parseDescriptionMerge(obj: JSONObject): ProgramDescription.Merge {
+        val texts = obj.getJSONArray("extendedTexts")
+        val items = obj.getJSONArray("extendedItems")
+        val current =
+            ProgramDescription(
+                shortLanguage = obj.opt("shortLanguage") as? String,
+                extendedTexts =
+                    List(texts.length()) { index ->
+                        val text = texts.getJSONObject(index)
+                        text.getString("languageCode") to text.getString("text")
+                    },
+                extendedItems =
+                    List(items.length()) { index ->
+                        val item = items.getJSONObject(index)
+                        AribExtendedItem(
+                            item.getString("languageCode"),
+                            item.getString("description"),
+                            item.getString("text"),
+                        )
+                    },
+                supplements = parseDescriptionSupplements(obj.getJSONObject("supplements")),
+            )
+        return ProgramDescription.Merge(current, obj.getBoolean("retainExistingDescription"))
+    }
+
+    private fun parseDescriptionSupplements(obj: JSONObject): ProgramDescription.Supplements {
+        fun texts(name: String): List<String> {
+            val values = obj.getJSONArray(name)
+            return List(values.length(), values::getString)
+        }
+        return ProgramDescription.Supplements(
+            videoTexts = texts("videoTexts"),
+            audioTexts = texts("audioTexts"),
+            genreNames = texts("genreNames"),
+            scrambled = obj.opt("scrambled") as? Boolean,
+        )
     }
 
     private fun toShortEventsArray(items: List<AribShortEventText>): JSONArray =

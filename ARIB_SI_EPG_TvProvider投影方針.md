@@ -135,7 +135,7 @@ freeCA / isFree UI補足:
 | 公開可否診断 | 現在のTIS実行中診断へ保持し、provider-data・標準列へ保存しない。 | 放送事実と現在の製品判断を分離するため |
 | 元記述子バイト列 | JSON v1 診断情報の `rawPrefixHex` または descriptor 構造に上限内で保存し、標準列へは出さない。 | UI表示情報ではなく、標準列を肥大化させるため |
 
-`LONG_DESCRIPTION`標準列には本書の順序で組み立てた追加本文の全長を投影し、独自の文字数・byte上限による切詰めを行わない。provider-data BLOBの32 KiB上限を標準列へ適用しない。TvProvider書込みが拒否された場合は既存の書込み失敗・再試行処理へ渡す。
+`LONG_DESCRIPTION`標準列には本書の順序で組み立てた追加本文の全長を投影し、独自の文字数・byte上限による切詰めを行わない。provider-data BLOBの32 KiB上限を標準列へ適用しない。 既存BLOBに表示言語の詳細が不足し、部分更新でその言語の訂正が確定しない間は旧長文列全体を維持する。補足はその言語または表示言語が更新された時点で本文と一緒に再生成する。TvProvider書込みが拒否された場合は既存の書込み失敗・再試行処理へ渡す。
 
 この表は「現行仕様で標準列非投影または部分投影にするもの」の一覧である。`internal_provider_data` の schema 名、JSON key 名、BLOB サイズ上限、診断情報キー名、provider-data内部の長文切り詰め方針は `arib_si_engine_rs/DESIGN_JA.md` と schema ファイル側で固定し、この表に含めてはならない。
 

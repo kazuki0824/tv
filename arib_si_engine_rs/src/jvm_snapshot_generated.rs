@@ -782,7 +782,7 @@ fn build_eit_instance<'local>(
     let result = new_generated(
         env,
         "EitInstanceDto",
-        "(IIIIIIZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
+        "(IIIIIIJZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
         &[
             JValue::Int(value.pid),
             JValue::Int(value.original_network_id),
@@ -790,6 +790,7 @@ fn build_eit_instance<'local>(
             JValue::Int(value.service_id),
             JValue::Int(value.table_id),
             JValue::Int(value.version),
+            JValue::Long(value.acquisition_sequence),
             JValue::Bool(u8::from(value.current_next_indicator)),
             JValue::Int(value.last_section_number),
             JValue::Object(&received),
@@ -1537,6 +1538,7 @@ fn build_event_descriptors<'local>(
     let short_events = object_list(env, &value.short_events, build_short_event)?;
     let extended_texts = object_list(env, &value.extended_texts, build_extended_text)?;
     let extended_items = object_list(env, &value.extended_items, build_extended_item)?;
+    let incomplete_extended_languages = string_list(env, &value.incomplete_extended_languages)?;
     let component_text = optional_string_object(env, value.component_text.as_deref())?;
     let audio_component_text = optional_string_object(env, value.audio_component_text.as_deref())?;
     let content_genres = object_list(env, &value.content_genres, build_content_genre)?;
@@ -1566,11 +1568,13 @@ fn build_event_descriptors<'local>(
     let result = new_generated(
         env,
         "EventDescriptorsDto",
-        "(Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/FreeCaModeDto;Lcom/maleicacid/tvinput/aribsi/generated/SeriesDto;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/ComponentsDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDiagnosticsDto;)V",
+        "(Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;ZLjava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/FreeCaModeDto;Lcom/maleicacid/tvinput/aribsi/generated/SeriesDto;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/ComponentsDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDiagnosticsDto;)V",
         &[
             JValue::Object(&short_events),
             JValue::Object(&extended_texts),
             JValue::Object(&extended_items),
+            JValue::Object(&incomplete_extended_languages),
+            JValue::Bool(u8::from(value.extended_languages_complete)),
             JValue::Object(&component_text),
             JValue::Object(&audio_component_text),
             JValue::Object(&content_genres),
@@ -1591,6 +1595,7 @@ fn build_event_descriptors<'local>(
         short_events,
         extended_texts,
         extended_items,
+        incomplete_extended_languages,
         component_text,
         audio_component_text,
         content_genres,
@@ -1749,9 +1754,8 @@ pub(super) fn snapshot_to_java<'local>(
     let result = new_generated(
         env,
         "BulkSnapshotDto",
-        "(JJILcom/maleicacid/tvinput/aribsi/generated/BroadcastClockDto;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
+        "(JILcom/maleicacid/tvinput/aribsi/generated/BroadcastClockDto;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;)V",
         &[
-            JValue::Long(snapshot.collection_generation),
             JValue::Long(snapshot.ingest_sequence),
             JValue::Int(snapshot.discovery_stage),
             JValue::Object(&broadcast_clock),
