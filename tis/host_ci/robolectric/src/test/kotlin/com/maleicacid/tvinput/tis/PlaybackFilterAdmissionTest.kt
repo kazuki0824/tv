@@ -8178,27 +8178,12 @@ class PlaybackFilterAdmissionTest {
         @RealObject private lateinit var parser: NativeAribSiParser.Companion
 
         @Implementation
-        fun nativeAacAscWithSubmittedMixdown(
-            configured: ByteArray,
-            submitted: ByteArray,
-        ): ByteArray? {
-            if (failNextMixdownSynthesis.getAndSet(false)) throw NativeSiException("JNI_INPUT", "AAC係数合成の障害注入")
-            return Shadow.directlyOn(
-                parser,
-                NativeAribSiParser.Companion::class.java,
-                "nativeAacAscWithSubmittedMixdown",
-                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, configured),
-                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, submitted),
-            )
-        }
-
-        @Implementation
         fun nativeSameAacDecoderConfiguration(
             first: ByteArray,
             second: ByteArray,
             inBandPce: Boolean,
         ): Boolean {
-            if (failNextMixdownComparison.getAndSet(false) || failMixdownComparisons.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) {
+            if (failMixdownComparisons.getAndUpdate { (it - 1).coerceAtLeast(0) } > 0) {
                 throw NativeSiException("JNI_INPUT", "AAC係数照合の障害注入")
             }
             return Shadow.directlyOn(
@@ -8340,8 +8325,6 @@ class PlaybackFilterAdmissionTest {
         }
 
         companion object {
-            val failNextMixdownSynthesis = AtomicBoolean()
-            val failNextMixdownComparison = AtomicBoolean()
             val failMixdownComparisons = AtomicInteger()
             val failNext = AtomicBoolean()
             val failNextRecovery = AtomicBoolean()
