@@ -14,12 +14,14 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Surface
 import android.view.View
+import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiParseStatus
+import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
@@ -98,7 +100,8 @@ class MaleicacidLiveSession(
     private var audioFallbackDisabled: Boolean = false
     private var dualMonoPresentation: PlaybackPipeline.DualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
     private var frontendSignalUnavailable: Boolean = false
-    private var selectedSubtitleTrackId: String? = null
+    private var selectedSubtitleIntent: TunerController.SubtitleIntent? = null
+    private var publishedSubtitleTrackId: String? = null
     private var subtitleExplicitlyDisabled: Boolean = false
     private var publishedTracks: Set<TvTrackInfo> = emptySet()
     private val captionOverlayView = CaptionOverlayView(appContext)
@@ -159,35 +162,15 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
-        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    if (trackId.startsWith("superimpose:")) {
-                        superimposeController.flushForSubtitleContinuityLoss()
-                    } else {
-                        captionController.flushForSubtitleContinuityLoss()
-                    }
-                }
-            }
+        tunerController.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
+            onSubtitleInputInvalidated(generation, trackId, input)
         }
-        tunerController.setOnSubtitlePesCallback { generation, trackId, pesData, timestamp, broadcastStatementTime ->
-            enqueueSessionAction {
-                if (PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) {
-                    // Rust字幕JNIは、このcallbackの前に管理データとSTMの情報を解析する。
-                    // 新たに検出したlanguage_tagを選択できるよう、TIFのtrack一覧を再構築する。
-                    latestService?.let(::updateTracks)
-                    if (trackId.startsWith("superimpose:")) {
-                        if (broadcastStatementTime != null) {
-                            superimposeController.onBroadcastTimedPesData(trackId, pesData, broadcastStatementTime)
-                        } else {
-                            superimposeController.onPesData(trackId, pesData, timestamp)
-                        }
-                    } else {
-                        captionController.onPesData(trackId, pesData, timestamp)
-                    }
-                }
-            }
-        }
+        tunerController.setOnSubtitlePesCallback(
+            { generation, trackId, input ->
+                onSubtitleInputInvalidated(generation, trackId, input, managementExpired = true)
+            },
+            ::onSubtitlePes,
+        )
         tunerController.setOnBroadcastClockUpdatedCallback {
             superimposeController.onBroadcastClockChanged()
         }
@@ -204,6 +187,58 @@ class MaleicacidLiveSession(
         runCatching { setOverlayViewEnabled(true) }
         ChannelScanManager.registerLiveSession(this)
         registerParentalControlReceiver()
+    }
+
+    private fun onSubtitleInputInvalidated(
+        generation: Long,
+        trackId: String,
+        input: PlaybackPipeline.CaptionInput,
+        managementExpired: Boolean = false,
+    ) {
+        enqueueSessionAction {
+            if (!input.isCurrent) return@enqueueSessionAction
+            val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
+            if (acceptsGeneration) {
+                val sourceId = trackId.takeIf { managementExpired }
+                if (trackId.startsWith("superimpose:")) {
+                    superimposeController.flushForSubtitleContinuityLoss(sourceId)
+                } else {
+                    captionController.flushForSubtitleContinuityLoss(sourceId)
+                }
+            }
+            // 管理の失効は字幕入力に属し、映像・音声の停止中も公開言語に反映する。
+            latestService?.let(::updateTracks)
+        }
+    }
+
+    // 配送元の世代、管理の受理、本文とその時刻を同じ通知で受け取る。
+    @Suppress("LongParameterList")
+    private fun onSubtitlePes(
+        generation: Long,
+        input: PlaybackPipeline.CaptionInput,
+        pesData: ByteArray,
+        timestamp: CaptionTimestamp,
+        broadcastStatementTime: AribBroadcastClock.StatementTime?,
+        managementReceived: Boolean,
+    ) {
+        enqueueSessionAction {
+            if (!input.isCurrent) return@enqueueSessionAction
+            val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
+            // Rust字幕JNIが確定した管理言語は、AV停止後に通知が届いても公開する。
+            if (managementReceived) latestService?.let(::updateTracks)
+            if (acceptsGeneration) {
+                val trackId = input.sourceId
+                if (trackId.startsWith("superimpose:")) {
+                    if (broadcastStatementTime != null) {
+                        superimposeController.onBroadcastTimedPesData(trackId, pesData, broadcastStatementTime)
+                    } else {
+                        superimposeController.onPesData(trackId, pesData, timestamp)
+                    }
+                } else {
+                    captionController.onPesData(trackId, pesData, timestamp)
+                }
+            }
+        }
     }
 
     @Suppress("MaxLineLength")
@@ -330,6 +365,7 @@ class MaleicacidLiveSession(
             latestService?.let {
                 updateSubtitleSelection(
                     tunerController.tracksFor(it.streams, currentDefaultComponentGroupTags(it.serviceKey)),
+                    it.streams,
                 )
             }
         }
@@ -485,7 +521,8 @@ class MaleicacidLiveSession(
         audioFallbackDisabled = false
         dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
         frontendSignalUnavailable = false
-        selectedSubtitleTrackId = null
+        selectedSubtitleIntent = null
+        publishedSubtitleTrackId = null
         subtitleExplicitlyDisabled = false
         captionController.setEnabled(captionEnabled)
         captionController.selectTrack(null)
@@ -671,7 +708,7 @@ class MaleicacidLiveSession(
                 service.pcrPid,
                 service.streams,
                 preferredAudioTrackId,
-                selectedSubtitleTrackId,
+                selectedSubtitleIntent,
                 audioExplicitlyDisabled = audioFallbackDisabled,
                 subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                 defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey),
@@ -894,7 +931,7 @@ class MaleicacidLiveSession(
                         service.pcrPid,
                         service.streams,
                         preferredAudioTrackId,
-                        selectedSubtitleTrackId,
+                        selectedSubtitleIntent,
                         audioExplicitlyDisabled = false,
                         subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                         defaultComponentGroupTags = defaultComponentGroupTags,
@@ -955,18 +992,18 @@ class MaleicacidLiveSession(
 
             TvTrackInfo.TYPE_SUBTITLE -> {
                 if (trackId == null) {
-                    selectedSubtitleTrackId = null
+                    selectedSubtitleIntent = null
                     subtitleExplicitlyDisabled = true
                     captionController.selectTrack(null)
-                    notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
+                    notifySubtitleSelection(null)
                     maybeStartPlayback(service)
                     true
                 } else {
                     val subtitle = tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == trackId } ?: return false
-                    selectedSubtitleTrackId = subtitle.id
+                    selectedSubtitleIntent = subtitle.subtitleIntent()
                     subtitleExplicitlyDisabled = false
                     captionController.selectTrack(subtitle)
-                    if (captionEnabled) notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, subtitle.id)
+                    if (captionEnabled) notifySubtitleSelection(subtitle.id)
                     maybeStartPlayback(service)
                     true
                 }
@@ -1101,10 +1138,11 @@ class MaleicacidLiveSession(
                 builder.build()
             }
         val projectedTrackSet = projectedTracks.toSet()
-        if (projectedTrackSet != publishedTracks) {
+        val tracksChanged = projectedTrackSet != publishedTracks
+        if (tracksChanged) {
             publishedTracks = projectedTrackSet
             notifyTracksChanged(projectedTracks)
-            // トラック集合が変わらないSI更新では、選択通知も繰り返さない。
+            // 映像・音声の選択通知はトラック集合の更新時に行う。
             // 明示的な選択操作はonSelectTrackで別途通知する。
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_VIDEO }?.let { notifyTrackSelected(TvTrackInfo.TYPE_VIDEO, it.id) }
             val selectedAudio =
@@ -1121,26 +1159,42 @@ class MaleicacidLiveSession(
                 it.audioPresentation?.let { presentation -> dualMonoPresentation = presentation }
                 notifyTrackSelected(TvTrackInfo.TYPE_AUDIO, it.id)
             }
-            updateSubtitleSelection(tracks)
         }
+        // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
+        updateSubtitleSelection(tracks, service.streams)
         updateSuperimposeSelection(service)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun updateSubtitleSelection(tracks: List<TunerController.TisTrack>) {
+    private fun updateSubtitleSelection(
+        tracks: List<TunerController.TisTrack>,
+        streams: List<AribElementaryStream>,
+    ) {
         if (subtitleExplicitlyDisabled) {
-            selectedSubtitleTrackId = null
+            selectedSubtitleIntent = null
             captionController.selectTrack(null)
-            notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, null)
             return
         }
+        val wanted = selectedSubtitleIntent
+        val pending = wanted?.takeIf { it.input.languages.isEmpty() }?.currentStream(streams) != null
         val selected =
-            selectedSubtitleTrackId?.let { wanted -> tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == wanted } }
-                ?: tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
-        selectedSubtitleTrackId = selected?.id
+            tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
+                ?: if (!pending) {
+                    tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE }
+                } else {
+                    null
+                }
+        // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
+        if (!pending) selectedSubtitleIntent = selected?.subtitleIntent()
         captionController.selectTrack(selected)
-        notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, if (captionEnabled) selected?.id else null)
+        val effective = selected?.id.takeIf { captionEnabled }
+        if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
+    }
+
+    private fun notifySubtitleSelection(trackId: String?) {
+        publishedSubtitleTrackId = trackId
+        notifyTrackSelected(TvTrackInfo.TYPE_SUBTITLE, trackId)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1767,7 +1821,7 @@ class MaleicacidLiveSession(
         currentChannelUri = null
         synchronized(tuneRequestLock) { pendingTuneUri = null }
         captionEnabled = false
-        selectedSubtitleTrackId = null
+        selectedSubtitleIntent = null
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         val pending = releaseCleanup

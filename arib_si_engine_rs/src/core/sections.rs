@@ -154,6 +154,15 @@ impl SectionTracker {
         self.seen_sections.insert(section_number);
     }
 
+    pub(crate) fn has_complete_payload(&self, version: u8, number: u8, payload: &[u8]) -> bool {
+        self.version == Some(version)
+            && self.is_complete()
+            && self
+                .payloads
+                .get(&number)
+                .is_some_and(|bytes| bytes == payload)
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         if self.inconsistent {
             return false;
@@ -203,6 +212,10 @@ pub fn parse_section_header(section: &[u8]) -> Option<SectionHeader> {
         } else {
             (None, None, None, None, None)
         };
+    // H.222.0 2.4.4.10: 各program_numberのPMTはsection番号・末尾番号どちらも0。
+    if section[0] == 0x02 && (section_number != Some(0) || last_section_number != Some(0)) {
+        return None;
+    }
     Some(SectionHeader {
         table_id: section[0],
         syntax,

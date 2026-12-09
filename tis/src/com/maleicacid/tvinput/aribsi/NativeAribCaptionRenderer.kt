@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.os.SystemClock
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -12,12 +13,20 @@ class NativeAribCaptionRenderer(
     dataComponentId: Int,
     private val superimpose: Boolean,
     languageId: Int = 1,
+    factParser: NativeAribCaptionFactParser? = null,
 ) : AutoCloseable {
     init {
         System.loadLibrary("maleicacid_arib_caption_jni")
     }
 
-    private var handle: Long = nativeCreateRenderer(dataComponentId, superimpose, languageId)
+    private var handle: Long =
+        nativeCreateRenderer(
+            dataComponentId,
+            superimpose,
+            languageId,
+            factParser?.handle ?: 0L,
+            SystemClock.elapsedRealtime(),
+        )
 
     sealed interface DecodeResult {
         data class Rendered(
@@ -118,6 +127,8 @@ class NativeAribCaptionRenderer(
         dataComponentId: Int,
         superimpose: Boolean,
         languageId: Int,
+        parserHandle: Long,
+        elapsedMillis: Long,
     ): Long
 
     private external fun nativeSetViewport(

@@ -67,6 +67,17 @@ class NativeAribSiParser : AutoCloseable {
         return nativeIngestSection(handle, pid.value, section)
     }
 
+    internal fun hasCompletePmtSection(
+        pid: TsPid,
+        serviceId: Int,
+        section: ByteArray,
+    ): Boolean {
+        check(handle != 0L) { "ネイティブ解析器は終了済みです" }
+        val result = nativeHasCompletePmtSection(handle, pid.value, serviceId, section)
+        if (result !in 0..1) throw NativeSiException("JNI_OUTPUT", "PMT sectionの照合結果を受信できませんでした")
+        return result == 1
+    }
+
     @Synchronized
     fun broadcastClockSnapshot(): AribBroadcastClockFact? = readNativeTransaction().broadcastClock
 
@@ -257,6 +268,13 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeIngestSection(
         handle: Long,
         pid: Int,
+        section: ByteArray,
+    ): Int
+
+    private external fun nativeHasCompletePmtSection(
+        handle: Long,
+        pid: Int,
+        serviceId: Int,
         section: ByteArray,
     ): Int
 

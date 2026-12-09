@@ -307,9 +307,27 @@ PMT `data_component_id=0x0008`は字幕と文字スーパーの共通値であ�
 
 caption management dataの`num_languages / language_tag / ISO_639_language_code / DMF / DC / Format / TCS / rollup_mode`等、TIF track discoveryとpresentation policyに必要な有限の管理fieldはTIS caption pathのRust JNI boundaryで構造化する。KotlinにSTD-B24のbinary parserを第二正本として持たず、字幕本文・DRCS・文字組版・renderingはlibaribcaptionへ委ねる。caption management dataのlanguage setを字幕/文字スーパー言語のSSOTとし、PMTのgeneric ISO639 descriptorを代用しない。STD-B24のgeneric syntaxとして`language_tag=0..7`は放送factとして保持できるが、現行ISDB-T/BS/CS110運用profileでplayableとしてadvertiseするのはTR-B14/TR-B15の同時最大2言語かつ現行JNIが選択可能な`language_tag=0/1`だけとする。parseできてもdecode/select不能な`language_tag=2..7`を`TvTrackInfo`としてadvertiseしない。management data更新でlanguage setが変化した場合は安定したtrack identityを維持できる範囲で`notifyTracksChanged()`を更新する。
 
+字幕入力ごとのRust parserは、国内運用で1 PESに収まるリンクなしの管理データ1グループについて、CRC、データユニットループ長と1～2言語の構成を検証する。32 KiB以内の有効な管理PESペイロードを受信したバイト列のまま1件保持し、対応する字幕言語を公開する。通常字幕・文字スーパーとも、CRCが一致しないPESはデコーダーへ渡さない。最後の有効な管理データから、スリープを含む経過時間で3分を超えた場合は、後続PESがなくても表示・公開言語・旧管理情報を失効させる。Rustは3分を超える最初のミリ秒までの間隔を管理受理結果に含める。TISはその値を受信時刻に加え、端末を起こさないAlarmManagerのelapsed realtimeで期限を通知する。AV停止後も同じ字幕入力を再開する余地がある間は有効な管理と期限を保持する。期限に達した管理だけを破棄し、表示はその管理に対応する入力が選択中の場合だけ初期化する。同じ字幕入力で管理の再取得を待つ間は利用者の言語選択を字幕入力と管理言語IDだけで保持する。別入力の字幕が公開中でも、選択中の入力が同じ確定PMTに残る間は公開・描画の選択を解除し、管理再取得用の入力と利用者の選択意図を維持する。確定PMTで退役した入力は同じ公開IDで戻っても通常の選択に戻し、明示OFFでは選択意図を消去する。現行入力で確定した管理の受理・失効はAV停止後に通知が届いても公開に反映する。字幕本文は現行の再生世代で描画に配送し、トラック一覧を再評価しない。有効期間中は言語選択後に生成したdecoderへ管理PESを渡し、再送を待たず次の本文を受信時の書式で描画する。初期投入の想定外の失敗はデコーダー初期化失敗として扱い、途中状態を公開しない。入力の置換・連続性喪失・受信終了ではparserのresetまたは解放とともに破棄する。
+
 字幕PESはprogram-synchronous経路として`TYPE_TS / SUBTYPE_PES`、字幕PID、ARIB利用設定の`streamId=0xBD`（`private_stream_1`）で取得し、独立PES dataの`data_identifier=0x80`を検証する。文字スーパーPESはasynchronous経路として同じAOSP PES filter APIを使うが、文字スーパーPID、`streamId=0xBF`（`private_stream_2`）、`data_identifier=0x81`を別契約として検証する。captionとsuperimposeを同じparser/filter pathへ流用しない。これらはTISが選ぶARIB利用設定であり、Tuner HALのPES capability・受理値域・wildcard契約は `../TUNER_HAL_DESIGN_JA.md` を正とし、本書では再掲しない。
 
-同一PIDでもPMTの字幕種別・入力構成が変わった場合は、新FilterのPESを処理する前に旧fact parser、言語、文字スーパーのtimingを失効させる。AV再開始条件が変わらない場合は、既存の再生ownerで構成が変わったPES Filterだけを交換し、同一のAV再生世代を維持する。交換の開始成功時に、同じownerで再開用の選択情報も更新する。失敗時はその選択情報を維持し、次のSI再評価で交換を再試行する。言語は新しい入力構成の管理PESから取得して公開する。同一構成の再開ではparserと言語を維持し、入力不連続には既存のリセットを適用する。
+字幕入力の有効性は、ControllerのPID索引が指す入力identityで決まる。入力構成は現サービスの確定PMTで照合し、同じPID・構成が復帰しても、索引から外れたidentityは復活しない。管理PESを持つparser・公開言語・期限はこのidentityに属する。再生ownerはSDK Filterと入力identityを組にして所有し、データ到着と容量拒否ではFilterと再生世代も照合する。Section側は確定PMTの照合で失効を確定し、SI更新は再生ownerを待たずに通知する。Sessionへ配送済みのPESと期限通知も利用前にidentityを検査する。
+
+字幕選択は受付時点で直前の要求とトラックID・パーサー同一性を比較し、変更だけを字幕ownerの制御キューに投入する。公開IDが同じでもパーサーが変われば再結合する。
+
+| 操作と入力の状態 | 論理上の確定点 | 再生ownerと資源回収 |
+|---|---|---|
+| 確定PMTが不変。候補のみ、開設中、稼働中、管理保持中のいずれでも同じ | PID・受信内容が直前と同じなら既存の照合を利用する。異なるPMTでも入力構成が同じidentityは有効 | Filterと期限を保持。未解放義務がある場合は既存の再試行を投入する |
+| 確定PMTで未開設の候補を追加・削除・置換 | 開設要求を確定PMTで照合。未開設の候補には稼働中の資源がない | Filter操作なし。未開設の入力だけを対象とするcloseは発生しない |
+| 開設中にPMTが入力を削除・置換・復帰 | SDK開設前にidentityを登録し、失効時に索引から外す。SDK開始後に同じidentityを再検査し、失効済みの登録を拒否 | 取得済みFilterは巻き戻して閉じる。復帰した入力は別のidentityで開設する |
+| 稼働中または管理保持中にPMTが削除・置換 | 索引からidentityを外す時点で配送・管理PES利用・言語公開・期限通知が失効 | 旧identityに結び付いたFilter・parser・期限を非同期で回収する。別identityの資源には作用しない |
+| 確定PMTを維持した通常AV停止・再開 | Filterの配送は停止し、同じ構成を開設すると有効なidentityと管理を引き継ぐ。入力不連続時は管理をリセットする | 新しいSDK Filterで開き直す。期限は同じidentityに対して継続する |
+| 退役済みの構成がPMTで復帰、または再選局 | 復帰・次の選局では新しいidentityを開設時に登録する。再選局は新規開設を止め、全入力と照合を失効させる | 旧Filter、管理PES、アラームのcallbackやclose完了は新しい入力に遷移させない |
+| 各回収で再生ownerが使用中／空き、close成功／失敗 | いずれも既に確定したPMTの照合結果、track通知、入力identityに影響しない | 使用中なら既存のcontrol投入を待ち、空き次第回収する。成功で解放完了、失敗で既存ResourceCleanupに義務を保持し、PMT再送や既存の再開・停止処理で再試行する |
+
+稼働中と管理保持中の差はFilterの有無であり、管理の有無は入力を退役させる条件にしない。SDK操作中にPMTが変わり得るため、Controllerは再生ownerとの相互待機をせず、SDKのopen/start/closeは索引のロック外で行う。AVの再開条件が変わらなければ字幕PES Filterだけを交換し、開始成功時に再開用の字幕選択を更新する。別の音声・映像trackの通知には、この交換や旧Filterの枠回復を要求しない。PMT購読の終了時には次回のPMT照合を再度行う。
+
+字幕再開の最新要求と再生ownerへの未着手予約は別々に保持する。要求の取消しは予約を解放せず、次の要求は同じ予約へ置換するため、未着手の制御タスクは高々1件となる。ownerの着手時だけ当該予約から最新要求を受け取り、処理中に届いた要求は次の予約にまとめる。実行前に現行PMTと再生世代を照合し、失効世代からFilterを開かない。投入失敗や解放で破棄するときは当該予約だけを消去し、着手済み処理の完了は後続予約に触れない。呼出し元はFilter交換を待たず、退役Filterの解放義務は既存のResourceCleanupが保持する。
 
 `arib_si_engine_rs` の自前ARIB文字列decoderはサービス名・番組名・番組説明など字幕以外のSI/EPG文字列に限定し、字幕/文字スーパーPES本文を渡さない。libaribcaptionはC APIのみを使用し、独自C/C++薄層は書かない。Kotlinから直接C APIを呼ばず、TIS Kotlin → Rust JNI boundary → 安全なRustラッパー → libaribcaption C APIの順に接続する。BML / data broadcast実行環境、双方向データ放送UI、データ放送UIは恒久対象外である。
 

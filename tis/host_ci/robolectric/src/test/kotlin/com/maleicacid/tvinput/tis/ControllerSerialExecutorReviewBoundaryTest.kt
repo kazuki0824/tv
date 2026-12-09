@@ -3,7 +3,6 @@
 
 package com.maleicacid.tvinput.tis
 
-import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.common.TsPid
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -304,9 +303,9 @@ class ControllerSerialExecutorReviewBoundaryTest {
             check(failure?.message == "解放境界の試験用失敗")
             check(cleanupCalls == 1 && !released.getBoolean(controller) && !executor.isShutdown)
             controller.release()
-            check(cleanupCalls == 3 && released.getBoolean(controller) && executor.isShutdown)
+            check(cleanupCalls == 2 && released.getBoolean(controller) && executor.isShutdown)
             controller.release()
-            check(cleanupCalls == 3)
+            check(cleanupCalls == 2)
         } finally {
             executor.shutdownNow()
         }
@@ -408,14 +407,14 @@ class ControllerSerialExecutorReviewBoundaryTest {
         ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor").shutdownNow()
         ReflectionHelpers.setField(controller, "sectionExecutor", executor)
         ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline").close()
-        val languages =
-            object : ConcurrentHashMap<TsPid, List<NativeAribCaptionFactParser.Language>>() {
+        val inputs =
+            object : ConcurrentHashMap<TsPid, PlaybackPipeline.CaptionInput>() {
                 override fun clear() {
                     onClear()
                     super.clear()
                 }
             }
-        ReflectionHelpers.setField(controller, "captionLanguagesByPid", languages)
+        ReflectionHelpers.setField(controller, "captionInputs", inputs)
         return controller
     }
 

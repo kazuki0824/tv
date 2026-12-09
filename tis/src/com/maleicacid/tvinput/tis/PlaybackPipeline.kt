@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import android.app.AlarmManager
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -29,6 +30,7 @@ import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.LogTags
 import java.nio.ByteBuffer
@@ -43,8 +45,46 @@ class PlaybackPipeline(
     private val inputId: String,
     private val sessionId: String?,
     private val sessionContext: Context? = null,
-    private val onCaptionInputStarted: (AribElementaryStream) -> Unit = {},
+    private val openCaptionInput: (AribElementaryStream) -> CaptionInput = { CaptionInput(it) },
+    private val captionInputAllowed: (AribElementaryStream) -> Boolean = { true },
 ) : AutoCloseable {
+    class CaptionInput internal constructor(
+        val stream: AribElementaryStream,
+        private val admitted: (CaptionInput) -> Boolean = { true },
+    ) {
+        val isCurrent: Boolean get() = admitted(this)
+
+        internal val sourceId: String =
+            if (TunerSelectionPolicy.isSuperimposeStream(stream)) {
+                TunerSelectionPolicy.trackIdForSuperimpose(stream)
+            } else {
+                TunerSelectionPolicy.subtitleSourceId(stream)
+            }
+
+        @Volatile internal var parser: NativeAribCaptionFactParser? = null
+            private set
+
+        @Volatile internal var languages = emptyList<NativeAribCaptionFactParser.Language>()
+
+        @Synchronized
+        internal fun parserForPes(): NativeAribCaptionFactParser? {
+            if (!isCurrent) return null
+            return parser
+                ?: NativeAribCaptionFactParser(TunerSelectionPolicy.isSuperimposeStream(stream)).also { parser = it }
+        }
+
+        @Synchronized
+        internal fun closeParser() {
+            parser?.close()
+            parser = null
+        }
+    }
+
+    private class CaptionFilter(
+        val filter: Filter,
+        val input: CaptionInput,
+    )
+
     private val executor =
         LifecycleSerialExecutor(
             "maleicacid-playback-$inputId",
@@ -58,6 +98,17 @@ class PlaybackPipeline(
     private val videoRenderThread = HandlerThread("maleicacid-video-render-$inputId").apply { start() }
     private val videoRenderHandler = Handler(videoRenderThread.looper)
 
+    private data class CaptionRefresh(
+        val generation: Long,
+        val subtitle: AribElementaryStream?,
+        val superimpose: AribElementaryStream?,
+    )
+
+    private val captionRefreshLock = Any()
+    private var pendingCaptionRefresh: CaptionRefresh? = null
+    private var captionRefreshReservation: Any? = null
+    private var applyingCaptionRefresh = false
+
     // render出力待機中だけ、停止要求から起床対象のMediaSyncを参照する。
     private val blockedVideoOutputSync = AtomicReference<MediaSync?>(null)
     private var surface: Surface? = null
@@ -68,17 +119,18 @@ class PlaybackPipeline(
     private var onVideoAvailable: (Long) -> Unit = {}
     private var onVideoUnavailable: (PlaybackUnavailable) -> Unit = {}
     private var onVideoFormatDiscovered: (Long, VideoFormatInfo) -> Unit = { _, _ -> }
-    private var onSubtitlePes: (Long, String, ByteArray, CaptionTimestamp) -> Unit = { _, _, _, _ -> }
-    private var onSubtitleContinuityLost: (Long, String) -> Unit = { _, _ -> }
+    private var onSubtitlePes: (Long, String, CaptionInput, ByteArray, CaptionTimestamp) -> Unit = { _, _, _, _, _ -> }
+    private var onSubtitleContinuityLost: (Long, String, CaptionInput) -> Unit = { _, _, _ -> }
+    private val captionManagementExpiryTasks = mutableMapOf<CaptionInput, AlarmManager.OnAlarmListener>()
     private var onPlaybackGenerationRestarted: (PlaybackGenerationRestart) -> Unit = {}
 
     @Volatile private var videoFilter: Filter? = null
 
     @Volatile private var audioFilter: Filter? = null
 
-    @Volatile private var subtitleFilter: Filter? = null
+    @Volatile private var subtitleFilter: CaptionFilter? = null
 
-    @Volatile private var superimposeFilter: Filter? = null
+    @Volatile private var superimposeFilter: CaptionFilter? = null
     private var videoDecoder: VideoDecoderPipeline? = null
     private var audioDecoder: AudioDecoderPipeline? = null
     private var mediaSync: MediaSync? = null
@@ -111,6 +163,7 @@ class PlaybackPipeline(
     private var subtitleMissingPtsSamples: Int = 0
     private val released = AtomicBoolean(false)
     private val resourceCleanup = ResourceCleanup()
+    private val captionCloseRetryQueued = AtomicBoolean(false)
     private val dataPathProgress = PlaybackDataPathProgress()
     // DEBUG診断専用。再生制御・資源会計には使用しない。
 
@@ -466,12 +519,47 @@ class PlaybackPipeline(
         runOnPlaybackExecutorBlocking { onVideoFormatDiscovered = callback }
     }
 
-    fun setOnSubtitlePesCallback(callback: (Long, String, ByteArray, CaptionTimestamp) -> Unit) {
+    fun setOnSubtitlePesCallback(callback: (Long, String, CaptionInput, ByteArray, CaptionTimestamp) -> Unit) {
         runOnPlaybackExecutorBlocking { onSubtitlePes = callback }
     }
 
-    fun setOnSubtitleContinuityLostCallback(callback: (Long, String) -> Unit) {
+    fun setOnSubtitleContinuityLostCallback(callback: (Long, String, CaptionInput) -> Unit) {
         runOnPlaybackExecutorBlocking { onSubtitleContinuityLost = callback }
+    }
+
+    // PES解析と同じownerで再受信・入力断・期限到来を直列化する。
+    internal fun scheduleCaptionManagementExpiry(
+        input: CaptionInput,
+        expiryAtMillis: Long,
+        onExpired: (Long) -> Unit,
+    ) {
+        val alarms = sessionContext?.getSystemService(AlarmManager::class.java) ?: return
+        cancelCaptionManagementExpiry(input)
+        val task =
+            object : AlarmManager.OnAlarmListener {
+                override fun onAlarm() {
+                    enqueuePlaybackControl {
+                        // AV停止でも同じ字幕入力の管理は残る。停止時のdata破棄に期限通知を含めない。
+                        if (captionManagementExpiryTasks.remove(input, this) && input.isCurrent) {
+                            onExpired(playbackGeneration)
+                        }
+                    }
+                }
+            }
+        captionManagementExpiryTasks[input] = task
+        // 管理の時計はスリープを含む。期限のためだけに端末を起こさない。
+        alarms.setExact(
+            AlarmManager.ELAPSED_REALTIME,
+            expiryAtMillis,
+            "字幕管理",
+            task,
+            mainHandler,
+        )
+    }
+
+    internal fun cancelCaptionManagementExpiry(input: CaptionInput) {
+        val task = captionManagementExpiryTasks.remove(input) ?: return
+        sessionContext?.getSystemService(AlarmManager::class.java)?.cancel(task)
     }
 
     fun setOnPlaybackGenerationRestartedCallback(callback: (PlaybackGenerationRestart) -> Unit) {
@@ -776,24 +864,20 @@ class PlaybackPipeline(
         }
         val subtitle = selection.subtitle
         if (subtitle != null) {
-            val trackId = TunerSelectionPolicy.subtitleSourceId(subtitle)
             val openedSubtitle =
-                createAndStartCaptionPesFilter(tuner, subtitle, trackId, superimpose = false)
+                createAndStartCaptionPesFilter(tuner, subtitle, superimpose = false)
                     .onFailure { error -> diagnostics += "字幕PES filterの開始に失敗しました: ${error.message}" }
                     .getOrNull()
             if (openedSubtitle != null) {
-                subtitleFilter = openedSubtitle
                 diagnostics += "subtitlePid=${subtitle.elementaryPid}"
             }
         }
         selection.superimpose?.let { superimpose ->
-            val trackId = TunerSelectionPolicy.trackIdForSuperimpose(superimpose)
             val openedSuperimpose =
-                createAndStartCaptionPesFilter(tuner, superimpose, trackId, superimpose = true)
+                createAndStartCaptionPesFilter(tuner, superimpose, superimpose = true)
                     .onFailure { error -> diagnostics += "文字スーパーPES filterの開始に失敗しました: ${error.message}" }
                     .getOrNull()
             if (openedSuperimpose != null) {
-                superimposeFilter = openedSuperimpose
                 diagnostics += "superimposePid=${superimpose.elementaryPid}"
             }
         }
@@ -1088,39 +1172,133 @@ class PlaybackPipeline(
             filter
         }
 
+    fun retireCaptionInputs(removed: List<CaptionInput>) {
+        retryPendingCaptionClose()
+        if (removed.isEmpty()) return
+        executor.executeCallback(
+            control = true,
+            isReleased = released::get,
+            onFailure = ::handleSubmissionFailure,
+            onDiscard = { removed.forEach(CaptionInput::closeParser) },
+        ) {
+            for (input in removed) {
+                cancelCaptionManagementExpiry(input)
+                input.closeParser()
+                if (subtitleFilter?.input === input) {
+                    val filter = subtitleFilter?.filter
+                    subtitleFilter = null
+                    activeSelection = activeSelection?.copy(subtitle = null)
+                    closeFilter(filter, input)
+                }
+                if (superimposeFilter?.input === input) {
+                    val filter = superimposeFilter?.filter
+                    superimposeFilter = null
+                    activeSelection = activeSelection?.copy(superimpose = null)
+                    closeFilter(filter, input)
+                }
+            }
+        }
+    }
+
+    fun hasPendingCaptionClose(): Boolean = resourceCleanup.hasPendingOwnedBy { it is CaptionInput }
+
+    fun retryPendingCaptionClose() {
+        if (!hasPendingCaptionClose() || !captionCloseRetryQueued.compareAndSet(false, true)) return
+        executor.executeCallback(
+            control = true,
+            isReleased = released::get,
+            onFailure = { Log.w(LogTags.TIS, "字幕Filterの解放再試行を投入できません", it) },
+            onDiscard = { captionCloseRetryQueued.set(false) },
+        ) {
+            try {
+                resourceCleanup.retryOwnedBy { it is CaptionInput }
+            } finally {
+                captionCloseRetryQueued.set(false)
+            }
+        }
+    }
+
     fun refreshCaptionInputs(
         generation: Long,
         subtitle: AribElementaryStream?,
         superimpose: AribElementaryStream?,
     ) {
-        runOnPlaybackExecutorBlocking {
-            if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
-            val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking
-            subtitle?.let { replaceCaptionInput(tuner, it, superimpose = false) }
-            superimpose?.let { replaceCaptionInput(tuner, it, superimpose = true) }
+        fun needsReplacement(
+            stream: AribElementaryStream?,
+            filter: CaptionFilter?,
+        ): Boolean = stream != null && captionInputAllowed(stream) && !filter?.input.isCurrentSource(stream)
+        val reservation =
+            synchronized(captionRefreshLock) {
+                if (generation != playbackGeneration || released.get()) return
+                val needed =
+                    applyingCaptionRefresh ||
+                        needsReplacement(subtitle, subtitleFilter) || needsReplacement(superimpose, superimposeFilter)
+                pendingCaptionRefresh = if (needed) CaptionRefresh(generation, subtitle, superimpose) else null
+                if (!needed || captionRefreshReservation != null) return
+                Any().also { captionRefreshReservation = it }
+            }
+        executor.executeCallback(
+            control = true,
+            isReleased = released::get,
+            onFailure = { Log.w(LogTags.TIS, "字幕Filterの更新に失敗しました", it) },
+            onDiscard = { takeCaptionRefresh(reservation, applying = false) },
+        ) {
+            val request = takeCaptionRefresh(reservation, applying = true)
+            if (request != null) {
+                try {
+                    applyCaptionRefresh(request)
+                } finally {
+                    synchronized(captionRefreshLock) { applyingCaptionRefresh = false }
+                }
+            }
         }
     }
+
+    private fun takeCaptionRefresh(
+        reservation: Any,
+        applying: Boolean,
+    ): CaptionRefresh? =
+        synchronized(captionRefreshLock) {
+            if (reservation !== captionRefreshReservation) return null
+            captionRefreshReservation = null
+            val request = pendingCaptionRefresh
+            pendingCaptionRefresh = null
+            if (applying && request != null) applyingCaptionRefresh = true
+            request
+        }
+
+    private fun applyCaptionRefresh(request: CaptionRefresh) {
+        if (request.generation != playbackGeneration || released.get()) return
+        val tuner = activeTuner ?: return
+        request.subtitle
+            ?.takeIf(captionInputAllowed)
+            ?.takeUnless { subtitleFilter?.input.isCurrentSource(it) }
+            ?.let { replaceCaptionInput(tuner, it, superimpose = false) }
+        request.superimpose
+            ?.takeIf(captionInputAllowed)
+            ?.takeUnless { superimposeFilter?.input.isCurrentSource(it) }
+            ?.let { replaceCaptionInput(tuner, it, superimpose = true) }
+    }
+
+    private fun CaptionInput?.isCurrentSource(stream: AribElementaryStream): Boolean =
+        this != null && isCurrent && stream.sameCaptionSource(this.stream)
 
     private fun replaceCaptionInput(
         tuner: Tuner,
         stream: AribElementaryStream,
         superimpose: Boolean,
     ) {
-        val trackId =
-            if (superimpose) {
-                TunerSelectionPolicy.trackIdForSuperimpose(stream)
-            } else {
-                TunerSelectionPolicy.subtitleSourceId(stream)
-            }
         // bytesと通知を同じFilter寿命で退役させ、旧FMQを新通知で読まない。
         val source = if (superimpose) superimposeFilter else subtitleFilter
         if (superimpose) superimposeFilter = null else subtitleFilter = null
         runCatching {
             resourceCleanup.retry()
-            closeFilter(source)
-            onSubtitleContinuityLost(playbackGeneration, trackId)
+            closeFilter(source?.filter, source?.input)
+            val input = openCaptionInput(stream)
+            cancelCaptionManagementExpiry(input)
+            onSubtitleContinuityLost(playbackGeneration, input.sourceId, input)
             resourceCleanup.requireComplete()
-            createAndStartCaptionPesFilter(tuner, stream, trackId, superimpose).getOrThrow()
+            openCaptionPesFilter(tuner, input, superimpose)
             // 後続の再生世代も、開始に成功した字幕入力から再開する。
             activeSelection =
                 activeSelection?.let {
@@ -1129,39 +1307,47 @@ class PlaybackPipeline(
         }.onFailure { Log.w(LogTags.TIS, "字幕Filterの入力再開に失敗しました", it) }
     }
 
-    // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("CyclomaticComplexMethod", "MaxLineLength")
     private fun createAndStartCaptionPesFilter(
         tuner: Tuner,
         stream: AribElementaryStream,
-        trackId: String,
         superimpose: Boolean,
-    ): Result<Filter> =
-        runCatching {
+    ): Result<Filter> = runCatching { openCaptionPesFilter(tuner, openCaptionInput(stream), superimpose) }
+
+    // Filter固有のcallback・世代・字幕回収・解放寿命を同じ生成境界で確定する。
+    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
+    @Suppress("CyclomaticComplexMethod", "MaxLineLength")
+    private fun openCaptionPesFilter(
+        tuner: Tuner,
+        input: CaptionInput,
+        superimpose: Boolean,
+    ): Filter =
+        run {
+            val trackId = input.sourceId
+            val stream = input.stream
             val pid = stream.elementaryPid
             val pidValue = pid.value
+            check(input.isCurrent) { "確定PMTにない字幕入力です pid=$pid" }
             require(if (superimpose) TunerSelectionPolicy.isSuperimposeStream(stream) else TunerSelectionPolicy.isCaptionStream(stream)) {
                 "caption kindとstreamが一致しません pid=$pid superimpose=$superimpose"
             }
             val filterGeneration = playbackGeneration
             val pendingCapacityLoss = AtomicBoolean(false)
 
+            fun sourceIsCurrent(filter: Filter): Boolean =
+                filterGeneration == playbackGeneration &&
+                    input.isCurrent &&
+                    (if (superimpose) superimposeFilter else subtitleFilter)?.filter === filter
+
             fun reportCapacityLoss(source: Filter) {
                 if (!pendingCapacityLoss.compareAndSet(false, true)) return
                 enqueuePlaybackControl {
                     pendingCapacityLoss.set(false)
-                    if (filterGeneration == playbackGeneration && !released.get() &&
-                        (if (superimpose) superimposeFilter else subtitleFilter) === source
-                    ) {
+                    if (sourceIsCurrent(source) && !released.get()) {
                         replaceCaptionInput(tuner, stream, superimpose)
                     }
                 }
             }
 
-            fun sourceIsCurrent(filter: Filter): Boolean =
-                filterGeneration == playbackGeneration &&
-                    (if (superimpose) superimposeFilter === filter else subtitleFilter === filter)
             val filter =
                 tuner.openFilter(
                     Filter.TYPE_TS,
@@ -1183,7 +1369,8 @@ class PlaybackPipeline(
                                     for (event in events) {
                                         if (!sourceIsCurrent(filter)) continue
                                         if (event is RestartEvent) {
-                                            onSubtitleContinuityLost(filterGeneration, trackId)
+                                            cancelCaptionManagementExpiry(input)
+                                            onSubtitleContinuityLost(filterGeneration, trackId, input)
                                             continue
                                         }
                                         if (event !is PesEvent) continue
@@ -1197,6 +1384,7 @@ class PlaybackPipeline(
                                         onSubtitlePes(
                                             filterGeneration,
                                             trackId,
+                                            input,
                                             captionSample.payload,
                                             captionTimestampFrom(captionSample.pts90k, superimpose),
                                         )
@@ -1252,18 +1440,19 @@ class PlaybackPipeline(
                     }
                 },
                 commit = {
-                    if (superimpose) superimposeFilter = filter else subtitleFilter = filter
+                    val source = CaptionFilter(filter, input)
+                    if (superimpose) superimposeFilter = source else subtitleFilter = source
                     val startResult = filter.start()
                     check(startResult == Tuner.RESULT_SUCCESS) {
                         "字幕PES filterの開始に失敗しました result=$startResult pid=$pid"
                     }
                     // Eventは再生ownerへ配送されるため、先に現在の入力構成を確定できる。
-                    onCaptionInputStarted(stream)
+                    check(input.isCurrent) { "開設中に字幕PES入力が失効しました pid=$pid" }
                 },
                 rollback = {
-                    if (superimpose && superimposeFilter === filter) superimposeFilter = null
-                    if (!superimpose && subtitleFilter === filter) subtitleFilter = null
-                    closeFilter(filter)
+                    if (superimpose && superimposeFilter?.filter === filter) superimposeFilter = null
+                    if (!superimpose && subtitleFilter?.filter === filter) subtitleFilter = null
+                    closeFilter(filter, input)
                 },
             )
             filter
@@ -3712,8 +3901,8 @@ class PlaybackPipeline(
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=FILTERS")
         closeFilter(previousVideoFilter)
         closeFilter(previousAudioFilter)
-        closeFilter(previousSubtitleFilter)
-        closeFilter(previousSuperimposeFilter)
+        closeFilter(previousSubtitleFilter?.filter, previousSubtitleFilter?.input)
+        closeFilter(previousSuperimposeFilter?.filter, previousSuperimposeFilter?.input)
         executor.discardDataCallbacks()
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=MEDIASYNC")
         val sync = mediaSync
@@ -3802,14 +3991,13 @@ class PlaybackPipeline(
         clearAudioBackpressureIfDrained()
     }
 
-    private fun closeFilter(filter: Filter?) {
-        if (filter ==
-            null
-        ) {
-            return
-        }
+    private fun closeFilter(
+        filter: Filter?,
+        owner: CaptionInput? = null,
+    ) {
+        if (filter == null) return
         runCatching { filter.stop() }.onFailure { Log.w(LogTags.TIS, "AV filter stop に失敗しました", it) }
-        resourceCleanup.release("AV/PES Filter") { filter.close() }
+        resourceCleanup.releaseOwned("AV/PES Filter", owner, filter::close)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -3842,6 +4030,7 @@ class PlaybackPipeline(
         released.set(true)
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
+            captionManagementExpiryTasks.keys.toList().forEach(::cancelCaptionManagementExpiry)
             // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()
@@ -3861,6 +4050,7 @@ class PlaybackPipeline(
 
         private const val CODEC_UNKNOWN_ERROR = Int.MIN_VALUE
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
+
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 
         internal fun decodedVideoFormatInfo(

@@ -1249,6 +1249,25 @@ impl ServiceDiscoveryCollector {
         self.engine.is_known_pmt_pid(pid)
     }
 
+    pub fn has_complete_pmt_section(&self, pid: u16, service_id: u16, section: &[u8]) -> bool {
+        let Some(header) = parse_section_header(section) else {
+            return false;
+        };
+        let (Some(service), Some(version), Some(number)) = (
+            header.table_id_extension,
+            header.version,
+            header.section_number,
+        ) else {
+            return false;
+        };
+        header.table_id == 0x02
+            && service == service_id
+            && self
+                .section_trackers
+                .get(&(pid, 0x02, service, TRACKER_GLOBAL_SCOPE))
+                .is_some_and(|tracker| tracker.has_complete_payload(version, number, section))
+    }
+
     pub fn state(&self) -> DiscoveryCollectionState {
         let snapshot = self.engine.snapshot();
         let pat_complete = self.all_tables_complete(0x0000, 0x00);
@@ -2611,11 +2630,34 @@ mod tests {
         let body = vec![
             0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
         ];
-        collector.push_section(0x100, &section_with_crc(body.clone()));
-        assert_eq!(collector.state().snapshot.services[0].streams.len(), 1);
+        let current = section_with_crc(body.clone());
+        collector.push_section(0x100, &current);
+        assert!(collector.has_complete_pmt_section(0x100, 1, &current));
+        assert!(!collector.has_complete_pmt_section(0x101, 1, &current));
+        assert!(!collector.has_complete_pmt_section(0x100, 2, &current));
+        let mut stale = body.clone();
+        stale[5] = 0xff;
+        let stale = section_with_crc(stale);
+        collector.push_section(0x100, &stale);
+        assert!(!collector.has_complete_pmt_section(0x100, 1, &stale));
+        for number in 0..=1 {
+            let mut invalid = body.clone();
+            invalid[5] = 0xc3;
+            invalid[6] = number;
+            invalid[7] = 1;
+            invalid[14] = 0x10;
+            let invalid = section_with_crc(invalid);
+            assert!(super::parse_section_header(&invalid).is_none());
+            collector.push_section(0x100, &invalid);
+            assert!(!collector.has_complete_pmt_section(0x100, 1, &invalid));
+        }
+        assert!(collector.has_complete_pmt_section(0x100, 1, &current));
+        let first_pid = collector.state().snapshot.services[0].streams[0].elementary_pid;
+        assert_eq!(first_pid, 0x101);
         let mut conflicting = body.clone();
         conflicting[9] = 2;
         collector.push_section(0x100, &section_with_crc(conflicting));
+        assert!(!collector.has_complete_pmt_section(0x100, 1, &current));
         let state = collector.state();
         assert!(state.snapshot.services[0].streams.is_empty());
         assert!(!state.semantic_facts_by_service[0].pmt_parsed);
@@ -2624,7 +2666,10 @@ mod tests {
         assert!(collector.state().snapshot.services[0].streams.is_empty());
         let mut next = body;
         next[5] = 0xc3;
-        collector.push_section(0x100, &section_with_crc(next));
+        let next = section_with_crc(next);
+        collector.push_section(0x100, &next);
+        assert!(collector.has_complete_pmt_section(0x100, 1, &next));
+        assert!(!collector.has_complete_pmt_section(0x100, 1, &current));
         assert!(collector.state().semantic_facts_by_service[0].pmt_parsed);
         assert!(!collector.state().missing_components().contains(&"PMT"));
     }

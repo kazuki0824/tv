@@ -141,7 +141,11 @@ internal class LifecycleSerialExecutor(
     ) {
         val task = CallbackTask(isReleased, onFailure, action, onDiscard, dataSlots, onCapacity)
         submitCallback(isReleased, task) {
-            if (control) executeControl(task) else executeData(task)
+            if (control) {
+                enqueue(CONTROL_QUEUE_CLASS, task, { finishOwnerTask(dataSlots = 0) }, task::discard)
+            } else {
+                executeData(task)
+            }
         }
     }
 

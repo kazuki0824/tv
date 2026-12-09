@@ -55,7 +55,7 @@ private fun assertLifecycleSerialExecutorBoundsDataAndPrioritizesControl() {
 }
 
 // 同じexecutorの投入・期限・shutdown・cleanup境界を一緒に試験する。
-@Suppress("TooManyFunctions")
+@Suppress("LargeClass", "TooManyFunctions")
 class LifecycleControlDeadlineTest {
     // 同じpermitの受理・再入・返却・破棄を一つの寿命として確認する。
     @Suppress("LongMethod", "ThrowsCount")
@@ -118,8 +118,17 @@ class LifecycleControlDeadlineTest {
                 dataSlots = 6,
                 action = { error("破棄入力を実行しました") },
             )
+            executor.executeCallback(
+                control = true,
+                isReleased = { false },
+                onFailure = { throw it },
+                onDiscard = { discarded.incrementAndGet() },
+                action = { error("破棄する制御処理を実行しました") },
+            )
             executor.shutdownNow()
-            check(permits.availablePermits() == 6 && discarded.get() == 2)
+            check(permits.availablePermits() == 6 && discarded.get() == 3)
+            executor.shutdownNow()
+            check(discarded.get() == 3)
         } finally {
             resume.countDown()
             executor.shutdownNow()
