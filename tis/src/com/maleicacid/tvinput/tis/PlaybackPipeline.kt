@@ -98,15 +98,18 @@ class PlaybackPipeline(
     private val videoRenderThread = HandlerThread("maleicacid-video-render-$inputId").apply { start() }
     private val videoRenderHandler = Handler(videoRenderThread.looper)
 
-    // render出力待機中だけ、停止要求から起床対象のMediaSyncを参照する。
     private data class CaptionRefresh(
         val generation: Long,
         val subtitle: AribElementaryStream?,
         val superimpose: AribElementaryStream?,
     )
 
-    private val pendingCaptionRefresh = AtomicReference<CaptionRefresh?>(null)
+    private val captionRefreshLock = Any()
+    private var pendingCaptionRefresh: CaptionRefresh? = null
+    private var captionRefreshReservation: Any? = null
+    private var applyingCaptionRefresh = false
 
+    // render出力待機中だけ、停止要求から起床対象のMediaSyncを参照する。
     private val blockedVideoOutputSync = AtomicReference<MediaSync?>(null)
     private var surface: Surface? = null
     private var streamVolume: Float = 1.0f
@@ -1220,25 +1223,49 @@ class PlaybackPipeline(
         subtitle: AribElementaryStream?,
         superimpose: AribElementaryStream?,
     ) {
-        if (generation != playbackGeneration || released.get()) return
-
         fun needsReplacement(
             stream: AribElementaryStream?,
             filter: CaptionFilter?,
         ): Boolean = stream != null && captionInputAllowed(stream) && !filter?.input.isCurrentSource(stream)
-        if (!needsReplacement(subtitle, subtitleFilter) && !needsReplacement(superimpose, superimposeFilter)) {
-            pendingCaptionRefresh.updateAndGet { request -> request?.takeUnless { it.generation == generation } }
-        } else if (pendingCaptionRefresh.getAndSet(CaptionRefresh(generation, subtitle, superimpose)) == null) {
-            executor.executeCallback(
-                control = true,
-                isReleased = released::get,
-                onFailure = { Log.w(LogTags.TIS, "字幕Filterの更新を投入できません", it) },
-                onDiscard = { pendingCaptionRefresh.set(null) },
-            ) {
-                pendingCaptionRefresh.getAndSet(null)?.let(::applyCaptionRefresh)
+        val reservation =
+            synchronized(captionRefreshLock) {
+                if (generation != playbackGeneration || released.get()) return
+                val needed =
+                    applyingCaptionRefresh ||
+                        needsReplacement(subtitle, subtitleFilter) || needsReplacement(superimpose, superimposeFilter)
+                pendingCaptionRefresh = if (needed) CaptionRefresh(generation, subtitle, superimpose) else null
+                if (!needed || captionRefreshReservation != null) return
+                Any().also { captionRefreshReservation = it }
+            }
+        executor.executeCallback(
+            control = true,
+            isReleased = released::get,
+            onFailure = { Log.w(LogTags.TIS, "字幕Filterの更新に失敗しました", it) },
+            onDiscard = { takeCaptionRefresh(reservation, applying = false) },
+        ) {
+            val request = takeCaptionRefresh(reservation, applying = true)
+            if (request != null) {
+                try {
+                    applyCaptionRefresh(request)
+                } finally {
+                    synchronized(captionRefreshLock) { applyingCaptionRefresh = false }
+                }
             }
         }
     }
+
+    private fun takeCaptionRefresh(
+        reservation: Any,
+        applying: Boolean,
+    ): CaptionRefresh? =
+        synchronized(captionRefreshLock) {
+            if (reservation !== captionRefreshReservation) return null
+            captionRefreshReservation = null
+            val request = pendingCaptionRefresh
+            pendingCaptionRefresh = null
+            if (applying && request != null) applyingCaptionRefresh = true
+            request
+        }
 
     private fun applyCaptionRefresh(request: CaptionRefresh) {
         if (request.generation != playbackGeneration || released.get()) return

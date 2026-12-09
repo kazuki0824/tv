@@ -1234,6 +1234,12 @@ class PlaybackSurfaceWaitTest {
                 // 旧Filterへの遅着callbackを投入してもFMQを読まない。
                 postCaptionPesEvent(subtitle, 1)
             }
+            val queuedBefore = executor.queue.size
+            repeat(128) {
+                controller.refreshCaptionInputs(restoredSelection.copy(subtitle = null), generation)
+                controller.refreshCaptionInputs(restoredSelection, generation)
+            }
+            check(executor.queue.size == queuedBefore)
         } finally {
             resume.countDown()
         }

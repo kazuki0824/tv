@@ -327,6 +327,8 @@ caption management dataの`num_languages / language_tag / ISO_639_language_code 
 
 稼働中と管理保持中の差はFilterの有無であり、管理の有無は入力を退役させる条件にしない。SDK操作中にPMTが変わり得るため、Controllerは再生ownerとの相互待機をせず、SDKのopen/start/closeは索引のロック外で行う。AVの再開条件が変わらなければ字幕PES Filterだけを交換し、開始成功時に再開用の字幕選択を更新する。別の音声・映像trackの通知には、この交換や旧Filterの枠回復を要求しない。PMT購読の終了時には次回のPMT照合を再度行う。
 
+字幕再開の最新要求と再生ownerへの未着手予約は別々に保持する。要求の取消しは予約を解放せず、次の要求は同じ予約へ置換するため、未着手の制御タスクは高々1件となる。ownerの着手時だけ当該予約から最新要求を受け取り、処理中に届いた要求は次の予約にまとめる。実行前に現行PMTと再生世代を照合し、失効世代からFilterを開かない。投入失敗や解放で破棄するときは当該予約だけを消去し、着手済み処理の完了は後続予約に触れない。呼出し元はFilter交換を待たず、退役Filterの解放義務は既存のResourceCleanupが保持する。
+
 `arib_si_engine_rs` の自前ARIB文字列decoderはサービス名・番組名・番組説明など字幕以外のSI/EPG文字列に限定し、字幕/文字スーパーPES本文を渡さない。libaribcaptionはC APIのみを使用し、独自C/C++薄層は書かない。Kotlinから直接C APIを呼ばず、TIS Kotlin → Rust JNI boundary → 安全なRustラッパー → libaribcaption C APIの順に接続する。BML / data broadcast実行環境、双方向データ放送UI、データ放送UIは恒久対象外である。
 
 
