@@ -1,16 +1,15 @@
 use super::{
-    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DemuxRuntimeRollbackToken,
-    DvrRuntimeId, FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId,
+    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DvrRuntimeId,
+    FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId,
     FrontendRuntimeSnapshot, HalError, HalInternalKind, HalInvalidArgumentKind,
     HalInvalidStateKind, LnbRuntimeId, RuntimeObjectTable, RuntimeObjectTableError,
     RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
 };
 use crate::object_method_use_case::ObjectFrontendStatusSnapshot;
 use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeRollbackTokenPrepareRequest, DvrKind, DvrRuntimeState, DvrStatusEvent,
-    FilterRuntimeState, QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan,
-    QueueDescriptorExportTarget, QueueDescriptorQueryError, QueueDescriptorSnapshot,
-    QueueRuntimeError,
+    DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
+    QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueRuntimeError,
 };
 
 #[derive(Debug)]
@@ -219,32 +218,6 @@ impl TunerServiceRuntime {
             registry: &self.registry,
             object_table: &self.object_table,
         }
-    }
-
-    pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        frontend_id: i32,
-    ) -> Result<Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
-        let mut tokens = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
-            let demux = self.registry.demux_runtime_mut(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing while preparing tune rollback token",
-                )
-            })?;
-            tokens.push((
-                demux_id,
-                demux
-                    .rollback_token_from_typed_request(
-                        DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id.0),
-                    )
-                    .map_err(super::demux_runtime_error_to_hal)?,
-            ));
-        }
-        Ok(tokens)
     }
 
     pub fn dvr_status_poll_snapshot_for_aidl_object(
