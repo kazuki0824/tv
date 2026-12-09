@@ -110,7 +110,6 @@ impl TunerServiceRuntime {
         frontend_id: i32,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
@@ -121,7 +120,7 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
-        runtime.begin_scan_session(generation, scan_request, candidates)
+        runtime.begin_scan_session(generation, scan_request)
     }
 
     fn transact_cancel_frontend_scan_session(
@@ -142,11 +141,11 @@ impl TunerServiceRuntime {
         runtime.cancel_scan_session(generation, reason)
     }
 
-    fn transact_advance_frontend_scan_session_after_candidate(
+    fn transact_complete_frontend_scan_session(
         &mut self,
         frontend_id: i32,
         generation: u64,
-    ) -> Result<bool, HalError> {
+    ) -> Result<(), HalError> {
         let runtime = self
             .registry
             .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
@@ -156,7 +155,7 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
-        runtime.advance_scan_session_after_candidate(generation)
+        runtime.complete_scan_session(generation)
     }
 
     fn transact_mark_frontend_scan_session_locked_reported(
@@ -810,7 +809,6 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: i32,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let entry = self
             .runtime
@@ -834,7 +832,7 @@ impl<'a> FrontendTxn<'a> {
                     "frontend runtime is missing at scan commit",
                 )
             })?;
-        runtime.commit_scan_after_fence(generation, reader, scan_request, candidates)
+        runtime.commit_scan_after_fence(generation, reader, scan_request)
     }
 
     pub(crate) fn record_frontend_backend_activation_failure_after_commit(
@@ -963,14 +961,9 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: i32,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
-        self.runtime.transact_begin_frontend_scan_session(
-            frontend_id,
-            generation,
-            scan_request,
-            candidates,
-        )
+        self.runtime
+            .transact_begin_frontend_scan_session(frontend_id, generation, scan_request)
     }
 
     pub(crate) fn cancel_frontend_scan_session(
@@ -983,13 +976,13 @@ impl<'a> FrontendTxn<'a> {
             .transact_cancel_frontend_scan_session(frontend_id, generation, reason)
     }
 
-    pub(crate) fn advance_frontend_scan_session_after_candidate(
+    pub(crate) fn complete_frontend_scan_session(
         &mut self,
         frontend_id: i32,
         generation: u64,
-    ) -> Result<bool, HalError> {
+    ) -> Result<(), HalError> {
         self.runtime
-            .transact_advance_frontend_scan_session_after_candidate(frontend_id, generation)
+            .transact_complete_frontend_scan_session(frontend_id, generation)
     }
 
     pub(crate) fn mark_frontend_scan_session_locked_reported(
@@ -1006,7 +999,6 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: i32,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
@@ -1018,7 +1010,7 @@ impl<'a> FrontendTxn<'a> {
                     "frontend runtime is missing for fenced scan continuation",
                 )
             })?;
-        runtime.complete_locked_scan_continuation_after_fence(generation, scan_request, candidates)
+        runtime.complete_locked_scan_continuation_after_fence(generation, scan_request)
     }
 
     pub(crate) fn mark_frontend_tune_worker_failed(
@@ -1111,10 +1103,9 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         kind: FrontendWorkerKind,
         plan: maleicacid_tuner_hal2_device::FrontendBackendTunePlan,
-        previous_request: Option<maleicacid_tuner_hal2_common::FrontendTuneRequest>,
     ) -> Result<FrontendWorkerStopTicket, HalError> {
         self.runtime
             .frontend_workers
-            .prepare_backend_submit(kind, plan, previous_request)
+            .prepare_backend_submit(kind, plan)
     }
 }

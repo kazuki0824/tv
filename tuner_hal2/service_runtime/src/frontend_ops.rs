@@ -684,7 +684,7 @@ impl FrontendTuneScanTxn {
             scan_mode,
         )?;
         if let Some(scan_mode) = scan_mode {
-            guard.scan_candidates_for_frontend_entry(&validated, &normalized, scan_mode)?;
+            guard.validate_scan_backend(&validated, &normalized, scan_mode)?;
         }
         Ok(())
     }

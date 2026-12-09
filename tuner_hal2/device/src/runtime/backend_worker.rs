@@ -5,7 +5,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use maleicacid_tuner_hal2_common::os_abi::{
     last_errno, raw_ioctl_noarg, raw_ioctl_ptr, raw_ioctl_word,
@@ -18,7 +20,7 @@ use maleicacid_tuner_hal2_common::{
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
 use super::thread_result_owner::{ThreadResultOwner, ThreadResultPoll};
-use super::tune_txn::{BackendTuneOps, BackendTuneOutcome, BackendTuneStep, BackendTuneTxn};
+use super::tune_txn::{apply_backend_tune, BackendTuneOps, BackendTuneStep};
 use crate::dvb;
 use crate::dvb::abi::{
     DtvProperties, DtvProperty, DTV_CLEAR, FE_HAS_CARRIER, FE_HAS_LOCK, FE_READ_STATUS,
@@ -32,7 +34,7 @@ use crate::px4::abi::{
     PTX_GET_TMCC_TSID_LIST, PTX_SET_CHANNEL, PTX_START_STREAMING, PTX_STOP_STREAMING,
 };
 use crate::px4::{classify_tmcc_tsid_read, decode_tmcc_tsid_list, Px4TmccTsidListObservation};
-use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
+use crate::runtime::FrontendSignalState;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendBackendTunePlan {
@@ -62,19 +64,6 @@ impl FrontendBackendTunePlan {
             device_path,
             request,
         }
-    }
-
-    pub fn validate_worker_generation(&self, worker_generation: u64) -> Result<(), HalError> {
-        if self.generation == worker_generation {
-            return Ok(());
-        }
-        Err(HalError::internal(
-            HalInternalKind::InvariantViolation,
-            format!(
-                "frontend backend選局planの世代が一致しません: plan={} worker={}",
-                self.generation, worker_generation
-            ),
-        ))
     }
 }
 
@@ -118,66 +107,27 @@ impl core::fmt::Debug for FrontendBackendSession {
 }
 
 impl FrontendBackendSession {
-    pub fn open_and_submit(plan: &FrontendBackendTunePlan) -> Result<Self, HalError> {
-        Self::open_and_submit_with_previous(plan, None)
-    }
-
-    pub fn open_and_submit_with_previous(
+    fn open_and_submit(
         plan: &FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
-    ) -> Result<Self, HalError> {
-        Self::open_and_submit_with_previous_report(plan, previous_request)
-            .map_err(FrontendBackendSubmitFailure::into_error)
-    }
-
-    pub fn open_and_submit_with_previous_report(
-        plan: &FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, FrontendBackendSubmitFailure> {
-        let mut executor = FrontendBackendTuneExecutor::open(plan.clone(), previous_request)
-            .map_err(|error| FrontendBackendSubmitFailure {
+        let open_failure = |error| FrontendBackendSubmitFailure {
+            generation: plan.generation,
+            error,
+            rollback_succeeded: true,
+            step: None,
+            rollback_failure: None,
+        };
+        let mut executor = FrontendBackendTuneExecutor::open(plan).map_err(open_failure)?;
+        apply_backend_tune(&mut executor, &plan.request).map_err(|failure| {
+            FrontendBackendSubmitFailure {
                 generation: plan.generation,
-                error,
-                rollback_succeeded: true,
-                step: None,
-                rollback_failure: None,
-            })?;
-        let mut txn = BackendTuneTxn::new(plan.frontend_id, plan.generation, plan.request.clone());
-        match txn.apply(&mut executor) {
-            BackendTuneOutcome::Committed { .. } => {
-                executor
-                    .into_session()
-                    .map_err(|error| FrontendBackendSubmitFailure {
-                        generation: plan.generation,
-                        error,
-                        rollback_succeeded: true,
-                        step: None,
-                        rollback_failure: None,
-                    })
+                step: Some(failure.step),
+                error: failure.error,
+                rollback_succeeded: failure.rollback_failure.is_none(),
+                rollback_failure: failure.rollback_failure,
             }
-            BackendTuneOutcome::Failed {
-                step,
-                error,
-                rollback,
-            } => Err(FrontendBackendSubmitFailure {
-                generation: plan.generation,
-                error,
-                rollback_succeeded: rollback.succeeded(),
-                step: Some(step),
-                rollback_failure: rollback.failure().cloned(),
-            }),
-            BackendTuneOutcome::RollbackFailed {
-                step,
-                error,
-                rollback,
-            } => Err(FrontendBackendSubmitFailure {
-                generation: plan.generation,
-                error,
-                rollback_succeeded: false,
-                step: Some(step),
-                rollback_failure: rollback.failure().cloned(),
-            }),
-        }
+        })?;
+        executor.into_session().map_err(open_failure)
     }
 
     pub fn initial_signal_state(&self) -> FrontendSignalState {
@@ -467,13 +417,10 @@ pub(super) enum FrontendBackendSubmitWait {
 }
 
 impl FrontendBackendSubmitTicket {
-    pub fn start(
-        plan: FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
-    ) -> Result<Self, HalError> {
+    pub fn start(plan: FrontendBackendTunePlan) -> Result<Self, HalError> {
         let generation = plan.generation;
         Self::start_with(generation, move || {
-            FrontendBackendSession::open_and_submit_with_previous_report(&plan, previous_request)
+            FrontendBackendSession::open_and_submit(&plan)
         })
     }
 
@@ -842,7 +789,7 @@ struct RealPx4LnbApplyOps<'a> {
     path: &'a FrontendDevicePath,
 }
 
-impl<'a> Px4LnbApplyOps for RealPx4LnbApplyOps<'a> {
+impl Px4LnbApplyOps for RealPx4LnbApplyOps<'_> {
     fn set_extended_lnb_voltage(&mut self, voltage: i32) -> Result<(), HalError> {
         let mut requested = voltage;
         ioctl_ptr(
@@ -977,11 +924,6 @@ fn initial_signal_state_from_observation(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FrontendBackendRollbackSnapshot {
-    previous_request: Option<FrontendTuneRequest>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BackendStreamingState {
     NotStarted,
@@ -989,8 +931,8 @@ enum BackendStreamingState {
 }
 
 struct FrontendBackendTuneExecutor {
-    plan: FrontendBackendTunePlan,
-    previous_request: Option<FrontendTuneRequest>,
+    frontend_id: i32,
+    partial_reception: FrontendIsdbtPartialReceptionRequirement,
     kind: FrontendBackendSessionKind,
     file: Option<File>,
     streaming_state: BackendStreamingState,
@@ -999,10 +941,7 @@ struct FrontendBackendTuneExecutor {
 }
 
 impl FrontendBackendTuneExecutor {
-    fn open(
-        plan: FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
-    ) -> Result<Self, HalError> {
+    fn open(plan: &FrontendBackendTunePlan) -> Result<Self, HalError> {
         let file = open_rw(&plan.device_path)?;
         let kind = match plan.backend {
             FrontendBackendKind::Px4CharDevice => FrontendBackendSessionKind::Px4 {
@@ -1013,8 +952,8 @@ impl FrontendBackendTuneExecutor {
             },
         };
         Ok(Self {
-            plan,
-            previous_request,
+            frontend_id: plan.frontend_id,
+            partial_reception: plan.request.partial_reception,
             kind,
             file: Some(file),
             streaming_state: BackendStreamingState::NotStarted,
@@ -1138,15 +1077,6 @@ impl FrontendBackendTuneExecutor {
         Ok(())
     }
 
-    fn submit_request_for_rollback(
-        &mut self,
-        request: &FrontendTuneRequest,
-    ) -> Result<(), HalError> {
-        self.apply_system_mode_for(request)?;
-        self.apply_channel_for(request)?;
-        self.start_streaming_current()
-    }
-
     fn initial_signal_state_after_submit(&self) -> Result<FrontendSignalState, HalError> {
         match &self.kind {
             FrontendBackendSessionKind::Px4 { control_path } => {
@@ -1189,7 +1119,7 @@ impl FrontendBackendTuneExecutor {
             kind: self.kind,
             file,
             initial_signal_state: self.initial_signal_state,
-            partial_reception: self.plan.request.partial_reception,
+            partial_reception: self.partial_reception,
             px4_channel_apply_result: self.px4_channel_apply_result,
             streaming_started: AtomicBool::new(
                 self.streaming_state == BackendStreamingState::Started,
@@ -1199,14 +1129,6 @@ impl FrontendBackendTuneExecutor {
 }
 
 impl BackendTuneOps for FrontendBackendTuneExecutor {
-    type Snapshot = FrontendBackendRollbackSnapshot;
-
-    fn capture_previous_state(&mut self) -> Result<Self::Snapshot, HalError> {
-        Ok(FrontendBackendRollbackSnapshot {
-            previous_request: self.previous_request.clone(),
-        })
-    }
-
     fn apply_system_mode(&mut self, request: &FrontendTuneRequest) -> Result<(), HalError> {
         self.apply_system_mode_for(request)
     }
@@ -1225,7 +1147,7 @@ impl BackendTuneOps for FrontendBackendTuneExecutor {
 
     fn read_initial_status(&mut self) -> Result<(), HalError> {
         self.initial_signal_state = initial_signal_state_from_observation(
-            self.plan.frontend_id,
+            self.frontend_id,
             self.initial_signal_state_after_submit(),
         );
         Ok(())
@@ -1233,64 +1155,6 @@ impl BackendTuneOps for FrontendBackendTuneExecutor {
 
     fn rollback_stop_streaming(&mut self) -> Result<(), HalError> {
         self.stop_current()
-    }
-
-    fn rollback_restore_previous_state(
-        &mut self,
-        snapshot: &Self::Snapshot,
-    ) -> Result<(), HalError> {
-        match snapshot.previous_request.as_ref() {
-            Some(previous) => self.submit_request_for_rollback(previous),
-            None => Ok(()),
-        }
-    }
-}
-
-pub fn run_frontend_backend_tune_worker(
-    ctx: FrontendWorkerContext,
-    plan: FrontendBackendTunePlan,
-) -> Result<(), HalError> {
-    run_frontend_backend_tune_worker_with_previous(ctx, plan, None)
-}
-
-pub fn run_frontend_backend_tune_worker_with_previous(
-    ctx: FrontendWorkerContext,
-    plan: FrontendBackendTunePlan,
-    previous_request: Option<FrontendTuneRequest>,
-) -> Result<(), HalError> {
-    plan.validate_worker_generation(ctx.generation())?;
-    let session = FrontendBackendSession::open_and_submit_with_previous(&plan, previous_request)?;
-    while !ctx.cancel_requested() {
-        ctx.wait_until(Some(
-            Instant::now()
-                .checked_add(Duration::from_millis(20))
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontendポーリング期限が上限を超えました",
-                    )
-                })?,
-        ));
-    }
-    let reason = ctx.cancel_reason();
-    let completion = if matches!(
-        reason,
-        Ok(Some(
-            super::frontend_worker::FrontendWorkerCancelReason::StopRequested
-        ))
-    ) {
-        ctx.observe_backend_stop(|| session.stop())
-    } else {
-        ctx.observe_backend_stop(|| session.close())
-    };
-    match (reason, completion) {
-        (Ok(_), result) => result,
-        (Err(error), Ok(())) => Err(error),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "frontendの取消し検索とbackend後片付けの両方に失敗しました",
-            primary,
-            cleanup,
-        )),
     }
 }
 
@@ -1483,7 +1347,7 @@ mod tests {
     use maleicacid_tuner_hal2_common::{FrontendStreamIdKind, FrontendSystem};
     use std::thread;
 
-    fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
+    fn test_plan(backend: FrontendBackendKind) -> FrontendBackendTunePlan {
         let request = FrontendTuneRequest {
             system: FrontendSystem::IsdbT,
             frequency: 473_142_857,
@@ -1495,14 +1359,17 @@ mod tests {
             isdbt_layer_settings: Vec::new(),
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
-        let plan = FrontendBackendTunePlan::new(
+        FrontendBackendTunePlan::new(
             10,
             1,
             backend,
             FrontendDevicePath::new("/dev/null"),
             request,
-        );
-        FrontendBackendTuneExecutor::open(plan, None).unwrap()
+        )
+    }
+
+    fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
+        FrontendBackendTuneExecutor::open(&test_plan(backend)).unwrap()
     }
 
     #[test]
@@ -1626,27 +1493,19 @@ mod tests {
             ),
             (FrontendBackendKind::LinuxDvb, BackendTuneStep::ApplyChannel),
         ] {
-            let mut executor = fresh_tune_executor(backend);
-            let mut txn = BackendTuneTxn::new(10, 1, executor.plan.request.clone());
-            // /dev/nullは機器要求をENOTTYで拒否する。不要なSTOPがあれば巻戻しも失敗する。
-            match txn.apply(&mut executor) {
-                BackendTuneOutcome::Failed {
-                    step,
-                    error,
-                    rollback,
-                } => {
-                    assert_eq!(step, expected_step);
-                    assert!(matches!(
-                        error,
-                        HalError::IoctlFailed {
-                            errno: ERRNO_ENOTTY,
-                            ..
-                        }
-                    ));
-                    assert!(rollback.succeeded());
+            let plan = test_plan(backend);
+            let mut executor = FrontendBackendTuneExecutor::open(&plan).unwrap();
+            // /dev/nullは機器要求をENOTTYで拒否する。未開始のストリームを止めると回収も失敗する。
+            let failure = apply_backend_tune(&mut executor, &plan.request).unwrap_err();
+            assert_eq!(failure.step, expected_step);
+            assert!(matches!(
+                failure.error,
+                HalError::IoctlFailed {
+                    errno: ERRNO_ENOTTY,
+                    ..
                 }
-                other => panic!("想定外の結果です: {other:?}"),
-            }
+            ));
+            assert!(failure.rollback_failure.is_none());
             assert_eq!(executor.streaming_state, BackendStreamingState::NotStarted);
         }
     }
@@ -2066,59 +1925,6 @@ mod tests {
         );
         assert!(matches!(plan.backend, FrontendBackendKind::Px4CharDevice));
         assert_eq!(plan.request.stream_id, Some(0x4010));
-    }
-
-    #[test]
-    fn tune_plan_detects_worker_generation_mismatch() {
-        let request = FrontendTuneRequest {
-            system: FrontendSystem::IsdbT,
-            frequency: 473_142_857,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: None,
-            bandwidth_hz: Some(6_000_000),
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception:
-                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
-        let plan = FrontendBackendTunePlan::new(
-            9,
-            55,
-            FrontendBackendKind::LinuxDvb,
-            FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
-            request,
-        );
-        assert!(plan.validate_worker_generation(55).is_ok());
-        assert!(matches!(
-            plan.validate_worker_generation(56),
-            Err(HalError::Internal { .. })
-        ));
-    }
-
-    #[test]
-    fn backend_tune_txn_uses_plan_generation() {
-        let request = FrontendTuneRequest {
-            system: FrontendSystem::IsdbT,
-            frequency: 473_142_857,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: None,
-            bandwidth_hz: Some(6_000_000),
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception:
-                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
-        let plan = FrontendBackendTunePlan::new(
-            10,
-            77,
-            FrontendBackendKind::LinuxDvb,
-            FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
-            request.clone(),
-        );
-        let txn = BackendTuneTxn::new(plan.frontend_id, plan.generation, request);
-        assert_eq!(txn.generation(), plan.generation);
     }
 
     #[test]

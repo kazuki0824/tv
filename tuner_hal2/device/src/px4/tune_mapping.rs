@@ -249,20 +249,6 @@ pub fn map_relative_stream_number_to_px4_slot(
     }
 }
 
-pub fn reportable_bs_tsid_for_scan(
-    _if_hz: u64,
-    raw_stream_id: u32,
-    stream_id_kind: Option<FrontendStreamIdKind>,
-) -> Option<u16> {
-    match stream_id_kind {
-        Some(FrontendStreamIdKind::RelativeStreamNumber) => None,
-        Some(FrontendStreamIdKind::AbsoluteStreamId) | None if raw_stream_id >= 12 => {
-            u16::try_from(raw_stream_id).ok()
-        }
-        Some(FrontendStreamIdKind::AbsoluteStreamId) | None => None,
-    }
-}
-
 // この直渡し経路は、本プロジェクトで採用する px4_drv feat/android-ddk 系を対象にする。
 // 同系ではBS slot >= 8が拒否されず、PTX_SET_CHANNEL.slotがdemod stream_idとして渡される。
 // 公開develop相当driverとの互換目的で、TSIDから相対スロットへの変換表をここへ戻してはならない。
@@ -368,12 +354,6 @@ pub fn map_tune_request_to_px4(request: &FrontendTuneRequest) -> Result<Px4TuneR
     }
 }
 
-pub fn px4_scan_requests(base: &FrontendTuneRequest) -> Result<Vec<FrontendTuneRequest>, HalError> {
-    let candidate = base.clone().normalized_for_non_blind_operation();
-    map_tune_request_to_px4(&candidate)?;
-    Ok(vec![candidate])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,34 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn reports_only_absolute_tsid_for_scan() {
-        assert_eq!(
-            reportable_bs_tsid_for_scan(
-                1_049_480_000,
-                0,
-                Some(FrontendStreamIdKind::RelativeStreamNumber)
-            ),
-            None
-        );
-        assert_eq!(
-            reportable_bs_tsid_for_scan(
-                1_049_480_000,
-                3,
-                Some(FrontendStreamIdKind::AbsoluteStreamId)
-            ),
-            None
-        );
-        assert_eq!(
-            reportable_bs_tsid_for_scan(
-                1_049_480_000,
-                0x4011,
-                Some(FrontendStreamIdKind::AbsoluteStreamId)
-            ),
-            Some(0x4011)
-        );
-    }
-
-    #[test]
     fn absolute_tsid_in_legacy_slot_range_is_unavailable_on_px4() {
         let request = FrontendTuneRequest {
             stream_id: Some(3),
@@ -585,44 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_vts_profile_requests_expand_to_one_px4_scan_candidate() {
-        let isdbt = FrontendTuneRequest {
-            system: FrontendSystem::IsdbT,
-            frequency: 557_142_857,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: None,
-            bandwidth_hz: Some(6_000_000),
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception:
-                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
-        let bs = FrontendTuneRequest {
-            end_frequency: Some(1_049_480_000),
-            ..bs_request(0x4010)
-        };
-        let cs110 = FrontendTuneRequest {
-            system: FrontendSystem::IsdbS,
-            frequency: 1_613_000_000,
-            end_frequency: None,
-            stream_id: None,
-            stream_id_kind: None,
-            bandwidth_hz: None,
-            symbol_rate: None,
-            isdbt_layer_settings: Vec::new(),
-            partial_reception:
-                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
-        assert_eq!(px4_scan_requests(&isdbt).unwrap(), vec![isdbt]);
-        assert_eq!(
-            px4_scan_requests(&bs).unwrap(),
-            vec![bs.normalized_for_non_blind_operation()]
-        );
-        assert_eq!(px4_scan_requests(&cs110).unwrap(), vec![cs110]);
-    }
-
-    #[test]
     fn isdbs_satellite_frequency_validation_uses_unambiguous_nearest_raster_center() {
         assert_eq!(map_bs_if_frequency_to_px4_freq_no(1_049_480_000), Ok(0));
         assert_eq!(map_bs_if_frequency_to_px4_freq_no(1_050_000_000), Ok(0));
@@ -643,17 +557,6 @@ mod tests {
         };
         let mapped = map_tune_request_to_px4(&request).unwrap();
         assert_eq!(mapped.slot, 0x4973);
-    }
-
-    #[test]
-    fn non_blind_scan_ignores_end_frequency() {
-        let request = FrontendTuneRequest {
-            end_frequency: Some(2_053_000_000),
-            ..bs_request(0x4010)
-        };
-        let candidates = px4_scan_requests(&request).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].end_frequency, None);
     }
 }
 

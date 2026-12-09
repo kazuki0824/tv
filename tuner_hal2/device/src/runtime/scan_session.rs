@@ -1,11 +1,6 @@
 //! frontend scan session所有。
 //!
-//! scan sessionは単なるbackend tune loopではなく、candidate順序、現在candidate index、終端phase、終端reasonを所有する。
-//! scan行を完了扱いにするには、callback配送とlive pump統合がこの状態を消費しなければならない。
-
-use maleicacid_tuner_hal2_common::{
-    FrontendScanRequest, FrontendTuneRequest, HalError, HalInternalKind,
-};
+use maleicacid_tuner_hal2_common::{FrontendScanRequest, HalError, HalInternalKind};
 
 use super::FrontendWorkerCancelReason;
 
@@ -58,35 +53,21 @@ impl From<FrontendWorkerCancelReason> for FrontendScanTerminalReason {
 pub struct FrontendScanSession {
     generation: u64,
     scan_request: FrontendScanRequest,
-    candidates: Vec<FrontendTuneRequest>,
-    current_index: usize,
     phase: FrontendScanPhase,
     terminal_reason: Option<FrontendScanTerminalReason>,
 }
 
 impl FrontendScanSession {
-    pub fn start(
-        generation: u64,
-        scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
-    ) -> Result<Self, HalError> {
+    pub fn start(generation: u64, scan_request: FrontendScanRequest) -> Result<Self, HalError> {
         if generation == 0 {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "scan session generation must be non-zero",
             ));
         }
-        if candidates.is_empty() {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "scan session requires at least one explicit candidate",
-            ));
-        }
         Ok(Self {
             generation,
             scan_request,
-            candidates,
-            current_index: 0,
             phase: FrontendScanPhase::Running,
             terminal_reason: None,
         })
@@ -104,36 +85,6 @@ impl FrontendScanSession {
     pub const fn terminal_reason(&self) -> Option<FrontendScanTerminalReason> {
         self.terminal_reason
     }
-    pub const fn current_index(&self) -> usize {
-        self.current_index
-    }
-    pub fn candidates(&self) -> &[FrontendTuneRequest] {
-        &self.candidates
-    }
-
-    pub fn current_candidate(&self) -> Option<&FrontendTuneRequest> {
-        if self.phase.is_terminal() {
-            return None;
-        }
-        self.candidates.get(self.current_index)
-    }
-
-    pub fn advance_after_candidate(&mut self) -> Result<Option<&FrontendTuneRequest>, HalError> {
-        self.ensure_running()?;
-        let next = self.current_index.checked_add(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "scan candidate index overflow",
-            )
-        })?;
-        if next >= self.candidates.len() {
-            self.complete();
-            return Ok(None);
-        }
-        self.current_index = next;
-        Ok(self.candidates.get(self.current_index))
-    }
-
     pub fn cancel(&mut self, reason: FrontendWorkerCancelReason) {
         if self.phase.is_failed() {
             return;
@@ -172,7 +123,7 @@ impl FrontendScanSession {
         self.terminal_reason = Some(FrontendScanTerminalReason::End);
     }
 
-    fn ensure_running(&self) -> Result<(), HalError> {
+    pub(super) fn ensure_running(&self) -> Result<(), HalError> {
         if self.phase != FrontendScanPhase::Running {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -186,7 +137,7 @@ impl FrontendScanSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maleicacid_tuner_hal2_common::{FrontendScanMode, FrontendSystem};
+    use maleicacid_tuner_hal2_common::{FrontendScanMode, FrontendSystem, FrontendTuneRequest};
 
     fn request(frequency: u64) -> FrontendTuneRequest {
         FrontendTuneRequest {
@@ -202,66 +153,55 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         }
     }
-    #[test]
-    fn scan_session_rejects_empty_candidates() {
-        assert!(FrontendScanSession::start(
-            1,
-            (FrontendScanMode::Auto, request(473_142_857)),
-            Vec::new()
-        )
-        .is_err());
-    }
 
     #[test]
-    fn candidate_progression_completes_after_last_candidate() {
-        let mut session = FrontendScanSession::start(
-            4,
-            (FrontendScanMode::Auto, request(473_142_857)),
-            vec![request(473_142_857), request(479_142_857)],
-        )
-        .unwrap();
-        assert_eq!(session.current_candidate().unwrap().frequency, 473_142_857);
-        assert_eq!(
-            session
-                .advance_after_candidate()
-                .unwrap()
-                .unwrap()
-                .frequency,
-            479_142_857
+    fn one_explicit_request_records_one_scan_end_for_its_generation() {
+        use crate::runtime::{FrontendRuntime, FrontendTerminalEventKind};
+        use maleicacid_tuner_hal2_common::FrontendBackendKind;
+
+        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let generation = runtime.checked_next_generation().unwrap();
+        runtime.fence_for_worker_replacement(generation).unwrap();
+        let mut rf = request(473_142_857);
+        rf.end_frequency = Some(479_142_857);
+        let scan_request = (
+            FrontendScanMode::Auto,
+            rf.normalized_for_non_blind_operation(),
         );
-        assert!(session.advance_after_candidate().unwrap().is_none());
+        assert_eq!(scan_request.1.end_frequency, None);
+        runtime
+            .begin_scan_session(generation, scan_request.clone())
+            .unwrap();
+        assert!(runtime.complete_scan_session(generation + 1).is_err());
+        runtime.complete_scan_session(generation).unwrap();
+        assert!(runtime.complete_scan_session(generation).is_err());
+        let snapshot = runtime.snapshot();
+        let session = snapshot.scan_session.unwrap();
+        assert_eq!(session.scan_request(), &scan_request);
         assert_eq!(session.phase(), FrontendScanPhase::Completed);
+        assert_eq!(snapshot.terminal_events.len(), 1);
         assert_eq!(
-            session.terminal_reason(),
-            Some(FrontendScanTerminalReason::End)
+            snapshot.terminal_events[0].kind,
+            FrontendTerminalEventKind::ScanEnd
         );
     }
 
     #[test]
     fn cancellation_preserves_reason() {
-        let mut session = FrontendScanSession::start(
-            5,
-            (FrontendScanMode::Auto, request(473_142_857)),
-            vec![request(473_142_857)],
-        )
-        .unwrap();
+        let mut session =
+            FrontendScanSession::start(5, (FrontendScanMode::Auto, request(473_142_857))).unwrap();
         session.cancel(FrontendWorkerCancelReason::SupersededByNewRequest);
         assert_eq!(session.phase(), FrontendScanPhase::Cancelled);
         assert_eq!(
             session.terminal_reason(),
             Some(FrontendScanTerminalReason::SupersededByNewRequest)
         );
-        assert!(session.current_candidate().is_none());
     }
 
     #[test]
     fn failed_phase_is_not_overwritten_by_cancel_or_complete() {
-        let mut session = FrontendScanSession::start(
-            6,
-            (FrontendScanMode::Auto, request(473_142_857)),
-            vec![request(473_142_857)],
-        )
-        .unwrap();
+        let mut session =
+            FrontendScanSession::start(6, (FrontendScanMode::Auto, request(473_142_857))).unwrap();
         session.fail_backend();
         session.cancel(FrontendWorkerCancelReason::StopRequested);
         session.complete();
@@ -274,15 +214,10 @@ mod tests {
 
     #[test]
     fn locked_reported_waits_for_a_new_scan_continuation() {
-        let mut session = FrontendScanSession::start(
-            7,
-            (FrontendScanMode::Auto, request(473_142_857)),
-            vec![request(473_142_857)],
-        )
-        .unwrap();
+        let mut session =
+            FrontendScanSession::start(7, (FrontendScanMode::Auto, request(473_142_857))).unwrap();
         session.mark_locked_reported().unwrap();
         assert_eq!(session.phase(), FrontendScanPhase::LockedReported);
         assert_eq!(session.terminal_reason(), None);
-        assert!(session.current_candidate().is_none());
     }
 }

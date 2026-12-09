@@ -800,7 +800,6 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
                 maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                 request.clone(),
             ),
-            vec![request],
         )
         .unwrap();
 
