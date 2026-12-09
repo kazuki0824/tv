@@ -1716,7 +1716,6 @@ class PlaybackSurfaceWaitTest {
                 )
             val snapshot =
                 com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot(
-                    1L,
                     programs,
                     1L,
                     listOf(service),

@@ -943,8 +943,14 @@ pub fn build_program_provider_data(
                 .as_ref()
                 .is_some_and(|counts| {
                     (counts.contains_key("extendedItems")
-                        && previous.extended_items.is_empty()
-                        && previous.extended_texts.is_empty())
+                        && !previous
+                            .extended_items
+                            .iter()
+                            .any(|item| item.language_code == language)
+                        && !previous
+                            .extended_texts
+                            .iter()
+                            .any(|text| text.language_code == language))
                         || (counts.contains_key("longTextUtf8Bytes")
                             && legacy_extended_text_may_be_shortened(&previous, &language))
                 });
