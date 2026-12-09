@@ -355,8 +355,7 @@ class NativeAribSiParserCasDiscoveryTest {
     @Test
     fun liveRefreshRetainsOneNativeTransactionAcrossPmtAndEitUpdates() {
         NativeAribSiParser().use { parser ->
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(emptyList()))) == SiStatus.OK)
             val refresh = parser.livePlaybackSnapshot()
@@ -988,8 +987,7 @@ class NativeAribSiParserCasDiscoveryTest {
     fun eitDescriptorFactsSurviveBulkSnapshotAndProgramProviderData() {
         val parser = NativeAribSiParser()
         try {
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(pmtWithComponentTagsBody())) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptorFactsBody())) == SiStatus.OK)
 
@@ -1280,8 +1278,7 @@ class NativeAribSiParserCasDiscoveryTest {
     fun eitDescriptorWithoutMatchingPmtTagRemainsCanonicalProviderData() {
         val parser = NativeAribSiParser()
         try {
-            check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
-            check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
+            announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptorFactsBody())) == SiStatus.OK)
 
