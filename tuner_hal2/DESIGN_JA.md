@@ -16,7 +16,7 @@ TISのRobolectricから起動する試験専用実行器は、既存`host_ci/dem
 
 ホストで置換するものは既存`host_ci/fmq`のメモリ内キューとOS接続部分だけとする。PID選択、section組立、CRC判定、repeat、キューへの書込み、`PipelineGeneratedEvent::SectionPayloadReady`生成は製品処理を使う。各フィルターの容量は65536 byteとし、全入力後にフィルターと対応するホストキューのbyte列を、そのフィルターのevent payload連結と照合してから出力を成功扱いする。登録順序とfilter IDの対応は実行器が保持し、別フィルターのキューとの比較を防ぐ。メモリ内キューの一致を実FMQ共有メモリ／EventFlagの検証と呼ばない。
 
-file末尾では`TsPacketCompletionBuffer::drain_for_boundary()`を使用し、未排出の完全packetも同じ入口へ渡す。残ったbyte数を終了報告へ記録し、短いpacketをゼロ埋めしない。元データを切り詰めたり、繰り返し再生によって末尾と先頭を連結したりしない。停止・解放は既存のtyped操作と所有者に従う。新たな製品用owner、公開テストAPI、環境変数による製品の入力切替、TS／SI parserのコピーを作らない。
+完全packetは`TsPacketCompletionBuffer::push()`が返した時点で同じ入口へ渡し、file末尾では`discard_tail_for_boundary()`が返す未完成byte数を終了報告へ記録する。短いpacketをゼロ埋めしない。元データを切り詰めたり、繰り返し再生によって末尾と先頭を連結したりしない。停止・解放は既存のtyped操作と所有者に従う。新たな製品用owner、公開テストAPI、環境変数による製品の入力切替、TS／SI parserのコピーを作らない。
 
 試験本体、期待値、受信順序、失敗判定は`../tis/DESIGN_JA.md`の「実TSによるホスト結合試験」を参照する。この接続設計は既存の製品共通部品の責務・状態・公開契約を変更しない。
 
@@ -142,6 +142,12 @@ scan時の有限再観測は`service_runtime/src/frontend_worker_txn.rs::observe
 productionのpx4 ISDB-S TMCC observationは `service_runtime/src/frontend_worker_txn.rs` のfrontend workerだけがdevice-adaptation entryを呼び、persistent valueのownerは既存 `device/src/runtime/frontend_runtime.rs::FrontendRuntime` とする。workerは取得結果を直接mutationせず、既存の有限正規入口 `service_runtime/src/frontend_ops.rs::FrontendTuneScanTxn::accept_operation_event()` へtyped eventとして渡す。同entryがcurrent operation generationを再検証した後、`service_runtime/src/boot/frontend_txn.rs::FrontendTxn::record_frontend_stream_id_list()` から `FrontendRuntime::record_stream_id_list()` へ接続する。worker側に第二のlist cache、generation、retry registryを置かない。
 
 AIDL `STREAM_ID_LIST` queryは `ObjectMethodUseCase` のread-only query経路から `FrontendRuntime` snapshotを読むだけとし、query中にdriver I/O、worker起動、state mutationを行わない。scan `INPUT_STREAM_IDS` は同じcommitted valueから `FrontendScanNotification::InputStreamIds` を作り、既存 `FrontendTuneScanTxn::accept_operation_event` / callback delivery pathによるgeneration fenceを迂回しない。device pending (`EAGAIN`) はpersistent failure stateを新設せず未commitのまま扱い、公開semanticsは `../TUNER_HAL_DESIGN_JA.md` を正とする。
+
+### TS入力とFilterの組み立て状態
+
+live readerとPlayback DVRの入力は `TsPacketCompletionBuffer` でバイト列を188バイト単位に分割し、その呼出しで完成したパケットを返す。次回へ持ち越すのは未完成入力と再同期に必要な末尾である。Playbackの配送待ちパケットは `PlaybackConsumeTxn` が所有する。
+
+Demuxの `PacketPipeline` は完成パケットを受け取る。Filterのstop/startでは組み立て途中のPESを保持し、flushでは当該FilterのSECTION/PESと録画indexの部分状態を消去する。FMQの容量不足は書込み前に判定し、書込み後は確定バイト数と起床結果を処理する。
 
 ## 公開メソッドの接続規則
 

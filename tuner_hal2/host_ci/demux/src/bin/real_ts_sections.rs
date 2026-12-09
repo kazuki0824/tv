@@ -143,14 +143,11 @@ impl Capture {
                 self.packet(&packet)?;
             }
         }
-        let drain = completion.drain_for_boundary();
-        for packet in drain.packets {
-            self.packet(&packet)?;
-        }
+        let trailing_bytes = completion.discard_tail_for_boundary();
         if host_ci_queue_snapshots() != self.payloads {
             return Err("queue/event mismatch".into());
         }
-        Ok(drain.malformed_bytes)
+        Ok(trailing_bytes)
     }
 
     fn close(&mut self) -> Vec<String> {

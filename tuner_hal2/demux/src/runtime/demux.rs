@@ -11,9 +11,10 @@ use crate::av::{
     AvHandleReleaseDescriptor, AvHandleReleaseInput, AvHandleReleaseKind, AvHandleReleaseOutcome,
     AvHandleReleaseTxn, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedHandleExport,
 };
+#[cfg(test)]
+use crate::config::ConfigInputPid;
 use crate::config::{
-    AvStreamTypeConfig, ConfigInputPid, FilterDelayHint, FilterDelayReadiness, FilterOpenType,
-    OpenFilterRequest,
+    AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, FilterOpenType, OpenFilterRequest,
 };
 use crate::packet_pipeline::{
     FilterPipelineConfig, PacketPipeline, PipelineBoundaryReason, PipelineDeliveryAction,
@@ -140,7 +141,6 @@ pub enum FilterRuntimeOperationKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterRuntimeOperationStep {
     ValidateState,
-    PipelineStop,
     PipelineFlush,
     QueueClear,
     PendingEventDiscard,
@@ -158,8 +158,6 @@ pub enum FilterRuntimeOperationSkipReason {
     QueueNotPresent,
     QueueClearFailed,
     FilterMissingForOptionalFlush,
-    AlreadyStoppedOrConfigured,
-    OpenStateNoop,
     StopPreservesQueue,
     NoSourceDownstreams,
 }
@@ -1590,9 +1588,7 @@ impl DemuxRuntime {
                 source_filter_generation: source_generation,
             });
         }
-        self.pipeline
-            .remove_filter(filter_id)
-            .map_err(|_| DemuxRuntimeError::pipeline_failed())?;
+        self.pipeline.remove_filter(filter_id);
         self.close_filter_producer_gate(filter_id)?;
         self.filter_producer_gates.remove(&filter_id);
         self.filter_queue_runtimes.remove(&filter_id);
@@ -1935,12 +1931,6 @@ impl DemuxRuntime {
                     filter.note_payload_queued(result.bytes);
                 }
                 Ok(matches!(result.action, FmqDeliveryAction::WakePending))
-            }
-            FmqDeliveryAction::Overflow => {
-                Err(FilterQueuePayloadError::Overflow(DemuxRuntimeError {
-                    kind: DemuxRuntimeErrorKind::QueueCapacityExceeded,
-                    id: Some(filter_id),
-                }))
             }
             FmqDeliveryAction::RuntimeFailed(failure) => {
                 if let Some(filter) = self.filters.get_mut(&filter_id) {
@@ -2298,19 +2288,7 @@ impl DemuxRuntime {
             self.quarantine_filter_runtime(filter_id);
             return Err(DemuxRuntimeError::av_backing_failure(filter_id));
         }
-        if self
-            .pipeline
-            .configure_filter(filter_id, config.clone())
-            .is_err()
-        {
-            if self.close_filter_producer_gate(filter_id).is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
-            if let Some(filter) = self.filters.get_mut(&filter_id) {
-                filter.mark_failed();
-            }
-            return Err(DemuxRuntimeError::pipeline_failed());
-        }
+        self.pipeline.configure_filter(filter_id, config.clone());
         let Some(filter) = self.filters.get_mut(&filter_id) else {
             self.quarantine_filter_runtime(filter_id);
             return Err(DemuxRuntimeError::filter_missing(filter_id));
@@ -2417,9 +2395,6 @@ impl DemuxRuntime {
                 if snapshot.queue_present && !self.filter_queue_runtimes.contains_key(&filter_id) {
                     return Err(DemuxRuntimeError::queue_missing(filter_id));
                 }
-                self.pipeline
-                    .start_filter(filter_id)
-                    .map_err(|_| DemuxRuntimeError::pipeline_failed())?;
                 let filter = self
                     .filters
                     .get_mut(&filter_id)
@@ -2469,15 +2444,6 @@ impl DemuxRuntime {
         };
         match snapshot.state {
             FilterRuntimeState::Started => {
-                if let Err(_error) = self.pipeline.stop_filter(filter_id) {
-                    let error = DemuxRuntimeError::pipeline_failed();
-                    report.failed(FilterRuntimeOperationStep::PipelineStop, error.kind);
-                    report.finish(FilterRuntimeOperationOutcome::Failed {
-                        failed_step: FilterRuntimeOperationStep::PipelineStop,
-                    });
-                    return (report, Err(error));
-                }
-                report.succeeded(FilterRuntimeOperationStep::PipelineStop);
                 report.skipped(
                     FilterRuntimeOperationStep::QueueClear,
                     FilterRuntimeOperationSkipReason::StopPreservesQueue,
@@ -2507,19 +2473,9 @@ impl DemuxRuntime {
                 report.finish(FilterRuntimeOperationOutcome::Committed);
                 (report, Ok(()))
             }
-            FilterRuntimeState::Configured | FilterRuntimeState::Stopped => {
-                report.skipped(
-                    FilterRuntimeOperationStep::PipelineStop,
-                    FilterRuntimeOperationSkipReason::AlreadyStoppedOrConfigured,
-                );
-                report.finish(FilterRuntimeOperationOutcome::Noop);
-                (report, Ok(()))
-            }
-            FilterRuntimeState::Open => {
-                report.skipped(
-                    FilterRuntimeOperationStep::PipelineStop,
-                    FilterRuntimeOperationSkipReason::OpenStateNoop,
-                );
+            FilterRuntimeState::Configured
+            | FilterRuntimeState::Stopped
+            | FilterRuntimeState::Open => {
                 report.finish(FilterRuntimeOperationOutcome::Noop);
                 (report, Ok(()))
             }
@@ -2589,15 +2545,7 @@ impl DemuxRuntime {
     }
 
     pub fn flush_filter_pipeline_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
-        if let (Some(origin), Some(tpid)) = (
-            plan.snapshot.source.source_filter_origin(),
-            plan.snapshot.tpid.and_then(ConfigInputPid::validate_tpid),
-        ) {
-            let origins = [(origin, tpid)];
-            self.pipeline.flush_filter(plan.filter_id, &origins);
-        } else {
-            self.pipeline.clear_filter_state_after_flush(plan.filter_id);
-        }
+        self.pipeline.flush_filter(plan.filter_id);
     }
 
     pub fn clear_filter_fmq_for_queue_cleanup(
@@ -3397,12 +3345,6 @@ impl DemuxRuntime {
                     .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
                 Ok(result.bytes)
             }
-            FmqDeliveryAction::Overflow => {
-                transaction
-                    .abort()
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
-                Ok(0)
-            }
             FmqDeliveryAction::RuntimeFailed(failure) => {
                 let abort_result = transaction.abort();
                 if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
@@ -3834,7 +3776,7 @@ impl DemuxRuntime {
         if !self.filters.contains_key(&sink_filter_id) {
             return Err(DemuxRuntimeError::filter_missing(sink_filter_id));
         }
-        self.pipeline.clear_filter_state_after_flush(sink_filter_id);
+        self.pipeline.flush_filter(sink_filter_id);
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         Ok(PipelineResetReport {
             cleared: true,
@@ -3929,7 +3871,7 @@ impl DemuxRuntime {
             .take_pending_events()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
         self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
-        self.pipeline.clear_filter_state_after_flush(sink_filter_id);
+        self.pipeline.flush_filter(sink_filter_id);
         #[cfg(test)]
         if let Some(queue) = self.filter_queue_mirror.get_mut(&sink_filter_id) {
             queue.clear();
@@ -5177,12 +5119,6 @@ impl DemuxRuntime {
                     dvr.mark_pending_data_ready();
                 }
                 Ok(RecordDvrMirrorWriteOutcome::WakePending)
-            }
-            FmqDeliveryAction::Overflow => {
-                if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
-                    dvr.mark_pending_overflow();
-                }
-                Ok(RecordDvrMirrorWriteOutcome::Overflow)
             }
             FmqDeliveryAction::RuntimeFailed(failure) => {
                 if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {

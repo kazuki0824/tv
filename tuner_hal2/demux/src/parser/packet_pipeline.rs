@@ -3,13 +3,13 @@
 //! TEI / adaptation field / discontinuity / payload有無を1か所で決定する。
 
 use crate::av::AvSharedBackingError;
-use crate::config::{ConfigInputPid, RecordIndexSettings};
+#[cfg(test)]
+use crate::config::ConfigInputPid;
+use crate::config::RecordIndexSettings;
 use crate::parser::record_index::{RecordEventState, RecordIndexParser, TsRecordEventData};
 use crate::runtime::DemuxRuntimeError;
 use crate::ts_core::PesDropReason;
-use maleicacid_tuner_hal2_common::{
-    HalError, TransportStreamPid, TsPacketCompletionBuffer, TS_PACKET_SIZE,
-};
+use maleicacid_tuner_hal2_common::{HalError, TransportStreamPid, TS_PACKET_SIZE};
 use maleicacid_tuner_hal2_descrambler::DescramblerPid;
 use std::collections::BTreeMap;
 
@@ -101,6 +101,7 @@ impl PacketPid {
         Self(pid.to_transport_stream_pid_for_packet_pid_bridge())
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_config_pid(pid: ConfigInputPid) -> Self {
         Self(pid.transport_stream_pid())
     }
@@ -379,22 +380,7 @@ impl PipelineContinuityState {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PipelineResyncState {
-    inner: TsPacketCompletionBuffer,
-}
-
-impl PipelineResyncState {
-    pub fn drain_for_boundary(&mut self) -> maleicacid_tuner_hal2_common::TsPacketBufferDrain {
-        self.inner.drain_for_boundary()
-    }
-}
-
-/// TS入力からcontinuity、section/PES組立、resync状態までを所有する単一入口。
-///
-/// `DemuxHandle` はこの構造体を1つだけ保持し、assembler/tracker/resyncを
-/// 個別フィールドとして持たない。これにより stream境界、source filter経路、
-/// DVR/record配送が同じpacket pipeline状態を共有する。
+/// 完成TSパケットの連続性検査とsection/PES組み立て状態を所有する。
 #[derive(Clone, Debug, Default)]
 pub struct PacketPipeline {
     pub(crate) section_assemblers:
@@ -402,14 +388,10 @@ pub struct PacketPipeline {
     pub(crate) pes_assemblers: BTreeMap<(crate::TsInputOrigin, PacketPid, i32), PipelinePesState>,
     pub(crate) section_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
     pub(crate) pes_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
-    pub(crate) filter_section_flush_generations:
-        BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
-    pub(crate) filter_pes_flush_generations: BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
     pub(crate) record_index_parsers: BTreeMap<i32, RecordIndexParser>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
-    pub(crate) resync: PipelineResyncState,
     diagnostic_counters: PipelineDiagnosticCounters,
 }
 
@@ -851,8 +833,6 @@ pub struct FilterPipelineConfig {
     pub raw: bool,
     pub record_index: Option<RecordIndexSettings>,
 }
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum PipelineError {}
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PipelineBoundaryReason {
     TuneStart,
@@ -1417,11 +1397,7 @@ impl PacketPipeline {
         report
     }
 
-    pub fn configure_filter(
-        &mut self,
-        filter_id: i32,
-        config: FilterPipelineConfig,
-    ) -> Result<(), PipelineError> {
+    pub fn configure_filter(&mut self, filter_id: i32, config: FilterPipelineConfig) {
         self.clear_filter_state(filter_id);
         if let Some(settings) = config.record_index {
             self.record_index_settings.insert(filter_id, settings);
@@ -1434,30 +1410,19 @@ impl PacketPipeline {
             self.record_index_parsers.remove(&filter_id);
             self.record_event_states.remove(&filter_id);
         }
-        Ok(())
     }
-    pub fn start_filter(&mut self, _filter_id: i32) -> Result<(), PipelineError> {
-        Ok(())
-    }
-    pub fn stop_filter(&mut self, _filter_id: i32) -> Result<(), PipelineError> {
-        Ok(())
-    }
-    pub fn remove_filter(&mut self, filter_id: i32) -> Result<(), PipelineError> {
+
+    pub fn remove_filter(&mut self, filter_id: i32) {
         self.clear_filter_state(filter_id);
         self.record_index_parsers.remove(&filter_id);
         self.record_event_states.remove(&filter_id);
         self.record_index_settings.remove(&filter_id);
-        Ok(())
     }
     pub fn clear_filter_state(&mut self, filter_id: i32) {
         self.section_assemblers
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
         self.pes_assemblers
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
-        self.filter_section_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
-        self.filter_pes_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
     }
 
     pub(crate) fn record_index_event_after_record_commit(
@@ -1519,10 +1484,6 @@ impl PacketPipeline {
             .retain(|(stored_origin, _), _| *stored_origin != origin);
         self.pes_assembler_generations
             .retain(|(stored_origin, _), _| *stored_origin != origin);
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
     }
 
@@ -1547,14 +1508,6 @@ impl PacketPipeline {
             });
         self.pes_assembler_generations
             .retain(|(stored_origin, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
                 *stored_origin != origin || *stored_pid != pid
             });
     }
@@ -1629,18 +1582,10 @@ impl PacketPipeline {
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
-            self.filter_section_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
         }
         if pes {
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
-            self.filter_pes_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
         }
@@ -1696,71 +1641,16 @@ impl PacketPipeline {
         Some(next)
     }
 
-    fn current_section_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.section_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn current_pes_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.pes_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn mark_filter_flush_generation_for_origin(
-        &mut self,
-        filter_id: i32,
-        pid: ConfigInputPid,
-        origin: crate::TsInputOrigin,
-    ) {
-        let pipeline_pid = PacketPid::from_config_pid(pid);
-        self.filter_section_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_section_generation_for_config_pid(origin, pid),
-        );
-        self.filter_pes_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_pes_generation_for_config_pid(origin, pid),
-        );
-    }
-
-    pub(crate) fn flush_filter(
-        &mut self,
-        filter_id: i32,
-        origins: &[(crate::TsInputOrigin, ConfigInputPid)],
-    ) {
-        for (origin, pid) in origins.iter().copied() {
-            self.mark_filter_flush_generation_for_origin(filter_id, pid, origin);
-        }
-        self.clear_filter_state_after_flush(filter_id);
-    }
-
-    pub(crate) fn clear_filter_state_after_flush(&mut self, filter_id: i32) {
+    pub(crate) fn flush_filter(&mut self, filter_id: i32) {
         self.clear_filter_state(filter_id);
         self.reset_record_index_state(filter_id);
     }
 
     pub(crate) fn reset_boundary(&mut self) -> PipelineResetReport {
-        let residual = self.resync.drain_for_boundary();
         self.section_assemblers.clear();
         self.pes_assemblers.clear();
         self.section_assembler_generations.clear();
         self.pes_assembler_generations.clear();
-        self.filter_section_flush_generations.clear();
-        self.filter_pes_flush_generations.clear();
         self.continuity_trackers.clear();
         let record_filter_ids = self
             .record_index_settings
@@ -1770,11 +1660,10 @@ impl PacketPipeline {
         for filter_id in record_filter_ids {
             self.reset_record_index_partial_state(filter_id);
         }
-        self.resync = PipelineResyncState::default();
         PipelineResetReport {
             cleared: true,
-            residual_packets: residual.packets.len(),
-            residual_malformed_bytes: residual.malformed_bytes,
+            residual_packets: 0,
+            residual_malformed_bytes: 0,
         }
     }
 }
@@ -1803,13 +1692,6 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_section_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
             self.section_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
@@ -1828,13 +1710,6 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_pes_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
@@ -3093,21 +2968,18 @@ mod keyless_scrambled_policy_tests {
         let packet = payload_packet(0x0100, 0);
         let validated = PacketPipeline::validate_packet(&packet).unwrap();
         let mut pipeline = PacketPipeline::default();
-        pipeline
-            .configure_filter(
-                1,
-                FilterPipelineConfig {
-                    tpid: Some(0x0100),
-                    raw: false,
-                    record_index: Some(RecordIndexSettings {
-                        ts_index_mask: DEMUX_TS_INDEX_FIRST_PACKET
-                            | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-                        sc_index_type: RECORD_SC_TYPE_NONE,
-                        sc_index_mask: 0,
-                    }),
-                },
-            )
-            .unwrap();
+        pipeline.configure_filter(
+            1,
+            FilterPipelineConfig {
+                tpid: Some(0x0100),
+                raw: false,
+                record_index: Some(RecordIndexSettings {
+                    ts_index_mask: DEMUX_TS_INDEX_FIRST_PACKET | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    sc_index_type: RECORD_SC_TYPE_NONE,
+                    sc_index_mask: 0,
+                }),
+            },
+        );
 
         let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
             &validated,

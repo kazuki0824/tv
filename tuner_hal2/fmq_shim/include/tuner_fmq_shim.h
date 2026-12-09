@@ -25,7 +25,6 @@ size_t tuner_fmq_queue_read(tuner_fmq_queue* queue, uint8_t* data, size_t size);
 // 成功時は0、不正引数では-1、libfmqの読取り失敗では-2を返す。
 int tuner_fmq_queue_read_exact(tuner_fmq_queue* queue, uint8_t* data, size_t size);
 int tuner_fmq_queue_wake(tuner_fmq_queue* queue, uint32_t bits);
-int tuner_fmq_queue_wait(tuner_fmq_queue* queue, uint32_t bits, int64_t timeout_ns, uint32_t* state);
 int32_t tuner_fmq_queue_quantum(const tuner_fmq_queue* queue);
 int32_t tuner_fmq_queue_flags(const tuner_fmq_queue* queue);
 size_t tuner_fmq_queue_grantor_count(const tuner_fmq_queue* queue);

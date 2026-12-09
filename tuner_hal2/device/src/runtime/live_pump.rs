@@ -530,23 +530,10 @@ where
         }
     }
 
-    let boundary = completion.drain_for_boundary();
     report.add_malformed(
-        u64::try_from(boundary.malformed_bytes).unwrap_or(u64::MAX),
+        u64::try_from(completion.discard_tail_for_boundary()).unwrap_or(u64::MAX),
         descriptor,
     );
-    if !report.stopped_by_cancel {
-        for packet in &boundary.packets {
-            sink.deliver_ts_packet(packet)?;
-            report.add_packets(1)?;
-            FrontendLivePumpProgress::add(
-                &progress.packets_delivered,
-                &progress.packets_delivered_saturated,
-                1,
-                "packets_delivered",
-            );
-        }
-    }
     Ok(report)
 }
 
