@@ -79,8 +79,7 @@ impl LnbElectricalState {
 pub struct LnbRuntime {
     lnb_id: i32,
     state: LnbRuntimeState,
-    registry_state: LnbElectricalState,
-    backend_committed_state: LnbElectricalState,
+    committed_state: LnbElectricalState,
     callback_registered: bool,
     generation: u64,
     last_failure: Option<LnbFailureRecord>,
@@ -89,12 +88,10 @@ pub struct LnbRuntime {
 
 impl LnbRuntime {
     pub fn new(lnb_id: i32) -> Self {
-        let safe = LnbElectricalState::safe();
         Self {
             lnb_id,
             state: LnbRuntimeState::Open,
-            registry_state: safe,
-            backend_committed_state: safe,
+            committed_state: LnbElectricalState::safe(),
             callback_registered: false,
             generation: 0,
             last_failure: None,
@@ -108,11 +105,8 @@ impl LnbRuntime {
     pub fn state(&self) -> LnbRuntimeState {
         self.state
     }
-    pub fn registry_state(&self) -> LnbElectricalState {
-        self.registry_state
-    }
-    pub fn backend_committed_state(&self) -> LnbElectricalState {
-        self.backend_committed_state
+    pub fn committed_state(&self) -> LnbElectricalState {
+        self.committed_state
     }
     pub fn callback_registered(&self) -> bool {
         self.callback_registered
@@ -169,8 +163,7 @@ impl LnbRuntime {
 
     /// backend確認済みapplyをallocationや追加I/Oなしで完了する。
     pub(crate) fn commit_successful_apply(&mut self, state: LnbElectricalState, generation: u64) {
-        self.backend_committed_state = state;
-        self.registry_state = state;
+        self.committed_state = state;
         self.generation = generation;
         self.state = LnbRuntimeState::Open;
     }
@@ -226,8 +219,7 @@ impl LnbRuntime {
 
     /// backend確認済みcloseをallocationや追加I/Oなしで完了する。
     pub(crate) fn commit_successful_close(&mut self, state: LnbElectricalState) {
-        self.backend_committed_state = state;
-        self.registry_state = state;
+        self.committed_state = state;
         self.state = LnbRuntimeState::Closed;
         self.callback_registered = false;
     }

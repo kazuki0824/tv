@@ -264,12 +264,11 @@ fn close_lnb_runtime_with_authority(
     runtime: &SharedLnbRuntime,
     lnb_id: i32,
     authority: LnbPhysicalIoAuthority,
-    reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
 ) -> Result<(), HalError> {
     authority.execute(|permit| {
         let prepared = lock_shared_lnb_runtime(runtime)?
             .lnb_mutation_context()
-            .prepare_lnb_lifecycle_close(lnb_id, reason)?;
+            .prepare_lnb_lifecycle_close(lnb_id)?;
         let executed = prepared.execute(&permit);
         lock_shared_lnb_runtime(runtime)?
             .lnb_mutation_context()
@@ -296,12 +295,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (lnb_id, authority)
     };
-    close_lnb_runtime_with_authority(
-        &runtime,
-        lnb_id,
-        authority,
-        maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
-    )?;
+    close_lnb_runtime_with_authority(&runtime, lnb_id, authority)?;
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
     for frontend_id in guard
         .registry()
@@ -317,12 +311,7 @@ pub fn close_lnb_after_root_open_rollback_use_case(
     lnb_id: i32,
 ) -> Result<(), HalError> {
     let authority = lnb_io_authority_for_runtime_id(&runtime, lnb_id)?;
-    close_lnb_runtime_with_authority(
-        &runtime,
-        lnb_id,
-        authority,
-        maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
-    )?;
+    close_lnb_runtime_with_authority(&runtime, lnb_id, authority)?;
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
     for frontend_id in guard
         .registry()
@@ -345,14 +334,8 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     };
     let mut outcomes = Vec::with_capacity(owned_lnb_ids.len());
     for lnb_id in owned_lnb_ids {
-        let result = lnb_io_authority_for_runtime_id(&runtime, lnb_id).and_then(|authority| {
-            close_lnb_runtime_with_authority(
-                &runtime,
-                lnb_id,
-                authority,
-                maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
-            )
-        });
+        let result = lnb_io_authority_for_runtime_id(&runtime, lnb_id)
+            .and_then(|authority| close_lnb_runtime_with_authority(&runtime, lnb_id, authority));
         outcomes.push((lnb_id, result));
     }
     if outcomes.iter().all(|(_, result)| result.is_ok()) {
@@ -459,7 +442,7 @@ mod wp_r11_lnb_apply_tests {
             HalError::Unsupported("LNB voltage is unavailable for this fixed profile")
         );
         let lnb = runtime.registry().lnb_runtime(LnbRuntimeId(10001)).unwrap();
-        assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+        assert_eq!(lnb.committed_state(), LnbElectricalState::safe());
     }
 
     #[test]
@@ -476,7 +459,7 @@ mod wp_r11_lnb_apply_tests {
 
         assert!(matches!(err, HalError::Internal { .. }));
         let lnb = runtime.registry().lnb_runtime(LnbRuntimeId(10001)).unwrap();
-        assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+        assert_eq!(lnb.committed_state(), LnbElectricalState::safe());
         assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
     }
 
@@ -492,7 +475,7 @@ mod wp_r11_lnb_apply_tests {
             Some(LnbRuntimeId(10001))
         );
         let lnb = runtime.registry().lnb_runtime(LnbRuntimeId(10001)).unwrap();
-        assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+        assert_eq!(lnb.committed_state(), LnbElectricalState::safe());
         assert_ne!(lnb.state(), LnbRuntimeState::Quarantined);
         assert_eq!(
             runtime

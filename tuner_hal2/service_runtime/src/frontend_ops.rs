@@ -481,7 +481,7 @@ impl FrontendTuneScanTxn {
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
                 let already_applied = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
-                        && lnb.registry_state().voltage
+                        && lnb.committed_state().voltage
                             == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
                 });
                 if already_applied {
@@ -599,7 +599,7 @@ impl FrontendTuneScanTxn {
                     return Ok(());
                 }
                 let state_is_safe = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
-                    lnb.registry_state() == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
+                    lnb.committed_state() == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
                 });
                 let remaining = match guard
                     .registry_mut()
