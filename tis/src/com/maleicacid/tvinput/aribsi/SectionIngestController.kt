@@ -168,6 +168,7 @@ class SectionIngestController(
         snapshot: ServiceRegistrationSnapshot,
         preferred: Set<ServiceKey>,
         priorOrder: List<TsPid>,
+        eitPfActualOnly: Boolean,
     ): List<TsPid> {
         val actual = snapshot.actualTransports.singleOrNull()
         val facts =
@@ -184,16 +185,19 @@ class SectionIngestController(
         val requested = mutableSetOf<TsPid>()
         for (key in targets) {
             val fact = facts[key]
-            val pids = EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4)
+            val pids =
+                EpgSectionPolicy.terrestrialPids(fact?.eitLayerFlags ?: 4).filter {
+                    fact?.eitPresentFollowing != false ||
+                        (!eitPfActualOnly && it == TsPid.EIT && fact.eitSchedule != false)
+                }
             requested += pids
             if (fact?.eitPresentFollowing == true) pending += pids.filter { (key to it) !in complete }
         }
-        val flags = facts.values.fold(0) { value, fact -> value or (fact.eitLayerFlags ?: 4) }
-        val declared = if (facts.isEmpty()) listOf(TsPid.EIT) else EpgSectionPolicy.terrestrialPids(flags)
+        if (targets.isEmpty()) return listOf(TsPid.EIT)
         val order = (priorOrder + EpgSectionPolicy.terrestrialPids(7)).distinct()
         // 初回は未取得を優先し、枠不足の継続時は既取得層の更新も妨げない。
         val initialPriority = if (priorOrder.isEmpty()) order.filter { it in pending } else emptyList()
-        return (initialPriority + order.filter { it in requested } + declared).distinct()
+        return (initialPriority + order.filter { it in requested }).distinct()
     }
 
     fun diagnosticSummary(): String =
