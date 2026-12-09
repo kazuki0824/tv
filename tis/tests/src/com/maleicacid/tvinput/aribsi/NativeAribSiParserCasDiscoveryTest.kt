@@ -691,6 +691,7 @@ class NativeAribSiParserCasDiscoveryTest {
     @Test
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
         verifyUnannouncedEitRequiresReacquisition()
+        verifyStoppedScheduleKeepsActualPfHistory()
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -720,11 +721,61 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
                 val after = parser.takeProgramPublishSnapshot()
                 check(after.eitInstances.none { it.pid == TsPid.L_EIT })
-                check(parser.serviceRegistrationSnapshot().eitInstances.any { it.pid == TsPid.L_EIT })
+                check(parser.serviceRegistrationSnapshot().eitInstances.none { it.pid == TsPid.L_EIT })
                 check(after.events.size == 2 && after.events.all { it.source.pid == TsPid.EIT })
                 val window = after.updateWindows.single()
                 check(window.deletionAuthoritative && window.validProgramStableIdentities.size == 2)
+                send(TsPid.L_EIT, 0, 7)
+                sdt[5] = 0xc5
+                sdt[7] = 1
+                check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+                check(parser.takeProgramPublishSnapshot().events.none { it.source.pid == TsPid.L_EIT })
+                sdt[5] = 0xc7
+                sdt[7] = 0
+                sdt[13] = 0xf5
+                check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+                val waiting = parser.takeProgramPublishSnapshot()
+                check(waiting.eitInstances.none { it.pid == TsPid.L_EIT })
+                check(waiting.authoritativeProgramKeysByService.isEmpty())
+                send(TsPid.L_EIT, 0, 8)
+                send(TsPid.L_EIT, 1, 9)
+                val resumed = parser.takeProgramPublishSnapshot()
+                check(resumed.authoritativeProgramKeysByService.isNotEmpty())
+                val lowIds = resumed.events.filter { it.source.pid == TsPid.L_EIT }.map { it.eventId }
+                check(lowIds == listOf(0x1208, 0x1209))
             }
+        }
+    }
+
+    private fun verifyStoppedScheduleKeepsActualPfHistory() {
+        NativeAribSiParser().use { parser ->
+            val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also { it[13] = 0xf3 }
+            val pf = eitWithDescriptors(emptyList())
+            val emptySchedule =
+                pf
+                    .take(14)
+                    .toMutableList()
+                    .also {
+                        it[0] = 0x50
+                        it[13] = 0x50
+                        setSectionLength(it, 0xf0)
+                    }.toIntArray()
+            check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.EIT, section(pf)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.EIT, section(emptySchedule)) == SiStatus.OK)
+            val initial = parser.takeProgramPublishSnapshot().updateWindows.single()
+            pf[5] = 0xc3
+            pf[15] = 0x35
+            pf[18] = 0x13
+            check(parser.ingestSection(TsPid.EIT, section(pf)) == SiStatus.OK)
+            sdt[5] = 0xc3
+            sdt[13] = 0xf1
+            check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
+            val updated = parser.takeProgramPublishSnapshot()
+            val window = updated.updateWindows.single()
+            check(updated.eitInstances.none { it.tableId == 0x50 })
+            check(window.deletionAuthoritative && window.windowStartMillis == initial.windowStartMillis)
+            check(window.windowEndMillis - window.windowStartMillis == 5_400_000L)
         }
     }
 

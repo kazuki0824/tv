@@ -195,6 +195,7 @@ private fun EitInstanceDto.toDomain(): EitInstanceState =
         serviceKey = ServiceKey(originalNetworkId, transportStreamId, serviceId),
         tableId = tableId,
         version = version,
+        acquisitionSequence = acquisitionSequence,
         currentNextIndicator = currentNextIndicator,
         lastSectionNumber = lastSectionNumber,
         receivedSections = receivedSections,

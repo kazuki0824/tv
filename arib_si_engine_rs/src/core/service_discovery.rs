@@ -1259,7 +1259,15 @@ impl ServiceDiscoveryCollector {
             .engine
             .services
             .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
-            .filter_map(|((_, _, sid), service)| Some((*sid, service.actual_sdt_eit_flags?)));
+            .filter_map(|((_, _, sid), service)| {
+                let flags = service.actual_sdt_eit_flags?;
+                let flags = if self.discovery_profile == DiscoveryProfile::IsdbT {
+                    flags
+                } else {
+                    flags | 0x1c
+                };
+                Some((*sid, flags))
+            });
         Some((tsid, onid, flags))
     }
 

@@ -1068,6 +1068,26 @@ class TvProviderWriterProgramsTest {
         check(scheduled.inserted == 1 && scheduled.committedActualScheduleServiceKeys == setOf(program.serviceKey))
         val repeated = publish(0x50)
         check(repeated.changed == 0 && repeated.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        val next =
+            program.copy(
+                eventId = 12,
+                stableIdentity = program.stableIdentity.replace("" eventId ":10", "" eventId ":12"),
+                startTimeMillis = program.startTimeMillis + program.durationMillis,
+                source = program.source.copy(tableId = 0x50),
+            )
+        val detail =
+            program.copy(
+                startTimeMillis = next.startTimeMillis + next.durationMillis,
+                source = program.source.copy(tableId = 0x58),
+            )
+        val partial =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(next, detail),
+                setOf(program.serviceKey),
+            )
+        check(partial.failures.isEmpty() && partial.inserted == 1 && partial.committedServiceKeys.isEmpty())
+        check(partial.committedActualScheduleServiceKeys == setOf(program.serviceKey))
     }
 
     private fun verifyExplicitEmptySupplementalColumns() {

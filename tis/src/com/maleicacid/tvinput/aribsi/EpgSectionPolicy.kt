@@ -44,6 +44,8 @@ internal object EpgSectionPolicy {
     @Suppress("MagicNumber")
     fun isOtherTransport(tableId: Int): Boolean = tableId == PF_OTHER || tableId in 0x60..0x6f
 
+    const val SCHEDULE_ACTUAL_FIRST = 0x50
+
     const val PF_OTHER = 0x4f
 
     @Suppress("MagicNumber")

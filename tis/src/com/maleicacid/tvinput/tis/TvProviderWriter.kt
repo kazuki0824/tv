@@ -591,9 +591,7 @@ class TvProviderWriter private constructor(
                                     writeValues.put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
                                 }
                             }
-                        if (!blocked && EpgSectionPolicy.isSchedule(program.source.tableId) &&
-                            !EpgSectionPolicy.isOtherTransport(program.source.tableId)
-                        ) {
+                        if (!blocked && program.source.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST) {
                             hasActualScheduleRow = true
                         }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。

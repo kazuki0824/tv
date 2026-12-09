@@ -782,7 +782,7 @@ fn build_eit_instance<'local>(
     let result = new_generated(
         env,
         "EitInstanceDto",
-        "(IIIIIIZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
+        "(IIIIIIJZILjava/util/List;Ljava/util/List;Ljava/util/List;ZZ)V",
         &[
             JValue::Int(value.pid),
             JValue::Int(value.original_network_id),
@@ -790,6 +790,7 @@ fn build_eit_instance<'local>(
             JValue::Int(value.service_id),
             JValue::Int(value.table_id),
             JValue::Int(value.version),
+            JValue::Long(value.acquisition_sequence),
             JValue::Bool(u8::from(value.current_next_indicator)),
             JValue::Int(value.last_section_number),
             JValue::Object(&received),

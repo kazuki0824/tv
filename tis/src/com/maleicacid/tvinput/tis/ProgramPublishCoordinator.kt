@@ -221,6 +221,12 @@ class ProgramPublishCoordinator(
                     it in eligibleTargetServiceKeys && it !in failedServiceKeys
                 }
             }
+        val committedActualScheduleServiceKeys =
+            if (result.failures.any { it.serviceKey == null }) {
+                emptySet()
+            } else {
+                result.storedActualScheduleServiceKeys.intersect(eligibleTargetServiceKeys) - failedServiceKeys
+            }
         removeRetryWindows(succeededWindows)
         // 優先度によるLIVEの保存省略も正常評価とする。起動時取得の完了は実際に確定した対象だけを数える。
         if (live) lastLivePublication = livePublication.takeIf { result.failures.isEmpty() }
@@ -235,7 +241,7 @@ class ProgramPublishCoordinator(
             committedServiceCount = (committedEligibleServiceKeys + committedActualPfServiceKeys).size,
             committedServiceKeys = committedEligibleServiceKeys,
             committedActualPfServiceKeys = committedActualPfServiceKeys,
-            committedActualScheduleServiceKeys = result.storedActualScheduleServiceKeys.intersect(committedEligibleServiceKeys),
+            committedActualScheduleServiceKeys = committedActualScheduleServiceKeys,
         )
     }
 

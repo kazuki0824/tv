@@ -241,6 +241,7 @@ pub struct EitInstanceDto {
     pub service_id: i32,
     pub table_id: i32,
     pub version: i32,
+    pub acquisition_sequence: i64,
     pub current_next_indicator: bool,
     pub last_section_number: i32,
     pub received_sections: Vec<i32>,

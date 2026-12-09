@@ -349,6 +349,7 @@ pub fn eit_instance(value: &EitInstanceState) -> EitInstanceDto {
         service_id: i32::from(value.service_id),
         table_id: i32::from(value.table_id),
         version: i32::from(value.version),
+        acquisition_sequence: value.acquisition_sequence,
         current_next_indicator: value.current_next_indicator,
         last_section_number: i32::from(value.last_section_number),
         received_sections: value

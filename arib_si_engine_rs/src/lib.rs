@@ -181,7 +181,7 @@ impl ParserState {
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
                 return self.last_status;
             }
-            if self.eit_instances.is_section_announced(section) {
+            if self.eit_instances.is_section_announced(pid, section) {
                 if !self.eit_instances.admits_section_at(
                     pid,
                     section,
@@ -191,7 +191,8 @@ impl ParserState {
                     self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                     return self.last_status;
                 }
-                self.eit_instances.ingest_at(pid, section, now);
+                self.eit_instances
+                    .ingest_at(pid, section, now, self.sections_seen);
             }
         }
         let Some(next_sections_seen) = self.sections_seen.checked_add(1) else {
@@ -246,15 +247,9 @@ impl ParserState {
                 return self.last_status;
             }
             let changed = self.collector.push_section_at(pid, section, now);
-            let retired_eit = changed
-                && table_id == 0x42
-                && self.collector.confirmed_sdt_eit_flags(section).is_some_and(
-                    |(tsid, onid, flags)| self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags),
-                );
-            if retired_eit {
-                self.advance_collection_generation();
-                if self.identity_exhausted {
-                    return STATUS_INTERNAL_ERROR;
+            if changed && table_id == 0x42 {
+                if let Some((tsid, onid, flags)) = self.collector.confirmed_sdt_eit_flags(section) {
+                    self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags);
                 }
             }
             self.last_status = if malformed_descriptor_loop {
