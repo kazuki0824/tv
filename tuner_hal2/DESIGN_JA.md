@@ -263,7 +263,7 @@ AIDL cleanup reaperの容量満杯時、`aidl_service/src/cleanup_reaper.rs::Cle
 
 | 責務 | 実装所有者・対応箇所 |
 |---|---|
-| 能力選択とFMQ配送の共通エラー表現 | `common/src/lib.rs::{CapabilitySelectionError, CapabilityClosure, FmqFailureKind, HalError}`。能力選択側は`service_runtime/src/capability_selection.rs`と`capability_snapshot.rs`、配送側の変換は`service_runtime/src/boot.rs::demux_runtime_error_to_hal`、公開状態への変換は`binder_adapter/src/status.rs` |
+| 能力選択とFMQ配送の共通エラー表現 | `common/src/lib.rs::{FmqFailureKind, HalError}`。能力選択側は`service_runtime/src/capability_snapshot.rs`、配送側の変換は`service_runtime/src/boot.rs::demux_runtime_error_to_hal`、公開状態への変換は`binder_adapter/src/status.rs` |
 | 機器探索と探索段階の診断との接続 | `aidl_service/src/service_entry.rs`、`service_runtime/src/boot.rs::FrontendProbeOutcome::DeviceProbeFailed`、`service_runtime/src/diagnostics.rs::StartupDiagnosticRecord::DeviceProbeFailed` |
 | サービス異常時状態と診断参照 | 上表の`ServiceFailureState` A状態正本へ接続する。読取り結果は`ServiceFailureSnapshot`であり、状態変更権限を持たない。 |
 | DVR通知の回収ワーカーと汎用管理部との接続 | `aidl_service/src/dvr_callback_delivery.rs::start_dvr_status_notifier_reaper`から、上表の`WorkerRuntime`所有者に従属する`WorkerRuntimeSupervisor::{start_worker, notify_worker, worker_terminal_result}`へ接続。停止・待機の参照は同所有者の`WorkerContext`、終了結果の分類は上表の`WorkerFailureClassifier` |

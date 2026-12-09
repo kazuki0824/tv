@@ -591,7 +591,7 @@ pub enum HalError {
         producer_release: bool,
         drain_rollback: bool,
     },
-    CapabilitySelectionFailed(CapabilitySelectionError),
+    CapabilitySelectionFailed(&'static str),
     FmqDeliveryFailed {
         kind: FmqFailureKind,
         object_id: Option<i32>,
@@ -808,11 +808,7 @@ impl fmt::Display for HalError {
                     "TunerServiceRuntimeのロックが汚染されています: 操作={operation}"
                 )
             }
-            HalError::CapabilitySelectionFailed(error) => write!(
-                f,
-                "能力選択に失敗しました: 理由={} 返却順={:?}",
-                error.reason, error.returned_in_order
-            ),
+            HalError::CapabilitySelectionFailed(reason) => write!(f, "能力選択に失敗しました: 理由={reason}"),
             HalError::FmqDeliveryFailed { kind, object_id } => {
                 write!(
                     f,
@@ -958,26 +954,6 @@ pub enum FmqFailureKind {
     WriteFailed,
     ShortWrite,
     EventFlagWakeFailed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum CapabilityClosure {
-    Frontend(i32),
-    DemuxBase,
-    TsFilter,
-    SectionFilter,
-    PcrFilter,
-    Pes,
-    AudioAv,
-    VideoAv,
-    PlaybackDvr,
-    RecordDvr,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CapabilitySelectionError {
-    pub reason: &'static str,
-    pub returned_in_order: Vec<CapabilityClosure>,
 }
 
 #[cfg(test)]
