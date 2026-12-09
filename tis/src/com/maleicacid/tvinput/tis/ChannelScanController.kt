@@ -9,6 +9,7 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.SectionIngestController
@@ -24,6 +25,7 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.db.ProgramRecord
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -445,9 +447,8 @@ class ChannelScanController(
         for (candidate in candidates) {
             if (cancelled.get() || terminalResourceLostObserved) break
             val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
-            if (candidate.kind in setOf(ScanCandidateKind.ISDB_S_BS, ScanCandidateKind.ISDB_S_110CS) &&
-                coveredOtherServices.containsAll(requiredServiceKeys)
-            ) {
+            val satellite = candidate.kind.isSatellite()
+            if (satellite && coveredOtherServices.containsAll(requiredServiceKeys)) {
                 continue
             }
             scannedCandidates++
@@ -510,7 +511,6 @@ class ChannelScanController(
                         diagnostics += resourceLostDiagnostic(candidate, tune.generation)
                         break
                     }
-                    val satellite = candidate.kind == ScanCandidateKind.ISDB_S_BS || candidate.kind == ScanCandidateKind.ISDB_S_110CS
                     if (satellite) coveredOtherServices += publishResult.coveredOtherServices
                     committedServiceKeys += publishResult.completedOnTune(requiredServiceKeys, satellite)
                     val candidateSuccessfullyPublished =
@@ -730,12 +730,6 @@ class ChannelScanController(
             )
         if (result.skippedNoChannel > 0) Log.d(LogTags.TIS, "$mode で未登録channelのeventをskipしました skipped=${result.skippedNoChannel}")
         if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "TvProvider program 登録失敗=${result.failures}")
-        val otherTables = transaction.eitInstances.groupBy { it.serviceKey }
-        val otherPfKeys = allPrograms.filter { it.source.tableId == EpgSectionPolicy.PF_OTHER }.mapTo(mutableSetOf()) { it.serviceKey }
-        val covered =
-            result.committedServiceKeys.intersect(otherPfKeys).filterTo(mutableSetOf()) {
-                EpgSectionPolicy.coversOtherTransport(otherTables[it].orEmpty())
-            }
         // 直接選局では、完了したp/fの公開根拠か現在SDTのp/f非送出が必要。
         val committedDirect =
             if (mode == PublishMode.BOOT_EPG_SYNC) {
@@ -767,9 +761,34 @@ class ChannelScanController(
             result.failures,
             if (mode == PublishMode.BOOT_EPG_SYNC) committedDirect.isNotEmpty() else result.hasCommittedTarget,
             committedDirect,
-            covered,
+            coveredOtherTransportServices(mode, transaction.eitInstances, allPrograms, result.committedServiceKeys),
         )
     }
+
+    private fun coveredOtherTransportServices(
+        mode: PublishMode,
+        instances: List<EitInstanceState>,
+        programs: List<ProgramRecord>,
+        committedServiceKeys: Set<ServiceKey>,
+    ): Set<ServiceKey> {
+        val maintenance = mode == PublishMode.BOOT_EPG_SYNC || mode == PublishMode.BACKGROUND_CHANNEL_MAINTENANCE
+        if (!maintenance || !currentCandidate?.kind.isSatellite()) return emptySet()
+
+        val otherTables = instances.groupBy { it.serviceKey }
+        val otherPfKeys =
+            programs
+                .filter { it.source.tableId == EpgSectionPolicy.PF_OTHER }
+                .mapTo(mutableSetOf()) { it.serviceKey }
+        return committedServiceKeys.intersect(otherPfKeys).filterTo(mutableSetOf()) {
+            EpgSectionPolicy.coversOtherTransport(otherTables[it].orEmpty())
+        }
+    }
+
+    private fun ScanCandidateKind?.isSatellite(): Boolean =
+        when (this) {
+            ScanCandidateKind.ISDB_S_BS, ScanCandidateKind.ISDB_S_110CS -> true
+            else -> false
+        }
 
     private fun expectedSmdBroadcastSystem(candidate: ScanCandidate): BroadcastSystem =
         requireNotNull(ServicePolicyEvaluator.expectedSmdBroadcastSystem(discoveryProfile(candidate.kind)))
