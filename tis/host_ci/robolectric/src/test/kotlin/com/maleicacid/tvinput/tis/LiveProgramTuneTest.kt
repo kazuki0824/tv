@@ -156,7 +156,10 @@ class LiveProgramTuneTest {
             TunerController.AvStreamSelection(
                 key,
                 null,
-                snapshot.services.single { it.serviceKey == key }.streams.single(),
+                snapshot.services
+                    .single { it.serviceKey == key }
+                    .streams
+                    .single(),
                 null,
             )
         val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
