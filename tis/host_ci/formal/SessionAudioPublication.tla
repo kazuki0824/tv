@@ -5,8 +5,8 @@ CONSTANT RefreshOnGeneration
 VARIABLES current, output, accepted, pending, published, selected, refresh
 vars == <<current, output, accepted, pending, published, selected, refresh>>
 
-(* One route regeneration with an already available output. The TIF owner
-   can consume the coalesced notification before or after accepting the route. *)
+(* 出力が準備済みの経路再生成を扱う。TIFの所有者は経路を受理する前後どちらでも
+   集約済みの通知を消費できる。 *)
 Modes == {"main", "sub", "main_sub"}
 TargetTracks == IF output \in Modes THEN Modes ELSE {"physical"}
 Init ==
