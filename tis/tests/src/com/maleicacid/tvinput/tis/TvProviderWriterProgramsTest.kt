@@ -903,7 +903,7 @@ class TvProviderWriterProgramsTest {
             val refreshed = basic.copy(descriptors = basic.descriptors.copy(shortEvents = listOf(short)))
             repeat(2) {
                 check(writer.upsertPrograms(listOf(refreshed)).failures.isEmpty())
-                check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == "$details\n$free")
+                check(row().getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION) == full)
             }
             val frenchDescriptors = basic.descriptors.copy(shortEvents = listOf(short.copy(languageCode = "fra")))
             val french = refreshed.copy(descriptors = frenchDescriptors)

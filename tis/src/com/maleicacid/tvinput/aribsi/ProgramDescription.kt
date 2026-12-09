@@ -10,10 +10,7 @@ data class ProgramDescription(
     private val language: String?
         get() = shortLanguage ?: extendedTexts.firstOrNull()?.first ?: extendedItems.firstOrNull()?.languageCode
 
-    fun render(): String = renderDetails(details())
-
-    private fun renderDetails(details: String): String =
-        (listOf(details) + supplements.lines()).filter(String::isNotBlank).joinToString("\n")
+    fun render(): String = (listOf(details()) + supplements.lines()).filter(String::isNotBlank).joinToString("\n")
 
     private fun details(): String {
         val selected = language
@@ -57,23 +54,9 @@ data class ProgramDescription(
 
     data class Merge(
         val current: ProgramDescription,
-        val previousSupplements: Supplements?,
+        val retainExistingDescription: Boolean,
     ) {
-        fun render(
-            existing: String?,
-            detailOnly: Boolean = false,
-        ): String {
-            if (existing == null || previousSupplements == null) return current.render()
-            // Rustで表示言語の保持が確定済み。BLOBで切り詰められた本文は標準列の書式のまま使う。
-            val suffix = previousSupplements.lines().joinToString("\n")
-            return when {
-                detailOnly -> existing
-                suffix.isEmpty() -> current.renderDetails(existing)
-                existing == suffix -> current.renderDetails("")
-                existing.endsWith("\n$suffix") -> current.renderDetails(existing.removeSuffix("\n$suffix"))
-                else -> existing
-            }
-        }
+        fun render(existing: String?): String = existing?.takeIf { retainExistingDescription } ?: current.render()
     }
 
     companion object {

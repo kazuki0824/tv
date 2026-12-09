@@ -889,18 +889,38 @@ pub fn build_program_provider_data(
         let updated_languages =
             updated_detail_languages(&mut data, Some(&previous), &observed_schedule);
         describe |= !updated_languages.is_empty() || description_language(&previous).is_some();
-        retained_display = description_language(&previous)
-            .filter(|language| !updated_languages.contains(*language))
-            .map(|language| (language.to_owned(), description_supplement_facts(&previous)));
+        let previous_display = description_language(&previous).map(str::to_owned);
+        let legacy_detail_drops = previous
+            .diagnostics
+            .provider_data_detail_drops
+            .as_ref()
+            .map_or(true, |drops| drops.contains_key(""));
+        let mut detail_drops = previous
+            .diagnostics
+            .provider_data_detail_drops
+            .take()
+            .unwrap_or_default();
+        detail_drops
+            .retain(|language, _| valid_iso639(language) && !updated_languages.contains(language));
+        if let Some(language) =
+            previous_display.filter(|language| !updated_languages.contains(language))
+        {
+            // 旧v1で詳細の欠落先が不明なら、旧標準列を保持する判断にだけ使う。
+            let legacy_drops = previous
+                .diagnostics
+                .provider_data_dropped_counts
+                .as_ref()
+                .is_some_and(|counts| {
+                    counts.contains_key("extendedItems") || counts.contains_key("longTextUtf8Bytes")
+                });
+            if detail_drops.contains_key(&language) || (legacy_detail_drops && legacy_drops) {
+                detail_drops.entry(language.clone()).or_default();
+                retained_display = Some(language);
+            }
+        }
         let retain_short_events = retain_missing_short_events
             && data.short_events.is_empty()
             && !previous.short_events.is_empty();
-        let (retained_counts, detail_drops) = retained_program_drops(
-            &mut previous,
-            &updated_languages,
-            update_only_extended,
-            retain_short_events,
-        );
         previous
             .extended_texts
             .retain(|text| !updated_languages.contains(text.language_code.as_str()));
@@ -918,20 +938,22 @@ pub fn build_program_provider_data(
             // 同じ放送回の部分更新では、標準列と同じ短形式の言語選択を保持する。
             data.short_events = previous.short_events;
         }
-        let has_retained_drops = !retained_counts.is_empty();
-        data.diagnostics.provider_data_dropped_counts =
-            has_retained_drops.then_some(retained_counts);
-        data.diagnostics.provider_data_detail_drops = has_retained_drops.then_some(detail_drops);
+        for counts in detail_drops.values_mut() {
+            // 未更新言語の欠落の有無だけを保持し、件数・バイト数は今回の切詰め分から求める。
+            counts.clear();
+        }
+        data.diagnostics.provider_data_dropped_counts = None;
+        data.diagnostics.provider_data_detail_drops =
+            (!detail_drops.is_empty()).then_some(detail_drops);
         // 更新前の非切詰めサイズは、統合後の内容には対応しない。
         data.diagnostics.provider_data_original_bytes = None;
     } else {
         updated_detail_languages(&mut data, None, &observed_schedule);
     }
     order_extended_details(&mut data);
-    let previous_supplements = retained_display
-        .filter(|(language, _)| Some(language.as_str()) == description_language(&data))
-        .map(|(_, supplements)| supplements);
-    let description_merge = (previous_supplements.is_some()
+    let retain_existing_description =
+        retained_display.is_some() && retained_display.as_deref() == description_language(&data);
+    let description_merge = (retain_existing_description
         || !data.extended_texts.is_empty()
         || !data.extended_items.is_empty()
         || describe)
@@ -941,7 +963,7 @@ pub fn build_program_provider_data(
                 "extendedTexts": data.extended_texts,
                 "extendedItems": data.extended_items,
                 "supplements": description_supplement_facts(&data),
-                "previousSupplements": previous_supplements,
+                "retainExistingDescription": retain_existing_description,
             })
         });
     if data.extended_texts.is_empty()
@@ -1262,57 +1284,6 @@ fn updated_detail_languages(
         .retain(|item| !discard_incoming.contains(&item.language_code));
     updated.retain(|language| !preserve_stored.contains(language));
     updated
-}
-
-fn retained_program_drops(
-    previous: &mut ProgramProviderDataV1,
-    updated_languages: &BTreeSet<String>,
-    retained_basic: bool,
-    retained_short_events: bool,
-) -> (
-    BTreeMap<String, i64>,
-    BTreeMap<String, BTreeMap<String, i64>>,
-) {
-    let mut counts = previous
-        .diagnostics
-        .provider_data_dropped_counts
-        .take()
-        .unwrap_or_default();
-    let stored_details = previous.diagnostics.provider_data_detail_drops.take();
-    let legacy = stored_details.is_none();
-    let mut details = stored_details.unwrap_or_default();
-    if legacy {
-        // 旧BLOBの集計からは、全項目が落ちた言語を特定できない。
-        let unknown: BTreeMap<_, _> = ["extendedItems", "longTextUtf8Bytes"]
-            .into_iter()
-            .filter(|kind| *kind == "extendedItems" || !previous.extended_texts.is_empty())
-            .filter_map(|kind| counts.get(kind).map(|count| (kind.to_string(), *count)))
-            .collect();
-        if !unknown.is_empty() {
-            details.insert(String::new(), unknown);
-        }
-    }
-
-    for drops in details.values() {
-        for (kind, dropped) in drops {
-            if let Some(count) = counts.get_mut(kind) {
-                *count = count.saturating_sub(*dropped);
-            }
-        }
-    }
-    // 言語別の詳細欠落を除いた旧schemaの長文集計は、短形式と他の基本文面を区別できない。
-    counts.retain(|kind, count| {
-        *count > 0 && (retained_basic || (retained_short_events && kind == "longTextUtf8Bytes"))
-    });
-    details.retain(|language, _| {
-        language.is_empty() || !updated_languages.contains(language.as_str())
-    });
-    for drops in details.values() {
-        for (kind, dropped) in drops {
-            note_drop(&mut counts, kind, *dropped);
-        }
-    }
-    (counts, details)
 }
 
 fn description_supplement_facts(data: &ProgramProviderDataV1) -> serde_json::Value {
@@ -2458,26 +2429,25 @@ mod provider_data_tests {
         let mut omitted = minimal_program_request_value();
         omitted["retainMissingShortEvents"] = serde_json::json!(true);
         let retained = build_program_provider_data(&omitted.to_string(), Some(&existing));
-        assert!(retained.success && retained.truncated);
+        assert!(retained.success, "{retained:?}");
         let retained: serde_json::Value = serde_json::from_str(&retained.json).unwrap();
         assert_eq!(retained["shortEvents"], bytes["shortEvents"]);
-        assert_eq!(
-            &retained["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"],
-            before
+        assert!(retained["diagnostics"]["providerDataDetailDrops"]["jpn"].is_object());
+        assert!(
+            retained["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"]
+                .as_i64()
+                .unwrap_or_default()
+                < before.as_i64().unwrap()
         );
 
         basic["shortEvents"][0]["languageCode"] = serde_json::json!("eng");
         let merged = build_program_provider_data(&basic.to_string(), Some(&existing));
-        assert!(merged.success && merged.truncated);
+        assert!(merged.success && !merged.truncated);
         let stored: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
         assert!(stored["diagnostics"]["providerDataDroppedCounts"]["longTextUtf8Bytes"].is_null());
-        assert_eq!(
-            stored["diagnostics"]["providerDataFinalBytes"],
-            merged.json.len()
-        );
         let facts = merged.description_merge.unwrap();
         assert_eq!(facts["shortLanguage"], "eng");
-        assert!(facts["previousSupplements"].is_null());
+        assert_eq!(facts["retainExistingDescription"], false);
         assert_eq!(facts["extendedItems"], serde_json::json!([]));
     }
 
@@ -2564,7 +2534,7 @@ mod provider_data_tests {
         assert_eq!(facts["shortLanguage"], "jpn");
         assert_eq!(facts["extendedTexts"], stored["extendedTexts"]);
         assert_eq!(facts["extendedItems"], stored["extendedItems"]);
-        assert!(facts["previousSupplements"].is_object());
+        assert_eq!(facts["retainExistingDescription"], false);
 
         // 基本表の更新にも別言語の拡張記述子がある場合、未更新言語を残す。
         update["updateOnlyExtended"] = serde_json::json!(false);
@@ -2577,7 +2547,10 @@ mod provider_data_tests {
         assert_eq!(stored["extendedTexts"][0]["text"], "English details");
         assert_eq!(stored["extendedTexts"][1]["text"], "日本語の詳細");
         assert_eq!(stored["extendedItems"][0]["languageCode"], "jpn");
-        assert!(basic.description_merge.unwrap()["previousSupplements"].is_object());
+        assert_eq!(
+            basic.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
     }
 
     fn build_schedule_fixture(
@@ -2686,8 +2659,8 @@ mod provider_data_tests {
         let stored: serde_json::Value = serde_json::from_str(&removed.json).unwrap();
         assert_eq!(stored["extendedItems"], serde_json::json!([]));
         assert_eq!(
-            removed.description_merge.unwrap()["previousSupplements"],
-            serde_json::Value::Null
+            removed.description_merge.unwrap()["retainExistingDescription"],
+            false
         );
 
         // 日送りでtable_idが変わり、版番号が同じでも、確定した同系列の詳細に従う。
@@ -3085,16 +3058,12 @@ mod provider_data_tests {
         ]);
         let retained =
             build_program_provider_data(&update.to_string(), Some(first.json.as_bytes()));
-        assert!(retained.success && retained.truncated);
+        assert!(
+            retained.success
+                && retained.diagnostics_dropped_count < first.diagnostics_dropped_count
+        );
         let stored: serde_json::Value = serde_json::from_str(&retained.json).unwrap();
-        assert_eq!(
-            stored["diagnostics"]["providerDataDroppedCount"],
-            retained.diagnostics_dropped_count
-        );
-        assert_eq!(
-            stored["diagnostics"]["providerDataFinalBytes"],
-            retained.json.len()
-        );
+        assert!(stored["diagnostics"]["providerDataDetailDrops"]["jpn"].is_object());
 
         update["extendedTexts"][0]["languageCode"] = serde_json::json!("jpn");
         let replaced =
@@ -3111,7 +3080,7 @@ mod provider_data_tests {
     }
 
     #[test]
-    fn legacy_detail_drops_survive_replacement_of_all_remaining_languages() {
+    fn legacy_detail_drop_counts_are_not_reconstructed() {
         let mut initial = minimal_program_request_value();
         initial["extendedItems"] = serde_json::Value::Array(
             (0..200)
@@ -3141,20 +3110,11 @@ mod provider_data_tests {
             {"parseStatus":"OK","languageCode":"eng","text":"English details"}
         ]);
         let merged = build_program_provider_data(&update.to_string(), Some(&legacy));
-        assert!(merged.success && merged.truncated);
-        assert_eq!(
-            merged.diagnostics_dropped_count,
-            first.diagnostics_dropped_count
-        );
+        assert!(merged.success && !merged.truncated);
+        assert_eq!(merged.diagnostics_dropped_count, 0);
         let output: serde_json::Value = serde_json::from_str(&merged.json).unwrap();
-        assert_eq!(
-            output["diagnostics"]["providerDataDetailDrops"][""]["extendedItems"],
-            first.diagnostics_dropped_count
-        );
-        assert_eq!(
-            output["diagnostics"]["providerDataFinalBytes"],
-            merged.json.len()
-        );
+        assert!(output["diagnostics"]["providerDataDetailDrops"].is_null());
+        assert!(output["diagnostics"]["providerDataDroppedCounts"].is_null());
     }
 
     #[test]
@@ -3173,7 +3133,6 @@ mod provider_data_tests {
         }
         let updated = build_program_provider_data(&update.to_string(), Some(first.json.as_bytes()));
         assert!(updated.success && updated.truncated);
-        assert!(updated.diagnostics_dropped_count > first.diagnostics_dropped_count);
         let output: serde_json::Value = serde_json::from_str(&updated.json).unwrap();
         assert!(
             output["diagnostics"]["providerDataOriginalBytes"]
@@ -3223,7 +3182,7 @@ mod provider_data_tests {
         assert!(merged.success);
         let facts = merged.description_merge.unwrap();
         assert_eq!(facts["extendedTexts"], output["extendedTexts"]);
-        assert!(facts["previousSupplements"].is_object());
+        assert_eq!(facts["retainExistingDescription"], true);
         assert_eq!(
             finalize_program(serde_json::from_str(&first.json).unwrap()).json,
             first.json

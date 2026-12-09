@@ -427,8 +427,7 @@ object ProviderDataBridge {
                     },
                 supplements = parseDescriptionSupplements(obj.getJSONObject("supplements")),
             )
-        val previousSupplements = obj.optJSONObject("previousSupplements")?.let(::parseDescriptionSupplements)
-        return ProgramDescription.Merge(current, previousSupplements)
+        return ProgramDescription.Merge(current, obj.getBoolean("retainExistingDescription"))
     }
 
     private fun parseDescriptionSupplements(obj: JSONObject): ProgramDescription.Supplements {

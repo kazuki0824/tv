@@ -572,10 +572,8 @@ class TvProviderWriter private constructor(
                         val writeValues = if (oldData != null && detailOnly) ContentValues() else ContentValues(values)
                         writeValues.put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
                         encoded.descriptionMerge
-                            ?.render(
-                                oldValues?.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION),
-                                detailOnly,
-                            )?.let {
+                            ?.render(oldValues?.getAsString(TvContract.Programs.COLUMN_LONG_DESCRIPTION))
+                            ?.let {
                                 if (it.isBlank()) {
                                     writeValues.putNull(TvContract.Programs.COLUMN_LONG_DESCRIPTION)
                                 } else {
