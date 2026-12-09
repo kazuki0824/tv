@@ -2695,6 +2695,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.setField(fixture.pipeline, "activeTuner", fixture.tuner)
             }
             fixture.pipeline.refreshCaptionInputs(generation, subtitle, superimpose)
+            fixture.drain()
             val active = selection.copy(subtitle = subtitle, superimpose = superimpose)
             assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
 
@@ -2706,8 +2707,10 @@ class PlaybackFilterAdmissionTest {
             val nativeTuner = Shadow.extract<NativeTuner>(fixture.tuner)
             nativeTuner.failNextOpenAt = "start"
             fixture.pipeline.refreshCaptionInputs(generation, pending.subtitle, null)
+            fixture.drain()
             nativeTuner.failNextOpenAt = "start"
             fixture.pipeline.refreshCaptionInputs(generation, null, pending.superimpose)
+            fixture.drain()
             assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "subtitleFilter"))
             assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "superimposeFilter"))
             assertEquals(active, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"))
