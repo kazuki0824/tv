@@ -175,7 +175,8 @@ internal class LifecycleSerialExecutor(
     }
 
     fun executeControl(command: Runnable) {
-        enqueue(CONTROL_QUEUE_CLASS, command, { finishOwnerTask(dataSlots = 0) })
+        val onDiscarded = (command as? CallbackTask)?.let { it::discard }
+        enqueue(CONTROL_QUEUE_CLASS, command, { finishOwnerTask(dataSlots = 0) }, onDiscarded)
     }
 
     private fun dataSlots(command: Runnable): Int = (command as? CallbackTask)?.dataSlots ?: 1
