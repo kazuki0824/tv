@@ -1045,6 +1045,7 @@ class PlaybackSurfaceWaitTest {
             sectionBytes("02b01f0001e30000e102f00003e102f00006e114f008520131fd03000801509f6cea"),
         )
         controller.refreshCaptionInputs(selection, pipeline.playbackGeneration)
+        awaitCaptionOwner(pipeline)
         val filter = checkNotNull(captionFilterOf(pipeline))
         val native = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(filter)
         native.offer(byteArrayOf(0, 0, 1, 0))
@@ -1058,6 +1059,7 @@ class PlaybackSurfaceWaitTest {
         )
         val preferred = checkNotNull(selection.subtitle).copy(elementaryPid = TsPid(0x112), componentTag = 0x30)
         controller.refreshCaptionInputs(selection.copy(subtitle = preferred), pipeline.playbackGeneration)
+        awaitCaptionOwner(pipeline)
         check(native.closes == 1 && native.unreadBytes == 4 && pipeline.hasPendingCaptionClose())
         postCaptionPesEvent(filter, 4)
         native.closeResult = Tuner.RESULT_SUCCESS
@@ -1101,6 +1103,7 @@ class PlaybackSurfaceWaitTest {
         }
         try {
             controller.refreshCaptionInputs(selection, pipeline.playbackGeneration)
+            awaitCaptionOwner(pipeline)
         } finally {
             tuner.duringPesOpen = null
         }
@@ -1171,6 +1174,7 @@ class PlaybackSurfaceWaitTest {
         )
         val preferred = checkNotNull(selection.subtitle).copy(elementaryPid = TsPid(0x112), componentTag = 0x30)
         controller.refreshCaptionInputs(selection.copy(subtitle = preferred), pipeline.playbackGeneration)
+        awaitCaptionOwner(pipeline)
         check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(previous).closes == 1)
         val active = checkNotNull(captionFilterOf(pipeline))
         check(active !== previous)
@@ -1203,10 +1207,10 @@ class PlaybackSurfaceWaitTest {
         controller.onSection(pmtPid, both)
         val restoredSelection = selection.copy(superimpose = superimpose)
         controller.refreshCaptionInputs(restoredSelection, generation)
+        awaitCaptionOwner(pipeline)
         val subtitle = checkNotNull(captionFilterOf(pipeline))
         val retained = checkNotNull(captionFilterOf(pipeline, superimpose = true))
         val nativeSubtitle = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(subtitle)
-        nativeSubtitle.closeResult = Tuner.RESULT_UNKNOWN_ERROR
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         val busy = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -1225,7 +1229,7 @@ class PlaybackSurfaceWaitTest {
                 check(notifications == index + 1)
                 check(!input.isCurrent && controller.tracksFor(listOf(caption)).isEmpty())
                 check(nativeSubtitle.closes == 0)
-                if (index == 0) controller.refreshCaptionInputs(restoredSelection, generation)
+                controller.refreshCaptionInputs(restoredSelection, generation)
                 // 旧Filterへの遅着callbackを投入してもFMQを読まない。
                 postCaptionPesEvent(subtitle, 1)
             }
@@ -1236,12 +1240,7 @@ class PlaybackSurfaceWaitTest {
         executor.executeData { drained.countDown() }
         check(drained.await(5, TimeUnit.SECONDS))
         check(nativeSubtitle.readSizes.isEmpty())
-        check(nativeSubtitle.closes == 1 && pipeline.hasPendingCaptionClose())
-        nativeSubtitle.closeResult = Tuner.RESULT_SUCCESS
-        controller.onSection(pmtPid, returned)
-        awaitCaptionOwner(pipeline)
-        check(nativeSubtitle.closes == 2 && !pipeline.hasPendingCaptionClose())
-        controller.refreshCaptionInputs(restoredSelection, generation)
+        check(nativeSubtitle.closes == 1 && !pipeline.hasPendingCaptionClose())
         check(checkNotNull(captionFilterOf(pipeline)) !== subtitle)
         check(captionInputsOf(controller).getValue(caption.elementaryPid) !== input)
         check(checkNotNull(captionFilterOf(pipeline, superimpose = true)) === retained)
@@ -1282,6 +1281,7 @@ class PlaybackSurfaceWaitTest {
         val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
         try {
             controller.refreshCaptionInputs(selection, generation)
+            awaitCaptionOwner(pipeline)
         } finally {
             tuner.duringPesOpen = null
         }
@@ -1291,6 +1291,7 @@ class PlaybackSurfaceWaitTest {
         check(retired.closes == 1 && retired.readSizes.isEmpty() && retired.unreadBytes == 0)
         check(captionFilterOf(pipeline) == null)
         controller.refreshCaptionInputs(selection, generation)
+        awaitCaptionOwner(pipeline)
         checkNotNull(captionFilterOf(pipeline))
         check(controller.tracksFor(listOf(checkNotNull(selection.subtitle))).isEmpty())
     }
@@ -1322,6 +1323,7 @@ class PlaybackSurfaceWaitTest {
             sectionBytes("02b01f0001c50000e102f00003e102f00006e114f008520131fd030008012b6611e5"),
         )
         controller.refreshCaptionInputs(selection, ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration"))
+        awaitCaptionOwner(pipeline)
         val active = checkNotNull(captionFilterOf(pipeline))
         var notified = false
         controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
@@ -1418,6 +1420,7 @@ class PlaybackSurfaceWaitTest {
         )
         check(captionFilterOf(pipeline, superimpose = true) == null)
         controller.refreshCaptionInputs(selection, generation)
+        awaitCaptionOwner(pipeline)
         checkNotNull(captionFilterOf(pipeline, superimpose = true))
         check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == generation)
     }

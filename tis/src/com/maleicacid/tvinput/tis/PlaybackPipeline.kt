@@ -99,6 +99,14 @@ class PlaybackPipeline(
     private val videoRenderHandler = Handler(videoRenderThread.looper)
 
     // render出力待機中だけ、停止要求から起床対象のMediaSyncを参照する。
+    private data class CaptionRefresh(
+        val generation: Long,
+        val subtitle: AribElementaryStream?,
+        val superimpose: AribElementaryStream?,
+    )
+
+    private val pendingCaptionRefresh = AtomicReference<CaptionRefresh?>(null)
+
     private val blockedVideoOutputSync = AtomicReference<MediaSync?>(null)
     private var surface: Surface? = null
     private var streamVolume: Float = 1.0f
@@ -1218,19 +1226,31 @@ class PlaybackPipeline(
             stream: AribElementaryStream?,
             filter: CaptionFilter?,
         ): Boolean = stream != null && captionInputAllowed(stream) && !filter?.input.isCurrentSource(stream)
-        if (!needsReplacement(subtitle, subtitleFilter) && !needsReplacement(superimpose, superimposeFilter)) return
-        runOnPlaybackExecutorBlocking {
-            if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
-            val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking
-            subtitle
-                ?.takeIf(captionInputAllowed)
-                ?.takeUnless { subtitleFilter?.input.isCurrentSource(it) }
-                ?.let { replaceCaptionInput(tuner, it, superimpose = false) }
-            superimpose
-                ?.takeIf(captionInputAllowed)
-                ?.takeUnless { superimposeFilter?.input.isCurrentSource(it) }
-                ?.let { replaceCaptionInput(tuner, it, superimpose = true) }
+        if (!needsReplacement(subtitle, subtitleFilter) && !needsReplacement(superimpose, superimposeFilter)) {
+            pendingCaptionRefresh.updateAndGet { request -> request?.takeUnless { it.generation == generation } }
+        } else if (pendingCaptionRefresh.getAndSet(CaptionRefresh(generation, subtitle, superimpose)) == null) {
+            executor.executeCallback(
+                control = true,
+                isReleased = released::get,
+                onFailure = { Log.w(LogTags.TIS, "字幕Filterの更新を投入できません", it) },
+                onDiscard = { pendingCaptionRefresh.set(null) },
+            ) {
+                pendingCaptionRefresh.getAndSet(null)?.let(::applyCaptionRefresh)
+            }
         }
+    }
+
+    private fun applyCaptionRefresh(request: CaptionRefresh) {
+        if (request.generation != playbackGeneration || released.get()) return
+        val tuner = activeTuner ?: return
+        request.subtitle
+            ?.takeIf(captionInputAllowed)
+            ?.takeUnless { subtitleFilter?.input.isCurrentSource(it) }
+            ?.let { replaceCaptionInput(tuner, it, superimpose = false) }
+        request.superimpose
+            ?.takeIf(captionInputAllowed)
+            ?.takeUnless { superimposeFilter?.input.isCurrentSource(it) }
+            ?.let { replaceCaptionInput(tuner, it, superimpose = true) }
     }
 
     private fun CaptionInput?.isCurrentSource(stream: AribElementaryStream): Boolean =
