@@ -907,6 +907,7 @@ class PlaybackSurfaceWaitTest {
                 )
             check(started)
             check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+            awaitCaptionOwner(pipeline)
             check(Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(beforeTagChange).closes == 1)
             check(controller.tracksFor(listOf(caption, newCaption)).isEmpty())
             val afterTagChange = checkNotNull(captionFilterOf(pipeline))
@@ -1376,6 +1377,7 @@ class PlaybackSurfaceWaitTest {
                     ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
                 ),
             )
+            awaitCaptionOwner(pipeline)
             check(captionFilterOf(pipeline) == null)
             controller.onSection(pmtPid, sectionBytes(current))
             check(captionFilterOf(pipeline) == null)
@@ -1386,6 +1388,7 @@ class PlaybackSurfaceWaitTest {
                     ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
                 ),
             )
+            awaitCaptionOwner(pipeline)
             checkNotNull(captionFilterOf(pipeline))
             check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
             controller.onSection(pmtPid, sectionBytes(current))
@@ -1593,15 +1596,21 @@ class PlaybackSurfaceWaitTest {
                     .getDeclaredMethod("maybeStartPlayback", AribService::class.java)
                     .apply { isAccessible = true }
             val originalNative = Shadow.extract<PlaybackFilterAdmissionTest.NativeFilter>(original)
-            check(start.invoke(session, service) == true && originalNative.closes == 0)
+            check(start.invoke(session, service) == true)
+            awaitCaptionOwner(pipeline)
+            check(originalNative.closes == 0)
             check(controller.tracksFor(listOf(caption)).single().language == "jpn")
             val newCaption = caption.copy(componentTag = 0x31)
             val newService = service.copy(streams = service.streams.map { if (it == caption) newCaption else it })
             Shadow.extract<PlaybackFilterAdmissionTest.NativeTuner>(tuner).failNextOpenAt = "start"
-            check(start.invoke(session, newService) == true && originalNative.closes == 1)
+            check(start.invoke(session, newService) == true)
+            awaitCaptionOwner(pipeline)
+            check(originalNative.closes == 1)
             check(captionFilterOf(pipeline) == null)
             check(ReflectionHelpers.getField<Any>(pipeline, "activeSelection") == selection)
-            check(start.invoke(session, newService) == true && originalNative.closes == 1)
+            check(start.invoke(session, newService) == true)
+            awaitCaptionOwner(pipeline)
+            check(originalNative.closes == 1)
             val replacement = checkNotNull(captionFilterOf(pipeline))
             check(replacement !== original)
             val restartSelection = ReflectionHelpers.getField<Any>(pipeline, "activeSelection")
@@ -1613,6 +1622,7 @@ class PlaybackSurfaceWaitTest {
             check(newTrack.id == TunerSelectionPolicy.trackIdForSubtitle(newCaption) && newTrack.language == "eng")
             check(controller.tracksFor(listOf(caption)).isEmpty())
             check(start.invoke(session, newService) == true)
+            awaitCaptionOwner(pipeline)
             check(checkNotNull(captionFilterOf(pipeline)) === replacement)
             check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
             check(
