@@ -80,6 +80,7 @@ class CurrentProgramRatingResolverTest {
     private fun programData(
         key: ServiceKey,
         eventId: Int,
+        tableId: Int = 0x4e,
     ): ByteArray {
         val program =
             ProgramRecord(
@@ -90,9 +91,46 @@ class CurrentProgramRatingResolverTest {
                 200L,
                 "番組",
                 "",
+                source = AribProgramSource(tableId = tableId),
                 casFactsCanonicalJson = testCasFacts(false),
             )
         return (ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success).bytes
+    }
+
+    @Test
+    fun confirmedPfNonBroadcastRejectsBothCachedPfRows() {
+        val key = ServiceKey(4, 1, 1)
+        val resolver =
+            CurrentProgramRatingResolver { _, _, _, _, _ ->
+                candidateCursor().apply {
+                    addRow(arrayOf(3L, 21, 900L, 1_100L, "com.android.tv/ISDB/ISDB_4", programData(key, 21)))
+                    addRow(arrayOf(2L, 22, 900L, 1_100L, "com.android.tv/ISDB/ISDB_4", programData(key, 22, 0x4f)))
+                    addRow(arrayOf(1L, 23, 900L, 1_100L, "com.android.tv/ISDB/ISDB_15", programData(key, 23, 0x50)))
+                }
+            }
+        val cases =
+            listOf(
+                CurrentProgramRatingResolver.EitAuthority.Unconfirmed to (21 to "ISDB_4"),
+                CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast to (23 to "ISDB_15"),
+            )
+        for ((authority, expected) in cases) {
+            val result =
+                resolver.resolveDetailed(
+                    TvContract.buildChannelUri(7L),
+                    key,
+                    emptyList(),
+                    AribRatingMapper.BroadcastProfile.BS_CS,
+                    nowMillis = 1_000L,
+                    eitAuthority = authority,
+                ) as CurrentProgramRatingResolver.ResolveResult.Ratings
+            assertEquals(expected.first, result.ratingSet.eventId)
+            assertEquals(
+                expected.second,
+                result.ratingSet.ratings
+                    .single()
+                    .mainRating,
+            )
+        }
     }
 
     @Test

@@ -70,6 +70,8 @@ class CurrentProgramRatingResolver internal constructor(
     sealed class EitAuthority {
         object Unconfirmed : EitAuthority()
 
+        object PfNotBroadcast : EitAuthority()
+
         object AuthoritativeEmpty : EitAuthority()
 
         data class PresentObserved(
@@ -87,7 +89,9 @@ class CurrentProgramRatingResolver internal constructor(
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
-        val flags = snapshot.semanticFactsByServiceKey[key]?.eitLayerFlags
+        val facts = snapshot.semanticFactsByServiceKey[key]
+        if (facts?.eitPresentFollowing == false) return EitAuthority.PfNotBroadcast
+        val flags = facts?.eitLayerFlags
         val basicPid = EpgSectionPolicy.basicTerrestrialPid(flags)
         val declaredPids = flags?.takeIf { snapshot.discoveryProfile == SiDiscoveryProfile.ISDB_T }?.let(EpgSectionPolicy::terrestrialPids)
         val present = EpgSectionPolicy.presentSource(snapshot.eitInstances, key, basicPid, declaredPids) ?: return EitAuthority.Unconfirmed
@@ -119,7 +123,7 @@ class CurrentProgramRatingResolver internal constructor(
                 authority.event
             }
 
-            EitAuthority.AuthoritativeEmpty -> {
+            EitAuthority.AuthoritativeEmpty, EitAuthority.PfNotBroadcast -> {
                 null
             }
 
@@ -157,11 +161,12 @@ class CurrentProgramRatingResolver internal constructor(
                     ?: unresolvedRatingFallback(serviceKey),
             )
         }
-        val latestEit = fromLatestEit(serviceKey, latestEvents, ratingProfile, nowMillis)
+        val pfNotBroadcast = eitAuthority == EitAuthority.PfNotBroadcast
+        val latestEit = fromLatestEit(serviceKey, latestEvents, ratingProfile, nowMillis, pfNotBroadcast)
         if (latestEit != null) {
             return ResolveResult.Ratings(latestEit)
         }
-        return when (val tvProvider = fromTvProvider(channelUri, serviceKey, nowMillis)) {
+        return when (val tvProvider = fromTvProvider(channelUri, serviceKey, nowMillis, pfNotBroadcast)) {
             is TvProviderLookupResult.Success -> {
                 val selection = selectCurrentRating(tvProvider.ratingSet, latestEit)
                 ResolveResult.Ratings(selection ?: unresolvedRatingFallback(serviceKey))
@@ -197,6 +202,7 @@ class CurrentProgramRatingResolver internal constructor(
         channelUri: Uri?,
         serviceKey: ServiceKey?,
         nowMillis: Long,
+        pfNotBroadcast: Boolean,
     ): TvProviderLookupResult {
         if (channelUri == null || serviceKey == null) return TvProviderLookupResult.Success(null)
         val projection =
@@ -223,7 +229,7 @@ class CurrentProgramRatingResolver internal constructor(
             } ?: return TvProviderLookupResult.QueryFailed("QUERY_RETURNED_NULL_CURSOR")
         val selected =
             try {
-                preferredMatchingCandidate(cursor, serviceKey, nowMillis)
+                preferredMatchingCandidate(cursor, serviceKey, nowMillis, pfNotBroadcast)
             } catch (e: RuntimeException) {
                 return TvProviderLookupResult.QueryFailed(e.message ?: e.javaClass.name)
             } ?: return TvProviderLookupResult.Success(null)
@@ -245,11 +251,16 @@ class CurrentProgramRatingResolver internal constructor(
         cursor: android.database.Cursor,
         serviceKey: ServiceKey,
         nowMillis: Long,
+        pfNotBroadcast: Boolean,
     ): Candidate? {
         cursor.use { current ->
             var preferred: Candidate? = null
             while (current.moveToNext()) {
-                val candidate = candidateFromCurrentRow(current, serviceKey, nowMillis) ?: continue
+                val candidate =
+                    candidateFromCurrentRow(current, serviceKey, nowMillis)
+                        ?.takeUnless {
+                            pfNotBroadcast && it.sourceTableId in 0x4e..EpgSectionPolicy.PF_OTHER
+                        } ?: continue
                 if (candidate.sourceTableId == 0x4e) return candidate
                 val otherPresent = candidate.sourceTableId == EpgSectionPolicy.PF_OTHER
                 if (preferred == null || (otherPresent && preferred.sourceTableId != EpgSectionPolicy.PF_OTHER)) {
@@ -289,12 +300,20 @@ class CurrentProgramRatingResolver internal constructor(
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
         nowMillis: Long,
+        pfNotBroadcast: Boolean,
     ): CurrentProgramRatingSet? {
         val key = serviceKey ?: return null
         val selected =
             latestEvents
                 .mapNotNull { event ->
-                    if (event.source.tableId != 0x4e || event.timingState != EitTimingState.DEFINED) return@mapNotNull null
+                    val tableId = event.source.tableId
+                    val eligible =
+                        if (pfNotBroadcast) {
+                            EpgSectionPolicy.isSchedule(tableId) && !EpgSectionPolicy.isExtendedSchedule(tableId)
+                        } else {
+                            tableId == 0x4e
+                        }
+                    if (!eligible || event.timingState != EitTimingState.DEFINED) return@mapNotNull null
                     val end =
                         runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
                             ?: return@mapNotNull null

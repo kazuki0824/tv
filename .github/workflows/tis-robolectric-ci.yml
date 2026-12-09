@@ -174,7 +174,7 @@ jobs:
           for case in playback.findall("testcase"):
               print(f"Android 15実SDK playback受付試験: {case.get('name')} success")
           resolver = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.CurrentProgramRatingResolverTest.xml")).getroot()
-          assert resolver.get("tests") == "4", resolver.attrib
+          assert resolver.get("tests") == "5", resolver.attrib
           assert resolver.get("failures") == "0" and resolver.get("errors") == "0", resolver.attrib
           assert resolver.get("skipped", "0") == "0", resolver.attrib
           lease = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.xml")).getroot()

@@ -823,6 +823,21 @@ class NativeAribSiParserCasDiscoveryTest {
                     .eventId == 0x1234,
             )
             sdt(1, 2)
+            val stopped = parser.takeProgramPublishSnapshot()
+            val authority = resolver.eitAuthority(stopped, key)
+            check(authority == com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast)
+            val event = stopped.events.single()
+            val result =
+                resolver.resolveDetailed(
+                    channelUri = null,
+                    serviceKey = key,
+                    latestEvents = stopped.events,
+                    ratingProfile = AribRatingMapper.BroadcastProfile.BS_CS,
+                    nowMillis = event.startTimeMillis,
+                    eitAuthority = authority,
+                )
+            check(result is com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.ResolveResult.Ratings)
+            check(result.ratingSet.eventId == 0x1235)
             // 送出停止後の放送データも、SDTの再開が確定するまで採用しない。
             send(TsPid.EIT, pf)
             sdt(2, 2, last = 1)

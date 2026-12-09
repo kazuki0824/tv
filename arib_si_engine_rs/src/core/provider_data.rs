@@ -895,7 +895,8 @@ pub fn build_program_provider_data(
             .as_ref()
             .map_or(true, |drops| drops.contains_key(""));
         let previous_display = if legacy_detail_drops {
-            // 公開済みv1は配列の受信順で標準列を生成した。
+            // 公開済みv1の本文は短形式がなければ日本語を優先した。
+            // 空の本文も保存上限で本文を失った言語の手掛かりになる。
             previous
                 .short_events
                 .first()
@@ -903,7 +904,9 @@ pub fn build_program_provider_data(
                 .or_else(|| {
                     previous
                         .extended_texts
-                        .first()
+                        .iter()
+                        .find(|text| text.language_code == "jpn")
+                        .or_else(|| previous.extended_texts.first())
                         .map(|text| text.language_code.as_str())
                 })
                 .or_else(|| {
@@ -942,15 +945,7 @@ pub fn build_program_provider_data(
                 .provider_data_dropped_counts
                 .as_ref()
                 .is_some_and(|counts| {
-                    (counts.contains_key("extendedItems")
-                        && !previous
-                            .extended_items
-                            .iter()
-                            .any(|item| item.language_code == language)
-                        && !previous
-                            .extended_texts
-                            .iter()
-                            .any(|text| text.language_code == language))
+                    counts.contains_key("extendedItems")
                         || (counts.contains_key("longTextUtf8Bytes")
                             && legacy_extended_text_may_be_shortened(&previous, &language))
                 });
@@ -2710,6 +2705,56 @@ mod provider_data_tests {
                 "extendedItems"
             };
             assert_eq!(description[field][0]["languageCode"], "eng");
+        }
+    }
+
+    #[test]
+    fn legacy_body_order_and_partial_item_loss_follow_the_old_display() {
+        let mut base = minimal_program_request_value();
+        let initial = build_program_provider_data(&base.to_string(), None);
+        let mut legacy: serde_json::Value = serde_json::from_str(&initial.json).unwrap();
+        legacy["extendedTexts"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","text":"available English"},
+            {"parseStatus":"OK","languageCode":"jpn","text":""}
+        ]);
+        legacy["diagnostics"]["providerDataDroppedCounts"] =
+            serde_json::json!({"longTextUtf8Bytes": 666});
+        for (lang, keep) in [("jpn", true), ("eng", false)] {
+            base["shortEvents"] = serde_json::json!([
+                {"parseStatus":"OK","languageCode":lang,"title":"Title","text":""}
+            ]);
+            let revised = build_program_provider_data(
+                &base.to_string(),
+                Some(&serde_json::to_vec(&legacy).unwrap()),
+            );
+            assert_eq!(
+                revised.description_merge.unwrap()["retainExistingDescription"],
+                keep
+            );
+        }
+
+        legacy["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":""}
+        ]);
+        legacy["extendedTexts"][1]["text"] = serde_json::json!("日本語本文");
+        legacy["diagnostics"]["providerDataDroppedCounts"] =
+            serde_json::json!({"extendedItems": 1});
+        base["shortEvents"] = legacy["shortEvents"].clone();
+        let partial = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":"制作情報"}
+        ]);
+        for items in [partial, serde_json::json!([])] {
+            legacy["extendedItems"] = items;
+            let mut saved = serde_json::to_vec(&legacy).unwrap();
+            for _ in 0..2 {
+                let revised = build_program_provider_data(&base.to_string(), Some(&saved));
+                assert!(revised.success, "{revised:?}");
+                assert_eq!(
+                    revised.description_merge.unwrap()["retainExistingDescription"],
+                    true
+                );
+                saved = revised.json.into_bytes();
+            }
         }
     }
 
