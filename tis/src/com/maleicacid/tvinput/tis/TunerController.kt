@@ -1297,16 +1297,15 @@ class TunerController(
     }
 
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
-        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT) return false
-        if (pid in eitLayerPids && pid !in terrestrialEitPids) return false
+        val requested = pid !in eitLayerPids || pid in terrestrialEitPids
+        if (frontendLeaseType != FrontendSettings.TYPE_ISDBT || !requested) return false
         val lower =
             terrestrialEitPids
                 .asReversed()
                 .takeWhile { it != pid }
                 .firstOrNull { sectionFilterHandles[it]?.isOpen == true }
-                ?: return false
-        closeSectionFilterOnController(lower)
-        return true
+        lower?.let(::closeSectionFilterOnController)
+        return lower != null
     }
 
     private fun openSectionFilterObject(
@@ -1687,16 +1686,19 @@ class TunerController(
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
             {
-                releasedFilter =
-                    replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) { openProgramMapFilter(it) } || releasedFilter
+                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter)) {
+                    releasedFilter = true
+                }
             },
             {
-                releasedFilter =
-                    replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) { openEcmFilter(it) } || releasedFilter
+                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter)) {
+                    releasedFilter = true
+                }
             },
             {
-                releasedFilter =
-                    replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) { openEmmFilter(it) } || releasedFilter
+                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter)) {
+                    releasedFilter = true
+                }
             },
         )
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
@@ -1733,6 +1735,7 @@ class TunerController(
     }
 
     private fun updateTerrestrialEitFilters(generation: Long) {
+        if (isSetupCancelled()) return
         val installed = sectionFilterHandles.keys.intersect(eitLayerPids)
         val allOpen = terrestrialEitPids.all { sectionFilterHandles[it]?.isOpen == true }
         if (installed.size == terrestrialEitPids.size && allOpen && failedTerrestrialEitPids.isEmpty()) return
