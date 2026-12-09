@@ -169,6 +169,7 @@ class SectionIngestController(
         preferred: Set<ServiceKey>,
         priorOrder: List<TsPid>,
         eitPfActualOnly: Boolean,
+        preferBasic: Boolean = false,
     ): List<TsPid> {
         val actual = snapshot.actualTransports.singleOrNull()
         val facts =
@@ -194,9 +195,10 @@ class SectionIngestController(
             if (fact?.eitPresentFollowing == true) pending += pids.filter { (key to it) !in complete }
         }
         if (targets.isEmpty()) return listOf(TsPid.EIT)
-        val order = (priorOrder + EpgSectionPolicy.terrestrialPids(7)).distinct()
-        // 初回は未取得を優先し、枠不足の継続時は既取得層の更新も妨げない。
-        val initialPriority = if (priorOrder.isEmpty()) order.filter { it in pending } else emptyList()
+        val defaultOrder = EpgSectionPolicy.terrestrialPids(7)
+        val order = if (preferBasic) defaultOrder.asReversed() else (priorOrder + defaultOrder).distinct()
+        // ライブは現在番組の基本送出種を優先する。EPG同期の未完成優先と分離する。
+        val initialPriority = if (!preferBasic && priorOrder.isEmpty()) order.filter { it in pending } else emptyList()
         return (initialPriority + order.filter { it in requested }).distinct()
     }
 

@@ -5,9 +5,11 @@ package com.maleicacid.tvinput.tis
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
+import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.satellite
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.terrestrial
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeFilter
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTrm
@@ -113,6 +115,84 @@ class TerrestrialEitFilterBudgetTest {
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_SCHEDULE_ONLY)
             check(TsPid.EIT !in filters && TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
+        }
+    }
+
+    @Test
+    fun setupContinuesAfterInitialEitOpenRejection() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCapacityReached = {
+                sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= 6
+            }
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            check(TsPid.EIT !in filters && TsPid.PAT in filters && TsPid.TDT in filters)
+            sdk.sectionFilterCapacityReached = {
+                sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= 7
+            }
+            deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_ONE)
+            check(TsPid(0x101) in filters)
+        }
+    }
+
+    @Test
+    fun satelliteLiveContinuesWithoutInitialEitWhileEpgSyncRollsBack() {
+        for (forLive in listOf(true, false)) {
+            withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _ ->
+                val initial = tuner.tuneForScan(satellite())
+                check(initial.success)
+                val channel =
+                    checkNotNull(initial.channel).copy(
+                        uri = if (forLive) Uri.parse("content://android.media.tv/channel/1") else null,
+                    )
+                val sdk = checkNotNull(NativeTuner.current)
+                sdk.sectionFilterCapacityReached = {
+                    sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= 6
+                }
+                // Providerから復元済みの局を、実SDKの選局・初期Filter生成・rollbackへ渡す。
+                val tune = TunerController::class.java.declaredMethods.single { it.name == "tuneResolvedChannel" }
+                tune.isAccessible = true
+                val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+                val result =
+                    runCatching {
+                        owner
+                            .submitControl {
+                                tune.invoke(tuner, channel, false, null) as TunerController.TuneOutcome
+                            }.get(5, TimeUnit.SECONDS)
+                    }
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                check(ReflectionHelpers.getField<Boolean>(tuner, "tuneAccepted") == forLive)
+                if (forLive) {
+                    check(result.getOrThrow().success)
+                    check(TsPid.EIT !in filters && filters.values.sumOf { it.size } == 6)
+                } else {
+                    val failure = checkNotNull(result.exceptionOrNull())
+                    val cause = generateSequence(failure) { it.cause }.last()
+                    check(cause is IllegalStateException && cause.message.orEmpty().contains("初期section filter"))
+                    check(filters.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun setupDoesNotRotateEitWhenAnOptionalLayerIsDenied() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            sdk.sectionFilterCapacityReached = { filters.values.sumOf { it.size } >= 8 }
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, sdt, SDT_ALL)
+            val high = filters.getValue(TsPid.EIT).single()
+            val middle = filters.getValue(TsPid.M_EIT).single()
+            repeat(3) {
+                deliver(tuner, sdt, SDT_ALL)
+                check(filters.getValue(TsPid.EIT).single() === high)
+                check(filters.getValue(TsPid.M_EIT).single() === middle)
+                check(TsPid.L_EIT !in filters)
+            }
         }
     }
 
