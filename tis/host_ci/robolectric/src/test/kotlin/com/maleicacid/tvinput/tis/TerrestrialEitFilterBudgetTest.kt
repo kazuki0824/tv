@@ -82,7 +82,11 @@ class TerrestrialEitFilterBudgetTest {
             check(filters.getValue(TsPid.EIT).single() === high)
             check(TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
             deliver(tuner, high, SCHEDULE_SERVICE_ONE)
-            check(engine.serviceRegistrationSnapshot().eitInstances.any { it.serviceKey == target && it.tableId == 0x50 })
+            check(
+                engine.serviceRegistrationSnapshot().eitInstances.any {
+                    it.serviceKey == target && it.tableId == 0x50
+                },
+            )
             deliver(tuner, sdt, SDT_NO_EIT)
             check(TsPid.EIT !in filters && TsPid.M_EIT !in filters && TsPid.L_EIT !in filters)
         }
