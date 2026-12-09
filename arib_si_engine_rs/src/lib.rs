@@ -1147,29 +1147,41 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 
 #[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeHasCompletePmtSection(
-    env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     handle: jlong,
     pid: jint,
     service_id: jint,
     section: JByteArray<'_>,
 ) -> jint {
-    if !(0..=0x1fff).contains(&pid) {
-        return STATUS_INVALID_PID;
+    let matched = (|| -> Result<bool, SiJniFailure> {
+        let pid = u16::try_from(pid)
+            .ok()
+            .filter(|&pid| pid <= 0x1fff)
+            .ok_or_else(|| SiJniFailureReason::JniInput.failure("PMT PIDが範囲外です"))?;
+        let service_id = u16::try_from(service_id)
+            .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+        let section = env
+            .convert_byte_array(section)
+            .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+        let parser = snapshot_parser(handle)?;
+        let state = lock_snapshot_parser(&parser)?;
+        if state.identity_exhausted {
+            return Err(
+                SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
+            );
+        }
+        Ok(state
+            .collector
+            .has_complete_pmt_section(pid, service_id, &section))
+    })();
+    match matched {
+        Ok(value) => jint::from(value),
+        Err(failure) => {
+            throw_si_failure(&mut env, failure);
+            STATUS_JNI_ERROR
+        }
     }
-    let Ok(service_id) = u16::try_from(service_id) else {
-        return STATUS_INVALID_SECTION;
-    };
-    let Ok(section) = env.convert_byte_array(section) else {
-        return STATUS_JNI_ERROR;
-    };
-    with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
-        jint::from(
-            state
-                .collector
-                .has_complete_pmt_section(pid as u16, service_id, &section),
-        )
-    })
 }
 
 #[no_mangle]

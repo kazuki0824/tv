@@ -93,6 +93,45 @@ class PlaybackSurfaceWaitTest {
     }
 
     @Test
+    fun expiredManagementAlarmDoesNotResetNewLinkedStatement() {
+        withSurfaceWaitSession(audioOnly = true, caption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+            val caption = service.streams.single { it.isCaption }
+            val stream = caption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x02)
+            val input = beginCaptionInput(controller, stream)
+            var expiries = 0
+            var timedStatements = 0
+            controller.setOnSubtitlePesCallback({ _, _, _ -> expiries++ }) { _, _, _, _, statementTime, _ ->
+                if (statementTime != null) timedStatements++
+            }
+            val callback: (Long, String, PlaybackPipeline.CaptionInput, ByteArray, CaptionTimestamp) -> Unit =
+                ReflectionHelpers.getField(pipeline, "onSubtitlePes")
+
+            fun receive(hex: String) {
+                owner.callControl(5_000L) {
+                    val pes = sectionBytes(hex)
+                    callback(pipeline.playbackGeneration, input.sourceId, input, pes, CaptionTimestamp.NoPts)
+                }
+            }
+
+            receive("81ff00000000000a000100656e671000000099b7")
+            val tasks =
+                ReflectionHelpers.getField<Map<PlaybackPipeline.CaptionInput, AlarmManager.OnAlarmListener>>(
+                    pipeline,
+                    "captionManagementExpiryTasks",
+                )
+            val queued = owner.callControl(5_000L) { tasks.getValue(input) }
+            ShadowSystemClock.simulateDeepSleep(Duration.ofMillis(180_001))
+            receive("81fff00400010003401200a9ad")
+            queued.onAlarm()
+            receive("81fff00401010003051230d1c2")
+            check(expiries == 1 && timedStatements == 1)
+        }
+    }
+
+    @Test
     fun subtitleIntentSurvivesExpiryWithAnotherAdvertisedInput() {
         verifySubtitleIntentAfterExpiry(removeInput = false)
         verifySubtitleIntentAfterExpiry(removeInput = true)
@@ -1431,7 +1470,9 @@ class PlaybackSurfaceWaitTest {
         }
     }
 
-    @Test fun surfaceWaitDoesNotTurnRepeatedLiveUpdatesIntoPlaybackAttempts() {
+    @Test
+    @Config(shadows = [PlaybackFilterAdmissionTest.NativeTuner::class, PlaybackFilterAdmissionTest.NativeFilter::class])
+    fun surfaceWaitDoesNotTurnRepeatedLiveUpdatesIntoPlaybackAttempts() {
         withSurfaceWaitSession(audioOnly = false) { session, service ->
             val state = session.javaClass.getDeclaredField("playbackState").apply { isAccessible = true }
             val diagnostic =
@@ -1451,11 +1492,12 @@ class PlaybackSurfaceWaitTest {
                 }
             }
         }
-        verifyCaptionlessRefreshWhilePlaybackOwnerIsBusy()
+        verifyUnchangedCaptionRefreshWhilePlaybackOwnerIsBusy(caption = false)
+        verifyUnchangedCaptionRefreshWhilePlaybackOwnerIsBusy(caption = true)
     }
 
-    private fun verifyCaptionlessRefreshWhilePlaybackOwnerIsBusy() {
-        withSurfaceWaitSession(audioOnly = true) { session, service ->
+    private fun verifyUnchangedCaptionRefreshWhilePlaybackOwnerIsBusy(caption: Boolean) {
+        withSurfaceWaitSession(audioOnly = true, caption = caption) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -1470,6 +1512,17 @@ class PlaybackSurfaceWaitTest {
             val playing = PlaybackStartState.Started(signature, 7L)
             ReflectionHelpers.setField(session, "playbackState", playing)
             ReflectionHelpers.setField(pipeline, "playbackGeneration", playing.pipelineGeneration)
+            val active =
+                selection.subtitle?.let { stream ->
+                    val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
+                    ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                    val open =
+                        PlaybackPipeline::class.java.declaredMethods
+                            .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
+                            .apply { isAccessible = true }
+                    executor.callControl(5_000L) { open.invoke(pipeline, tuner, stream, false) as Filter }
+                }
+            check(!caption || active != null)
             val busy = CountDownLatch(1)
             val resume = CountDownLatch(1)
             executor.executeData {
@@ -1486,6 +1539,7 @@ class PlaybackSurfaceWaitTest {
                     ),
                 )
                 check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == playing)
+                check(captionFilterOf(pipeline) === active)
             } finally {
                 resume.countDown()
             }

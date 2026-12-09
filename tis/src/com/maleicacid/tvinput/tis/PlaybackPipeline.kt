@@ -546,7 +546,7 @@ class PlaybackPipeline(
         )
     }
 
-    private fun cancelCaptionManagementExpiry(input: CaptionInput) {
+    internal fun cancelCaptionManagementExpiry(input: CaptionInput) {
         val task = captionManagementExpiryTasks.remove(input) ?: return
         sessionContext?.getSystemService(AlarmManager::class.java)?.cancel(task)
     }
@@ -1212,7 +1212,10 @@ class PlaybackPipeline(
         subtitle: AribElementaryStream?,
         superimpose: AribElementaryStream?,
     ) {
-        if (subtitle == null && superimpose == null) return
+        if (generation != playbackGeneration || released.get()) return
+        val subtitleUnchanged = subtitle == null || subtitleFilter?.input.isCurrentSource(subtitle)
+        val superimposeUnchanged = superimpose == null || superimposeFilter?.input.isCurrentSource(superimpose)
+        if (subtitleUnchanged && superimposeUnchanged) return
         runOnPlaybackExecutorBlocking {
             if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
             val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking

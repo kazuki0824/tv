@@ -1993,7 +1993,7 @@ class TunerController(
         buildList {
             TunerSelectionPolicy.orderedCaptionStreams(streams, defaultComponentGroupTags).forEach { stream ->
                 val input = captionInputFor(stream) ?: return@forEach
-                input.languages.filter { it.languageTag in 0..1 }.forEach { language ->
+                input.languages.forEach { language ->
                     val languageId = language.languageTag + 1
                     add(
                         TisTrack(
@@ -2021,10 +2021,7 @@ class TunerController(
     ): TisTrack? =
         TunerSelectionPolicy.selectSuperimpose(streams, defaultComponentGroupTags)?.let { stream ->
             val input = captionInputFor(stream) ?: return@let null
-            val language =
-                input.languages
-                    .filter { it.languageTag in 0..1 }
-                    .minByOrNull { it.languageTag } ?: return@let null
+            val language = input.languages.firstOrNull() ?: return@let null
             TisTrack(
                 TunerSelectionPolicy.trackIdForSuperimpose(stream),
                 android.media.tv.TvTrackInfo.TYPE_SUBTITLE,
@@ -2163,6 +2160,7 @@ class TunerController(
             val facts = factParser.ingest(pesData, receivedAtMillis)
             if (!input.isCurrent) return@captionPes
             if (facts?.managementExpired == true) {
+                playbackPipeline.cancelCaptionManagementExpiry(input)
                 input.languages = emptyList()
                 // 管理失効は同じ入力順で既存の字幕continuity初期化へ配送する。
                 onManagementExpired(generation, trackId, input)

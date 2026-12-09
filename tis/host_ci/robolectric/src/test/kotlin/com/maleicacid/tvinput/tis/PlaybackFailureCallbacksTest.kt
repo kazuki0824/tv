@@ -471,7 +471,7 @@ class PlaybackFailureCallbacksTest {
                                     isCaption = kind == "subtitle",
                                     isSuperimpose = kind == "superimpose",
                                 )
-                            fixture.invoke("createAndStartCaptionPesFilter", fixture.tuner, stream, "test", kind == "superimpose")
+                            fixture.invoke("createAndStartCaptionPesFilter", fixture.tuner, stream, kind == "superimpose")
                         }
                     check(result !is Filter)
                     check(count("configurations") == 1 && count("starts") == if (phase == "start") 1 else 0)

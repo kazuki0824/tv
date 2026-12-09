@@ -86,16 +86,8 @@ class TunerFrontendLeaseTransitionTest {
                     .single { it.name.startsWith("createAndStartCaptionPesFilter-") }
                     .apply { isAccessible = true }
             owner.callControl(5_000L) {
-                check(openPesFilter.invoke(pipeline, tuner, caption, TunerSelectionPolicy.subtitleSourceId(caption), false) is Filter)
-                check(
-                    openPesFilter.invoke(
-                        pipeline,
-                        tuner,
-                        superimpose,
-                        TunerSelectionPolicy.trackIdForSuperimpose(superimpose),
-                        true,
-                    ) is Filter,
-                )
+                check(openPesFilter.invoke(pipeline, tuner, caption, false) is Filter)
+                check(openPesFilter.invoke(pipeline, tuner, superimpose, true) is Filter)
             }
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
 
@@ -103,11 +95,8 @@ class TunerFrontendLeaseTransitionTest {
             val superimposeInput = captionInputsOf(controller).getValue(superimpose.elementaryPid)
 
             fun language(tag: Int) = NativeAribCaptionFactParser.Language(tag, "jpn", 0, true, null, 0, 0, 0)
-            captionInput.languages = listOf(language(2))
-            superimposeInput.languages = listOf(language(7))
-            check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
-            captionInput.languages = listOf(language(0), language(1), language(2))
-            superimposeInput.languages = listOf(language(1))
+            captionInput.languages = listOf(language(0), language(1))
+            superimposeInput.languages = listOf(language(0), language(1))
             val tracks = controller.tracksFor(streams)
             check(tracks.map { it.captionLanguageId } == listOf(1, 2))
             for (track in tracks) {
@@ -117,15 +106,18 @@ class TunerFrontendLeaseTransitionTest {
                 )
                 check(AribCaptionController.shouldDrawCaption(true, track.id, TunerSelectionPolicy.subtitleSourceId(caption)))
             }
-            check(controller.superimposeTrackFor(streams)?.captionLanguageId == 2)
+            check(controller.superimposeTrackFor(streams)?.captionLanguageId == 1)
             captionInput.languages = emptyList()
             superimposeInput.languages = emptyList()
             check(controller.tracksFor(streams).isEmpty() && controller.superimposeTrackFor(streams) == null)
             ReflectionHelpers.callInstanceMethod<Unit>(controller, "invalidateTuneOnController")
             check(!captionInput.isCurrent && !superimposeInput.isCurrent)
             owner.callControl(5_000L) {
-                val sourceId = TunerSelectionPolicy.subtitleSourceId(caption)
-                check(runCatching { openPesFilter.invoke(pipeline, tuner, caption, sourceId, false) }.isFailure)
+                val filterBefore = ReflectionHelpers.getField<Any?>(pipeline, "subtitleFilter")
+                val failure = checkNotNull(openPesFilter.invoke(pipeline, tuner, caption, false))
+                val error = ReflectionHelpers.getField<Throwable>(failure, "exception")
+                check(error is IllegalStateException && error.message.orEmpty().contains("確定PMTにない字幕入力"))
+                check(ReflectionHelpers.getField<Any?>(pipeline, "subtitleFilter") === filterBefore)
             }
             check(captionInputsOf(controller).isEmpty())
         } finally {

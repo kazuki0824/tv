@@ -74,7 +74,7 @@ class NativeAribSiParser : AutoCloseable {
     ): Boolean {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val result = nativeHasCompletePmtSection(handle, pid.value, serviceId, section)
-        check(result >= 0) { "PMT sectionの照合に失敗しました status=$result" }
+        if (result !in 0..1) throw NativeSiException("JNI_OUTPUT", "PMT sectionの照合結果を受信できませんでした")
         return result == 1
     }
 

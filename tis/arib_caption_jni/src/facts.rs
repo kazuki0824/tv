@@ -592,26 +592,22 @@ mod tests {
 
     #[test]
     fn rejects_out_of_order_link_and_recovers_on_new_link_zero() {
-        let body = [0x00, 0x01, 0x00, b'j', b'p', b'n', 0x10, 0, 0, 0];
-        let mut parser = CaptionFactParser::new(false);
-        parser.ingest(
-            Duration::ZERO,
-            &payload(false, &[group(0x00, 0, 0, 2, &body[..2])]),
-        );
-        assert_eq!(
-            parser
-                .ingest(
-                    Duration::ZERO,
-                    &payload(false, &[group(0x00, 0, 2, 2, &body[2..])])
-                )
-                .management,
-            None
-        );
-        let facts = parser.ingest(
-            Duration::ZERO,
-            &payload(false, &[group(0x00, 0, 0, 0, &body)]),
-        );
-        assert!(facts.management.is_some());
+        let body = [0x40, 0x12, 0x00, 0x05, 0x12, 0x30];
+        let mut parser = CaptionFactParser::new(true);
+        for (link, expected) in [
+            (0, CaptionFactDisposition::FragmentPending),
+            (2, CaptionFactDisposition::Invalid),
+            (0, CaptionFactDisposition::FragmentPending),
+            (1, CaptionFactDisposition::FragmentPending),
+            (2, CaptionFactDisposition::StatementTimed),
+        ] {
+            let start = usize::from(link) * 2;
+            let facts = parser.ingest(
+                Duration::ZERO,
+                &payload(true, &[group(0x01, 0, link, 2, &body[start..start + 2])]),
+            );
+            assert_eq!(facts.disposition, expected);
+        }
     }
 
     #[test]

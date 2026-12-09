@@ -9,7 +9,7 @@ use std::os::raw::{c_int, c_longlong, c_void};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const ARIBCC_CAPTIONTYPE_CAPTION: c_int = 0x80;
@@ -758,6 +758,15 @@ fn fact_parser(handle: jlong) -> Option<Arc<Mutex<CaptionFactParser>>> {
     }
 }
 
+fn lock_fact_parser(
+    parser: &Mutex<CaptionFactParser>,
+) -> Option<MutexGuard<'_, CaptionFactParser>> {
+    parser
+        .lock()
+        .map_err(|_| record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME))
+        .ok()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactParser_nativeCreateFactParser(
     _env: JNIEnv<'_>,
@@ -793,12 +802,10 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
     let Some(parser) = fact_parser(handle) else {
         return ptr::null_mut();
     };
-    let batch = match parser.lock() {
-        Ok(mut guard) => guard.ingest(Duration::from_millis(elapsed_millis), &bytes),
-        Err(_) => {
-            record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
-            return ptr::null_mut();
-        }
+    let Some(batch) = lock_fact_parser(&parser)
+        .map(|mut guard| guard.ingest(Duration::from_millis(elapsed_millis), &bytes))
+    else {
+        return ptr::null_mut();
     };
     let Some(packet) = encode_fact_batch(batch) else {
         return ptr::null_mut();
@@ -817,9 +824,8 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionFactP
     let Some(parser) = fact_parser(handle) else {
         return;
     };
-    match parser.lock() {
-        Ok(mut guard) => guard.reset(),
-        Err(_) => record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME),
+    if let Some(mut guard) = lock_fact_parser(&parser) {
+        guard.reset();
     };
 }
 
@@ -917,14 +923,12 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribCaptionRende
         let Some(parser) = fact_parser(parser_handle) else {
             return 0;
         };
-        let pes = match parser.lock() {
-            Ok(guard) => guard
+        let Some(pes) = lock_fact_parser(&parser).map(|guard| {
+            guard
                 .management_pes(Duration::from_millis(elapsed_millis))
-                .map(<[u8]>::to_vec),
-            Err(_) => {
-                record_caption_mutex_poison(CAPTION_FACT_PARSER_LOCK_NAME);
-                return 0;
-            }
+                .map(<[u8]>::to_vec)
+        }) else {
+            return 0;
         };
         if pes.is_some_and(|pes| !engine.prime_management(&pes)) {
             return 0;
