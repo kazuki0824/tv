@@ -154,11 +154,13 @@ class TerrestrialEitFilterBudgetTest {
                 val tune = TunerController::class.java.declaredMethods.single { it.name == "tuneResolvedChannel" }
                 tune.isAccessible = true
                 val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
-                val result = runCatching {
-                    owner.submitControl {
-                        tune.invoke(tuner, channel, false, null) as TunerController.TuneOutcome
-                    }.get(5, TimeUnit.SECONDS)
-                }
+                val result =
+                    runCatching {
+                        owner
+                            .submitControl {
+                                tune.invoke(tuner, channel, false, null) as TunerController.TuneOutcome
+                            }.get(5, TimeUnit.SECONDS)
+                    }
                 val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                 check(ReflectionHelpers.getField<Boolean>(tuner, "tuneAccepted") == forLive)
                 if (forLive) {
