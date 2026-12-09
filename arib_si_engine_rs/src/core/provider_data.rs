@@ -911,7 +911,12 @@ pub fn build_program_provider_data(
                 .provider_data_dropped_counts
                 .as_ref()
                 .is_some_and(|counts| {
-                    counts.contains_key("extendedItems") || counts.contains_key("longTextUtf8Bytes")
+                    counts.contains_key("extendedItems")
+                        || (counts.contains_key("longTextUtf8Bytes")
+                            && previous
+                                .extended_texts
+                                .iter()
+                                .any(|text| text.language_code == language))
                 });
             if detail_drops.contains_key(&language) || (legacy_detail_drops && legacy_drops) {
                 detail_drops.entry(language.clone()).or_default();
@@ -1014,6 +1019,11 @@ fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
                 .first()
                 .map(|item| item.language_code.as_str())
         })
+        .or_else(|| {
+            let mut languages = data.diagnostics.provider_data_detail_drops.as_ref()?.keys();
+            let first = languages.next()?;
+            (valid_iso639(first) && languages.next().is_none()).then_some(first.as_str())
+        })
 }
 
 fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
@@ -1082,7 +1092,10 @@ fn select_detail_candidates(
                 && confirmed
                     .and_then(|table| table.confirmed_language(language))
                     .map_or(true, |fact| {
-                        source.may_update_cycle(fact.cycle, fact.present)
+                        source.may_update_cycle(
+                            fact.cycle,
+                            observation.table_complete && fact.present,
+                        )
                     })
         };
         let mut chosen = BTreeSet::new();
@@ -1188,10 +1201,7 @@ fn updated_detail_languages(
                 .get(&source.coverage_key())
                 .and_then(|coverage| coverage.confirmed_language(key))
                 .is_some_and(|confirmed| {
-                    !source.may_update_cycle(
-                        confirmed.cycle,
-                        confirmed.present || complete(source, key),
-                    )
+                    !source.may_update_cycle(confirmed.cycle, complete(source, key))
                 });
             if blocked {
                 discard_incoming.insert(key.clone());
@@ -2408,6 +2418,74 @@ mod provider_data_tests {
     }
 
     #[test]
+    fn unique_omitted_detail_language_without_short_event_preserves_display_until_withdrawn() {
+        let mut initial = minimal_program_request_value();
+        initial["extendedItems"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":"x".repeat(HARD_LIMIT_BYTES)}
+        ]);
+        let first = build_program_provider_data(&initial.to_string(), None);
+        assert!(first.success && first.truncated);
+        let blob: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        assert_eq!(blob["extendedItems"], serde_json::json!([]));
+
+        let basic = minimal_program_request_value();
+        let retained = build_program_provider_data(&basic.to_string(), Some(first.json.as_bytes()));
+        assert!(retained.success);
+        assert_eq!(
+            retained.description_merge.unwrap()["retainExistingDescription"],
+            true
+        );
+
+        let mut withdrawn = basic.clone();
+        withdrawn["observedScheduleDetails"] = serde_json::json!([
+            {"pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true}
+        ]);
+        let removed = build_schedule_fixture(&withdrawn, Some(retained.json.as_bytes()));
+        assert!(removed.success);
+        assert_eq!(
+            removed.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
+
+        let mut other = basic;
+        other["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"eng","title":"Title","text":""}
+        ]);
+        let switched =
+            build_program_provider_data(&other.to_string(), Some(retained.json.as_bytes()));
+        assert!(switched.success);
+        assert_eq!(
+            switched.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
+    }
+
+    #[test]
+    fn legacy_short_text_truncation_alone_does_not_preserve_old_description() {
+        let mut initial = minimal_program_request_value();
+        initial["shortEvents"] = serde_json::json!([
+            {"parseStatus":"OK","languageCode":"jpn","title":"番組","text":"x".repeat(HARD_LIMIT_BYTES)}
+        ]);
+        let first = build_program_provider_data(&initial.to_string(), None);
+        assert!(first.success && first.truncated);
+        let mut legacy: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        let diagnostics = legacy["diagnostics"].as_object_mut().unwrap();
+        diagnostics.remove("providerDataDetailDrops");
+        assert!(diagnostics["providerDataDroppedCounts"]["longTextUtf8Bytes"].is_number());
+        let legacy = serde_json::to_vec(&legacy).unwrap();
+
+        initial["shortEvents"][0]["text"] = serde_json::json!("基本");
+        let updated = build_program_provider_data(&initial.to_string(), Some(&legacy));
+        assert!(updated.success && !updated.truncated);
+        assert_eq!(
+            updated.description_merge.unwrap()["retainExistingDescription"],
+            false
+        );
+        let stored: serde_json::Value = serde_json::from_str(&updated.json).unwrap();
+        assert!(stored["diagnostics"]["providerDataDetailDrops"].is_null());
+    }
+
+    #[test]
     fn basic_updates_return_language_when_all_extended_items_were_dropped() {
         let mut basic = minimal_program_request_value();
         basic["shortEvents"] = serde_json::json!([
@@ -2920,6 +2998,53 @@ mod provider_data_tests {
                 let blob: serde_json::Value = serde_json::from_str(&result.json).unwrap();
                 let description = result.description_merge.as_ref().unwrap();
                 assert_eq!(blob["scheduleDetailSources"]["jpn"]["tableId"], source);
+                for column in ["extendedTexts", "extendedItems"] {
+                    assert_eq!(blob[column], expected[column]);
+                    assert_eq!(description[column], expected[column]);
+                }
+                previous = Some(result);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_withdrawal_cannot_revive_a_same_cycle_partial_from_another_family() {
+        for (family, other) in [(0x58, 0x68), (0x68, 0x58)] {
+            let request = |table, section, complete, item: Option<&str>| {
+                let mut record = minimal_program_request_value();
+                if let Some(text) = item {
+                    record["extendedTexts"] = serde_json::json!([
+                        {"parseStatus":"OK","languageCode":"jpn","text":text}
+                    ]);
+                    record["extendedItems"] = serde_json::json!([
+                        {"parseStatus":"OK","languageCode":"jpn","description":"制作","text":text}
+                    ]);
+                }
+                record["observedScheduleDetails"] = serde_json::json!([
+                    {"pid":18,"tableId":table,"sectionNumber":section,
+                     "tableComplete":complete,"complete":true}
+                ]);
+                record
+            };
+            let partial = request(family, 0xc0, false, Some("旧制作"));
+            let confirmed = request(family, 0xc0, true, Some("訂正制作"));
+            let confirmed_other = request(other, 0xc0, true, Some("訂正制作"));
+            let withdrawn = request(other, 0x80, true, None);
+            let new = request(family, 0x80, true, Some("再掲載"));
+            let mut previous = None::<ProviderDataResult>;
+            for (incoming, expected) in [
+                (&partial, &partial),
+                (&confirmed, &confirmed),
+                (&confirmed_other, &confirmed_other),
+                (&withdrawn, &withdrawn),
+                (&partial, &withdrawn),
+                (&new, &new),
+            ] {
+                let existing = previous.as_ref().map(|result| result.json.as_bytes());
+                let result = build_schedule_fixture(incoming, existing);
+                assert!(result.success, "{result:?}");
+                let blob: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+                let description = result.description_merge.as_ref().unwrap();
                 for column in ["extendedTexts", "extendedItems"] {
                     assert_eq!(blob[column], expected[column]);
                     assert_eq!(description[column], expected[column]);

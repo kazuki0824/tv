@@ -56,7 +56,10 @@ data class ProgramDescription(
         val current: ProgramDescription,
         val retainExistingDescription: Boolean,
     ) {
-        fun render(existing: String?): String = existing?.takeIf { retainExistingDescription } ?: current.render()
+        fun render(existing: String?): String {
+            if (retainExistingDescription && !existing.isNullOrBlank()) return existing
+            return current.render()
+        }
     }
 
     companion object {

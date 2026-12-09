@@ -994,6 +994,14 @@ fn provider_jni_failure(error: jni::errors::Error) -> provider_data_api::Provide
     }
 }
 
+fn provider_input_failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> jstring {
+    // VMの保留例外がある場合は結果文字列を作らず、その例外を呼出元へ返す。
+    if !matches!(env.exception_check(), Ok(false)) {
+        return ptr::null_mut();
+    }
+    java_string(env, Ok(provider_result_json(provider_jni_failure(error))))
+}
+
 fn program_key_result_json(result: provider_data_api::ProgramKeyResult) -> String {
     format!(
         "{{\"originalNetworkId\":{},\"transportStreamId\":{},\"serviceId\":{},\"eventId\":{},\"tableId\":{},\"key\":{}}}",
@@ -1014,7 +1022,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 ) -> jstring {
     let result = match env.get_string(&request_json) {
         Ok(request) => provider_data_api::build_channel_provider_data(&String::from(request)),
-        Err(error) => provider_jni_failure(error),
+        Err(error) => return provider_input_failure(&mut env, error),
     };
     java_string(&mut env, Ok(provider_result_json(result)))
 }
@@ -1043,18 +1051,19 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     request_json: JString<'_>,
     existing: JByteArray<'_>,
 ) -> jstring {
-    let request = env.get_string(&request_json).map(String::from);
+    let request = match env.get_string(&request_json).map(String::from) {
+        Ok(request) => request,
+        Err(error) => return provider_input_failure(&mut env, error),
+    };
     let existing = if existing.is_null() {
-        Ok(None)
+        None
     } else {
-        env.convert_byte_array(existing).map(Some)
-    };
-    let result = match (request, existing) {
-        (Ok(request), Ok(existing)) => {
-            provider_data_api::build_program_provider_data(&request, existing.as_deref())
+        match env.convert_byte_array(existing) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return provider_input_failure(&mut env, error),
         }
-        (Err(error), _) | (_, Err(error)) => provider_jni_failure(error),
     };
+    let result = provider_data_api::build_program_provider_data(&request, existing.as_deref());
     java_string(&mut env, Ok(provider_result_json(result)))
 }
 
