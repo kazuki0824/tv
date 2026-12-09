@@ -826,7 +826,7 @@ r53では、起動後の同期とは独立して、端末の現地時刻で毎�
 
 scan用TunerにもTuner Framework標準のresource-lost listenerを登録し、callbackのtune generationがそのscan candidateのactive generationと一致する場合だけ当該taskを`RESOURCE_LOST`で終端する。TunerControllerはresource-lost受付時に既存のtuneAcceptedをfalse、currentTuneをnullにして、caption言語・時刻のlogical状態も失効させる。以後の同世代section配送と重複lost通知は拒否する。scanはCasController、MediaCas session、Descrambler、ECM/EMM filterを所有しない。PMTの購読はPATで、地上波EITの購読はSDT actualで更新する。scanのdynamic PMT filter更新待機後にもlost通知を確認する。
 
-dynamic Section Filter の追加は framework の `Tuner.getDemuxCapabilities().getSectionFilterCount()` を同時利用上限の正本とし、現在所有中の **Filter object数** と追加要求が生成するobject数を足して事前検証する。PID数を代用しない。特にTDT/TOTは同一PID 0x0014で2つのSection Filter objectを使用する。容量超過が事前に確定している場合は `Tuner.openFilter()` を呼ばず、そのPIDを当該tune generationの動的filter開始失敗として記録する。
+TDTとTOTは同一PID 0x0014に対し、表ごとの設定で2つのSection Filterを使用する。
 
 TISは`DemuxCapabilities.sectionFilterCount`から空き数を推計せず、`openFilter()`の実際の戻り値をFilter生成の判定とする。地上波の選局後に必須Filterまたは購読順で先行するEITのopenがnullを返した場合、自分が所有する低優先のEITを1個解放できたときに限り1回だけ再要求する。nullを容量不足の確定診断とは扱わない。地上EITのopenがなお失敗したPIDは、次のSDT actual先頭sectionまたは不要になった動的Filterの実解放を契機に再評価する。必須PMTのSDK open失敗は正常なPATの再送で再評価する。configure/start失敗はこの再評価に含めない。
 
