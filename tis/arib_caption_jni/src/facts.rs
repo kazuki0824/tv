@@ -472,6 +472,12 @@ mod tests {
         assert_eq!((&first.iso639, first.format), (b"jpn", 10));
 
         let invalid_bodies: &[&[u8]] = &[
+            // 1言語の管理でタグ2は範囲外。
+            &[0x3f, 1, 0x5a, b'e', b'n', b'g', 0x80, 0, 0, 0],
+            // 2言語を宣言しても同じタグを二度使えない。
+            &[
+                0x3f, 2, 0x1a, b'e', b'n', b'g', 0x80, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0,
+            ],
             // 外側のループ長が実データ長を超える。
             &[0x3f, 1, 0x1a, b'e', b'n', b'g', 0x80, 0, 0, 1],
             // 外側のループ長は一致するが、データユニットの区切り値が不正。
@@ -492,6 +498,19 @@ mod tests {
             assert!(invalid.management.is_none());
             assert_eq!(parser.management_pes(Duration::ZERO), Some(good.as_slice()));
         }
+
+        let reversed = [
+            0x3f, 2, 0x3a, b'e', b'n', b'g', 0x80, 0x1a, b'j', b'p', b'n', 0xa0, 0, 0, 0,
+        ];
+        let reordered = parser.ingest(
+            Duration::ZERO,
+            &payload(false, &[group(0x20, 0, 0, 0, &reversed)]),
+        );
+        let languages = reordered.management.unwrap().languages;
+        assert_eq!(
+            (&languages[0].iso639, &languages[1].iso639),
+            (b"jpn", b"eng")
+        );
     }
 
     #[test]

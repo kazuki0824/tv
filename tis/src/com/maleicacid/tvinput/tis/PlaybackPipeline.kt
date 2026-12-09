@@ -1213,9 +1213,12 @@ class PlaybackPipeline(
         superimpose: AribElementaryStream?,
     ) {
         if (generation != playbackGeneration || released.get()) return
-        val subtitleUnchanged = subtitle == null || subtitleFilter?.input.isCurrentSource(subtitle)
-        val superimposeUnchanged = superimpose == null || superimposeFilter?.input.isCurrentSource(superimpose)
-        if (subtitleUnchanged && superimposeUnchanged) return
+
+        fun needsReplacement(
+            stream: AribElementaryStream?,
+            filter: CaptionFilter?,
+        ): Boolean = stream != null && captionInputAllowed(stream) && !filter?.input.isCurrentSource(stream)
+        if (!needsReplacement(subtitle, subtitleFilter) && !needsReplacement(superimpose, superimposeFilter)) return
         runOnPlaybackExecutorBlocking {
             if (generation != playbackGeneration || released.get()) return@runOnPlaybackExecutorBlocking
             val tuner = activeTuner ?: return@runOnPlaybackExecutorBlocking

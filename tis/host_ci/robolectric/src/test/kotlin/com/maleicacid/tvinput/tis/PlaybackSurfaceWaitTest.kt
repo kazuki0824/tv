@@ -1225,6 +1225,7 @@ class PlaybackSurfaceWaitTest {
                 check(notifications == index + 1)
                 check(!input.isCurrent && controller.tracksFor(listOf(caption)).isEmpty())
                 check(nativeSubtitle.closes == 0)
+                if (index == 0) controller.refreshCaptionInputs(restoredSelection, generation)
                 // 旧Filterへの遅着callbackを投入してもFMQを読まない。
                 postCaptionPesEvent(subtitle, 1)
             }
