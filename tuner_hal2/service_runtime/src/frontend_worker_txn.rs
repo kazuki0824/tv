@@ -534,7 +534,7 @@ fn quarantine_frontend_reaper_failure(
     );
     if let Some(entry) = guard.object_table().live_entry_for_runtime(
         AidlObjectKind::Frontend,
-        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id)),
+        crate::LedgerId(i64::from(frontend_id)),
     ) {
         failures.push_result(
             crate::object_close_txn::quarantine_object_cascade(

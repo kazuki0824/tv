@@ -454,16 +454,16 @@ cleanupの再試行登録失敗では、対象の世代・完了状態、既存�
 | 資源 / 状態 | 正本所有者 | 補助所有者 | 禁止事項 |
 |---|---|---|---|
 | service lifecycle | `TunerHal` | なし | 子資源が service 全体状態を直接変更しない |
-| frontend lease | `FrontendLedger` | `FrontendRuntime` | open count、physical group、runtime binding を別々に確定しない |
+| frontend lease | `RuntimeObjectTable` | `FrontendRuntime` | open count、physical group、runtime binding を別々に確定しない |
 | frontend backend state | `FrontendRuntime` | backend adapter | backend実状態とruntime状態を通常状態で乖離させない |
-| demux id / refcount | `DemuxLedger` | `DemuxHal` | live id、registry record、refcount を別々に確定しない |
+| demux id / refcount | `RuntimeRegistry` | `DemuxHal` | live id、registry record、refcount を別々に確定しない |
 | demux データ経路 | `DemuxRuntime` | `RuntimeIoRegistry` | FMQ/DVR/AV境界処理をAPIごとに重複実装しない |
-| filter lifecycle | `FilterLedger` | `FilterHal`, `soft_demux` | soft demux filter record と binder object の片方だけを残さない |
+| filter lifecycle | `RuntimeObjectTable` | `FilterHal`, `soft_demux` | soft demux filter record と binder object の片方だけを残さない |
 | filter queue | `FilterQueueBacking` | `FilterHal` | write成功後のwake失敗を完全失敗として黙殺しない |
 | Record Filter output position | `FilterProducerDrainGate` | なし | `record_output_byte_offset`を`PacketPipeline` / `RecordDvrFilterRelationTxn` / `QueueEpochProtocol` / `StreamBoundaryTxn`から直接変更しない |
-| DVR lifecycle | `DvrLedger` | `DvrHal`, `soft_demux` | DVR object と soft demux DVR record の片方だけを残さない |
+| DVR lifecycle | `RuntimeObjectTable` | `DvrHal`, `soft_demux` | DVR object と soft demux DVR record の片方だけを残さない |
 | playback queue | `PlaybackQueueBacking` | playback ワーカー | ワーカー失敗だけでDVRをclosed扱いにしない |
-| descrambler session | `DescramblerSession` | `DescramblerLedger` | demux binding、PID、source filter、key tokenを別々に閉じない |
+| descrambler session | `DescramblerSession` | `RuntimeRegistry` | demux binding、PID、source filter、key tokenを別々に閉じない |
 | key token | `DescramblerKeyTable` | `DescramblerSession` | refcount不整合のまま成功扱いしない |
 | LNB永続制御・物理レール状態 | `LnbRegistry` | backend adapter | 電圧・トーン・衛星位置、LNB状態世代、失敗・隔離状態、共有レールのリース・参照数、物理LNB・レール単位のI/O直列化権限の正本を一箇所に保持し、backend状態とregistry状態の乖離を通常状態にしない |
 | ワーカー | `WorkerRuntime` | 所有オブジェクト | 所有者不明ワーカーを作らない |

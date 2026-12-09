@@ -1,10 +1,10 @@
+use crate::CleanupStep;
 use crate::{
     error_mapping::object_table_error_to_hal, RuntimeObjectEntry, RuntimeObjectLifecycle,
     TunerServiceRuntime,
 };
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
-use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AidlObjectCloseability {
@@ -320,8 +320,8 @@ pub fn aidl_public_runtime_id_for_close_cleanup(
 #[cfg(test)]
 mod closeable_lifecycle_tests {
     use super::*;
+    use crate::{CleanupStep, LedgerId};
     use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
-    use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
     fn runtime_with_filter() -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
@@ -333,7 +333,6 @@ mod closeable_lifecycle_tests {
                 object_id: AidlObjectId(501),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(501),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -422,7 +421,6 @@ mod closeable_lifecycle_tests {
                 object_id: AidlObjectId(707),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(707),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -455,7 +453,6 @@ mod closeable_lifecycle_tests {
                 object_id: AidlObjectId(502),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(502),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -543,7 +540,6 @@ mod closeable_lifecycle_tests {
                 object_id: AidlObjectId(501),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(501),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })

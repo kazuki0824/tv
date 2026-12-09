@@ -179,15 +179,6 @@ rust_library {
 }
 
 rust_library {
-    name: "libmaleicacid_tuner_hal2_resource_ledger",
-    vendor: true,
-    crate_name: "maleicacid_tuner_hal2_resource_ledger",
-    srcs: ["resource_ledger/src/lib.rs"],
-    edition: "2021",
-    rustlibs: ["libmaleicacid_tuner_hal2_common"],
-}
-
-rust_library {
     name: "libmaleicacid_tuner_hal2_lnb",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_lnb",
@@ -199,7 +190,7 @@ rust_library {
         "lnb/src/lifecycle_txn.rs",
     ],
     edition: "2021",
-    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_resource_ledger", "libmaleicacid_tuner_hal2_control_core"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_control_core"],
 }
 
 rust_library {
@@ -259,7 +250,6 @@ rust_library {
         "libmaleicacid_tuner_hal2_demux",
         "libmaleicacid_tuner_hal2_descrambler",
         "libmaleicacid_tuner_hal2_lnb",
-        "libmaleicacid_tuner_hal2_resource_ledger",
     ],
 }
 
@@ -343,7 +333,6 @@ rust_library {
         "libmaleicacid_tuner_hal2_device",
         "libmaleicacid_tuner_hal2_demux",
         "libmaleicacid_tuner_hal2_fmq",
-        "libmaleicacid_tuner_hal2_resource_ledger",
     ],
 }
 
@@ -538,17 +527,6 @@ rust_test {
 
 
 rust_test {
-    name: "maleicacid_tuner_hal2_resource_ledger_test",
-    vendor: true,
-    crate_name: "maleicacid_tuner_hal2_resource_ledger_test",
-    srcs: ["resource_ledger/src/lib.rs"],
-    edition: "2021",
-    rustlibs: ["libmaleicacid_tuner_hal2_common"],
-    auto_gen_config: true,
-    test_suites: ["general-tests"],
-}
-
-rust_test {
     name: "maleicacid_tuner_hal2_lnb_test",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_lnb_test",
@@ -560,7 +538,7 @@ rust_test {
         "lnb/src/lifecycle_txn.rs",
     ],
     edition: "2021",
-    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_resource_ledger", "libmaleicacid_tuner_hal2_control_core"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_control_core"],
     auto_gen_config: true,
     test_suites: ["general-tests"],
 }
@@ -623,7 +601,6 @@ rust_test {
         "libmaleicacid_tuner_hal2_demux",
         "libmaleicacid_tuner_hal2_descrambler",
         "libmaleicacid_tuner_hal2_lnb",
-        "libmaleicacid_tuner_hal2_resource_ledger",
         "libstatic_assertions",
     ],
     static_libs: ["libmaleicacid_tuner_hal2_fmq_shim_static"],
@@ -746,7 +723,6 @@ rust_test {
         "libmaleicacid_tuner_hal2_device",
         "libmaleicacid_tuner_hal2_demux",
         "libmaleicacid_tuner_hal2_fmq",
-        "libmaleicacid_tuner_hal2_resource_ledger",
         "libstatic_assertions",
     ],
     static_libs: ["libmaleicacid_tuner_hal2_fmq_shim_static"],
