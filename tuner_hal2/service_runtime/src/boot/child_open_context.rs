@@ -1747,7 +1747,7 @@ impl ChildOpenTxn<'_> {
             owner_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
-        let owner_demux_id = self.runtime.public_runtime_id_for_object_method(
+        let owner_demux_id = self.runtime.query().public_runtime_id_for_object_method(
             owner_object_id,
             owner_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1901,7 +1901,7 @@ impl ChildOpenTxn<'_> {
             owner_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
-        let owner_demux_id = self.runtime.public_runtime_id_for_object_method(
+        let owner_demux_id = self.runtime.query().public_runtime_id_for_object_method(
             owner_object_id,
             owner_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,

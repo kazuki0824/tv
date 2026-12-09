@@ -121,12 +121,7 @@ impl IDescrambler for DescramblerAidlObject {
         execute_shared_object_runtime_use_case_with_request_builder(
             &self.runtime(),
             self.handle(),
-            || {
-                Ok((
-                    AidlMethodCall::DescramblerSetKeyToken(key_token.to_vec()),
-                    key_token.to_vec(),
-                ))
-            },
+            || Ok((AidlMethodCall::DescramblerSetKeyToken, key_token.to_vec())),
             |runtime, handle, dispatch_proof, key_token| {
                 TunerServiceRuntime::set_descrambler_key_token_for_object(
                     &runtime,

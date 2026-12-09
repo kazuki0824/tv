@@ -237,6 +237,7 @@ impl FrontendTuneScanTxn {
                 "scan中のstopTune確認時にservice runtimeのロックが汚染されました",
             )?;
             let frontend_id = guard
+                .query()
                 .frontend_entry_for_aidl_object(object_id, object_generation)?
                 .id
                 .0;
@@ -434,7 +435,9 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "固定給電の事前確認中にservice runtimeのロックが汚染されました",
             )?;
-            let frontend = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+            let frontend = guard
+                .query()
+                .frontend_entry_for_aidl_object(object_id, object_generation)?;
             let frontend_id = frontend.id;
             if frontend.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
                 return Ok(FrontendFixedPowerPreparation {
@@ -462,7 +465,9 @@ impl FrontendTuneScanTxn {
                     runtime.as_ref(),
                     "固定給電の準備中にservice runtimeのロックが汚染されました",
                 )?;
-                let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+                let current = guard
+                    .query()
+                    .frontend_entry_for_aidl_object(object_id, object_generation)?;
                 if current.id != frontend_id
                     || current.satellite_power_topology != SatellitePowerTopology::InternalFixed15V
                 {
@@ -665,7 +670,9 @@ impl FrontendTuneScanTxn {
             runtime.as_ref(),
             "frontend開始の事前確認中にservice runtimeのロックが汚染されました",
         )?;
-        let entry = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let entry = guard
+            .query()
+            .frontend_entry_for_aidl_object(object_id, object_generation)?;
         let normalized = converted
             .request
             .clone()
@@ -783,9 +790,12 @@ pub fn set_frontend_lnb_object_use_case(
             runtime.as_ref(),
             "frontend LNB I/O権限解決中にservice runtimeのロックが汚染されました",
         )?;
-        let frontend_entry = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let frontend_entry = guard
+            .query()
+            .frontend_entry_for_aidl_object(object_id, object_generation)?;
         let frontend_id = frontend_entry.id.0;
         let exported_lnb_id = guard
+            .query()
             .lnb_for_frontend_id(frontend_id)
             .ok_or(HalError::Unsupported("frontend has no exported LNB"))?
             .id
@@ -814,7 +824,9 @@ pub fn set_frontend_lnb_object_use_case(
                 object_generation,
                 AidlObjectKind::Frontend,
             )?;
-            let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+            let current = guard
+                .query()
+                .frontend_entry_for_aidl_object(object_id, object_generation)?;
             if current.id.0 != frontend_id {
                 return Err(HalError::internal(
                     maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -845,7 +857,7 @@ impl TunerServiceRuntime {
             object_generation,
             AidlObjectKind::Frontend,
         )?;
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             object_id,
             object_generation,
             AidlObjectKind::Frontend,
@@ -865,7 +877,7 @@ impl TunerServiceRuntime {
             object_generation,
             AidlObjectKind::Frontend,
         )?;
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             object_id,
             object_generation,
             AidlObjectKind::Frontend,

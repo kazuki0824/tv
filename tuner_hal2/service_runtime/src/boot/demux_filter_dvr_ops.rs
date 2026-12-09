@@ -559,7 +559,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
 
-        let demux_id = self.public_runtime_id_for_object_method(
+        let demux_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -585,18 +585,18 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
-        let open_type = self.filter_open_type(filter_id).ok_or_else(|| {
+        let open_type = self.query().filter_open_type(filter_id).ok_or_else(|| {
             HalError::invalid_state(
                 maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
                 "filter runtime is missing",
             )
         })?;
-        if self.filter_runtime_state(filter_id) == Some(FilterRuntimeState::Started) {
+        if self.query().filter_runtime_state(filter_id) == Some(FilterRuntimeState::Started) {
             return Err(HalError::invalid_state(
                 maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
                 "filter cannot be configured while started",
@@ -620,7 +620,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -641,7 +641,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -662,7 +662,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -683,7 +683,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -704,7 +704,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -725,7 +725,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -748,7 +748,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -769,7 +769,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let sink_entry = self.public_entry_for_object_method(
+        let sink_entry = self.query().public_entry_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -783,12 +783,12 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        let demux_id = self.public_runtime_id_for_object_method(
+        let demux_id = self.query().public_runtime_id_for_object_method(
             demux_object_id,
             demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
-        let sink_filter_id = self.public_runtime_id_for_object_method(
+        let sink_filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -810,7 +810,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -831,7 +831,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -844,7 +844,7 @@ impl TunerServiceRuntime {
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
     ) -> Result<(i32, i32), HalError> {
-        let entry = self.public_entry_for_object_method(
+        let entry = self.query().public_entry_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -858,12 +858,12 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        let demux_id = self.public_runtime_id_for_object_method(
+        let demux_id = self.query().public_runtime_id_for_object_method(
             demux_object_id,
             demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -1037,12 +1037,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_entry = self.public_entry_for_object_method(
+        let dvr_entry = self.query().public_entry_for_object_method(
             dvr_object_id,
             dvr_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
-        let filter_entry = self.public_entry_for_object_method(
+        let filter_entry = self.query().public_entry_for_object_method(
             filter_object_id,
             filter_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -1056,7 +1056,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             dvr_demux_object_id,
             dvr_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1070,7 +1070,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             filter_demux_object_id,
             filter_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1101,12 +1101,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_entry = self.public_entry_for_object_method(
+        let dvr_entry = self.query().public_entry_for_object_method(
             dvr_object_id,
             dvr_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
-        let filter_entry = self.public_entry_for_object_method(
+        let filter_entry = self.query().public_entry_for_object_method(
             filter_object_id,
             filter_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -1120,7 +1120,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             dvr_demux_object_id,
             dvr_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1134,7 +1134,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             filter_demux_object_id,
             filter_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1163,7 +1163,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -1184,7 +1184,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -1206,7 +1206,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
         )?;
 
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -1219,7 +1219,7 @@ impl TunerServiceRuntime {
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
     ) -> Result<(), HalError> {
-        let dvr_id = self.public_runtime_id_for_object_method(
+        let dvr_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
@@ -1232,7 +1232,7 @@ impl TunerServiceRuntime {
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
     ) -> Result<(), HalError> {
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -1254,7 +1254,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let filter_id = self.public_runtime_id_for_object_method(
+        let filter_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -1279,12 +1279,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
 
-        let sink_entry = self.public_entry_for_object_method(
+        let sink_entry = self.query().public_entry_for_object_method(
             sink_object_id,
             sink_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
         )?;
-        let source_entry = self.public_entry_for_object_method(
+        let source_entry = self.query().public_entry_for_object_method(
             source_object_id,
             source_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -1298,7 +1298,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        let demux_id = self.public_runtime_id_for_object_method(
+        let demux_id = self.query().public_runtime_id_for_object_method(
             sink_demux_object_id,
             sink_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
@@ -1312,7 +1312,7 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             source_demux_object_id,
             source_demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
