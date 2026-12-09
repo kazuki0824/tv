@@ -157,8 +157,8 @@ class PlaybackSurfaceWaitTest {
             )
             val returned = beginCaptionInput(controller, wanted)
             check(!original.isCurrent && returned !== original)
-            val oldIntent = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
-            val av = controller.selectAvStreams(service.serviceKey, service.pcrPid, tuned.streams, preferredSubtitleTrack = oldIntent)
+            val oldIntent = subtitleIntent(session)
+            val av = controller.selectAvStreams(service.serviceKey, service.pcrPid, tuned.streams, preferredSubtitleIntent = oldIntent)
             check(av.subtitle?.elementaryPid == other.elementaryPid)
             deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management, input = returned)
             val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
@@ -217,14 +217,14 @@ class PlaybackSurfaceWaitTest {
             val remaining = controller.tracksFor(service.streams).filter { it.type == TvTrackInfo.TYPE_SUBTITLE }
             check(remaining.single().id == otherId)
             check(effective() == null)
-            val intent = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
-            check(intent?.id == wantedId)
+            val intent = subtitleIntent(session)
+            check(subtitleIntentId(session) == wantedId)
             val duringExpiry =
                 controller.selectAvStreams(
                     service.serviceKey,
                     service.pcrPid,
                     service.streams,
-                    preferredSubtitleTrack = intent,
+                    preferredSubtitleIntent = intent,
                 )
             check(duringExpiry.subtitle?.elementaryPid == wanted.elementaryPid)
 
@@ -257,7 +257,7 @@ class PlaybackSurfaceWaitTest {
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
             deliver(session, wantedSource, management)
             check(effective() == null)
-            check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == null)
+            check(subtitleIntentId(session) == null)
 
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, wantedId))
             val withoutWanted = service.copy(streams = service.streams - wanted)
@@ -297,6 +297,7 @@ class PlaybackSurfaceWaitTest {
             session.onSetCaptionEnabled(true)
             awaitSession(session)
             val input = beginCaptionInput(controller, stream)
+            val receivedAt = SystemClock.elapsedRealtime()
             deliver(session, sourceId, management)
             val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
             check(published.last().any { it.id == trackId } && selected.last() == trackId)
@@ -305,7 +306,11 @@ class PlaybackSurfaceWaitTest {
             val stopped = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
             check(stopped == PlaybackStartState.Stopped)
             check(input.isCurrent && input.languages.isNotEmpty())
-            ShadowSystemClock.advanceBy(Duration.ofSeconds(181))
+            val lastValid = receivedAt + Duration.ofMinutes(3).toMillis()
+            check(due.triggerAtMs == lastValid + 1)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(lastValid - SystemClock.elapsedRealtime()))
+            check(input.languages.isNotEmpty() && selected.last() == trackId)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(1))
             fireCaptionExpiry(due, session, pipeline)
             check(input.languages.isEmpty())
             check(published.last().none { it.id == trackId } && selected.last() == null)
@@ -343,6 +348,12 @@ class PlaybackSurfaceWaitTest {
             check(replacement.languages.isNotEmpty() && published.size == previousCount && selected.last() == trackId)
         }
     }
+
+    private fun subtitleIntent(session: MaleicacidLiveSession): TunerController.SubtitleIntent? =
+        ReflectionHelpers.getField(session, "selectedSubtitleIntent")
+
+    private fun subtitleIntentId(session: MaleicacidLiveSession): String? =
+        subtitleIntent(session)?.let { TunerSelectionPolicy.trackIdForSubtitle(it.input.stream, it.languageId) }
 
     private fun observeCaptionTracks(
         session: MaleicacidLiveSession,
@@ -627,9 +638,9 @@ class PlaybackSurfaceWaitTest {
         awaitSession(session)
         ShadowSystemClock.advanceBy(Duration.ofSeconds(181))
         awaitManagementExpiry(session, pipeline)
-        check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == second)
+        check(subtitleIntentId(session) == second)
         deliver(session, sourceId, management)
-        check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == second)
+        check(subtitleIntentId(session) == second)
     }
 
     @Test
@@ -656,7 +667,7 @@ class PlaybackSurfaceWaitTest {
             check(!retired.isCurrent)
             deliver(session, "subtitle:276:49", management, input = retired)
             check(controller.tracksFor(service.streams).none { it.type == TvTrackInfo.TYPE_SUBTITLE })
-            check(ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")?.id == null)
+            check(subtitleIntentId(session) == null)
         }
     }
 
@@ -1423,8 +1434,7 @@ class PlaybackSurfaceWaitTest {
                 .getDeclaredMethod("updateTracks", AribService::class.java)
                 .apply { isAccessible = true }
                 .invoke(session, service)
-            val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(session, "selectedSubtitleTrack")
-            check(selected?.id == TunerSelectionPolicy.trackIdForSubtitle(caption))
+            check(subtitleIntentId(session) == TunerSelectionPolicy.trackIdForSubtitle(caption))
         }
     }
 

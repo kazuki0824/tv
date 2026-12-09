@@ -121,8 +121,23 @@ class TunerController(
         internal val captionFactParser: NativeAribCaptionFactParser? = null,
         internal val captionInput: PlaybackPipeline.CaptionInput? = null,
     ) {
-        internal fun matchesSubtitleIntent(wanted: TisTrack?): Boolean =
-            wanted != null && id == wanted.id && captionInput === wanted.captionInput && captionInput?.isCurrent == true
+        internal fun subtitleIntent(): SubtitleIntent? {
+            val input = captionInput
+            val languageId = captionLanguageId
+            return if (input != null && languageId != null) SubtitleIntent(input, languageId) else null
+        }
+
+        internal fun matchesSubtitleIntent(wanted: SubtitleIntent?): Boolean =
+            wanted != null && captionLanguageId == wanted.languageId &&
+                captionInput === wanted.input && wanted.input.isCurrent
+    }
+
+    internal data class SubtitleIntent(
+        val input: PlaybackPipeline.CaptionInput,
+        val languageId: Int,
+    ) {
+        fun currentStream(streams: List<AribElementaryStream>): AribElementaryStream? =
+            if (input.isCurrent) streams.firstOrNull { it.sameCaptionSource(input.stream) } else null
     }
 
     private data class SectionFilterArtifact(
@@ -1890,12 +1905,12 @@ class TunerController(
     }
 
     @Suppress("LongParameterList", "MaxLineLength")
-    fun selectAvStreams(
+    internal fun selectAvStreams(
         serviceKey: ServiceKey,
         pcrPid: TsPid?,
         streams: List<AribElementaryStream>,
         preferredAudioTrackId: String? = null,
-        preferredSubtitleTrack: TisTrack? = null,
+        preferredSubtitleIntent: SubtitleIntent? = null,
         audioExplicitlyDisabled: Boolean = false,
         subtitleExplicitlyDisabled: Boolean = false,
         defaultComponentGroupTags: Set<Int>? = null,
@@ -1911,27 +1926,14 @@ class TunerController(
                     audioCandidates.firstOrNull { TunerSelectionPolicy.trackIdForAudio(it) == wanted }
                 } ?: TunerSelectionPolicy.selectAudio(streams, defaultComponentGroupTags)
             }
-        val captionTracks = captionTracksFor(streams, defaultComponentGroupTags)
-        val selectedCaptionTrack =
-            if (subtitleExplicitlyDisabled) {
-                null
-            } else {
-                captionTracks.firstOrNull { it.matchesSubtitleIntent(preferredSubtitleTrack) }
-                    ?: TunerSelectionPolicy.selectCaption(streams, defaultComponentGroupTags)?.let { defaultStream ->
-                        captionTracks.firstOrNull {
-                            it.pid ==
-                                defaultStream.elementaryPid
-                        }
-                    }
-            }
-        val pending = if (subtitleExplicitlyDisabled) null else pendingSubtitleStream(streams, preferredSubtitleTrack)
         val subtitle =
-            pending ?: selectedCaptionTrack?.let { track ->
-                streams.firstOrNull {
-                    it.elementaryPid == track.pid &&
-                        TunerSelectionPolicy.isCaptionStream(it)
-                }
-            } ?: TunerSelectionPolicy.selectCaption(streams, defaultComponentGroupTags)
+            preferredSubtitleIntent
+                ?.takeUnless { subtitleExplicitlyDisabled }
+                ?.takeIf { intent ->
+                    val languages = intent.input.languages
+                    languages.isEmpty() || languages.any { it.languageTag + 1 == intent.languageId }
+                }?.currentStream(streams)
+                ?: TunerSelectionPolicy.selectCaption(streams, defaultComponentGroupTags)
         // management受信のPES filterは言語track広告と分離し、未受信でも既存parserへ配送する。
         val superimpose = TunerSelectionPolicy.selectSuperimpose(streams, defaultComponentGroupTags)
         return AvStreamSelection(
@@ -1980,15 +1982,6 @@ class TunerController(
             }
             addAll(captionTracksFor(streams, defaultComponentGroupTags))
         }
-
-    internal fun pendingSubtitleStream(
-        streams: List<AribElementaryStream>,
-        wanted: TisTrack?,
-    ): AribElementaryStream? {
-        val input = wanted?.captionInput
-        if (input == null || !input.isCurrent || input.languages.isNotEmpty()) return null
-        return streams.firstOrNull { it.sameCaptionSource(input.stream) }
-    }
 
     private fun captionInputFor(stream: AribElementaryStream): PlaybackPipeline.CaptionInput? =
         captionInputs[stream.elementaryPid]?.takeIf { it.isCurrent && stream.sameCaptionSource(it.stream) }
@@ -2176,7 +2169,8 @@ class TunerController(
             }
             facts?.management?.let { management ->
                 input.languages = management.languages
-                playbackPipeline.scheduleCaptionManagementExpiry(input, receivedAtMillis) { currentGeneration ->
+                val expiryAtMillis = receivedAtMillis + management.expiryDelayMillis
+                playbackPipeline.scheduleCaptionManagementExpiry(input, expiryAtMillis) { currentGeneration ->
                     input.languages = emptyList()
                     factParser.reset()
                     onManagementExpired(currentGeneration, trackId, input)

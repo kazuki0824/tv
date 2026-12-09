@@ -691,12 +691,16 @@ fn encode_fact_batch(batch: CaptionFactBatch) -> Option<Vec<u8>> {
     if batch.management_expired {
         flags |= 0x04;
     }
-    let mut packet = vec![2u8, flags, batch.disposition as u8];
+    let mut packet = vec![3u8, flags, batch.disposition as u8];
     if let Some(statement) = batch.statement_time {
         packet.push(statement.tmd);
         packet.extend_from_slice(&statement.millis_of_day.to_le_bytes());
     }
     if let Some(management) = batch.management {
+        // ちょうど3分は有効なので、ミリ秒時計の最初の失効時刻を求める。
+        let expiry_delay =
+            u32::try_from(facts::MANAGEMENT_LIFETIME.as_millis().checked_add(1)?).ok()?;
+        packet.extend_from_slice(&expiry_delay.to_le_bytes());
         packet.push(management.tmd);
         packet.push(u8::try_from(management.languages.len()).ok()?);
         for language in management.languages {

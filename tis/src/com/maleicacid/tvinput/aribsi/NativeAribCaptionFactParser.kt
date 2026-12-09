@@ -20,6 +20,7 @@ class NativeAribCaptionFactParser(
     )
 
     data class Management(
+        val expiryDelayMillis: Long,
         val tmd: Int,
         val languages: List<Language>,
     )
@@ -87,7 +88,7 @@ class NativeAribCaptionFactParser(
     private external fun nativeReleaseFactParser(handle: Long)
 
     companion object {
-        private const val PACKET_VERSION = 2
+        private const val PACKET_VERSION = 3
         private const val FLAG_MANAGEMENT = 1
         private const val FLAG_STATEMENT_TIME = 2
         private const val FLAG_MANAGEMENT_EXPIRED = 4
@@ -114,7 +115,9 @@ class NativeAribCaptionFactParser(
         // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
         @Suppress("MagicNumber", "ReturnCount")
         private fun decodeManagement(buffer: ByteBuffer): Management? {
-            if (buffer.remaining() < 2) return null
+            if (buffer.remaining() < Int.SIZE_BYTES + 2) return null
+            val expiryDelayMillis = Integer.toUnsignedLong(buffer.int)
+            if (expiryDelayMillis == 0L) return null
             val tmd = buffer.get().toInt() and 0xff
             val count = buffer.get().toInt() and 0xff
             if (buffer.remaining() < count * LANGUAGE_BYTES) return null
@@ -145,7 +148,7 @@ class NativeAribCaptionFactParser(
                         )
                     }
                 }
-            return Management(tmd, languages)
+            return Management(expiryDelayMillis, tmd, languages)
         }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

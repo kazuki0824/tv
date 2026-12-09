@@ -100,7 +100,7 @@ class MaleicacidLiveSession(
     private var audioFallbackDisabled: Boolean = false
     private var dualMonoPresentation: PlaybackPipeline.DualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
     private var frontendSignalUnavailable: Boolean = false
-    private var selectedSubtitleTrack: TunerController.TisTrack? = null
+    private var selectedSubtitleIntent: TunerController.SubtitleIntent? = null
     private var publishedSubtitleTrackId: String? = null
     private var subtitleExplicitlyDisabled: Boolean = false
     private var publishedTracks: Set<TvTrackInfo> = emptySet()
@@ -521,7 +521,7 @@ class MaleicacidLiveSession(
         audioFallbackDisabled = false
         dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
         frontendSignalUnavailable = false
-        selectedSubtitleTrack = null
+        selectedSubtitleIntent = null
         publishedSubtitleTrackId = null
         subtitleExplicitlyDisabled = false
         captionController.setEnabled(captionEnabled)
@@ -708,7 +708,7 @@ class MaleicacidLiveSession(
                 service.pcrPid,
                 service.streams,
                 preferredAudioTrackId,
-                selectedSubtitleTrack,
+                selectedSubtitleIntent,
                 audioExplicitlyDisabled = audioFallbackDisabled,
                 subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                 defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey),
@@ -931,7 +931,7 @@ class MaleicacidLiveSession(
                         service.pcrPid,
                         service.streams,
                         preferredAudioTrackId,
-                        selectedSubtitleTrack,
+                        selectedSubtitleIntent,
                         audioExplicitlyDisabled = false,
                         subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
                         defaultComponentGroupTags = defaultComponentGroupTags,
@@ -992,7 +992,7 @@ class MaleicacidLiveSession(
 
             TvTrackInfo.TYPE_SUBTITLE -> {
                 if (trackId == null) {
-                    selectedSubtitleTrack = null
+                    selectedSubtitleIntent = null
                     subtitleExplicitlyDisabled = true
                     captionController.selectTrack(null)
                     notifySubtitleSelection(null)
@@ -1000,7 +1000,7 @@ class MaleicacidLiveSession(
                     true
                 } else {
                     val subtitle = tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == trackId } ?: return false
-                    selectedSubtitleTrack = subtitle
+                    selectedSubtitleIntent = subtitle.subtitleIntent()
                     subtitleExplicitlyDisabled = false
                     captionController.selectTrack(subtitle)
                     if (captionEnabled) notifySubtitleSelection(subtitle.id)
@@ -1172,12 +1172,12 @@ class MaleicacidLiveSession(
         streams: List<AribElementaryStream>,
     ) {
         if (subtitleExplicitlyDisabled) {
-            selectedSubtitleTrack = null
+            selectedSubtitleIntent = null
             captionController.selectTrack(null)
             return
         }
-        val wanted = selectedSubtitleTrack
-        val pending = tunerController.pendingSubtitleStream(streams, wanted) != null
+        val wanted = selectedSubtitleIntent
+        val pending = wanted?.takeIf { it.input.languages.isEmpty() }?.currentStream(streams) != null
         val selected =
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {
@@ -1186,7 +1186,7 @@ class MaleicacidLiveSession(
                     null
                 }
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
-        if (!pending) selectedSubtitleTrack = selected
+        if (!pending) selectedSubtitleIntent = selected?.subtitleIntent()
         captionController.selectTrack(selected)
         val effective = selected?.id.takeIf { captionEnabled }
         if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
@@ -1821,7 +1821,7 @@ class MaleicacidLiveSession(
         currentChannelUri = null
         synchronized(tuneRequestLock) { pendingTuneUri = null }
         captionEnabled = false
-        selectedSubtitleTrack = null
+        selectedSubtitleIntent = null
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         val pending = releaseCleanup

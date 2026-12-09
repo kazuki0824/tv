@@ -520,7 +520,7 @@ class PlaybackPipeline(
     // PES解析と同じownerで再受信・入力断・期限到来を直列化する。
     internal fun scheduleCaptionManagementExpiry(
         input: CaptionInput,
-        receivedAtMillis: Long,
+        expiryAtMillis: Long,
         onExpired: (Long) -> Unit,
     ) {
         val alarms = sessionContext?.getSystemService(AlarmManager::class.java) ?: return
@@ -540,7 +540,7 @@ class PlaybackPipeline(
         // 管理の時計はスリープを含む。期限のためだけに端末を起こさない。
         alarms.setExact(
             AlarmManager.ELAPSED_REALTIME,
-            receivedAtMillis + CAPTION_MANAGEMENT_EXPIRY_MS,
+            expiryAtMillis,
             "字幕管理",
             task,
             mainHandler,
@@ -4009,7 +4009,6 @@ class PlaybackPipeline(
         private const val EXHAUSTED_PLAYBACK_GENERATION = -1L
 
         // TR-B14/B15の管理受信中断が3分を超える最初のミリ秒。
-        private const val CAPTION_MANAGEMENT_EXPIRY_MS = 180_001L
         private const val PLAYBACK_CONTROL_WAIT_MS = 5_000L
 
         internal fun decodedVideoFormatInfo(

@@ -9,7 +9,7 @@ const CRC_BYTES: usize = 2;
 const MAX_ASSEMBLED_GROUP_BYTES: usize = 256 * 1024;
 const MAX_LANGUAGES: usize = 2;
 const MAX_MANAGEMENT_PES_BYTES: usize = 32 * 1024;
-const MANAGEMENT_LIFETIME: Duration = Duration::from_secs(180);
+pub(crate) const MANAGEMENT_LIFETIME: Duration = Duration::from_secs(180);
 const TMD_OFFSET_TIME: u8 = 0x02;
 const TMD_REAL_TIME: u8 = 0x01;
 
