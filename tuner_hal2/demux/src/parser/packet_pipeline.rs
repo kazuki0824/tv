@@ -6,7 +6,9 @@ use crate::av::AvSharedBackingError;
 #[cfg(test)]
 use crate::config::ConfigInputPid;
 use crate::config::RecordIndexSettings;
-use crate::parser::record_index::{RecordEventState, RecordIndexParser, TsRecordEventData};
+use crate::parser::record_index::{
+    build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
+};
 use crate::runtime::DemuxRuntimeError;
 use crate::ts_core::PesDropReason;
 use maleicacid_tuner_hal2_common::{HalError, TransportStreamPid, TS_PACKET_SIZE};
@@ -389,7 +391,6 @@ pub struct PacketPipeline {
     pub(crate) section_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
     pub(crate) pes_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
-    pub(crate) record_index_parsers: BTreeMap<i32, RecordIndexParser>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
     diagnostic_counters: PipelineDiagnosticCounters,
@@ -1401,20 +1402,16 @@ impl PacketPipeline {
         self.clear_filter_state(filter_id);
         if let Some(settings) = config.record_index {
             self.record_index_settings.insert(filter_id, settings);
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
             self.record_event_states
                 .insert(filter_id, RecordEventState::default());
         } else {
             self.record_index_settings.remove(&filter_id);
-            self.record_index_parsers.remove(&filter_id);
             self.record_event_states.remove(&filter_id);
         }
     }
 
     pub fn remove_filter(&mut self, filter_id: i32) {
         self.clear_filter_state(filter_id);
-        self.record_index_parsers.remove(&filter_id);
         self.record_event_states.remove(&filter_id);
         self.record_index_settings.remove(&filter_id);
     }
@@ -1431,19 +1428,15 @@ impl PacketPipeline {
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
     ) -> Option<PipelineGeneratedEvent> {
-        let settings = self.record_index_settings.get(&filter_id)?.clone();
-        let data = self
-            .record_index_parsers
-            .entry(filter_id)
-            .or_insert_with(RecordIndexParser::new)
-            .push_validated_ts_packet(
-                packet,
-                byte_number,
-                settings.ts_index_mask,
-                settings.sc_index_type,
-                settings.sc_index_mask,
-                self.record_event_states.entry(filter_id).or_default(),
-            );
+        let settings = self.record_index_settings.get(&filter_id)?;
+        let data = build_ts_record_event_data_from_validated(
+            packet,
+            byte_number,
+            settings.ts_index_mask,
+            settings.sc_index_type,
+            settings.sc_index_mask,
+            self.record_event_states.entry(filter_id).or_default(),
+        );
         data.map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
     }
 
@@ -1462,8 +1455,6 @@ impl PacketPipeline {
 
     pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
         if self.record_index_settings.contains_key(&filter_id) {
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
             self.record_event_states
                 .insert(filter_id, RecordEventState::default());
         }

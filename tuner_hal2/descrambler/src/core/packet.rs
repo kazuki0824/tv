@@ -53,14 +53,6 @@ impl DescramblerKeySlot {
             KeyParity::Odd => self.odd.as_ref(),
         }
     }
-
-    pub fn has_any_key(&self) -> bool {
-        self.even.is_some() || self.odd.is_some()
-    }
-
-    pub fn has_even_and_odd_keys(&self) -> bool {
-        self.even.is_some() && self.odd.is_some()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,10 +242,8 @@ pub(crate) fn descramble_ts_packet_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        multi2_decrypt_payload, multi2_encrypt_payload, Multi2KeyMaterial, Multi2PrepareError,
-        PreparedMulti2Key,
-    };
+    use crate::core::multi2::multi2_encrypt_payload;
+    use crate::{multi2_decrypt_payload, Multi2KeyMaterial, Multi2PrepareError, PreparedMulti2Key};
     use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
     use std::collections::BTreeSet;
 
@@ -883,7 +873,7 @@ mod tests {
         let slot = DescramblerKeySlot::empty()
             .try_with_even(sample_key(11))
             .unwrap();
-        assert!(slot.has_any_key());
+        assert!(slot.key_for(KeyParity::Even).is_some());
     }
 
     #[test]
