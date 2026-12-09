@@ -1215,13 +1215,13 @@ impl ServiceDiscoveryCollector {
         self.push_section_at(pid, section, std::time::Instant::now());
     }
 
-    pub fn push_section_at(&mut self, pid: u16, section: &[u8], now: std::time::Instant) {
+    pub fn push_section_at(&mut self, pid: u16, section: &[u8], now: std::time::Instant) -> bool {
         if !valid_current_section(section) {
-            return;
+            return false;
         }
         // 期限境界を跨いでも版判定・派生fact失効・証拠置換を一致させる。
         if !self.accepts_section_version(pid, section, now) {
-            return;
+            return false;
         }
         if self.section_version_changed(pid, section, now) {
             self.invalidate_changed_table(pid, section);
@@ -1239,10 +1239,28 @@ impl ServiceDiscoveryCollector {
                     }
                 }
             }
-            return;
+            return false;
         }
         self.track_transport_scopes(section);
         self.engine.push_section(pid, section);
+        true
+    }
+
+    /// 現在のSDT actualが完成したTSについて、宣言を持つ局だけを返す。
+    pub fn confirmed_sdt_eit_flags(
+        &self,
+        section: &[u8],
+    ) -> Option<(u16, u16, impl Iterator<Item = (u16, u8)> + '_)> {
+        let (tsid, onid) = sdt_transport_scope_from_section(section)?;
+        if !self.sdt_actual_complete_for_transport(onid, tsid) {
+            return None;
+        }
+        let flags = self
+            .engine
+            .services
+            .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
+            .filter_map(|((_, _, sid), service)| Some((*sid, service.actual_sdt_eit_flags?)));
+        Some((tsid, onid, flags))
     }
 
     pub fn is_known_pmt_pid(&self, pid: u16) -> bool {

@@ -690,6 +690,7 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
+        verifyUnannouncedEitRequiresReacquisition()
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -718,11 +719,77 @@ class NativeAribSiParserCasDiscoveryTest {
                     }
                 check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
                 val after = parser.takeProgramPublishSnapshot()
-                check(after.eitInstances.any { it.pid == TsPid.L_EIT })
+                check(after.eitInstances.none { it.pid == TsPid.L_EIT })
+                check(parser.serviceRegistrationSnapshot().eitInstances.any { it.pid == TsPid.L_EIT })
                 check(after.events.size == 2 && after.events.all { it.source.pid == TsPid.EIT })
                 val window = after.updateWindows.single()
                 check(window.deletionAuthoritative && window.validProgramStableIdentities.size == 2)
             }
+        }
+    }
+
+    private fun verifyUnannouncedEitRequiresReacquisition() {
+        NativeAribSiParser().use { parser ->
+            val resolver =
+                com.maleicacid.tvinput.tis
+                    .CurrentProgramRatingResolver { _, _, _, _, _ -> error("authority lookup should not query") }
+            val key =
+                com.maleicacid.tvinput.common
+                    .ServiceKey(0x22, 0x11, 1)
+            val unconfirmed = com.maleicacid.tvinput.tis.CurrentProgramRatingResolver.EitAuthority.Unconfirmed
+            val pf = eitWithDescriptors(emptyList())
+            val schedule =
+                eitWithDescriptors(emptyList()).also {
+                    it[0] = 0x50
+                    it[13] = 0x50
+                    it[15] = 0x35
+                }
+
+            fun send(
+                pid: TsPid,
+                bytes: IntArray,
+            ) {
+                check(parser.ingestSection(pid, section(bytes)) == SiStatus.OK)
+            }
+
+            fun sdt(
+                version: Int,
+                flags: Int,
+                last: Int = 0,
+            ) {
+                val body = SDT_SCRAMBLED_SERVICE_BODY.copyOf()
+                body[5] = 0xc1 or (version shl 1)
+                body[7] = last
+                body[13] = 0xf0 or flags
+                send(TsPid(PID_SDT), body)
+            }
+
+            sdt(0, 3)
+            send(TsPid.EIT, pf)
+            send(TsPid.EIT, schedule)
+            check(
+                parser
+                    .takeProgramPublishSnapshot()
+                    .events
+                    .single()
+                    .eventId == 0x1234,
+            )
+            sdt(1, 2)
+            // 送出停止後の放送データも、SDTの再開が確定するまで採用しない。
+            send(TsPid.EIT, pf)
+            sdt(2, 2, last = 1)
+            for (version in 2..3) {
+                if (version == 3) sdt(version, 3)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                check(snapshot.events.single().eventId == 0x1235)
+                check(snapshot.updateWindows.isEmpty())
+                check(resolver.eitAuthority(snapshot, key) == unconfirmed)
+            }
+            send(TsPid.EIT, pf)
+            val resumed = parser.takeProgramPublishSnapshot()
+            check(resumed.events.single().eventId == 0x1234)
+            check(resumed.updateWindows.single().deletionAuthoritative)
+            check(resolver.eitAuthority(resumed, key) != unconfirmed)
         }
     }
 

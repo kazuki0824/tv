@@ -60,6 +60,7 @@ class TvProviderWriter private constructor(
         val insertedChannelIds: Map<ServiceKey, Long> = emptyMap(),
         val initialBrowsablePendingChannelIds: Map<ServiceKey, Long> = emptyMap(),
         val succeededActualPfServiceKeys: Set<ServiceKey> = emptySet(),
+        val storedActualScheduleServiceKeys: Set<ServiceKey> = emptySet(),
     )
 
     data class ExistingProgramIndexEntry(
@@ -414,6 +415,7 @@ class TvProviderWriter private constructor(
         val genreDiagnostics = mutableListOf<GenreReadbackDiagnostic>()
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
         val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
+        val storedActualScheduleServiceKeys = linkedSetOf<ServiceKey>()
         publication.services.forEach { service ->
             val serviceStartedAtNs = System.nanoTime()
             val serviceKey = service.serviceKey
@@ -421,6 +423,7 @@ class TvProviderWriter private constructor(
             val failureCountBeforeService = failures.size
             val preparationFailed = publication.failures.any { it.serviceKey == serviceKey }
             var allProgramsStored = true
+            var hasActualScheduleRow = false
             val supplementalKeys = mutableSetOf<String>()
             val serviceWindows = service.windows
             if (!preparationFailed && service.programs.isEmpty() && serviceWindows.isEmpty()) {
@@ -588,6 +591,11 @@ class TvProviderWriter private constructor(
                                     writeValues.put(TvContract.Programs.COLUMN_LONG_DESCRIPTION, it)
                                 }
                             }
+                        if (!blocked && EpgSectionPolicy.isSchedule(program.source.tableId) &&
+                            !EpgSectionPolicy.isOtherTransport(program.source.tableId)
+                        ) {
+                            hasActualScheduleRow = true
+                        }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
                         if (existingEntry?.values?.let { programValuesMatch(writeValues, it) } == true) {
                             skippedUnchanged++
@@ -673,6 +681,7 @@ class TvProviderWriter private constructor(
             }
             if (!preparationFailed && failures.size == failureCountBeforeService) {
                 if (allProgramsStored) succeededServiceKeys += serviceKey
+                if (hasActualScheduleRow) storedActualScheduleServiceKeys += serviceKey
                 if (service.verifiedEmptyActualPf || serviceWindows.any { it.deletionAuthoritative } ||
                     sortedPrograms.any { it.first.source.tableId == EIT_PF_ACTUAL }
                 ) {
@@ -693,6 +702,7 @@ class TvProviderWriter private constructor(
             skippedUnchanged = skippedUnchanged,
             succeededServiceKeys = succeededServiceKeys,
             succeededActualPfServiceKeys = succeededActualPfServiceKeys,
+            storedActualScheduleServiceKeys = storedActualScheduleServiceKeys,
             genreDiagnostics = genreDiagnostics,
         )
     }

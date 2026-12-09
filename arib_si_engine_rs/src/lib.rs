@@ -134,13 +134,17 @@ impl ParserState {
         self.last_status = STATUS_INTERNAL_ERROR;
     }
 
+    fn advance_collection_generation(&mut self) {
+        if let Some(next) = self.collection_generation.checked_add(1) {
+            self.collection_generation = next;
+        } else {
+            self.mark_identity_exhausted();
+        }
+    }
+
     fn maintain_at(&mut self, now: Instant) {
         if self.eit_instances.expire_at(now) {
-            if let Some(next) = self.collection_generation.checked_add(1) {
-                self.collection_generation = next;
-            } else {
-                self.mark_identity_exhausted();
-            }
+            self.advance_collection_generation();
         }
     }
 
@@ -177,16 +181,18 @@ impl ParserState {
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
                 return self.last_status;
             }
-            if !self.eit_instances.admits_section_at(
-                pid,
-                section,
-                now,
-                (MAX_RETAINED_SECTION_BYTES, MAX_RETAINED_SECTIONS),
-            ) {
-                self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
-                return self.last_status;
+            if self.eit_instances.is_section_announced(section) {
+                if !self.eit_instances.admits_section_at(
+                    pid,
+                    section,
+                    now,
+                    (MAX_RETAINED_SECTION_BYTES, MAX_RETAINED_SECTIONS),
+                ) {
+                    self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
+                    return self.last_status;
+                }
+                self.eit_instances.ingest_at(pid, section, now);
             }
-            self.eit_instances.ingest_at(pid, section, now);
         }
         let Some(next_sections_seen) = self.sections_seen.checked_add(1) else {
             self.mark_identity_exhausted();
@@ -239,7 +245,18 @@ impl ParserState {
                 self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                 return self.last_status;
             }
-            self.collector.push_section_at(pid, section, now);
+            let changed = self.collector.push_section_at(pid, section, now);
+            let retired_eit = changed
+                && table_id == 0x42
+                && self.collector.confirmed_sdt_eit_flags(section).is_some_and(
+                    |(tsid, onid, flags)| self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags),
+                );
+            if retired_eit {
+                self.advance_collection_generation();
+                if self.identity_exhausted {
+                    return STATUS_INTERNAL_ERROR;
+                }
+            }
             self.last_status = if malformed_descriptor_loop {
                 STATUS_MALFORMED_DESCRIPTOR
             } else {
@@ -1598,7 +1615,7 @@ mod tests {
             (
                 0x11,
                 vec![
-                    0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xfc, 0xf0, 7, 0x48,
+                    0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xff, 0xf0, 7, 0x48,
                     5, 1, 0, 2, b'T', b'1',
                 ],
             ),

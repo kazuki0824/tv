@@ -9,6 +9,14 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct TableKey(u8, u16, u16, u16, bool);
 
+fn sdt_eit_flag(table_id: u8) -> u8 {
+    if table_id <= 0x4f {
+        1
+    } else {
+        2
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Instance {
     tracker: SectionTracker,
@@ -39,11 +47,55 @@ pub struct EitInstanceState {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EitInstances {
     instances: BTreeMap<(TableKey, u16), Instance>,
+    // 非送出の確定は、次の完成SDTで送出再開を確認するまで有効。
+    unannounced: BTreeMap<(u16, u16, u16), u8>,
     // 現在p/f actualの最も早い失効候補。表の所有・失効判定は既存trackerだけを正とする。
     next_expiry: Option<Instant>,
 }
 
 impl EitInstances {
+    pub fn apply_sdt_eit_flags(
+        &mut self,
+        tsid: u16,
+        onid: u16,
+        by_service: impl Iterator<Item = (u16, u8)>,
+    ) -> bool {
+        let mut disabled_more = false;
+        for (sid, flags) in by_service {
+            let key = (onid, tsid, sid);
+            let disabled = !flags & 0x03;
+            if disabled == 0 {
+                self.unannounced.remove(&key);
+            } else {
+                let previous = self.unannounced.insert(key, disabled).unwrap_or(0);
+                disabled_more |= disabled & !previous != 0;
+            }
+        }
+        let previous_count = self.instances.len();
+        if disabled_more {
+            self.instances.retain(|(key, _), _| {
+                self.unannounced
+                    .get(&(key.1, key.2, key.3))
+                    .map_or(true, |flags| flags & sdt_eit_flag(key.0) == 0)
+            });
+        }
+        self.instances.len() != previous_count
+    }
+
+    pub fn is_section_announced(&self, section: &[u8]) -> bool {
+        let Some(header) = section.get(..12) else {
+            return true;
+        };
+        let key = (
+            u16::from_be_bytes([header[10], header[11]]),
+            u16::from_be_bytes([header[8], header[9]]),
+            u16::from_be_bytes([header[3], header[4]]),
+        );
+        self.unannounced
+            .get(&key)
+            .map_or(true, |flags| flags & sdt_eit_flag(header[0]) == 0)
+    }
+
     /// 受信が途切れた現在p/f actualだけを退役する。周期不明のschedule/other/nextに適用しない。
     pub fn expire_at(&mut self, now: Instant) -> bool {
         if self.next_expiry.map_or(true, |deadline| now < deadline) {

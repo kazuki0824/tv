@@ -10,6 +10,7 @@ internal class EpgPublicationPolicy {
         val windows: List<AribEpgUpdateWindow>,
         val authoritativeProgramKeysByService: Map<ServiceKey, Set<String>>,
         val excludedEvents: List<AribEvent>,
+        val instances: List<EitInstanceState>,
     )
 
     private var collection: Pair<Int, Long>? = null
@@ -84,6 +85,7 @@ internal class EpgPublicationPolicy {
             windows,
             authoritative,
             events.filterNot(acceptedSources::contains),
+            currentInstances,
         )
     }
 

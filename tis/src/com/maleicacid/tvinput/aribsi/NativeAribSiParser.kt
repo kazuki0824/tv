@@ -193,7 +193,7 @@ class NativeAribSiParser : AutoCloseable {
             events = publication.events,
             updateWindows = publication.windows,
             authoritativeProgramKeysByService = publication.authoritativeProgramKeysByService,
-            eitInstances = snapshot.eitInstances,
+            eitInstances = publication.instances,
             excludedEventDescriptorFacts =
                 publication.excludedEvents.map { event ->
                     ExcludedEventDescriptorFacts(event.serviceKey, event.stableIdentity, event.eventId, event.source, event.descriptors)

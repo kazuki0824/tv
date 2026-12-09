@@ -1000,6 +1000,7 @@ class TvProviderWriterProgramsTest {
         verifyStoredExtendedScheduleCannotMaskRating()
         verifyBlockedProgramDoesNotAbortServiceWrite()
         verifyPastScheduleDoesNotBlockActualPfCommit()
+        verifyActualScheduleCommitRequiresProgramRow()
         verifyExplicitEmptySupplementalColumns()
     }
 
@@ -1044,6 +1045,29 @@ class TvProviderWriterProgramsTest {
                 .map { it.getAsString(TvContract.Programs.COLUMN_TITLE) }
                 .toSet()
         check(titles == setOf(past.title, current.title))
+    }
+
+    private fun verifyActualScheduleCommitRequiresProgramRow() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (program, _) = seedPresentFollowing(writer)
+        store.programs.clear()
+        val coordinator = ProgramPublishCoordinator(writer)
+
+        fun publish(tableId: Int) =
+            coordinator.publish(
+                ChannelScanController.PublishMode.BOOT_EPG_SYNC,
+                listOf(program.copy(source = program.source.copy(tableId = tableId))),
+                setOf(program.serviceKey),
+            )
+
+        val detailOnly = publish(0x58)
+        check(detailOnly.failures.isEmpty() && detailOnly.changed == 0 && store.programs.isEmpty())
+        check(detailOnly.committedActualScheduleServiceKeys.isEmpty())
+        val scheduled = publish(0x50)
+        check(scheduled.inserted == 1 && scheduled.committedActualScheduleServiceKeys == setOf(program.serviceKey))
+        val repeated = publish(0x50)
+        check(repeated.changed == 0 && repeated.committedActualScheduleServiceKeys == setOf(program.serviceKey))
     }
 
     private fun verifyExplicitEmptySupplementalColumns() {

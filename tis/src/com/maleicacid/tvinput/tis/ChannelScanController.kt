@@ -745,13 +745,7 @@ class ChannelScanController(
                         addAll(verifiedEmptyServiceKeys)
                     }.intersect(transaction.authoritativeProgramKeysByService.keys)
                 val publishedActualPf = result.committedActualPfServiceKeys.intersect(completedPf)
-                val publishedSchedule =
-                    allPrograms
-                        .filter { EpgSectionPolicy.isSchedule(it.source.tableId) && !EpgSectionPolicy.isOtherTransport(it.source.tableId) }
-                        .map { it.serviceKey }
-                        .toSet()
-                        .intersect(result.committedServiceKeys)
-                (publishedActualPf + publishedSchedule).filterTo(linkedSetOf()) {
+                (publishedActualPf + result.committedActualScheduleServiceKeys).filterTo(linkedSetOf()) {
                     val registrationReady =
                         ServicePolicyEvaluator
                             .evaluate(

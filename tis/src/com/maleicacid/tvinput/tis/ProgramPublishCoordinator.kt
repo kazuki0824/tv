@@ -42,6 +42,7 @@ class ProgramPublishCoordinator(
         val committedServiceCount: Int = 0,
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
         val committedActualPfServiceKeys: Set<ServiceKey> = emptySet(),
+        val committedActualScheduleServiceKeys: Set<ServiceKey> = emptySet(),
     ) {
         val changed: Int get() = inserted + updated + deleted
         val hasCommittedTarget: Boolean
@@ -234,6 +235,7 @@ class ProgramPublishCoordinator(
             committedServiceCount = (committedEligibleServiceKeys + committedActualPfServiceKeys).size,
             committedServiceKeys = committedEligibleServiceKeys,
             committedActualPfServiceKeys = committedActualPfServiceKeys,
+            committedActualScheduleServiceKeys = result.storedActualScheduleServiceKeys.intersect(committedEligibleServiceKeys),
         )
     }
 
