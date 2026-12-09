@@ -17,7 +17,7 @@ pub(super) struct ParsedAacFrame<'a> {
 }
 
 // ARIB STD-B32 第2部5.2.3(2) と MPEG-2 AAC の既定の音声要素順。
-const FIXED_AUDIO_ELEMENT_ORDER: [&[u8]; 8] = [
+const FIXED_AUDIO_ELEMENT_ORDER: [&[u8]; 7] = [
     &[],
     &[0],
     &[1],
@@ -25,7 +25,6 @@ const FIXED_AUDIO_ELEMENT_ORDER: [&[u8]; 8] = [
     &[0, 1, 0],
     &[0, 1, 1],
     &[0, 1, 1, 3],
-    &[0, 1, 1, 1, 3],
 ];
 
 pub(super) struct AdtsHeader {
@@ -87,18 +86,9 @@ pub(super) fn parse_frame_with_header<'a>(
     frame: &'a [u8],
     header: &AdtsHeader,
 ) -> Option<ParsedAacFrame<'a>> {
-    if header.configuration.mpeg_id != 1 {
-        return None;
-    }
-    parse_lc_frame_with_header(frame, header)
+    inspect_lc_frame(frame, header)
+        .0
         .filter(|parsed| parsed.supported_arib_layout && parsed.program_config_matches)
-}
-
-pub(super) fn parse_lc_frame_with_header<'a>(
-    frame: &'a [u8],
-    header: &AdtsHeader,
-) -> Option<ParsedAacFrame<'a>> {
-    inspect_lc_frame(frame, header).0
 }
 
 /// 音声要素で確定したPCEとの矛盾を、構文未判定とは区別する。
@@ -125,10 +115,11 @@ fn scan_lc_frame<'a>(
 ) -> Option<ParsedAacFrame<'a>> {
     let frequency = header.configuration.sampling_frequency_index as u8;
     let configuration = header.configuration.channel_configuration as u8;
-    let mpeg4 = header.configuration.mpeg_id == 0;
     if header.configuration.profile != 1
+        || header.configuration.mpeg_id != 1
         // STD-B32 §5.2.2(1) の地上・衛星製品向けMPEG-2 AAC。V-Low専用の96 kHzは対象外。
-        || (!mpeg4 && !(3..=8).contains(&frequency))
+        || !(3..=8).contains(&frequency)
+        || configuration > 6
         || header.length != frame.len()
         || header.raw_data_blocks != 0
     {

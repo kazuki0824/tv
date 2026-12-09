@@ -577,7 +577,8 @@ pub fn probe_adts_configuration_with_observed_layout(
         } else {
             None
         };
-        if header.configuration.channel_configuration == 0
+        if !verified_pce
+            && header.configuration.channel_configuration == 0
             && header.starts_with_program_config(&bytes[cursor..])
         {
             let payload = &bytes[cursor + header.payload..];
@@ -769,9 +770,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                 }
                 parsed.map(|parsed| {
                     parsed.program_config_matches
-                        && (!complete_frame_only
-                            || header.configuration.mpeg_id == 0
-                            || parsed.supported_arib_layout)
+                        && (!complete_frame_only || parsed.supported_arib_layout)
                 })
             };
             if complete_frame_only && checked != Some(true) {
@@ -1021,11 +1020,9 @@ fn matches_parsed_aac_configuration(
     if config.element_tags != parsed.element_tags {
         return Some(false);
     }
-    match config.arib_element_order {
-        Some(order) => Some(order == parsed.first_elements),
-        None if adts.mpeg_id == 0 && config.element_heights.is_some() => Some(true),
-        None => None,
-    }
+    config
+        .arib_element_order
+        .map(|order| order == parsed.first_elements)
 }
 
 /// 完全なAAC-LCフレームの周波数・構成番号の確定した不一致を返す。
@@ -1343,8 +1340,7 @@ fn complete_adts_lc_header(prefix: &[u8], frame_length: usize) -> Option<aac_ele
 }
 
 fn is_fixed_adts_configuration(configuration: AdtsConfigurationDto) -> bool {
-    (1..=6).contains(&configuration.channel_configuration)
-        || (configuration.mpeg_id == 0 && configuration.channel_configuration == 7)
+    configuration.mpeg_id == 1 && (1..=6).contains(&configuration.channel_configuration)
 }
 
 pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
@@ -1373,12 +1369,10 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     let verified_program_config = parsed.as_ref().is_some_and(|parsed| {
         parsed.program_config_matches
             && parsed.program_config.is_some()
-            && (configuration.mpeg_id == 0 || parsed.supported_arib_layout)
+            && parsed.supported_arib_layout
     });
-    let parsed = parsed.filter(|parsed| {
-        parsed.program_config_matches
-            && (fixed || (configuration.mpeg_id == 1 && parsed.supported_arib_layout))
-    });
+    let parsed = parsed
+        .filter(|parsed| parsed.program_config_matches && (fixed || parsed.supported_arib_layout));
     let fixed_adts_configuration = fixed
         && parsed
             .as_ref()
@@ -1397,7 +1391,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
                 ))
             });
             (
-                (configuration.mpeg_id == 1).then_some(dual_mono),
+                Some(dual_mono),
                 front_pair,
                 element_order,
                 parsed.program_config.is_some(),
@@ -1734,13 +1728,13 @@ mod tests {
         assert_eq!(same_aac_core_configuration(&mono, &mixdown), Some(true));
         assert!(!same_aac_decoder_configuration(&mono, &mixdown));
         assert!(same_in_band_aac_decoder_configuration(&mono, &mixdown));
-        let mpeg4_pce21 = [
-            0xff, 0xf0, 0x4c, 0x00, 0x03, 0x60, 0x04, 0x79, 0x9f, 0xa0, 0x98, 0x80, 0x80, 0x04,
+        let pce21 = [
+            0xff, 0xf8, 0x4c, 0x00, 0x03, 0x60, 0x04, 0x79, 0x9f, 0xa0, 0x98, 0x80, 0x80, 0x04,
             0x00, 0x00, 0x20, 0x64, 0x00, 0x01, 0x90, 0x00, 0x00, 0x0c, 0x80, 0x00, 0x70,
         ];
         let pce22 = [0x11, 0x80, 4, 0xc4, 4, 0, 0x21, 0x10, 0];
         assert_eq!(
-            matches_inherited_aac_configuration(&mpeg4_pce21, &pce22),
+            matches_inherited_aac_configuration(&pce21, &pce22),
             Some(false)
         );
         let frame = [
@@ -1838,6 +1832,7 @@ mod tests {
     #[test]
     fn parsed_audio_followed_by_dse_overrun_disproves_complete_frame() {
         let mut frame = DUAL_MONO_ADTS[..22].to_vec();
+        frame[1] = 0xf9;
         frame.extend_from_slice(&[0x20, 0x3f, 0xc4, 0x38]);
         frame[4] = (26 >> 3) as u8;
         frame[5] = (frame[5] & 0x1f) | (26 << 5) as u8;
@@ -1972,7 +1967,7 @@ mod tests {
     }
 
     #[test]
-    fn adts_auxiliary_parser_covers_broadcast_rates_and_preserves_general_configuration() {
+    fn adts_auxiliary_parser_only_confirms_mpeg2_broadcast_rates() {
         // max_sfb=0の固定モノラルなので、周波数index以外の構文は全入力で共通。
         let mut mono = [0xff, 0xf9, 0x4c, 0x40, 1, 0x7f, 0xfc, 1, 0x18, 0x20, 7];
         let rates = [
@@ -1988,7 +1983,7 @@ mod tests {
             mpeg4[1] = 0xf1;
             let result = frame_presentation_dto(&mpeg4);
             assert_eq!(result.dual_mono, None, "{rate} Hz");
-            assert!(result.fixed_adts_configuration, "{rate} Hz");
+            assert!(!result.fixed_adts_configuration, "{rate} Hz");
             let AacConfigurationProbe::Ready { configuration } =
                 probe_adts_configuration(&mono, None, false)
             else {
@@ -2357,18 +2352,18 @@ mod tests {
             matches_inherited_aac_configuration(&frame[..22], &stereo_asc),
             None
         );
-        let mpeg4_without_pce = [
-            0xff, 0xf1, 0x4c, 0, 2, 0x5f, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 6, 0x0c, 0x80, 0, 0x70,
+        let without_pce = [
+            0xff, 0xf9, 0x4c, 0, 2, 0x5f, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 6, 0x0c, 0x80, 0, 0x70,
         ];
         assert_eq!(
-            matches_inherited_aac_configuration(&mpeg4_without_pce, &stereo_asc),
+            matches_inherited_aac_configuration(&without_pce, &stereo_asc),
             Some(false)
         );
         assert_eq!(
-            matches_inherited_aac_configuration(&mpeg4_without_pce[..17], &stereo_asc),
+            matches_inherited_aac_configuration(&without_pce[..17], &stereo_asc),
             None
         );
-        let mut different_rate = mpeg4_without_pce;
+        let mut different_rate = without_pce;
         different_rate[2] = 0x54;
         assert_eq!(
             matches_inherited_aac_configuration(
