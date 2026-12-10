@@ -180,7 +180,7 @@ impl Capture {
             FilterAvHandleReleaseRequest::new(
                 filter_id,
                 AvHandleReleaseDescriptor::File(identity),
-                data_id.0,
+                0,
             ),
         ))?;
         let data_result = checked(self.runtime.release_filter_av_handle_from_typed_request(
@@ -193,7 +193,9 @@ impl Capture {
         if handle_result != (AvHandleReleaseOutcome::EventLocalHandleReleased { data_id })
             || data_result != (AvHandleReleaseOutcome::AllocationReleased { data_id })
         {
-            return Err("video release failed".into());
+            return Err(format!(
+                "video release failed: handle={handle_result:?}, allocation={data_result:?}"
+            ));
         }
         self.video_output
             .extend_from_slice(&self.video_frames.to_be_bytes());

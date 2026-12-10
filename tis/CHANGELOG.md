@@ -12,6 +12,7 @@
 - HEVCの構成収集と初回投入を区別し、IDR/CRAの先頭sliceが元event内の最初のVCLである場合だけ構成・投入する。先行非key eventを解放してCSD選択に必要な有限probeだけを維持し、旧eventをFIFOで投入しない。1080/I非IRAP再捕捉の実decoder適合をr52受入条件として明記した。Android境界の対照試験を更新した。
 - HEVC SPSからprofile/tier/levelを取得し、Main/Main10・Main tierの能力照合値をMediaFormatへ設定する。対象releaseの1080系Main10を開発規則に明記し、写像不能値は既存の未対応診断へ接続した。回帰試験を追加した。
 - 構成探索入口を通常headerとHEVC構成の型付き候補に統一し、映像形式の投影と通知をVideoDecoderPipelineに集約した。
+- HEVCホスト実行器のfile lease解放は既存AVH-012〜016のfile+zero、allocation解放はempty+正tokenを使う。file+正tokenをlease解放と誤認していた試験側の呼出しを是正し、失敗時の結果を表示する。
 - Android境界で、別eventで収集したPPS 0を最後に受けたPPS 1で置き換えずにIDRから起動することを確認する回帰へ強化した。合成TSの映像PIDとTIS filterのPIDを揃え、元rangeのoffsetも観測する。HALホスト接続設計を更新し、SPSの能力照合項目をTIS設計に反映した。
 - 設計追補: 全codec共通の起動構成probeの所有者・reset時点と、HEVC parser内部の解析データの寿命を明確化した。Android側の資源寿命は既存DecoderPipelineの契約に従い、製品コード・試験は変更していない。
 - 検証: Kotlin 1.9.22 / Android 15で本番・全試験とJava失敗注入stubをコンパイルした。同一checkoutからビルドしたSI JNIでホストJUnit 43クラス検出・40クラス実行・385件が成功し、その中のHEVC/probe/割当量33件も個別に成功した。全追跡Kotlinのktlint 1.8.0とdetekt 1.23.8に指摘なし。
