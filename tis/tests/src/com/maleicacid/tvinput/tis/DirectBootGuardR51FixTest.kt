@@ -32,10 +32,8 @@ class DirectBootGuardR51FixTest {
 
     @Test
     fun bootAndDailyEpgRequestBackgroundPriority() {
-        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND)
-        check(
-            tunerPriorityHintUseCase(ScanPurpose.PERIODIC_EPG_REFRESH) ==
-                TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND,
-        )
+        val expected = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
+        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == expected)
+        check(tunerPriorityHintUseCase(ScanPurpose.PERIODIC_EPG_REFRESH) == expected)
     }
 }

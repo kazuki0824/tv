@@ -187,7 +187,7 @@ object ChannelScanManager {
             }
 
         override fun close() {
-            SectionFilterPolicy.completeCleanup(*workers.map { worker -> { closeController(worker) } }.toTypedArray())
+            SectionFilterPolicy.completeCleanup(workers.map { worker -> { closeController(worker) } })
         }
     }
 

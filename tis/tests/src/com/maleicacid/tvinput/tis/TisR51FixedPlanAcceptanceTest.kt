@@ -2344,12 +2344,12 @@ class TisR51FixedPlanAcceptanceTest {
         check(idle.reason == null)
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Test
     fun scanPurposesUseFrameworkPriorityHints() {
+        val background = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
         check(tunerPriorityHintUseCase(ScanPurpose.SETUP_SCAN) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_SCAN)
-        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND)
-        check(tunerPriorityHintUseCase(ScanPurpose.BACKGROUND_MAINTENANCE) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND)
+        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == background)
+        check(tunerPriorityHintUseCase(ScanPurpose.BACKGROUND_MAINTENANCE) == background)
     }
 
     @Test fun sectionStatusDiagnosticsAreBucketedByStatus() {

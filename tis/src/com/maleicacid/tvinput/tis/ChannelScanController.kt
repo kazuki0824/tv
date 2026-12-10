@@ -415,7 +415,8 @@ class ChannelScanController(
             ConcurrentLinkedQueue(
                 buildList {
                     val first = candidates.firstOrNull() ?: return@buildList
-                    val otherSystem = candidates.firstOrNull { it.candidate.deliverySystem != first.candidate.deliverySystem }
+                    val preferredSystem = first.candidate.deliverySystem
+                    val otherSystem = candidates.firstOrNull { it.candidate.deliverySystem != preferredSystem }
                     add(first)
                     otherSystem?.let(::add)
                     addAll(candidates.filter { it != first && it != otherSystem })

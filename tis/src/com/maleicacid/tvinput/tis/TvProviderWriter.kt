@@ -616,8 +616,7 @@ class TvProviderWriter private constructor(
                         }
                         PendingWrite(writeValues, existingEntry?.programId)
                     }
-                if (failures.size == failureCountBeforeService) {
-                    if (!programWriteAllowed()) break
+                if (programWriteAllowed() && failures.size == failureCountBeforeService) {
                     val batchStartedAtNs = System.nanoTime()
                     val batch =
                         channelStore.upsertProgramsBatch(
@@ -694,8 +693,7 @@ class TvProviderWriter private constructor(
                     }
                 }
             }
-            if (!programWriteAllowed()) break
-            if (!preparationFailed && failures.size == failureCountBeforeService) {
+            if (programWriteAllowed() && !preparationFailed && failures.size == failureCountBeforeService) {
                 if (allProgramsStored) succeededServiceKeys += serviceKey
                 if (confirmedActualScheduleRows > 0 &&
                     confirmedActualScheduleRows ==
