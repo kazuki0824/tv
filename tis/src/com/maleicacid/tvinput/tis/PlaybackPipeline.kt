@@ -2722,7 +2722,10 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
             val format =
                 when (candidate) {
-                    is CodecHeaderProbe.Candidate.Hevc -> EsHeaderParser.hevcVideoFormat(candidate.config)
+                    is CodecHeaderProbe.Candidate.Hevc -> {
+                        EsHeaderParser.hevcVideoFormat(candidate.config)
+                    }
+
                     is CodecHeaderProbe.Candidate.Header -> {
                         when (kind) {
                             VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(candidate.bytes)
@@ -2731,9 +2734,10 @@ class PlaybackPipeline(
                         }
                     }
                 } ?: return null
-            val aspect = (candidate as? CodecHeaderProbe.Candidate.Header)?.let {
-                EsHeaderParser.displayAspectRatio(kind, it.bytes)
-            }
+            val aspect =
+                (candidate as? CodecHeaderProbe.Candidate.Header)?.let {
+                    EsHeaderParser.displayAspectRatio(kind, it.bytes)
+                }
             onVideoFormatDiscovered(
                 generation,
                 VideoFormatInfo(
