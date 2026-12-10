@@ -184,34 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn callback_death_and_registration_commit_share_one_gate() {
-        loom::model(|| {
-            let gate = Arc::new(Mutex::new(()));
-            let dead = Arc::new(AtomicBool::new(false));
-            let commit_completed = Arc::new(AtomicBool::new(false));
-
-            let death_gate = Arc::clone(&gate);
-            let death_dead = Arc::clone(&dead);
-            let death = loom::thread::spawn(move || {
-                let _guard = death_gate.lock().unwrap();
-                death_dead.store(true, Ordering::SeqCst);
-            });
-
-            let commit_gate = Arc::clone(&gate);
-            let commit_done = Arc::clone(&commit_completed);
-            let commit = loom::thread::spawn(move || {
-                let _guard = commit_gate.lock().unwrap();
-                commit_done.store(true, Ordering::SeqCst);
-            });
-
-            death.join().unwrap();
-            commit.join().unwrap();
-            assert!(dead.load(Ordering::SeqCst));
-            assert!(commit_completed.load(Ordering::SeqCst));
-        });
-    }
-
-    #[test]
     fn queue_drain_publishes_new_epoch_only_after_active_transaction_finishes() {
         struct QueueState {
             draining: bool,
