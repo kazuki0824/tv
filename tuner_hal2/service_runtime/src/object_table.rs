@@ -1470,7 +1470,7 @@ mod qg_object_lifecycle_tests {
 
     #[test]
     fn valid_product_capacity_can_be_saturated_by_closed_old_generations() {
-        // public同時使用数82は「終了済みなのにreaper予約groupがまだ返却されていない」
+        // 公開同時使用数は「終了済みなのにreaper予約groupがまだ返却されていない」
         // 旧世代を数えない。runner完了→release_groupの間に再open/再closeすると
         // 旧generationの予約と新generationのcloseが同時に存在する。
         use crate::worker_runtime::WorkerRuntime;
@@ -1478,7 +1478,7 @@ mod qg_object_lifecycle_tests {
         let snapshot = crate::CapabilitySnapshot::product_default();
         snapshot.validate_dependency_closures().unwrap();
         let capacity = snapshot.cleanup_reaper_capacity;
-        assert_eq!(capacity, 176);
+        assert_eq!(capacity, 204);
         let queue = WorkerRuntime::start_reaper_queue::<
             (AidlObjectId, AidlObjectGeneration),
             CleanupStep,

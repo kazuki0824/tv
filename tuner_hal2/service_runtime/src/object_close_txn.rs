@@ -2530,7 +2530,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let capacity = crate::CapabilitySnapshot::product_default().cleanup_reaper_capacity;
-        assert_eq!(capacity, 176);
+        assert_eq!(capacity, 204);
         let concurrency = 2;
         let (started_tx, started_rx) = mpsc::channel::<usize>();
         let (resume_tx, resume_rx) = mpsc::channel::<()>();
