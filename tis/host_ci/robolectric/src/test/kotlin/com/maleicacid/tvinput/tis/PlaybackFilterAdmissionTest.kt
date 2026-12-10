@@ -1076,6 +1076,7 @@ class PlaybackFilterAdmissionTest {
             fixture.codecTexture = texture
             fixture.codecSurface = surface
             ReflectionHelpers.setField(decoder, "outputSurface", surface)
+            registerTestDecoder("maleicacid.test.hevc.incompatible", false, kind, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
             registerTestDecoder("maleicacid.test.hevc.decoder", false, kind)
             val discovered = mutableListOf<PlaybackPipeline.VideoFormatInfo>()
             ReflectionHelpers
@@ -1088,6 +1089,8 @@ class PlaybackFilterAdmissionTest {
             assertEquals(emptyList(), fixture.failures)
             val codec = requireNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
             val configured = codec.inputFormat
+            assertEquals("maleicacid.test.hevc.decoder", codec.name)
+            assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, configured.getInteger(MediaFormat.KEY_PROFILE))
             assertEquals(kind.mime, configured.getString(MediaFormat.KEY_MIME))
             assertEquals(1920, configured.getInteger(MediaFormat.KEY_WIDTH))
             assertEquals(1080, configured.getInteger(MediaFormat.KEY_HEIGHT))
@@ -3300,6 +3303,7 @@ class PlaybackFilterAdmissionTest {
         codecName: String,
         audio: Boolean,
         videoKind: PlaybackPipeline.VideoCodecKind,
+        hevcProfile: Int = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain,
     ) {
         val caps =
             if (audio) {
@@ -3320,7 +3324,7 @@ class PlaybackFilterAdmissionTest {
             capabilityBuilder.setProfileLevels(
                 arrayOf(
                     MediaCodecInfo.CodecProfileLevel().apply {
-                        profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                        profile = hevcProfile
                         level = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
                     },
                 ),

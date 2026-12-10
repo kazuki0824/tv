@@ -3438,6 +3438,7 @@ class PlaybackPipeline(
 
         fun hevcVideoFormat(config: HevcConfigParser.Config): MediaFormat =
             MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, config.width, config.height).apply {
+                CodecFormatPolicy.configureHevc(this, config.profileTierLevel)
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.csd))
             }
 

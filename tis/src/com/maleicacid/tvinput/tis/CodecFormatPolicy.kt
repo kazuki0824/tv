@@ -80,6 +80,36 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, profile.level)
     }
 
+    // H.265のprofile/tier/levelをAndroid公開定数へ写像する。放送の対応範囲は開発規則を正とする。
+    @Suppress("MagicNumber")
+    fun configureHevc(
+        format: MediaFormat,
+        value: HevcConfigParser.ProfileTierLevel,
+    ) {
+        if (value.profileSpace != 0 || value.highTier) {
+            throw UnsupportedCodecFormat("未対応のHEVC profile space/tierです: $value")
+        }
+        val profile =
+            when (value.profileIdc) {
+                1 -> CodecProfileLevel.HEVCProfileMain
+                2 -> CodecProfileLevel.HEVCProfileMain10
+                else -> throw UnsupportedCodecFormat("未対応のHEVC profileです: $value")
+            }
+        val level =
+            when (value.levelIdc) {
+                30 -> CodecProfileLevel.HEVCMainTierLevel1
+                60 -> CodecProfileLevel.HEVCMainTierLevel2
+                63 -> CodecProfileLevel.HEVCMainTierLevel21
+                90 -> CodecProfileLevel.HEVCMainTierLevel3
+                93 -> CodecProfileLevel.HEVCMainTierLevel31
+                120 -> CodecProfileLevel.HEVCMainTierLevel4
+                123 -> CodecProfileLevel.HEVCMainTierLevel41
+                else -> throw UnsupportedCodecFormat("未対応のHEVC levelです: $value")
+            }
+        format.setInteger(MediaFormat.KEY_PROFILE, profile)
+        format.setInteger(MediaFormat.KEY_LEVEL, level)
+    }
+
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。

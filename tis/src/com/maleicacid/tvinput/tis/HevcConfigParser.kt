@@ -1,20 +1,30 @@
 package com.maleicacid.tvinput.tis
 
-/** 起動時の寸法とCSDだけを抽出する。画像の復号・全構文の適合判定は行わない。 */
+/** 起動時の寸法・能力照合情報・CSDを抽出する。画像の復号・全構文の適合判定は行わない。 */
 internal class HevcConfigParser {
+    data class ProfileTierLevel(
+        val profileSpace: Int,
+        val highTier: Boolean,
+        val profileIdc: Int,
+        val levelIdc: Int,
+    )
+
     data class Config(
         val width: Int,
         val height: Int,
         val csd: ByteArray,
+        val profileTierLevel: ProfileTierLevel,
     ) {
         override fun equals(other: Any?): Boolean =
             this === other ||
-                (other is Config && width == other.width && height == other.height && csd.contentEquals(other.csd))
+                (other is Config && width == other.width && height == other.height &&
+                    profileTierLevel == other.profileTierLevel && csd.contentEquals(other.csd))
 
         override fun hashCode(): Int {
             var result = width
             result = 31 * result + height
             result = 31 * result + csd.contentHashCode()
+            result = 31 * result + profileTierLevel.hashCode()
             return result
         }
     }
@@ -25,6 +35,7 @@ internal class HevcConfigParser {
         val nal: ByteArray,
         val width: Int,
         val height: Int,
+        val profileTierLevel: ProfileTierLevel,
     )
 
     private class Pps(
@@ -127,7 +138,7 @@ internal class HevcConfigParser {
             parameterSet.copyInto(csd, offset)
             offset += parameterSet.size
         }
-        return Config(sps.width, sps.height, csd)
+        return Config(sps.width, sps.height, csd, sps.profileTierLevel)
     }
 
     private fun rbsp(nal: ByteArray): ByteArray {
@@ -159,7 +170,7 @@ internal class HevcConfigParser {
         val maxSubLayersMinus1 = bits.readBits(SUB_LAYER_COUNT_BITS)
         require(maxSubLayersMinus1 <= MAX_SUB_LAYERS_MINUS_ONE) { "HEVC sub-layer数が予約値です" }
         bits.readBit()
-        skipHevcProfileTierLevel(bits, maxSubLayersMinus1)
+        val profileTierLevel = readHevcProfileTierLevel(bits, maxSubLayersMinus1)
         val id = bits.readUE()
         require(id <= MAX_PARAMETER_SET_ID) { "HEVC SPS IDが範囲外です" }
         val chromaFormatIdc = bits.readUE()
@@ -198,14 +209,18 @@ internal class HevcConfigParser {
         require(croppedWidth in 1..Int.MAX_VALUE.toLong() && croppedHeight in 1..Int.MAX_VALUE.toLong()) {
             "HEVC寸法またはconformance windowが不正です"
         }
-        return Sps(id, vpsId, nal, croppedWidth.toInt(), croppedHeight.toInt())
+        return Sps(id, vpsId, nal, croppedWidth.toInt(), croppedHeight.toInt(), profileTierLevel)
     }
 
-    private fun skipHevcProfileTierLevel(
+    private fun readHevcProfileTierLevel(
         bits: CodecBitReader,
         maxSubLayersMinus1: Int,
-    ) {
-        bits.skipBits(GENERAL_PROFILE_TIER_LEVEL_BITS)
+    ): ProfileTierLevel {
+        val profileSpace = bits.readBits(PROFILE_SPACE_BITS)
+        val highTier = bits.readBit() == 1
+        val profileIdc = bits.readBits(PROFILE_ID_BITS)
+        bits.skipBits(GENERAL_PROFILE_REMAINING_BITS)
+        val levelIdc = bits.readBits(LEVEL_BITS)
         val profilePresent = BooleanArray(maxSubLayersMinus1)
         val levelPresent = BooleanArray(maxSubLayersMinus1)
         repeat(maxSubLayersMinus1) { index ->
@@ -217,6 +232,7 @@ internal class HevcConfigParser {
             if (profilePresent[index]) bits.skipBits(SUB_LAYER_PROFILE_BITS)
             if (levelPresent[index]) bits.skipBits(LEVEL_BITS)
         }
+        return ProfileTierLevel(profileSpace, highTier, profileIdc, levelIdc)
     }
 
     private companion object {
@@ -244,7 +260,9 @@ internal class HevcConfigParser {
         const val LAST_IRAP_SLICE = 21
         const val LAST_IRAP_TYPE = 23
         const val CHROMA_444 = 3
-        const val GENERAL_PROFILE_TIER_LEVEL_BITS = 96
+        const val PROFILE_SPACE_BITS = 2
+        const val PROFILE_ID_BITS = 5
+        const val GENERAL_PROFILE_REMAINING_BITS = 80
         const val SUB_LAYER_FLAG_SLOTS = 8
         const val SUB_LAYER_PROFILE_BITS = 88
         const val LEVEL_BITS = 8

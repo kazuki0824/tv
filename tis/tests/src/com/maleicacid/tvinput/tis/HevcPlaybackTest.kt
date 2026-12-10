@@ -3,6 +3,7 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertArrayEquals
@@ -17,12 +18,14 @@ import java.nio.ByteBuffer
 @Suppress("TooManyFunctions")
 class HevcPlaybackTest {
     @Test fun configUsesCsdContentForValueEquality() {
-        val first = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 3))
-        val sameContent = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 3))
-        val differentContent = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 4))
+        val profile = HevcConfigParser.ProfileTierLevel(0, false, 1, 123)
+        val first = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 3), profile)
+        val sameContent = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 3), profile)
+        val differentContent = HevcConfigParser.Config(1920, 1080, byteArrayOf(1, 2, 4), profile)
         assertEquals(first, sameContent)
         assertEquals(first.hashCode(), sameContent.hashCode())
         check(first != differentContent)
+        check(first != sameContent.copy(profileTierLevel = profile.copy(profileIdc = 2)))
     }
 
     private fun probe(bytes: ByteArray): HevcConfigParser.Config? =
@@ -42,6 +45,21 @@ class HevcPlaybackTest {
         val bytes = ByteArray(csd.remaining()).also { csd.get(it) }
         assertArrayEquals(parts.reduce { left, right -> left + right }, bytes)
         assertEquals(0x24, PlaybackPipeline.VideoCodecKind.fromStreamType(0x24)?.streamType)
+    }
+
+    @Test fun hevcProfileAndLevelReachMediaFormatWithoutMimeOnlyFallback() {
+        val parts = hevcHeaders()
+        for ((id, profile) in listOf(1 to CodecProfileLevel.HEVCProfileMain, 2 to CodecProfileLevel.HEVCProfileMain10)) {
+            val format = requireNotNull(format(listOf(parts[0], sps(1920, 1080, profileIdc = id), parts[2])))
+            assertEquals(profile, format.getInteger(MediaFormat.KEY_PROFILE))
+            assertEquals(CodecProfileLevel.HEVCMainTierLevel41, format.getInteger(MediaFormat.KEY_LEVEL))
+        }
+        assertThrows(UnsupportedCodecFormat::class.java) {
+            format(listOf(parts[0], sps(1920, 1080, profileIdc = 3), parts[2]))
+        }
+        assertThrows(UnsupportedCodecFormat::class.java) {
+            format(listOf(parts[0], sps(1920, 1080, levelIdc = 153), parts[2]))
+        }
     }
 
     @Test fun eachParameterSetIsRequired() {
@@ -94,9 +112,12 @@ class HevcPlaybackTest {
         cropRight: Int = 0,
         id: Int = 0,
         vpsId: Int = 0,
+        profileIdc: Int = 1,
+        levelIdc: Int = 123,
     ): ByteArray {
         val fields =
-            vpsId.toString(2).padStart(4, '0') + "0001" + "0".repeat(96) +
+            vpsId.toString(2).padStart(4, '0') + "0001" + "000" +
+                profileIdc.toString(2).padStart(5, '0') + "0".repeat(80) + levelIdc.toString(2).padStart(8, '0') +
                 ue(id) + ue(chroma) + ue(width) + ue(height) +
                 "1" + ue(0) + ue(cropRight) + ue(0) + ue(0) + "1"
         val rbsp = fields.padEnd((fields.length + 7) / 8 * 8, '0').chunked(8).map { it.toInt(2).toByte() }
