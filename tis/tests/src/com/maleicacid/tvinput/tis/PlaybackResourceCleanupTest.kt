@@ -84,22 +84,6 @@ class PlaybackResourceCleanupTest {
     }
 
     @Test
-    fun ownedResourceReleaseStillRetriesAfterFailure() {
-        val cleanup = ResourceCleanup()
-        val owner = Any()
-        var calls = 0
-        val released =
-            cleanup.releaseOwned("Filter", owner) {
-                if (++calls == 1) error("Filterの初回解放失敗")
-            }
-        check(!released && cleanup.hasPending && calls == 1)
-        check(runCatching { cleanup.requireComplete() }.isFailure)
-        cleanup.retry()
-        cleanup.requireComplete()
-        check(calls == 2 && !cleanup.hasPending)
-    }
-
-    @Test
     fun cleanupPendingKeepsPlaybackRegisteredEvenWhenGenerationExhausted() {
         for (generationFailure in listOf(null, IllegalStateException("generation枯渇"))) {
             var registered = true
@@ -174,11 +158,14 @@ class PlaybackResourceCleanupTest {
     @Test fun failedReleaseRetainsResourceAndOtherReleasesStillRunBeforeRetry() {
         val cleanup = ResourceCleanup()
         val calls = mutableListOf<String>()
+        val decoder = Any()
         var fail = true
-        cleanup.release("decoder") {
-            calls += "decoder"
-            if (fail) error("失敗")
-        }
+        val released =
+            cleanup.releaseOwned("decoder", decoder) {
+                calls += "decoder"
+                if (fail) error("失敗")
+            }
+        check(!released && cleanup.hasPendingOwnedBy { it === decoder })
         cleanup.release("filter") { calls += "filter" }
         check(calls == listOf("decoder", "filter"))
         check(cleanup.hasPending)
