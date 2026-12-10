@@ -21,6 +21,7 @@ internal class CodecHeaderProbe(
 
         class Hevc(
             val config: HevcConfigParser.Config,
+            val startsInput: Boolean,
         ) : Candidate
     }
 
@@ -31,6 +32,10 @@ internal class CodecHeaderProbe(
     private var nal: ByteArrayOutputStream? = null
     private var hevcSlice = false
     private var hevcLayerIdHigh = false
+    private var hevcInputStartsAtBoundary = false
+    private var hevcNalStartsInInput = false
+    private var hevcSawVclInInput = false
+    private var hevcFirstVclInInput = false
     private val hevc = if (kind == Kind.HEVC) HevcConfigParser() else null
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
@@ -44,6 +49,7 @@ internal class CodecHeaderProbe(
         nal = null
         hevcSlice = false
         hevcLayerIdHigh = false
+        resetHevcInputBoundary()
         hevc?.reset()
         sps = null
         pps = null
@@ -56,18 +62,44 @@ internal class CodecHeaderProbe(
         input: ByteBuffer,
         accept: (Candidate) -> Boolean,
     ): Boolean {
+        resetHevcInputBoundary()
+        val start = input.position()
+        var leadingZeros = true
         while (input.hasRemaining()) {
+            val offset = input.position() - start
             val byte = input.get().toInt() and 0xff
+            if (kind == Kind.HEVC && leadingZeros && byte != 0) {
+                hevcInputStartsAtBoundary = byte == 1 && offset >= 2
+                leadingZeros = false
+            }
             val candidate =
                 when (kind) {
-                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)?.let { Candidate.Header(it) }
-                    Kind.AVC -> scanNal(byte)?.let { Candidate.Header(it) }
-                    Kind.HEVC -> scanNal(byte)?.let { hevc?.consume(it) }?.let { Candidate.Hevc(it) }
-                    Kind.AAC_ADTS -> scanAdts(byte)?.let { Candidate.Header(it) }
+                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> {
+                        scanFixedHeader(byte)?.let { Candidate.Header(it) }
+                    }
+
+                    Kind.AVC -> {
+                        scanNal(byte, offset)?.let { Candidate.Header(it) }
+                    }
+
+                    Kind.HEVC -> {
+                        scanNal(byte, offset)?.let { hevc?.consume(it) }?.let { Candidate.Hevc(it, hevcFirstVclInInput) }
+                    }
+
+                    Kind.AAC_ADTS -> {
+                        scanAdts(byte)?.let { Candidate.Header(it) }
+                    }
                 }
             if (candidate != null && accept(candidate)) return true
         }
         return false
+    }
+
+    private fun resetHevcInputBoundary() {
+        hevcInputStartsAtBoundary = false
+        hevcNalStartsInInput = false
+        hevcSawVclInInput = false
+        hevcFirstVclInInput = false
     }
 
     private fun scanFixedHeader(byte: Int): ByteArray? {
@@ -106,7 +138,10 @@ internal class CodecHeaderProbe(
 
     // 不完全ヘッダの各境界から、その場で未取得を返す。
     @Suppress("ReturnCount")
-    private fun scanNal(byte: Int): ByteArray? {
+    private fun scanNal(
+        byte: Int,
+        offset: Int,
+    ): ByteArray? {
         if (byte == 0) {
             // start codeを跨いだ時だけ必要なzero-run。NAL末尾のtrailing zeroは構成に不要。
             zeroRun = (zeroRun + 1).coerceAtMost(3)
@@ -117,6 +152,7 @@ internal class CodecHeaderProbe(
             val completed = completeNal()
             zeroRun = 0
             nextNalHeader = true
+            hevcNalStartsInInput = offset >= 2
             return completed
         }
         var completed: ByteArray? = null
@@ -129,6 +165,10 @@ internal class CodecHeaderProbe(
         nextNalHeader = false
         val type = if (kind == Kind.AVC) byte and 0x1f else (byte ushr 1) and 0x3f
         hevcSlice = kind == Kind.HEVC && type <= 31
+        if (hevcSlice) {
+            hevcFirstVclInInput = hevcInputStartsAtBoundary && hevcNalStartsInInput && !hevcSawVclInInput
+            hevcSawVclInInput = true
+        }
         hevcLayerIdHigh = byte and 1 != 0
         val required = if (kind == Kind.AVC) type == 7 || type == 8 else type in 32..34 || hevcSlice
         nal = if (required) ByteArrayOutputStream() else null

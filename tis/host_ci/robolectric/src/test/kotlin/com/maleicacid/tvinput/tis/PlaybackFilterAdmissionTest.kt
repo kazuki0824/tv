@@ -969,11 +969,11 @@ class PlaybackFilterAdmissionTest {
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             deliver(filter, incomplete)
             fixture.drain()
-            // SPSと後続開始コードの途中では、構成待ちの入力所有を維持する。
-            assertEquals(listOf(incomplete), fixture.pendingEvents(false))
+            // 構成待ちは有限probe内に保持し、先行event本体は解放する。
+            assertTrue(fixture.pendingEvents(false).isEmpty())
             assertTrue(fixture.failures.isEmpty())
             assertTrue(fixture.unavailable.isEmpty())
-            assertEquals(0, Shadow.extract<NativeMediaEvent>(incomplete).releases)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(incomplete).releases)
             deliver(filter, delimiter)
             fixture.drain()
             // PPSも起動期限も待たず、完結した不正SPSを既存の停止・解放経路へ渡す。
@@ -1003,7 +1003,8 @@ class PlaybackFilterAdmissionTest {
                 val headers = mappedMediaEvent(hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1))
                 deliver(filter, headers)
                 fixture.drain()
-                assertEquals(listOf(headers), fixture.pendingEvents(false))
+                assertTrue(fixture.pendingEvents(false).isEmpty())
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(headers).releases)
                 val rejected = if (oversized) mediaEvent(16L * 1024 * 1024 + 1) else mappedMediaEvent()
                 val late = mappedMediaEvent(byteArrayOf(0x26, 1, 0xbf.toByte(), 0xff.toByte()))
                 fixture.whileOwnerBlocked {
@@ -1036,26 +1037,23 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
-    fun hevcStartupQueueLossStopsInsteadOfReusingOldConfiguration() {
+    fun hevcNonKeyStartupInputDoesNotFillThePendingQueue() {
         Fixture().use { fixture ->
             val kind = PlaybackPipeline.VideoCodecKind.HEVC
             fixture.decoder(videoKind = kind)
             val filter = fixture.avFilter(false, kind)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             val headers = mappedMediaEvent(hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1, 0x46, 1))
-            val samples = listOf(headers) + List(32) { mappedMediaEvent(byteArrayOf(0x55)) }
+            val nonKey = byteArrayOf(0, 0, 1, 0x02, 1, 0xff.toByte(), 0xff.toByte())
+            val samples = listOf(headers) + List(40) { mappedMediaEvent(nonKey) }
             samples.forEach {
                 deliver(filter, it)
                 fixture.drain()
+                assertTrue(fixture.pendingEvents(false).isEmpty())
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
             }
-            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
-            assertTrue(
-                fixture.failures
-                    .single()
-                    .second
-                    .contains("PENDING_QUEUE_FULL"),
-            )
-            fixture.assertStoppedVideo(decoder, filter, samples)
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertTrue(fixture.failures.isEmpty())
         }
     }
 
@@ -1084,7 +1082,22 @@ class PlaybackFilterAdmissionTest {
                     assertEquals(7L, generation)
                     discovered += format
                 })
-            deliver(fixture.avFilter(false, kind), packet)
+            val filter = fixture.avFilter(false, kind)
+            val nonKey = byteArrayOf(0, 0, 1, 0x02, 1, 0xff.toByte(), 0xff.toByte())
+            val firstFalse = byteArrayOf(0, 0, 1, 0x26, 1, 0x3f, 0xff.toByte())
+            val preceding = listOf(
+                mappedMediaEvent(headers + nonKey),
+                mappedMediaEvent(firstFalse),
+                mappedMediaEvent(nonKey + bytes),
+            )
+            preceding.forEach {
+                deliver(filter, it)
+                fixture.drain()
+                assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
+                assertTrue(fixture.pendingEvents(false).isEmpty())
+            }
+            deliver(filter, packet)
             fixture.drain()
             assertEquals(emptyList(), fixture.failures)
             val codec = requireNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))

@@ -122,12 +122,14 @@ internal class HevcConfigParser {
         temporalIdPlus1: Int,
     ): Config? {
         val bits = CodecBitReader(nal.copyOfRange(NAL_HEADER_BYTES, nal.size))
-        bits.readBit() // first_slice_segment_in_pic_flag
+        val firstSlice = bits.readBit() == 1
         if (type in FIRST_IRAP_SLICE..LAST_IRAP_SLICE) bits.readBit() // no_output_of_prior_pics_flag
         val ppsId = bits.readUE()
         require(ppsId <= MAX_PPS_ID) { "HEVC sliceのPPS IDが範囲外です" }
         val pps = pictureParameterSets[ppsId] ?: return null
         require(pps.temporalIdPlus1 <= temporalIdPlus1) { "HEVC PPSのTemporalIdがsliceより大きいです" }
+        // MediaCodecの開始契約はIDR/CRAの先頭slice。通常sliceの参照検証だけでは構成を確定しない。
+        if (!firstSlice || type !in FIRST_IDR_SLICE..LAST_IRAP_SLICE) return null
         val sps = sequenceParameterSets[pps.spsId] ?: return null
         val vps = videoParameterSets[sps.vpsId] ?: return null
         val csd = ByteArray(vps.size + sps.nal.size + pps.nal.size + PARAMETER_SET_TYPE_COUNT * startCode.size)
@@ -257,6 +259,7 @@ internal class HevcConfigParser {
         const val LAST_STSA_SLICE = 5
         const val LAST_NON_IRAP_SLICE = 9
         const val FIRST_IRAP_SLICE = 16
+        const val FIRST_IDR_SLICE = 19
         const val LAST_IRAP_SLICE = 21
         const val LAST_IRAP_TYPE = 23
         const val CHROMA_444 = 3

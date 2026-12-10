@@ -294,7 +294,7 @@ class HevcPlaybackTest {
     }
 
     @Test fun zeroFirstHeaderByteAndSlicePrefixSurviveEveryEventBoundary() {
-        val stream = hevcHeaders().reduce { left, right -> left + right } + slice(type = 0, first = false)
+        val stream = hevcHeaders().reduce { left, right -> left + right } + slice(type = 0, first = false) + slice()
         for (split in 0..stream.size) {
             val scanner = CodecHeaderProbe(CodecHeaderProbe.Kind.HEVC)
             val first = scanner.findHevc(ByteBuffer.wrap(stream.copyOfRange(0, split)))
@@ -310,7 +310,8 @@ class HevcPlaybackTest {
 
     @Test fun shortDelimitedSliceAndMaximumPpsIdAreAccepted() {
         val parts = hevcHeaders().reduce { left, right -> left + right }
-        assertNotNull(probe(parts + byteArrayOf(0, 0, 1, 0, 1, 0xc0.toByte(), 0, 0, 1)))
+        assertNull(probe(parts + byteArrayOf(0, 0, 1, 0, 1, 0xc0.toByte(), 0, 0, 1)))
+        assertNotNull(probe(parts + byteArrayOf(0, 0, 1, 0x26, 1, 0xa0.toByte(), 0, 0, 1)))
         val config = requireNotNull(probe(parts + pps(63, 0) + slice(ppsId = 63)))
         assertEquals(1920, config.width)
     }
@@ -337,7 +338,7 @@ class HevcPlaybackTest {
     @Test fun parameterSetTemporalIdIsCheckedAtTheCorrectBoundary() {
         val parts = hevcHeaders().reduce { left, right -> left + right }
         val highPps = pps(7, 0, temporalIdPlus1 = 2)
-        assertNotNull(probe(parts + highPps + slice(ppsId = 7, type = 1, temporalIdPlus1 = 2)))
+        assertNull(probe(parts + highPps + slice(ppsId = 7, type = 1, temporalIdPlus1 = 2)))
         assertThrows(IllegalArgumentException::class.java) { probe(parts + highPps + slice(ppsId = 7)) }
         for (type in 16..23) {
             assertThrows(IllegalArgumentException::class.java) {
@@ -346,7 +347,7 @@ class HevcPlaybackTest {
         }
         for (type in 2..5) {
             assertThrows(IllegalArgumentException::class.java) { probe(parts + slice(type = type)) }
-            assertNotNull(probe(parts + slice(type = type, temporalIdPlus1 = 2)))
+            assertNull(probe(parts + slice(type = type, temporalIdPlus1 = 2)))
         }
         assertNotNull(probe(parts + slice(type = 19)))
         assertNotNull(probe(parts + slice(type = 21)))

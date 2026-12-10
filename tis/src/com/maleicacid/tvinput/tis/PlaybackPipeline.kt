@@ -2169,7 +2169,15 @@ class PlaybackPipeline(
             if (codec == null) {
                 // 構成headerを探す間も、先に確定したstartup件数・byte予算だけで入力を保護する。
                 // 過去のHAL固定event枠を代替する3件制限は設けない。
-                val format = probeHeader(sample) ?: return
+                val format = probeHeader(sample)
+                if (format == null) {
+                    // HEVCは元eventの先頭から開始できるpictureだけを投入する。構成表はprobeに残す。
+                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        check(pendingSamples.removeLast() === sample)
+                        releaseMediaSample(sample)
+                    }
+                    return
+                }
                 codec = createBlockModelDecoder(format)
                 configurationProbe.reset()
             }
@@ -2723,7 +2731,7 @@ class PlaybackPipeline(
             val format =
                 when (candidate) {
                     is CodecHeaderProbe.Candidate.Hevc -> {
-                        EsHeaderParser.hevcVideoFormat(candidate.config)
+                        if (candidate.startsInput) EsHeaderParser.hevcVideoFormat(candidate.config) else null
                     }
 
                     is CodecHeaderProbe.Candidate.Header -> {
