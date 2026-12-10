@@ -26,6 +26,8 @@ import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -148,19 +150,26 @@ class ChannelScanController(
         }
     }
 
+    private val epgRefresh =
+        scanPurpose == ScanPurpose.BOOT_EPG_SYNC || scanPurpose == ScanPurpose.PERIODIC_EPG_REFRESH
+
     private val tunerController =
         TunerController(
             context,
             inputId,
             tunerPriorityHintUseCase(scanPurpose),
+            epgRefresh = epgRefresh,
         )
     private val ingestController = SectionIngestController(engine)
-    private val tvProviderWriter = TvProviderWriter(context, inputId)
-    private val programPublishCoordinator = ProgramPublishCoordinator(tvProviderWriter)
     private val cancelled = cancelRequested
     private var terminalCancelObserved: Boolean = false
     private val scanGenerationFence = ScanGenerationFence(publicationLock, cancelled)
     private val terminalResourceLostObserved: Boolean get() = scanGenerationFence.terminalObserved
+    private val tvProviderWriter =
+        TvProviderWriter(context, inputId) {
+            !epgRefresh || (!cancelled.get() && !terminalResourceLostObserved)
+        }
+    private val programPublishCoordinator = ProgramPublishCoordinator(tvProviderWriter)
     private var skippedUnresolvedTransportCount: Int = 0
     private var currentCandidate: ScanCandidate? = null
 
@@ -168,7 +177,7 @@ class ChannelScanController(
         tunerController.setSectionIngestController(ingestController)
         tunerController.setOnSectionIngestedCallback(::refreshDynamicSectionFilters)
         tunerController.setOnTunerResourceLostCallback { lostGeneration ->
-            scanGenerationFence.onLost(lostGeneration)
+            scanGenerationFence.onLost(lostGeneration, stopBetweenTunes = epgRefresh)
         }
         tunerController.setOnTuneEventCallback { tuneGeneration, event ->
             when (event) {
@@ -396,11 +405,36 @@ class ChannelScanController(
         }
     }
 
-    fun startBootEpgSync(targetChannels: List<ChannelRecord>): ScanResult =
+    internal class EpgTargets(
+        channels: List<ChannelRecord>,
+    ) {
+        val serviceKeys: Set<ServiceKey> = channels.mapTo(linkedSetOf()) { it.serviceKey }
+        private val candidates = groupScanTargets(channels)
+        val candidateCount: Int get() = candidates.size
+        private val pending =
+            ConcurrentLinkedQueue(
+                buildList {
+                    val first = candidates.firstOrNull() ?: return@buildList
+                    val preferredSystem = first.candidate.deliverySystem
+                    val otherSystem = candidates.firstOrNull { it.candidate.deliverySystem != preferredSystem }
+                    add(first)
+                    otherSystem?.let(::add)
+                    addAll(candidates.filter { it != first && it != otherSystem })
+                },
+            )
+        val coveredOtherServices: MutableSet<ServiceKey> = ConcurrentHashMap.newKeySet()
+
+        fun next(): ScanTarget? = pending.poll()
+    }
+
+    fun startBootEpgSync(targetChannels: List<ChannelRecord>): ScanResult = startBootEpgSync(EpgTargets(targetChannels))
+
+    internal fun startBootEpgSync(targets: EpgTargets): ScanResult =
         runMaintenanceScan(
-            targetChannels = targetChannels,
+            targetChannels = emptyList(),
             mode = PublishMode.BOOT_EPG_SYNC,
             failurePrefix = "登録済みチャンネルのEPG同期",
+            epgTargets = targets,
         )
 
     fun startBackgroundChannelMaintenance(): ScanResult {
@@ -426,16 +460,20 @@ class ChannelScanController(
         targetChannels: List<ChannelRecord>,
         mode: PublishMode,
         failurePrefix: String,
+        epgTargets: EpgTargets? = null,
     ): ScanResult {
-        val allowedServiceKeys = targetChannels.map { it.serviceKey }.toSet()
-        val targetsByTune =
-            targetChannels
-                .mapNotNull { channel ->
-                    scanCandidateFromChannel(channel)?.let { it to channel.serviceKey }
-                }.groupBy { it.first.tuneKey }
-        val coveredOtherServices = mutableSetOf<ServiceKey>()
+        val allowedServiceKeys = epgTargets?.serviceKeys ?: targetChannels.map { it.serviceKey }.toSet()
+        val coveredOtherServices = epgTargets?.coveredOtherServices ?: mutableSetOf()
+        val candidates =
+            if (epgTargets == null) {
+                groupScanTargets(targetChannels).asSequence()
+            } else {
+                generateSequence {
+                    if (cancelled.get() || terminalResourceLostObserved) null else epgTargets.next()
+                }
+            }
         var scannedCandidates = 0
-        val candidates = targetsByTune.values.map { it.first().first }
+        var rejectedTune = false
         terminalCancelObserved = cancelled.get()
         resetResourceLostState()
         skippedUnresolvedTransportCount = 0
@@ -444,9 +482,8 @@ class ChannelScanController(
         val servicesWithoutRequestedEit = linkedSetOf<ServiceKey>()
         var updated = 0
         var successfulCandidates = 0
-        for (candidate in candidates) {
+        for ((candidate, requiredServiceKeys) in candidates) {
             if (cancelled.get() || terminalResourceLostObserved) break
-            val requiredServiceKeys = targetsByTune.getValue(candidate.tuneKey).mapTo(linkedSetOf()) { it.second }
             val satellite = candidate.kind.isSatellite()
             if (satellite && coveredOtherServices.containsAll(requiredServiceKeys)) {
                 continue
@@ -466,6 +503,9 @@ class ChannelScanController(
                 metricsGeneration = tune.generation
                 if (!tune.success) {
                     diagnostics += ScanDiagnostic(candidate, "${failurePrefix}の選局に失敗しました result=${tune.resultCode} ${tune.message}")
+                    if (epgTargets != null && tune.resultCode == Tuner.RESULT_UNAVAILABLE) {
+                        rejectedTune = true
+                    }
                     continue
                 }
                 val candidateLossBaseline = checkNotNull(lossBaseline) { "成功選局でSection解析境界を通過していません" }
@@ -508,7 +548,7 @@ class ChannelScanController(
                             collection.finalRegistrationSnapshot,
                         )
                     if (publishResult == null) {
-                        diagnostics += resourceLostDiagnostic(candidate, tune.generation)
+                        if (!cancelled.get()) diagnostics += resourceLostDiagnostic(candidate, tune.generation)
                         break
                     }
                     if (satellite) coveredOtherServices += publishResult.coveredOtherServices
@@ -545,6 +585,7 @@ class ChannelScanController(
                     when {
                         terminalCancelObserved -> ScanTerminal(ScanTerminalOutcome.CANCELLED)
                         terminalResourceLostObserved -> ScanTerminal(ScanTerminalOutcome.RESOURCE_LOST)
+                        rejectedTune -> ScanTerminal(ScanTerminalOutcome.TUNE_REJECTED, "EPG_TUNE_UNAVAILABLE")
                         else -> ScanTerminal(ScanTerminalOutcome.COMPLETED)
                     },
                 committedServiceKeys = committedServiceKeys,
@@ -1061,21 +1102,6 @@ class ChannelScanController(
         )
     }
 
-    private fun scanCandidateFromChannel(channel: ChannelRecord): ScanCandidate? =
-        runCatching {
-            ScanCandidate(
-                deliverySystem = channel.deliverySystem,
-                frequencyHz = channel.frequencyHz,
-                streamSelector = channel.streamSelector,
-                displayChannel = channel.displayNumber.ifBlank { channel.displayName },
-                physicalChannel = channel.physicalChannel,
-                backendHint = channel.backendHint,
-                satelliteBand = channel.satelliteBand,
-            )
-        }.onFailure { error ->
-            Log.w(LogTags.TIS, "既存 channel から scan candidate を復元できません channel=$channel", error)
-        }.getOrNull()
-
     override fun close() {
         cancelScan()
         // CASのcloseもTunerControllerが所有する。同じCASを二つのownerから閉じない。
@@ -1088,7 +1114,8 @@ class ChannelScanController(
 
     private fun clearActiveScanGeneration(generation: Long) = scanGenerationFence.clearActive(generation)
 
-    private fun resourceLostFor(generation: Long): Boolean = scanGenerationFence.isLost(generation)
+    private fun resourceLostFor(generation: Long): Boolean =
+        (epgRefresh && terminalResourceLostObserved) || scanGenerationFence.isLost(generation)
 
     private fun publishScanSnapshotIfCurrent(
         generation: Long,
@@ -1097,9 +1124,10 @@ class ChannelScanController(
         registrationSnapshot: ServiceRegistrationSnapshot? = null,
         onChannelInserted: (Long) -> Unit = {},
     ): PublishSnapshotResult? =
-        scanGenerationFence.publishIfCurrent(generation) {
-            publishCurrentServiceSnapshot(mode, allowedServiceKeys, registrationSnapshot, onChannelInserted)
-        }
+        scanGenerationFence
+            .publishIfCurrent(generation) {
+                publishCurrentServiceSnapshot(mode, allowedServiceKeys, registrationSnapshot, onChannelInserted)
+            }.takeUnless { epgRefresh && cancelled.get() }
 
     /** scanが既に所有していたgeneration、信号終端、公開lockをまとめる。別の世代ownerは作らない。 */
     internal class ScanGenerationFence(
@@ -1175,13 +1203,22 @@ class ChannelScanController(
             signalUnavailable = SignalUnavailable(generation, event)
         }
 
-        fun onLost(generation: Long) =
-            synchronized(publicationLock) {
-                val active = activeGeneration.get()
-                if (active != -1L && active != generation) return@synchronized
+        fun onLost(
+            generation: Long,
+            stopBetweenTunes: Boolean = false,
+        ) {
+            if (stopBetweenTunes) {
                 lostGeneration.set(generation)
-                if (activeGeneration.get() == generation) terminalObserved = true
+                terminalObserved = true
+            } else {
+                synchronized(publicationLock) {
+                    val active = activeGeneration.get()
+                    if (active != -1L && active != generation) return
+                    lostGeneration.set(generation)
+                    if (active == generation) terminalObserved = true
+                }
             }
+        }
 
         fun finishCollection(
             generation: Long,
@@ -1202,7 +1239,7 @@ class ChannelScanController(
             publish: () -> T,
         ): T? =
             synchronized(publicationLock) {
-                if (cancelled.get()) return@synchronized null
+                if (cancelled.get() || terminalObserved) return@synchronized null
                 if (isLost(generation)) {
                     terminalObserved = true
                     return@synchronized null
@@ -1475,3 +1512,33 @@ internal fun tunerPriorityHintUseCase(purpose: ScanPurpose): Int =
         ScanPurpose.BACKGROUND_MAINTENANCE,
         -> TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
     }
+
+internal data class ScanTarget(
+    val candidate: ScanCandidate,
+    val serviceKeys: Set<ServiceKey>,
+)
+
+private fun groupScanTargets(channels: List<ChannelRecord>): List<ScanTarget> =
+    channels
+        .mapNotNull { channel ->
+            scanCandidateFromChannel(channel)?.let { it to channel.serviceKey }
+        }.groupBy { it.first.tuneKey }
+        .values
+        .map { group ->
+            ScanTarget(group.first().first, group.mapTo(linkedSetOf()) { it.second })
+        }
+
+private fun scanCandidateFromChannel(channel: ChannelRecord): ScanCandidate? =
+    runCatching {
+        ScanCandidate(
+            deliverySystem = channel.deliverySystem,
+            frequencyHz = channel.frequencyHz,
+            streamSelector = channel.streamSelector,
+            displayChannel = channel.displayNumber.ifBlank { channel.displayName },
+            physicalChannel = channel.physicalChannel,
+            backendHint = channel.backendHint,
+            satelliteBand = channel.satelliteBand,
+        )
+    }.onFailure { error ->
+        Log.w(LogTags.TIS, "既存 channel から scan candidate を復元できません channel=$channel", error)
+    }.getOrNull()

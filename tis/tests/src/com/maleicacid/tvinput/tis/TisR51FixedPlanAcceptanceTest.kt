@@ -2321,32 +2321,6 @@ class TisR51FixedPlanAcceptanceTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun bootEpgSyncStartRequiresIdleScanAndNoLiveSession() {
-        val active = ChannelScanManager.bootEpgSyncStartDecision(activeLiveSessionCount = 1, scanRunning = false)
-        check(!active.allowed)
-        check(active.reason == "LIVE_SESSION_STARTING_OR_ACTIVE")
-
-        val creating =
-            ChannelScanManager.bootEpgSyncStartDecision(
-                activeLiveSessionCount = 0,
-                scanRunning = false,
-                sessionCreationInProgress = true,
-            )
-        check(!creating.allowed)
-        check(creating.reason == "LIVE_SESSION_STARTING_OR_ACTIVE")
-
-        val scanRunning = ChannelScanManager.bootEpgSyncStartDecision(activeLiveSessionCount = 0, scanRunning = true)
-        check(!scanRunning.allowed)
-        check(scanRunning.reason == "SCAN_RUNNING")
-
-        val idle = ChannelScanManager.bootEpgSyncStartDecision(activeLiveSessionCount = 0, scanRunning = false)
-        check(idle.allowed)
-        check(idle.reason == null)
-    }
-
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
-    @Test
     fun backgroundMaintenanceStartRequiresIdleScanAndNoLiveSession() {
         val active = ChannelScanManager.backgroundMaintenanceStartDecision(activeLiveSessionCount = 1, scanRunning = false)
         check(!active.allowed)
@@ -2370,35 +2344,12 @@ class TisR51FixedPlanAcceptanceTest {
         check(idle.reason == null)
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
     @Test
-    fun liveSessionPreemptsBootAndBackgroundButNotSetupScan() {
+    fun scanPurposesUseFrameworkPriorityHints() {
+        val background = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
         check(tunerPriorityHintUseCase(ScanPurpose.SETUP_SCAN) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_SCAN)
-        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND)
-        check(tunerPriorityHintUseCase(ScanPurpose.BACKGROUND_MAINTENANCE) == TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND)
-
-        val idle = ChannelScanManager.liveSessionPreemptDecision(scanRunning = false, purpose = null)
-        check(!idle.shouldCancel)
-        check(!idle.deferBootEpgSync)
-
-        val setup = ChannelScanManager.liveSessionPreemptDecision(scanRunning = true, purpose = ScanPurpose.SETUP_SCAN)
-        check(!setup.shouldCancel)
-        check(!setup.deferBootEpgSync)
-
-        val boot = ChannelScanManager.liveSessionPreemptDecision(scanRunning = true, purpose = ScanPurpose.BOOT_EPG_SYNC)
-        check(boot.shouldCancel)
-        check(boot.deferBootEpgSync)
-        check(boot.diagnosticReason == "LIVE_SESSION_PREEMPTED_RUNNING_BOOT_EPG_SYNC")
-
-        val background =
-            ChannelScanManager.liveSessionPreemptDecision(
-                scanRunning = true,
-                purpose = ScanPurpose.BACKGROUND_MAINTENANCE,
-            )
-        check(background.shouldCancel)
-        check(!background.deferBootEpgSync)
-        check(background.diagnosticReason == "LIVE_SESSION_PREEMPTED_RUNNING_BACKGROUND_MAINTENANCE")
+        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == background)
+        check(tunerPriorityHintUseCase(ScanPurpose.BACKGROUND_MAINTENANCE) == background)
     }
 
     @Test fun sectionStatusDiagnosticsAreBucketedByStatus() {

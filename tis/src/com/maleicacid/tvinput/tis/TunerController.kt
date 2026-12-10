@@ -63,6 +63,7 @@ class TunerController(
     private val useCase: Int = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_LIVE,
     sessionId: String? = null,
     sessionContext: Context? = null,
+    private val epgRefresh: Boolean = false,
 ) : AutoCloseable {
     interface SectionFilterHandle : AutoCloseable {
         val pid: TsPid
@@ -321,6 +322,14 @@ class TunerController(
     // scanのSection通知はこのowner上で、同じ選局の固定対象を使ってPMTとEITを選ぶ。
     internal var sectionFilterTargets: Set<ServiceKey> = emptySet()
         private set
+
+    // 番組公開はEITの時刻とPMT由来のCA事実を使う。放送時計とCAT由来EMMはライブ側で扱う。
+    private val initialSectionPids =
+        if (epgRefresh) {
+            defaultInitialSectionPids - setOf(WellKnownSectionPid.CAT, WellKnownSectionPid.TDT)
+        } else {
+            defaultInitialSectionPids
+        }
     private var terrestrialEitPids = listOf(TsPid.EIT)
     private var eitPfActualOnly = false
     private val failedTerrestrialEitPids = linkedSetOf<TsPid>()
@@ -483,9 +492,10 @@ class TunerController(
         // ResourceLost通知の前にFrameworkがFrontend leaseを回収済み。
         frontendLeaseType = null
         try {
+            if (epgRefresh) onTunerResourceLostCallback?.invoke(lostGeneration)
             completeResourceLoss(
                 invalidate = {
-                    if (!tuneAccepted && streamIdDiscovery?.acceptsResourceLoss != true) {
+                    if (!epgRefresh && !tuneAccepted && streamIdDiscovery?.acceptsResourceLoss != true) {
                         false
                     } else {
                         streamIdDiscovery?.loseResources()
@@ -501,7 +511,9 @@ class TunerController(
                         { casController?.onTunerResourcesReclaimed() },
                     )
                 },
-                notifyLost = { onTunerResourceLostCallback?.invoke(lostGeneration) },
+                notifyLost = {
+                    if (!epgRefresh) onTunerResourceLostCallback?.invoke(lostGeneration)
+                },
             )
         } catch (failure: Exception) {
             // callback配送後にprimary/suppressedを診断へ残し、controller executorを維持する。
@@ -2453,7 +2465,7 @@ class TunerController(
         private const val PMT: Byte = 0x02
         private const val SDT_ACTUAL: Byte = 0x42
         private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
-        private val initialSectionPids =
+        private val defaultInitialSectionPids =
             setOf(
                 WellKnownSectionPid.PAT,
                 WellKnownSectionPid.CAT,

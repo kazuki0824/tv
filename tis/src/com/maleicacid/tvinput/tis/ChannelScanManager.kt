@@ -6,6 +6,7 @@ import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
+import java.util.concurrent.Callable
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
@@ -20,6 +21,7 @@ object ChannelScanManager {
     private const val TUNER_RESOURCE_LOST = "TUNER_RESOURCE_LOST"
     private const val SCAN_GENERATION_EXHAUSTED = "SCAN_GENERATION_EXHAUSTED"
     private const val EXHAUSTED_SCAN_GENERATION = -1
+    private const val PARALLEL_EPG_WORKERS = 2
 
     interface Listener {
         fun onScanStateChanged(state: ScanState)
@@ -30,21 +32,18 @@ object ChannelScanManager {
         val reason: String?,
     )
 
-    data class BootEpgSyncStartDecision(
-        val allowed: Boolean,
-        val reason: String?,
-    )
-
-    data class LiveSessionPreemptDecision(
-        val shouldCancel: Boolean,
-        val deferBootEpgSync: Boolean,
-        val diagnosticReason: String?,
-    )
-
     private val executor: ExecutorService =
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "maleicacid-channel-scan-manager").apply { isDaemon = true }
         }
+
+    private val epgExecutor: ExecutorService =
+        Executors.newFixedThreadPool(PARALLEL_EPG_WORKERS) { runnable ->
+            Thread(runnable, "maleicacid-epg-collector").apply { isDaemon = true }
+        }
+
+    // Manager executorからのみアクセスする。実機のFrontend構成は保持しない。
+    private val serialNextEpgRefresh = mutableSetOf<ScanPurpose>()
 
     internal fun finishBootTargets(
         context: Context,
@@ -56,6 +55,7 @@ object ChannelScanManager {
             when {
                 outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED -> "BOOT_EPG_CANCELLED"
                 outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST -> TUNER_RESOURCE_LOST
+                outcome == ChannelScanController.ScanTerminalOutcome.INTERNAL_FAILURE -> "BOOT_EPG_COLLECTION_FAILED"
                 !result.coversEpgTargets(targets) -> "BOOT_EPG_INCOMPLETE_TARGET_SET"
                 else -> null
             }
@@ -76,18 +76,119 @@ object ChannelScanManager {
 
         fun requestCancel(): Boolean =
             synchronized(cancelRequested) {
-                val scan = controller as? ChannelScanController
-                if (scan != null) {
-                    scan.requestCancelScan()
-                } else {
-                    cancelRequested.set(true)
-                    true
+                when (val owner = controller) {
+                    is ChannelScanController -> {
+                        owner.requestCancelScan()
+                    }
+
+                    is EpgScan -> {
+                        owner.cancel()
+                    }
+
+                    else -> {
+                        cancelRequested.set(true)
+                        true
+                    }
                 }
             }
 
         @Volatile var controller: AutoCloseable? = null
 
         @Volatile var engine: AutoCloseable? = null
+    }
+
+    private class EpgScan(
+        private val owner: ActiveScanTask,
+        private val inputId: String,
+        private val targets: ChannelScanController.EpgTargets,
+        workerCount: Int,
+    ) : AutoCloseable {
+        private val workers = List(workerCount) { ActiveScanTask(owner.generation, owner.purpose, owner.context) }
+        private var finished = false
+
+        fun cancel(): Boolean =
+            synchronized(owner.cancelRequested) {
+                if (finished) return@synchronized false
+                owner.cancelRequested.set(true)
+                workers.forEach { it.requestCancel() }
+                true
+            }
+
+        fun run(): ChannelScanController.ScanResult {
+            val results = epgExecutor.invokeAll(workers.map { worker -> Callable { collect(worker) } }).map { it.get() }
+            return synchronized(owner.cancelRequested) {
+                finished = true
+                val terminal =
+                    when {
+                        owner.cancelRequested.get() -> {
+                            ChannelScanController.ScanTerminal(ChannelScanController.ScanTerminalOutcome.CANCELLED)
+                        }
+
+                        else -> {
+                            val completed = ChannelScanController.ScanTerminalOutcome.COMPLETED
+                            val resourceLost = ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST
+                            val unavailable = ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED
+                            results.firstOrNull { it.terminal.outcome == resourceLost }?.terminal
+                                ?: results.firstOrNull { it.terminal.outcome == unavailable }?.terminal
+                                ?: results.firstOrNull { it.terminal.outcome != completed }?.terminal
+                                ?: ChannelScanController.ScanTerminal(completed)
+                        }
+                    }
+                ChannelScanController.ScanResult(
+                    scanned = results.sumOf { it.scanned },
+                    published = results.sumOf { it.published },
+                    diagnostics = results.flatMap { it.diagnostics },
+                    successfulCandidates = results.sumOf { it.successfulCandidates },
+                    terminal = terminal,
+                    committedServiceKeys =
+                        results.flatMapTo(linkedSetOf()) { it.committedServiceKeys } +
+                            targets.coveredOtherServices,
+                    servicesWithoutRequestedEit = results.flatMapTo(linkedSetOf()) { it.servicesWithoutRequestedEit },
+                )
+            }
+        }
+
+        @Suppress("TooGenericExceptionCaught")
+        private fun collect(worker: ActiveScanTask): ChannelScanController.ScanResult =
+            try {
+                if (worker.cancelRequested.get()) {
+                    ChannelScanController.ScanResult(0, 0, emptyList())
+                } else {
+                    val engine = AribSiEngine(worker.context)
+                    worker.engine = engine
+                    val controller =
+                        ChannelScanController(
+                            worker.context,
+                            inputId,
+                            engine,
+                            worker.purpose,
+                            worker.cancelRequested,
+                            worker.publicationLock,
+                        )
+                    worker.controller = controller
+                    controller.startBootEpgSync(targets)
+                }
+            } catch (error: Exception) {
+                Log.w(LogTags.TIS, "EPG収集中に失敗しました inputId=$inputId generation=${owner.generation}", error)
+                ChannelScanController.ScanResult(
+                    0,
+                    0,
+                    emptyList(),
+                    terminal =
+                        ChannelScanController.ScanTerminal(
+                            ChannelScanController.ScanTerminalOutcome.INTERNAL_FAILURE,
+                            error.message.orEmpty(),
+                        ),
+                )
+            } finally {
+                runCatching { closeController(worker) }.onFailure { error ->
+                    Log.w(LogTags.TIS, "EPG収集の解放を再試行します generation=${owner.generation}", error)
+                }
+            }
+
+        override fun close() {
+            SectionFilterPolicy.completeCleanup(workers.map { worker -> { closeController(worker) } })
+        }
     }
 
     // 呼出しごとの受付結果。taskなし・failureなしは既存scanによる拒否であり、状態として保持しない。
@@ -153,7 +254,7 @@ object ChannelScanManager {
     fun beginLiveSessionCreation() {
         retryPendingRelease()
         sessionCreationsInProgress.updateAndGet { Math.addExact(it, 1) }
-        preemptBootOrBackgroundScanForLiveSessionCreation()
+        preemptBackgroundMaintenanceForLiveSessionCreation()
     }
 
     fun finishLiveSessionCreation(context: Context) {
@@ -289,20 +390,6 @@ object ChannelScanManager {
             if (!periodic) markBootEpgSyncDeferred(appContext, reason)
         }
 
-        fun startDecision(scanRunning: Boolean): BootEpgSyncStartDecision =
-            bootEpgSyncStartDecision(
-                activeLiveSessions.size,
-                scanRunning,
-                sessionCreationsInProgress.get() > 0,
-                activePlaybackPipelines.get() > 0,
-                periodic = periodic,
-            )
-
-        val precheck = startDecision(isScanRunning())
-        if (!precheck.allowed) {
-            deferBootRefresh(precheck.reason ?: "UNKNOWN")
-            return null
-        }
         val admission = beginScan(purpose, appContext)
         val task = admission.task
         if (task == null) {
@@ -310,61 +397,51 @@ object ChannelScanManager {
             return null
         }
         val generation = task.generation
-        if (!startDecision(scanRunning = false).allowed) {
-            setTerminalStateIfCurrent(generation, ScanState.Idle)
-            finishScanIfCurrent(generation)
-            deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
-            return null
-        }
         executor.execute {
-            if (!startDecision(scanRunning = false).allowed) {
-                setTerminalStateIfCurrent(generation, ScanState.Idle)
-                finishScanIfCurrent(generation)
-                deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
-                onFinished?.invoke(generation, true)
-                return@execute
-            }
             var shouldScheduleBackgroundMaintenance = false
             var needsReschedule = !periodic
             val result =
                 runCatching {
-                    val createdEngine = AribSiEngine(appContext)
-                    task.engine = createdEngine
-                    val createdController =
-                        ChannelScanController(
-                            appContext,
-                            inputId,
-                            createdEngine,
-                            task.purpose,
-                            task.cancelRequested,
-                            task.publicationLock,
+                    val targets = ChannelScanController.EpgTargets(targetSnapshot)
+                    val serial = serialNextEpgRefresh.remove(purpose)
+                    val maxWorkers = if (serial) 1 else PARALLEL_EPG_WORKERS
+                    val workerCount = minOf(maxWorkers, targets.candidateCount)
+                    val scan = EpgScan(task, inputId, targets, workerCount)
+                    task.controller = scan
+                    if (task.cancelRequested.get()) scan.cancel()
+                    val scanResult = scan.run()
+                    val outcome = scanResult.terminal.outcome
+                    if (workerCount > 1 &&
+                        (
+                            outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST ||
+                                outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED
                         )
-                    task.controller = createdController
-                    if (!isCurrentGeneration(generation)) return@runCatching null
-                    if (isCancelledGeneration(generation)) createdController.cancelScan()
-                    createdController.startBootEpgSync(targetSnapshot)
+                    ) {
+                        serialNextEpgRefresh.add(purpose)
+                    }
+                    scanResult
                 }
             result
                 .onSuccess { scanResult ->
-                    if (scanResult != null) {
-                        val terminalCancel =
-                            scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
-                        val terminalResourceLost =
-                            scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST
-                        if (!periodic && finishBootTargets(appContext, requiredServiceKeys, scanResult)) {
-                            shouldScheduleBackgroundMaintenance = true
-                            needsReschedule = false
-                        }
-                        if (terminalCancel) {
-                            setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, purpose))
-                        } else if (terminalResourceLost) {
-                            setTerminalStateIfCurrent(
-                                generation,
-                                ScanState.Failed(TUNER_RESOURCE_LOST, generation, purpose),
-                            )
-                        } else {
-                            setTerminalStateIfCurrent(generation, ScanState.Completed(scanResult, generation, purpose))
-                        }
+                    val terminalCancel =
+                        scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
+                    val terminalResourceLost =
+                        scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST
+                    if (!periodic) {
+                        shouldScheduleBackgroundMaintenance = finishBootTargets(appContext, requiredServiceKeys, scanResult)
+                        needsReschedule = !shouldScheduleBackgroundMaintenance
+                    }
+                    if (terminalCancel) {
+                        setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, purpose))
+                    } else if (terminalResourceLost) {
+                        setTerminalStateIfCurrent(
+                            generation,
+                            ScanState.Failed(TUNER_RESOURCE_LOST, generation, purpose),
+                        )
+                    } else if (scanResult.terminal.outcome != ChannelScanController.ScanTerminalOutcome.COMPLETED) {
+                        setTerminalStateIfCurrent(generation, ScanState.Failed(scanResult.terminal.detail, generation, purpose))
+                    } else {
+                        setTerminalStateIfCurrent(generation, ScanState.Completed(scanResult, generation, purpose))
                     }
                 }.onFailure { e ->
                     if (!periodic) DirectBootGuard.markTunerUnavailable(appContext)
@@ -510,67 +587,10 @@ object ChannelScanManager {
         return true
     }
 
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("ReturnCount")
-    private fun preemptBootOrBackgroundScanForLiveSessionCreation() {
-        val task = activeTask.get()
-        val decision = liveSessionPreemptDecision(task != null, task?.purpose)
-        if (!decision.shouldCancel) return
-        task ?: return
-        if (task.cancelRequested.get()) return
-        if (decision.deferBootEpgSync) {
-            markBootEpgSyncDeferred(
-                task.context,
-                decision.diagnosticReason ?: "LIVE_SESSION_PREEMPTED_RUNNING_BOOT_EPG_SYNC",
-            )
-        }
+    private fun preemptBackgroundMaintenanceForLiveSessionCreation() {
+        val task = activeTask.get()?.takeIf { it.purpose == ScanPurpose.BACKGROUND_MAINTENANCE } ?: return
         if (!task.requestCancel()) return
-        setTerminalStateIfCurrent(
-            task.generation,
-            ScanState.Cancelled(task.generation, task.purpose),
-        )
-    }
-
-    internal fun liveSessionPreemptDecision(
-        scanRunning: Boolean,
-        purpose: ScanPurpose?,
-    ): LiveSessionPreemptDecision {
-        if (!scanRunning || purpose == null) {
-            return LiveSessionPreemptDecision(
-                shouldCancel = false,
-                deferBootEpgSync = false,
-                diagnosticReason = null,
-            )
-        }
-        return when (purpose) {
-            ScanPurpose.BOOT_EPG_SYNC -> {
-                LiveSessionPreemptDecision(
-                    shouldCancel = true,
-                    deferBootEpgSync = true,
-                    diagnosticReason = "LIVE_SESSION_PREEMPTED_RUNNING_BOOT_EPG_SYNC",
-                )
-            }
-
-            ScanPurpose.PERIODIC_EPG_REFRESH -> {
-                LiveSessionPreemptDecision(
-                    shouldCancel = true,
-                    deferBootEpgSync = false,
-                    diagnosticReason = "LIVE_SESSION_PREEMPTED_PERIODIC_EPG_REFRESH",
-                )
-            }
-
-            ScanPurpose.BACKGROUND_MAINTENANCE -> {
-                LiveSessionPreemptDecision(
-                    shouldCancel = true,
-                    deferBootEpgSync = false,
-                    diagnosticReason = "LIVE_SESSION_PREEMPTED_RUNNING_BACKGROUND_MAINTENANCE",
-                )
-            }
-
-            ScanPurpose.SETUP_SCAN -> {
-                LiveSessionPreemptDecision(shouldCancel = false, deferBootEpgSync = false, diagnosticReason = null)
-            }
-        }
+        setTerminalStateIfCurrent(task.generation, ScanState.Cancelled(task.generation, task.purpose))
     }
 
     private fun allocateScanGeneration(): Int? {
@@ -658,24 +678,6 @@ object ChannelScanManager {
         }
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
-    internal fun bootEpgSyncStartDecision(
-        activeLiveSessionCount: Int,
-        scanRunning: Boolean,
-        sessionCreationInProgress: Boolean = false,
-        playbackPipelineRunning: Boolean = false,
-        periodic: Boolean = false,
-    ): BootEpgSyncStartDecision {
-        val liveBlocked = sessionCreationInProgress || (!periodic && activeLiveSessionCount > 0)
-        return when {
-            liveBlocked -> BootEpgSyncStartDecision(false, "LIVE_SESSION_STARTING_OR_ACTIVE")
-            !periodic && playbackPipelineRunning -> BootEpgSyncStartDecision(false, "PLAYBACK_PIPELINE_RUNNING")
-            scanRunning -> BootEpgSyncStartDecision(false, "SCAN_RUNNING")
-            else -> BootEpgSyncStartDecision(true, null)
-        }
-    }
-
     private fun markBootEpgSyncDeferred(
         context: Context,
         reason: String,
@@ -693,14 +695,7 @@ object ChannelScanManager {
         context: Context,
         source: String,
     ) {
-        val backgroundWorkBlocked =
-            activeLiveSessions.isNotEmpty() ||
-                sessionCreationsInProgress.get() > 0 ||
-                activePlaybackPipelines.get() > 0 ||
-                isScanRunning()
-        if (backgroundWorkBlocked) {
-            return
-        }
+        if (isScanRunning()) return
         Log.i(LogTags.TIS, "pending boot EPG 同期ジョブを再登録します source=$source")
         BootEpgSyncScheduler.scheduleIfEligible(context.applicationContext, source)
     }

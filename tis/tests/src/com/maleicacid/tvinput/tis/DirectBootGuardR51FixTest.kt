@@ -31,33 +31,9 @@ class DirectBootGuardR51FixTest {
     }
 
     @Test
-    fun periodicEpgRefreshCanRunAlongsidePlaybackAtBackgroundPriority() {
-        val decision =
-            ChannelScanManager.bootEpgSyncStartDecision(
-                activeLiveSessionCount = 1,
-                scanRunning = false,
-                playbackPipelineRunning = true,
-                periodic = true,
-            )
-        check(decision.allowed)
-        check(
-            tunerPriorityHintUseCase(ScanPurpose.PERIODIC_EPG_REFRESH) ==
-                TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND,
-        )
-    }
-
-    @Test
-    fun periodicEpgRefreshYieldsToSessionCreationAndOtherScans() {
-        val duringCreation =
-            ChannelScanManager.bootEpgSyncStartDecision(
-                activeLiveSessionCount = 1,
-                scanRunning = false,
-                sessionCreationInProgress = true,
-                periodic = true,
-            )
-        check(!duringCreation.allowed)
-        check(!ChannelScanManager.bootEpgSyncStartDecision(1, true, periodic = true).allowed)
-        val preemption = ChannelScanManager.liveSessionPreemptDecision(true, ScanPurpose.PERIODIC_EPG_REFRESH)
-        check(preemption.shouldCancel && !preemption.deferBootEpgSync)
+    fun bootAndDailyEpgRequestBackgroundPriority() {
+        val expected = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_BACKGROUND
+        check(tunerPriorityHintUseCase(ScanPurpose.BOOT_EPG_SYNC) == expected)
+        check(tunerPriorityHintUseCase(ScanPurpose.PERIODIC_EPG_REFRESH) == expected)
     }
 }

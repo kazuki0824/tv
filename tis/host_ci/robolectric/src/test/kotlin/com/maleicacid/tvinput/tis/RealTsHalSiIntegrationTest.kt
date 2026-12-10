@@ -333,10 +333,10 @@ class RealTsHalSiIntegrationTest {
                 verifyUntitledSupplementalPublication(session, provider.rows, reference, key)
             }
             val pf = otherTransportSchedule(sections, nextDay = false)
-            // BS選局に合わせ、地上波専用L-EITを除き、NITを衛星伝送に置換する。
+            // BSのEPG購読に合わせて入力を絞り、NITを衛星伝送に置換する。
             val satellite =
                 sections
-                    .filterNot { it.pid == TsPid.L_EIT.value }
+                    .filterNot { it.pid in setOf(TsPid.L_EIT.value, TsPid.CAT.value, TsPid.TDT.value) }
                     .map { if (it.pid == TsPid.NIT.value) it.copy(bytes = asBsNit(it.bytes)) else it }
             verifyBootPartialOther(context, key, provider.rows, pf) { engine -> verifyIngest(engine, satellite) }
             val scheduleEventId = 0xba11
