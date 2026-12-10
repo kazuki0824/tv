@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 
 /**
  * MediaFormatの構成に必要なヘッダだけを保存する。ESやaccess unitの組立て・queue境界は扱わない。
- * AVC/HEVCはconfig NAL、MPEG-2 videoとMPEG audioは固定長header、AACはADTS frameだけを対象とする。
+ * AVC/HEVCはconfig NAL、HEVCは参照ID用のslice先頭、他codecは固定長headerまたはADTS frameを対象とする。
  * 規格ヘッダの固定長・ビットマスクを対応する構文と直接照合する。
  */
 @Suppress("MagicNumber")
@@ -19,7 +19,9 @@ internal class CodecHeaderProbe(
     private var zeroRun = 0
     private var nextNalHeader = false
     private var nal: ByteArrayOutputStream? = null
-    private var vps: ByteArray? = null
+    private var hevcSlice = false
+    private var hevcLayerIdHigh = false
+    private val hevc = if (kind == Kind.HEVC) HevcConfigParser() else null
     private var sps: ByteArray? = null
     private var pps: ByteArray? = null
     private val adts = ByteArrayOutputStream()
@@ -30,7 +32,9 @@ internal class CodecHeaderProbe(
         zeroRun = 0
         nextNalHeader = false
         nal = null
-        vps = null
+        hevcSlice = false
+        hevcLayerIdHigh = false
+        hevc?.reset()
         sps = null
         pps = null
         adts.reset()
@@ -42,6 +46,7 @@ internal class CodecHeaderProbe(
         input: ByteBuffer,
         accept: (ByteArray) -> Boolean,
     ): Boolean {
+        check(kind != Kind.HEVC) { "HEVC構成はfindHevcで取得します" }
         while (input.hasRemaining()) {
             val byte = input.get().toInt() and 0xff
             val candidate =
@@ -53,6 +58,17 @@ internal class CodecHeaderProbe(
             if (candidate != null && accept(candidate)) return true
         }
         return false
+    }
+
+    /** sliceの参照先が揃った時だけ構成を返す。必要な先頭以外の映像payloadは保存しない。 */
+    fun findHevc(input: ByteBuffer): HevcConfigParser.Config? {
+        val parser = checkNotNull(hevc) { "HEVC以外のprobeでは使用できません" }
+        while (input.hasRemaining()) {
+            val completed = scanNal(input.get().toInt() and 0xff) ?: continue
+            val config = parser.consume(completed)
+            if (config != null) return config
+        }
+        return null
     }
 
     private fun scanFixedHeader(byte: Int): ByteArray? {
@@ -98,36 +114,50 @@ internal class CodecHeaderProbe(
             return null
         }
         if (byte == 1 && zeroRun >= 2) {
+            if (kind == Kind.HEVC) require(!nextNalHeader) { "HEVC NAL headerが空です" }
             val completed = completeNal()
             zeroRun = 0
             nextNalHeader = true
             return completed
         }
-        repeat(zeroRun) { appendNal(0) }
+        var completed: ByteArray? = null
+        repeat(zeroRun) { completed = appendNal(0) ?: completed }
         zeroRun = 0
-        if (nextNalHeader) {
-            nextNalHeader = false
-            val type = if (kind == Kind.AVC) byte and 0x1f else (byte ushr 1) and 0x3f
-            val required = if (kind == Kind.AVC) type == 7 || type == 8 else type in 32..34
-            nal =
-                if (required) {
-                    ByteArrayOutputStream().apply {
-                        write(byteArrayOf(0, 0, 0, 1))
-                        write(byte)
-                    }
-                } else {
-                    null
-                }
-        } else {
-            appendNal(byte)
-        }
-        return null
+        return appendNal(byte) ?: completed
     }
 
-    private fun appendNal(byte: Int) {
-        val active = nal ?: return
+    private fun beginNal(byte: Int) {
+        nextNalHeader = false
+        val type = if (kind == Kind.AVC) byte and 0x1f else (byte ushr 1) and 0x3f
+        hevcSlice = kind == Kind.HEVC && type <= 31
+        hevcLayerIdHigh = byte and 1 != 0
+        val required = if (kind == Kind.AVC) type == 7 || type == 8 else type in 32..34 || hevcSlice
+        nal = if (required) ByteArrayOutputStream() else null
+        if (kind == Kind.AVC) nal?.write(byteArrayOf(0, 0, 0, 1))
+    }
+
+    private fun appendNal(byte: Int): ByteArray? {
+        if (nextNalHeader) beginNal(byte)
+        val active = nal ?: return null
         require(active.size() < MAX_CONFIGURATION_NAL_BYTES) { "codec構成NALが上限を超えました" }
         active.write(byte)
+        val enhancementLayer = hevcLayerIdHigh || byte and 0xf8 != 0
+        return when {
+            kind == Kind.HEVC && active.size() == 2 && enhancementLayer -> {
+                // 基本層の構成に使わない拡張層は、構成NALの保存予算も消費しない。
+                nal = null
+                null
+            }
+
+            hevcSlice && active.size() == HEVC_SLICE_PREFIX_BYTES -> {
+                nal = null
+                active.toByteArray()
+            }
+
+            else -> {
+                null
+            }
+        }
     }
 
     // 不完全ヘッダの各境界から、その場で未取得を返す。
@@ -135,20 +165,16 @@ internal class CodecHeaderProbe(
     private fun completeNal(): ByteArray? {
         val completed = nal?.toByteArray()
         nal = null
+        if (kind == Kind.HEVC) return completed
         if (completed == null || completed.size < 5) return null
-        val type = if (kind == Kind.AVC) completed[4].toInt() and 0x1f else (completed[4].toInt() ushr 1) and 0x3f
+        val type = completed[4].toInt() and 0x1f
         when (type) {
-            7 -> if (kind == Kind.AVC) sps = completed
-            8 -> if (kind == Kind.AVC) pps = completed
-            32 -> if (kind == Kind.HEVC) vps = completed
-            33 -> if (kind == Kind.HEVC) sps = completed
-            34 -> if (kind == Kind.HEVC) pps = completed
+            7 -> sps = completed
+            8 -> pps = completed
         }
         val spsBytes = sps ?: return null
         val ppsBytes = pps ?: return null
-        val vpsBytes = if (kind == Kind.HEVC) vps ?: return null else byteArrayOf()
-        // HEVC既存parserは末尾NALの終端start codeを要求する。
-        return vpsBytes + spsBytes + ppsBytes + byteArrayOf(0, 0, 0, 1)
+        return spsBytes + ppsBytes + byteArrayOf(0, 0, 0, 1)
     }
 
     // 不完全ヘッダの各境界から、その場で未取得を返す。
@@ -189,6 +215,9 @@ internal class CodecHeaderProbe(
     private companion object {
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
         const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
+
+        // NAL header 2byte + first_slice/IRAP flagとPPS ID（最大15bit）。AUは保存しない。
+        const val HEVC_SLICE_PREFIX_BYTES = 4
 
         // ADTSフレーム長は13bit。
         const val MAX_ADTS_FRAME_BYTES = (1 shl 13) - 1

@@ -2160,6 +2160,7 @@ class PlaybackPipeline(
                 // 過去のHAL固定event枠を代替する3件制限は設けない。
                 val format = probeHeader(sample) ?: return
                 codec = createBlockModelDecoder(format)
+                configurationProbe.reset()
             }
             drainPendingInput()
         }
@@ -2178,13 +2179,28 @@ class PlaybackPipeline(
             return heldBytes + sample.size <= queueBudget.maxBytes
         }
 
-        // MPEG-2は8byte、AVC/HEVCはconfig NAL、音声は構成headerだけを保持する。
+        // HEVCのsliceは参照IDを含む先頭だけを読み、元のsampleは変更せずqueueする。
+        // 型付き構成の完了・未到着は同じ分岐で直ちに返す。
+        @Suppress("ReturnCount")
         private fun probeHeader(sample: MediaSample): MediaFormat? {
             val mapped = sample.block.map().duplicate()
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
             var format: MediaFormat? = null
             val input = mapped.slice()
+            if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                val config = configurationProbe.findHevc(input) ?: return null
+                onVideoFormatDiscovered(
+                    generation,
+                    VideoFormatInfo(
+                        VideoCodecKind.HEVC.streamType,
+                        VideoCodecKind.HEVC.mime,
+                        config.width,
+                        config.height,
+                    ),
+                )
+                return EsHeaderParser.hevcVideoFormat(config)
+            }
             val original = if (discardsUndeterminedAacAtStartup()) input.asReadOnlyBuffer() else null
             var reject = false
             configurationProbe.find(input) { candidate ->
@@ -2703,8 +2719,11 @@ class PlaybackPipeline(
         override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
             when (kind) {
                 VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
+
                 VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(bytes, codecFacts)
-                VideoCodecKind.HEVC -> EsHeaderParser.hevcVideoFormat(bytes)
+
+                // probeHeaderのHEVC分岐は型付き構成を直接投影するため、この入口を通らない。
+                VideoCodecKind.HEVC -> error("HEVC構成をbyte列として再解析することはできません")
             }?.also { format ->
                 onVideoFormatDiscovered(
                     generation,
@@ -3401,12 +3420,10 @@ class PlaybackPipeline(
             }
         }
 
-        fun hevcVideoFormat(bytes: ByteArray): MediaFormat? {
-            val config = HevcConfigParser.parse(bytes) ?: return null
-            return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, config.width, config.height).apply {
+        fun hevcVideoFormat(config: HevcConfigParser.Config): MediaFormat =
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, config.width, config.height).apply {
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.csd))
             }
-        }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。

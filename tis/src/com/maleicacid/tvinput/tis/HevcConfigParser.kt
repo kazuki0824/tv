@@ -1,7 +1,7 @@
 package com.maleicacid.tvinput.tis
 
 /** 起動時の寸法とCSDだけを抽出する。画像の復号・全構文の適合判定は行わない。 */
-internal object HevcConfigParser {
+internal class HevcConfigParser {
     data class Config(
         val width: Int,
         val height: Int,
@@ -20,135 +20,134 @@ internal object HevcConfigParser {
     }
 
     private class Sps(
+        val id: Int,
+        val vpsId: Int,
         val nal: ByteArray,
         val width: Int,
         val height: Int,
     )
 
-    private const val VPS = 32
-    private const val SPS = 33
-    private const val PPS = 34
-    private const val NAL_HEADER_BYTES = 2
-    private const val NAL_TYPE_MASK = 0x3f
-    private const val FORBIDDEN_BIT = 0x80
-    private const val TEMPORAL_ID_MASK = 0x07
-    private const val ESCAPE_BYTE = 3
-    private const val BYTE_MASK = 0xff
-    private const val VPS_ID_BITS = 4
-    private const val SUB_LAYER_COUNT_BITS = 3
-    private const val MAX_SUB_LAYERS_MINUS_ONE = 6
-    private const val MAX_SPS_ID = 15
-    private const val CHROMA_444 = 3
-    private const val GENERAL_PROFILE_TIER_LEVEL_BITS = 96
-    private const val SUB_LAYER_FLAG_SLOTS = 8
-    private const val SUB_LAYER_PROFILE_BITS = 88
-    private const val LEVEL_BITS = 8
-    private val startCode = byteArrayOf(0, 0, 0, 1)
+    private class Pps(
+        val spsId: Int,
+        val temporalIdPlus1: Int,
+        val nal: ByteArray,
+    )
 
-    /** 不足時はnull、区切りまで受信した構成の不正はIllegalArgumentExceptionで返す。 */
-    fun parse(bytes: ByteArray): Config? {
-        var vps: ByteArray? = null
-        var sps: Sps? = null
-        var pps: ByteArray? = null
-        var start = findStartCode(bytes, 0)
-        while (start >= 0) {
-            val payload = start + prefixLength(bytes, start)
-            val end = findStartCode(bytes, payload)
-            if (end < 0) break
-            require(end - payload >= NAL_HEADER_BYTES) { "HEVC NAL headerが切断されています" }
-            val type = (bytes[payload].toInt() ushr 1) and NAL_TYPE_MASK
-            if (type in VPS..PPS) {
-                val nal = parameterSet(bytes, payload, end)
+    private val videoParameterSets = arrayOfNulls<ByteArray>(MAX_PARAMETER_SET_ID + 1)
+    private val sequenceParameterSets = arrayOfNulls<Sps>(MAX_PARAMETER_SET_ID + 1)
+    private val pictureParameterSets = arrayOfNulls<Pps>(MAX_PPS_ID + 1)
+
+    fun reset() {
+        videoParameterSets.fill(null)
+        sequenceParameterSets.fill(null)
+        pictureParameterSets.fill(null)
+    }
+
+    /** 終端済み構成NAL、または有限slice先頭を受け取る。Annex-Bの境界はprobeだけが扱う。 */
+    fun consume(nal: ByteArray): Config? {
+        require(nal.size >= NAL_HEADER_BYTES) { "HEVC NAL headerが切断されています" }
+        val first = nal[0].toInt() and BYTE_MASK
+        val second = nal[1].toInt() and BYTE_MASK
+        val layerId = ((first and 1) shl LAYER_ID_LOW_BITS) or (second ushr TEMPORAL_ID_BITS)
+        // Annex Aの基本層の構成を抽出する。拡張層の同一IDで上書きしない。
+        if (layerId != 0) return null
+        require(first and FORBIDDEN_BIT == 0) { "HEVC forbidden_zero_bitが不正です" }
+        val temporalIdPlus1 = second and TEMPORAL_ID_MASK
+        require(temporalIdPlus1 != 0) { "HEVC temporal_id_plus1が0です" }
+        val type = (first ushr 1) and NAL_TYPE_MASK
+        return when (type) {
+            VPS, SPS, PPS -> {
+                if (type != PPS) require(temporalIdPlus1 == 1) { "HEVC VPS/SPSのTemporalIdが0ではありません" }
+                val bits = CodecBitReader(rbsp(nal))
                 when (type) {
                     VPS -> {
-                        vps = nal
+                        videoParameterSets[bits.readBits(VPS_ID_BITS)] = nal
                     }
 
                     SPS -> {
-                        sps = parseSps(nal)
+                        val sps = parseSps(nal, bits)
+                        sequenceParameterSets[sps.id] = sps
                     }
 
                     PPS -> {
-                        pps = nal
+                        val id = bits.readUE()
+                        val spsId = bits.readUE()
+                        require(id <= MAX_PPS_ID && spsId <= MAX_PARAMETER_SET_ID) { "HEVC PPSの参照IDが範囲外です" }
+                        pictureParameterSets[id] = Pps(spsId, temporalIdPlus1, nal)
                     }
                 }
+                null
             }
-            start = end
-            if (vps != null && sps != null && pps != null) {
-                return Config(sps.width, sps.height, vps + sps.nal + pps)
+
+            in 0..LAST_NON_IRAP_SLICE, in FIRST_IRAP_SLICE..LAST_IRAP_SLICE -> {
+                configForSlice(nal, type, temporalIdPlus1)
+            }
+
+            else -> {
+                null
             }
         }
-        return null
     }
 
-    private fun parameterSet(
-        bytes: ByteArray,
-        start: Int,
-        end: Int,
-    ): ByteArray {
-        require(bytes[start].toInt() and FORBIDDEN_BIT == 0) { "HEVC forbidden_zero_bitが不正です" }
-        require(bytes[start + 1].toInt() and TEMPORAL_ID_MASK != 0) { "HEVC temporal_id_plus1が0です" }
-        var payloadEnd = end
-        while (payloadEnd > start + NAL_HEADER_BYTES && bytes[payloadEnd - 1] == 0.toByte()) payloadEnd--
-        require(payloadEnd > start + NAL_HEADER_BYTES) { "HEVC parameter setが空です" }
-        return startCode + bytes.copyOfRange(start, payloadEnd)
-    }
-
-    private fun findStartCode(
-        bytes: ByteArray,
-        from: Int,
-    ): Int {
-        var index = from
-        while (index < bytes.size - 2) {
-            if (prefixLength(bytes, index) != 0) return index
-            index++
+    // 未到着の参照を別IDのparameter setで補わない。
+    @Suppress("ReturnCount")
+    private fun configForSlice(
+        nal: ByteArray,
+        type: Int,
+        temporalIdPlus1: Int,
+    ): Config? {
+        val bits = CodecBitReader(nal.copyOfRange(NAL_HEADER_BYTES, nal.size))
+        bits.readBit() // first_slice_segment_in_pic_flag
+        if (type in FIRST_IRAP_SLICE..LAST_IRAP_SLICE) bits.readBit() // no_output_of_prior_pics_flag
+        val ppsId = bits.readUE()
+        require(ppsId <= MAX_PPS_ID) { "HEVC sliceのPPS IDが範囲外です" }
+        val pps = pictureParameterSets[ppsId] ?: return null
+        require(pps.temporalIdPlus1 <= temporalIdPlus1) { "HEVC PPSのTemporalIdがsliceより大きいです" }
+        val sps = sequenceParameterSets[pps.spsId] ?: return null
+        val vps = videoParameterSets[sps.vpsId] ?: return null
+        val csd = ByteArray(vps.size + sps.nal.size + pps.nal.size + PARAMETER_SET_TYPE_COUNT * startCode.size)
+        var offset = 0
+        for (parameterSet in arrayOf(vps, sps.nal, pps.nal)) {
+            startCode.copyInto(csd, offset)
+            offset += startCode.size
+            parameterSet.copyInto(csd, offset)
+            offset += parameterSet.size
         }
-        return -1
+        return Config(sps.width, sps.height, csd)
     }
-
-    private fun prefixLength(
-        bytes: ByteArray,
-        offset: Int,
-    ): Int =
-        when {
-            offset + 2 >= bytes.size || bytes[offset] != 0.toByte() || bytes[offset + 1] != 0.toByte() -> 0
-
-            bytes[offset + 2] == 1.toByte() -> startCode.size - 1
-
-            offset + startCode.size <= bytes.size && bytes[offset + 2] == 0.toByte() &&
-                bytes[offset + startCode.size - 1] == 1.toByte() -> startCode.size
-
-            else -> 0
-        }
 
     private fun rbsp(nal: ByteArray): ByteArray {
-        val payload = startCode.size + NAL_HEADER_BYTES
-        val out = ByteArray(nal.size - payload)
+        require(nal.size > NAL_HEADER_BYTES) { "HEVC parameter setが空です" }
+        val out = ByteArray(nal.size - NAL_HEADER_BYTES)
         var length = 0
         var zeros = 0
-        for (index in payload until nal.size) {
-            val byte = nal[index]
-            if (zeros >= 2 && byte == ESCAPE_BYTE.toByte()) {
+        for (index in NAL_HEADER_BYTES until nal.size) {
+            val byte = nal[index].toInt() and BYTE_MASK
+            if (zeros >= 2 && byte == ESCAPE_BYTE) {
                 require(index + 1 < nal.size && (nal[index + 1].toInt() and BYTE_MASK) <= ESCAPE_BYTE) {
                     "HEVC emulation_prevention_three_byteが不正です"
                 }
                 zeros = 0
             } else {
-                out[length++] = byte
-                zeros = if (byte == 0.toByte()) zeros + 1 else 0
+                require(zeros < 2 || byte > ESCAPE_BYTE) { "HEVC parameter setのemulation preventionが欠落しています" }
+                out[length++] = byte.toByte()
+                zeros = if (byte == 0) zeros + 1 else 0
             }
         }
-        return out.copyOf(length)
+        return if (length == out.size) out else out.copyOf(length)
     }
 
-    private fun parseSps(nal: ByteArray): Sps {
-        val bits = CodecBitReader(rbsp(nal))
-        bits.readBits(VPS_ID_BITS)
+    private fun parseSps(
+        nal: ByteArray,
+        bits: CodecBitReader,
+    ): Sps {
+        val vpsId = bits.readBits(VPS_ID_BITS)
         val maxSubLayersMinus1 = bits.readBits(SUB_LAYER_COUNT_BITS)
         require(maxSubLayersMinus1 <= MAX_SUB_LAYERS_MINUS_ONE) { "HEVC sub-layer数が予約値です" }
         bits.readBit()
         skipHevcProfileTierLevel(bits, maxSubLayersMinus1)
-        require(bits.readUE() <= MAX_SPS_ID) { "HEVC SPS IDが範囲外です" }
+        val id = bits.readUE()
+        require(id <= MAX_PARAMETER_SET_ID) { "HEVC SPS IDが範囲外です" }
         val chromaFormatIdc = bits.readUE()
         require(chromaFormatIdc in 0..CHROMA_444) { "HEVC chroma_format_idcが予約値です" }
         val separateColourPlaneFlag = if (chromaFormatIdc == CHROMA_444) bits.readBit() else 0
@@ -185,7 +184,7 @@ internal object HevcConfigParser {
         require(croppedWidth in 1..Int.MAX_VALUE.toLong() && croppedHeight in 1..Int.MAX_VALUE.toLong()) {
             "HEVC寸法またはconformance windowが不正です"
         }
-        return Sps(nal, croppedWidth.toInt(), croppedHeight.toInt())
+        return Sps(id, vpsId, nal, croppedWidth.toInt(), croppedHeight.toInt())
     }
 
     private fun skipHevcProfileTierLevel(
@@ -204,5 +203,34 @@ internal object HevcConfigParser {
             if (profilePresent[index]) bits.skipBits(SUB_LAYER_PROFILE_BITS)
             if (levelPresent[index]) bits.skipBits(LEVEL_BITS)
         }
+    }
+
+    private companion object {
+        const val VPS = 32
+        const val SPS = 33
+        const val PPS = 34
+        const val NAL_HEADER_BYTES = 2
+        const val NAL_TYPE_MASK = 0x3f
+        const val FORBIDDEN_BIT = 0x80
+        const val TEMPORAL_ID_MASK = 0x07
+        const val TEMPORAL_ID_BITS = 3
+        const val LAYER_ID_LOW_BITS = 5
+        const val PARAMETER_SET_TYPE_COUNT = 3
+        const val ESCAPE_BYTE = 3
+        const val BYTE_MASK = 0xff
+        const val VPS_ID_BITS = 4
+        const val SUB_LAYER_COUNT_BITS = 3
+        const val MAX_SUB_LAYERS_MINUS_ONE = 6
+        const val MAX_PARAMETER_SET_ID = 15
+        const val MAX_PPS_ID = 63
+        const val LAST_NON_IRAP_SLICE = 9
+        const val FIRST_IRAP_SLICE = 16
+        const val LAST_IRAP_SLICE = 21
+        const val CHROMA_444 = 3
+        const val GENERAL_PROFILE_TIER_LEVEL_BITS = 96
+        const val SUB_LAYER_FLAG_SLOTS = 8
+        const val SUB_LAYER_PROFILE_BITS = 88
+        const val LEVEL_BITS = 8
+        val startCode = byteArrayOf(0, 0, 0, 1)
     }
 }

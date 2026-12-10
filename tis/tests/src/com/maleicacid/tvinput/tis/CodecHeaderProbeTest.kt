@@ -50,17 +50,13 @@ class CodecHeaderProbeTest {
     @Test
     fun hevcParameterSetsUseCanonicalDelimitersAcrossEvents() {
         val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.HEVC)
-        val vps = byteArrayOf(0, 0, 0, 1, 0x40, 1, 0x11)
-        val sps = byteArrayOf(0, 0, 1, 0x42, 1, 0x22)
-        val pps = byteArrayOf(0, 0, 0, 1, 0x44, 1, 0x33)
-        val trailer = byteArrayOf(0, 0, 1, 0x26)
-        val found = capture(probe, vps, sps + byteArrayOf(0), byteArrayOf(0, 1) + pps, trailer)
-        check(found.size == 1)
-        val expected =
-            byteArrayOf(0, 0, 0, 1, 0x40, 1, 0x11) +
-                byteArrayOf(0, 0, 0, 1, 0x42, 1, 0x22) +
-                pps + byteArrayOf(0, 0, 0, 1)
-        check(found.single().contentEquals(expected))
+        val parts = hevcHeaders()
+        for (part in parts) check(probe.findHevc(ByteBuffer.wrap(part)) == null)
+        check(probe.findHevc(ByteBuffer.wrap(byteArrayOf(0, 0))) == null)
+        check(probe.findHevc(ByteBuffer.wrap(byteArrayOf(1, 0x26, 1))) == null)
+        val found = requireNotNull(probe.findHevc(ByteBuffer.wrap(byteArrayOf(0xbf.toByte(), 0xff.toByte()))))
+        check(found.width == 1920 && found.height == 1080)
+        check(found.csd.contentEquals(parts.reduce { left, right -> left + right }))
     }
 
     @Test

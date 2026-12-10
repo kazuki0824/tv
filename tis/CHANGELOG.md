@@ -1,3 +1,14 @@
+# 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）
+
+- main由来のHEVC実装について、Annex-Bの境界走査を`CodecHeaderProbe`へ集約した。完成NALを`HevcConfigParser.consume()`へ渡し、HEVCでのparameter set再連結・架空の終端付加・開始コード再走査を削除した。`findHevc()`は型付き構成を返し、`PlaybackPipeline`はそれをMediaFormatと映像形式通知へ接続する。
+- 完成したVPS/SPS/PPSを個別に検証し、PPS未到着でも不正SPSや不正escapeを待機へ変換しない。空NAL、不完全header、参照ID範囲、VPS/SPSのTemporalId、PPSとsliceのTemporalId関係を検査する。AVC・音声の既存構成経路は維持する。
+- VPS/SPSは各16件、PPSは64件のID索引に保存し、sliceのPPS参照からSPSとVPSを選択する。参照先欠落は別IDで補わず待機する。同一IDは検証済みNALでだけ置き換え、decoder構成成功時とreset時にprobeの保存を破棄する。
+- slice保存をNAL header 2byteとpayload先頭2byteに制限した。type 0のゼロを含むheaderとイベント跨ぎを扱い、非ゼロlayerはheader時点で除外する。選択した3件だけで4byte開始コード付きCSDを一度生成し、元のMediaEvent/LinearBlockのrangeを維持する。
+- HEVC回帰試験を本番probe経由へ接続し、複数ID、到着順6通り、参照欠落、layer衝突、全入力境界、最大PPS ID、slice切断、全parameter setのescape、TemporalId、reset、同一ID更新、映像本体の非保持と構成上限を追加した。共有の実x265ヘッダー素材を使用し、ホストCIの期待値を373件から385件へ更新した。
+- `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、Main10/HDR、実復号の適合確認へ範囲を広げない。
+- 検証: Kotlin 1.9.22 / Android 15で本番・全試験とJava失敗注入stubをコンパイルした。同一checkoutからビルドしたSI JNIでホストJUnit 43クラス検出・40クラス実行・385件が成功し、その中のHEVC/probe/割当量33件も個別に成功した。全追跡Kotlinのktlint 1.8.0とdetekt 1.23.8に指摘なし。
+- Android/Soong、device atest・CTS・VTS、実MediaCodecのHEVC出力・実機・実波は、対象LineageOSツリーと接続端末がないため未実施。ホスト検証を製品リリース全体の完了とは扱わない。
+
 # 2026-12-09 管理期限後の字幕言語選択の保持（#236）
 
 - 複数の通常字幕入力が宣言されている場合、選択中の入力の管理情報が一時失効しても、利用者の選択意図と再取得する入力を保持する。再取得・明示OFF・PMTからの入力消失をSDK 35で検証する。
