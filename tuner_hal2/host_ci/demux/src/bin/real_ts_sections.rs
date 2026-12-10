@@ -126,18 +126,24 @@ impl Capture {
                 ))
                 .1,
         )?;
-        checked(self.runtime.configure_filter_av_stream_type_from_typed_request(
-            FilterAvStreamTypeRuntimeRequest::new(
-                id,
-                AvStreamTypeConfig {
-                    kind: AvStreamKind::Video,
-                    stream_type: 6,
-                },
-            ),
-        ))?;
-        let handle = checked(self.runtime.export_filter_av_shared_handle_from_typed_request(
-            FilterRuntimeOperationRequest::new(id),
-        ))?;
+        checked(
+            self.runtime
+                .configure_filter_av_stream_type_from_typed_request(
+                    FilterAvStreamTypeRuntimeRequest::new(
+                        id,
+                        AvStreamTypeConfig {
+                            kind: AvStreamKind::Video,
+                            stream_type: 6,
+                        },
+                    ),
+                ),
+        )?;
+        let handle = checked(
+            self.runtime
+                .export_filter_av_shared_handle_from_typed_request(
+                    FilterRuntimeOperationRequest::new(id),
+                ),
+        )?;
         if handle.file.is_some() || handle.size_bytes != 0 {
             return Err("unexpected shared AV backing".into());
         }
@@ -156,7 +162,10 @@ impl Capture {
             return Err("unexpected video event".into());
         }
         let pts = descriptor.metadata.pts_90khz.ok_or("missing PTS")?;
-        let file = descriptor.event_local_file.as_ref().ok_or("missing AV backing")?;
+        let file = descriptor
+            .event_local_file
+            .as_ref()
+            .ok_or("missing AV backing")?;
         let metadata = checked(file.metadata())?;
         let offset = checked(u32::try_from(descriptor.offset))?;
         let length = checked(u32::try_from(descriptor.data_length))?;
@@ -175,15 +184,21 @@ impl Capture {
             ),
         ))?;
         let data_result = checked(self.runtime.release_filter_av_handle_from_typed_request(
-            FilterAvHandleReleaseRequest::new(filter_id, AvHandleReleaseDescriptor::Empty, data_id.0),
+            FilterAvHandleReleaseRequest::new(
+                filter_id,
+                AvHandleReleaseDescriptor::Empty,
+                data_id.0,
+            ),
         ))?;
         if handle_result != (AvHandleReleaseOutcome::EventLocalHandleReleased { data_id })
             || data_result != (AvHandleReleaseOutcome::AllocationReleased { data_id })
         {
             return Err("video release failed".into());
         }
-        self.video_output.extend_from_slice(&self.video_frames.to_be_bytes());
-        self.video_output.extend_from_slice(&data_id.0.to_be_bytes());
+        self.video_output
+            .extend_from_slice(&self.video_frames.to_be_bytes());
+        self.video_output
+            .extend_from_slice(&data_id.0.to_be_bytes());
         self.video_output.extend_from_slice(&pts.to_be_bytes());
         self.video_output.extend_from_slice(&offset.to_be_bytes());
         self.video_output.extend_from_slice(&length.to_be_bytes());
@@ -365,8 +380,12 @@ fn run() -> Result<(), String> {
     checked(writer.write_all(&capture.output))?;
     checked(writer.flush())?;
     if let Some(path) = video_path {
-        capture.video_output.extend_from_slice(&u32::MAX.to_be_bytes());
-        capture.video_output.extend_from_slice(&capture.video_frames.to_be_bytes());
+        capture
+            .video_output
+            .extend_from_slice(&u32::MAX.to_be_bytes());
+        capture
+            .video_output
+            .extend_from_slice(&capture.video_frames.to_be_bytes());
         checked(std::fs::write(path, &capture.video_output))?;
     }
     eprintln!(
