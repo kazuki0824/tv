@@ -14,7 +14,7 @@ class CodecHeaderProbeTest {
         val found = mutableListOf<ByteArray>()
         for (chunk in chunks) {
             probe.find(ByteBuffer.wrap(chunk)) {
-                found += it
+                found += (it as CodecHeaderProbe.Candidate.Header).bytes
                 false
             }
         }
@@ -98,4 +98,14 @@ class CodecHeaderProbeTest {
         val onlyPps = byteArrayOf(0, 0, 1, 0x68, 0x55) + byteArrayOf(0, 0, 1, 0x09)
         check(capture(probe, onlyPps).isEmpty())
     }
+}
+
+// HEVCの構成候補だけを試験で取得する。本番と同じ型付き探索入口を通す。
+internal fun CodecHeaderProbe.findHevc(input: ByteBuffer): HevcConfigParser.Config? {
+    var config: HevcConfigParser.Config? = null
+    find(input) { candidate ->
+        config = (candidate as? CodecHeaderProbe.Candidate.Hevc)?.config
+        config != null
+    }
+    return config
 }

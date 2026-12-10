@@ -2190,35 +2190,19 @@ class PlaybackPipeline(
             return heldBytes + sample.size <= queueBudget.maxBytes
         }
 
-        // HEVCのsliceは参照IDを含む先頭だけを読み、元のsampleは変更せずqueueする。
-        // 型付き構成の完了・未到着は同じ分岐で直ちに返す。
-        @Suppress("ReturnCount")
         private fun probeHeader(sample: MediaSample): MediaFormat? {
             val mapped = sample.block.map().duplicate()
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
             var format: MediaFormat? = null
             val input = mapped.slice()
-            if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                val config = configurationProbe.findHevc(input) ?: return null
-                onVideoFormatDiscovered(
-                    generation,
-                    VideoFormatInfo(
-                        VideoCodecKind.HEVC.streamType,
-                        VideoCodecKind.HEVC.mime,
-                        config.width,
-                        config.height,
-                    ),
-                )
-                return EsHeaderParser.hevcVideoFormat(config)
-            }
             val original = if (discardsUndeterminedAacAtStartup()) input.asReadOnlyBuffer() else null
             var reject = false
             configurationProbe.find(input) { candidate ->
                 format = formatFromBufferedHeader(candidate)
                 reject =
-                    format == null && original != null &&
-                    !input.hasRemaining() && original == ByteBuffer.wrap(candidate)
+                    format == null && original != null && candidate is CodecHeaderProbe.Candidate.Header &&
+                    !input.hasRemaining() && original == ByteBuffer.wrap(candidate.bytes)
                 format != null
             }
             if (reject) {
@@ -2482,7 +2466,7 @@ class PlaybackPipeline(
 
         protected open fun discardsUndeterminedAacAtStartup(): Boolean = false
 
-        protected abstract fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat?
+        protected abstract fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat?
 
         protected abstract fun decoderOutputSurface(): Surface?
 
@@ -2735,26 +2719,33 @@ class PlaybackPipeline(
             )
         }
 
-        override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
-            when (kind) {
-                VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
-
-                VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(bytes, codecFacts)
-
-                // probeHeaderのHEVC分岐は型付き構成を直接投影するため、この入口を通らない。
-                VideoCodecKind.HEVC -> error("HEVC構成をbyte列として再解析することはできません")
-            }?.also { format ->
-                onVideoFormatDiscovered(
-                    generation,
-                    VideoFormatInfo(
-                        kind.streamType,
-                        kind.mime,
-                        getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
-                        getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
-                        EsHeaderParser.displayAspectRatio(kind, bytes),
-                    ),
-                )
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
+            val format =
+                when (candidate) {
+                    is CodecHeaderProbe.Candidate.Hevc -> EsHeaderParser.hevcVideoFormat(candidate.config)
+                    is CodecHeaderProbe.Candidate.Header -> {
+                        when (kind) {
+                            VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(candidate.bytes)
+                            VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(candidate.bytes, codecFacts)
+                            VideoCodecKind.HEVC -> null
+                        }
+                    }
+                } ?: return null
+            val aspect = (candidate as? CodecHeaderProbe.Candidate.Header)?.let {
+                EsHeaderParser.displayAspectRatio(kind, it.bytes)
             }
+            onVideoFormatDiscovered(
+                generation,
+                VideoFormatInfo(
+                    kind.streamType,
+                    kind.mime,
+                    getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
+                    getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
+                    aspect,
+                ),
+            )
+            return format
+        }
 
         override fun onOutputFormatChanged(format: MediaFormat) {
             decodedVideoFormatInfo(kind, format)?.let { onVideoFormatDiscovered(generation, it) }
@@ -2906,11 +2897,13 @@ class PlaybackPipeline(
         override fun discardsUndeterminedAacAtStartup(): Boolean =
             kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
-        override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
-            when (kind) {
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
+            val bytes = (candidate as? CodecHeaderProbe.Candidate.Header)?.bytes ?: return null
+            return when (kind) {
                 AudioCodecKind.AAC_ADTS -> CodecFormatPolicy.adtsAudioFormat(bytes, stream.codecFacts, stream.codec)
                 AudioCodecKind.MPEG1, AudioCodecKind.MPEG2 -> EsHeaderParser.mpegAudioFormat(bytes)
             }
+        }
 
         override fun onDecoderConfigured(format: MediaFormat) {
             outputSampleRate = getIntegerOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, DEFAULT_AUDIO_SAMPLE_RATE)

@@ -14,6 +14,12 @@ internal class CodecHeaderProbe(
 ) {
     enum class Kind { MPEG2_VIDEO, AVC, HEVC, AAC_ADTS, MPEG_AUDIO }
 
+    sealed interface Candidate {
+        class Header(val bytes: ByteArray) : Candidate
+
+        class Hevc(val config: HevcConfigParser.Config) : Candidate
+    }
+
     private val recent = ByteArray(if (kind == Kind.MPEG2_VIDEO) 8 else 4)
     private var recentCount = 0
     private var zeroRun = 0
@@ -44,31 +50,20 @@ internal class CodecHeaderProbe(
     /** acceptがtrueを返した時点で探索を終了する。入力本体のコピーは行わない。 */
     fun find(
         input: ByteBuffer,
-        accept: (ByteArray) -> Boolean,
+        accept: (Candidate) -> Boolean,
     ): Boolean {
         while (input.hasRemaining()) {
             val byte = input.get().toInt() and 0xff
             val candidate =
                 when (kind) {
-                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)
-                    Kind.AVC -> scanNal(byte)
-                    Kind.HEVC -> error("HEVC構成はfindHevcで取得します")
-                    Kind.AAC_ADTS -> scanAdts(byte)
+                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)?.let { Candidate.Header(it) }
+                    Kind.AVC -> scanNal(byte)?.let { Candidate.Header(it) }
+                    Kind.HEVC -> scanNal(byte)?.let { hevc?.consume(it) }?.let { Candidate.Hevc(it) }
+                    Kind.AAC_ADTS -> scanAdts(byte)?.let { Candidate.Header(it) }
                 }
             if (candidate != null && accept(candidate)) return true
         }
         return false
-    }
-
-    /** sliceの参照先が揃った時だけ構成を返す。必要な先頭以外の映像payloadは保存しない。 */
-    fun findHevc(input: ByteBuffer): HevcConfigParser.Config? {
-        val parser = checkNotNull(hevc) { "HEVC以外のprobeでは使用できません" }
-        while (input.hasRemaining()) {
-            val completed = scanNal(input.get().toInt() and 0xff) ?: continue
-            val config = parser.consume(completed)
-            if (config != null) return config
-        }
-        return null
     }
 
     private fun scanFixedHeader(byte: Int): ByteArray? {
