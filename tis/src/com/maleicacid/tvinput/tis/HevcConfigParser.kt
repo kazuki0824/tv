@@ -54,7 +54,9 @@ internal class HevcConfigParser {
         require(first and FORBIDDEN_BIT == 0) { "HEVC forbidden_zero_bitが不正です" }
         val temporalIdPlus1 = second and TEMPORAL_ID_MASK
         require(temporalIdPlus1 != 0) { "HEVC temporal_id_plus1が0です" }
-        return when (val type = (first ushr 1) and NAL_TYPE_MASK) {
+        val type = (first ushr 1) and NAL_TYPE_MASK
+        validateVclTemporalId(type, temporalIdPlus1)
+        return when (type) {
             VPS, SPS, PPS -> {
                 if (type != PPS) require(temporalIdPlus1 == 1) { "HEVC VPS/SPSのTemporalIdが0ではありません" }
                 val bits = CodecBitReader(rbsp(nal))
@@ -85,6 +87,19 @@ internal class HevcConfigParser {
             else -> {
                 null
             }
+        }
+    }
+
+    private fun validateVclTemporalId(
+        type: Int,
+        temporalIdPlus1: Int,
+    ) {
+        // H.265 V11 7.4.2.2。非ゼロlayerは呼出し前に除外済み。
+        if (type in FIRST_IRAP_SLICE..LAST_IRAP_TYPE) {
+            require(temporalIdPlus1 == 1) { "HEVC IRAPのTemporalIdが0ではありません" }
+        }
+        if (type in FIRST_TSA_SLICE..LAST_STSA_SLICE) {
+            require(temporalIdPlus1 > 1) { "HEVC 基本層TSA/STSAのTemporalIdが0です" }
         }
     }
 
@@ -222,9 +237,12 @@ internal class HevcConfigParser {
         const val MAX_SUB_LAYERS_MINUS_ONE = 6
         const val MAX_PARAMETER_SET_ID = 15
         const val MAX_PPS_ID = 63
+        const val FIRST_TSA_SLICE = 2
+        const val LAST_STSA_SLICE = 5
         const val LAST_NON_IRAP_SLICE = 9
         const val FIRST_IRAP_SLICE = 16
         const val LAST_IRAP_SLICE = 21
+        const val LAST_IRAP_TYPE = 23
         const val CHROMA_444 = 3
         const val GENERAL_PROFILE_TIER_LEVEL_BITS = 96
         const val SUB_LAYER_FLAG_SLOTS = 8

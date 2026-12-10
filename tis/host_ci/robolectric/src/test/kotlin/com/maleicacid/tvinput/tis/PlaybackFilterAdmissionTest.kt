@@ -993,6 +993,62 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    fun hevcStartupAdmissionLossStopsAndInvalidatesOldInput() {
+        for (oversized in listOf(false, true)) {
+            Fixture().use { fixture ->
+                val kind = PlaybackPipeline.VideoCodecKind.HEVC
+                fixture.decoder(videoKind = kind)
+                val filter = fixture.avFilter(false, kind)
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                val headers = mappedMediaEvent(hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1))
+                deliver(filter, headers)
+                fixture.drain()
+                assertEquals(listOf(headers), fixture.pendingEvents(false))
+                val rejected = if (oversized) mediaEvent(16L * 1024 * 1024 + 1) else mappedMediaEvent()
+                val late = mappedMediaEvent(byteArrayOf(0x26, 1, 0xbf.toByte(), 0xff.toByte()))
+                fixture.whileOwnerBlocked {
+                    if (!oversized) {
+                        fixture.executor.executeCallback(
+                            isReleased = { false },
+                            onFailure = { throw it },
+                            dataSlots = 16 * 1024,
+                        ) {}
+                    }
+                    deliver(filter, rejected)
+                    deliver(filter, late)
+                }
+                fixture.drain()
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
+                assertTrue(fixture.failures.single().second.contains("HEVC_STARTUP_INPUT_LOSS"))
+                assertEquals(0, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
+                assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
+                fixture.assertStoppedVideo(decoder, filter, listOf(headers, rejected, late))
+                val delegate = ReflectionHelpers.getField<Lazy<CodecHeaderProbe>>(decoder, "configurationProbe\$delegate")
+                assertNull(delegate.value.findHevc(ByteBuffer.wrap(byteArrayOf(0, 0, 1, 0x26, 1, 0xbf.toByte(), 0xff.toByte()))))
+            }
+        }
+    }
+
+    @Test
+    fun hevcStartupQueueLossStopsInsteadOfReusingOldConfiguration() {
+        Fixture().use { fixture ->
+            val kind = PlaybackPipeline.VideoCodecKind.HEVC
+            fixture.decoder(videoKind = kind)
+            val filter = fixture.avFilter(false, kind)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val headers = mappedMediaEvent(hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1, 0x46, 1))
+            val samples = listOf(headers) + List(32) { mappedMediaEvent(byteArrayOf(0x55)) }
+            samples.forEach {
+                deliver(filter, it)
+                fixture.drain()
+            }
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
+            assertTrue(fixture.failures.single().second.contains("PENDING_QUEUE_FULL"))
+            fixture.assertStoppedVideo(decoder, filter, samples)
+        }
+    }
+
+    @Test
     fun hevcSliceConfiguresCodecAndQueuesTheOriginalMediaBlock() {
         val headers = hevcHeaders().reduce(ByteArray::plus)
         // PPS 0を参照するslice先頭だけを用意し、後続payloadの復号成功は主張しない。

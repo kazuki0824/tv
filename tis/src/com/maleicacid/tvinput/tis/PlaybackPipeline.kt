@@ -982,6 +982,7 @@ class PlaybackPipeline(
             val targetAudioDecoder = audioDecoder
             val targetVideoDecoder = videoDecoder
             val pendingCapacityLoss = AtomicLong(-1L)
+            val isHevcVideo = !isAudio && stream.streamType == VideoCodecKind.HEVC.streamType
             // MediaEventは個別に解放できる。flush実行中は閉じ、成功後だけ次の受付へ進む。
             val inputIdentity = AtomicReference(Any())
             // 同じ入力世代で重複するOVERFLOW通知は、次の有効sampleまで一度のflushへ集約する。
@@ -992,8 +993,11 @@ class PlaybackPipeline(
 
             fun reportCapacityLoss(source: Filter) {
                 val rejectedAt = SystemClock.elapsedRealtime()
+                // HEVCの構成収集は連続した入力を前提とする。欠落後のcallbackを旧受付へ入れない。
+                if (isHevcVideo) inputIdentity.set(null)
                 if (!pendingCapacityLoss.compareAndSet(-1L, rejectedAt)) return
                 enqueuePlaybackControl {
+                    if (isHevcVideo) inputIdentity.set(null)
                     val firstRejectedAt = pendingCapacityLoss.getAndSet(-1L)
                     val current =
                         filterGeneration == playbackGeneration && !released.get() &&
@@ -1025,7 +1029,8 @@ class PlaybackPipeline(
                             val acceptedIdentity = inputIdentity.get()
 
                             fun inputIsCurrent(): Boolean =
-                                acceptedIdentity != null && inputIdentity.get() === acceptedIdentity && sourceIsCurrent(filter)
+                                acceptedIdentity != null && inputIdentity.get() === acceptedIdentity && sourceIsCurrent(filter) &&
+                                    (!isHevcVideo || pendingCapacityLoss.get() < 0L)
                             if (!inputIsCurrent()) {
                                 events.filterIsInstance<MediaEvent>().forEach(::releaseMediaEvent)
                                 return
@@ -2058,6 +2063,8 @@ class PlaybackPipeline(
                             generation,
                             "SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}",
                         )
+                    } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS SAMPLE_TOO_LARGE size=${sample.size}"))
                     }
                     return
                 }
@@ -2068,6 +2075,10 @@ class PlaybackPipeline(
                     releaseMediaSample(sample)
                     if (codec != null) {
                         stopAfterCompressedInputLoss(generation, pendingInputDiagnostic(sample, queueBudget))
+                        return
+                    }
+                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS ${pendingInputDiagnostic(sample, queueBudget)}"))
                         return
                     }
                     val nowMs = SystemClock.elapsedRealtime()
@@ -2495,13 +2506,17 @@ class PlaybackPipeline(
             Log.w(LogTags.TIS, "decoder sampleを拒否しました reason=$reason")
         }
 
-        // 構成後の拒否は圧縮参照の欠落として扱う。構成前は既存起動期限で制限する。
+        // 構成後の拒否は圧縮参照の欠落として扱う。構成前HEVCも連続性を失った時点で停止する。
         fun inputAdmissionRejected(rejectedAtMs: Long) {
             if (codec != null) {
                 stopAfterCompressedInputLoss(
                     generation,
                     "CALLBACK_CAPACITY isAudio=${this is AudioDecoderPipeline} rejectedAtMs=$rejectedAtMs",
                 )
+                return
+            }
+            if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs"))
                 return
             }
             val nowMs = SystemClock.elapsedRealtime()
@@ -2536,7 +2551,7 @@ class PlaybackPipeline(
             startupDeadline?.close()
             startupTimeout?.let(mainHandler::removeCallbacks)
             startupTimeout = null
-            clearPending()
+            discardPendingInput()
             availableInputIndexes.clear()
             inboundCodecInputIndexes.clear()
             val decoder = codec

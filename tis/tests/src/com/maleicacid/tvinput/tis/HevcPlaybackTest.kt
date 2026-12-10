@@ -318,6 +318,17 @@ class HevcPlaybackTest {
         val highPps = pps(7, 0, temporalIdPlus1 = 2)
         assertNotNull(probe(parts + highPps + slice(ppsId = 7, type = 1, temporalIdPlus1 = 2)))
         assertThrows(IllegalArgumentException::class.java) { probe(parts + highPps + slice(ppsId = 7)) }
+        for (type in 16..23) {
+            assertThrows(IllegalArgumentException::class.java) {
+                probe(parts + slice(type = type, temporalIdPlus1 = 2))
+            }
+        }
+        for (type in 2..5) {
+            assertThrows(IllegalArgumentException::class.java) { probe(parts + slice(type = type)) }
+            assertNotNull(probe(parts + slice(type = type, temporalIdPlus1 = 2)))
+        }
+        assertNotNull(probe(parts + slice(type = 19)))
+        assertNotNull(probe(parts + slice(type = 21)))
         for (part in hevcHeaders().take(2)) {
             val invalid = part.copyOf().apply { this[5] = 2 }
             assertThrows(IllegalArgumentException::class.java) { probe(invalid + byteArrayOf(0, 0, 1)) }
