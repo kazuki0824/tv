@@ -5,13 +5,14 @@
 - VPS/SPSは各16件、PPSは64件のID索引に保存し、sliceのPPS参照からSPSとVPSを選択する。参照先欠落は別IDで補わず待機する。同一IDは検証済みNALでだけ置き換える。全codec共通でdecoder構成成功時にprobeをresetする。
 - slice保存をNAL header 2byteとpayload先頭2byteに制限した。type 0のゼロを含むheaderとイベント跨ぎを扱い、非ゼロlayerはheader時点で除外する。選択した3件だけで4byte開始コード付きCSDを一度生成し、元のMediaEvent/LinearBlockのrangeを維持する。
 - HEVC回帰試験を本番probe経由へ接続し、複数ID、到着順6通り、参照欠落、layer衝突、全入力境界、最大PPS ID、slice切断、全parameter setのescape、TemporalId、reset、同一ID更新、映像本体の非保持と構成上限を追加した。共有の実x265ヘッダー素材を使用し、ホストCIの期待値を373件から385件へ更新した。
-- `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、Main10/HDR、実復号の適合確認へ範囲を広げない。
+- `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、HDR、実復号の適合を表明しない（Main/Main10の能力照合値は後続のレビュー対応で追加）。
 - HEVC構成前のcallback容量・入力予算超過を既存の停止・解放へ接続し、欠落後の旧受付と構成表の再利用を禁止した。closeの未構成時resetを共通化し、IRAP/TSA/STSAのTemporalId検証をH.265 V11 §7.4.2.2に合わせた。回帰試験を追加した。65f811cのホスト385件は成功。Robolectricの容量拒否試験でdrain用slotまで試験自身が予約して失敗したため、拒否条件を保ったままmarker用slotを残すよう是正した。ktlint・detektの行長/連鎖記法指摘も是正した。
 - profile・初回投入境界変更のktlint/detekt指摘を、候補走査・能力写像・試験の処理境界の整理と整形で是正した。抑止や閾値変更は追加していない。
 - ffmpeg/libx265で合成した5画面のHEVC TSと独立期待値を追加し、既存のHAL実TS実行器のHEVCモードとAndroid境界回帰へ接続した。HALの配送descriptorからrangeとPTSを取得して初回投入・CSD・元LinearBlock・順序を検証する。
 - HEVCの構成収集と初回投入を区別し、IDR/CRAの先頭sliceが元event内の最初のVCLである場合だけ構成・投入する。先行非key eventを解放してCSD選択に必要な有限probeだけを維持し、旧eventをFIFOで投入しない。1080/I非IRAP再捕捉の実decoder適合をr52受入条件として明記した。Android境界の対照試験を更新した。
 - HEVC SPSからprofile/tier/levelを取得し、Main/Main10・Main tierの能力照合値をMediaFormatへ設定する。対象releaseの1080系Main10を開発規則に明記し、写像不能値は既存の未対応診断へ接続した。回帰試験を追加した。
 - 構成探索入口を通常headerとHEVC構成の型付き候補に統一し、映像形式の投影と通知をVideoDecoderPipelineに集約した。
+- Android境界で、別eventで収集したPPS 0を最後に受けたPPS 1で置き換えずにIDRから起動することを確認する回帰へ強化した。合成TSの映像PIDとTIS filterのPIDを揃え、元rangeのoffsetも観測する。HALホスト接続設計を更新し、SPSの能力照合項目をTIS設計に反映した。
 - 設計追補: 全codec共通の起動構成probeの所有者・reset時点と、HEVC parser内部の解析データの寿命を明確化した。Android側の資源寿命は既存DecoderPipelineの契約に従い、製品コード・試験は変更していない。
 - 検証: Kotlin 1.9.22 / Android 15で本番・全試験とJava失敗注入stubをコンパイルした。同一checkoutからビルドしたSI JNIでホストJUnit 43クラス検出・40クラス実行・385件が成功し、その中のHEVC/probe/割当量33件も個別に成功した。全追跡Kotlinのktlint 1.8.0とdetekt 1.23.8に指摘なし。
 - Android境界の回帰として、不正SPSの区切りを別MediaEventで完了させ、PPS未到着のまま`VIDEO_CODEC_ERROR`・Filter停止・保持MediaEvent/LinearBlockの一度だけの解放へ至る試験を追加した。修正前は同試験が失敗することを確認した。

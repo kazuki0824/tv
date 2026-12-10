@@ -1065,7 +1065,7 @@ class PlaybackFilterAdmissionTest {
     fun hevcSliceConfiguresCodecAndQueuesTheOriginalMediaBlock() {
         val headers = hevcHeaders().reduce(ByteArray::plus)
         // PPS 0を参照するslice先頭だけを用意し、後続payloadの復号成功は主張しない。
-        val bytes = headers + byteArrayOf(0, 0, 1, 0x26, 1, 0xa0.toByte(), 1) + ByteArray(64) { 0x55 }
+        val bytes = byteArrayOf(0, 0, 1, 0x26, 1, 0xa0.toByte(), 1) + ByteArray(64) { 0x55 }
         val packet = mappedMediaEvent(bytes)
         val event = Shadow.extract<NativeMediaEvent>(packet)
         val block = Shadow.extract<NativeLinearBlock>(requireNotNull(event.block))
@@ -1130,6 +1130,8 @@ class PlaybackFilterAdmissionTest {
                 mappedMediaEvent(nonKey + keyEvent),
                 mappedMediaEvent(byteArrayOf(0, 0)),
                 mappedMediaEvent(byteArrayOf(1, 0x26, 1, 0xa0.toByte(), 1)),
+                // PPS 1を最後に受け取っても、後続のIDRが参照するPPS 0を置き換えない。
+                mappedMediaEvent(byteArrayOf(0, 0, 1, 0x44, 1, 0x58) + nonKey),
             )
         preceding.forEach {
             deliver(filter, it)
@@ -1204,7 +1206,7 @@ class PlaybackFilterAdmissionTest {
             fixture.codecSurface = surface
             ReflectionHelpers.setField(decoder, "outputSurface", surface)
             registerTestDecoder("maleicacid.test.hevc.real.ts", false, kind)
-            val filter = fixture.avFilter(false, kind)
+            val filter = fixture.avFilter(false, kind, TsPid(0x100))
             fixture.executor.callControl(5_000L) {
                 ReflectionHelpers
                     .getField<PlaybackPipeline.PtsEpochCoordinator>(fixture.pipeline, "ptsEpochCoordinator")
@@ -1234,6 +1236,7 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(codec === current)
                 val native = Shadow.extract<NativeCodec>(current)
                 assertTrue(native.lastInputBlock === block)
+                assertEquals(0, native.lastInputOffset)
                 assertEquals(frame.bytes.size, native.lastInputSize)
                 assertEquals(((1L shl 32) + frame.pts90k) * 1_000_000L / 90_000L, native.lastInputPtsUs)
                 assertEquals(0, shadow.releases)
@@ -3705,10 +3708,11 @@ class PlaybackFilterAdmissionTest {
         fun avFilter(
             audio: Boolean,
             videoKind: PlaybackPipeline.VideoCodecKind = PlaybackPipeline.VideoCodecKind.AVC,
+            pid: TsPid = TsPid(if (audio) 0x102 else 0x101),
         ): Filter {
             val stream =
                 AribElementaryStream(
-                    TsPid(if (audio) 0x102 else 0x101),
+                    pid,
                     if (audio) 0x03 else videoKind.streamType,
                     null,
                     null,
@@ -4116,6 +4120,7 @@ class PlaybackFilterAdmissionTest {
     class NativeCodec : ShadowMediaCodec() {
         val inputQueued = CountDownLatch(1)
         var lastInputSize = 0
+        var lastInputOffset = -1
         var lastInputPtsUs = 0L
         var lastInputBlock: MediaCodec.LinearBlock? = null
         val outputReleased = CountDownLatch(1)
@@ -4178,6 +4183,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(1, bufferInfos.size)
             val info = bufferInfos.single() as MediaCodec.BufferInfo
             lastInputSize = info.size
+            lastInputOffset = info.offset
             lastInputPtsUs = info.presentationTimeUs
             lastInputBlock = block
             inputQueued.countDown()
