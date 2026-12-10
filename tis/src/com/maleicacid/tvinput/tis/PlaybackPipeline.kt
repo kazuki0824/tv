@@ -711,18 +711,30 @@ class PlaybackPipeline(
         completePlaybackFailureAction(generation, onVideoUnavailable) {
             val video = videoDecoder
             val audio = audioDecoder
-            stopOnPlaybackExecutor()
-            // Workerの完了や停止中に判明した回収を、元の再生世代へ通知する。
+            val deferredFatal = stopOnPlaybackExecutor().takeIf { video?.generation == generation }
             val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
+            // 停止中の回収を優先し、描画とは別の映像Codec終端も元の世代へ通知する。
             val failure =
-                if (reclaimed != null) {
-                    PlaybackUnavailable(
-                        PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
-                        reclaimed.diagnosticInfo,
-                        generation,
-                    )
-                } else {
-                    PlaybackUnavailable(reason, detail, generation)
+                when {
+                    reclaimed != null -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+                            reclaimed.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    deferredFatal != null && reason != PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.VIDEO_CODEC_ERROR,
+                            deferredFatal.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    else -> {
+                        PlaybackUnavailable(reason, detail, generation)
+                    }
                 }
             onVideoUnavailable(failure)
         }
@@ -2548,7 +2560,7 @@ class PlaybackPipeline(
         private val kind: VideoCodecKind,
         private val codecFacts: AribCodecFacts,
         private val outputSurface: Surface,
-        override val generation: Long,
+        public override val generation: Long,
         private val errorSink: (PlaybackUnavailableReason, String) -> Unit,
     ) : DecoderPipeline() {
         // Codecが貸し出した出力indexだけを保持する。payload複製や独自の枠数制限は設けない。
@@ -2557,15 +2569,16 @@ class PlaybackPipeline(
         private val renderSubmissions = mutableListOf<RenderSubmission>()
         private val renderStopping = AtomicBoolean(false)
 
-        fun stopRenderSubmissions(sync: MediaSync?) {
+        fun stopRenderSubmissions(sync: MediaSync?): MediaCodec.CodecException? {
             stopInputSubmissions()
             renderStopping.set(true)
             // 実行中の呼出しだけを起こす。完了まで再生を維持し、検査直後のnative進入もpauseへ競合させない。
             if (sync != null && (hasPendingInputSubmission() || renderSubmissions.any { !it.completed.isDone })) {
                 resourceCleanup.releaseOwned("MediaSync flush", sync) { sync.flush() }
             }
-            awaitRenderSubmissionsBeforeMediaSyncRelease()
+            val deferredFatal = awaitRenderSubmissionsBeforeMediaSyncRelease()
             awaitInputSubmissionBeforeMediaSyncRelease()
+            return deferredFatal
         }
 
         override fun flowSummary(): String =
@@ -2588,18 +2601,23 @@ class PlaybackPipeline(
             error is MediaCodec.CodecException && error.errorCode == CODEC_RENDER_NO_INIT
 
         // 完了と失敗の処理はplayback owner上で行い、native render threadでは状態を変更しない。
+        // 資源解放中の独立した終端エラーは呼び出し元へ返し、停止や通知を再入させない。
+        @Suppress("ReturnCount")
         private fun consumeRenderSubmission(
             submission: RenderSubmission,
             stopping: Boolean,
-        ) {
-            if (!renderSubmissions.remove(submission)) return
+        ): MediaCodec.CodecException? {
+            if (!renderSubmissions.remove(submission)) return null
             val failure = submission.completed.getNow(null)
             if (failure != null) {
                 Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
             }
             val obsoleteSurface = isObsoleteSurface(failure)
 
-            if (!stopping && generation == playbackGeneration && codec === submission.codec) {
+            if (codec !== submission.codec) return null
+            if (stopping) return submission.deferredFatal.takeUnless { obsoleteSurface }
+
+            if (generation == playbackGeneration) {
                 val codecFailure = failure as? MediaCodec.CodecException
                 when {
                     codecFailure?.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED -> {
@@ -2622,10 +2640,12 @@ class PlaybackPipeline(
                     }
                 }
             }
+            return null
         }
 
         @Suppress("ThrowsCount")
-        fun awaitRenderSubmissionsBeforeMediaSyncRelease() {
+        private fun awaitRenderSubmissionsBeforeMediaSyncRelease(): MediaCodec.CodecException? {
+            var deferredFatal: MediaCodec.CodecException? = null
             for (submission in renderSubmissions.toList()) {
                 try {
                     // playback制御の待機期限には、既存ownerの生存性期限を使用する。
@@ -2638,8 +2658,10 @@ class PlaybackPipeline(
                 } catch (error: java.util.concurrent.ExecutionException) {
                     throw IllegalStateException("native映像出力の回収に失敗しました index=${submission.index}", error)
                 }
-                consumeRenderSubmission(submission, stopping = true)
+                val fatal = consumeRenderSubmission(submission, stopping = true)
+                deferredFatal = deferredFatal ?: fatal
             }
+            return deferredFatal
         }
 
         fun renderPendingOutputs() {
@@ -3874,7 +3896,7 @@ class PlaybackPipeline(
     // 停止時もsetter-only APIの明示呼出しを保持する。
     // 世代fenceから資源回収・解除までの順序を同じowner内で保持する。
     @Suppress("MaxLineLength", "UsePropertyAccessSyntax", "LongMethod")
-    private fun stopOnPlaybackExecutor() {
+    private fun stopOnPlaybackExecutor(): MediaCodec.CodecException? {
         Log.i(
             LogTags.TIS,
             "PLAYBACK_STOP_BEGIN inputId=$inputId sessionId=$sessionId generation=$playbackGeneration " +
@@ -3906,7 +3928,7 @@ class PlaybackPipeline(
         executor.discardDataCallbacks()
         Log.i(LogTags.TIS, "PLAYBACK_STOP_PHASE sessionId=$sessionId generation=$playbackGeneration phase=MEDIASYNC")
         val sync = mediaSync
-        videoDecoder?.stopRenderSubmissions(sync)
+        val deferredFatal = videoDecoder?.stopRenderSubmissions(sync)
         if (sync !=
             null
         ) {
@@ -3966,6 +3988,7 @@ class PlaybackPipeline(
             generationFailure = generationFailure,
         )
         Log.i(LogTags.TIS, "PLAYBACK_STOP_COMPLETE sessionId=$sessionId generation=$playbackGeneration")
+        return deferredFatal
     }
 
     private fun nextPlaybackGenerationOrFence(): Long {
