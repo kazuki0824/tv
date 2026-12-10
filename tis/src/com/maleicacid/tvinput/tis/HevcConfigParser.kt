@@ -54,8 +54,7 @@ internal class HevcConfigParser {
         require(first and FORBIDDEN_BIT == 0) { "HEVC forbidden_zero_bitが不正です" }
         val temporalIdPlus1 = second and TEMPORAL_ID_MASK
         require(temporalIdPlus1 != 0) { "HEVC temporal_id_plus1が0です" }
-        val type = (first ushr 1) and NAL_TYPE_MASK
-        return when (type) {
+        return when (val type = (first ushr 1) and NAL_TYPE_MASK) {
             VPS, SPS, PPS -> {
                 if (type != PPS) require(temporalIdPlus1 == 1) { "HEVC VPS/SPSのTemporalIdが0ではありません" }
                 val bits = CodecBitReader(rbsp(nal))

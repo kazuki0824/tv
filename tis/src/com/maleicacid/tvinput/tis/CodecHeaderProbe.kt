@@ -46,13 +46,13 @@ internal class CodecHeaderProbe(
         input: ByteBuffer,
         accept: (ByteArray) -> Boolean,
     ): Boolean {
-        check(kind != Kind.HEVC) { "HEVC構成はfindHevcで取得します" }
         while (input.hasRemaining()) {
             val byte = input.get().toInt() and 0xff
             val candidate =
                 when (kind) {
                     Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)
-                    Kind.AVC, Kind.HEVC -> scanNal(byte)
+                    Kind.AVC -> scanNal(byte)
+                    Kind.HEVC -> error("HEVC構成はfindHevcで取得します")
                     Kind.AAC_ADTS -> scanAdts(byte)
                 }
             if (candidate != null && accept(candidate)) return true
