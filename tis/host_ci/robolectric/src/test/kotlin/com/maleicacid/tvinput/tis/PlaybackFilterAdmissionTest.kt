@@ -2276,6 +2276,8 @@ class PlaybackFilterAdmissionTest {
             assertEquals(3, native.decoderReleases)
             assertEquals(1, outputAttempts)
             assertTrue(native.releasedIndexes.isEmpty())
+            val log = ShadowLog.getLogsForTag(LogTags.TIS).single { it.throwable === outputFailure }
+            assertEquals("MediaCodec出力bufferの返却に失敗しました bufferId=32 index=0", log.msg)
         }
     }
 
