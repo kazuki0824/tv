@@ -942,7 +942,7 @@ class PlaybackFilterAdmissionTest {
         for (length in listOf(maximum - 2048L, maximum - 2047L, maximum - 1L, maximum)) {
             Fixture().use { fixture ->
                 fixture.decoder(videoKind = PlaybackPipeline.VideoCodecKind.HEVC)
-                val filter = fixture.avFilter(false)
+                val filter = fixture.avFilter(false, PlaybackPipeline.VideoCodecKind.HEVC)
                 val event = mediaEvent(length)
                 val processed = CountDownLatch(1)
                 Shadow.extract<NativeMediaEvent>(event).onRelease = { processed.countDown() }
@@ -956,6 +956,96 @@ class PlaybackFilterAdmissionTest {
             }
         }
     }
+
+    @Test
+    fun malformedHevcSpsStopsAndReleasesInputBeforePpsArrives() {
+        val headers = hevcHeaders()
+        val incomplete = mappedMediaEvent(headers[0] + headers[1].copyOf(10) + byteArrayOf(0, 0))
+        val delimiter = mappedMediaEvent(byteArrayOf(1, 0x46, 0x01, 0x10))
+        val accepted = listOf(incomplete, delimiter)
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = PlaybackPipeline.VideoCodecKind.HEVC)
+            val filter = fixture.avFilter(false, PlaybackPipeline.VideoCodecKind.HEVC)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            deliver(filter, incomplete)
+            fixture.drain()
+            // SPSと後続開始コードの途中では、構成待ちの入力所有を維持する。
+            assertEquals(listOf(incomplete), fixture.pendingEvents(false))
+            assertTrue(fixture.failures.isEmpty())
+            assertTrue(fixture.unavailable.isEmpty())
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(incomplete).releases)
+            deliver(filter, delimiter)
+            fixture.drain()
+            // PPSも起動期限も待たず、完結した不正SPSを既存の停止・解放経路へ渡す。
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.unavailable.single().reason)
+            fixture.assertStoppedVideo(decoder, filter, accepted)
+            accepted.forEach { event ->
+                val native = Shadow.extract<NativeMediaEvent>(event)
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(native.block)).recycles)
+            }
+        }
+        accepted.forEach { event ->
+            val native = Shadow.extract<NativeMediaEvent>(event)
+            assertEquals(1, native.releases)
+            assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(native.block)).recycles)
+        }
+    }
+
+    @Test
+    fun hevcSliceConfiguresCodecAndQueuesTheOriginalMediaBlock() {
+        val headers = hevcHeaders().reduce(ByteArray::plus)
+        // PPS 0を参照するslice先頭だけを用意し、後続payloadの復号成功は主張しない。
+        val bytes = headers + byteArrayOf(0, 0, 1, 0x26, 1, 0xa0.toByte(), 1) + ByteArray(64) { 0x55 }
+        val packet = mappedMediaEvent(bytes)
+        val event = Shadow.extract<NativeMediaEvent>(packet)
+        val block = Shadow.extract<NativeLinearBlock>(requireNotNull(event.block))
+        Fixture().use { fixture ->
+            val kind = PlaybackPipeline.VideoCodecKind.HEVC
+            fixture.decoder(videoKind = kind)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val texture = SurfaceTexture(0)
+            val surface = Surface(texture)
+            fixture.codecTexture = texture
+            fixture.codecSurface = surface
+            ReflectionHelpers.setField(decoder, "outputSurface", surface)
+            registerTestDecoder("maleicacid.test.hevc.decoder", false, kind)
+            val discovered = mutableListOf<PlaybackPipeline.VideoFormatInfo>()
+            ReflectionHelpers
+                .setField(fixture.pipeline, "onVideoFormatDiscovered", { generation: Long, format: PlaybackPipeline.VideoFormatInfo ->
+                    assertEquals(7L, generation)
+                    discovered += format
+                })
+            deliver(fixture.avFilter(false, kind), packet)
+            fixture.drain()
+            assertEquals(emptyList(), fixture.failures)
+            val codec = requireNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            val configured = codec.inputFormat
+            assertEquals(kind.mime, configured.getString(MediaFormat.KEY_MIME))
+            assertEquals(1920, configured.getInteger(MediaFormat.KEY_WIDTH))
+            assertEquals(1080, configured.getInteger(MediaFormat.KEY_HEIGHT))
+            assertEquals(ByteBuffer.wrap(headers), configured.getByteBuffer("csd-0"))
+            assertEquals(listOf(PlaybackPipeline.VideoFormatInfo(kind.streamType, kind.mime, 1920, 1080)), discovered)
+            val native = Shadow.extract<NativeCodec>(codec)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertTrue(native.lastInputBlock === event.block)
+            assertEquals(bytes.size, native.lastInputSize)
+            assertEquals(0, event.releases)
+            assertEquals(0, block.recycles)
+            returnCodecInputAndAwaitEventRelease(codec, packet)
+        }
+        assertEquals(1, event.releases)
+        assertEquals(1, block.recycles)
+    }
+
+    private fun hevcHeaders(): List<ByteArray> =
+        RuntimeEnvironment.getApplication().assets.open("hevc_1080p_headers.hex").bufferedReader().use { reader ->
+            reader.readLines().filter { it.isNotBlank() }.map { line ->
+                line.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            }
+        }
 
     @Test
     fun callbackBatchBeyondTheSharedLimitIsNotAcceptedByClampingItsCharge() {
@@ -3159,6 +3249,16 @@ class PlaybackFilterAdmissionTest {
                 intArrayOf(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible),
             )
         }
+        if (videoKind == PlaybackPipeline.VideoCodecKind.HEVC && !audio) {
+            capabilityBuilder.setProfileLevels(
+                arrayOf(
+                    MediaCodecInfo.CodecProfileLevel().apply {
+                        profile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                        level = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41
+                    },
+                ),
+            )
+        }
         val codecInfo =
             MediaCodecInfoBuilder
                 .newBuilder()
@@ -3380,11 +3480,14 @@ class PlaybackFilterAdmissionTest {
 
         fun currentCaptionFilter(): Filter = checkNotNull(captionFilterOf(pipeline))
 
-        fun avFilter(audio: Boolean): Filter {
+        fun avFilter(
+            audio: Boolean,
+            videoKind: PlaybackPipeline.VideoCodecKind = PlaybackPipeline.VideoCodecKind.AVC,
+        ): Filter {
             val stream =
                 AribElementaryStream(
                     TsPid(if (audio) 0x102 else 0x101),
-                    if (audio) 0x03 else 0x1b,
+                    if (audio) 0x03 else videoKind.streamType,
                     null,
                     null,
                     null,
@@ -3531,10 +3634,12 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun mappedMediaEvent(): MediaEvent =
-        mediaEvent(1L).also {
+    private fun mappedMediaEvent(bytes: ByteArray = byteArrayOf(0)): MediaEvent =
+        mediaEvent(bytes.size.toLong()).also {
             Shadow.extract<NativeMediaEvent>(it).block =
-                ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
+                ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java).also { block ->
+                    Shadow.extract<NativeLinearBlock>(block).data = bytes
+                }
         }
 
     private fun mediaEvent(

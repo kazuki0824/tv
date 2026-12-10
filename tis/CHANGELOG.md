@@ -7,6 +7,8 @@
 - HEVC回帰試験を本番probe経由へ接続し、複数ID、到着順6通り、参照欠落、layer衝突、全入力境界、最大PPS ID、slice切断、全parameter setのescape、TemporalId、reset、同一ID更新、映像本体の非保持と構成上限を追加した。共有の実x265ヘッダー素材を使用し、ホストCIの期待値を373件から385件へ更新した。
 - `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、Main10/HDR、実復号の適合確認へ範囲を広げない。
 - 検証: Kotlin 1.9.22 / Android 15で本番・全試験とJava失敗注入stubをコンパイルした。同一checkoutからビルドしたSI JNIでホストJUnit 43クラス検出・40クラス実行・385件が成功し、その中のHEVC/probe/割当量33件も個別に成功した。全追跡Kotlinのktlint 1.8.0とdetekt 1.23.8に指摘なし。
+- Android境界の回帰として、不正SPSの区切りを別MediaEventで完了させ、PPS未到着のまま`VIDEO_CODEC_ERROR`・Filter停止・保持MediaEvent/LinearBlockの一度だけの解放へ至る試験を追加した。修正前は同試験が失敗することを確認した。
+- 正常系では本番のdecoder能力照合とconfigureを通し、HEVC MIME・1920×1080・CSD・形式通知と元LinearBlockの直接投入・返却を検査した。既存HEVC最大入力試験のAvSettingsをHEVCに揃え、模擬decoderには1080pを受け付けるHEVC Main/Level 4.1能力を設定した。Robolectric 4.16.1 / SDK 35のPlaybackFilterAdmissionTest全69件が成功し、CIの期待数を67件から69件へ更新した。
 - Android/Soong、device atest・CTS・VTS、実MediaCodecのHEVC出力・実機・実波は、対象LineageOSツリーと接続端末がないため未実施。ホスト検証を製品リリース全体の完了とは扱わない。
 
 # 2026-12-09 管理期限後の字幕言語選択の保持（#236）
