@@ -1667,8 +1667,8 @@ class PlaybackPipeline(
         output.releaseAttempted = true
         val result =
             releaseDecoderOutput(
-                isReclaimed = { output.codecReclaimed.get() != null },
-                onReclaimed = { output.codecReclaimed.compareAndSet(null, it) },
+                codecReclaimed = output.codecReclaimed,
+                failureMessage = { "MediaCodec出力bufferの返却に失敗しました bufferId=$bufferId index=${output.index}" },
             ) {
                 output.codec.releaseOutputBuffer(output.index, false)
                 if (outstandingAudioOutputs[bufferId] === output) {
@@ -1991,8 +1991,7 @@ class PlaybackPipeline(
         protected fun releaseCurrentDecoderOutput(release: () -> Unit) {
             val result =
                 releaseDecoderOutput(
-                    isReclaimed = ::hasReclaimedCodec,
-                    onReclaimed = ::markCodecReclaimed,
+                    codecReclaimed = codecReclaimed,
                     release = release,
                 )
             result.getOrElse { error ->
@@ -2251,10 +2250,7 @@ class PlaybackPipeline(
                                 if (hasReclaimedCodec()) return@enqueuePlaybackAction
                                 if (generation != playbackGeneration || this@DecoderPipeline.codec !== codec) {
                                     if (!decoderReleased) {
-                                        releaseDecoderOutput(
-                                            isReclaimed = ::hasReclaimedCodec,
-                                            onReclaimed = ::markCodecReclaimed,
-                                        ) {
+                                        releaseDecoderOutput(codecReclaimed) {
                                             codec.releaseOutputBuffer(index, false)
                                         }
                                     }
@@ -4124,15 +4120,17 @@ class PlaybackPipeline(
             error is MediaCodec.CodecException && error.errorCode == MediaCodec.CodecException.ERROR_RECLAIMED
 
         // 一度返却を拒まれたindexは、同じ貸出しへの再試行を登録せず親Codecで回収する。
-        internal fun releaseDecoderOutput(
-            isReclaimed: () -> Boolean = { false },
-            onReclaimed: (MediaCodec.CodecException) -> Unit = {},
+        internal inline fun releaseDecoderOutput(
+            codecReclaimed: AtomicReference<MediaCodec.CodecException?>,
+            failureMessage: () -> String = { "MediaCodec出力bufferの返却に失敗しました" },
             release: () -> Unit,
         ): Result<Unit> {
-            if (isReclaimed()) return Result.success(Unit)
+            if (codecReclaimed.get() != null) return Result.success(Unit)
             return runCatching(release).onFailure { error ->
-                if (error is MediaCodec.CodecException && isCodecReclaim(error)) onReclaimed(error)
-                Log.w(LogTags.TIS, "MediaCodec出力bufferの返却に失敗しました", error)
+                if (error is MediaCodec.CodecException && isCodecReclaim(error)) {
+                    codecReclaimed.compareAndSet(null, error)
+                }
+                Log.w(LogTags.TIS, failureMessage(), error)
             }
         }
 

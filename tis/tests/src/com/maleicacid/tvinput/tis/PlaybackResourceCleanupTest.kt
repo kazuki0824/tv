@@ -3,9 +3,11 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.MediaCodec
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 // callback失敗通知とstop時の所有解放を同じ資源寿命の契約群で検証する。
 @Suppress("TooManyFunctions")
@@ -19,7 +21,7 @@ class PlaybackResourceCleanupTest {
             var rejectParent = failParentFirst
             var childReferencesRetained = true
             val failure =
-                PlaybackPipeline.releaseDecoderOutput {
+                PlaybackPipeline.releaseDecoderOutput(AtomicReference()) {
                     outputAttempts++
                     error("Codecが実行状態にありません")
                 }
@@ -53,7 +55,7 @@ class PlaybackResourceCleanupTest {
                         callbackCount++
                     },
                 ) {
-                    PlaybackPipeline.releaseDecoderOutput { throw failure }.getOrThrow()
+                    PlaybackPipeline.releaseDecoderOutput(AtomicReference()) { throw failure }.getOrThrow()
                 }
                 completed.countDown()
             }
@@ -66,11 +68,19 @@ class PlaybackResourceCleanupTest {
 
     @Test
     fun reclaimedDecoderSkipsOutputRelease() {
-        val result =
-            PlaybackPipeline.releaseDecoderOutput(isReclaimed = { true }) {
+        val reclaimed =
+            MediaCodec.CodecException::class.java
+                .getDeclaredConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java)
+                .apply { isAccessible = true }
+                .newInstance(MediaCodec.CodecException.ERROR_RECLAIMED, 0, "Codec資源の回収")
+        val state = AtomicReference<MediaCodec.CodecException?>()
+        val first = PlaybackPipeline.releaseDecoderOutput(state) { throw reclaimed }
+        check(first.exceptionOrNull() === reclaimed && state.get() === reclaimed)
+        val next =
+            PlaybackPipeline.releaseDecoderOutput(state) {
                 error("回収済みCodecへ返却してはいけません")
             }
-        check(result.isSuccess)
+        check(next.isSuccess && state.get() === reclaimed)
     }
 
     @Test
