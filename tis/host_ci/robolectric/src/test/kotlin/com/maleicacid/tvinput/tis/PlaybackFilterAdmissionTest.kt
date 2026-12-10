@@ -42,6 +42,7 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.StreamSelector
 import com.maleicacid.tvinput.common.TsPid
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -58,7 +59,10 @@ import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
+import java.io.DataInputStream
+import java.io.File
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -1121,6 +1125,118 @@ class PlaybackFilterAdmissionTest {
         }
         assertEquals(1, event.releases)
         assertEquals(1, block.recycles)
+    }
+
+    @Test(timeout = 60000)
+    fun realHevcTsReachesCodecInHalEventOrderAfterKeyPicture() {
+        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
+        val expected = JSONObject(File(directory, "hevc_expected.json").readText())
+        val input = File(directory, expected.getString("fixture"))
+        assertEquals(expected.getLong("size_bytes"), input.length())
+        assertEquals(expected.getString("sha256"), sha256(input.readBytes()))
+        val references = objects(expected.getJSONArray("section_reference"))
+        val output = Files.createTempFile("hevc-hal-", ".bin").toFile()
+        try {
+            val sections = runHal(input, expected, references, output)
+            verifySections(sections, references)
+            val frames = readHevcFrames(output, expected)
+            verifyHevcPlayback(frames, expected.getString("csd_sha256"))
+        } finally {
+            check(output.delete())
+        }
+    }
+
+    private data class HevcFrame(
+        val pts90k: Long,
+        val bytes: ByteArray,
+    )
+
+    private fun readHevcFrames(
+        output: File,
+        expected: JSONObject,
+    ): List<HevcFrame> =
+        DataInputStream(output.inputStream().buffered()).use { stream ->
+            check(output.length() in 8..1048576)
+            val frames =
+                objects(expected.getJSONArray("frames")).mapIndexed { index, frame ->
+                    assertEquals(index, stream.readInt())
+                    assertEquals(index + 1L, stream.readLong())
+                    val pts = stream.readLong()
+                    assertEquals(frame.getLong("pts90k"), pts)
+                    assertEquals(0, stream.readInt())
+                    val length = stream.readInt()
+                    assertEquals(frame.getInt("length"), length)
+                    val bytes = ByteArray(length)
+                    stream.readFully(bytes)
+                    assertEquals(frame.getString("sha256"), sha256(bytes))
+                    HevcFrame(pts, bytes)
+                }
+            assertEquals(-1, stream.readInt())
+            assertEquals(frames.size, stream.readInt())
+            assertEquals(-1, stream.read())
+            frames
+        }
+
+    private fun verifyHevcPlayback(
+        frames: List<HevcFrame>,
+        csdSha256: String,
+    ) {
+        val kind = requireNotNull(PlaybackPipeline.VideoCodecKind.fromStreamType(0x24))
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val texture = SurfaceTexture(0)
+            val surface = Surface(texture)
+            fixture.codecTexture = texture
+            fixture.codecSurface = surface
+            ReflectionHelpers.setField(decoder, "outputSurface", surface)
+            registerTestDecoder("maleicacid.test.hevc.real.ts", false, kind)
+            val filter = fixture.avFilter(false, kind)
+            fixture.executor.callControl(5_000L) {
+                ReflectionHelpers
+                    .getField<PlaybackPipeline.PtsEpochCoordinator>(fixture.pipeline, "ptsEpochCoordinator")
+                    .normalize(PlaybackPipeline.PtsTrack.AUDIO, 0L)
+            }
+            // 選局を2番目の非key pictureの到着から開始する。
+            val nonKey = mappedMediaEvent(frames[1].bytes, frames[1].pts90k)
+            deliver(filter, nonKey)
+            fixture.drain()
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(nonKey).releases)
+            var codec: MediaCodec? = null
+            for (frame in frames.drop(2)) {
+                val event = mappedMediaEvent(frame.bytes, frame.pts90k)
+                val shadow = Shadow.extract<NativeMediaEvent>(event)
+                val block = requireNotNull(shadow.block)
+                deliver(filter, event)
+                fixture.drain()
+                val current = requireNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+                if (codec == null) {
+                    codec = current
+                    val format = current.inputFormat
+                    assertEquals(kind.mime, format.getString(MediaFormat.KEY_MIME))
+                    assertEquals(1920, format.getInteger(MediaFormat.KEY_WIDTH))
+                    assertEquals(1080, format.getInteger(MediaFormat.KEY_HEIGHT))
+                    val csd = requireNotNull(format.getByteBuffer("csd-0")).duplicate()
+                    val csdBytes = ByteArray(csd.remaining()).also { csd.get(it) }
+                    assertEquals(csdSha256, sha256(csdBytes))
+                    postCodecCallback(current, 1, 0, null)
+                    assertTrue(Shadow.extract<NativeCodec>(current).inputQueued.await(5, TimeUnit.SECONDS))
+                    fixture.drain()
+                }
+                assertTrue(codec === current)
+                val native = Shadow.extract<NativeCodec>(current)
+                assertTrue(native.lastInputBlock === block)
+                assertEquals(frame.bytes.size, native.lastInputSize)
+                assertEquals(((1L shl 32) + frame.pts90k) * 1_000_000L / 90_000L, native.lastInputPtsUs)
+                assertEquals(0, shadow.releases)
+                returnCodecInputAndAwaitEventRelease(current, event)
+                fixture.drain()
+                assertEquals(1, shadow.releases)
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(block).recycles)
+            }
+            assertTrue(fixture.failures.isEmpty())
+        }
     }
 
     private fun hevcHeaders(): List<ByteArray> =
@@ -3718,8 +3834,11 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private fun mappedMediaEvent(bytes: ByteArray = byteArrayOf(0)): MediaEvent =
-        mediaEvent(bytes.size.toLong()).also {
+    private fun mappedMediaEvent(
+        bytes: ByteArray = byteArrayOf(0),
+        pts90k: Long = 0L,
+    ): MediaEvent =
+        mediaEvent(bytes.size.toLong(), pts90k).also {
             Shadow.extract<NativeMediaEvent>(it).block =
                 ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java).also { block ->
                     Shadow.extract<NativeLinearBlock>(block).data = bytes

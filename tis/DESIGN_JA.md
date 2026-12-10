@@ -45,6 +45,10 @@ HAL実行器は1試験につき1プロセスとし、出力をその試験専用
 
 本節のAVC試験は前述のSI/EPG結合試験とは独立した追加検査であり、SI/EPGを1件のRobolectric試験で全判定する契約を変更しない。どちらもhostでの検証であり、Tuner SDK、実FMQ、Binder、実機Codec/MediaSync、最終Surface表示、VTSを検証済みとは扱わない。
 
+### HEVC TSによるAV配送・初回投入のホスト結合試験
+
+既存のHAL試験実行器とPlaybackFilterAdmissionTestを使い、合成した有効なHEVC TS（PMTのstream_type=0x24、明示PTS付きPES）を製品demuxに注入する。sectionは既存の独立期待値へ照合し、AVは製品のevent-local backingから配送descriptorのrangeを読む。ホストではdma-buf確保だけをmemfdに置換し、既存のhandle/data ID解放契約を通す。取得した元rangeとPTSをAndroid境界のMediaEventへ写像し、非key pictureから受信を開始して最初のIDR/CRAからの投入順・構成・元LinearBlock・PTS・解放を検査する。入力同一性、各配送payloadのハッシュとPTS、CSDのハッシュはfixture作成時に独立抽出した期待値へ照合する。合成TSの映像・音声全体の放送適合、実機dma-buf/Binder、実decoderの復号やARIBの非IRAP再捕捉適合を立証するものではない。
+
 ## AOSP 標準経路
 
 TIS は `TvInputService` としてシステムTVアプリから呼ばれ、Tuner HAL には Tuner SDK API 経由でアクセスする。HAL binder を直接呼ばない。

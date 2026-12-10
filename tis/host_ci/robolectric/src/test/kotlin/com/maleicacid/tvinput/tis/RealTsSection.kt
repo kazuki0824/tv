@@ -93,6 +93,7 @@ internal fun runHal(
     input: File,
     expected: JSONObject,
     references: List<JSONObject>,
+    hevcOutput: File? = null,
 ): List<RealTsSection> {
     val diagnostics = File(checkNotNull(System.getProperty("realTs.diagnosticsDirectory")))
     Files.createDirectories(diagnostics.toPath())
@@ -103,7 +104,8 @@ internal fun runHal(
     check(executable.canExecute()) { "HAL試験実行器がありません: $executable" }
     val command =
         listOf(executable.absolutePath, input.absolutePath, output.absolutePath) +
-            references.map { "${it.getInt("pid")}:${it.getInt("table_id")}" }
+            references.map { "${it.getInt("pid")}:${it.getInt("table_id")}" } +
+            listOfNotNull(hevcOutput?.let { "--hevc-output=${it.absolutePath}" })
     val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log).start()
     val cleanup =
         AutoCloseable {
