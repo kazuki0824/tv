@@ -42,6 +42,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -670,7 +671,7 @@ class TunerFrontendLeaseTransitionTest {
 
         companion object {
             var current: NativeTuner? = null
-            val instances = mutableListOf<NativeTuner>()
+            val instances = CopyOnWriteArrayList<NativeTuner>()
             var successfulTunes = false
             var failNextConstruction = false
             var onTuneRequest: (() -> Unit)? = null

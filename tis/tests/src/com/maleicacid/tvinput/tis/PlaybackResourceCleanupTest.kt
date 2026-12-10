@@ -289,12 +289,9 @@ class PlaybackResourceCleanupTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun scanAdmissionRequiresPlaybackStopIndependentlyOfLiveSessionCount() {
-        val boot = ChannelScanManager.bootEpgSyncStartDecision(0, false, false, playbackPipelineRunning = true)
-        check(!boot.allowed && boot.reason == "PLAYBACK_PIPELINE_RUNNING")
+    fun channelMaintenanceRequiresPlaybackStopIndependentlyOfLiveSessionCount() {
         val maintenance = ChannelScanManager.backgroundMaintenanceStartDecision(0, false, false, playbackPipelineRunning = true)
         check(!maintenance.allowed && maintenance.reason == "PLAYBACK_PIPELINE_RUNNING")
-        check(ChannelScanManager.bootEpgSyncStartDecision(0, false, false, playbackPipelineRunning = false).allowed)
         check(ChannelScanManager.backgroundMaintenanceStartDecision(0, false, false, playbackPipelineRunning = false).allowed)
     }
 }

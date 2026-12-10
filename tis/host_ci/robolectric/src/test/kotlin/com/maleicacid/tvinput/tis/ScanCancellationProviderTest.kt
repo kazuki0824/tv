@@ -20,6 +20,7 @@ import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTuner
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -48,6 +49,60 @@ import kotlin.test.assertTrue
     shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class],
 )
 class ScanCancellationProviderTest {
+    @Test
+    @Config(
+        shadows = [
+            NativeTuner::class,
+            TunerFrontendLeaseTransitionTest.NativeFilter::class,
+            TunerFrontendLeaseTransitionTest.NativeTrm::class,
+        ],
+    )
+    fun epgRequestsDistinctTransportsConcurrentlyAndCancelsAsOneJob() {
+        val context = RuntimeEnvironment.getApplication()
+        NativeTuner.successfulTunes = false
+        val twoRequests = CountDownLatch(2)
+        val releaseTune = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val before = NativeTuner.instances.size
+        NativeTuner.onTuneRequest = {
+            twoRequests.countDown()
+            check(releaseTune.await(5, TimeUnit.SECONDS))
+        }
+        val first = ChannelRecord(ServiceKey(1, 2, 3), 1, "011", "A", FrequencyHz(473_142_857))
+        val sameTransport = first.copy(serviceKey = ServiceKey(1, 2, 4))
+        val second = first.copy(serviceKey = ServiceKey(5, 6, 7), frequencyHz = FrequencyHz(479_142_857))
+        try {
+            val generation =
+                checkNotNull(
+                    ChannelScanManager.startEpgRefreshIfIdle(
+                        context,
+                        "test-input",
+                        listOf(first, sameTransport, second),
+                        periodic = true,
+                    ) { _, _ -> finished.countDown() },
+                )
+            check(twoRequests.await(5, TimeUnit.SECONDS))
+            ChannelScanManager.beginLiveSessionCreation()
+            try {
+                check(ChannelScanManager.currentState() is ScanState.Running)
+                check(ChannelScanManager.cancelIfCurrent(generation, ScanPurpose.PERIODIC_EPG_REFRESH))
+            } finally {
+                ChannelScanManager.finishLiveSessionCreation(context)
+            }
+        } finally {
+            releaseTune.countDown()
+            try {
+                check(finished.await(5, TimeUnit.SECONDS))
+            } finally {
+                NativeTuner.onTuneRequest = null
+            }
+        }
+        val used = NativeTuner.instances.drop(before)
+        check(used.size == 2)
+        check(used.all { it.requested.size == 1 && it.fullClosed == 1 })
+        check(ChannelScanManager.currentState() is ScanState.Cancelled)
+    }
+
     @Test
     fun stopWithoutPendingBootWorkDoesNotReschedule() {
         val service = Robolectric.buildService(BootEpgSyncJobService::class.java).create().get()

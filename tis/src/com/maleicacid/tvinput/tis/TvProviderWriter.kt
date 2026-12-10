@@ -26,8 +26,13 @@ import java.util.concurrent.TimeUnit
 class TvProviderWriter private constructor(
     private val inputId: String,
     private val channelStore: ChannelStore,
+    private val programWriteAllowed: () -> Boolean = { true },
 ) {
-    constructor(context: Context, inputId: String) : this(inputId, AndroidTvProviderChannelStore(context, inputId))
+    constructor(
+        context: Context,
+        inputId: String,
+        programWriteAllowed: () -> Boolean = { true },
+    ) : this(inputId, AndroidTvProviderChannelStore(context, inputId, programWriteAllowed), programWriteAllowed)
 
     constructor(
         inputId: String,
@@ -425,7 +430,8 @@ class TvProviderWriter private constructor(
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
         val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
         val storedActualScheduleServiceKeys = linkedSetOf<ServiceKey>()
-        publication.services.forEach { service ->
+        for (service in publication.services) {
+            if (!programWriteAllowed()) break
             val serviceStartedAtNs = System.nanoTime()
             val serviceKey = service.serviceKey
             val channelId = service.channelId
@@ -611,6 +617,7 @@ class TvProviderWriter private constructor(
                         PendingWrite(writeValues, existingEntry?.programId)
                     }
                 if (failures.size == failureCountBeforeService) {
+                    if (!programWriteAllowed()) break
                     val batchStartedAtNs = System.nanoTime()
                     val batch =
                         channelStore.upsertProgramsBatch(
@@ -671,7 +678,8 @@ class TvProviderWriter private constructor(
                 }
             }
             if (!preparationFailed && failures.size == failureCountBeforeService) {
-                serviceWindows.filter { it.deletionAuthoritative }.forEach { window ->
+                for (window in serviceWindows.filter { it.deletionAuthoritative }) {
+                    if (!programWriteAllowed()) break
                     val deleteResult =
                         channelStore.deleteObsoletePrograms(
                             channelId,
@@ -686,6 +694,7 @@ class TvProviderWriter private constructor(
                     }
                 }
             }
+            if (!programWriteAllowed()) break
             if (!preparationFailed && failures.size == failureCountBeforeService) {
                 if (allProgramsStored) succeededServiceKeys += serviceKey
                 if (confirmedActualScheduleRows > 0 &&
@@ -1101,6 +1110,7 @@ class TvProviderWriter private constructor(
     private class AndroidTvProviderChannelStore(
         private val context: Context,
         private val inputId: String,
+        private val programWriteAllowed: () -> Boolean,
     ) : ChannelStore {
         private companion object {
             const val CHANNEL_ID_COLUMN_INDEX = 0
@@ -1425,6 +1435,7 @@ class TvProviderWriter private constructor(
                 programOperationBatches(operations, context.attributionSource).forEach { batch ->
                     val chunk = requests.subList(nextRequest, nextRequest + batch.size)
                     nextRequest += batch.size
+                    check(programWriteAllowed()) { "EPG公開世代が失効しました" }
                     val results =
                         context.contentResolver.applyBatch(
                             TvContract.AUTHORITY,
@@ -1523,6 +1534,7 @@ class TvProviderWriter private constructor(
                             .build()
                     }
                 programOperationBatches(operations, context.attributionSource).forEach { batch ->
+                    check(programWriteAllowed()) { "EPG公開世代が失効しました" }
                     val results =
                         context.contentResolver.applyBatch(
                             TvContract.AUTHORITY,

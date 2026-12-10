@@ -63,6 +63,7 @@ class TunerController(
     private val useCase: Int = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_LIVE,
     sessionId: String? = null,
     sessionContext: Context? = null,
+    private val notifyResourceLossBeforeTuneAccepted: Boolean = false,
 ) : AutoCloseable {
     interface SectionFilterHandle : AutoCloseable {
         val pid: TsPid
@@ -483,9 +484,10 @@ class TunerController(
         // ResourceLost通知の前にFrameworkがFrontend leaseを回収済み。
         frontendLeaseType = null
         try {
+            if (notifyResourceLossBeforeTuneAccepted) onTunerResourceLostCallback?.invoke(lostGeneration)
             completeResourceLoss(
                 invalidate = {
-                    if (!tuneAccepted && streamIdDiscovery?.acceptsResourceLoss != true) {
+                    if (!notifyResourceLossBeforeTuneAccepted && !tuneAccepted && streamIdDiscovery?.acceptsResourceLoss != true) {
                         false
                     } else {
                         streamIdDiscovery?.loseResources()
@@ -501,7 +503,9 @@ class TunerController(
                         { casController?.onTunerResourcesReclaimed() },
                     )
                 },
-                notifyLost = { onTunerResourceLostCallback?.invoke(lostGeneration) },
+                notifyLost = {
+                    if (!notifyResourceLossBeforeTuneAccepted) onTunerResourceLostCallback?.invoke(lostGeneration)
+                },
             )
         } catch (failure: Exception) {
             // callback配送後にprimary/suppressedを診断へ残し、controller executorを維持する。
