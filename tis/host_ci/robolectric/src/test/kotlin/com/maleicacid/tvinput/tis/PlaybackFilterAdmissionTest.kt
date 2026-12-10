@@ -1011,7 +1011,8 @@ class PlaybackFilterAdmissionTest {
                         fixture.executor.executeCallback(
                             isReleased = { false },
                             onFailure = { throw it },
-                            dataSlots = 16 * 1024,
+                            // 拒否対象の3 slotは入れず、試験のdrain marker用1 slotは残す。
+                            dataSlots = 16 * 1024 - 2,
                         ) {}
                     }
                     deliver(filter, rejected)
@@ -1019,7 +1020,12 @@ class PlaybackFilterAdmissionTest {
                 }
                 fixture.drain()
                 assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
-                assertTrue(fixture.failures.single().second.contains("HEVC_STARTUP_INPUT_LOSS"))
+                assertTrue(
+                    fixture.failures
+                        .single()
+                        .second
+                        .contains("HEVC_STARTUP_INPUT_LOSS"),
+                )
                 assertEquals(0, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
                 assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
                 fixture.assertStoppedVideo(decoder, filter, listOf(headers, rejected, late))
@@ -1043,7 +1049,12 @@ class PlaybackFilterAdmissionTest {
                 fixture.drain()
             }
             assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.failures.single().first)
-            assertTrue(fixture.failures.single().second.contains("PENDING_QUEUE_FULL"))
+            assertTrue(
+                fixture.failures
+                    .single()
+                    .second
+                    .contains("PENDING_QUEUE_FULL"),
+            )
             fixture.assertStoppedVideo(decoder, filter, samples)
         }
     }

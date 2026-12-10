@@ -2064,7 +2064,7 @@ class PlaybackPipeline(
                             "SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}",
                         )
                     } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS SAMPLE_TOO_LARGE size=${sample.size}"))
+                        failHevcStartupInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
                     }
                     return
                 }
@@ -2078,7 +2078,7 @@ class PlaybackPipeline(
                         return
                     }
                     if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS ${pendingInputDiagnostic(sample, queueBudget)}"))
+                        failHevcStartupInputLoss(pendingInputDiagnostic(sample, queueBudget))
                         return
                     }
                     val nowMs = SystemClock.elapsedRealtime()
@@ -2506,6 +2506,10 @@ class PlaybackPipeline(
             Log.w(LogTags.TIS, "decoder sampleを拒否しました reason=$reason")
         }
 
+        private fun failHevcStartupInputLoss(detail: String) {
+            onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS $detail"))
+        }
+
         // 構成後の拒否は圧縮参照の欠落として扱う。構成前HEVCも連続性を失った時点で停止する。
         fun inputAdmissionRejected(rejectedAtMs: Long) {
             if (codec != null) {
@@ -2516,7 +2520,7 @@ class PlaybackPipeline(
                 return
             }
             if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs"))
+                failHevcStartupInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
             val nowMs = SystemClock.elapsedRealtime()
