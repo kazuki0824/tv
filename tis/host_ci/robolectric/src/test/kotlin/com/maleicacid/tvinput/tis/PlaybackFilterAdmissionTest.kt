@@ -1087,20 +1087,7 @@ class PlaybackFilterAdmissionTest {
                     discovered += format
                 })
             val filter = fixture.avFilter(false, kind)
-            val nonKey = byteArrayOf(0, 0, 1, 0x02, 1, 0xff.toByte(), 0xff.toByte())
-            val firstFalse = byteArrayOf(0, 0, 1, 0x26, 1, 0x3f, 0xff.toByte())
-            val preceding = listOf(
-                mappedMediaEvent(headers + nonKey),
-                mappedMediaEvent(firstFalse),
-                mappedMediaEvent(nonKey + bytes),
-            )
-            preceding.forEach {
-                deliver(filter, it)
-                fixture.drain()
-                assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
-                assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
-                assertTrue(fixture.pendingEvents(false).isEmpty())
-            }
+            assertHevcRejectsPrecedingEvents(fixture, filter, decoder, headers, bytes)
             deliver(filter, packet)
             fixture.drain()
             assertEquals(emptyList(), fixture.failures)
@@ -1127,6 +1114,32 @@ class PlaybackFilterAdmissionTest {
         assertEquals(1, block.recycles)
     }
 
+    private fun assertHevcRejectsPrecedingEvents(
+        fixture: Fixture,
+        filter: Filter,
+        decoder: Any,
+        headers: ByteArray,
+        keyEvent: ByteArray,
+    ) {
+        val nonKey = byteArrayOf(0, 0, 1, 0x02, 1, 0xff.toByte(), 0xff.toByte())
+        val firstFalse = byteArrayOf(0, 0, 1, 0x26, 1, 0x3f, 0xff.toByte())
+        val preceding =
+            listOf(
+                mappedMediaEvent(headers + nonKey),
+                mappedMediaEvent(firstFalse),
+                mappedMediaEvent(nonKey + keyEvent),
+                mappedMediaEvent(byteArrayOf(0, 0)),
+                mappedMediaEvent(byteArrayOf(1, 0x26, 1, 0xa0.toByte(), 1)),
+            )
+        preceding.forEach {
+            deliver(filter, it)
+            fixture.drain()
+            assertNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
+            assertTrue(fixture.pendingEvents(false).isEmpty())
+        }
+    }
+
     @Test(timeout = 60000)
     fun realHevcTsReachesCodecInHalEventOrderAfterKeyPicture() {
         val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
@@ -1146,7 +1159,7 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
-    private data class HevcFrame(
+    private class HevcFrame(
         val pts90k: Long,
         val bytes: ByteArray,
     )
@@ -1213,13 +1226,7 @@ class PlaybackFilterAdmissionTest {
                 val current = requireNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
                 if (codec == null) {
                     codec = current
-                    val format = current.inputFormat
-                    assertEquals(kind.mime, format.getString(MediaFormat.KEY_MIME))
-                    assertEquals(1920, format.getInteger(MediaFormat.KEY_WIDTH))
-                    assertEquals(1080, format.getInteger(MediaFormat.KEY_HEIGHT))
-                    val csd = requireNotNull(format.getByteBuffer("csd-0")).duplicate()
-                    val csdBytes = ByteArray(csd.remaining()).also { csd.get(it) }
-                    assertEquals(csdSha256, sha256(csdBytes))
+                    assertHevcFixtureFormat(current.inputFormat, kind, csdSha256)
                     postCodecCallback(current, 1, 0, null)
                     assertTrue(Shadow.extract<NativeCodec>(current).inputQueued.await(5, TimeUnit.SECONDS))
                     fixture.drain()
@@ -1237,6 +1244,21 @@ class PlaybackFilterAdmissionTest {
             }
             assertTrue(fixture.failures.isEmpty())
         }
+    }
+
+    private fun assertHevcFixtureFormat(
+        format: MediaFormat,
+        kind: PlaybackPipeline.VideoCodecKind,
+        csdSha256: String,
+    ) {
+        assertEquals(kind.mime, format.getString(MediaFormat.KEY_MIME))
+        assertEquals(1920, format.getInteger(MediaFormat.KEY_WIDTH))
+        assertEquals(1080, format.getInteger(MediaFormat.KEY_HEIGHT))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, format.getInteger(MediaFormat.KEY_PROFILE))
+        assertEquals(MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41, format.getInteger(MediaFormat.KEY_LEVEL))
+        val csd = requireNotNull(format.getByteBuffer("csd-0")).duplicate()
+        val csdBytes = ByteArray(csd.remaining()).also { csd.get(it) }
+        assertEquals(csdSha256, sha256(csdBytes))
     }
 
     private fun hevcHeaders(): List<ByteArray> =

@@ -72,28 +72,35 @@ internal class CodecHeaderProbe(
                 hevcInputStartsAtBoundary = byte == 1 && offset >= 2
                 leadingZeros = false
             }
-            val candidate =
-                when (kind) {
-                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> {
-                        scanFixedHeader(byte)?.let { Candidate.Header(it) }
-                    }
-
-                    Kind.AVC -> {
-                        scanNal(byte, offset)?.let { Candidate.Header(it) }
-                    }
-
-                    Kind.HEVC -> {
-                        scanNal(byte, offset)?.let { hevc?.consume(it) }?.let { Candidate.Hevc(it, hevcFirstVclInInput) }
-                    }
-
-                    Kind.AAC_ADTS -> {
-                        scanAdts(byte)?.let { Candidate.Header(it) }
-                    }
-                }
+            val candidate = scanCandidate(byte, offset)
             if (candidate != null && accept(candidate)) return true
         }
         return false
     }
+
+    private fun scanCandidate(
+        byte: Int,
+        offset: Int,
+    ): Candidate? =
+        when (kind) {
+            Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> {
+                scanFixedHeader(byte)?.let { Candidate.Header(it) }
+            }
+
+            Kind.AVC -> {
+                scanNal(byte, offset)?.let { Candidate.Header(it) }
+            }
+
+            Kind.HEVC -> {
+                val nal = scanNal(byte, offset)
+                val config = nal?.let { hevc?.consume(it) }
+                config?.let { Candidate.Hevc(it, hevcFirstVclInInput) }
+            }
+
+            Kind.AAC_ADTS -> {
+                scanAdts(byte)?.let { Candidate.Header(it) }
+            }
+        }
 
     private fun resetHevcInputBoundary() {
         hevcInputStartsAtBoundary = false

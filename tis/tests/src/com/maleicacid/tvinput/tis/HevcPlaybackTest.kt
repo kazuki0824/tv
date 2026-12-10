@@ -49,7 +49,8 @@ class HevcPlaybackTest {
 
     @Test fun hevcProfileAndLevelReachMediaFormatWithoutMimeOnlyFallback() {
         val parts = hevcHeaders()
-        for ((id, profile) in listOf(1 to CodecProfileLevel.HEVCProfileMain, 2 to CodecProfileLevel.HEVCProfileMain10)) {
+        val profiles = listOf(1 to CodecProfileLevel.HEVCProfileMain, 2 to CodecProfileLevel.HEVCProfileMain10)
+        for ((id, profile) in profiles) {
             val format = requireNotNull(format(listOf(parts[0], sps(1920, 1080, profileIdc = id), parts[2])))
             assertEquals(profile, format.getInteger(MediaFormat.KEY_PROFILE))
             assertEquals(CodecProfileLevel.HEVCMainTierLevel41, format.getInteger(MediaFormat.KEY_LEVEL))

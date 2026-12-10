@@ -17,8 +17,10 @@ internal class HevcConfigParser {
     ) {
         override fun equals(other: Any?): Boolean =
             this === other ||
-                (other is Config && width == other.width && height == other.height &&
-                    profileTierLevel == other.profileTierLevel && csd.contentEquals(other.csd))
+                (
+                    other is Config && width == other.width && height == other.height &&
+                        profileTierLevel == other.profileTierLevel && csd.contentEquals(other.csd)
+                )
 
         override fun hashCode(): Int {
             var result = width

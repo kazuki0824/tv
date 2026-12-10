@@ -93,7 +93,7 @@ internal object CodecFormatPolicy {
             when (value.profileIdc) {
                 1 -> CodecProfileLevel.HEVCProfileMain
                 2 -> CodecProfileLevel.HEVCProfileMain10
-                else -> throw UnsupportedCodecFormat("未対応のHEVC profileです: $value")
+                else -> null
             }
         val level =
             when (value.levelIdc) {
@@ -104,8 +104,11 @@ internal object CodecFormatPolicy {
                 93 -> CodecProfileLevel.HEVCMainTierLevel31
                 120 -> CodecProfileLevel.HEVCMainTierLevel4
                 123 -> CodecProfileLevel.HEVCMainTierLevel41
-                else -> throw UnsupportedCodecFormat("未対応のHEVC levelです: $value")
+                else -> null
             }
+        if (profile == null || level == null) {
+            throw UnsupportedCodecFormat("未対応のHEVC profile/levelです: $value")
+        }
         format.setInteger(MediaFormat.KEY_PROFILE, profile)
         format.setInteger(MediaFormat.KEY_LEVEL, level)
     }

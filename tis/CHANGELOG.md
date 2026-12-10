@@ -7,6 +7,7 @@
 - HEVC回帰試験を本番probe経由へ接続し、複数ID、到着順6通り、参照欠落、layer衝突、全入力境界、最大PPS ID、slice切断、全parameter setのescape、TemporalId、reset、同一ID更新、映像本体の非保持と構成上限を追加した。共有の実x265ヘッダー素材を使用し、ホストCIの期待値を373件から385件へ更新した。
 - `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、Main10/HDR、実復号の適合確認へ範囲を広げない。
 - HEVC構成前のcallback容量・入力予算超過を既存の停止・解放へ接続し、欠落後の旧受付と構成表の再利用を禁止した。closeの未構成時resetを共通化し、IRAP/TSA/STSAのTemporalId検証をH.265 V11 §7.4.2.2に合わせた。回帰試験を追加した。65f811cのホスト385件は成功。Robolectricの容量拒否試験でdrain用slotまで試験自身が予約して失敗したため、拒否条件を保ったままmarker用slotを残すよう是正した。ktlint・detektの行長/連鎖記法指摘も是正した。
+- profile・初回投入境界変更のktlint/detekt指摘を、候補走査・能力写像・試験の処理境界の整理と整形で是正した。抑止や閾値変更は追加していない。
 - ffmpeg/libx265で合成した5画面のHEVC TSと独立期待値を追加し、既存のHAL実TS実行器のHEVCモードとAndroid境界回帰へ接続した。HALの配送descriptorからrangeとPTSを取得して初回投入・CSD・元LinearBlock・順序を検証する。
 - HEVCの構成収集と初回投入を区別し、IDR/CRAの先頭sliceが元event内の最初のVCLである場合だけ構成・投入する。先行非key eventを解放してCSD選択に必要な有限probeだけを維持し、旧eventをFIFOで投入しない。1080/I非IRAP再捕捉の実decoder適合をr52受入条件として明記した。Android境界の対照試験を更新した。
 - HEVC SPSからprofile/tier/levelを取得し、Main/Main10・Main tierの能力照合値をMediaFormatへ設定する。対象releaseの1080系Main10を開発規則に明記し、写像不能値は既存の未対応診断へ接続した。回帰試験を追加した。
