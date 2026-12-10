@@ -92,9 +92,19 @@ VTS XML/profileで使用する機能とcapabilityで宣言する機能は一致�
 
 #### Section Filter 同時利用能力と製品資源閉包
 
-本製品の product-default `DemuxCapabilities.numSectionFilter` は **16** とする。この値は PID 数ではなく同時に Live にできる Section Filter object 数であり、同一 PID に対して条件の異なる Filter object を複数開く場合は各 object を1件として数える。TIS が各用途で何個の Filter object を同時所有するかという具体的 runtime 構成は `tis/DESIGN_JA.md` を正とし、本書では再定義しない。
+本製品の product-default `DemuxCapabilities.numSectionFilter` は **30** とする。この値は PID 数ではなく同時に Live にできる Section Filter object 数であり、同一 PID に対して条件の異なる Filter object を複数開く場合は各 object を1件として数える。TIS が各用途で何個の Filter object を同時所有するかという具体的 runtime 構成は `tis/DESIGN_JA.md` を正とし、本書では再定義しない。
 
-product-default の能力閉包は、16件の Section Filter を公開したまま既存の非Section能力を縮退させないことを要件とする。製品の上限はFMQ **288 MiB**、後片付け **176枠**である。起動時は公開SECTION数に対応する追跡数と、選択した各用途の個数に応じたbyte予算を算出する。Frontendが0〜6件ならFMQは288 MiB、7件なら284 MiB、8件なら280 MiBとなる。8 frontend を公開する構成では TS=32、SECTION=16、PCR=4、PES=4、AUDIO=1、VIDEO=1、Playback DVR=8、Record DVR=6 を同時に閉じる。frontend が少ない構成では解放された共有枠に応じて Record DVR は6を超えてよく、frontend 0件では Record DVR=8 を許容する。SECTION能力の拡張だけを理由に、同じfrontend構成で従来確保できていた非Section能力を追加で縮退させない。
+#238のライブ視聴と独立したEPG二系統（#273）に対し、同時使用の検証範囲を次のFilter objectで算定する。TISの固定TS回帰にあるTBS1・TBS2・ワンセグの登録3サービスを、EPG一つの候補で3個の異なるPMTを開くケースの根拠とする。3系統とも地上波を選局可能な構成を含める。
+
+| 受信経路 | 初期 | 動的PMT | H-EITに追加するM/L-EIT | ECM・EMM | 計 |
+|---|---:|---:|---:|---:|---:|
+| ライブ | 7 | 1 | 2 | 2 | 12 |
+| EPG 1系統 | 4 | 3 | 2 | 0 | 9 |
+| EPG 2系統目 | 4 | 3 | 2 | 0 | 9 |
+
+ライブの初期7個はPAT、CAT、NIT、SDT/BAT、H-EIT、TDT、TOT。EPGの初期4個はPAT、NIT、SDT/BAT、H-EIT。CASの例はライブで異なるECM・EMM PIDを各1個開く場合。PX-W3U4の地上波2系統・衛星2系統では3系統のうち少なくとも1系統が衛星となるため、同じPMT/CA条件の上限は28個。30個は複数台など地上波3系統を収容する製品共通の公開数とし、受信方式をHALの予算算定で分岐させない。対象局が多いTS、さらに多いCA PID、他アプリ、解放待ちが重なる場合は共有上限に達し得る。
+
+SECTIONの14個増加に対し、選択時の4 MiB/objectでFMQ予算を56 MiB、2枠/objectで後片付け予算を28枠増やし、追跡状態を30件分用意する。保留eventの上限64件/objectでは、SECTION全体で最大1,920件（従来比896件増）となる。TISからの64 KiB/objectの要求を30件合計した実行時FMQ量は1,920 KiB。製品上限はFMQ **344 MiB**、後片付け **204枠**で、起動時に公開数から各予算を確定する。Frontendが0〜6件ならFMQは344 MiB、7件なら340 MiB、8件なら336 MiBとなる。8 Frontend時はTS=32、SECTION=30、PCR=4、PES=4、AUDIO=1、VIDEO=1、Playback DVR=8、Record DVR=6。Record DVRはFrontend 0〜6件で8、7件で7を維持する。後片付けの実行laneやcallbackの実行方式は既存の上限と経路を用いる。
 
 Playback DVRの起動時処理予算は、実行時`PlaybackConsumeTxn`のprocessing bufferと同じ`min(FMQ容量, 188×256)` bytesを対象とする。能力選択ではFMQ容量未確定のため上限48,128 bytes/Playback DVRを使用し、product-default最大8件に対する共有予算は385,024 bytesとする。実行時の`CapacityLedger.reserve_playback_processing()`はconfigure後の実FMQ容量に応じた必要量だけを予約する。DVR FMQ本体の予算は処理予算と別に管理する。
 
@@ -471,7 +481,7 @@ cleanupの再試行登録失敗では、対象の世代・完了状態、既存�
 | packet pipeline | `PacketPipeline` | `soft_demux` | packet validation・origin分類・data-path dispatchを担当し、continuity / generation stateを各canonical ownerを迂回して更新しない |
 | AV allocation | `AvSharedBacking` | `FilterHal` | イベント専用領域とactive tokenを所有する。FD番号をallocation同一性として使わない |
 
-Frontend未検出時は公開Demux 8、Filter 58、DVR 16の計82個となり、cleanup reaperの予約group上限は164となる。検出数に応じて1台につき2枠増え、6〜8台では上限176となる。予約group上限は未完実行の受付とメモリ消費を有界に保つschedulerの制御であり、物理cleanupの同時実行本数を規定しない。`ObjectCloseTxn`は世代付きのcleanup義務・物理実行権限の正本、`WorkerRuntimeReaperPending`は実際に受理されたgroupと所属キーの配送状態だけを持つ。予約groupが満杯なら型付き`Busy`を返し、未受付義務は既存`ObjectCloseTxn`へ残す。キュー投入は同じgroup予約を通るため、通信channelに別の容量上限を設けず、二重の満杯判定や第二の義務正本を作らない。公開能力の同時上限は旧世代の予約保持数の上限と同じではないため、容量不足を全体破損と同義にしない。能力選択時の1 objectあたり2枠は製品プロファイルの配分であり、旧世代を含む同時予約数は、この配分から推定せず実行時の予約上限で制限する。176は既存製品の滞留枠を維持するための容量であり、全負荷で枯渇しないという保証はない。公開能力の2倍を必須とする検証は置かず、容量の正値を検証する。製品で容量を変更する場合は、並行close時の保留ピークと枯渇後の回復を測定する。
+Frontend未検出時は公開Demux 8、Filter 72、DVR 16の計96個となり、cleanup reaperの予約group上限は192となる。検出数に応じて1台につき2枠増え、6〜8台では上限204となる。予約group上限は未完実行の受付とメモリ消費を有界に保つschedulerの制御であり、物理cleanupの同時実行本数を規定しない。`ObjectCloseTxn`は世代付きのcleanup義務・物理実行権限の正本、`WorkerRuntimeReaperPending`は実際に受理されたgroupと所属キーの配送状態だけを持つ。予約groupが満杯なら型付き`Busy`を返し、未受付義務は既存`ObjectCloseTxn`へ残す。キュー投入は同じgroup予約を通るため、通信channelに別の容量上限を設けず、二重の満杯判定や第二の義務正本を作らない。公開能力の同時上限は旧世代の予約保持数の上限と同じではないため、容量不足を全体破損と同義にしない。能力選択時の1 objectあたり2枠は製品プロファイルの配分であり、旧世代を含む同時予約数は、この配分から推定せず実行時の予約上限で制限する。製品上限204は既存能力とSECTION増分のための予約枠であり、旧世代の滞留を含む全負荷で枯渇しないという保証はない。公開能力の2倍を必須とする検証は置かず、容量の正値を検証する。製品で容量を変更する場合は、並行close時の保留ピークと枯渇後の回復を測定する。
 予約groupの返却単位は同じgroupに付加した世代付きキー全体とする。単一objectのClosed確定は、親子の未完義務、隔離報告待ち、runnerによる関連ownerの再処理まで終わったことを保証しない。Closed時点で返却するには、全キーの実行・移管完了と今後のキー追加がないことを予約ownerと同期して確定し、世代再利用と予約の競合、およびrunner側の二重返却を防ぐ必要がある。現行方式はrunner帰還時の一括返却を維持する。帰還から返却までの窓を縮めても、別groupが実行中または予約中の満杯は残るため、その競合は非同期受付で扱う。
 
 WorkerRuntimeのcleanup reaperは起動時に実行laneを2本用意し、予約枠が1件の構成では1本だけを用いる。2本は、独立した1件の回収が停止待ちでも別の1件を処理できる最小本数である。CPU数・保留予約数による増員は行わない。全laneが占有されれば残りは待機し、未完義務を保持する。予約待機と物理回収の実行を区別し、受付済みでもlane未実行なら、待機時間だけで全体停止しない。実行期限はlaneが既存予約に開始時刻を記録した時点から測る。開始後に同世代の物理回収や安全な移管を確定できない場合は、サービス全体の利用停止契約に従う。起動時に必要なlaneを確保できない回収器は公開しない。
@@ -1684,7 +1694,7 @@ ARIB依存の規範主張は、**現行日本語版の版番号**と、**今回�
 |---|---|---:|---|---:|---|---|
 | LIVE_DEMUX | サービス全体 | 8 | `CapabilitySnapshot`の値 | 0 | なし | 呼び出し側指定のFMQ容量はsnapshotの`fmqRuntimeBudgetBytes`から別transactionで予約する。 |
 | FILTER_TS | サービス全体 | 32 | `CapabilitySnapshot`の値 | 0 | なし | 呼び出し側指定のFMQ容量はsnapshotの`fmqRuntimeBudgetBytes`から別transactionで予約する。 |
-| FILTER_SECTION | サービス全体 | 16 | `CapabilitySnapshot`の値 | 0 | なし | FMQ容量に加え、各公開filterについて1個のtarget metadataと256-bit（32 byte）の配送済みbitmapをSECTION閉包から予約する。section payloadは逐次配送し、table全体のpayload領域を別途予約しない。 |
+| FILTER_SECTION | サービス全体 | 30 | `CapabilitySnapshot`の値 | 0 | なし | FMQ容量に加え、各公開filterについて1個のtarget metadataと256-bit（32 byte）の配送済みbitmapをSECTION閉包から予約する。section payloadは逐次配送し、table全体のpayload領域を別途予約しない。 |
 | FILTER_AUDIO | サービス全体 | 4 | `CapabilitySnapshot`の値 | 0 | なし | 通常Filter FMQは所有しない。実payloadのサイズでイベント専用領域を割り当て、起動時には先取りしない。 |
 | FILTER_VIDEO | サービス全体 | 4 | `CapabilitySnapshot`の値 | 0 | なし | 通常Filter FMQは所有しない。実payloadのサイズでイベント専用領域を割り当て、起動時には先取りしない。 |
 | FILTER_PES | サービス全体 | 4 | `CapabilitySnapshot`の値 | 0 | なし | 有効な明示`streamId 0..255`とwildcard `0xFFFF`を同じPES capabilityで扱う。宣言長ありPESは宣言長+6 byteをPES実行時台帳からclaimし、映像`0xE0..0xEF`の長さ0 PESは`MAX_PES_BUFFER_BYTES`と同台帳の上限内で組み立てる。stream ID別の非公開capabilityを設けない。 |
