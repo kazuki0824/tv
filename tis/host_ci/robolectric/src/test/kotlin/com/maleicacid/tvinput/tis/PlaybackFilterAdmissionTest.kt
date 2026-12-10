@@ -763,8 +763,8 @@ class PlaybackFilterAdmissionTest {
         val probe = CodecHeaderProbe(CodecHeaderProbe.Kind.MPEG_AUDIO)
         val formats = mutableListOf<MediaFormat?>()
 
-        fun accept(candidate: ByteArray): Boolean {
-            val format = PlaybackPipeline.EsHeaderParser.mpegAudioFormat(candidate)
+        fun accept(candidate: CodecHeaderProbe.Candidate): Boolean {
+            val format = PlaybackPipeline.EsHeaderParser.mpegAudioFormat((candidate as CodecHeaderProbe.Candidate.Header).bytes)
             formats.add(format)
             return format != null
         }
