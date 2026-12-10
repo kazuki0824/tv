@@ -15,9 +15,13 @@ internal class CodecHeaderProbe(
     enum class Kind { MPEG2_VIDEO, AVC, HEVC, AAC_ADTS, MPEG_AUDIO }
 
     sealed interface Candidate {
-        class Header(val bytes: ByteArray) : Candidate
+        class Header(
+            val bytes: ByteArray,
+        ) : Candidate
 
-        class Hevc(val config: HevcConfigParser.Config) : Candidate
+        class Hevc(
+            val config: HevcConfigParser.Config,
+        ) : Candidate
     }
 
     private val recent = ByteArray(if (kind == Kind.MPEG2_VIDEO) 8 else 4)
