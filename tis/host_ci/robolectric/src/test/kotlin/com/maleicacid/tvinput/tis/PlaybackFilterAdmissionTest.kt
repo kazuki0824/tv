@@ -2324,6 +2324,105 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
+    fun deferredFatalSurvivesSuccessfulRenderDuringFailureStop() {
+        checkDeferredFatalDuringFailureStop(
+            renderFailure = null,
+            expected = PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR,
+        )
+    }
+
+    @Test
+    @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
+    fun deferredFatalDuringFailureStopRespectsNoInitReclaimAndGeneration() {
+        checkDeferredFatalDuringFailureStop(
+            renderFailure = codecException(-19, 0),
+            expected = PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR,
+        )
+        checkDeferredFatalDuringFailureStop(
+            renderFailure = codecException(MediaCodec.CodecException.ERROR_RECLAIMED, 0),
+            expected = PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+        )
+        checkDeferredFatalDuringFailureStop(
+            renderFailure = null,
+            expected = PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR,
+            stale = true,
+        )
+    }
+
+    // 同じ描画・停止経路で、終端理由を変える条件だけを切り替える。
+    @Suppress("LongMethod")
+    private fun checkDeferredFatalDuringFailureStop(
+        renderFailure: MediaCodec.CodecException?,
+        expected: PlaybackPipeline.PlaybackUnavailableReason,
+        stale: Boolean = false,
+    ) {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val sync = MediaSync()
+            val nativeSync = Shadow.extract<PlaybackMediaSyncReleaseTest.NativeMediaSync>(sync)
+            ReflectionHelpers.setField(fixture.pipeline, "mediaSync", sync)
+            nativeSync.playing = true
+            val fatal = codecException(Int.MIN_VALUE, 0)
+            val recoverable = codecException(-110, 2)
+            var renderAttempts = 0
+            var discardAttempts = 0
+            native.onOutputRelease = {
+                renderAttempts++
+                check(nativeSync.resumeRender.await(15, TimeUnit.SECONDS))
+                renderFailure?.let { throw it }
+            }
+            native.onDiscard = { discardAttempts++ }
+
+            try {
+                postCodecCallback(codec, 2, 13, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+                postCodecCallback(codec, 3, 0, fatal)
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                fixture.drain()
+                assertTrue(fixture.unavailable.isEmpty())
+
+                // 停止処理のMediaSync.flushで待機中の描画を完了させる。
+                if (stale) {
+                    fixture.executor.callControl(5_000L) {
+                        ReflectionHelpers.setField(fixture.pipeline, "playbackGeneration", 8L)
+                        fixture.invoke(
+                            "failPlayback",
+                            8L,
+                            PlaybackPipeline.PlaybackUnavailableReason.RECOVERABLE_CODEC_ERROR,
+                            recoverable.diagnosticInfo,
+                        )
+                    }
+                } else {
+                    postCodecCallback(codec, 3, 0, recoverable)
+                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                }
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+                fixture.drain()
+
+                assertEquals(1, renderAttempts)
+                assertEquals(0, discardAttempts)
+                assertEquals(1, native.decoderReleases)
+                val failure = fixture.unavailable.single()
+                assertEquals(expected, failure.reason)
+                val cause =
+                    when (expected) {
+                        PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR -> fatal
+                        PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED -> requireNotNull(renderFailure)
+                        else -> recoverable
+                    }
+                assertEquals(cause.diagnosticInfo, failure.detail)
+                assertEquals(if (stale) 8L else 7L, failure.generation)
+            } finally {
+                nativeSync.resumeRender.countDown()
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class])
     fun obsoleteRenderSurfaceHandlesBothCallbackOrdersAndReclaim() {
         val unknown = Int.MIN_VALUE
         val reclaimed = MediaCodec.CodecException.ERROR_RECLAIMED
