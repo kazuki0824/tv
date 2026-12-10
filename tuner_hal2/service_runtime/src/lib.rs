@@ -2213,6 +2213,91 @@ mod tests {
     }
 
     #[test]
+    fn live_and_two_epg_demuxes_share_the_published_section_capacity() {
+        let (capabilities, _) = CapabilitySnapshot::compose_for_frontends(&[1, 2, 3, 4]).unwrap();
+        for section_counts in [[12, 9, 9], [9, 9, 12]] {
+            let mut runtime = TunerServiceRuntime::from_capability_snapshot_for_test(capabilities);
+            let RootQueryResponse::DemuxCapabilities(reported) = runtime
+                .execute_root_query(RootQueryRequest::DemuxCapabilities)
+                .unwrap()
+            else {
+                panic!("getDemuxCapsの応答ではありません");
+            };
+            assert_eq!(reported.num_section_filter, 30);
+            assert_eq!(reported.num_bytes_in_section_filter, 16);
+            let runtime = Arc::new(Mutex::new(runtime));
+            let mut demuxes = Vec::new();
+            for _ in section_counts {
+                demuxes.push(
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_demux_root_object(AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenDemux,
+                        })
+                        .unwrap(),
+                );
+            }
+            let open = |index: usize, open_type| {
+                let demux = &demuxes[index];
+                ObjectMethodUseCase::execute_after_live(
+                    &runtime,
+                    demux.object_id(),
+                    demux.generation(),
+                    AidlObjectKind::Demux,
+                    || -> Result<_, HalError> {
+                        let request = OpenFilterRequest {
+                            open_type,
+                            buffer_size: 64 * 1024,
+                            callback_present: false,
+                        };
+                        Ok((
+                            AidlMethodCall::DemuxOpenFilter(RuntimeExecutableRequest::OpenFilter(
+                                request.clone(),
+                            )),
+                            request,
+                        ))
+                    },
+                    |runtime, dispatch, request| {
+                        runtime
+                            .child_open_txn()
+                            .open_filter_child_runtime_for_demux_object(
+                                demux.object_id(),
+                                demux.generation(),
+                                &request,
+                                dispatch,
+                            )
+                    },
+                )
+            };
+
+            for (index, count) in section_counts.into_iter().enumerate() {
+                for _ in 0..count {
+                    open(index, FilterOpenType::TsSection).unwrap();
+                }
+            }
+            assert!(matches!(
+                open(0, FilterOpenType::TsSection),
+                Err(ObjectMethodUseCaseBuildError::Runtime(
+                    HalError::Unsupported(_)
+                ))
+            ));
+            open(0, FilterOpenType::TsRaw).unwrap();
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .registry()
+                    .filter_open_type_count(FilterOpenType::TsSection)
+                    .unwrap(),
+                30
+            );
+        }
+    }
+
+    #[test]
     fn playback_dvr_filter_link_is_typed_unavailable() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.allocate_demux_runtime().unwrap();

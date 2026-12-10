@@ -7,6 +7,12 @@ use maleicacid_tuner_hal2_demux::{DvrKind, FilterOpenType, MAX_PES_BUFFER_BYTES}
 const MIB: usize = 1024 * 1024;
 const DEMUX_FILTER_MAIN_TYPE_TS: i32 = 1;
 
+// ライブは初期7、PMT 1、追加M/L-EIT 2、ECM/EMM各1。EPGは各々初期4、対象PMT 3、追加M/L-EIT 2。
+const PRODUCT_SECTION_FILTERS: i32 = 12 + 9 + 9;
+const EXTRA_SECTION_FILTERS: usize = (PRODUCT_SECTION_FILTERS - 16) as usize;
+const FMQ_BYTES_PER_UNIT: usize = 4 * MIB;
+const CLEANUP_SLOTS_PER_OBJECT: usize = 2;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublicDemuxCapability {
     pub id: i32,
@@ -61,7 +67,7 @@ impl CapabilitySnapshot {
             num_record: 8,
             num_playback: 8,
             num_ts_filter: 32,
-            num_section_filter: 16,
+            num_section_filter: PRODUCT_SECTION_FILTERS,
             // TS audio は producer 側の frame/sample 関連付けにより、PTS header が
             // 疎な PES でも event-associated timestamp を確定できる。
             num_audio_filter: 1,
@@ -70,13 +76,13 @@ impl CapabilitySnapshot {
             num_pes_filter: 4,
             num_pcr_filter: 4,
             filter_pending_event_capacity_per_filter: 64,
-            fmq_runtime_budget_bytes: 288 * MIB,
+            fmq_runtime_budget_bytes: 288 * MIB + EXTRA_SECTION_FILTERS * FMQ_BYTES_PER_UNIT,
             pes_max_bytes_per_filter: MAX_PES_BUFFER_BYTES,
             // 固定PES予算はTsPes専用。AV payloadは実割当の成否で扱う。
             pes_runtime_budget_bytes: 4 * MIB,
             // 実processing bufferは1 DVRにつき最大256 TSパケット分（256 × 188バイト）。実行時ledgerと同じ算定式を使う。
             playback_processing_budget_bytes: 8 * required_playback_processing_bytes(usize::MAX),
-            cleanup_reaper_capacity: 176,
+            cleanup_reaper_capacity: 176 + EXTRA_SECTION_FILTERS * CLEANUP_SLOTS_PER_OBJECT,
             cleanup_retry_schedule_ms: [0, 10, 100, 1_000],
             cleanup_terminal_deadline_ms: 30_000,
             worker_io_deadline_ms: 2_000,
@@ -98,7 +104,7 @@ impl CapabilitySnapshot {
         }
 
         // 全種別が後片付け枠を2つずつ使う。製品上限ではこれが最初に尽きる共有資源。
-        let object_limit = snapshot.cleanup_reaper_capacity / 2;
+        let object_limit = snapshot.cleanup_reaper_capacity / CLEANUP_SLOTS_PER_OBJECT;
         ids.truncate(object_limit);
         let mut remaining = i32::try_from(object_limit - ids.len())
             .map_err(|_| HalError::CapabilitySelectionFailed("製品の公開個数が範囲外です"))?;
@@ -143,7 +149,7 @@ impl CapabilitySnapshot {
             + 2 * snapshot.num_pes_filter
             + snapshot.num_playback
             + snapshot.num_record;
-        let fmq_bytes = fmq_units as usize * 4 * MIB;
+        let fmq_bytes = fmq_units as usize * FMQ_BYTES_PER_UNIT;
         let pes_bytes = snapshot.num_pes_filter as usize * snapshot.pes_max_bytes_per_filter;
         let playback_bytes =
             snapshot.num_playback as usize * required_playback_processing_bytes(usize::MAX);
@@ -158,7 +164,8 @@ impl CapabilitySnapshot {
         snapshot.fmq_runtime_budget_bytes = fmq_bytes;
         snapshot.pes_runtime_budget_bytes = pes_bytes;
         snapshot.playback_processing_budget_bytes = playback_bytes;
-        snapshot.cleanup_reaper_capacity = 2 * (object_limit - remaining as usize);
+        snapshot.cleanup_reaper_capacity =
+            CLEANUP_SLOTS_PER_OBJECT * (object_limit - remaining as usize);
         snapshot
             .validate_dependency_closures()
             .map_err(|_| HalError::CapabilitySelectionFailed("能力閉包の横断検査に失敗しました"))?;
@@ -579,7 +586,7 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(
             (snapshot.num_ts_filter, snapshot.num_section_filter),
-            (32, 16)
+            (32, 30)
         );
         assert_eq!(
             (
@@ -590,22 +597,22 @@ mod tests {
             (1, 1, 4)
         );
         assert_eq!((snapshot.num_playback, snapshot.num_record), (8, 6));
-        assert_eq!(snapshot.cleanup_reaper_capacity, 176);
+        assert_eq!(snapshot.cleanup_reaper_capacity, 204);
         snapshot.validate_dependency_closures().unwrap();
     }
 
     #[test]
     fn declared_product_profiles_fit_the_shared_cleanup_budget() {
         for (frontend_count, expected_record, fmq_mib, reaper) in [
-            (0, 8, 288, 164),
-            (1, 8, 288, 166),
-            (2, 8, 288, 168),
-            (3, 8, 288, 170),
-            (4, 8, 288, 172),
-            (5, 8, 288, 174),
-            (6, 8, 288, 176),
-            (7, 7, 284, 176),
-            (8, 6, 280, 176),
+            (0, 8, 344, 192),
+            (1, 8, 344, 194),
+            (2, 8, 344, 196),
+            (3, 8, 344, 198),
+            (4, 8, 344, 200),
+            (5, 8, 344, 202),
+            (6, 8, 344, 204),
+            (7, 7, 340, 204),
+            (8, 6, 336, 204),
         ] {
             let frontend_ids = (1..=frontend_count).rev().collect::<Vec<_>>();
             let (snapshot, selected) =
@@ -622,7 +629,7 @@ mod tests {
                     snapshot.num_section_filter,
                     snapshot.num_pcr_filter
                 ),
-                (32, 16, 4)
+                (32, 30, 4)
             );
             assert_eq!(
                 (
@@ -645,14 +652,14 @@ mod tests {
 
     #[test]
     fn exhausted_object_budget_keeps_only_the_highest_priority_capabilities() {
-        let ids = (1..=87).collect::<Vec<_>>();
+        let ids = (1..=101).collect::<Vec<_>>();
         let (snapshot, selected) = CapabilitySnapshot::compose_for_frontends(&ids).unwrap();
         assert_eq!(selected, ids);
         assert_eq!(snapshot.public_demux_ids().unwrap(), vec![1]);
         assert_eq!(snapshot.public_demux_filter_caps().unwrap(), 0);
         assert_eq!((snapshot.num_playback, snapshot.num_record), (0, 0));
         assert_eq!(snapshot.fmq_runtime_budget_bytes, 0);
-        assert_eq!(snapshot.cleanup_reaper_capacity, 176);
+        assert_eq!(snapshot.cleanup_reaper_capacity, 204);
         assert!(CapabilitySnapshot::compose_for_frontends(&[1, 1]).is_err());
     }
 
@@ -661,7 +668,7 @@ mod tests {
         let (snapshot, ids) = CapabilitySnapshot::compose_for_frontends(&[]).unwrap();
         assert!(ids.is_empty());
         assert_eq!((snapshot.num_playback, snapshot.num_record), (8, 8));
-        assert_eq!(snapshot.fmq_runtime_budget_bytes, 288 * MIB);
+        assert_eq!(snapshot.fmq_runtime_budget_bytes, 344 * MIB);
         snapshot.validate_dependency_closures().unwrap();
     }
 
