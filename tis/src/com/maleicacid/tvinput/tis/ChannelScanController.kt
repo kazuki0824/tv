@@ -158,7 +158,7 @@ class ChannelScanController(
             context,
             inputId,
             tunerPriorityHintUseCase(scanPurpose),
-            notifyResourceLossBeforeTuneAccepted = epgRefresh,
+            epgRefresh = epgRefresh,
         )
     private val ingestController = SectionIngestController(engine)
     private val cancelled = cancelRequested

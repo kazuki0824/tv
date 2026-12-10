@@ -26,6 +26,21 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35], shadows = [NativeTuner::class, NativeFilter::class, NativeTrm::class])
 class TerrestrialEitFilterBudgetTest {
     @Test
+    fun epgInitialFiltersExcludeCatAndBroadcastClock() {
+        val epgPids = setOf(TsPid.PAT, TsPid.NIT, TsPid.SDT_BAT, TsPid.EIT)
+        val otherPids = epgPids + setOf(TsPid.CAT, TsPid.TDT)
+        for (purpose in ScanPurpose.entries) {
+            withScanController(purpose) { tuner, engine ->
+                check(tuner.tuneForScan(terrestrial()) { engine.reset() }.success)
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                val epg = purpose == ScanPurpose.BOOT_EPG_SYNC || purpose == ScanPurpose.PERIODIC_EPG_REFRESH
+                check(filters.keys == if (epg) epgPids else otherPids)
+                check(filters.values.sumOf { it.size } == if (epg) 4 else 7)
+            }
+        }
+    }
+
+    @Test
     fun bootWithTenProgramMapsOpensOnlyTargetAndCollectsItsPf() {
         val target = ServiceKey(0x22, 0x11, 1)
         withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
@@ -108,7 +123,8 @@ class TerrestrialEitFilterBudgetTest {
             val sdk = checkNotNull(NativeTuner.current)
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             sdk.sectionFilterCount = 16
-            var otherDemux = 8
+            // EPGの初期4個と対象PMT1個で共有上限に達する。
+            var otherDemux = 11
             var denied = 0
             sdk.sectionFilterCapacityReached = {
                 val full = otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount

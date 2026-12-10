@@ -561,7 +561,7 @@ Direct Boot保留の正式状態を`DirectBootEpgPending`とする。`DirectBoot
 
 ## CAS plugin 仮実装境界
 
-CAS plugin 仮実装のまま scrambled サービスを平文ライブ視聴再生成功として扱ってはならない。scrambled unsupported サービスでも、PMT/CAT/CA情報と診断を使って EPG / Programs / レーティング / provider-data は更新する。ただし CAS key トークンを提供できない状態では再生成功にせず、CAS起因の unavailable のみ `VIDEO_UNAVAILABLE_REASON_CAS_UNKNOWN` へ map する。初回映像到達timeout、filter start failure、非対応stream、codec失敗、audio失敗はCAS unknownにmapしない。
+CAS plugin 仮実装のまま scrambled サービスを平文ライブ視聴再生成功として扱ってはならない。scrambled unsupported サービスでも、PMT等で得た局単位のCA情報と診断を使って EPG / Programs / レーティング / provider-data は更新する。CAT由来のEMMはライブCASの入力とする。ただし CAS key トークンを提供できない状態では再生成功にせず、CAS起因の unavailable のみ `VIDEO_UNAVAILABLE_REASON_CAS_UNKNOWN` へ map する。初回映像到達timeout、filter start failure、非対応stream、codec失敗、audio失敗はCAS unknownにmapしない。
 
 CAS可否はcurrent `ServiceSemanticFacts`とcurrent CAS implementation/capabilityからTISが算出する。provider-dataに保存するのはCA descriptor/free_CA_mode等の意味事実だけであり、旧`unsupportedCas` / `clearLivePlaybackSupported` / `publishStateSource`をcurrent判定へ再利用しない。
 
@@ -872,6 +872,8 @@ SetupActivity は自分が開始した `SETUP_SCAN` purpose かつ同一 scan ge
 チャンネル保守は、ライブセッション、セッション生成、再生pipeline、走査がいずれも実行中でなければ開始できる。ライブセッション生成時に実行中のチャンネル保守は停止する。setupは従来の単独走査とUI状態を持つ。
 
 起動時・日次EPGは巡回単位で一度に1件を受け付ける。同一巡回で、周波数・放送方式・selector・衛星bandでまとめた選局先を最大2本の独立した `Tuner(BACKGROUND)` で取得する。各収集が自身のController、SI engine、Filter、公開世代を所有する。選局先を一度ずつ取り出し、他TSの既存補完条件で公開が確定した未着手の衛星候補は省略できる。視聴セッションの存在と生成はEPGの受付・一括取消しの条件に使わない。Frontendの割当と回収はAndroidに委ね、TISで空きを数えない。同一巡回で回収された収集は終了する。複数収集を開始した巡回で回収または選局利用不可を観測したときは、同用途の次の巡回を一度だけ逐次で行う。
+
+起動時・日次EPGは初期FilterとしてPAT、NIT、SDT/BAT、H-EITの4 objectを開き、対象局のPMTと宣言されたEIT層を追加する。番組時刻はEITのイベント、番組のCA事実と局別診断はPMTに由来する。これらの巡回ではCATと放送時計用のTDT/TOTを購読しない。CAT由来のEMMとTDT/TOTによる放送時計は従来のライブ経路を使う。setupとチャンネル保守の初期購読は維持する。
 
 Job停止は同じ巡回世代の全収集を取り消す。回収・取消しを観測した収集は、Writerの公開待ちと個々のProvider書込み開始時にも世代を照合する。発行済みのProvider batchは結果が戻り得る。旧世代の追加batchと完了集計を止め、子の後片付けと結果を集約してJobを終端する。起動時の未完了は `DirectBootEpgPending` とJobSchedulerによる再試行、日次の未取得は次の設定時刻で再評価する。日次は起動時の保留状態を設定・解除しない。
 
