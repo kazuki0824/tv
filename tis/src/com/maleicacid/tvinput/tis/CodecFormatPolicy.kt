@@ -95,23 +95,26 @@ internal object CodecFormatPolicy {
                 2 -> CodecProfileLevel.HEVCProfileMain10
                 else -> null
             }
-        val level =
-            when (value.levelIdc) {
-                30 -> CodecProfileLevel.HEVCMainTierLevel1
-                60 -> CodecProfileLevel.HEVCMainTierLevel2
-                63 -> CodecProfileLevel.HEVCMainTierLevel21
-                90 -> CodecProfileLevel.HEVCMainTierLevel3
-                93 -> CodecProfileLevel.HEVCMainTierLevel31
-                120 -> CodecProfileLevel.HEVCMainTierLevel4
-                123 -> CodecProfileLevel.HEVCMainTierLevel41
-                else -> null
-            }
+        val level = hevcMainTierLevel(value.levelIdc)
         if (profile == null || level == null) {
             throw UnsupportedCodecFormat("未対応のHEVC profile/levelです: $value")
         }
         format.setInteger(MediaFormat.KEY_PROFILE, profile)
         format.setInteger(MediaFormat.KEY_LEVEL, level)
     }
+
+    @Suppress("MagicNumber")
+    private fun hevcMainTierLevel(levelIdc: Int): Int? =
+        when (levelIdc) {
+            30 -> CodecProfileLevel.HEVCMainTierLevel1
+            60 -> CodecProfileLevel.HEVCMainTierLevel2
+            63 -> CodecProfileLevel.HEVCMainTierLevel21
+            90 -> CodecProfileLevel.HEVCMainTierLevel3
+            93 -> CodecProfileLevel.HEVCMainTierLevel31
+            120 -> CodecProfileLevel.HEVCMainTierLevel4
+            123 -> CodecProfileLevel.HEVCMainTierLevel41
+            else -> null
+        }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
