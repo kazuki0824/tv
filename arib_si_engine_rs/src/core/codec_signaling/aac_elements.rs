@@ -393,13 +393,10 @@ impl Window {
             return None;
         }
         let (long, small) = match frequency {
-            0 | 1 => (LONG_96K, SHORT_64K),
-            2 => (LONG_64K, SHORT_64K),
             3 | 4 => (LONG_48K, SHORT_48K),
             5 => (LONG_32K, SHORT_48K),
             6 | 7 => (LONG_24K, SHORT_24K),
-            8..=10 => (LONG_16K, SHORT_16K),
-            11 | 12 => (LONG_8K, SHORT_8K),
+            8 => (LONG_16K, SHORT_16K),
             _ => return None,
         };
         let offsets = if short { small } else { long };
