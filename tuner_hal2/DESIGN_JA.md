@@ -513,7 +513,7 @@ AVのPES組立は既存`PesAssembler::push_av`、汎用PES filterは`PesAssemble
 | 圧縮IPとIP再組立て | demux内の圧縮context状態、IP fragment集合（必要になった範囲だけ） | context/sequence/未完成fragment、既存世代・容量・失効 |
 | MMTP packet検証と配送分配 | 既存demux parser、source relation経路 | packet header検証はstateless、連続性は検証済みflow/pidの既存入力状態 |
 | signaling再組立て | demuxのMMTP入力状態 | flow/pid別の有限message fragment状態、完成messageを必要なSECTIONへ分配 |
-| MPU/MFU/AU・時刻関連 | 既存AV配送とFilterRuntime | 対象assetの未完組立て・確定時刻descriptor、必要なpayload形式変換 |
+| MPU/MFU/AU・伝送情報関連 | 既存AV配送とFilterRuntime | 対象assetの未完組立て・確定MPT伝送情報（時刻とLATM変換用ASC）、必要なpayload形式変換。情報の関連付け・失効と時刻算出条件は公開正本に従う |
 | 共通MMT時計 | demux/source世代の時計状態 | 有効NTP anchor。TS PCRとは異なる時計入力。asset別に複製しない |
 | link・切替・資源 | 既存SourceBoundaryTxn / StreamBoundaryTxn、CapabilitySnapshot / CapacityLedger | 同じ関係・世代・予約・cleanup、独立台帳なし |
 | FMQ/MediaEvent | 既存queue/callback/AV owner | 完成単位の配送。SI意味解析を行わない |
