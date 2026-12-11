@@ -8536,7 +8536,6 @@ class PlaybackFilterAdmissionTest {
         fun getCanonicalName(): String = registeredName
 
         val inputQueued = CountDownLatch(1)
-        var lastInputOffset = 0
         var lastInputSize = 0
         var lastInputOffset = -1
         var lastInputPtsUs = 0L
@@ -8600,7 +8599,6 @@ class PlaybackFilterAdmissionTest {
         ) {
             assertEquals(1, bufferInfos.size)
             val info = bufferInfos.single() as MediaCodec.BufferInfo
-            lastInputOffset = info.offset
             lastInputSize = info.size
             lastInputOffset = info.offset
             lastInputPtsUs = info.presentationTimeUs
