@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 
 /**
  * MediaFormatの構成に必要なヘッダだけを保存する。ESやaccess unitの組立て・queue境界は扱わない。
- * AVC/HEVCはconfig NAL、MPEG-2 videoとMPEG audioは固定長headerだけを対象とする。
+ * AVC/HEVCはconfig NAL、HEVCは参照ID用のslice先頭、MPEG-2 videoとMPEG audioは固定長headerを対象とする。
  * 規格ヘッダの固定長・ビットマスクを対応する構文と直接照合する。
  */
 @Suppress("MagicNumber")
@@ -64,12 +64,11 @@ internal class CodecHeaderProbe(
         while (input.hasRemaining()) {
             val offset = input.position() - start
             val byte = input.get().toInt() and 0xff
-            val candidate =
-                when (kind) {
-                    Kind.MPEG2_VIDEO, Kind.MPEG_AUDIO -> scanFixedHeader(byte)
-                    Kind.AVC, Kind.HEVC -> scanNal(byte)
-                    Kind.AAC_ADTS -> error("AACの構文検証はRustの完全フレーム判定を使います")
-                }
+            if (kind == Kind.HEVC && leadingZeros && byte != 0) {
+                hevcInputStartsAtBoundary = byte == 1 && offset >= 2
+                leadingZeros = false
+            }
+            val candidate = scanCandidate(byte, offset)
             if (candidate != null && accept(candidate)) return true
         }
         return false
@@ -95,7 +94,7 @@ internal class CodecHeaderProbe(
             }
 
             Kind.AAC_ADTS -> {
-                scanAdts(byte)?.let { Candidate.Header(it) }
+                error("AACの構文検証はRustの完全フレーム判定を使います")
             }
         }
 
@@ -223,5 +222,8 @@ internal class CodecHeaderProbe(
     private companion object {
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
         const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
+
+        // NAL header 2byte + first_slice/IRAP flagとPPS ID（最大15bit）。AUは保存しない。
+        const val HEVC_SLICE_PREFIX_BYTES = 4
     }
 }
