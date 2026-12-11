@@ -1,45 +1,13 @@
-# 日本の高度放送向け MMTP / TLV 対応
+# 日本の高度放送向け MMTP/TLV の残る設計確認
 
-## 位置付け
+製品境界・現時点で定義した契約は開発規則.md、TUNER_HAL_DESIGN_JA.md、各モジュールのDESIGN_JA.md、ARIB_SI_EPG_TvProvider投影方針.mdを正とする。本項目は現行仕様・実装進捗の正本ではない。
 
-この文書は、日本の高度放送を製品対象へ追加する場合に再設計が必要となる論点を記録する。現行製品のtransport capability / VTS profileと製品スコープは `TUNER_HAL_DESIGN_JA.md` と `開発規則.md` を正とし、本書では現行値を再掲しない。
+r52以降のJapanAdvancedMmtTlvProfileの最初の製品採用・有効化判定より前に、次の未確定の設計判断を閉じる。
 
-日本の現行2K放送が終了すること自体を確定済みの移行条件とはしない。将来、製品対象を高度広帯域衛星デジタル放送（ISDB-S3）または高度地上デジタルテレビジョン放送へ拡張し、あるいは現行TS系の対象をそれらへ置き換える場合に、本項目を再評価する。
+- 現行日本語 STD-B60/STD-B32 と調査に用いた旧英訳の適用条項差分、対象物理方式のSTD-B44/B79/B80、必要packetType・同一flowのcarrier混在と公開source relationでの完全配送可否。
+- 対象Android 15 SDK/AIDL V2でのPA/CA raw SECTIONの配送契約、個別demux割当、公式VTS artifact/variant/fixtureの確定。成立しない場合は公開APIで成立する経路を再設計し、規範契約を更新する。
+- 実際の対象局の最大構成、必要同時購読・IP fragment・圧縮context・MFU/AU保持量、NTP途絶/不連続の許容条件。正本の候補資源算定を根拠から確定し、既存TS能力と同時利用の閉包を成立させる。
+- 対象assetの実運用形式、非ADTS AACのdecoder構成・LATM変換の同値性、必要な追加形式の採否。MPU内の提示順・復号順対応の根拠または復号順累積式の等価条件を対象運用と正負fixtureで確定する。現行条件で対応できない形式を成功扱いせず、当該形式の採用判定時に契約を確定する。
+- TvProviderの対象schemaと標準列未設定表現、および高度地上frontendの公開型対応。
 
-## 将来対応が必要になる理由
-
-ARIB STD-B44 は高度広帯域衛星デジタル放送の伝送方式 ISDB-S3 を規定し、TLV をその伝送・多重化体系に含む。ARIB STD-B60 はデジタル放送における MMT（MPEG Media Transport）による映像・音声・データ等のメディアトランスポート方式を規定している。また、STD-B60 2.0 および STD-B32 4.0 以降には高度地上デジタルテレビジョン放送に関する規定が追加され、STD-B32 第3部は TLV packet による伝送を含む多重化方式を扱う。
-
-Android Tuner HAL AIDL V2 の `DemuxFilterMainType` は `TS` に加えて `MMTP`、`IP`、`TLV`、`ALP` を持つ。したがって、日本の高度放送を製品対象へ追加する場合、現行の TS-only capability をそのまま流用して対応済みとみなしてはならない。少なくとも実際に採用する放送方式と transport graph に基づき、`MMTP` / `TLV`、必要なら `IP` を含む main type と subtype の対応範囲を新たに設計する必要がある。
-
-## 再設計対象
-
-高度放送対応を採用する場合は、少なくとも次を同じ設計変更として閉じる。
-
-- `DemuxCapabilities.filterCaps` / `linkCaps` の main type 広告と、広告した pair の実接続能力
-- `openFilter()` の MMTP / TLV / IP subtype acceptance と、未対応 subtype の戻り値
-- `setDataSource()` を用いる filter chaining の必要性、接続方向、lifecycle、世代、rollback、queue / assembler 境界
-- MMTP / TLV / IP の parser、packet boundary、continuity / loss、FMQ / callback / event の所有関係
-- MMT による映像・音声・データ配送と、AOSP AV filter / `MediaEvent` への写像
-- SI / service / program 情報の取得と TIS / TvProvider への投影
-- 録画、再生、descrambler / CAS、A/V sync、timestamp の方式差分
-- frontend / backend が高度放送の物理伝送方式を実際に受信・検証できることの capability snapshot への反映
-- 対応する VTS artifact / variant / profile と、広告 capability から到達できる試験経路
-
-## 固定しない事項
-
-現時点では、次を将来仕様として先取りして固定しない。
-
-- `linkCaps` の具体値または `TLV -> MMTP` 等の具体的な接続 graph
-- `MMTP` / `TLV` / `IP` のどの subtype を必須対応とするか
-- 高度衛星放送と高度地上放送で同一の demux graph を使用すること
-- 現行 backend が追加 hardware / driver 変更なしで対応可能であること
-- 高度放送対応時にも現行 TS-only parser / SI / AV / record 経路をそのまま再利用できること
-
-これらは、対象とする放送規格の版、受信 hardware / driver、Android Tuner HAL / VTS の対象版、製品要件を固定した時点で設計する。
-
-## 非採用範囲の管理境界
-
-- 現行製品の広告capabilityは `TUNER_HAL_DESIGN_JA.md` を参照し、本項目を根拠に変更しない。
-- 本書の存在を理由に、未実装 main type を VTS profile や `filterCaps` / `linkCaps` へ先行して追加しない。
-- 日本の高度放送を製品スコープへ追加する判断が行われた場合、本書を単なる実装 TODO として消化せず、放送規格から AOSP-facing capability、data path、TIS までを横断する設計変更として再評価する。
+設計判断と規範契約が正本文書だけで一意に読める時点で本項目を削除する。実装/build/実機/VTS未実行というだけの理由で存置しない。
