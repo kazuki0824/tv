@@ -1064,7 +1064,12 @@ class PlaybackPipeline(
                                                 val sample =
                                                     runCatching { sampleFromEvent(event, isAudio) }
                                                         .getOrElse { error ->
-                                                            if (error !is RuntimeException || !isHevcVideo || event.dataLength <= 0L) throw error
+                                                            if (error !is RuntimeException ||
+                                                                !isHevcVideo ||
+                                                                event.dataLength <= 0L
+                                                            ) {
+                                                                throw error
+                                                            }
                                                             Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
                                                             null
                                                         }
