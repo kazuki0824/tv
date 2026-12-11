@@ -982,6 +982,7 @@ class PlaybackPipeline(
             val targetAudioDecoder = audioDecoder
             val targetVideoDecoder = videoDecoder
             val pendingCapacityLoss = AtomicLong(-1L)
+            val isHevcVideo = !isAudio && stream.streamType == VideoCodecKind.HEVC.streamType
             // MediaEventは個別に解放できる。flush実行中は閉じ、成功後だけ次の受付へ進む。
             val inputIdentity = AtomicReference(Any())
             // 同じ入力世代で重複するOVERFLOW通知は、次の有効sampleまで一度のflushへ集約する。
@@ -992,8 +993,11 @@ class PlaybackPipeline(
 
             fun reportCapacityLoss(source: Filter) {
                 val rejectedAt = SystemClock.elapsedRealtime()
+                // HEVCの構成収集は連続した入力を前提とする。欠落後のcallbackを旧受付へ入れない。
+                if (isHevcVideo) inputIdentity.set(null)
                 if (!pendingCapacityLoss.compareAndSet(-1L, rejectedAt)) return
                 enqueuePlaybackControl {
+                    if (isHevcVideo) inputIdentity.set(null)
                     val firstRejectedAt = pendingCapacityLoss.getAndSet(-1L)
                     val current =
                         filterGeneration == playbackGeneration && !released.get() &&
@@ -1025,7 +1029,8 @@ class PlaybackPipeline(
                             val acceptedIdentity = inputIdentity.get()
 
                             fun inputIsCurrent(): Boolean =
-                                acceptedIdentity != null && inputIdentity.get() === acceptedIdentity && sourceIsCurrent(filter)
+                                acceptedIdentity != null && inputIdentity.get() === acceptedIdentity && sourceIsCurrent(filter) &&
+                                    (!isHevcVideo || pendingCapacityLoss.get() < 0L)
                             if (!inputIsCurrent()) {
                                 events.filterIsInstance<MediaEvent>().forEach(::releaseMediaEvent)
                                 return
@@ -1056,7 +1061,25 @@ class PlaybackPipeline(
                                             try {
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MEDIA_EVENT, isAudio)
-                                                val sample = sampleFromEvent(event, isAudio) ?: continue
+                                                val sample =
+                                                    runCatching { sampleFromEvent(event, isAudio) }
+                                                        .getOrElse { error ->
+                                                            if (error !is RuntimeException ||
+                                                                !isHevcVideo ||
+                                                                event.dataLength <= 0L
+                                                            ) {
+                                                                throw error
+                                                            }
+                                                            Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
+                                                            null
+                                                        }
+                                                if (sample == null) {
+                                                    if (isHevcVideo && event.dataLength > 0L && inputIsCurrent()) {
+                                                        inputIdentity.set(null)
+                                                        targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
+                                                    }
+                                                    continue
+                                                }
                                                 materializedSample = sample
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.VALID_SAMPLE, isAudio)
@@ -2058,6 +2081,8 @@ class PlaybackPipeline(
                             generation,
                             "SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}",
                         )
+                    } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
                     }
                     return
                 }
@@ -2068,6 +2093,10 @@ class PlaybackPipeline(
                     releaseMediaSample(sample)
                     if (codec != null) {
                         stopAfterCompressedInputLoss(generation, pendingInputDiagnostic(sample, queueBudget))
+                        return
+                    }
+                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        failHevcInputLoss(pendingInputDiagnostic(sample, queueBudget))
                         return
                     }
                     val nowMs = SystemClock.elapsedRealtime()
@@ -2158,8 +2187,17 @@ class PlaybackPipeline(
             if (codec == null) {
                 // 構成headerを探す間も、先に確定したstartup件数・byte予算だけで入力を保護する。
                 // 過去のHAL固定event枠を代替する3件制限は設けない。
-                val format = probeHeader(sample) ?: return
+                val format = probeHeader(sample)
+                if (format == null) {
+                    // HEVCは元eventの先頭から開始できるpictureだけを投入する。構成表はprobeに残す。
+                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                        check(pendingSamples.removeLast() === sample)
+                        releaseMediaSample(sample)
+                    }
+                    return
+                }
                 codec = createBlockModelDecoder(format)
+                configurationProbe.reset()
             }
             drainPendingInput()
         }
@@ -2178,7 +2216,6 @@ class PlaybackPipeline(
             return heldBytes + sample.size <= queueBudget.maxBytes
         }
 
-        // MPEG-2は8byte、AVC/HEVCはconfig NAL、音声は構成headerだけを保持する。
         private fun probeHeader(sample: MediaSample): MediaFormat? {
             val mapped = sample.block.map().duplicate()
             mapped.position(sample.offset)
@@ -2190,8 +2227,8 @@ class PlaybackPipeline(
             configurationProbe.find(input) { candidate ->
                 format = formatFromBufferedHeader(candidate)
                 reject =
-                    format == null && original != null &&
-                    !input.hasRemaining() && original == ByteBuffer.wrap(candidate)
+                    format == null && original != null && candidate is CodecHeaderProbe.Candidate.Header &&
+                    !input.hasRemaining() && original == ByteBuffer.wrap(candidate.bytes)
                 format != null
             }
             if (reject) {
@@ -2455,7 +2492,7 @@ class PlaybackPipeline(
 
         protected open fun discardsUndeterminedAacAtStartup(): Boolean = false
 
-        protected abstract fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat?
+        protected abstract fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat?
 
         protected abstract fun decoderOutputSurface(): Surface?
 
@@ -2479,13 +2516,25 @@ class PlaybackPipeline(
             Log.w(LogTags.TIS, "decoder sampleを拒否しました reason=$reason")
         }
 
-        // 構成後の拒否は圧縮参照の欠落として扱う。構成前は既存起動期限で制限する。
+        fun failHevcInputLoss(detail: String) {
+            if (codec == null) {
+                onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS $detail"))
+            } else {
+                stopAfterCompressedInputLoss(generation, detail)
+            }
+        }
+
+        // 構成後の拒否は圧縮参照の欠落として扱う。構成前HEVCも連続性を失った時点で停止する。
         fun inputAdmissionRejected(rejectedAtMs: Long) {
             if (codec != null) {
                 stopAfterCompressedInputLoss(
                     generation,
                     "CALLBACK_CAPACITY isAudio=${this is AudioDecoderPipeline} rejectedAtMs=$rejectedAtMs",
                 )
+                return
+            }
+            if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                failHevcInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
             val nowMs = SystemClock.elapsedRealtime()
@@ -2520,7 +2569,7 @@ class PlaybackPipeline(
             startupDeadline?.close()
             startupTimeout?.let(mainHandler::removeCallbacks)
             startupTimeout = null
-            clearPending()
+            discardPendingInput()
             availableInputIndexes.clear()
             inboundCodecInputIndexes.clear()
             val decoder = codec
@@ -2700,23 +2749,37 @@ class PlaybackPipeline(
             )
         }
 
-        override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
-            when (kind) {
-                VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
-                VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(bytes, codecFacts)
-                VideoCodecKind.HEVC -> EsHeaderParser.hevcVideoFormat(bytes)
-            }?.also { format ->
-                onVideoFormatDiscovered(
-                    generation,
-                    VideoFormatInfo(
-                        kind.streamType,
-                        kind.mime,
-                        getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
-                        getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
-                        EsHeaderParser.displayAspectRatio(kind, bytes),
-                    ),
-                )
-            }
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
+            val format =
+                when (candidate) {
+                    is CodecHeaderProbe.Candidate.Hevc -> {
+                        if (candidate.startsInput) EsHeaderParser.hevcVideoFormat(candidate.config) else null
+                    }
+
+                    is CodecHeaderProbe.Candidate.Header -> {
+                        when (kind) {
+                            VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(candidate.bytes)
+                            VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(candidate.bytes, codecFacts)
+                            VideoCodecKind.HEVC -> null
+                        }
+                    }
+                } ?: return null
+            val aspect =
+                (candidate as? CodecHeaderProbe.Candidate.Header)?.let {
+                    EsHeaderParser.displayAspectRatio(kind, it.bytes)
+                }
+            onVideoFormatDiscovered(
+                generation,
+                VideoFormatInfo(
+                    kind.streamType,
+                    kind.mime,
+                    getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
+                    getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
+                    aspect,
+                ),
+            )
+            return format
+        }
 
         override fun onOutputFormatChanged(format: MediaFormat) {
             decodedVideoFormatInfo(kind, format)?.let { onVideoFormatDiscovered(generation, it) }
@@ -2868,11 +2931,13 @@ class PlaybackPipeline(
         override fun discardsUndeterminedAacAtStartup(): Boolean =
             kind == AudioCodecKind.AAC_ADTS && stream.codecFacts.audioConfigHex == null
 
-        override fun formatFromBufferedHeader(bytes: ByteArray): MediaFormat? =
-            when (kind) {
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
+            val bytes = (candidate as? CodecHeaderProbe.Candidate.Header)?.bytes ?: return null
+            return when (kind) {
                 AudioCodecKind.AAC_ADTS -> CodecFormatPolicy.adtsAudioFormat(bytes, stream.codecFacts, stream.codec)
                 AudioCodecKind.MPEG1, AudioCodecKind.MPEG2 -> EsHeaderParser.mpegAudioFormat(bytes)
             }
+        }
 
         override fun onDecoderConfigured(format: MediaFormat) {
             outputSampleRate = getIntegerOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, DEFAULT_AUDIO_SAMPLE_RATE)
@@ -3401,12 +3466,11 @@ class PlaybackPipeline(
             }
         }
 
-        fun hevcVideoFormat(bytes: ByteArray): MediaFormat? {
-            val config = HevcConfigParser.parse(bytes) ?: return null
-            return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, config.width, config.height).apply {
+        fun hevcVideoFormat(config: HevcConfigParser.Config): MediaFormat =
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, config.width, config.height).apply {
+                CodecFormatPolicy.configureHevc(this, config.profileTierLevel)
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.csd))
             }
-        }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。

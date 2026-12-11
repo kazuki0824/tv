@@ -33,8 +33,8 @@ class CodecHeaderProbeAllocationTest {
                     repeat(candidates) { header.copyInto(bytes, it * 32) }
                     val input = ByteBuffer.wrap(bytes)
                     var found = 0
-                    val accept: (ByteArray) -> Boolean = {
-                        check(it.contentEquals(header))
+                    val accept: (CodecHeaderProbe.Candidate) -> Boolean = {
+                        check((it as CodecHeaderProbe.Candidate.Header).bytes.contentEquals(header))
                         found++
                         false
                     }

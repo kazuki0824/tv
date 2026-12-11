@@ -1,0 +1,63 @@
+{
+  "fixture": "hevc.ts",
+  "size_bytes": 3948,
+  "sha256": "8a1ed1c0a545483faaf186a3dcdef48596468149b8c59f311eb7695efe5772d4",
+  "packet_size": 188,
+  "complete_packets": 21,
+  "trailing_bytes": 0,
+  "section_reference": [
+    {
+      "pid": 0,
+      "table_id": 0,
+      "section_count": 3,
+      "payload_bytes": 48,
+      "unique_sections": [
+        {
+          "sha256": "ebfbacbcdfe967cdf33bd9122943f6b83e321ca585efd9aa244e77a778f99bb3",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "pid": 4096,
+      "table_id": 2,
+      "section_count": 3,
+      "payload_bytes": 81,
+      "unique_sections": [
+        {
+          "sha256": "e98b90db02722855e4e56f8334843f4db0ec170b781d31c6dd08cbb788d1468a",
+          "count": 3
+        }
+      ]
+    }
+  ],
+  "frames": [
+    {
+      "pts90k": 90000,
+      "length": 697,
+      "sha256": "43249913fb96e666795b3acbf5b07208a7d8cb7c7f1ac831421744365558e4a8"
+    },
+    {
+      "pts90k": 93600,
+      "length": 127,
+      "sha256": "765ced07605a1b0739e1edca40ff99f6876f7f21f3e5802dbb39eaa26b9dd087"
+    },
+    {
+      "pts90k": 97200,
+      "length": 702,
+      "sha256": "9095489b0231a79857885c34148761ba9d0795c76c1832ab07161d0f278edc10"
+    },
+    {
+      "pts90k": 100800,
+      "length": 127,
+      "sha256": "42c655f65eb403fa69f3ba486a0b1f47e08f8d24e9c9dfbcaee817ee1c9ed5bb"
+    },
+    {
+      "pts90k": 104400,
+      "length": 702,
+      "sha256": "3944695e25ffcc8468d239a4e2a421983cd699b485468a5640bc9b198e0f3153"
+    }
+  ],
+  "csd_sha256": "f10cddc25f17f55282cc157b215045aea4b14613eb916a4005e0b6c23aa3f214",
+  "generator": "ffmpeg -f lavfi -i color=c=black:s=1920x1080:r=25 -frames:v 5 -c:v libx265 -pix_fmt yuv420p -x265-params keyint=2:min-keyint=2:scenecut=0:bframes=0:aud=1:repeat-headers=1:info=0:pools=1:frame-threads=1:level-idc=4.1:high-tier=0:log-level=error -muxdelay 0 -muxpreload 0 -mpegts_copyts 1 -output_ts_offset 1 -omit_video_pes_length 0 -f mpegts hevc.ts"
+}
