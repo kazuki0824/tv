@@ -246,11 +246,11 @@ Channels.COLUMN_TYPE:
 
 `internal_provider_data` の具体 schema、正規化、安定キー抽出、保存上限、診断情報 schema は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を正とする。本書は TvProvider 標準列への投影規則、一般ユーザー向け本文への補足出力規則、標準列非投影または部分投影の境界だけを固定する。
 
-標準列へ自然対応しない完全構造は JSON v1 `internal_provider_data` に保存する。ただし、そのフィールド定義、正規化、切り詰め、診断情報の詳細を本書で再定義してはならない。
+標準列へ自然対応しない完全構造は適用するcanonical schemaの `internal_provider_data` に保存する。MMT/TLVのv2導入条件はSI正本を参照する。ただし、そのフィールド定義、正規化、切り詰め、診断情報の詳細を本書で再定義してはならない。
 
 ## 10. 不正 descriptor / EIT 投影規則
 
-- 新規 provider-data 書き込みでは `arib_si_engine_rs` の `ProgramProviderDataV1` を provider-data 全体の唯一の schema とする。descriptor 診断情報 schema v1 は `diagnostics.descriptorDiagnostics[]` 配下の要素 schema であり、provider-data 全体の schema ではない。
+- v2導入前の新規 provider-data 書き込みでは `arib_si_engine_rs` の `ProgramProviderDataV1` を provider-data 全体の唯一の schema とする。導入後のschemaはSI正本のv2とする。descriptor 診断情報 schema v1 は `diagnostics.descriptorDiagnostics[]` 配下の要素 schema であり、provider-data 全体の schema ではない。
 - extended-event item は `description/text` として書き込む。`key/value` と `itemDescription/itemText` の旧入力形式は受け付けない。
 - 不正な short / extended / content / audio_component / event_group descriptor は、通常の title、description、長形式イベント項目、genre、audio、event-group フィールドとして部分投影してはならない。
 - EIT timingの未定義値・不正値・stable identity・valid-event-setの意味は `arib_si_engine_rs/DESIGN_JA.md` を正とする。本書では、その正本で投影可能とされた具体時刻だけを標準列へ反映し、投影不能なtimingを架空値や既存Program削除の根拠へ変換しない。
@@ -309,10 +309,10 @@ TIS は次の表に一致する分類だけを `Programs.COLUMN_CANONICAL_GENRE`
 
 ### MMT/TLV transport identity の TvProvider 投影境界
 
-`JapanAdvancedMmtTlvProfile` で高度衛星サービスを登録する場合、正規化済みdelivery system `ISDB-S3` は `TvContract.Channels.TYPE_ISDB_S3` へ投影する。周波数帯がBS帯であることだけから既存 `TYPE_ISDB_S`へ丸めない。
+高度衛星の正規delivery system ISDB-S3はTvContract.Channels.TYPE_ISDB_S3へ投影する。高度地上frontend/標準typeの採用条件は開発規則.mdを正とし、損失なく表現できる契約が確定した後の有効化時に対応する。ISDBTやTYPE_OTHERへ推測投影しない。
 
-Android 14に専用frontend/public channel type対応を確定できないISDB-T2 / ISDB-T1.5 / ISDB-T3は、本releaseで `TYPE_ISDB_T` または `TYPE_OTHER`へ推測投影してchannel登録しない。MMT/TLV demuxが動作することと物理delivery systemをAndroid標準列へ正しく表現できることを別条件として扱う。
+SI正本のprovider-data v2をchannel/programのcanonical schemaとする。TLV service stable keyは (Tlv{originalNetworkId,tlvStreamId},serviceId) とし、MpegTs{originalNetworkId,transportStreamId} とtagを含めて比較する。同一inputId内でも数値tupleだけでTS/TLVを同一視しない。標準ONID/SIDは規格上の対応fieldが確認できる場合に実値を投影する。COLUMN_TRANSPORT_STREAM_IDはTvContractがMPEG-TSだけを対象とするためTLV stream IDを絶対に設定しない。insertでは未指定、updateでは旧TSID残値を消去する。対象TvProviderのschemaがNULLを許せばNULL、AOSP TvProviderのINTEGER NOT NULL DEFAULT 0契約では0へ戻す（DB上の未設定defaultでありTLVのTSIDではない）。TLVの照合・再生にこの列を使用しない。対象platformで実schemaとinsert/update読戻しを確認し、異なる場合は投影契約を有効化判定前に確定する。
 
-MMT/TLVのchannel/program内部identityは `arib_si_engine_rs/DESIGN_JA.md` のprovider-data v2を正とする。TLV系のservice stable keyは `(original_network_id, tlv_stream_id, service_id)` をtransport-taggedに保持し、v1の `transportStreamId` フィールドへTLV stream IDを代入しない。MH-EIT program stable keyも同じservice identityに `event_id` を加え、TSの `(ONID, TSID, SID, eventId)` とuntyped比較しない。
+channel upsertは既存inputIdとSI正本が正規化したtagged service keyで同一性を判断する。旧channel v1はTSとして読み、同一TSの通常更新でv2へ移し、rowの_ID、既存programのCHANNEL_ID、ユーザー設定を保持する。TLVとTSが同じ数値でも別row、異なるdelivery systemへ既存rowを改変してprogramを付け替えない。TLVの旧TSID残値が存在してもtagged keyで同一性が確認できるrowだけ通常更新で消去する。tagが不明/invalidの行を推測流用せず既存不正row処理へ接続する。programは同一のchannel _IDとtagged service key/event_idで関連付け、TS/TLV別の更新区間を維持する。旧program schemaは互換decode/migrationせず既存の正常受信で確定した更新・削除区間内の通常公開で置換する。全件書き換えや第二の永続identity台帳は追加しない。
 
-標準列の番組名、説明、ジャンル、レーティング、音声言語等は、MMT-SIで同じ意味事実が正常に得られた場合、既存の投影規則を再利用する。MPT asset type/location、MMTP packet ID、IP multicast address、MPU sequence number、TLV stream IDを表示目的の標準列へ捏造投影せず、必要な完全構造はprovider-data v2へ保存する。MPU sequence numberはtransport delivery診断であり番組identityに使用しない。
+標準列の番組名、説明、ジャンル、rating等は同じ意味が得られたとき既存投影を再利用する。asset/location、MMTP packet_id、IP、MPU番号を表示目的で標準列へ捏造投影しない。TS v1読取→v2通常更新で_ID維持、TS/TLV同一数値tupleの別行、TLV標準TSIDのdefault/旧値消去、program linkage、更新失敗・部分受信・世代跨ぎを対照試験する。

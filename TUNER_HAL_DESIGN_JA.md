@@ -661,7 +661,7 @@ Section/PES処理は外形抽出、設定されたCRC検査、typed event生成�
 
 raw=trueではFMQ payloadをcommitした後に`DATA_READY` status callbackを配送する。EventFlagはFMQ consumerを追加で起床させる同期手段であり、`onFilterStatus(DATA_READY)`の代替ではない。raw/nonraw切替前のcallback/eventを切替後として配送しないfenceは`FilterProducerDrainGate.filter_delivery_generation`を使う。
 
-nonraw Section eventの`tableId`は実sectionのtable_id、long sectionでは実際の5-bit `version`と`section_number`、short sectionでは`version=0` / `sectionNum=0`とする。`dataLength`は対応する完全section byte数と一致させる。nonraw PES eventの`streamId`はparseした実stream_id 0..255、`dataLength`は対応する完全PES byte数、`LegacyTsProfile`のTS入力ではMMTP用の`mpuSequenceNumber`を生成せず0とする。推測値でmetadataを生成しない。
+nonraw Section eventの`tableId`は実sectionのtable_id、long sectionでは実際の5-bit `version`と`section_number`、short sectionでは`version=0` / `sectionNum=0`とする。`dataLength`は対応する完全section byte数と一致させる。nonraw PES eventの`streamId`はparseした実stream_id 0..255、`dataLength`は対応する完全PES byte数、両profileのTS入力ではMMTP用の`mpuSequenceNumber`を生成せず0とする。推測値でmetadataを生成しない。
 
 ### PES assembler の異常系状態表
 
@@ -1815,81 +1815,65 @@ Filter遅延配送は全Filterが共有するservice-wide workerであり、そ�
 
 ## 日本高度放送 MMTP/TLV 公開契約
 
-本節は `JapanAdvancedMmtTlvProfile` を有効にした場合のAOSP公開契約を固定する。既存のTS-only記載は現行default `LegacyTsProfile` の契約として引き続き有効であり、本節の存在だけでは能力値を変更しない。
+以下は開発規則.mdの高度profile有効化条件を満たすための設計。STD-B60 1.14-E1の条項を調査証拠とし、現行日本語原文との差分や対象製品で未確認の公開経路は有効化前に確定する。
 
-### capability と filter linkage
+### capability・filter linkage・共有資源
 
-Android 14 AIDL V2 の main type bit は `TS=0x01 / MMTP=0x02 / IP=0x04 / TLV=0x08 / ALP=0x10` とする。`JapanAdvancedMmtTlvProfile` は既存TS能力と高度放送能力を同一demuxで提供するため、次に固定する。
+対象はAndroid 15 system SDKから利用するTuner AIDL V2。main typeの順序はTS, MMTP, IP, TLV, ALPとし、TS既定のfilterCaps=0x01、linkCaps=[0x01,0,0,0,0]を維持する。高度profileではfilterCaps=0x0F、linkCaps=[0x01,0,0x02,0x04,0]を候補とする。AIDL V2のsystem-wide ORから個別demux能力を推定できないため、ISDBS3を割当可能な全demuxはTS/TLV/IP/MMTPと同じ必要linkを備える。選択制約を公開SDKで表現できない場合は全公開demuxにこの条件を課す。実際のgetDemuxInfo、getDemuxCaps、割当・接続試験で同一性を確認し、AIDL V3の選択APIをV2で使用しない。TS→TS、TLV→IP、IP→MMTPの広告pairのUNDEFINED endpoint接続・解除は正規の関係管理を通す。
 
-| 項目 | `LegacyTsProfile` | `JapanAdvancedMmtTlvProfile` |
-|---|---:|---:|
-| `filterCaps` | `0x01` | `0x0F` |
-| `linkCaps` main type順 `[TS, MMTP, IP, TLV, ALP]` | `[0x01, 0, 0, 0, 0]` | `[0x01, 0, 0x02, 0x04, 0]` |
+初回有効化に必要な同時利用の基準は1ライブ選局と1 scan/EPG取得（各々独立source generation）。選局前にサービス一覧の全packageに対してAVやPA filterを一斉に開かない。TLV-NIT/AMT各1、PA起点1と間接PA購読1、MH-EIT/MH-SDT/MH-TOT/CAT(MH)各1、必要なCA message購読1の計最大9 SECTION endpointを1世代の基本構成とする。PLTの他packageは間接PA購読枠を順次使い、取得した確定意味情報はSIの既存snapshotに保持する。追加の同時購読が実放送で必須なら当該fixtureから必要数を確定し閉包を見直してから有効化する。ライブAVは選択video/audio各1、scan/EPGはAVなし。NTP用IPは1有効時計flow/世代。TLV sourceは使用packetType別最大3、IP sourceは同時に選んだ（TLV type, UDP flow）別1とNTP専用分岐に必要な1、MMTP sinkは実際に開くSECTION、AUDIO、VIDEO等ごとに1。異なるflow/pidを共有可能と数えない。例えば全7 MMT signaling endpointと2 AV endpointが別flowなら9 IP source、時計1、3 TLV source、2 TLV SECTION、7 MMTP SECTION、2 AVの計24 object。scan側は同条件で20 object。更新の新旧差分が重なる場合はその増分を加える。圧縮状態探索中の候補分も実際の同時open数で加算し、同じflowの候補を逐次試す場合は重ねて数えない。
 
-高度プロファイルで広告するmain-type graphは **TS -> TS、TLV -> IP、IP -> MMTP** の3組だけである。MMTPは終端filterであり別main typeへのsource linkを広告しない。ALPは非対応のままとする。広告したpairについてはAOSP VTSがsource/sink双方を subtype `UNDEFINED` でopenして `setDataSource()` / detachを行う経路も成功させる。`UNDEFINED`はlinkage endpointであり、SECTION / AV等の具体subtypeへ暗黙昇格させない。
+閉包は既存CapabilitySnapshot.validate_dependency_closuresとCapacityLedgerの同じ資源台帳で扱う。公開numSection/Audio/VideoFilterは全main type共通として上記と既存TSの同時利用条件を満たす値を根拠付きで確定する。既存TSの広告値を高度profile追加のため縮退させない。numTsFilterに非TS sourceを偽装加算しない。公開欄のないTLV/IP/MMTP object、callback、worker、cleanup、source relationは既存内部容量に実数を計上する。各SECTIONのFMQには最大1完成配送単位を収容する容量を最低限予約し、実bufferSize、raw読み取り遅延、pending event枠を含める。候補の初期上限はTLV/M2 section全長4098 bytes（16-bit/12-bitの外枠のうち実table規定を優先）、PA 1 MiB/未完成message、各SECTION FMQはTLV/M2 64 KiB、PA 2 MiB、CA raw 128 KiB。1世代の最大2 PA、1 CA、6 TLV/M2では計4 MiB+128 KiB+384 KiBのFMQ下限、2世代ではその2倍に更新重複分を加える。これは規格要求値ではなく製品候補の計算値であり、対象放送の最大長・繰返し周期・遅延実測に不足するなら有効化せず根拠から値を確定し直す。raw MMTP/IP/TLV等を別途開く場合も実FMQを加算する。
 
-backendがTLV packet ingress、必要なparser、FMQ/AV予算、source relationの全てを確保できない場合は `JapanAdvancedMmtTlvProfile` を `CapabilitySnapshot` へcommitせず、既存のTS-only値を返す。実行時入力を見て `filterCaps` / `linkCaps` を増減させない。
+未完成TLV、IP fragment、圧縮context、signaling message、時刻descriptor、MFU/AUの実保持量は各状態所有者が有限にし、既存台帳に必要な組立予算を型別に追加して予約する。IPは通常datagram上限65,535 bytes（IPv6は固定header分を加える）以内、jumbogramは初回有効化には含めず必要時の対象拡張判定で設計する。同時fragment集合数、圧縮context数、assetごとの未完MPU/AU数・最大bytesは対象fixtureの同時生存状態から確定し、選局/更新重複時の合計を閉包に含める。未確定の上限を零または無限としてcommitしない。完成済みAV payloadの既存allocation契約は変更せず、追加の配送済みAV総量台帳や固定slotを作らない。容量不足はopen/configure段階で新規分をUNAVAILABLE、実領域の確保失敗は既存OVERFLOW、解放・再試行境界へ接続する。cleanup pendingも引き続き計上し、旧graphを先に壊して資源を捏造しない。TS/高度の組合せ、2世代、更新差分重複、各上限ちょうど/超過、解放未完了を対照試験する。
 
-### `openFilter()` acceptance matrix
+### filter acceptance とSECTION設定
 
-`JapanAdvancedMmtTlvProfile` で追加する成功範囲を次に固定する。表にない既知subtypeは `UNAVAILABLE`、main/subtype union不一致または未知値は `INVALID_ARGUMENT` とし、拒否時にobject、queue、relation、worker、leaseを生成しない。
+| main type | subtype | 配送または接続 |
+|---|---|---|
+| TLV | UNDEFINED / TLV / PAYLOAD_THROUGH | linkage endpoint / 完全TLV FMQ（passthrough時link source）/ header除去後IP source |
+| TLV | SECTION | signaling type 0xFEの完全TLV-SI section |
+| IP | UNDEFINED / IP / IP_PAYLOAD / PAYLOAD_THROUGH | linkage endpoint / 完全IP FMQ（passthrough時link source）/ IP payload event / 検証済みUDP payloadのMMTP source |
+| IP | NTP | 独立時計flowの検証済みNTPを時計状態へ入力 |
+| MMTP | UNDEFINED / MMTP | linkage endpoint / 完全な元MMTP packetをFMQへ配送 |
+| MMTP | SECTION | 下記の完成signaling messageまたはsection |
+| MMTP | AUDIO / VIDEO | 対象assetの完成AUをclear MediaEventへ配送 |
 
-| main type | subtype | 成功時の意味 | 出力 |
-|---|---|---|---|
-| TLV | `UNDEFINED` | VTS/linkCaps用endpoint | linkageのみ |
-| TLV | `SECTION` | TLV-SI signaling packetをpacketType条件で抽出 | Filter FMQ + `section` event |
-| TLV | `TLV` | 完全なTLV packet列を抽出 | Filter FMQ、`passthrough=true`ならlink source |
-| TLV | `PAYLOAD_THROUGH` | TLV headerを除去し、packetTypeに従うpayloadをIP main typeへ渡す | link source |
-| IP | `UNDEFINED` | VTS/linkCaps用endpoint | linkageのみ |
-| IP | `NTP` | RFC 5905 NTP packetを検証しMMT clock anchorへ入力 | clock state更新、通常payload FMQなし |
-| IP | `IP` | address/port条件に一致する完全なIP datagramを抽出 | Filter FMQ、`bPassthrough=true`ならlink source |
-| IP | `IP_PAYLOAD` | IP header除去後payloadを抽出 | Filter FMQ + `ipPayload` event |
-| IP | `PAYLOAD_THROUGH` | IP header除去後payloadをMMTP main typeへ渡す | link source |
-| MMTP | `UNDEFINED` | VTS/linkCaps用endpoint | linkageのみ |
-| MMTP | `SECTION` | MMTP signaling payload中の完全なMMT signaling / M2 section単位を抽出 | Filter FMQ + `section` event |
-| MMTP | `MMTP` | 指定 `mmtpPid` の完全なMMTP packet列を抽出 | Filter FMQ |
-| MMTP | `AUDIO` | 指定asset packet IDの完全なaudio MFU/sampleを組み立てる | clear `MediaEvent` |
-| MMTP | `VIDEO` | 指定asset packet IDの完全なvideo MFU/sampleを組み立てる | clear `MediaEvent` |
-| MMTP | `PES` | 本profileでは採用しない。AOSP名はMMTPではMFU抽出を意味するが、TIS通常経路を二重化しない | `UNAVAILABLE` |
-| MMTP | `RECORD` / `DOWNLOAD` | 現行productの録画・download非採用 | `UNAVAILABLE` |
-| ALP | 全subtype | 日本高度放送MMT/TLV profileの対象外 | `UNAVAILABLE` |
+表にない既知subtype（MMTP PES/RECORD/DOWNLOAD、ALP等）はUNAVAILABLE。main/subtype/union不一致、未知enum、矛盾設定、長さ・値域不正はINVALID_ARGUMENT。拒否でobject/queue/relation/leaseを残さない。TSの既存契約は両profileで維持する。
 
-TS行の既存契約は変更しない。
+TLV SECTIONはTlvFilterConfigurationのpacketType=0xFE、isCompressedIpPacket=falseとsection settingsを使用する。TLV-NIT/AMTの実table ID・version・section番号・CRCを規格の構文から判定する。bitWidthOfLengthFieldはMMTP外側messageの長さ用でありTLV/TSの12-bit section_lengthを置換しない。TLVは既存SDK既定値12を受理する。MMTP SECTIONはMmtpFilterConfigurationのmmtpPid（0..65535）とsection settingsを使用する。PA(message_id 0x0000)の外側length=32-bit、M2 section/short(0x8000/0x8002)およびCA(0x8001)は16-bit（B60 7.2.3）。初回候補の配送契約は次のとおり。
 
-### TLV packet と圧縮IP境界
+| 入力・設定 | 完成配送単位とmetadata |
+|---|---|
+| TLV-NIT/AMT、SectionBitsまたはTableInfo、CRC検査有効、raw=false | 元section全体。実tableId/version/sectionNum/dataLength |
+| MMTP PA、bitWidth=32、SectionBitsの有効maskなし、raw=true、repeat=true、isCheckCrc=false | 元PA message全体をFMQへ（table listを保存）、DATA_READY。架空tableIdやSectionEventを生成しない |
+| MMTP M2 section/short、bitWidth=16、SectionBitsまたはTableInfo、raw=false | 元の内包section全体。実tableId、long sectionの5-bit version/sectionNum、shortのversion/sectionNum=0（既存short扱い）。CRCを持つtableは検査有効 |
+| MMTP CA message、bitWidth=16、SectionBitsの有効maskなし、raw=true、repeat=true、isCheckCrc=false | 元CA message全体をFMQへ、DATA_READY |
 
-TLV packet typeはAOSP frameworkの `IPv4=0x01 / IPv6=0x02 / compressed IP=0x03 / signaling=0xFE / null=0xFF` を受理候補とする。未知packet typeは `INVALID_ARGUMENT`、既知だが当該filterで意味を持たない組合せは `UNAVAILABLE` とする。`packetType=0x03` は `isCompressedIpPacket=true`、IPv4/IPv6/signalingは `false` でなければならず、矛盾する設定を保存して成功扱いにしない。null packetは統計上消費してよいがdownstreamへpayloadを生成しない。
+PA table list/version/lengthはHALで境界検証し、意味解析のため元messageを保存する。raw PA/CAにはSectionTableInfo等のtable条件を適用しない。設定が表の配送意味と両立しなければUNAVAILABLE、不正幅・union・mask等はINVALID_ARGUMENT。TLV/M2は既存16-byte mask・独立配列規則、元sectionのtable ID先頭からの照合、実version、CRC有無、repeat/one-shotを適用し、存在しないversionをtable条件に要求する設定は拒否する。raw=trueでSectionEventを捏造しない。非rawのdataLengthと実FMQ書込bytesを一致させ、partial message/sectionを通知しない。TISはrawのFMQ read境界をmessage境界と仮定せず元messageの宣言長だけで読出しを区切る（MMTP fragmentを再組立てしない）。AOSP SECTIONのsignaling配送・raw設定でこの候補契約が成立することを対象SDK/AIDL/VTSで確認するまでは有効化しない。各union/長さ幅/CRC/section条件の正負、raw通知、分割read、同一FMQ中の複数単位、overflow、flushを検証する。
 
-TLV packet framingはARIB STD-B32のcurrent product適用版に従い、headerのtype/lengthから一個のpacket境界を確定する。宣言長が入力上限を超える、不完全、reserved/不正なheaderはそのpacketを正常payloadへ昇格させず診断する。破損位置から任意byte patternをscanして架空のpacket境界を作らない。入力source generationが変わった時点で未完成packetを破棄する。
+### TLV・IP・MMTP境界と関係
 
-header-compressed IPは、B32で規定される放送用header compressionを実装する `CompressedIpContextRegistry` が当該profileで有効な場合だけ `packetType=0x03` を成功させる。contextはdemux/source generationに所属し、context ID、sequence、参照header、寿命、memory上限をbounded stateとして保持する。context欠落、sequence破綻、復元長不整合、generation跨ぎは復元IP packetを生成しない。decoder未実装のbuildではcompressed IPだけを `UNAVAILABLE` とし、TLV main type全体を成功no-opにはしない。実放送対応を表明するproduct qualificationでは、対象局が使用するcompressed/uncompressed packet typeを全て実装済みであることを別途確認する。
+TLVはpacketType IPv4=0x01、IPv6=0x02、compressed=0x03、signaling=0xFE、null=0xFFを区別し、0x03だけisCompressedIpPacket=true。header/length/上限と世代を検証し、nullを下流へ流さず破損から架空境界を作らない。B32のheader compression contextはsource generationに所属し、context ID/sequence/参照header/寿命・容量を検証する。未対応圧縮を成功no-opにせず、対象局の必要packet typeを実装・検証する。
 
-### IP datagram と UDP/MMTP 境界
+IP version/header長/total length/extension header/UDP length・checksum条件を検証する。IP fragmentは同じsource generation・IP version・src/dst/protocol/identificationの集合でのみ完成させる。重複不一致、overlap、範囲不正、timeout、上限超過は集合を破棄する。アドレス/port照合はheader除去前に行い、選択済みUDP payloadと検証済みflow（IP version、src/dst address/port）を下流へ結び付ける。MMTPでは1 UDP datagramの1 MMTP packetのheader/length/packet_id/sequenceを検証し、複数datagramから架空packetを作らない。
 
-TLV payloadから得たIPv4/IPv6は、version、header長、total/payload length、extension header、上限を検証してからIP filterへ渡す。fragmented IPを対応するbuildではbounded `IpFragmentAssembler` で `(generation, src, dst, protocol, identification)` 単位に再構成し、重複fragmentの内容不一致、範囲重複、長さ矛盾、timeout、memory上限超過はdatagramを成立させない。fragment reassembly非対応buildはfragmentを含むproductを対応宣言しない。
+TLV sourceはpacketTypeごと、IP sourceは選んだtype/flowごとに分け、一つのsinkに一つのsourceだけをsetDataSourceする。条件が同一で同じsource generationに所属するsourceだけを共有し、異なるflowや条件を無条件に複製しない。AMT/locationでtypeが判明しない場合、TISは該当IP familyの非圧縮および圧縮候補を既存選局期限内で順次試し、実signalingまたは対象AVの正常受信を確認した接続を選択する。初回の製品候補は各論理flowに一つのcarrier typeが成立する放送を条件とする。同一flowで異なるcarrierにまたがる連続配送が必須と分かった場合、現行単一source契約で完全なsequenceを保証できる設計を有効化判定前に確定し、それまでは当該flowを成功扱いにしない。HALは同じ検証済みflowのcarrier変化/併存を入力側で検出し、旧連続性を失効させる。multi-parentや別経路からの無断補完は禁止。packet sequence/fragment/MPUは既存source relationとgeneration、検証済みIP/UDP flow、packet_idを含む所属内で分離する。
 
-MMTP sinkへ接続する `IP/PAYLOAD_THROUGH` は、MMTP用data flowとして選択されたUDP datagramだけを受ける。IP filterがIP headerを除去した後、MMTP ingress adapterがUDP header/lengthと選択済みaddress/portを検証し、UDP payloadを一個のMMTP packet候補として渡す。UDP以外、port不一致、length不一致をMMTPとして推測解釈しない。
+### signaling・伝送時刻・AV
 
-### MMTP packet / signaling / media 境界
+B60 6.3.2のpayload_type=0x02ではfragmentation_indicator（00 complete, 01 first, 10 middle, 11 last）、fragment_counterの規定に従う順序、aggregation_flag、length_extensionに応じた16/32-bit aggregate長を検証する。同一flow/pidのsignaling再組立てはHALの一つの状態所有者で完結し、同一入力の複数SECTION購読へ完成単位を振り分ける。非集約のfirst/middle/lastを連結し、集約は個別messageの宣言長と全体の消費長を検証して完成単位へ分解する。欠落・順序不整合・内容の異なる重複・破損・timeout・上限超過で未完messageを廃棄、同一再送は二重配送しない。連続性を失った後は新しい完全単位またはfirstから再開する。世代切替/flush/closeで部分状態を失効させ、完全単位だけをFMQへ渡す。MMTP subtypeの元packet出力を合成messageで上書きしない。
 
-MMTP packet framerは、version、payload type、packet ID、timestamp、packet sequence number、optional header lengthを検証し、一個のIP/UDP payloadから一個のMMTP packetを成立させる。ARIB STD-B60の基本stackでは一個のMMTP packetは一個のIP packetで伝送されるため、複数IP datagramを連結して一個のMMTP packetを捏造しない。packet sequence numberの欠落・重複・逆行は `(generation, packet_id)` ごとに診断し、欠落を別packetのpayloadで補完しない。
+PA/MPTのサービス意味・descriptor解釈はSI側が正本。HALはPAのtable境界・MPTのasset/locationと伝送時刻に必要なdescriptorだけを同じ検証済みmessageから抽出し、選択されたsource/flow/pidに一意に対応づく伝送情報を既存AV配送状態へ渡す。MPTの全意味モデル・EPG・package選択をHALで複製しない。MPTがAV filter生成前に到着しても、同じ有効PA購読の確定versionから新規AV filterへ必要な時刻情報を関連付けられるようにする。location/assetが複数一致する場合は推測選択せず対応不能。vendor IPCやSIからHALへの独自制御APIは不要。PA購読の失効・MPT更新/削除・source世代変更で旧関連を無効化する。
 
-`payload_type=0x00` のMPU系はMMTP payloadのfragmentation/aggregation情報、MPU sequence number、MFU/sample位置を検証して再構成する。`payload_type=0x02` のcontrol messageはmessage lengthで完全性を検証する。PA/MPTやM2 sectionのARIB意味解析はTuner HALで行わず、完全なsignaling単位だけをTISへ渡す。
+B60 7.4.3.5/7.4.3.35・Annex Dに従い、MPU timestamp descriptorのmpu_sequence_numberとmpu_presentation_time、extended descriptorのtimescale、pts_offset_type、default/個別pts_offset、mpu_decoding_time_offset、dts_pts_offset、num_of_auとleap indicatorを対応づけ、MFUのsample番号/復号順から対象AUを確定する。timescale等が省略されたときは適用規格の既定値が証明できる場合だけ使用する。DTS(m)=MPU基準提示時刻−復号offset/timescale+先行AUの規定offset合計/timescale、PTS(m)=DTS(m)+当該AUのdts_pts_offset/timescale（単位と順序はAnnex D）。固定値方式も規格から一意に確定し、到着間隔で補わない。全assetに同じNTP時刻系を使用し、90 kHzの33-bit wrapへ規定された丸めで写像する。NTP era/うるう秒・clock discontinuity、時刻descriptor欠落・矛盾、サンプル番号不明、更新前後混在では旧対応を破棄し、現在世代の完全なclock/構成/時刻が揃うまで配送しない。待機は既存選局期限と未完組立予算で有界にし、成立不能なら既存再生失敗へ接続する。MMTP distribution timestampをPTSへ流用しない。
 
-MMTP AUDIO/VIDEOの `MediaEvent` は既存のclear-memory / non-passthrough契約に従う。`avMemory`はmappable、`isSecureMemory=false` とする。`mpuSequenceNumber`は当該MFUが属する実MPU sequence numberを設定し、固定0やpacket sequence numberを代入しない。`pts`は受信NTP clockとMPU/sampleのauthoritativeなpresentation timeから90 kHzへ変換した値だけを設定し、wallclock到着時刻やMMTP distribution timestampを根拠なくPTSへ流用しない。MMTPにはPES headerがないため `isPtsPresent=false` としつつ、成功対応するnon-empty AV eventでは `pts` 自体は有効値を必須とする。DTSを構成できない場合は `isDtsPresent=false, dts=0` とし、`isPesPrivateData=false` とする。
+NTPはB60 3.2の非圧縮IPで運ばれる独立した専用flow（IPv4宛先224.0.1.1、IPv6宛先末尾:101の実アドレス、UDP宛先123）。TLV type別sourceからIP NTPを接続し、選択した送信元・宛先とNTP payload、NTP eraを確認した現在世代の有効受信だけを共通時計に採用する。対象運用での受信周期・許容途絶/時刻跳躍の上限を原文とfixtureで確定するまでは有効化しない。受信途絶・retune・source切替・不連続でanchorを失効させる。assetごとの時計複製・TS PCR捏造は禁止。MMTPを既存A/V sync APIへ接続する時刻源が成立しない場合に架空ID/時刻を返さない。
 
-NTP同期はMMTP専用の `MmtClockAnchor` としてsource generationに所属させ、retune/source変更で旧anchorを失効させる。PCR値を捏造して既存TS `PcrClockAnchorStore`へ投入しない。MMTP AVをAOSPのA/V sync IDへ接続できる実同期源がないbuildでは、MMTPについてその同期API成功能力を広告せず、TISは `MediaEvent.pts` とMediaCodec/MediaSyncの標準経路を使用する。
+payload_type=0x00ではB60 6.3.2/8章のMFUのMPU sequence/sample番号/offset、fragment/aggregation、宣言長を照合し、対象AUの先頭から完全性を確認したものだけを配送する。重複不一致・欠落・破損時に後続AUへ部分bytesを混ぜない。decoder-ready形式はtis/DESIGN_JA.mdのasset別入力契約に従い、HALの完成AU配送直前に必要な形式変換だけを行う（NALのlength→start code、音声transport headerの除去）。対象規格で使わないmetadata fragmentを一般ISO BMFF parserで再構築しない。isSecureMemory=false、正規mpuSequenceNumber、isPtsPresent=false（PES由来ではない）、有効pts、DTSを確定できる場合だけisDtsPresent=true、isPesPrivateData=falseとする。TSの同じ入力は両profileでmpuSequenceNumber=0。field/length/clockの正負と既存TS対照を試験する。
 
-### source relation / lifecycle / rollback
+### lifecycle・frontend・受入
 
-高度放送の実データgraphは `frontend TLV ingress -> TLV/PAYLOAD_THROUGH -> IP/PAYLOAD_THROUGH -> MMTP` とする。TLV-SI用TLV/SECTION、NTP用IP/NTP、PA/MPT/M2用MMTP signaling、AV用MMTP AUDIO/VIDEOは必要に応じて同じgenerationのsourceから分岐する。
+発見を開始できる既知部分だけを構成・接続し、MMTP→IP→TLVの下流先行で開始する。TLV SECTIONと時計分岐を先に開始でき、未発見assetを開始条件としない。既存稼働sourceへ新sinkを追加するときはsinkの設定・接続・startを完了してから配送を受理し、既存sourceを止めない。既存SourceBoundaryTxn/StreamBoundaryTxnの所有・循環禁止・世代fence・pre-commit rollback/post-commit cleanupを再利用する。MPT等更新で追加分が成立するまで旧有効graphを維持し、失敗時は新規分のみ逆順解放する。旧assetが明示撤回・不連続ならその配送を停止し、古い情報で再生を続けない。最終stop/retuneは上流を停止、旧callbackをfenceし下流をdrain/closeする。
 
-relationの所有者、cycle禁止、同一demux/owner検証、generation、configure中のsource整合、start/stop/flush/close時のdetach、pre-commit rollback、post-commit cleanupは既存 `SourceBoundaryTxn` / `StreamBoundaryTxn` 契約をそのまま適用する。MMTP/TLV専用の第二relation registryを設けない。設定時は全filterをconfigureしてrelationをcommitした後に **下流から上流**（MMTP -> IP -> TLV）の順でstartし、停止時は **上流から下流**（TLV -> IP -> MMTP）の順で新規入力を止めてからdrain/closeする。途中失敗時に一部relationだけをcurrent graphとして残さない。
-
-### frontend と VTS gate
-
-高度衛星ではAOSP `FrontendType.ISDBS3` / `Isdbs3FrontendSettings`を使用し、backendが実ISDB-S3 lockとTLV ingressを確認できる場合だけfrontendを公開する。ISDB-S settingsへ丸めない。
-
-Android 14 AIDLに ISDB-T2 / ISDB-T1.5 / ISDB-T3 専用frontend型がないため、高度地上物理方式を `ISDBT` として偽装して公開しない。将来platform側に損失なく表現できる公開frontend契約が追加された時点で、その契約とSTD-B79/B80の対応を別途固定する。これはMMTP/TLV demux graphの未設計を意味せず、物理frontendのAOSP公開面に対するactivation gateである。
-
-AIDL V2 `linkCaps` のVTSは広告bitごとに subtype `UNDEFINED` endpointを生成するため、本節の3pairは必ずその経路で検証する。TLV/MMTPの具体filter fixtureを選択VTS artifactが設定ファイルから表現できない場合、推測したXMLでVTS成功を宣言せず `DESIGN_HOLD_VTS_ENVIRONMENT_UNDECLARED` とする。その場合もhost/integration testでTLV framing、TLV->IP->MMTP linkage、PA/MPT/M2、NTP、AV MediaEventを固定し、VTS artifactが決まった時点で公式fixtureへ置換する。
+ISDBS3はIsdbs3FrontendSettingsを用い、実frontend lockとTLV ingressを確認する。高度地上のfrontend契約・採用条件は開発規則.mdを正とする。AIDL V2の3pairは広告bitとUNDEFINED endpointのVTSで検証する。具体filter/入力/資源値/選択VTS artifactが未確定ならDESIGN_HOLD_VTS_ENVIRONMENT_UNDECLAREDとし、host fixtureを公式VTS合格とみなさない。SDKの接続、PLT間接発見、別flow同pid、clock、全asset形式、更新/失敗、資源枯渇、TVへの正規配送と既存TS対照まで受入条件を閉じてから高度profileをcommitする。

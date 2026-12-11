@@ -505,7 +505,7 @@ TvProvider公開モードは `PublishMode` で channel row 追加を setup scan 
 
 ## ARIB SI/EPG のTvProvider投影
 
-ARIB SI/EPG の標準列投影は tv直下の `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、`internal_provider_data` の具体 schema / canonical encode は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。TISは、同文書で標準列投影が固定された項目だけを TvProvider 標準列へ出し、標準列へ自然対応しないARIB意味情報は JSON v1 `internal_provider_data` のみに構造化保存する。TIS/product policy結果やruntime track identityはinternal_provider_dataへ戻さない。
+ARIB SI/EPG の標準列投影は tv直下の `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、`internal_provider_data` の具体 schema / canonical encode は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。TISは、同文書で標準列投影が固定された項目だけを TvProvider 標準列へ出し、標準列へ自然対応しないARIB意味情報は 適用するcanonical schemaの `internal_provider_data` のみに構造化保存する。v2導入条件はSI正本を参照する。TIS/product policy結果やruntime track identityはinternal_provider_dataへ戻さない。
 
 genreを含む各TvProvider標準列への具体写像、直接設定可否、encode形式、写像不能時の扱いは `ARIB_SI_EPG_TvProvider投影方針.md` を唯一の正本とする。TISは同方針から得た投影結果を`ContentValues`へ適用するだけとし、Rust provider-dataへAndroid投影結果を戻さない。
 
@@ -900,7 +900,7 @@ SetupActivity は自分が開始した `SETUP_SCAN` purpose かつ同一 scan ge
 
 `TvContract.Channels/Programs.COLUMN_INTERNAL_PROVIDER_DATA` の新規書き込みは `arib_si_engine_rs` の provider-data JNI API が返す JSON v1 bytes をそのまま保存する。TIS Kotlin は TvProvider 標準列を詰める接着層であり、provider-data 本体、program stable key、descriptor 診断情報 schema、provider-data digestまたは署名を独自JSON schemaとして再構築してはならない。
 
-Channel provider-data の新規書き込み・読み取り正形式は JSON v1 のみとする。`key=value;...` 形式、旧 flat provider-data、旧 provider-data 断片は読み取り互換入力としても残さない。JSON v1 は `schema="maleicacid.tv.channel"` / `schemaVersion=1` を持ち、保存項目と正規化は`arib_si_engine_rs/DESIGN_JA.md`とRust provider-data APIを正とする。表示名の正本は`Channels.COLUMN_DISPLAY_NAME`とし、provider-dataへ重複保存しない。`inputId`はprovider-dataへ重複保存せず、channel rowのrequired `TvContract.Channels.COLUMN_INPUT_ID`をSSOTとする。`channelRegistrationReady`、`epgPublishable`、`unsupportedCas`、`clearLivePlaybackSupported`等のTIS policyを保存しない。
+MMT/TLVのv2導入前のChannel provider-data の新規書き込み・読み取り正形式は JSON v1 のみとする。v2導入後の契約はSI正本と本書末尾のMMT/TLV節を正とする。`key=value;...` 形式、旧 flat provider-data、旧 provider-data 断片は読み取り互換入力としても残さない。JSON v1 は `schema="maleicacid.tv.channel"` / `schemaVersion=1` を持ち、保存項目と正規化は`arib_si_engine_rs/DESIGN_JA.md`とRust provider-data APIを正とする。表示名の正本は`Channels.COLUMN_DISPLAY_NAME`とし、provider-dataへ重複保存しない。`inputId`はprovider-dataへ重複保存せず、channel rowのrequired `TvContract.Channels.COLUMN_INPUT_ID`をSSOTとする。`channelRegistrationReady`、`epgPublishable`、`unsupportedCas`、`clearLivePlaybackSupported`等のTIS policyを保存しない。
 
 ### product更新後のProgramの再利用と置換
 
@@ -931,7 +931,7 @@ ARIB 資料上の既定 `LegacyTsProfile` 対象TSであり得る codec を追�
 
 ### 参照した ARIB 資料と根拠
 
-ARIB適合性の規範対象と検証証拠の分離は `../開発規則.md` を正とする。STD-B32 の規範対象は製品scopeに適用される現行日本語原文4.1であり、レビュー環境の入手可否では変えない。現時点で条項単位に取得して検証証拠として使用できる公式本文は英語版3.11-E1であるため、下表の従来TS profile条項確認には3.11-E1を用いる。ただし4.1日本語原文を本レビュー環境で取得していないため、3.11-E1から4.1までの当該条項差分は未証明であり、下表だけをもって4.1への完全適合確認済みとは扱わない。ARIB公式の4.0/4.1改定概要は、高度地上デジタルテレビジョン放送向けにVVC、MPEG-H 3D Audio、AC-4等が追加・更新されたという適用範囲確認には用いるが、未取得4.x本文の具体条項を推測する根拠にはしない。STD-B79のISDB-T2 / ISDB-T1.5およびSTD-B80のISDB-T3は`開発規則.md`で恒久的な製品scope外とされているため、これら高度地上方式だけに依存するcodecを本product capabilityへ追加しない。
+ARIB適合性の規範対象と検証証拠の分離は `../開発規則.md` を正とする。STD-B32 の規範対象は製品scopeに適用される現行日本語原文4.1であり、レビュー環境の入手可否では変えない。現時点で条項単位に取得して検証証拠として使用できる公式本文は英語版3.11-E1であるため、下表の従来TS profile条項確認には3.11-E1を用いる。ただし4.1日本語原文を本レビュー環境で取得していないため、3.11-E1から4.1までの当該条項差分は未証明であり、下表だけをもって4.1への完全適合確認済みとは扱わない。ARIB公式の4.0/4.1改定概要は、高度地上デジタルテレビジョン放送向けにVVC、MPEG-H 3D Audio、AC-4等が追加・更新されたという適用範囲確認には用いるが、未取得4.x本文の具体条項を推測する根拠にはしない。STD-B79のISDB-T2 / ISDB-T1.5およびSTD-B80のISDB-T3の条件付き採用は`開発規則.md`を正とする。現行TS用codec表に高度地上方式だけに依存するcodecを追加せず、高度方式の有効化判定時に同正本の対象codecと適合根拠を確定する。
 
 | 根拠資料 | 本改訂で固定する内容 |
 |---|---|
@@ -966,7 +966,7 @@ channel_configuration=7は8ch、0はPCEを構成根拠にする。PMTのASCに�
 | MPEG-4 AAC / HE-AAC | 必須認識。AAC LC / HE-AAC profile、LATM/LOAS / ADTS、AudioSpecificConfig、channel count、sample rate を保持する。decoder が利用できる場合だけ再生対応を対応宣言する。 |
 | MPEG-4 ALS | codec として認識対象。対象 transport profile を本プロダクトが対応宣言しない場合はplayable capabilityに入れない。対応する場合は block model decoder / MediaSync / AudioTrack / メタデータ / unsupported診断情報まで必須。 |
 
-MPEG-H 3D Audio と AC-4 は ARIB STD-B32 4.0以降の改定概要で高度地上デジタルテレビジョン放送向け追加codecであることを確認できるが、STD-B79 / STD-B80 の高度地上方式は本productの恒久scope外であるためcodec固定表には含めない。AC-3、Enhanced AC-3、DTS、DTS-HD、Dolby TrueHDも現行対象transportに対する取得可能なARIB本文の条項根拠を確認せず推測で追加しない。
+MPEG-H 3D Audio と AC-4 は ARIB STD-B32 4.0以降の改定概要で高度地上デジタルテレビジョン放送向け追加codecであることを確認できるが、STD-B79 / STD-B80 の高度地上方式の採用条件は開発規則.mdを正とし、現行LegacyTsProfile用codec固定表には含めない。高度方式の有効化判定では同正本のcodec表・規格根拠に従う。AC-3、Enhanced AC-3、DTS、DTS-HD、Dolby TrueHDも現行対象transportに対する取得可能なARIB本文の条項根拠を確認せず推測で追加しない。
 
 ## provider-data 受け渡し境界（推奨案A）
 
@@ -1072,41 +1072,36 @@ live Sessionは最初の選局からreleaseまでChannels/ProgramsのContentObse
 
 ## MMT/TLV サービス検出・ライブ視聴経路
 
-本節は `開発規則.md` の全有効化条件を満たした `JapanAdvancedMmtTlvProfile` が、起動時の確定済み `CapabilitySnapshot` を通じてTuner SDKから実際に観測できる場合のTIS契約を定義する。profile名、受信byte列、または一部filterのopen成功だけを根拠にこの経路を有効化しない。TISは従来どおりTuner HAL binderを直接呼ばず、`Filter.setDataSource()`を含むTuner SDK APIだけを使う。現行TS scan / PSI/SI経路は維持し、byte列を見てTSとMMTPを自動判定しない。
+製品条件は開発規則.md、HALの公開値・設定・資源閉包・失敗はTUNER_HAL_DESIGN_JA.mdを正とする。Android 15 system SDKのTuner.getDemuxCapabilities()、DemuxCapabilities.getFilterCapabilities()/getLinkCapabilities()/getSectionFilterCount()/getAudioFilterCount()/getVideoFilterCount()、Tuner.getFrontendInfo()のfrontend typeと正規のfrontend設定を使う。AIDL V2ではaggregate ORから個別demuxを選べないため、HAL側の全割当可能demuxの同一必要能力という製品条件を満たした構成だけ有効化する。V3専用選択API、HAL内部CapabilitySnapshot/profile名の取得、vendor Binderは使用しない。能力非対応・資源不足・open/configure/setDataSource/start失敗は既存の選局/再試行失敗へ接続し、別transportとして推測再生しない。
 
-### 物理選局とbootstrap
+### bootstrapと段階的graph
 
-高度衛星ではTuner SDKの `ISDBS3` frontend設定だけを使用する。最初のtune候補はproduct integrationで検証済みの周波数/stream selectorから生成し、TLV-NITを受信する前にTLV-SIから周波数を逆算してbootstrapしない。高度地上ISDB-T2/T1.5/T3はAndroid 14で損失なく表現できるfrontend型がないため、本releaseではscan候補とchannel登録を生成しない。
+ISDBS3の周波数/stream selectorは検証済みtune候補から開始する。高度地上frontend条件は製品正本を参照する。1 tune generationで次の順に、既知部分を構築する。
 
-### filter graph と起動順
+1. TLV SECTIONでTLV-NIT/AMTを取得する。必要な独立NTP分岐をHAL契約に従って開く。未知のAV graphは条件にしない。
+2. AMTと適用locationからIP flowを決め、TLV type別source→IP flow別source→MMTP SECTIONのPA起点(pid 0x0000)を構築する。PAはHALの完成元messageをraw FMQで受け取り、SIに渡す。元packetの再組立ては行わない。PLTのpackage/PA locationを辿り、同時購読数の上限内で別flow/pidのPAを順次取得する。完全PLTの更新・消滅で購読を差分更新し、旧世代の結果を採用しない。
+3. 選択serviceの確定MPTからasset locationを選択し、各video/audioにMMTP AUDIO/VIDEO filterを接続する。MH-EIT等のM2 sectionはMMTP SECTION非rawで受け取り、SIへ渡す。CA情報は同じ世代に対応させる。scan/EPG取得はAV filterを開く条件ではない。
 
-一つの高度放送tune generationでは、必要なfilterを次の責務で構成する。
+新規部分は下流先行start、稼働sourceは停止せず必要sinkを追加する。PLT/MPT更新で新graphのconfigure/link/startが成立した時点で既存選局ownerが差分をcommitし、旧購読/旧assetのcallbackをfenceして解放する。追加に失敗した場合は新規部分だけを解放し、まだ有効な旧graphを維持する。撤回されたassetは停止する。資源不足時は既存scan/EPG/liveの優先・再試行契約と全体容量を守り、無制限再試行・全件同時openはしない。retune/releaseでは旧上流停止、generation fence、下流drain/closeを既存ownerで行う。新旧が競合する切替は取得中データと異なる世代のmetadataを混ぜない。PLT複数package/別flow、間接PA、更新途中の失敗・撤回・遅延callbackを正負試験する。
 
-1. TLV `SECTION` でsignaling packetを取得し、TLV-NIT / AMT等のTLV-SI payloadを `arib_si_engine_rs` へ渡す。
-2. TLV `PAYLOAD_THROUGH` をsource、IP filterをsinkとして接続し、TLV-SIで得たaddress/service対応を使って対象IP data flowを選ぶ。
-3. 必要に応じてIP `NTP`を開き、HAL側MMT clock anchorを成立させる。
-4. IP `PAYLOAD_THROUGH` をsource、MMTP filterをsinkとして接続する。
-5. PA entry point用 `mmtpPid=0x0000` のMMTP `MMTP` filterで完全なPA/control packetを取得し、PA/MPTの意味解析を `arib_si_engine_rs` へ渡す。M2 sectionで運ばれるMH-EIT / MH-SDT / MH-TOT等はMMTP `SECTION` filterで取得する。
-6. MPTで解決したasset location / packet IDを使ってMMTP AUDIO / VIDEO filterを開く。
+### service・asset・AV
 
-configureとsource relation確定をすべて終えてから、data lossを避けるためMMTP -> IP -> TLVの下流優先でstartする。retune/release/errorではTLV ingressを先に止め、旧generationのcallbackを遮断した後にIP -> MMTPをdrain/closeする。途中のopen/configure/link/start失敗は同じgenerationで既に作成したrelation/filterをbest-effort cleanupし、半端なgraphを次generationへ再利用しない。
+SIのtransport-tagged ServiceSemanticFactsとpackage/locationを同一世代で相関する。channelRegistrationReady / epgPublishable / livePlaybackSupportedは既存TIS policyで算出し、SIにAndroid policyを逆流させない。codec名/asset typeだけで4K、音声構成、decoder成功を判定しない。製品正本のrelease別codec/解像度等と現在の構成、MediaCodecの実能力を照合する。HEVC等の2K対応を4K由来という理由で拒否しない。構成不明は既存の待機期限内だけ待ち、成立しなければ対応不能とする。
 
-### service identity とasset選択
+対象SDKのMediaCodecへ渡す形式を次のように区別する（B60 1.14-E1 Table 6-2/7-8、7.4.3.12、8.1.1/8.2.1、MediaCodec CSD/MediaFormat契約）。TISの既存decoder選択、開始、LinearBlock所有、停止、first-output、音声/映像能力照合を再利用する。
 
-TLV-SIは `(original_network_id, tlv_stream_id)` をtransport identity、service IDをservice identityの一部として扱う。MPT package ID下位16bitから得るservice ID、TLV-SIのservice対応、MPT asset locationを同じgenerationで相関する。TLV stream IDを既存MPEG-2 `transport_stream_id`へ格納・比較・永続化しない。
+| asset | HAL配送形式・TIS構成経路 |
+|---|---|
+| hev1 | 各NAL MFUの規定length prefixをHALで検証し、sample/AU境界で元NAL payloadをAnnex-B start codeへ写像して完成AUとして配送。VPS/SPS/PPSはstream内MFUとして供給し、既存HEVC CodecHeaderProbeが有効構成を収集、SPSで解像度/profile/level/tierを確定しCSDを作る。参照IDと開始可能AUを検査する |
+| hvc1 | MPU metadata内の構成を前提とする型。本調査版B60はmetadata fragment_type 0/1を使用しないため、最初の有効化条件ではdecoder成功扱いにせず拒否を検証する。必要と判明した場合は当該assetの採用判定時に現行規格の構成情報取得経路とSDKへの受渡しを確定してから有効化する |
+| mp4a (AAC) | MH-MPEG-4 audio extension descriptorのASC_flag/ASC_size/AudioSpecificConfigをSIがasset固有の構成事実として返す。raw data streamの完全AU、またはLATMのAudioMuxElementをHALでtransport demuxし得た完全AAC AUを配送する。TISはdescriptorの正規ASCをMediaFormat csd-0へ設定、実audioObjectType/周波数/channel構成を検証し、非ADTS用入力設定で既存AudioDecoderへ渡す。ADTS検出器へ流用しない |
 
-TISが受ける意味objectは `arib_si_engine_rs` のtransport-tagged `ServiceSemanticFacts` を正とする。MMT serviceではMPT asset type/locationからvideo/audio assetを選び、current productが対応するcodecと実decoder availabilityを組み合わせて従来と同じ `channelRegistrationReady / epgPublishable / livePlaybackSupported` policyを算出する。SI engineへAndroid policyを逆流させない。
+LATMの初回候補はsingle program/layer、1 subframe、allStreamsSameTimeFraming、audioMuxVersion=0、frameLengthType=0、製品が対応する明示ASCと一致するStreamMuxConfig、検証可能なPayloadLengthInfo/PayloadMux、完全1 AUを条件とする。HALのtransport demuxは有効StreamMuxConfigの寿命とuseSameStreamMuxを追跡し、既存MPT伝送情報から得る当該ASCとの一致を検証する。LOAS/ADTS headerを捏造せず、符号化AUを変更しない。B60のLOAS再包装記述は伝送とdecoder入力の区別の根拠とし、Androidのraw AAC入力を利用する場合の同値性を対象decoderと現行原文で確認するまでは有効化しない。その他のLATM形式・ASC欠落・未対応audioObjectType・汎用ISO BMFF metadata依存は初回候補の成功対象に含めない。必要と判明した形式は対応asset拡張判定でその実際の構成取得とMediaCodec契約を確定した後に有効化する。構成とpayloadの単一対応を保ち、TISでMFU/MPU・LATMを二重解析しない。
 
-### EPG / provider-data
+音声ASCやVPS/SPS/PPSの変更・MPT asset変更・連続性喪失は既存世代/decoder停止・再初期化へ接続し、旧CSDで新規AUを投入しない。構成欠落/不正、時刻欠落は既存startup timeout/unsupported/再生失敗の区別に従う。MediaEvent.ptsはHALが確定した90 kHz値を使用し、NTP到着時刻で補わない。mpuSequenceNumberは診断であり番組keyやtune generationにしない。hev1のlength/構成/開始AU、hvc1拒否、非ADTS AACのASC/生AU、LATM→rawのbyte同値性、構成変更、時刻欠落、解放/旧callback、既存TS対照を受入fixtureにする。timed text/application/general dataの採用条件は製品正本を参照し、既存ARIB字幕PESへ偽装入力しない。
 
-MH-EIT等から得たeventは `(original_network_id, TLV stream identity, service_id, event_id)` をtransport-tagged stable identityとして扱う。TS eventとの衝突回避のため、既存 `(ONID, TSID, SID, eventId)` と同じuntyped tupleに丸めない。TvProvider保存は `ARIB_SI_EPG_TvProvider投影方針.md` とprovider-data v2設計を正とし、旧v1の `transportStreamId` にTLV stream IDを詰めない。
+### EPG・TvProvider・CAS
 
-### AV / clock / subtitle-data boundary
+SIのtagged transport/service/event identityとTvProvider投影方針に従う。v2導入後のchannel読取・新規更新と旧program行の扱いはSI正本・投影正本を参照する。TLV stream IDをTSIDに代入せず、同じ数値tupleのTS/TLVを衝突させない。
 
-MMTP AUDIO/VIDEO filterから届く `MediaEvent` も、既存のclear-memory / non-passthrough LinearBlock経路へ直接渡す。TISでMMTP packet、MPU/MFU、NAL/AUを再構成し直さない。`mpuSequenceNumber`はgeneration診断とstale event排除に利用してよいが、番組stable keyやTuner generationの代用にしない。`pts`はHALがNTP/MPUのauthoritative時刻から構成した90 kHz値を使用し、TISのwallclock受信時刻から補完しない。
-
-MMTのtimed text/application/general dataは本releaseのlive成功条件へ含めず、AUDIO/VIDEO対応を理由にMMTP `PES` / `DOWNLOAD` を開かない。将来これらを製品機能に追加する場合も、libaribcaptionのARIB字幕PES経路へMMT timed textを偽装投入せず、asset typeに対応する別renderer/consumer設計を追加する。
-
-### CAS境界
-
-MMT-SIのCA message / CAT(MH)等から得たCA事実はSI engineが意味object化し、TISはAOSP標準MediaCasService上のCAS pluginの対応能力と組み合わせる。既存のB25/B1 TS向けCAS pluginが存在することだけを理由に高度放送の第二世代CASや高度地上のAES/Camellia系を対応済みとしない。scrambled MMT serviceでCA system / scramble systemが採用済みCAS pluginの対応範囲に存在しない場合、EPG/channel意味情報は保持できてもlive playbackは `unsupportedCas` とし、clear成功へfallbackしない。
+高度profileの静的成立とscrambled serviceの再生可否は分離する。CA message/CAT(MH)等の意味情報はSIから取得し、対象assetのclear条件を確定する。scrambledまたはCA判定不能の場合、既存B25/B1 TS pluginを流用せずunsupportedCas等を通知し、成立済みchannel/EPGは保持する。個別serviceの失敗で起動時HAL capabilityを変更しない。

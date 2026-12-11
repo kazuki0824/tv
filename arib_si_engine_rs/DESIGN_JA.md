@@ -442,7 +442,7 @@ TvProvider row idやprocess内のquery結果に依存する現在番組選択の
 
 ### ChannelProviderDataV1
 
-Channel provider-data の正形式は JSON v1 のみとし、schema は `maleicacid.tv.channel` / `schemaVersion=1` とする。型、保存項目、JSON field名、未知field受理可否、値域、cross-field不変条件はRustの `ChannelProviderDataV1` と関連serde型・validationを唯一の正本とし、`inputId`、表示名、TIS/product policyをprovider-dataへ重複定義しない。r50以前の `;` 区切りkey-value形式、旧flat provider-data、旧provider-data断片は読み取り互換入力としても残さない。Channel provider-data の top-level envelope は `schema="maleicacid.tv.channel"`, `schemaVersion=1`, `serviceKey`, `tune`, `cas`, `diagnostics` を持つ JSON v1 とする。`cas`は放送信号から導出した`requiresCas`等の意味事実だけを保持し、`unsupportedCas` / `clearLivePlaybackSupported`を持たない。`diagnostics`に`channelRegistrationReady` / `epgPublishable` / `publishStateSource`を保存しない。`tune` は `deliverySystem`、`frequencyHz`、`streamId`、`streamIdType`、`physicalChannel`、`satelliteBand`、`remoteControlKeyId` を持つ。`displayName`はprovider-dataへ保存せず、旧形式の互換入力としても受理しない。`inputId`は保存せず、TvProvider rowの`Channels.COLUMN_INPUT_ID`を唯一のSSOTとする。backend名、driver名、px4相対slot等のbackend固有値は永続channel tune identityへ保存しない。CS110 は `streamIdType="NONE"` とし、`streamId` は null とする。
+MMT/TLVのv2導入前のChannel provider-data の正形式は JSON v1 のみとし、schema は `maleicacid.tv.channel` / `schemaVersion=1` とする。型、保存項目、JSON field名、未知field受理可否、値域、cross-field不変条件はRustの `ChannelProviderDataV1` と関連serde型・validationを唯一の正本とし、`inputId`、表示名、TIS/product policyをprovider-dataへ重複定義しない。r50以前の `;` 区切りkey-value形式、旧flat provider-data、旧provider-data断片は読み取り互換入力としても残さない。Channel provider-data の top-level envelope は `schema="maleicacid.tv.channel"`, `schemaVersion=1`, `serviceKey`, `tune`, `cas`, `diagnostics` を持つ JSON v1 とする。`cas`は放送信号から導出した`requiresCas`等の意味事実だけを保持し、`unsupportedCas` / `clearLivePlaybackSupported`を持たない。`diagnostics`に`channelRegistrationReady` / `epgPublishable` / `publishStateSource`を保存しない。`tune` は `deliverySystem`、`frequencyHz`、`streamId`、`streamIdType`、`physicalChannel`、`satelliteBand`、`remoteControlKeyId` を持つ。`displayName`はprovider-dataへ保存せず、旧形式の互換入力としても受理しない。`inputId`は保存せず、TvProvider rowの`Channels.COLUMN_INPUT_ID`を唯一のSSOTとする。backend名、driver名、px4相対slot等のbackend固有値は永続channel tune identityへ保存しない。CS110 は `streamIdType="NONE"` とし、`streamId` は null とする。
 
 ### 旧 event field / indexed JNI の廃止
 
@@ -520,42 +520,23 @@ provider-dataの既存`profileLevel`へ名前付きの放送値、`sourceDescrip
 
 ## MMT/TLV SI意味解析
 
-`JapanAdvancedMmtTlvProfile` では、本crateの責務をMPEG-2 PSI/SIだけに固定せず、TISがTuner SDK filterから受け取った **完全なTLV-SI signaling単位、MMTP control packet、M2 section** の構文・意味解析まで拡張する。raw TLV packet framing、IP reassembly、一般MMTP media packet/MPU assembly、filter routingはTuner HALの責務であり、本crateへ複製しない。
+製品有効化条件は ../開発規則.md を正とする。HALが配送した完全TLV-SI section、PA/CAの完成元message、M2内包sectionをTISから受け、構文・意味解析する。TLV/IP/MMTP packet framing、fragment/aggregation再組立て、AV時刻配送はHALに属し、本crateに複製しない。PA raw readの区切りは元message宣言長のみで、HALが既に完成させたmessageを架空MMTP packetへ戻さない。B60 1.14-E1を調査証拠とし、現行日本語版との差分は未証明。
 
-規範対象は現行日本語 ARIB STD-B60 / STD-B32 と対象物理方式のSTD-B44 / STD-B79 / STD-B80を正とする。公開詳細確認に用いるSTD-B60 1.14-E1では、映像・音声等がMFU/MPUとしてMMTP化されIP packetで伝送され、一個のIPまたはheader-compressed IP packetが一個のTLV packetで運ばれること、TLV-SIがtuningとIP/service対応を、MMT-SIがprogram構成を表すこと、PA messageがMMT-SI entry pointでMPTがassetとlocationを表すことを確認している。2.0で追加された高度地上固有descriptorは現行日本語本文を取得・照合するまで、未知descriptorを既知意味へ推測昇格させない。
+### transport-tagged identityとTLV-SI
 
-### transport-tagged identity
+既存TSは MpegTs {originalNetworkId, transportStreamId}、TLVは Tlv {originalNetworkId, tlvStreamId} をtransport型とし、サービスkeyはtransport型とserviceIdを含む。TLVでPAT/PMT/PCR PID、TSIDを生成しない。ServiceSemanticFactsの外形はtransport-neutralとし、TS固有の状態はMpegTs、MPT/package/asset状態はTlvで保持する。TLV-NIT/AMTからネットワーク/transport/service/tuningとIP flowを抽出し、適用表のCRC・section/version・current/nextを検証し、未完成表を確定snapshotへ混ぜない。
 
-既存TSとMMT/TLVを一つの整数tupleへ押し込めず、意味モデルのtransport identityを次のtagged shapeにする。
+### PA・PLT・MPT・M2
 
-```text
-BroadcastTransportIdentity =
-  MpegTs { originalNetworkId, transportStreamId }
-  Tlv    { originalNetworkId, tlvStreamId }
+B60 7.2.3.1 / 7.3.3.2 Fig.7-2, Table 7-11に従い、root PA(pid 0x0000)の全table listのid/version/lengthと元tableを照合し、PLTから完全なpackage ID bytesとPAのMMT_general_location_infoの対応を型付き事実として返す。locationは同一flowとIPv4/IPv6 src/dst/port+packet_idを区別し、参照先のflow/pidを失わない。受信したPAが間接購読先のpackageと一致することを確認し、MPTのpackage ID、asset ID/type、location、clock relation、descriptorを抽出する。サービスIDとの相関は適用規格のpackage ID下位16-bitとTLV-SIの対応に従い、長さ不正/矛盾/重複を推測補正しない。確定PLTの追加・変更・削除を既存snapshot更新で返し、TISが対応購読を差分更新する。部分/破損PLTで既存項目を削除しない。PLTの8-bit package件数・table長・既存保存上限を検証し、循環参照や同一locationを再帰的に無制限購読しない。同時PA購読枠と期限はHAL/TIS正本に従い、取得済み確定事実を保持して次のpackageへ進む。
 
-BroadcastServiceIdentity = {
-  transport: BroadcastTransportIdentity,
-  serviceId
-}
-```
+MPTは同一package/同一世代のcomplete tableまたは規格で完全性を判定できるsubset集合に限定し、PA listに示すversion/lengthと一致しないtableを混ぜない。完全性を証明できないsubsetは確定serviceに昇格しない。asset type hev1/hvc1/mp4a等、MH-HEVC descriptor、MH-MPEG-4 audio extension descriptor（ASC_flag/ASC_size/ASCの元bytesと構文検証結果）、CA情報を放送由来事実として返す。codec/profile/解像度の事実をAndroid再生可能性へ変換しない。M2内包sectionは元の実table ID/version/section/syntax/CRCを検証し、MH-EIT/MH-SDT/MH-TOT/CAT(MH)などの意味を抽出する。CA message/CAT(MH)はCA事実のみを返す。
 
-TLV stream IDを `transportStreamId` と呼び替えない。PATがないMMT/TLV serviceに架空のPMT PID / PCR PID / TSIDを生成しない。共通 `ServiceSemanticFacts` はtransport identity、service ID、service type、codec/asset、CA、構文診断を持つtransport-neutral外形へ拡張し、TS固有のPMT/PCR存在状態は `MpegTs` branch、MMT固有のMPT/asset状態は `Tlv` branchだけで意味を持つ。
+### parser failure・名前空間・更新寿命
 
-### TLV-SI
+既存SIの状態所有者内でTLV-SIはsource generation、transport型、table_id/実table extension、version、sectionを区別する。MMT-SIはこれらに加えて元の購読location（検証済みflow/pidに対応するTISのsource/filter identity）、PLT/MPTの完全package ID、表の実service/table extension、message/tableの種別、versionとsection/subsetを区別する。root PLTやpackage未確定PAはその購読元に属する独立instanceとし、packageを推測付与しない。同じ数値のpacket_id/table ID/version/sectionで別flow/package/serviceを合成しない。MH-EIT等のservice全体の確定意味情報は完全なinstanceからのみ既存transport-taggedサービスkeyへ統合する。keyの一意性が成立しない入力は正常snapshotにしない。
 
-TLV `SECTION` filterから受けるsignalingについて、少なくともTLV-NITとAMTを解析対象とする。TLV-NITから `(original_network_id, tlv_stream_id)`、service list、tuning/service関連情報を構造化し、AMTからserviceに対応するIPv4/IPv6 data flowを構造化する。section/version/current-next/CRC等、適用規格で存在する更新単位をinstance別に管理し、不完全instanceをcomplete snapshotへ混ぜない。未知descriptorはtag/raw/diagnosticとして保持し、TS NIT descriptorとして誤解釈しない。
-
-### MMT-SI / PA / MPT / M2 section
-
-`mmtpPid=0x0000` の完全なcontrol packetからPA messageを解析し、PA内table list/version/lengthを検証してからMPTへ進む。MPTはpackage ID、asset ID/type、clock relation、location list、descriptorを構造化する。STD-B60でpackage ID下位16bitがservice identificationと一致する規定をservice相関に使用するが、不正長や矛盾時にservice IDを推測補正しない。
-
-asset locationは少なくとも同一packet flow、IPv4/IPv6 source/destination/port + packet IDをtagged locationとして保持する。`hvc1/hev1/mp4a`等のasset typeは放送由来factとして返すが、Android decoder対応可否へ変換しない。
-
-M2 section messageで運ばれるMH-EIT / MH-SDT / MH-TOT / CAT(MH)等は、message lengthと内包section lengthをそれぞれ検証してからtable parserへ渡す。MH-EIT eventの時刻、descriptor、version/section寿命はTS EITと共通化できる意味だけを共通型へ上げ、table IDやtransport identityを失わない。CA message/CAT(MH)はCA system/scramble system/descriptor事実だけを返し、CAS pluginの対応可否を算出しない。
-
-### parser failure と更新寿命
-
-TLV-SI、PA/MPT、M2 sectionは `(transport identity, table/message identity, version, section/subset)` を含むinstance keyで管理する。length不整合、CRC不正、fragment欠落、version混在、同一identityの矛盾は正常snapshotへ採用せず、offset/raw prefix/reasonをdiagnosticへ残す。旧generationから到着したpayloadを新generationのinstanceへ合流させない。未知の2.0高度地上descriptorはunknownとして保持できるが、その存在を無視して「完全適合」と判定しない。
+length/CRC/fragment欠落/version混在/矛盾は正常snapshotに採用せず既存診断へ出す。完全versionの撤回・更新だけで対象instanceを置換し、旧generation/失効購読の到着を排除する。clock・codec事実もasset変更前後で混ぜない。別flow同pid、別package同version/section、PLT変更/消滅、MPT subset未完、source世代変更、未知descriptorを対照試験する。独立key registryやAndroid policyは設けない。
 
 ### provider-data v2
 

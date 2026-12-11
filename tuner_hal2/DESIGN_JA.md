@@ -504,24 +504,20 @@ AVのPES組立は既存`PesAssembler::push_av`、汎用PES filterは`PesAssemble
 
 ## MMTP/TLV 実装責務マッピング
 
-`../TUNER_HAL_DESIGN_JA.md` の `日本高度放送 MMTP/TLV 公開契約` を実装へ接続する。本節は公開capability値や戻り値を再定義しない。`JapanAdvancedMmtTlvProfile` が無効なbuildでも、将来実装をTS parserへ混在させずowner境界を固定する。
+公開契約・上限・受入条件は ../TUNER_HAL_DESIGN_JA.md を正とする。既存typed ingress、demux、FilterRuntime、source relation、queue/配送ownerの寿命を維持する。論理責務の追加は状態の必要性から決め、全項目を独立type/ownerとして先行作成しない。
 
-| 論理責務 | canonical owner / target anchor | 所有する状態 | 禁止事項 |
-|---|---|---|---|
-| transport ingress判別 | `demux` ingress adapter | source generationと `TS / TLV` のtyped ingress | byte内容からTS/TLVを自動推測しない |
-| TLV packet framing | `demux/src/parser/tlv.rs` の `TlvPacketFramer` | 未完成TLV packet、length/bounds診断 | `ts_core`へTLVを流さない |
-| TLV payload routing | 同 `TlvPayloadRouter` | packetType別のpayload出力 | TLV-SI意味解析を行わない |
-| compressed IP | `demux/src/parser/ip.rs` の `CompressedIpContextRegistry` | generation付きcompression context、sequence、memory bound | contextをprocess-globalに共有しない |
-| IP datagram validation/reassembly | 同 `IpDatagramAssembler` | fragment集合、timeout、byte budget | MMTP service意味を解釈しない |
-| MMTP packet framing | `demux/src/parser/mmtp.rs` の `MmtpPacketFramer` | packet_id別sequence診断、packet header境界 | PA/MPT/MH-*のARIB意味を解釈しない |
-| MMTP payload/MPU assembly | 同 `MmtpPayloadAssembler` | MPU/MFU fragment、MPU sequence、sample range | TIS policyやTvProvider値を生成しない |
-| MMT clock | `demux/src/runtime/mmt_clock_anchor.rs` の `MmtClockAnchorStore` | source generation別NTP anchorとmedia time変換状態 | PCR ownerへMMT時刻を偽装投入しない |
-| main-type filter relation | 既存 `SourceBoundaryTxn` | TLV->IP / IP->MMTP relation | MMTP/TLV専用relation registryを追加しない |
-| stream切替 | 既存 `StreamBoundaryTxn` | generation change時のassembler/clock/relation invalidation | parserがgenerationを独自commitしない |
-| FMQ/MediaEvent配送 | 既存queue / callback owner | 完成済みtyped payloadのdelivery | parserがcallback/FMQ lifecycleを直接変更しない |
+| 論理責務 | 実装接続先 | 所有する状態 |
+|---|---|---|
+| TS/TLV入口・TLV framing/分配 | 既存demux ingress、TLV parser処理 | source世代に所属する未完成TLVのみ |
+| IP header/UDP検証・選別 | 既存demuxのparserとsource relation経路 | 完成datagramの検証はstateless、検証済みflowを既存関係に結び付ける |
+| 圧縮IPとIP再組立て | demux内の圧縮context状態、IP fragment集合（必要になった範囲だけ） | context/sequence/未完成fragment、既存世代・容量・失効 |
+| MMTP packet検証と配送分配 | 既存demux parser、source relation経路 | packet header検証はstateless、連続性は検証済みflow/pidの既存入力状態 |
+| signaling再組立て | demuxのMMTP入力状態 | flow/pid別の有限message fragment状態、完成messageを必要なSECTIONへ分配 |
+| MPU/MFU/AU・時刻関連 | 既存AV配送とFilterRuntime | 対象assetの未完組立て・確定時刻descriptor、必要なpayload形式変換 |
+| 共通MMT時計 | demux/source世代の時計状態 | 有効NTP anchor。TS PCRとは異なる時計入力。asset別に複製しない |
+| link・切替・資源 | 既存SourceBoundaryTxn / StreamBoundaryTxn、CapabilitySnapshot / CapacityLedger | 同じ関係・世代・予約・cleanup、独立台帳なし |
+| FMQ/MediaEvent | 既存queue/callback/AV owner | 完成単位の配送。SI意味解析を行わない |
 
-上表のtarget anchorが未実装の間は `JapanAdvancedMmtTlvProfile` をcapabilityへcommitしてはならない。実装PRではこの表のownerを作成し、同じ機能を `packet_pipeline.rs`、AIDL façade、TISへ重複実装しない。
+独立状態が必要なのは継続する組立て、圧縮context、時計等の寿命に限る。実際の既存owner内に収容可能な状態を別ownerへ分離しない。ファイル配置・type名は実装時にこの責務境界と実依存方向から決める。公開契約に別のassembler名を置かず、IP fragment再構成は上表の単一責務で行う。新しい汎用TransportUnit、連結文字列key、全体registry、別callback executorを必須にしない。既存PacketPipelineのTS処理、PES/section/PCR寿命を変更しない。
 
-既存 `PacketPipeline` はMPEG-2 TS packet processingのcanonical ownerとして維持する。新しい共通入口が必要な場合は `TransportUnit::{TsPacket,TlvPacket,IpDatagram,IpPayload,MmtpPacket,MmtSignaling,MmtMediaSample}` のようなtyped transport unitで振り分け、`Vec<u8>`だけを渡して下流で再判定する設計にしない。TS continuity、PES/section assembler、PCRはTS branchだけ、TLV/MMTP sequence/fragment/NTPは各専用ownerだけが変更する。
-
-`SourceBoundaryTxn`へ追加するmain-type pairは `TS->TS / TLV->IP / IP->MMTP` のみで、公開 `linkCaps` と一対一に対応させる。VTS subtype `UNDEFINED` endpointも同じrelation ownerを通し、試験専用bypassを作らない。relation commit後にdownstream workerを先に起動し、stopではupstream ingressを先に止める順序も既存worker/lifecycle ownerから実行する。
+既知部分だけの段階的開始と、稼働sourceへのsink追加、更新差分rollbackは既存関係/lifecycle ownerから実行する。sourceの同一性に従って共有し、検証済みflow/pid状態を別source・世代へ移さない。新規予約とcleanupの既存台帳を経由し、広告されたUNDEFINED接続も試験専用bypassにしない。
