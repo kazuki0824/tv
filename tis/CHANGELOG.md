@@ -6,6 +6,7 @@
 - slice保存をNAL header 2byteとpayload先頭2byteに制限した。type 0のゼロを含むheaderとイベント跨ぎを扱い、非ゼロlayerはheader時点で除外する。選択した3件だけで4byte開始コード付きCSDを一度生成し、元のMediaEvent/LinearBlockのrangeを維持する。
 - HEVC回帰試験を本番probe経由へ接続し、複数ID、到着順6通り、参照欠落、layer衝突、全入力境界、最大PPS ID、slice切断、全parameter setのescape、TemporalId、reset、同一ID更新、映像本体の非保持と構成上限を追加した。共有の実x265ヘッダー素材を使用し、ホストCIの期待値を373件から385件へ更新した。
 - `DESIGN_JA.md`に境界走査・構文解析・構成選択の責務、有限保持、失敗・待機の区別とH.265/MediaCodecの根拠を反映した。HEVC全構文、HDR、実復号の適合を表明しない（Main/Main10の能力照合値は後続のレビュー対応で追加）。
+- HEVCの現行受付における非空MediaEventのmaterialize失敗を既存起動時失敗／構成後の圧縮入力欠落へ接続し、受付identityを閉じる。missing block、map例外、backing範囲外、空通知、旧eventの回帰を追加した。HAL正本ではHEVCの1 PES / 1 AU（field符号化時1 field）をMPEG-2/AVCのframe規定と分けた。
 - HEVC構成前のcallback容量・入力予算超過を既存の停止・解放へ接続し、欠落後の旧受付と構成表の再利用を禁止した。closeの未構成時resetを共通化し、IRAP/TSA/STSAのTemporalId検証をH.265 V11 §7.4.2.2に合わせた。回帰試験を追加した。65f811cのホスト385件は成功。Robolectricの容量拒否試験でdrain用slotまで試験自身が予約して失敗したため、拒否条件を保ったままmarker用slotを残すよう是正した。ktlint・detektの行長/連鎖記法指摘も是正した。
 - profile・初回投入境界変更のktlint/detekt指摘を、候補走査・能力写像・試験の処理境界の整理と整形で是正した。抑止や閾値変更は追加していない。
 - ffmpeg/libx265で合成した5画面のHEVC TSと独立期待値を追加し、既存のHAL実TS実行器のHEVCモードとAndroid境界回帰へ接続した。HALの配送descriptorからrangeとPTSを取得して初回投入・CSD・元LinearBlock・順序を検証する。

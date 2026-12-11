@@ -1061,7 +1061,21 @@ class PlaybackPipeline(
                                             try {
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MEDIA_EVENT, isAudio)
-                                                val sample = sampleFromEvent(event, isAudio) ?: continue
+                                                val sample =
+                                                    try {
+                                                        sampleFromEvent(event, isAudio)
+                                                    } catch (error: RuntimeException) {
+                                                        if (!isHevcVideo || event.dataLength <= 0L) throw error
+                                                        Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
+                                                        null
+                                                    }
+                                                if (sample == null) {
+                                                    if (isHevcVideo && event.dataLength > 0L && inputIsCurrent()) {
+                                                        inputIdentity.set(null)
+                                                        targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
+                                                    }
+                                                    continue
+                                                }
                                                 materializedSample = sample
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.VALID_SAMPLE, isAudio)
@@ -2064,7 +2078,7 @@ class PlaybackPipeline(
                             "SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}",
                         )
                     } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcStartupInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
+                        failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
                     }
                     return
                 }
@@ -2078,7 +2092,7 @@ class PlaybackPipeline(
                         return
                     }
                     if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcStartupInputLoss(pendingInputDiagnostic(sample, queueBudget))
+                        failHevcInputLoss(pendingInputDiagnostic(sample, queueBudget))
                         return
                     }
                     val nowMs = SystemClock.elapsedRealtime()
@@ -2498,8 +2512,12 @@ class PlaybackPipeline(
             Log.w(LogTags.TIS, "decoder sampleを拒否しました reason=$reason")
         }
 
-        private fun failHevcStartupInputLoss(detail: String) {
-            onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS $detail"))
+        fun failHevcInputLoss(detail: String) {
+            if (codec == null) {
+                onDecoderFailure(IllegalStateException("HEVC_STARTUP_INPUT_LOSS $detail"))
+            } else {
+                stopAfterCompressedInputLoss(generation, detail)
+            }
         }
 
         // 構成後の拒否は圧縮参照の欠落として扱う。構成前HEVCも連続性を失った時点で停止する。
@@ -2512,7 +2530,7 @@ class PlaybackPipeline(
                 return
             }
             if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                failHevcStartupInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
+                failHevcInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
             val nowMs = SystemClock.elapsedRealtime()
