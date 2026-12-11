@@ -81,6 +81,8 @@ import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.shadows.ShadowMediaCodecList
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
+import java.io.DataInputStream
+import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -1174,7 +1176,12 @@ class PlaybackFilterAdmissionTest {
             fixture.codecTexture = texture
             fixture.codecSurface = surface
             ReflectionHelpers.setField(decoder, "outputSurface", surface)
-            registerTestDecoder("maleicacid.test.hevc.incompatible", false, kind, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+            registerTestDecoder(
+                "maleicacid.test.hevc.incompatible",
+                false,
+                kind,
+                hevcProfile = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+            )
             registerTestDecoder("maleicacid.test.hevc.decoder", false, kind)
             val discovered = mutableListOf<PlaybackPipeline.VideoFormatInfo>()
             ReflectionHelpers
@@ -7679,6 +7686,7 @@ class PlaybackFilterAdmissionTest {
         audio: Boolean,
         videoKind: PlaybackPipeline.VideoCodecKind,
         audioMime: String = MediaFormat.MIMETYPE_AUDIO_MPEG,
+        hevcProfile: Int = MediaCodecInfo.CodecProfileLevel.HEVCProfileMain,
     ) {
         val caps =
             if (audio) {

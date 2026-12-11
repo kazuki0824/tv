@@ -2261,14 +2261,7 @@ class PlaybackPipeline(
                 if (!prepareInputAdmission(sample)) return
                 if (rejectOversizedInput(sample)) {
                     releaseMediaSample(sample)
-                    if (codec != null) {
-                        stopAfterCompressedInputLoss(
-                            generation,
-                            "SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}",
-                        )
-                    } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
-                    }
+                    stopAfterRequiredInputLoss("SAMPLE_TOO_LARGE isAudio=${sample.isAudio} size=${sample.size}")
                     return
                 }
                 val queueBudget = if (codec == null) budget.startup else budget.pending
@@ -2277,14 +2270,7 @@ class PlaybackPipeline(
                     decoderBackpressureDrops++
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
                     releaseMediaSample(sample)
-                    if (codec != null) {
-                        stopAfterCompressedInputLoss(generation, pendingInputDiagnostic(sample, queueBudget))
-                        return
-                    }
-                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcInputLoss(pendingInputDiagnostic(sample, queueBudget))
-                        return
-                    }
+                    if (stopAfterRequiredInputLoss(pendingInputDiagnostic(sample, queueBudget))) return
                     val nowMs = SystemClock.elapsedRealtime()
                     val startedAtMs = backpressureStartedAtMs ?: nowMs.also { backpressureStartedAtMs = it }
                     val deadlineMs =
@@ -2412,6 +2398,7 @@ class PlaybackPipeline(
                     return
                 }
                 codec = createBlockModelDecoder(format)
+                configurationProbe.reset()
             }
             drainPendingInput()
         }
@@ -2462,7 +2449,7 @@ class PlaybackPipeline(
                 return null
             }
             return try {
-                formatFromBufferedHeader(bytes, sample.startupAacLayout, sample)
+                formatFromCompleteAac(bytes, sample.startupAacLayout, sample)
             } catch (error: UnsupportedCodecFormat) {
                 if (!canDiscardStartupCandidate(bytes, error)) throw error
                 discardStartupFrame(sample)
@@ -2474,7 +2461,7 @@ class PlaybackPipeline(
             val input = startupHeaderInput(sample)
             var format: MediaFormat? = null
             configurationProbe.find(input) { candidate ->
-                format = formatFromBufferedHeader(candidate, null)
+                format = formatFromBufferedHeader(candidate)
                 format != null
             }
             return format
@@ -2753,16 +2740,18 @@ class PlaybackPipeline(
 
         protected abstract fun codecMime(): String
 
-        protected abstract fun formatFromBufferedHeader(
+        protected open fun formatFromCompleteAac(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
-            sample: MediaSample? = null,
-        ): MediaFormat?
+            sample: MediaSample,
+        ): MediaFormat? = null
 
         protected open fun canDiscardStartupCandidate(
             bytes: ByteArray,
             error: UnsupportedCodecFormat,
         ): Boolean = false
+
+        protected abstract fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat?
 
         protected abstract fun decoderOutputSurface(): Surface?
 
@@ -2813,6 +2802,12 @@ class PlaybackPipeline(
 
         protected open fun onSampleRejected(reason: String) {
             Log.w(LogTags.TIS, "decoder sampleを拒否しました reason=$reason")
+        }
+
+        private fun stopAfterRequiredInputLoss(detail: String): Boolean {
+            if (codec == null && configurationProbeKind != CodecHeaderProbe.Kind.HEVC) return false
+            failHevcInputLoss(detail)
+            return true
         }
 
         fun failHevcInputLoss(detail: String) {
@@ -3050,27 +3045,37 @@ class PlaybackPipeline(
             )
         }
 
-        override fun formatFromBufferedHeader(
-            bytes: ByteArray,
-            observed: AacFramePresentationDto?,
-            sample: MediaSample?,
-        ): MediaFormat? =
-            when (kind) {
-                VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(bytes)
-                VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(bytes, codecFacts)
-                VideoCodecKind.HEVC -> EsHeaderParser.hevcVideoFormat(bytes)
-            }?.also { format ->
-                onVideoFormatDiscovered(
-                    generation,
-                    VideoFormatInfo(
-                        kind.streamType,
-                        kind.mime,
-                        getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
-                        getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
-                        EsHeaderParser.displayAspectRatio(kind, bytes),
-                    ),
-                )
-            }
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? {
+            val format =
+                when (candidate) {
+                    is CodecHeaderProbe.Candidate.Hevc -> {
+                        if (candidate.startsInput) EsHeaderParser.hevcVideoFormat(candidate.config) else null
+                    }
+
+                    is CodecHeaderProbe.Candidate.Header -> {
+                        when (kind) {
+                            VideoCodecKind.MPEG2 -> EsHeaderParser.mpeg2VideoFormat(candidate.bytes)
+                            VideoCodecKind.AVC -> EsHeaderParser.avcVideoFormat(candidate.bytes, codecFacts)
+                            VideoCodecKind.HEVC -> null
+                        }
+                    }
+                } ?: return null
+            val aspect =
+                (candidate as? CodecHeaderProbe.Candidate.Header)?.let {
+                    EsHeaderParser.displayAspectRatio(kind, it.bytes)
+                }
+            onVideoFormatDiscovered(
+                generation,
+                VideoFormatInfo(
+                    kind.streamType,
+                    kind.mime,
+                    getIntegerOrDefault(format, MediaFormat.KEY_WIDTH, 0),
+                    getIntegerOrDefault(format, MediaFormat.KEY_HEIGHT, 0),
+                    aspect,
+                ),
+            )
+            return format
+        }
 
         override fun onOutputFormatChanged(format: MediaFormat) {
             decodedVideoFormatInfo(kind, format)?.let { onVideoFormatDiscovered(generation, it) }
@@ -4073,21 +4078,14 @@ class PlaybackPipeline(
 
         override fun decoderOutputSurface(): Surface? = null
 
-        override fun formatFromBufferedHeader(
+        override fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat? =
+            (candidate as? CodecHeaderProbe.Candidate.Header)?.let { EsHeaderParser.mpegAudioFormat(it.bytes) }
+
+        override fun formatFromCompleteAac(
             bytes: ByteArray,
             observed: AacFramePresentationDto?,
-            sample: MediaSample?,
-        ): MediaFormat? =
-            when (kind) {
-                AudioCodecKind.AAC_ADTS -> {
-                    startupFormatFromAdts(bytes, observed, sample)
-                }
-
-                AudioCodecKind.MPEG1, AudioCodecKind.MPEG2 -> {
-                    EsHeaderParser.mpegAudioFormat(bytes)
-                }
-            }
-        }
+            sample: MediaSample,
+        ): MediaFormat? = startupFormatFromAdts(bytes, observed, sample)
 
         private fun startupFormatFromAdts(
             bytes: ByteArray,
