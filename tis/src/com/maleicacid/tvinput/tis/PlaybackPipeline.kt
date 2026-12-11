@@ -1062,13 +1062,12 @@ class PlaybackPipeline(
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MEDIA_EVENT, isAudio)
                                                 val sample =
-                                                    try {
-                                                        sampleFromEvent(event, isAudio)
-                                                    } catch (error: RuntimeException) {
-                                                        if (!isHevcVideo || event.dataLength <= 0L) throw error
-                                                        Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
-                                                        null
-                                                    }
+                                                    runCatching { sampleFromEvent(event, isAudio) }
+                                                        .getOrElse { error ->
+                                                            if (error !is RuntimeException || !isHevcVideo || event.dataLength <= 0L) throw error
+                                                            Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
+                                                            null
+                                                        }
                                                 if (sample == null) {
                                                     if (isHevcVideo && event.dataLength > 0L && inputIsCurrent()) {
                                                         inputIdentity.set(null)

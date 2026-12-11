@@ -1046,12 +1046,14 @@ class PlaybackFilterAdmissionTest {
             val missing = mediaEvent(2L)
             val unmappable =
                 mappedMediaEvent(byteArrayOf(1, 2)).also {
-                    Shadow.extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
+                    Shadow
+                        .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
                         .mapFailure = IllegalStateException("injected map failure")
                 }
             val outOfBounds =
                 mappedMediaEvent(byteArrayOf(1, 2)).also {
-                    Shadow.extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
+                    Shadow
+                        .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
                         .data = byteArrayOf(1)
                 }
             for (rejected in listOf(missing, unmappable, outOfBounds)) {
@@ -1070,9 +1072,9 @@ class PlaybackFilterAdmissionTest {
             val filter = fixture.avFilter(false, kind)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
             val prefix = hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1, 0x46, 1, 0x10)
-            val headers = mappedMediaEvent(prefix)
+            val headers = if (configured) null else mappedMediaEvent(prefix)
             val empty = mediaEvent(0L)
-            if (configured) {
+            if (headers == null) {
                 fixture.attachCodec(videoKind = kind)
             } else {
                 deliver(filter, headers)
@@ -1092,8 +1094,13 @@ class PlaybackFilterAdmissionTest {
                     PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
                 }
             assertEquals(reason, fixture.unavailable.single().reason)
-            assertTrue(fixture.unavailable.single().detail.contains("MEDIA_EVENT_MATERIALIZATION_FAILED"))
-            val events = if (configured) listOf(empty, rejected, late) else listOf(headers, empty, rejected, late)
+            assertTrue(
+                fixture.unavailable
+                    .single()
+                    .detail
+                    .contains("MEDIA_EVENT_MATERIALIZATION_FAILED"),
+            )
+            val events = listOfNotNull(headers, empty, rejected, late)
             fixture.assertStoppedVideo(decoder, filter, events)
             assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
             val failedBlock = Shadow.extract<NativeMediaEvent>(rejected).block
