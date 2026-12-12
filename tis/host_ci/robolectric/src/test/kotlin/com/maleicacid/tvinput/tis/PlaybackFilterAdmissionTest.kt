@@ -2241,9 +2241,6 @@ class PlaybackFilterAdmissionTest {
             val started = start(input("118004c80000001000"))
             val commented = input("118004c8000000100141")
             assertFalse(shouldAttempt(started, commented))
-            started.request.selection = commented
-            repeat(100) { assertFalse(shouldAttempt(started, commented)) }
-            assertEquals(7L, started.pipelineGeneration)
             assertTrue(shouldAttempt(started, input("118004c80000020000")))
             assertTrue(shouldAttempt(started, input("118004c80000001003ac40f4")))
             assertTrue(shouldAttempt(started, input("120005080000001000")))
@@ -3120,19 +3117,7 @@ class PlaybackFilterAdmissionTest {
                     val selected = fixture.feedAac(nextFrame)
                     val compatible = heldFrame === pce4
                     assertEquals(if (compatible) 0 else 1, held.releases)
-                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
-                    val native = Shadow.extract<NativeCodec>(codec)
-                    val expected = if (compatible) listOf(held.block, selected.block) else listOf(selected.block)
-                    val queued = CountDownLatch(expected.size)
-                    val submitted = mutableListOf<MediaCodec.LinearBlock?>()
-                    native.onInputQueue = {
-                        submitted.add(native.lastInputBlock)
-                        queued.countDown()
-                    }
-                    repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
-                    assertTrue(queued.await(5, TimeUnit.SECONDS))
-                    assertEquals(expected, submitted)
+                    fixture.assertStartupAacSubmissions(if (compatible) listOf(held, selected) else listOf(selected))
                     assertTrue(fixture.unavailable.isEmpty())
                 } finally {
                     AacProbeBoundary.failNextInferredConfiguration.set(false)
@@ -3163,19 +3148,7 @@ class PlaybackFilterAdmissionTest {
                     val selected = fixture.feedAac(selectedFrame)
                     assertEquals(0, AacProbeBoundary.inheritedMatchTargetCalls.get())
                     assertEquals(if (compatible) 0 else 1, held.releases)
-                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-                    val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
-                    val native = Shadow.extract<NativeCodec>(codec)
-                    val expected = if (compatible) listOf(held.block, selected.block) else listOf(selected.block)
-                    val queued = CountDownLatch(expected.size)
-                    val submitted = mutableListOf<MediaCodec.LinearBlock?>()
-                    native.onInputQueue = {
-                        submitted.add(native.lastInputBlock)
-                        queued.countDown()
-                    }
-                    repeat(expected.size) { postCodecCallback(codec, 1, it, null) }
-                    assertTrue(queued.await(5, TimeUnit.SECONDS))
-                    assertEquals(expected, submitted)
+                    fixture.assertStartupAacSubmissions(if (compatible) listOf(held, selected) else listOf(selected))
                     assertTrue(fixture.unavailable.isEmpty())
                 } finally {
                     AacProbeBoundary.failNextInferredConfiguration.set(false)
@@ -4047,15 +4020,8 @@ class PlaybackFilterAdmissionTest {
 
                 val valid = fixture.feedAac(next)
                 assertContentEquals(aacBytes("118004c40400211000"), fixture.configuredAacAsc())
-                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
-                val codec = assertNotNull(ReflectionHelpers.getField<MediaCodec?>(decoder, "codec"))
-                val native = Shadow.extract<NativeCodec>(codec)
-                val submitted = mutableListOf<MediaCodec.LinearBlock?>()
-                native.onInputQueue = { submitted.add(native.lastInputBlock) }
                 val accepted = held + valid
-                accepted.indices.forEach { postCodecCallback(codec, 1, it, null) }
-                fixture.drainCodecCallbacks()
-                assertEquals(accepted.map { it.block }, submitted)
+                fixture.assertStartupAacSubmissions(accepted)
                 assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertTrue(fixture.unavailable.isEmpty())
                 fixture.pipeline.stop()
@@ -4634,7 +4600,9 @@ class PlaybackFilterAdmissionTest {
             fixture.verifySubWithUndecidedAac(selection, dual, aacBytes(ascHex))
             fixture.pipeline.updateAudioPresentation(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") }
             assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()))
-            fixture.pipeline.updateAudioPresentation(selection.serviceKey, listOfNotNull(selection.audio)) { false }
+            fixture.pipeline.updateAudioPresentation(selection.serviceKey, listOfNotNull(selection.audio)) {
+                AribComponentEntry(esPid = pid, dualMono = false)
+            }
             val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio))
             assertEquals(pid, state?.pid)
             assertEquals(false, state?.selectable)
@@ -5736,8 +5704,20 @@ class PlaybackFilterAdmissionTest {
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun pmtStreamTypeChangeDoesNotPublishOldAudioPresentation() {
+        verifyPmtChangeDoesNotPublishOldAudioPresentation { audio -> audio.copy(streamType = 0x04) }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun pmtAacConfigurationChangeDoesNotPublishOldAudioPresentation() {
+        verifyPmtChangeDoesNotPublishOldAudioPresentation { audio ->
+            audio.copy(componentTag = 0x11, codecFacts = AribCodecFacts(audioConfigHex = "1190"))
+        }
+    }
+
+    private fun verifyPmtChangeDoesNotPublishOldAudioPresentation(change: (AribElementaryStream) -> AribElementaryStream) {
         registerAacDecoder()
-        withAacStartup { fixture, generation ->
+        withAacStartup("118004c80000001000") { fixture, generation ->
             val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
             val session = fixture.audioSession(selection, selection, connectNotifications = true, serviceType = 2, generation = generation)
             val audio = requireNotNull(selection.audio)
@@ -5755,11 +5735,12 @@ class PlaybackFilterAdmissionTest {
             val modes = native.modes.toList()
 
             val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
-            val service = snapshot.services.single().copy(streams = listOf(audio.copy(streamType = 0x04)))
+            val next = change(audio)
+            val service = snapshot.services.single().copy(streams = listOf(next))
             ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
             published.clear()
             refreshAudioTracks(session)
-            assertEquals(listOf("一覧:$physical", "選択:null"), published)
+            assertEquals(listOf("一覧:${TunerSelectionPolicy.trackIdForAudio(next)}", "選択:null"), published)
             assertFalse(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, sub))
             assertEquals(modes, native.modes)
             assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())

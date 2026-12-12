@@ -14,17 +14,79 @@ index e3b79b2..a7fdbdf 100644
          front = cblk->u.mStreaming.mFront;
 +        buffer->mFlushGeneration = mFlush;
      } else {
+diff --git a/media/libaudioprocessing/BufferProviders.cpp b/media/libaudioprocessing/BufferProviders.cpp
+index fbc7f90..e7ebb07 100644
+--- a/media/libaudioprocessing/BufferProviders.cpp
++++ b/media/libaudioprocessing/BufferProviders.cpp
+@@ -69,4 +69,9 @@ CopyBufferProvider::~CopyBufferProvider()
+
+ status_t CopyBufferProvider::getNextBuffer(AudioBufferProvider::Buffer *pBuffer)
++{
++    return getNextBuffer(pBuffer, true);
++}
++
++status_t CopyBufferProvider::getNextBuffer(AudioBufferProvider::Buffer *pBuffer, bool copy)
+ {
+     //ALOGV("CopyBufferProvider(%p)::getNextBuffer(%p (%zu))",
+@@ -79,4 +84,7 @@ status_t CopyBufferProvider::getNextBuffer(AudioBufferProvider::Buffer *pBuffer)
+         return res;
+     }
++    if (!copy && mBuffer.frameCount == 0) {
++        return mTrackBufferProvider->getNextBuffer(pBuffer);
++    }
+     if (mBuffer.frameCount == 0) {
+         mBuffer.frameCount = pBuffer->frameCount;
+@@ -98,16 +106,27 @@ status_t CopyBufferProvider::getNextBuffer(AudioBufferProvider::Buffer *pBuffer)
+     size_t count = std::min(mLocalBufferFrameCount, mBuffer.frameCount - mConsumed);
+     count = std::min(count, pBuffer->frameCount);
+-    pBuffer->raw = mLocalBufferData;
++    auto* const input = static_cast<uint8_t*>(mBuffer.raw) + mConsumed * mInputFrameSize;
+     pBuffer->frameCount = count;
+-    copyFrames(pBuffer->raw, (uint8_t*)mBuffer.raw + mConsumed * mInputFrameSize,
+-            pBuffer->frameCount);
++    // OFFへ変更しても、既に取得した上流バッファを使い切ってから直接取得へ戻る。
++    pBuffer->raw = input;
++    if (copy) {
++        pBuffer->raw = mLocalBufferData;
++        copyFrames(pBuffer->raw, input, count);
++    }
+     return OK;
+ }
+
+ void CopyBufferProvider::releaseBuffer(AudioBufferProvider::Buffer *pBuffer)
++{
++    releaseBuffer(pBuffer, false);
++}
++
++void CopyBufferProvider::releaseBuffer(AudioBufferProvider::Buffer *pBuffer, bool mayBeDirect)
+ {
+     //ALOGV("CopyBufferProvider(%p)::releaseBuffer(%p(%zu))",
+     //        this, pBuffer, pBuffer->frameCount);
+-    if (mLocalBufferFrameCount == 0) {
++    if (mLocalBufferFrameCount == 0 ||
++            (mayBeDirect && mBuffer.frameCount == 0 && pBuffer->frameCount != 0)) {
++        // 直接取得したバッファは、モード変更後も上流へ直接返す。
+         mTrackBufferProvider->releaseBuffer(pBuffer);
+         return;
 diff --git a/media/libaudioprocessing/include/media/BufferProviders.h b/media/libaudioprocessing/include/media/BufferProviders.h
+index 8d18010..61b3a60 100644
 --- a/media/libaudioprocessing/include/media/BufferProviders.h
 +++ b/media/libaudioprocessing/include/media/BufferProviders.h
-@@ -94,5 +94,7 @@ private:
-     AudioBufferProvider::Buffer mBuffer;
-     const size_t         mLocalBufferFrameCount;
+@@ -89,4 +89,7 @@ public:
+
+ protected:
++    // 入出力のフレーム配置が同じ場合は、上流データを参照のまま渡せる。
++    status_t getNextBuffer(Buffer *buffer, bool copy);
++    void releaseBuffer(Buffer *buffer, bool mayBeDirect);
+     const size_t         mInputFrameSize;
+     const size_t         mOutputFrameSize;
+@@ -96,4 +99,6 @@ private:
      void                *mLocalBufferData;
      size_t               mConsumed;
 +public:
 +    bool hasLocalBuffer() const { return mLocalBufferData != nullptr; }
  };
+
 diff --git a/services/audioflinger/IAfTrack.h b/services/audioflinger/IAfTrack.h
 index ee834d6..54794b1 100644
 --- a/services/audioflinger/IAfTrack.h
@@ -77,20 +139,19 @@ index 3f0bd70..86a1abc 100644
 +            mAudioMixer->setBufferProvider(trackId, track->dualMonoBufferProvider_l());
              mAudioMixer->enable(trackId);
 diff --git a/services/audioflinger/Tracks.cpp b/services/audioflinger/Tracks.cpp
-index a692773..9b41923 100644
+index a692773..7980fd3 100644
 --- a/services/audioflinger/Tracks.cpp
 +++ b/services/audioflinger/Tracks.cpp
-@@ -32,2 +32,3 @@
+@@ -31,4 +31,5 @@
+ #include <audio_utils/minifloat.h>
  #include <media/AudioValidator.h>
 +#include <media/BufferProviders.h>
  #include <media/RecordBufferConverter.h>
-@@ -41,2 +42,3 @@
+ #include <media/nbaio/Pipe.h>
+@@ -69,4 +70,54 @@
+ namespace android {
 
-+#include <cstring>
- #include <linux/futex.h>
-@@ -70,2 +72,48 @@ namespace android {
-
-+// 通常のMixerで、このトラックのステレオPCMだけを音量調整・混合前にコピーする。
++// 通常のMixerで、主副を選択したトラックのPCMだけを音量調整・混合前に変換する。
 +// 確保は制御スレッドで行い、Mixerのバッファ要求時には行わない。
 +class DualMonoBufferProvider final : public CopyBufferProvider {
 +public:
@@ -100,11 +161,15 @@ index a692773..9b41923 100644
 +
 +    void setMode(audio_dual_mono_mode_t mode) { mMode = mode; }
 +
++    status_t getNextBuffer(Buffer* buffer) override {
++        return CopyBufferProvider::getNextBuffer(buffer, mMode != AUDIO_DUAL_MONO_MODE_OFF);
++    }
++
++    void releaseBuffer(Buffer* buffer) override {
++        CopyBufferProvider::releaseBuffer(buffer, true);
++    }
++
 +    void copyFrames(void* dst, const void* src, size_t frames) override {
-+        if (mMode == AUDIO_DUAL_MONO_MODE_OFF) {
-+            std::memcpy(dst, src, frames * mInputFrameSize);
-+            return;
-+        }
 +        if (mFormat == AUDIO_FORMAT_PCM_16_BIT) {
 +            const auto* input = static_cast<const int16_t*>(src);
 +            auto* output = static_cast<int16_t*>(dst);
@@ -137,7 +202,9 @@ index a692773..9b41923 100644
 +};
 +
  using ::android::aidl_utils::binderStatusFromStatusT;
-@@ -861,2 +909,13 @@ Track::Track(
+ using binder::Status;
+@@ -860,4 +911,15 @@ Track::Track(
+     }
 
 +    // 内部Trackには既存のBufferProviderを使い、PatchTrackのpeerへの返却を保つ。
 +    if (isExternalTrack() && !isStatic() && !isFastTrack() && thread->type() == IAfThreadBase::MIXER
@@ -151,7 +218,9 @@ index a692773..9b41923 100644
 +    }
 +
      populateUsageAndContentTypeFromStreamType();
-@@ -949,2 +1004,7 @@ Track::~Track()
+
+@@ -948,4 +1010,9 @@ void Track::populateUsageAndContentTypeFromStreamType() {
+ Track::~Track()
  {
 +    // Trackのメンバーが破棄される前に、残るPCMの借用を返す。
 +    if (mDualMonoBufferProvider != nullptr) {
@@ -159,13 +228,17 @@ index a692773..9b41923 100644
 +    }
 +
      ALOGV("%s(%d)", __func__, mId);
-@@ -1152,2 +1212,5 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+
+@@ -1151,4 +1218,7 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+     buf.mFrameCount = desiredFrames;
      status_t status = mServerProxy->obtainBuffer(&buf);
 +    if (mDualMonoBufferProvider != nullptr && buf.mFrameCount != 0) {
 +        mDualMonoBorrowedFlush = buf.mFlushGeneration;
 +    }
      buffer->frameCount = buf.mFrameCount;
-@@ -1166,2 +1229,10 @@ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
+     buffer->raw = buf.mRaw;
+@@ -1165,4 +1235,12 @@ status_t Track::getNextBuffer(AudioBufferProvider::Buffer* buffer)
+ void Track::releaseBuffer(AudioBufferProvider::Buffer* buffer)
  {
 +    if (mDualMonoBufferProvider != nullptr && buffer->frameCount != 0 &&
 +            android_atomic_acquire_load(&mCblk->u.mStreaming.mFlush) != mDualMonoBorrowedFlush) {
@@ -176,7 +249,9 @@ index a692773..9b41923 100644
 +        return;
 +    }
      interceptBuffer(*buffer);
-@@ -1499,4 +1570,8 @@ void Track::flush()
+     TrackBase::releaseBuffer(buffer);
+@@ -1498,6 +1576,10 @@ void Track::flush()
+         // Otherwise the flush would not be done until the track is resumed.
          // Requires FastTrack removal be BLOCK_UNTIL_ACKED
 -        if (!playbackThread->isTrackActive(this)) {
 +        const bool isActive = playbackThread->isTrackActive(this);
@@ -186,11 +261,15 @@ index a692773..9b41923 100644
 +        } else if (mDualMonoBufferProvider != nullptr) {
 +            mDualMonoFlushPending = true;
          }
-@@ -1962,2 +2037,3 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+
+@@ -1961,4 +2043,5 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+ {
      status_t status = INVALID_OPERATION;
 +    if (mode == nullptr) return BAD_VALUE;
      if (isOffloadedOrDirect()) {
-@@ -1971,2 +2047,10 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+         const sp<IAfThreadBase> thread = mThread.promote();
+@@ -1970,4 +2053,12 @@ status_t Track::getDualMonoMode(audio_dual_mono_mode_t* mode) const
+                     "%s: mode %d inconsistent", __func__, mDualMonoMode);
          }
 +    } else if (mDualMonoBufferProvider != nullptr) {
 +        const sp<IAfThreadBase> thread = mThread.promote();
@@ -201,7 +280,9 @@ index a692773..9b41923 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1988,2 +2072,14 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+     return status;
+@@ -1987,8 +2078,44 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+             }
          }
 +    } else if (mDualMonoBufferProvider != nullptr) {
 +        if (mode != AUDIO_DUAL_MONO_MODE_OFF && mode != AUDIO_DUAL_MONO_MODE_LL
@@ -216,7 +297,8 @@ index a692773..9b41923 100644
 +            status = NO_ERROR;
 +        }
      }
-@@ -1992,2 +2088,26 @@ status_t Track::setDualMonoMode(audio_dual_mono_mode_t mode)
+     return status;
+ }
 
 +AudioBufferProvider* Track::dualMonoBufferProvider_l()
 +{
@@ -243,6 +325,7 @@ index a692773..9b41923 100644
 +}
 +
  status_t Track::getAudioDescriptionMixLevel(float* leveldB) const
+ {
 diff --git a/media/codec2/components/aac/AacOutputChannelOrder.h b/media/codec2/components/aac/AacOutputChannelOrder.h
 new file mode 100644
 index 0000000..5c2893d
