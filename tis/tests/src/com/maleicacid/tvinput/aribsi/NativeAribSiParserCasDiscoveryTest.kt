@@ -146,15 +146,9 @@ class NativeAribSiParserCasDiscoveryTest {
                 ByteArray::class.java,
                 ByteArray::class.java,
                 Boolean::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType, // MPEG ID
-                Int::class.javaPrimitiveType, // profile
-                Int::class.javaPrimitiveType, // 周波数index
-                Int::class.javaPrimitiveType, // チャンネル構成
-                Int::class.javaPrimitiveType, // 要素順
-                Boolean::class.javaPrimitiveType, // 元AUでのPCE構成照合
                 Boolean::class.javaPrimitiveType, // 完全な先頭PCE付きフレームだけを対象にする
             ).apply { isAccessible = true }
-            .invoke(null, adts, null, false, -1, -1, -1, -1, -1, false, false)
+            .invoke(null, adts, null, false, false)
 
     @Test
     fun providerJniInputFailureIsNotAnEmptyDomainValue() {

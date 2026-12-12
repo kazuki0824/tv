@@ -3820,14 +3820,12 @@ class PlaybackPipeline(
             observed: AacFramePresentationDto,
         ): AribAacConfiguration? {
             val facts = stream.codecFacts
-            if (facts.resolved) NativeAribSiParser.configurationFromObservation(observed)?.let { return it }
             val inBandFacts = if (facts.audioConfigHex == null) facts else facts.copy(audioConfigHex = null)
-            return CodecFormatPolicy.adtsAudioConfiguration(
-                bytes,
-                inBandFacts,
-                observed = observed,
-            )
+            return readAacConfiguration(bytes, inBandFacts, observed, inferMissingLayout = false)
         }
+
+        private fun AacFramePresentationDto?.requiresVerifiedPce(): Boolean =
+            this?.hasProgramConfig == true && configuration?.channelConfiguration == 0
 
         // 未判定入力では再生成せず、設定済みASCとの構成不一致が確定した場合だけ作り直す。
         private fun updateAacPresentation(
@@ -4076,12 +4074,7 @@ class PlaybackPipeline(
             observed: AacFramePresentationDto?,
         ): AribAacConfiguration? =
             try {
-                CodecFormatPolicy.adtsAudioConfiguration(
-                    frame,
-                    stream.codecFacts,
-                    inferMissingPceLayout = true,
-                    observed = observed,
-                )
+                readAacConfiguration(frame, stream.codecFacts, observed, inferMissingLayout = true)
             } catch (_: UnsupportedCodecFormat) {
                 null
             } catch (error: NativeSiException) {
@@ -4220,13 +4213,8 @@ class PlaybackPipeline(
                 return sample.verifiedAacConfiguration ?: NativeAribSiParser.configurationFromObservation(observed)
             }
             return try {
-                CodecFormatPolicy
-                    .adtsAudioConfiguration(
-                        bytes,
-                        facts,
-                        inferMissingPceLayout = inherited == null,
-                        observed = observed,
-                    ).also { format ->
+                readAacConfiguration(bytes, facts, observed, inferMissingLayout = inherited == null)
+                    .also { format ->
                         val initialUnsignaledStartup =
                             !retainUndeterminedStartupAac && stream.codecFacts.audioConfigHex == null
                         if (format == null && initialUnsignaledStartup &&
@@ -4245,6 +4233,22 @@ class PlaybackPipeline(
                 verifiedStartupAacConfiguration(sample, bytes, inherited)
             }
         }
+
+        private fun readAacConfiguration(
+            bytes: ByteArray,
+            facts: AribCodecFacts,
+            observed: AacFramePresentationDto?,
+            inferMissingLayout: Boolean,
+        ): AribAacConfiguration? =
+            observed
+                ?.takeIf { facts.resolved }
+                ?.let { CodecFormatPolicy.observedAacConfiguration(it, facts, inferMissingLayout) }
+                ?: CodecFormatPolicy.adtsAudioConfiguration(
+                    bytes,
+                    facts,
+                    inferMissingPceLayout = inferMissingLayout,
+                    requireVerifiedPce = observed.requiresVerifiedPce(),
+                )
 
         // 合成に失敗しても、投入済み係数と元のASCを保ち、次の起動入力で再照合する。
         private fun inheritedAacWithSubmittedMixdown(configuration: AribAacConfiguration): AribAacConfiguration? {
@@ -4377,7 +4381,7 @@ class PlaybackPipeline(
                             .adtsAudioConfiguration(
                                 frame.value,
                                 stream.codecFacts.copy(audioConfigHex = null),
-                                observed = observed,
+                                requireVerifiedPce = observed.requiresVerifiedPce(),
                             )?.audioSpecificConfig
                     } catch (error: NativeSiException) {
                         logAacPresentationFailure(error)

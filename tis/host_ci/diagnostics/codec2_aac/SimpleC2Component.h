@@ -170,8 +170,13 @@ struct C2MemoryUsage {
 };
 class C2BlockPool {
    public:
+    int failures = 0;
     c2_status_t fetchLinearBlock(size_t size, C2MemoryUsage,
                                  std::shared_ptr<C2LinearBlock>* block) {
+        if (failures > 0) {
+            --failures;
+            return C2_NO_MEMORY;
+        }
         *block = std::make_shared<C2LinearBlock>(size);
         return C2_OK;
     }

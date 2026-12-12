@@ -3,8 +3,10 @@ package com.maleicacid.tvinput.aribsi
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.generated.AacAdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
+import com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
+import com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto
 import com.maleicacid.tvinput.aribsi.generated.AdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.LogTags
@@ -346,46 +348,55 @@ class NativeAribSiParser : AutoCloseable {
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-        // 同じAUの観測は構文のヒントに使い、入力の宣言長とヘッダはRustで照合する。
         @Suppress("MagicNumber", "MaxLineLength")
         internal fun probeAacConfiguration(
             adts: ByteArray,
             ascHex: String?,
             inferMissingPceLayout: Boolean = false,
-            observed: AacFramePresentationDto? = null,
             requireVerifiedPce: Boolean = false,
+        ): AribAacConfiguration? =
+            nativeProbeAacConfiguration(
+                adts,
+                ascHex?.let { codecConfigBytes(it, MAX_SIGNALED_ASC_BYTES) },
+                inferMissingPceLayout,
+                requireVerifiedPce,
+            ).toAacConfiguration()
+
+        @Suppress("ReturnCount")
+        internal fun configurationFromObservation(
+            observed: AacFramePresentationDto,
+            ascHex: String? = null,
+            inferMissingPceLayout: Boolean = false,
         ): AribAacConfiguration? {
-            val adtsConfiguration = observed?.configuration
-            val result =
-                nativeProbeAacConfiguration(
-                    adts,
-                    ascHex?.let { codecConfigBytes(it, MAX_SIGNALED_ASC_BYTES) },
-                    inferMissingPceLayout,
-                    adtsConfiguration?.mpegId ?: -1,
-                    adtsConfiguration?.profile ?: -1,
-                    adtsConfiguration?.samplingFrequencyIndex ?: -1,
-                    adtsConfiguration?.channelConfiguration ?: -1,
-                    observed?.elementOrder ?: -1,
-                    observed?.verifiedProgramConfig == true,
-                    requireVerifiedPce,
-                )
-            return when (result.status) {
-                com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending -> {
+            if (ascHex == null) observed.inBandConfiguration?.let { return it.toAacConfiguration() }
+            val header = observed.configuration ?: return null
+            val order = observed.elementOrder?.takeIf { inferMissingPceLayout && !observed.hasProgramConfig }
+            if (ascHex == null && order == null) return null
+            if (ascHex != null && (!observed.hasProgramConfig || observed.inBandConfiguration == null)) return null
+            return nativeConfigurationFromAacObservation(
+                ascHex?.let { codecConfigBytes(it, MAX_SIGNALED_ASC_BYTES) },
+                header.mpegId,
+                header.profile,
+                header.samplingFrequencyIndex,
+                header.channelConfiguration,
+                order ?: -1,
+            ).toAacConfiguration()
+        }
+
+        private fun AacConfigurationProbeDto.toAacConfiguration(): AribAacConfiguration? =
+            when (status) {
+                AacProbeStatusDto.Pending -> {
                     null
                 }
 
-                com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Invalid -> {
-                    throw AacConfigurationProbeException(checkNotNull(result.reason), result.disproved)
+                AacProbeStatusDto.Invalid -> {
+                    throw AacConfigurationProbeException(checkNotNull(reason), disproved)
                 }
 
-                com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Ready -> {
-                    checkNotNull(result.configuration).toAacConfiguration()
+                AacProbeStatusDto.Ready -> {
+                    checkNotNull(configuration).toAacConfiguration()
                 }
             }
-        }
-
-        internal fun configurationFromObservation(observed: AacFramePresentationDto): AribAacConfiguration? =
-            observed.inBandConfiguration?.toAacConfiguration()
 
         @Suppress("MagicNumber")
         private fun AacAdtsConfigurationDto.toAacConfiguration(): AribAacConfiguration =
@@ -565,21 +576,25 @@ class NativeAribSiParser : AutoCloseable {
                 confirmedConfiguration.channelConfiguration,
             )
 
-        // 放送ヘッダのフィールドをJNIで個別に渡す。
-        @Suppress("LongParameterList")
         @JvmStatic
         private external fun nativeProbeAacConfiguration(
             adts: ByteArray,
             asc: ByteArray?,
             inferMissingPceLayout: Boolean,
+            requireVerifiedPce: Boolean,
+        ): AacConfigurationProbeDto
+
+        // 構文確認済みのDTOだけから構成を投影する。AUのbytesは受け取らない。
+        @Suppress("LongParameterList")
+        @JvmStatic
+        private external fun nativeConfigurationFromAacObservation(
+            asc: ByteArray?,
             mpegId: Int,
             profile: Int,
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
-            observedElementOrder: Int,
-            verifiedProgramConfig: Boolean,
-            requireVerifiedPce: Boolean,
-        ): com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto
+            elementOrder: Int,
+        ): AacConfigurationProbeDto
 
         init {
             System.loadLibrary("maleicacid_arib_si_engine_jni")
