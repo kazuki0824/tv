@@ -327,19 +327,22 @@ int main(int argc, char** argv) {
                 flushed.save(dir, name + "_pool_" + std::to_string(failures));
             }
         }
+        auto saveCsdChange = [&](const std::string& name, const Encoded& first, const Encoded& second) {
+            Session switched;
+            switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; i++) switched.frame(first, i);
+            switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
+            switched.save(dir, name);
+        };
         for (const auto& [name, other] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"mono_he", &monoHe}, {"ps", &ps}}) {
-            for (bool reverse : {false, true}) {
-                const auto& first = reverse ? *other : he;
-                const auto& second = reverse ? he : *other;
-                Session switched;
-                switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = 0; i < 9; i++) switched.frame(first, i);
-                switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
-                switched.save(dir, name + (reverse ? "_to_he" : "_from_he"));
-            }
+            saveCsdChange(name + "_from_he", he, *other);
+            saveCsdChange(name + "_to_he", *other, he);
         }
+        const auto fixed4_44100 = encode(2, 4, 44100);
+        saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
+        saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
         auto saveLimitChange = [&](const std::string& name, const Encoded& encoded, int old, int next) {
             Session limited(old);
             limited.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -353,6 +356,16 @@ int main(int argc, char** argv) {
             saveLimitChange("ps", ps, 1, 8);
             return 0;
         }
+        auto savePrefix = [&](const std::string& name, const Encoded& encoded, int limit) {
+            Session prefix(limit);
+            prefix.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; i++) prefix.frame(encoded, i, i == 8);
+            prefix.save(dir, name + "_prefix" + std::to_string(limit));
+        };
+        savePrefix("he", he, 8);
+        savePrefix("mono_he", monoHe, 8);
+        savePrefix("fixed4", fixed4, 8);
+        savePrefix("fixed4_44100", fixed4_44100, 8);
 
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
@@ -399,10 +412,8 @@ int main(int argc, char** argv) {
                 saveLimitChange(name, *e, limits.first, limits.second);
             }
             for (int limit : {1, 2, 8}) {
-                Session c(limit);
-                c.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = 0; i < 9; i++) c.frame(*e, i, i == 8);
-                c.save(dir, name + "_prefix" + std::to_string(limit));
+                if (name == "ps" && limit == 2) continue;
+                savePrefix(name, *e, limit);
             }
         }
 
