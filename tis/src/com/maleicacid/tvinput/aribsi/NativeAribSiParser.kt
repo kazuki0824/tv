@@ -346,6 +346,7 @@ class NativeAribSiParser : AutoCloseable {
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
+        // 同じAUの観測は構文のヒントに使い、入力の宣言長とヘッダはRustで照合する。
         @Suppress("MagicNumber", "MaxLineLength")
         internal fun probeAacConfiguration(
             adts: ByteArray,
@@ -354,7 +355,6 @@ class NativeAribSiParser : AutoCloseable {
             observed: AacFramePresentationDto? = null,
             requireVerifiedPce: Boolean = false,
         ): AribAacConfiguration? {
-            if (ascHex == null) observed?.inBandConfiguration?.let { return it.toAacConfiguration() }
             val adtsConfiguration = observed?.configuration
             val result =
                 nativeProbeAacConfiguration(
@@ -383,6 +383,9 @@ class NativeAribSiParser : AutoCloseable {
                 }
             }
         }
+
+        internal fun configurationFromObservation(observed: AacFramePresentationDto): AribAacConfiguration? =
+            observed.inBandConfiguration?.toAacConfiguration()
 
         @Suppress("MagicNumber")
         private fun AacAdtsConfigurationDto.toAacConfiguration(): AribAacConfiguration =

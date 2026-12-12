@@ -7,7 +7,22 @@
 #include <string_view>
 
 #include "aacenc_lib.h"
+#include "aacdecoder_lib.h"
+
+static int flushDecodeFailures = 0;
+
+static AAC_DECODER_ERROR decodeFrameWithFlushFailure(
+        HANDLE_AACDECODER decoder, INT_PCM* pcm, INT size, UINT flags) {
+    if ((flags & AACDEC_FLUSH) != 0 && flushDecodeFailures > 0) {
+        --flushDecodeFailures;
+        return AAC_DEC_UNKNOWN;
+    }
+    return aacDecoder_DecodeFrame(decoder, pcm, size, flags);
+}
+
+#define aacDecoder_DecodeFrame decodeFrameWithFlushFailure
 #include "decoder.cpp"
+#undef aacDecoder_DecodeFrame
 using namespace android;
 using Bytes = std::vector<uint8_t>;
 struct Encoded {
@@ -138,8 +153,7 @@ struct Session {
         need(completedFrames.insert(frame).second, "work completed twice");
         const auto& work = works.at(frame);
         need(work->workletsProcessed == 1, "incomplete work delivered");
-        // 内部Intfの値ではなく、実際に返却した形式通知をクライアントと同じ順で適用する。
-        // flushで入力workを捨てても、最後に通知された形式は継承する。
+        // 通常は実際に返却された形式通知をクライアントと同じ順で適用する。
         for (const auto& parameter : work->worklets.front()->output.configUpdate) {
             if (parameter->kind == C2Param::RATE)
                 deliveredFormat[0] = parameter->value;
@@ -150,7 +164,7 @@ struct Session {
         }
         formats.emplace(frame, deliveredFormat);
     }
-    uint64_t send(const Bytes& bytes, unsigned flags = 0) {
+    uint64_t send(const Bytes& bytes, unsigned flags = 0, c2_status_t expected = C2_OK) {
         auto w = std::make_unique<C2Work>();
         uint64_t id = next++;
         w->input.flags = flags;
@@ -166,12 +180,23 @@ struct Session {
         if (works[id]->workletsProcessed == 1 && completedFrames.count(id) == 0) {
             recordCompletion(id);
         }
-        need(works[id]->result == C2_OK, "decoder process");
+        need(works[id]->result == expected, "decoder process");
         return id;
     }
-    void frame(const Encoded& e, int index, bool eos = false) {
-        send(intf->adts ? adts(e.frames.at(index), e.adtsChannels, e.adtsRate) : e.frames.at(index),
-             eos ? C2FrameData::FLAG_END_OF_STREAM : 0);
+    uint64_t frame(const Encoded& e, int index, bool eos = false) {
+        return send(intf->adts ? adts(e.frames.at(index), e.adtsChannels, e.adtsRate) : e.frames.at(index),
+                    eos ? C2FrameData::FLAG_END_OF_STREAM : 0);
+    }
+    c2_status_t flushAndResume() {
+        const auto status = decoder.onFlush_sm();
+        works.clear();
+        formats.clear();
+        completedFrames.clear();
+        if (status == C2_OK) {
+            // CCodec::signalResumeはwork通知を待たず、購読中の出力パラメーターを再照会する。
+            deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
+        }
+        return status;
     }
     void save(const std::filesystem::path& dir, const std::string& name) {
         std::ofstream pcm(dir / (name + ".pcm"), std::ios::binary), meta(dir / (name + ".csv"));
@@ -253,16 +278,26 @@ int main(int argc, char** argv) {
         dual.save(dir, "dual_sce");
 
         // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
-        Session flushed;
-        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
-        for (int i = 0; i < 9; i++) flushed.frame(ps, i);
-        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
-        need(flushed.decoder.onFlush_sm() == C2_OK, "flush");
-        flushed.works.clear();
-        flushed.formats.clear();
-        for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
-        flushed.save(dir, "ps_flush");
+        for (bool failOnce : {false, true}) {
+            Session flushed;
+            flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; i++) flushed.frame(ps, i);
+            if (!failOnce) flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            flushDecodeFailures = failOnce ? 1 : 0;
+            need(flushed.flushAndResume() == C2_OK, "flush did not recover");
+            need(flushDecodeFailures == 0, "flush failure was not injected");
+            for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
+            flushed.save(dir, failOnce ? "ps_flush_fault" : "ps_flush");
+        }
         if (comparisonOnly) return 0;
+
+        Session failedFlush;
+        failedFlush.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 9; i++) failedFlush.frame(ps, i);
+        flushDecodeFailures = 2;
+        need(failedFlush.flushAndResume() == C2_CORRUPTED, "unrecoverable flush reported success");
+        need(flushDecodeFailures == 0, "flush retry did not reach FDK");
+        failedFlush.send(ps.frames.at(9), 0, C2_CORRUPTED);
 
         for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"pce3", &pce3}, {"pce4", &pce4}, {"fixed3", &fixed3}, {"fixed4", &fixed4},
@@ -303,6 +338,18 @@ int main(int argc, char** argv) {
             layout.frame(pce4, i, i == 21);
         }
         layout.save(dir, "layout4");
+
+        Session flushedLayout;
+        flushedLayout.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 9; i++) flushedLayout.frame(pce4, i);
+        flushedLayout.send(hex("118004c80000211000"), C2FrameData::FLAG_CODEC_CONFIG);
+        const auto newLayoutWork = flushedLayout.frame(pce4, 9);
+        need(flushedLayout.completedFrames.count(newLayoutWork) == 0 &&
+             flushedLayout.deliveredFormat[2] == 0xCC, "new layout was already notified");
+        need(flushedLayout.flushAndResume() == C2_OK, "flush during layout change");
+        need(flushedLayout.deliveredFormat[2] == 0x30C, "resume did not publish the queried layout");
+        for (int i = 10; i < 22; i++) flushedLayout.frame(pce4, i, i == 21);
+        flushedLayout.save(dir, "layout4_flush");
         // 空EOSと明示drainでも同じPCMを全workへ返す。
         for (bool drain : {false, true}) {
             Session s;

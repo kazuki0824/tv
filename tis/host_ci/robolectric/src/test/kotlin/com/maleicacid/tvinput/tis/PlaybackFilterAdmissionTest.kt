@@ -3707,8 +3707,12 @@ class PlaybackFilterAdmissionTest {
         registerAacDecoder()
         val stereo48 = byteArrayOf(-1, -8, 76, -128, 2, 0, 4, 51, -76, 32, 100, 0, 1, -112, 0, 14)
         val stereo32 = aacBytes("fff854800200047a042064000190000e")
-        assertEquals(false, NativeAribSiParser.adtsPresentation(stereo32).dualMono)
-        assertEquals(32_000, NativeAribSiParser.probeAacConfiguration(stereo32, null)?.samplingFrequency)
+        val parser = NativeAribSiParser
+        val observed48 = parser.adtsPresentation(stereo48)
+        assertEquals(48_000, parser.configurationFromObservation(observed48)?.samplingFrequency)
+        assertEquals(false, parser.adtsPresentation(stereo32).dualMono)
+        assertNull(parser.probeAacConfiguration(byteArrayOf(), null, observed = observed48))
+        assertEquals(32_000, parser.probeAacConfiguration(stereo32, null, observed = observed48)?.samplingFrequency)
         val dual48 = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
 
         fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
