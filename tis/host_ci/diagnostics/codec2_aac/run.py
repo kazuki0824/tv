@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""固定版FDKと、適用前後の実C2処理を同じ入力で検証する。"""
+
+import array
+import concurrent.futures
+import csv
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def run(command, **kwargs):
+    subprocess.run(command, check=True, **kwargs)
+
+
+def prepare(source, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp"]:
+        path = source / name
+        if path.exists():
+            (destination / name).write_bytes(path.read_bytes())
+    text = (source / "C2SoftAacDec.cpp").read_text()
+    # Androidのinclude、パラメーター格納、factoryだけをホスト境界に置換する。
+    # process、リング操作、drain、flush、およびFDK呼出しは原文をコンパイルする。
+    text = re.sub(r"^#include .*$", "", text, flags=re.M)
+    first = text.index("class C2SoftAacDec::IntfImpl :")
+    last = text.index("C2SoftAacDec::C2SoftAacDec(", first)
+    text = text[:first] + '#include "intf.h"\n\n' + text[last:]
+    text = text[:text.index("class C2SoftAacDecFactory")] + "\n}\n"
+    (destination / "decoder.cpp").write_text(
+        '#include "C2SoftAacDec.h"\n#include "tpdec_lib.h"\n' + text
+    )
+
+
+def read_pcm(directory, name):
+    samples = array.array("h")
+    samples.frombytes((directory / f"{name}.pcm").read_bytes())
+    return list(samples)
+
+
+def rows(directory, name):
+    with (directory / f"{name}.csv").open() as stream:
+        return [[int(value) for value in row] for row in csv.reader(stream)]
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def tone_power(channel, frequency, rate=48000, skip=4096):
+    # 1024サンプルごとにHann窓を掛けて音源周波数を照合する。
+    size = 1024
+    weights = []
+    for index in range(size):
+        window = 0.5 - 0.5 * math.cos(2 * math.pi * index / (size - 1))
+        phase = 2 * math.pi * frequency * index / rate
+        weights.append(window * complex(math.cos(phase), math.sin(phase)))
+    power = 0.0
+    for start in range(skip, len(channel), size):
+        amplitude = sum(sample * weight for sample, weight in zip(channel[start:start + size], weights))
+        power += abs(amplitude) ** 2
+    return power
+
+
+def check_pcm_work_energy(pcm, reference, metadata, case):
+    check(len(pcm) == len(reference), case + ": PCM length differs from reference")
+    start = 0
+    for index, row in enumerate(metadata):
+        stop = start + row[6]
+        expected = sum(sample * sample for sample in reference[start:stop])
+        observed = sum(sample * sample for sample in pcm[start:stop])
+        # 境界波形に依存せず、固定試験音より20 dB以上小さいworkを検出する。
+        check(100 * observed >= expected, f"{case}: work {index} lost its audio")
+        start = stop
+    check(start == len(pcm), case + ": PCM length disagrees with completed works")
+
+
+def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None):
+    reference = read_pcm(baseline, case)
+    stable = read_pcm(baseline, prefix)
+    pcm = read_pcm(patched, case)
+    # 単独でEOSまで処理した旧設定のPCMと一致する範囲を保護する。
+    # 無修正版の切替境界にある波形差まで必須にしない。
+    end = next((i for i, (old, expected) in enumerate(zip(reference, stable)) if old != expected),
+               min(len(reference), len(stable)))
+    check(end >= rows(baseline, prefix)[0][6] and pcm[:end] == stable[:end],
+          case + ": PCM regressed in the previously correct prefix")
+    metadata = rows(patched, case)
+    old_samples = sum(row[6] for row in metadata[:9])
+    check(old_samples >= end, case + ": known old PCM was attributed to the new format")
+    tail = pcm[old_samples:]
+    following = metadata[9:]
+    continuation = continuation or case
+    reference_prefix_samples = sum(row[6] for row in rows(baseline, continuation)[:-len(following)])
+    reference_end = reference_prefix_samples + sum(row[6] for row in following)
+    reference_tail = read_pcm(baseline, continuation)[reference_prefix_samples:reference_end]
+    check_pcm_work_energy(tail, reference_tail, following, case)
+    return tail, reference_tail, following
+
+
+def check_tone_tracks(pcm, reference, tracks, case, *, rate=48000, skip=0, separation=None):
+    frequencies = {frequency for track in tracks for frequency in track}
+    width = len(tracks)
+    for index, track in enumerate(tracks):
+        channel = pcm[index::width]
+        expected = reference[index::width]
+        for frequency in track:
+            wanted = tone_power(channel, frequency, rate, skip)
+            source = tone_power(expected, frequency, rate, skip)
+            adjacent = tone_power(channel, frequency + 110, rate, skip)
+            check(wanted > 10 * adjacent and 100 * wanted >= source,
+                  f"{case}: source tone {frequency} Hz missing from channel {index}")
+            if separation:
+                other = max(tone_power(channel, tone, rate, skip) for tone in frequencies - {frequency})
+                check(wanted > separation * other, f"{case}: tone in wrong channel {index}")
+
+
+def check_work_channel_order(tail, reference, metadata, tones, case, rate=48000):
+    tracks = tuple((frequency,) for frequency in tones)
+    start = 0
+    for index, row in enumerate(metadata):
+        stop = start + row[6]
+        check_tone_tracks(tail[start:stop], reference[start:stop], tracks,
+                          f"{case} work {index + 10}", rate=rate, separation=100)
+        start = stop
+
+
+def validate(baseline, patched):
+    fixtures = ["lc1", "lc2", "pce3", "pce4", "fixed3", "fixed4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
+    formats = {
+        "lc1": (24000, 1, 0x4, 1024), "lc2": (24000, 2, 0xC, 2048),
+        "pce3": (48000, 3, 0x40C, 3072), "pce4": (48000, 4, 0xCC, 4096),
+        "fixed3": (48000, 3, 0x1C, 3072), "fixed4": (48000, 4, 0x41C, 4096),
+        "he": (48000, 2, 0xC, 4096), "ps": (48000, 2, 0xC, 4096),
+        "implicit_ps": (48000, 2, 0xC, 4096), "front": (48000, 2, 0xC, 2048),
+        "rear1": (48000, 1, 0x4, 1024), "rear2": (48000, 2, 0xC, 2048),
+    }
+    for name in fixtures:
+        expected = read_pcm(baseline, name + "_normal")
+        check(any(expected), name + ": reference PCM is silent")
+        check(read_pcm(patched, name + "_normal") == expected, name + ": normal PCM regression")
+        check(read_pcm(patched, name + "_same") == expected, name + ": repeated CSD changed PCM")
+        for suffix in ["_normal", "_same"]:
+            metadata = rows(patched, name + suffix)
+            check(len(metadata) == 22 and all(tuple(row[3:7]) == formats[name] for row in metadata),
+                  name + suffix + ": output format notification/PCM length")
+    dual = read_pcm(patched, "dual_sce")
+    check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
+    metadata = rows(patched, "dual_sce")
+    check(len(dual) == 22 * 2048 and len(metadata) == 22 and all(
+        tuple(row[3:7]) == (48000, 2, 0xC, 2048) for row in metadata
+    ), "dual SCE: output format notification/PCM length")
+    left, right = dual[::2], dual[1::2]
+    check(any(left) and any(right), "dual SCE: a channel is silent")
+    for frequency, intended, other in [(440, left, right), (1100, right, left)]:
+        wanted, leaked = tone_power(intended, frequency), tone_power(other, frequency)
+        check(wanted > 0 and wanted > 10000 * leaked, f"dual SCE: {frequency} Hz separation below 40 dB")
+        separation = 10 * math.log10(wanted / leaked) if leaked else math.inf
+        print(f"dual SCE: {frequency} Hz separation {separation:.1f} dB")
+    for name in ["pce3", "pce4", "fixed3", "fixed4", "he", "ps"]:
+        check(read_pcm(patched, name + "_adts") == read_pcm(patched, name + "_normal"), name + ": ADTS differs")
+        check(rows(patched, name + "_adts") == rows(patched, name + "_normal"), name + ": ADTS output format/PTS")
+    for channels in (3, 4):
+        # encode()のWAV順入力を、FL/FR/FC（4chではBCも）の実PCMと照合する。
+        name = f"fixed{channels}_normal"
+        pcm = read_pcm(patched, name)
+        for index in range(channels):
+            samples = pcm[index::channels]
+            powers = [tone_power(samples, 300 + 220 * tone) for tone in range(channels)]
+            wanted = powers.pop(index)
+            check(wanted > 100 * max(powers), f"{name}: tone in wrong channel {index}")
+        normal_rows = rows(patched, name)
+        failed = f"fixed{channels}_map_failure"
+        failed_rows = rows(patched, failed)
+        omitted = [index for index, row in enumerate(failed_rows) if row[6] == 0]
+        check(len(failed_rows) == len(normal_rows) and len(omitted) == 1,
+              failed + ": mapping failure did not omit exactly one work's PCM")
+        index = omitted[0]
+        start = sum(row[6] for row in normal_rows[:index])
+        end = start + normal_rows[index][6]
+        check(read_pcm(patched, failed) == pcm[:start] + pcm[end:],
+              failed + ": mapping failure changed another work's PCM")
+        expected_metadata = normal_rows[index][:6] + [0, normal_rows[index][7]]
+        check(failed_rows == normal_rows[:index] + [expected_metadata] + normal_rows[index + 1:],
+              failed + ": mapping failure changed work metadata")
+    front = read_pcm(baseline, "front_normal")
+    for channels, mask in [(3, 0x40C), (4, 0xCC)]:
+        name = f"pce{channels}_normal"
+        rear = read_pcm(baseline, f"rear{channels - 2}_normal")
+        expected = []
+        for frame in range(len(front) // 2):
+            expected.extend(front[frame * 2:frame * 2 + 2])
+            expected.extend(rear[frame * (channels - 2):(frame + 1) * (channels - 2)])
+        check(read_pcm(patched, name) == expected, name + ": front/rear PCM differs from separate sources")
+        check(all(row[5] == mask and row[6] == 1024 * channels for row in rows(patched, name)), name + ": mask/length")
+    pcm = read_pcm(patched, "pce4_normal")
+    expected = pcm[:9 * 4096]
+    for index in range(9 * 4096, len(pcm), 4):
+        expected.extend(pcm[index + 2:index + 4] + pcm[index:index + 2])
+    check(read_pcm(patched, "layout4") == expected, "pending work received the next PCE's channel order")
+    layout_rows = rows(patched, "layout4")
+    check(all(row[5] == (0xCC if i < 9 else 0x30C) for i, row in enumerate(layout_rows)), "PCE mask update")
+    for name in ("mono_he", "ps"):
+        for suffix in ("_from_he", "_to_he"):
+            case = name + suffix
+            reference = rows(baseline, case)
+            check(rows(patched, case) == reference, case + ": same-size HE-AAC work metadata changed")
+            check(len(reference) == 22 and all(tuple(row[3:7]) == formats["he"] for row in reference),
+                  case + ": CSD change did not keep 48 kHz two-channel output")
+            source = "he" if suffix == "_from_he" else name
+            tail, reference_tail, following = check_transition_pcm(baseline, patched, case, source + "_prefix8")
+            if suffix == "_to_he":
+                check_work_channel_order(tail, reference_tail, following, (300, 520), case)
+            elif name == "ps":
+                # このPS試験音の定常出力では各chで担当音が少なくとも6 dB強い。
+                check_tone_tracks(tail, reference_tail, ((300,), (520,)), case, skip=4096, separation=2)
+            else:
+                check_tone_tracks(tail, reference_tail, ((300,), (300,)), case, skip=4096)
+    for direction, rates in [("up", (44100, 48000)), ("down", (48000, 44100))]:
+        case = "fixed4_rate_" + direction
+        observed = rows(patched, case)
+        check(len(observed) == 22 and all(
+            tuple(row[3:7]) == (rates[i >= 9], 4, 0x41C, 4096) for i, row in enumerate(observed)
+        ), case + ": output rate/mask/PCM length")
+        source = "fixed4_44100" if direction == "up" else "fixed4"
+        tail, reference_tail, following = check_transition_pcm(baseline, patched, case, source + "_prefix8")
+        check_work_channel_order(tail, reference_tail, following, (300, 520, 740, 960), case, rates[1])
+    for case, prefix, channels, mask in [("fixed3_to_fixed4_limit2", "fixed3_prefix2", 2, 0xC),
+                                         ("fixed6_to_fixed3_limit1", "fixed6_prefix1", 1, 0x4)]:
+        metadata = rows(patched, case)
+        check(len(metadata) == 22 and all(tuple(row[3:7]) == (48000, channels, mask, 1024 * channels)
+                                         for row in metadata), case + ": limited output format changed")
+        check_transition_pcm(baseline, patched, case, prefix)
+    for codec, length in [("ld", 512), ("eld", 1024)]:
+        case = "fixed3_to_" + codec
+        metadata = rows(patched, case)
+        check(len(metadata) == 22 and all(
+            tuple(row[3:7]) == ((48000, 2, 0xC, 2048) if i < 9 else (48000, 1, 0x4, length))
+            for i, row in enumerate(metadata)
+        ), case + ": low-delay transition output format/PCM length")
+        tail, reference_tail, _ = check_transition_pcm(
+            baseline, patched, case, "fixed3_prefix2", continuation=codec + "_continuation"
+        )
+        check_tone_tracks(tail, reference_tail, ((300,),), case, skip=4096)
+    for name in ["pce3", "pce4", "ps"]:
+        for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
+            case = f"{name}_limit{old}-{new}"
+            result = read_pcm(patched, case)
+            native_channels = {"pce3": 3, "pce4": 4, "ps": 2}[name]
+            channels = min(native_channels, new)
+            mask = {1: 0x4, 2: 0xC, 3: 0x40C, 4: 0xCC}[channels]
+            samples = (2048 if name == "ps" else 1024) * channels
+            metadata = rows(patched, case)
+            following = metadata[9:]
+            # PSの既存不具合は、固定版で実際に長さが異なるworkだけ許容する。
+            legacy = rows(baseline, case) if name == "ps" and 1 in (old, new) else None
+            check(len(following) == 13 and all(
+                tuple(row[3:6]) == (48000, channels, mask)
+                and (row[6] == samples or (legacy is not None and row[6] == legacy[i][6]))
+                for i, row in enumerate(following, start=9)
+            ), name + ": new output width/mask/PCM length differs from limit")
+            if name == "ps" and old != 1 and new != 1:
+                check(result == read_pcm(patched, "ps_normal"), "unchanged PS output width interrupted PCM")
+            else:
+                if name == "ps":
+                    continuation = "ps_mono" if new == 1 else "ps_normal"
+                    tail, reference_tail, _ = check_transition_pcm(
+                        baseline, patched, case, f"ps_prefix{old}", continuation=continuation
+                    )
+                    if new == 1:
+                        check_tone_tracks(tail, reference_tail, ((300, 520),), case, skip=4096)
+                    else:
+                        check_tone_tracks(tail, reference_tail, ((300,), (520,)), case, skip=4096, separation=2)
+                    expected_rows = rows(baseline, f"{name}_prefix{old}")
+                    check(all(
+                        row[:6] == expected[:6] and row[6] in (expected[6], reference[6])
+                        for row, expected, reference in zip(metadata[:9], expected_rows, legacy[:9])
+                    ), name + ": old work size/PTS/format regressed")
+                else:
+                    prefix = read_pcm(patched, f"{name}_prefix{old}")
+                    check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
+                    expected_rows = rows(patched, f"{name}_prefix{old}")
+                    check(metadata[:9] == expected_rows, name + ": old work size/PTS/format changed")
+    for name in ["pce4_empty_eos", "pce4_drain"]:
+        check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")
+    check(read_pcm(patched, "ps_flush") == read_pcm(baseline, "ps_flush"), "flush continuation regressed")
+    check(all(tuple(row[3:7]) == formats["ps"] for row in rows(patched, "ps_flush")),
+          "resume lost the queried PS output format")
+    recovery = rows(patched, "ps_flush_fault")
+    check(len(recovery) == 13 and recovery == rows(baseline, "ps_flush_fault"),
+          "recovered PS work size/PTS/format differs from LineageOS")
+    fault = read_pcm(patched, "ps_flush_fault")
+    reference_fault = read_pcm(baseline, "ps_flush_fault")
+    reference_clean = read_pcm(baseline, "ps_flush")
+    check(len(fault) == len(reference_fault) == len(reference_clean) and all(
+        abs(observed - clean) <= abs(old - clean)
+        for observed, old, clean in zip(fault, reference_fault, reference_clean)
+    ), "a single flush decode error worsened PCM relative to the fixed reference")
+    check_pcm_work_energy(fault, reference_fault, recovery, "ps_flush_fault")
+    for codec in ("lc", "ps"):
+        reference = f"{codec}_pool_0"
+        expected = read_pcm(baseline, reference)
+        for failures in (0, 1, 2):
+            name = f"{codec}_pool_{failures}"
+            check(read_pcm(baseline, name) == read_pcm(patched, name) == expected and any(expected),
+                  name + ": flush after allocation failure changed PCM")
+            check(rows(baseline, name) == rows(patched, name) == rows(baseline, reference),
+                  name + ": flush after allocation failure changed work metadata")
+            check((baseline / (name + ".flush")).read_text() == (patched / (name + ".flush")).read_text(),
+                  name + ": flush after allocation failure changed FDK drain count")
+    layout_after_flush = rows(patched, "layout4_flush")
+    check(len(layout_after_flush) == 12 and
+          all(tuple(row[3:7]) == (48000, 4, 0x30C, 4096) for row in layout_after_flush),
+          "resume lost the four-channel layout whose notifying work was flushed")
+    for path in patched.glob("*.csv"):
+        for row in rows(patched, path.stem):
+            check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
+    print(f"AAC host checks: {len(list(baseline.glob('*.csv')))} baseline comparisons and "
+          f"{len(list(patched.glob('*.csv')))} patched scenarios passed; "
+          "independent dual SCE, PCE and fixed 3/4ch PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
+          "channel limits, EOS/drain/flush")
+
+
+def main():
+    platform, fdk, build = map(Path, sys.argv[1:])
+    adapter = Path(__file__).resolve().parent
+    compiler = os.environ.get("CXX", "c++")
+    includes = [arg for path in sorted(fdk.glob("lib*/include")) for arg in ["-I", str(path)]]
+    objects = build / "fdk-objects"
+    objects.mkdir(parents=True, exist_ok=True)
+
+    def compile_fdk(source):
+        target = objects / (source.parent.parent.name + "_" + source.stem + ".o")
+        run([compiler, "-std=c++17", "-O2", "-DSUPPRESS_BUILD_DATE_INFO", *includes, "-c", str(source), "-o", str(target)])
+        return str(target)
+
+    # 固定版Android.bpのlibFraunhoferAACと同じモジュールの翻訳単位を使う。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as workers:
+        compiled = list(workers.map(compile_fdk, sorted(fdk.glob("lib*/src/*.cpp"))))
+    library = objects / "libfdk.a"
+    run(["ar", "rcs", str(library), *compiled])
+    source = platform / "media/codec2/components/aac"
+    original = build / "original-aac"
+    original.mkdir(exist_ok=True)
+    for name in ["C2SoftAacDec.cpp", "C2SoftAacDec.h", "DrcPresModeWrap.cpp", "DrcPresModeWrap.h"]:
+        (original / name).write_bytes(subprocess.check_output(
+            ["git", "show", "HEAD:media/codec2/components/aac/" + name], cwd=platform
+        ))
+    results = []
+    for name, path in [("baseline", original), ("patched", source)]:
+        destination = build / name
+        prepare(path, destination)
+        log = destination / "utils/Log.h"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("#pragma once\n#define ALOGV(...) ((void)0)\n")
+        executable = destination / "test"
+        run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
+             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"), str(library), "-o", str(executable)])
+        result = destination / "results"
+        command = [str(executable), str(result)]
+        if name == "baseline":
+            command.append("--baseline")
+        run(command)
+        results.append(result)
+    validate(*results)
+
+
+if __name__ == "__main__":
+    main()

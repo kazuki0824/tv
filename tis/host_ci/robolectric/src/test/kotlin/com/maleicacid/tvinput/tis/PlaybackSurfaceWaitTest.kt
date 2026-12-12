@@ -227,14 +227,8 @@ class PlaybackSurfaceWaitTest {
             awaitSession(session)
             val wantedSource = TunerSelectionPolicy.subtitleSourceId(wanted)
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
-                    session,
-                    "playbackSignatureFor",
-                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                )
-            set(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            set(session, "playbackState", PlaybackStartState.Started(request, 7L))
             set(pipeline, "playbackGeneration", 7L)
 
             fun effective(): String? {
@@ -324,14 +318,8 @@ class PlaybackSurfaceWaitTest {
             val selected = mutableListOf<String?>()
             observeCaptionTracks(session, published, selected)
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
-                    session,
-                    "playbackSignatureFor",
-                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                )
-            set(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            set(session, "playbackState", PlaybackStartState.Started(request, 7L))
             set(pipeline, "playbackGeneration", 7L)
             session.onSetCaptionEnabled(true)
             awaitSession(session)
@@ -355,7 +343,7 @@ class PlaybackSurfaceWaitTest {
             check(published.last().none { it.id == trackId } && selected.last() == null)
 
             val resumed = pipeline.playbackGeneration
-            set(session, "playbackState", PlaybackStartState.Started(signature, resumed))
+            set(session, "playbackState", PlaybackStartState.Started(request, resumed))
             check(beginCaptionInput(controller, stream) === input)
             deliver(session, sourceId, management, generation = resumed)
             check(published.last().any { it.id == trackId } && selected.last() == trackId)
@@ -368,7 +356,7 @@ class PlaybackSurfaceWaitTest {
             check(input.languages.isEmpty() && published.last().none { it.id == trackId } && selected.last() == null)
             deliver(session, sourceId, management, generation = resumed)
             check(published.last().any { it.id == trackId } && selected.last() == trackId)
-            set(session, "playbackState", PlaybackStartState.Started(signature, resumed))
+            set(session, "playbackState", PlaybackStartState.Started(request, resumed))
 
             ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
             val replacement = beginCaptionInput(controller, stream)
@@ -431,18 +419,10 @@ class PlaybackSurfaceWaitTest {
             val selected = mutableListOf<String?>()
             observeCaptionTracks(session, published, selected)
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                checkNotNull(
-                    ReflectionHelpers.callInstanceMethod<AvPlaybackSignature?>(
-                        session,
-                        "playbackSignatureFor",
-                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-                        ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                    ),
-                )
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
             // 現世代からの再開通知を本番のSession callbackへ渡す。
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
-            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 6L))
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, 6L))
             val restart =
                 ReflectionHelpers.getField<
                     (
@@ -689,16 +669,8 @@ class PlaybackSurfaceWaitTest {
         withSurfaceWaitSession(audioOnly = true, caption = false) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                checkNotNull(
-                    ReflectionHelpers.callInstanceMethod<AvPlaybackSignature?>(
-                        session,
-                        "playbackSignatureFor",
-                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-                        ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                    ),
-                )
-            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(request, 7L))
             val removed = AribElementaryStream(TsPid(0x114), 0x06, 0x31, null, null, isCaption = true)
             set(controller, "tuneAccepted", true)
             val retired = beginCaptionInput(controller, removed)
@@ -887,15 +859,9 @@ class PlaybackSurfaceWaitTest {
             val beforeTagChange = checkNotNull(captionFilterOf(pipeline))
             deliverManagement(beforeTagChange, management, false)
             check(captionLanguage() == "jpn")
-            val signature =
-                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
-                    session,
-                    "playbackSignatureFor",
-                    ReflectionHelpers.ClassParameter.from(AribService::class.java, captionService),
-                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                )
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
             val generation = initial.generation
-            val playing = PlaybackStartState.Started(signature, generation)
+            val playing = PlaybackStartState.Started(request, generation)
             ReflectionHelpers.setField(session, "playbackState", playing)
             val newCaption = caption.copy(componentTag = 0x31)
             val newService = captionService.copy(streams = captionService.streams - caption + newCaption)
@@ -964,7 +930,7 @@ class PlaybackSurfaceWaitTest {
             check(returnedTrack.language == "eng")
             check(returnedTrack.captionFactParser !== newTrack.captionFactParser)
 
-            verifyCoalescedCaptionUpdates(session, controller, pipeline, newService, signature)
+            verifyCoalescedCaptionUpdates(session, controller, pipeline, newService, request)
             val superOnSamePid = newCaption.copy(isCaption = false, isSuperimpose = true, captionTiming = 0x00)
             val superSelection = selection.copy(subtitle = null, superimpose = superOnSamePid)
             controller.onSection(
@@ -1355,11 +1321,11 @@ class PlaybackSurfaceWaitTest {
         controller: TunerController,
         pipeline: PlaybackPipeline,
         service: AribService,
-        signature: AvPlaybackSignature,
+        request: PlaybackStartRequest,
     ) {
         val pmtPid = TsPid(0x100)
         val generation = ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration")
-        val playing = PlaybackStartState.Started(signature, generation)
+        val playing = PlaybackStartState.Started(request, generation)
         ReflectionHelpers.setField(session, "playbackState", playing)
         val updates =
             listOf(
@@ -1515,14 +1481,8 @@ class PlaybackSurfaceWaitTest {
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                ReflectionHelpers.callInstanceMethod<AvPlaybackSignature>(
-                    session,
-                    "playbackSignatureFor",
-                    ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-                    ReflectionHelpers.ClassParameter.from(TunerController.AvStreamSelection::class.java, selection),
-                )
-            val playing = PlaybackStartState.Started(signature, 7L)
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            val playing = PlaybackStartState.Started(request, 7L)
             ReflectionHelpers.setField(session, "playbackState", playing)
             ReflectionHelpers.setField(pipeline, "playbackGeneration", playing.pipelineGeneration)
             val active =
@@ -1570,15 +1530,8 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) as TunerController
             val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
-            val signature =
-                session.javaClass
-                    .getDeclaredMethod(
-                        "playbackSignatureFor",
-                        AribService::class.java,
-                        TunerController.AvStreamSelection::class.java,
-                    ).apply { isAccessible = true }
-                    .invoke(session, service, selection) as AvPlaybackSignature
-            val before = PlaybackStartState.Started(signature, 7L)
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            val before = PlaybackStartState.Started(request, 7L)
             set(session, "playbackState", before)
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -1637,6 +1590,33 @@ class PlaybackSurfaceWaitTest {
                     .apply { isAccessible = true }
                     .get(session) == before,
             )
+
+            val audio = checkNotNull(request.selection.audio)
+            val oldAac =
+                audio.copy(
+                    streamType = 0x0f,
+                    codec = "AAC-LC",
+                    codecFacts = audio.codecFacts.copy(audioConfigHex = "118004c80000001000"),
+                )
+            val newAac = oldAac.copy(codecFacts = oldAac.codecFacts.copy(audioConfigHex = "118004c8000000100141"))
+            val failedRequest = PlaybackStartRequest(request.selection.copy(audio = oldAac), false, false)
+            val failed = PlaybackStartState.Failed(failedRequest, before.pipelineGeneration)
+            set(session, "playbackState", failed)
+            val updatedService = newService.copy(streams = newService.streams.map { if (it == audio) newAac else it })
+            check(
+                CodecFormatPolicy.sameAudioConfiguration(
+                    failedRequest.selection,
+                    failedRequest.selection.copy(audio = newAac),
+                ),
+            )
+            repeat(100) {
+                check(start.invoke(session, updatedService) == false)
+                val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
+                check(diagnostic.contains(" stage=START_SKIPPED ")) { diagnostic }
+            }
+            check(failedRequest.selection.audio == newAac)
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") === failed)
+            check(ReflectionHelpers.getField<Long>(pipeline, "playbackGeneration") == before.pipelineGeneration)
         }
     }
 

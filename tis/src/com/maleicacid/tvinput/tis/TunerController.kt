@@ -22,6 +22,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
@@ -468,6 +469,22 @@ class TunerController(
     ) {
         playbackPipeline.setCallbacks(onVideoAvailable, onVideoUnavailable)
     }
+
+    fun setOnAudioPresentationChanged(callback: (Long) -> Unit) {
+        playbackPipeline.setOnAudioPresentationChanged(callback)
+    }
+
+    fun updateAudioPresentation(
+        service: ServiceKey,
+        streams: List<AribElementaryStream>,
+        componentFor: (Int?) -> AribComponentEntry?,
+    ) = playbackPipeline.updateAudioPresentation(service, streams, componentFor)
+
+    fun audioPresentationOutput(
+        service: ServiceKey,
+        streams: List<AribElementaryStream>,
+        componentFor: (Int?) -> AribComponentEntry?,
+    ) = playbackPipeline.audioPresentationOutput(service, streams, componentFor)
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, PlaybackPipeline.VideoFormatInfo) -> Unit) {
         playbackPipeline.setOnVideoFormatDiscoveredCallback(callback)
@@ -2062,6 +2079,8 @@ class TunerController(
         playbackPipeline.refreshCaptionInputs(pipelineGeneration, selection.subtitle, selection.superimpose)
     }
 
+    internal fun refreshAudioConfig(next: AvStreamSelection): Boolean = playbackPipeline.refreshAudioConfig(next)
+
     // PMTの後でSessionのSI通知を集約しても、途中で外れた字幕ESの寿命は終える。
     @Suppress("ReturnCount")
     private fun retireCaptionInputsAfterPmt(
@@ -2217,10 +2236,13 @@ class TunerController(
     }
 
     @Suppress("ReturnCount")
-    fun switchAudioTrack(selection: AvStreamSelection): PlaybackPipeline.AudioSwitchResult? {
+    fun switchAudioTrack(
+        selection: AvStreamSelection,
+        requirePresentation: Boolean,
+    ): PlaybackPipeline.AudioSwitchResult? {
         if (currentTune == null) return null
         val tunerInstance = tuner ?: return null
-        return playbackPipeline.switchAudio(tunerInstance, selection)
+        return playbackPipeline.switchAudio(tunerInstance, selection, requirePresentation)
     }
 
     fun setDualMonoPresentation(

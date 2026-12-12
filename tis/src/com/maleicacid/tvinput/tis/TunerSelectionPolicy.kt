@@ -153,17 +153,15 @@ object TunerSelectionPolicy {
             .thenBy { it.elementaryPid.value }
 
     /**
-     * 有効なcurrent EITがdual-monoと示す場合だけ、同一音声ESの選択可能な出力modeをTIFへ投影する。
-     * 仮想trackは別PIDや別decoderを意味せず、物理ESへの選択とAudioTrack modeを分ける。
+     * 現在の音声出力で主副を選択できると [selectable] が判定した音声ESを、TIF向けの主・副・主副の論理トラックに展開する。
+     * 各論理トラックは、同じ物理音声ESの異なるAudioTrack出力モードに対応する。
      */
     fun withDualMonoPresentations(
         tracks: List<TunerController.TisTrack>,
-        currentAudioComponent: (Int?) -> AribComponentEntry?,
+        selectable: (TunerController.TisTrack) -> Boolean,
     ): List<TunerController.TisTrack> =
         tracks.flatMap { track ->
-            if (track.type != TvTrackInfo.TYPE_AUDIO) return@flatMap listOf(track)
-            val component = currentAudioComponent(track.componentTag)
-            if (component?.parseStatus != SiParseStatus.OK || component.dualMono != true) {
+            if (track.type != TvTrackInfo.TYPE_AUDIO || !selectable(track)) {
                 return@flatMap listOf(track)
             }
             listOf(
@@ -173,7 +171,6 @@ object TunerSelectionPolicy {
                 ),
                 track.copy(
                     id = "${track.id}:sub",
-                    language = component.secondLanguage?.takeIf { it.isNotBlank() } ?: track.language,
                     audioPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
                 ),
                 track.copy(
@@ -227,14 +224,29 @@ object AudioTrackMetadataPolicy {
         pmtStreamType: Int,
         fallbackLanguage: String?,
         component: AribComponentEntry?,
+        presentation: PlaybackPipeline.DualMonoPresentation? = null,
     ): Projection {
         val valid = component?.takeIf { it.parseStatus == SiParseStatus.OK }
+        val language =
+            if (presentation == PlaybackPipeline.DualMonoPresentation.SUB) {
+                valid?.secondLanguage?.takeIf { it.isNotBlank() }
+            } else {
+                valid?.language?.takeIf { it.isNotBlank() } ?: fallbackLanguage
+            }
+        val label =
+            when (presentation) {
+                PlaybackPipeline.DualMonoPresentation.MAIN -> "主音声"
+                PlaybackPipeline.DualMonoPresentation.SUB -> "副音声"
+                PlaybackPipeline.DualMonoPresentation.MAIN_SUB -> "主音声＋副音声"
+                null -> null
+            }
+        val text = valid?.text?.takeIf { it.isNotBlank() }
         return Projection(
-            language = valid?.language?.takeIf { it.isNotBlank() } ?: fallbackLanguage,
+            language = language,
             encoding = encodingForPmtStreamType(pmtStreamType),
             channelCount = valid?.channelCount,
             sampleRateHz = valid?.sampleRateHz,
-            description = valid?.text?.takeIf { it.isNotBlank() },
+            description = if (label == null) text else listOfNotNull(text, label).joinToString(" / "),
             audioDescription = valid?.audioDescription == true,
             hardOfHearing = valid?.hardOfHearing == true,
         )

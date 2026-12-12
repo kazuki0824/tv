@@ -10,7 +10,6 @@ import android.content.ContextWrapper
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import android.media.tv.TvTrackInfo
-import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -369,17 +368,12 @@ class TisReviewBoundaryTest {
                 componentType = null,
                 language = "jpn",
             )
-        val unchanged = TunerSelectionPolicy.withDualMonoPresentations(listOf(base)) { null }
+        val unchanged = TunerSelectionPolicy.withDualMonoPresentations(listOf(base)) { false }
         check(unchanged == listOf(base))
-        val descriptor =
-            AribComponentEntry(
-                esPid = base.pid,
-                componentTag = base.componentTag,
-                language = "jpn",
-                secondLanguage = "eng",
-                dualMono = true,
-            )
-        val advertised = TunerSelectionPolicy.withDualMonoPresentations(listOf(base)) { descriptor }
+        val alternate = base.copy(id = "audio:275:17", pid = TsPid(275), componentTag = 0x11)
+        val displayed = TunerSelectionPolicy.withDualMonoPresentations(listOf(base, alternate)) { it.pid == base.pid }
+        check(displayed.last() == alternate)
+        val advertised = displayed.dropLast(1)
         check(advertised.map { it.id } == listOf("audio:274:16:main", "audio:274:16:sub", "audio:274:16:main_sub"))
         val expectedPresentations =
             listOf(
@@ -390,10 +384,6 @@ class TisReviewBoundaryTest {
         check(advertised.map { it.audioPresentation } == expectedPresentations)
         check(advertised.map { it.pid }.distinct() == listOf(base.pid))
         check(advertised.all { TunerSelectionPolicy.physicalAudioTrackId(it) == base.id })
-        check(advertised[1].language == "eng")
-        val nonDualMono =
-            TunerSelectionPolicy.withDualMonoPresentations(listOf(base)) { descriptor.copy(dualMono = false) }
-        check(nonDualMono == listOf(base))
     }
 
     @Test fun videoTrackGeometryRequiresExactPositiveDimensions() {
@@ -432,16 +422,10 @@ class TisReviewBoundaryTest {
                     streams = listOf(first, second),
                 )
         val source =
-            AvPlaybackSignature(
-                key,
-                service.pcrPid,
-                first.elementaryPid,
-                first.streamType,
-                null,
-                null,
-                true,
-                false,
-                videoConfiguration = DecoderConfigurationIdentity.from(first),
+            PlaybackStartRequest(
+                TunerController.AvStreamSelection(key, service.pcrPid, first, null),
+                requiresCas = false,
+                casLinkageReady = false,
             )
         val exact = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1440, 1080)
         set(session, "playbackState", PlaybackStartState.Started(source, 7L))
@@ -473,7 +457,13 @@ class TisReviewBoundaryTest {
                     ),
             )
         check(project(service.copy(streams = listOf(changed)), changed) == null)
-        set(session, "playbackState", PlaybackStartState.Started(source.copy(videoPid = second.elementaryPid), 8L))
+        val next =
+            PlaybackStartRequest(
+                source.selection.copy(video = second),
+                requiresCas = false,
+                casLinkageReady = false,
+            )
+        set(session, "playbackState", PlaybackStartState.Started(next, 8L))
         check(project(service, second) == null)
         set(session, "videoTrackFormat", 8L to exact.copy(width = 1920))
         check((project(service, second) as PlaybackPipeline.VideoFormatInfo).width == 1920)
@@ -490,10 +480,17 @@ class TisReviewBoundaryTest {
         check(policy.copy(requiresCas = false).livePlaybackEligible(false))
     }
 
-    @Test fun casUnavailableAllowsSameSignatureToRestartAfterRapidRecovery() {
+    @Test fun casUnavailableAllowsSameInputToRestartAfterRapidRecovery() {
         val session = session()
-        val signature = AvPlaybackSignature(ServiceKey(4, 1, 1), null, TsPid(0x101), 0x1b, null, null, false, true)
-        val started = PlaybackStartState.Started(signature, 7L)
+        val selection =
+            TunerController.AvStreamSelection(
+                ServiceKey(4, 1, 1),
+                null,
+                AribElementaryStream(TsPid(0x101), 0x1b, null, null, null),
+                null,
+            )
+        val request = PlaybackStartRequest(selection, requiresCas = true, casLinkageReady = true)
+        val started = PlaybackStartState.Started(request, 7L)
         set(session, "playbackState", started)
         val unavailable =
             PlaybackPipeline.PlaybackUnavailable(
@@ -513,7 +510,7 @@ class TisReviewBoundaryTest {
         method.invoke(session, unavailable)
         val stopped = field.get(session) as PlaybackStartState
         check(stopped == PlaybackStartState.Stopped)
-        check(PlaybackStartTransitions.shouldAttempt(stopped, signature))
+        check(shouldAttemptPlaybackStart(stopped, selection, requiresCas = true, casLinkageReady = true))
     }
 
     @Test fun setupRejectsAmbiguousFrameworkInputRegistration() {

@@ -2,8 +2,12 @@ package com.maleicacid.tvinput.tis
 
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaFormat
+import com.maleicacid.tvinput.aribsi.AribAacConfiguration
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.NativeAribSiParser
+import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import java.nio.ByteBuffer
 
 internal class UnsupportedCodecFormat(
@@ -80,6 +84,55 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, profile.level)
     }
 
+    // AACのAudio Object Typeを、MediaFormatへ渡すAndroidプロファイルに写像する。
+    @Suppress("MagicNumber")
+    fun aacProfile(
+        audioObjectType: Int?,
+        signaledCodec: String?,
+    ): Int =
+        when {
+            audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> CodecProfileLevel.AACObjectHE_PS
+            audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
+            else -> CodecProfileLevel.AACObjectLC
+        }
+
+    fun sameVideoConfiguration(
+        previous: AribElementaryStream?,
+        next: AribElementaryStream?,
+    ): Boolean =
+        previous?.elementaryPid == next?.elementaryPid &&
+            previous?.streamType == next?.streamType &&
+            (
+                previous?.streamType != PlaybackPipeline.VideoCodecKind.AVC.streamType ||
+                    previous.codecFacts.avc == next?.codecFacts?.avc
+            )
+
+    // Codecへ渡す実際の設定を比較する。出力PCMは設定済みのデコーダで照合する。
+    @Suppress("MagicNumber", "ReturnCount")
+    fun sameAudioConfiguration(
+        previous: TunerController.AvStreamSelection,
+        next: TunerController.AvStreamSelection,
+        matchesConfiguredAac: (String?) -> Boolean = { false },
+    ): Boolean {
+        val first = previous.audio
+        val second = next.audio
+        if (first?.streamType != second?.streamType) return false
+        if (first?.streamType != 0x0f || second == null) return true
+        val firstProfile = aacProfile(first.codecFacts.audioConfigHeader?.audioObjectType, first.codec)
+        val secondProfile = aacProfile(second.codecFacts.audioConfigHeader?.audioObjectType, second.codec)
+        if (firstProfile != secondProfile) return false
+        val firstAsc = first.codecFacts.audioConfigHex
+        val secondAsc = second.codecFacts.audioConfigHex
+        return when {
+            firstAsc.equals(secondAsc, ignoreCase = true) -> true
+
+            firstAsc != null && secondAsc != null &&
+                NativeAribSiParser.sameSignaledAacDecoderConfiguration(firstAsc, secondAsc) -> true
+
+            else -> matchesConfiguredAac(secondAsc)
+        }
+    }
+
     // H.265のprofile/tier/levelをAndroid公開定数へ写像する。放送の対応範囲は開発規則を正とする。
     @Suppress("MagicNumber")
     fun configureHevc(
@@ -103,52 +156,72 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, level)
     }
 
-    @Suppress("MagicNumber")
-    private fun hevcMainTierLevel(levelIdc: Int): Int? =
-        when (levelIdc) {
-            30 -> CodecProfileLevel.HEVCMainTierLevel1
-            60 -> CodecProfileLevel.HEVCMainTierLevel2
-            63 -> CodecProfileLevel.HEVCMainTierLevel21
-            90 -> CodecProfileLevel.HEVCMainTierLevel3
-            93 -> CodecProfileLevel.HEVCMainTierLevel31
-            120 -> CodecProfileLevel.HEVCMainTierLevel4
-            123 -> CodecProfileLevel.HEVCMainTierLevel41
-            else -> null
-        }
-
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
     @Suppress("MagicNumber", "MaxLineLength", "ThrowsCount")
-    fun adtsAudioFormat(
+    fun adtsAudioConfiguration(
         bytes: ByteArray,
         facts: AribCodecFacts,
-        signaledCodec: String?,
-    ): MediaFormat? {
+        inferMissingPceLayout: Boolean = false,
+        requireVerifiedPce: Boolean = false,
+    ): AribAacConfiguration? {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
-        val config =
-            try {
-                com.maleicacid.tvinput.aribsi.NativeAribSiParser
-                    .probeAacConfiguration(bytes, facts.audioConfigHex)
-            } catch (error: IllegalArgumentException) {
-                throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
-            } ?: return null
-        val profile =
-            when {
-                config.audioObjectType == 29 || signaledCodec == "HE-AAC-v2" -> throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
-                config.audioObjectType == 5 || signaledCodec == "HE-AAC" -> CodecProfileLevel.AACObjectHE
-                else -> CodecProfileLevel.AACObjectLC
-            }
-        return MediaFormat
+        return try {
+            NativeAribSiParser.probeAacConfiguration(
+                bytes,
+                facts.audioConfigHex,
+                inferMissingPceLayout,
+                requireVerifiedPce,
+            )
+        } catch (error: IllegalArgumentException) {
+            throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+        }
+    }
+
+    fun observedAacConfiguration(
+        observed: AacFramePresentationDto,
+        facts: AribCodecFacts,
+        inferMissingPceLayout: Boolean,
+    ): AribAacConfiguration? =
+        try {
+            NativeAribSiParser.configurationFromObservation(observed, facts.audioConfigHex, inferMissingPceLayout)
+        } catch (error: IllegalArgumentException) {
+            throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+        }
+
+    @Suppress("MagicNumber")
+    internal fun aacAudioFormat(
+        config: AribAacConfiguration,
+        signaledCodec: String?,
+    ): MediaFormat =
+        MediaFormat
             .createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
                 config.extensionSamplingFrequency ?: config.samplingFrequency,
                 config.channelCount,
             ).apply {
                 setInteger(MediaFormat.KEY_IS_ADTS, 1)
-                setInteger(MediaFormat.KEY_PROFILE, profile)
-                setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
+                setAacProfile(aacProfile(config.audioObjectType, signaledCodec))
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.audioSpecificConfig))
             }
+
+    private fun MediaFormat.setAacProfile(profile: Int) {
+        if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
+        setInteger(MediaFormat.KEY_PROFILE, profile)
+        setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
     }
 }
+
+@Suppress("MagicNumber")
+private fun hevcMainTierLevel(levelIdc: Int): Int? =
+    when (levelIdc) {
+        30 -> CodecProfileLevel.HEVCMainTierLevel1
+        60 -> CodecProfileLevel.HEVCMainTierLevel2
+        63 -> CodecProfileLevel.HEVCMainTierLevel21
+        90 -> CodecProfileLevel.HEVCMainTierLevel3
+        93 -> CodecProfileLevel.HEVCMainTierLevel31
+        120 -> CodecProfileLevel.HEVCMainTierLevel4
+        123 -> CodecProfileLevel.HEVCMainTierLevel41
+        else -> null
+    }
