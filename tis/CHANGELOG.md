@@ -18,8 +18,8 @@
 ### LineageOS統合と検証
 
 - 固定版の通常Mixerでアプリの外部・非static・非fastステレオPCM16/floatに主副変換を実装する。Trackのprovider接続を固定し、OFFでは元PCMを参照で渡す。主副変換時の作業領域はMixer実行前に確保し、部分返却・flush世代・Track破棄時の借用返却を保つ。direct/offloadの既存API経路も維持する。
-- 標準C2 AAC/FDKで3/4chのPCM順と位置マスクを一致させる。異なるPCM寸法・配置を跨ぐ旧workのPCM、PTS、EOS・drain・flushと一度だけの完了を保持する。先頭AUにSBRがある場合だけを補助していた別経路を導入せず、既存FDKでCSDを処理する。基準版にもある一般形式変更時の残件はIssue #276に記録した。 破棄用flushのFDK一時失敗は一度再試行し、継続失敗は再開後のworkで通知する。出力確保に失敗したworkのPCMはリングから除く。
-- 固定版に対するpatch適用を検査し、実MixerでOFFの参照、4モードの値、入力非破壊、借用中のモード変更とflush・破棄を確認する。実C2/FDKのraw AAC・ADTSで主副独立の2 SCE、固定・PCEの3/4ch、LC/HE/HEv2、同一CSD、出力上限、PCM一致・配置・PTS・完了を検証する。 FDKの一時・継続失敗、出力確保失敗後のflushと4ch再開時の形式再照会を回帰試験に含める。
+- 標準C2 AAC/FDKで3/4chのPCM順と位置マスクを一致させる。異なるPCM寸法・配置を跨ぐ旧workのPCM、PTS、EOS・drain・flushと一度だけの完了を保持する。先頭AUにSBRがある場合だけを補助していた別経路を導入せず、既存FDKでCSDを処理する。基準版にもある一般形式変更時の残件はIssue #276に記録した。 破棄用flushのFDK一時失敗は一度再試行し、継続失敗は再開後のworkで通知する。出力ブロックの確保またはマップに失敗したworkをエラーで返し、そのPCMをリングから除く。
+- 固定版に対するpatch適用を検査し、実MixerでOFFの参照、4モードの値、入力非破壊、借用中のモード変更とflush・破棄を確認する。実C2/FDKのraw AAC・ADTSで主副独立の2 SCE、固定・PCEの3/4ch、LC/HE/HEv2、同一CSD、出力上限、PCM一致・配置・PTS・完了を検証する。 FDKの一時・継続失敗、出力確保失敗後のflush、3/4chの出力マップ失敗、flush直後の明示drain、4ch再開時の形式再照会を回帰試験に含める。
 - SDK 35のRobolectricで単一AU、JNI障害、起動保留と上限、音声変更、実出力とTIF通知、資源寿命を検査する。既存CIのXMLで全クラスの実行、失敗・スキップなし、主要ケースの存在を確認する。形式仕様は音声出力確定とトラック選択の公開順を対象にする。Android製品ビルド、実機のCTS/VTS、実AudioFlingerの出力・負荷は未確認。
 
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）
