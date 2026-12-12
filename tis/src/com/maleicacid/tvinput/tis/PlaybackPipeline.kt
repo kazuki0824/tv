@@ -551,12 +551,7 @@ class PlaybackPipeline(
             val selection = activeSelection?.takeIf { it.serviceKey == service }
             val audio = selection?.audio
             if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
-            val stream =
-                streams.firstOrNull {
-                    it.elementaryPid == audio.elementaryPid && it.streamType == audio.streamType &&
-                        TunerSelectionPolicy.isSupportedAudioStream(it)
-                }
-                    ?: return@runOnPlaybackExecutorBlocking
+            val stream = matchingAudioStream(audio, streams) ?: return@runOnPlaybackExecutorBlocking
             val tag = stream.componentTag
             val eit = dualMonoFor(tag)
             if (audio.componentTag != tag || selection.audioDualMono != eit) {
@@ -571,12 +566,20 @@ class PlaybackPipeline(
         streams: List<AribElementaryStream>,
     ): AudioPresentationOutput? =
         runOnPlaybackExecutorBlocking {
-            val pid = activeSelection?.takeIf { it.serviceKey == service }?.audio?.elementaryPid
-            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
-            if (streams.none { it.elementaryPid == pid && TunerSelectionPolicy.isSupportedAudioStream(it) }) {
+            val audio = activeSelection?.takeIf { it.serviceKey == service }?.audio
+            if (audio == null || audioFilter == null || matchingAudioStream(audio, streams) == null) {
                 return@runOnPlaybackExecutorBlocking null
             }
-            audioDecoder?.presentationOutput(pid)
+            audioDecoder?.presentationOutput(audio.elementaryPid)
+        }
+
+    private fun matchingAudioStream(
+        audio: AribElementaryStream,
+        streams: List<AribElementaryStream>,
+    ): AribElementaryStream? =
+        streams.firstOrNull {
+            it.elementaryPid == audio.elementaryPid && it.streamType == audio.streamType &&
+                TunerSelectionPolicy.isSupportedAudioStream(it)
         }
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, VideoFormatInfo) -> Unit) {
