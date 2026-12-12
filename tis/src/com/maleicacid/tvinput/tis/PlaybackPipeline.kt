@@ -1275,6 +1275,7 @@ class PlaybackPipeline(
                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.OVERFLOW, isAudio)
                                 inputIdentity.set(null)
                                 if (isAudio) targetAudioDecoder?.invalidateAudioInput()
+                                if (!sourceIsCurrent(filter)) return@enqueuePlaybackControl
                                 val target = if (isAudio) targetAudioDecoder else targetVideoDecoder
                                 if (target?.hasConfiguredCodec() == true) {
                                     stopAfterCompressedInputLoss(
