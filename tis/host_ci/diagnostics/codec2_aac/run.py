@@ -4,6 +4,7 @@
 import array
 import concurrent.futures
 import csv
+import math
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,21 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+def tone_power(channel, frequency):
+    # 既存fixtureの音源周波数を直接照合する。先頭4 AUを除き、各AUにHann窓を掛ける。
+    size = 1024
+    weights = []
+    for index in range(size):
+        window = 0.5 - 0.5 * math.cos(2 * math.pi * index / (size - 1))
+        phase = 2 * math.pi * frequency * index / 48000
+        weights.append(window * complex(math.cos(phase), math.sin(phase)))
+    power = 0.0
+    for start in range(4 * size, len(channel), size):
+        amplitude = sum(sample * weight for sample, weight in zip(channel[start:start + size], weights))
+        power += abs(amplitude) ** 2
+    return power
+
+
 def validate(baseline, patched):
     fixtures = ["lc1", "lc2", "pce3", "pce4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
     formats = {
@@ -67,6 +83,19 @@ def validate(baseline, patched):
         for suffix in ["_normal", "_same"]:
             check(all(tuple(row[3:7]) == formats[name] for row in rows(patched, name + suffix)),
                   name + suffix + ": output format notification/PCM length")
+    dual = read_pcm(patched, "dual_sce")
+    check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
+    metadata = rows(patched, "dual_sce")
+    check(len(dual) == 22 * 2048 and len(metadata) == 22 and all(
+        tuple(row[3:7]) == (48000, 2, 0xC, 2048) for row in metadata
+    ), "dual SCE: output format notification/PCM length")
+    left, right = dual[::2], dual[1::2]
+    check(any(left) and any(right), "dual SCE: a channel is silent")
+    for frequency, intended, other in [(440, left, right), (1100, right, left)]:
+        wanted, leaked = tone_power(intended, frequency), tone_power(other, frequency)
+        check(wanted > 0 and wanted > 10000 * leaked, f"dual SCE: {frequency} Hz separation below 40 dB")
+        separation = 10 * math.log10(wanted / leaked) if leaked else math.inf
+        print(f"dual SCE: {frequency} Hz separation {separation:.1f} dB")
     for name in ["pce3", "pce4", "he", "ps"]:
         check(read_pcm(patched, name + "_adts") == read_pcm(patched, name + "_normal"), name + ": ADTS differs")
         check(rows(patched, name + "_adts") == rows(patched, name + "_normal"), name + ": ADTS output format/PTS")
@@ -116,7 +145,7 @@ def validate(baseline, patched):
         for row in rows(patched, path.stem):
             check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
     print(f"AAC host checks: {len(list(patched.glob('*.csv')))} scenarios per source revision passed; "
-          "real 2/1 and 2/2 PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
+          "independent dual SCE, real 2/1 and 2/2 PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
           "channel limits, EOS/drain/flush")
 
 
