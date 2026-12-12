@@ -9,5 +9,6 @@ data class AacFramePresentationDto(
     val elementOrder: Int?,
     val hasProgramConfig: Boolean,
     val fixedAdtsConfiguration: Boolean,
-    val verifiedProgramConfig: Boolean
+    val verifiedProgramConfig: Boolean,
+    val inBandConfiguration: AacAdtsConfigurationDto?
 )

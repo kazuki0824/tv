@@ -55,6 +55,7 @@ pub struct AacFramePresentationDto {
     pub has_program_config: bool,
     pub fixed_adts_configuration: bool,
     pub verified_program_config: bool,
+    pub in_band_configuration: Option<AacAdtsConfigurationDto>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,6 +98,7 @@ impl AacFramePresentationDto {
             has_program_config: false,
             fixed_adts_configuration: false,
             verified_program_config: false,
+            in_band_configuration: None,
         }
     }
 }

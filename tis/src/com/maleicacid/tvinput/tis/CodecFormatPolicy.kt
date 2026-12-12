@@ -160,27 +160,24 @@ internal object CodecFormatPolicy {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
     @Suppress("MagicNumber", "MaxLineLength", "ThrowsCount")
-    fun adtsAudioFormat(
+    fun adtsAudioConfiguration(
         bytes: ByteArray,
         facts: AribCodecFacts,
-        signaledCodec: String?,
         inferMissingPceLayout: Boolean = false,
         observed: AacFramePresentationDto? = null,
-    ): MediaFormat? {
+    ): AribAacConfiguration? {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
-        val config =
-            try {
-                NativeAribSiParser.probeAacConfiguration(
-                    bytes,
-                    facts.audioConfigHex,
-                    inferMissingPceLayout,
-                    observed,
-                    requireVerifiedPce = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
-                )
-            } catch (error: IllegalArgumentException) {
-                throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
-            } ?: return null
-        return aacAudioFormat(config, signaledCodec)
+        return try {
+            NativeAribSiParser.probeAacConfiguration(
+                bytes,
+                facts.audioConfigHex,
+                inferMissingPceLayout,
+                observed,
+                requireVerifiedPce = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
+            )
+        } catch (error: IllegalArgumentException) {
+            throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+        }
     }
 
     @Suppress("MagicNumber")
@@ -198,11 +195,6 @@ internal object CodecFormatPolicy {
                 setAacProfile(aacProfile(config.audioObjectType, signaledCodec))
                 setByteBuffer("csd-0", ByteBuffer.wrap(config.audioSpecificConfig))
             }
-
-    fun aacFormatWithProfile(
-        format: MediaFormat,
-        signaledCodec: String?,
-    ): MediaFormat = MediaFormat(format).apply { setAacProfile(aacProfile(null, signaledCodec)) }
 
     private fun MediaFormat.setAacProfile(profile: Int) {
         if (profile == CodecProfileLevel.AACObjectHE_PS) throw UnsupportedCodecFormat("HE-AAC-v2の入力構成は未対応です")
