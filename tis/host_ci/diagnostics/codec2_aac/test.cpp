@@ -227,6 +227,22 @@ int main(int argc, char** argv) {
                 s.save(dir, name + (same ? "_same" : "_normal"));
             }
         }
+        // aac_elements.rsのcoded_spectra fixture: 個別符号化した主440Hz・副1100Hzの前方2 SCE。
+        // TISが同じ入力から合成するASCで、通常CPEとは別に実C2の遅延リングとEOSまで通す。
+        const auto dualSce = hex(
+            "fff94c0014dffc0108328967a73cff7ffebfcfffa7f3492b833cf77372eb771cea94df91"
+            "f29e749d8d9e7e69e79564aef9294b592c35588def5121a8b4ae88b10ce0bd848b245128"
+            "c82608c84808ae80014a81000a02b400bd0ca1f993e3dfcfe97bf1e3fff57effffe7d9af"
+            "1e78def5cc5e638e6eaa4b1487a21d612f4ebd695d72534a7354d78f5d208a0320b2d140"
+            "4c69125222600924104c50009a62404000480b8b01c0");
+        Session dual(8, true);
+        dual.send(hex("118004c80000001000"), C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 22; i++)
+            dual.send(dualSce, i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0);
+        need((dual.works.at(dual.next - 1)->worklets.front()->output.flags &
+              C2FrameData::FLAG_END_OF_STREAM) != 0,
+             "dual SCE final work has no EOS");
+        dual.save(dir, "dual_sce");
         for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"pce3", &pce3}, {"pce4", &pce4}, {"he", &he}, {"ps", &ps}}) {
             Session s(8, true);
