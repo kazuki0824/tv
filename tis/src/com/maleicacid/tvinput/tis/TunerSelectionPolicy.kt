@@ -159,7 +159,6 @@ object TunerSelectionPolicy {
     fun withDualMonoPresentations(
         tracks: List<TunerController.TisTrack>,
         selectable: (TunerController.TisTrack) -> Boolean,
-        currentAudioComponent: (Int?) -> AribComponentEntry?,
     ): List<TunerController.TisTrack> =
         tracks.flatMap { track ->
             if (track.type != TvTrackInfo.TYPE_AUDIO || !selectable(track)) {
@@ -172,7 +171,6 @@ object TunerSelectionPolicy {
                 ),
                 track.copy(
                     id = "${track.id}:sub",
-                    language = currentAudioComponent(track.componentTag)?.secondLanguage?.takeIf { it.isNotBlank() },
                     audioPresentation = PlaybackPipeline.DualMonoPresentation.SUB,
                 ),
                 track.copy(
@@ -226,14 +224,29 @@ object AudioTrackMetadataPolicy {
         pmtStreamType: Int,
         fallbackLanguage: String?,
         component: AribComponentEntry?,
+        presentation: PlaybackPipeline.DualMonoPresentation? = null,
     ): Projection {
         val valid = component?.takeIf { it.parseStatus == SiParseStatus.OK }
+        val language =
+            if (presentation == PlaybackPipeline.DualMonoPresentation.SUB) {
+                valid?.secondLanguage?.takeIf { it.isNotBlank() }
+            } else {
+                valid?.language?.takeIf { it.isNotBlank() } ?: fallbackLanguage
+            }
+        val label =
+            when (presentation) {
+                PlaybackPipeline.DualMonoPresentation.MAIN -> "主音声"
+                PlaybackPipeline.DualMonoPresentation.SUB -> "副音声"
+                PlaybackPipeline.DualMonoPresentation.MAIN_SUB -> "主音声＋副音声"
+                null -> null
+            }
+        val text = valid?.text?.takeIf { it.isNotBlank() }
         return Projection(
-            language = valid?.language?.takeIf { it.isNotBlank() } ?: fallbackLanguage,
+            language = language,
             encoding = encodingForPmtStreamType(pmtStreamType),
             channelCount = valid?.channelCount,
             sampleRateHz = valid?.sampleRateHz,
-            description = valid?.text?.takeIf { it.isNotBlank() },
+            description = if (label == null) text else listOfNotNull(text, label).joinToString(" / "),
             audioDescription = valid?.audioDescription == true,
             hardOfHearing = valid?.hardOfHearing == true,
         )

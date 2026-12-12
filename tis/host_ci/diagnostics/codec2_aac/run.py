@@ -155,7 +155,8 @@ def validate(baseline, patched):
     for path in patched.glob("*.csv"):
         for row in rows(patched, path.stem):
             check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
-    print(f"AAC host checks: {len(list(patched.glob('*.csv')))} scenarios per source revision passed; "
+    print(f"AAC host checks: {len(list(baseline.glob('*.csv')))} baseline comparisons and "
+          f"{len(list(patched.glob('*.csv')))} patched scenarios passed; "
           "independent dual SCE, PCE and fixed 3/4ch PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
           "channel limits, EOS/drain/flush")
 
@@ -196,7 +197,10 @@ def main():
         run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
              str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"), str(library), "-o", str(executable)])
         result = destination / "results"
-        run([str(executable), str(result)])
+        command = [str(executable), str(result)]
+        if name == "baseline":
+            command.append("--baseline")
+        run(command)
         results.append(result)
     validate(*results)
 

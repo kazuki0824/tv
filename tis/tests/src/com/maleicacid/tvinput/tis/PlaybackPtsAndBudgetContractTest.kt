@@ -47,7 +47,7 @@ class PlaybackPtsAndBudgetContractTest {
     @Suppress("MaxLineLength")
     @Test
     fun adtsConfigurationUsesExactAscAndAdvertisedHeAacProfile() {
-        val bytes = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x58, 0x80.toByte(), 1, 0x3f, 0xfc.toByte())
+        val bytes = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x58, 0x80.toByte(), 1, 0x1f, 0xfc.toByte(), 0xe0.toByte())
         val facts =
             com.maleicacid.tvinput.aribsi.AribCodecFacts(
                 audioConfigHex = "2b118800",
@@ -68,8 +68,8 @@ class PlaybackPtsAndBudgetContractTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test
-    fun adtsSevenByteProbeKeepsEightChannelConfigAndWaitsForPce() {
-        val bytes = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x4d, 0xc0.toByte(), 1, 0x3f, 0xfc.toByte())
+    fun completeAdtsProbeKeepsEightChannelConfigAndWaitsForPce() {
+        val bytes = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x4d, 0xc0.toByte(), 1, 0x1f, 0xfc.toByte(), 0xe0.toByte())
         val facts =
             com.maleicacid.tvinput.aribsi
                 .AribCodecFacts()
@@ -82,7 +82,7 @@ class PlaybackPtsAndBudgetContractTest {
                 it[3] = 0
             }
         check(CodecFormatPolicy.adtsAudioFormat(pce, facts, "AAC") == null)
-        check(CodecFormatPolicy.adtsAudioFormat(bytes.copyOf(6), facts, "AAC") == null)
+        check(CodecFormatPolicy.adtsAudioFormat(bytes.copyOf(7), facts, "AAC") == null)
         val reservedFrequency = bytes.copyOf().also { it[2] = 0x7d }
         check(CodecFormatPolicy.adtsAudioFormat(reservedFrequency, facts, "AAC") == null)
     }

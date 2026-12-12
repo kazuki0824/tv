@@ -35,30 +35,29 @@ sealed class PlaybackStartState {
 
 /** 同じ入力・CAS条件で開始済みまたは試行済みなら、section更新だけで再試行しない。 */
 object PlaybackStartTransitions {
-    fun shouldAttempt(
+    fun previousSelectionForSamePlayback(
         state: PlaybackStartState,
         selection: TunerController.AvStreamSelection,
         requiresCas: Boolean,
         casLinkageReady: Boolean,
-        canKeepAudio: (TunerController.AvStreamSelection, TunerController.AvStreamSelection) -> Boolean =
-            { previous, next -> CodecFormatPolicy.sameAudioConfiguration(previous, next) },
-    ): Boolean {
-        val previous = request(state) ?: return true
+    ): TunerController.AvStreamSelection? {
+        val previous = request(state) ?: return null
         val input = previous.selection
-        return previous.requiresCas != requiresCas || previous.casLinkageReady != casLinkageReady ||
-            input.serviceKey != selection.serviceKey || input.pcrPid != selection.pcrPid ||
-            input.audio?.elementaryPid != selection.audio?.elementaryPid ||
-            input.subtitle?.elementaryPid != selection.subtitle?.elementaryPid ||
-            input.subtitle?.dataComponentId != selection.subtitle?.dataComponentId ||
-            input.superimpose?.elementaryPid != selection.superimpose?.elementaryPid ||
-            input.superimpose?.dataComponentId != selection.superimpose?.dataComponentId ||
-            !CodecFormatPolicy.sameVideoConfiguration(input.video, selection.video) ||
-            (
-                state is PlaybackStartState.Failed &&
-                    PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(input.audioChannelConfiguration) !=
-                    PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
-            ) ||
-            !canKeepAudio(input, selection)
+        val changed =
+            previous.requiresCas != requiresCas || previous.casLinkageReady != casLinkageReady ||
+                input.serviceKey != selection.serviceKey || input.pcrPid != selection.pcrPid ||
+                input.audio?.elementaryPid != selection.audio?.elementaryPid ||
+                input.subtitle?.elementaryPid != selection.subtitle?.elementaryPid ||
+                input.subtitle?.dataComponentId != selection.subtitle?.dataComponentId ||
+                input.superimpose?.elementaryPid != selection.superimpose?.elementaryPid ||
+                input.superimpose?.dataComponentId != selection.superimpose?.dataComponentId ||
+                !CodecFormatPolicy.sameVideoConfiguration(input.video, selection.video) ||
+                (
+                    state is PlaybackStartState.Failed &&
+                        PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(input.audioChannelConfiguration) !=
+                        PlaybackPipeline.PcmChannelMaskPolicy.multichannelMask(selection.audioChannelConfiguration)
+                )
+        return input.takeUnless { changed }
     }
 
     fun allowRetry(state: PlaybackStartState): PlaybackStartState =

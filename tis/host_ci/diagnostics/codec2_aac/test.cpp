@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 #include "aacenc_lib.h"
 #include "decoder.cpp"
@@ -194,7 +195,8 @@ struct Session {
 };
 int main(int argc, char** argv) {
     try {
-        need(argc == 2, "results directory required");
+        const bool comparisonOnly = argc == 3 && std::string_view(argv[2]) == "--baseline";
+        need(argc == 2 || comparisonOnly, "results directory and optional --baseline required");
         std::filesystem::path dir = argv[1];
         std::filesystem::create_directories(dir);
         const auto lc1 = encode(2, 1, 24000), lc2 = encode(2, 2, 24000);
@@ -222,6 +224,7 @@ int main(int argc, char** argv) {
             {"rear2", &rear2}};
         for (const auto& [name, e] : fixtures) {
             for (bool same : {false, true}) {
+                if (comparisonOnly && same) continue;
                 Session s;
                 s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 22; i++) {
@@ -248,6 +251,19 @@ int main(int argc, char** argv) {
               C2FrameData::FLAG_END_OF_STREAM) != 0,
              "dual SCE final work has no EOS");
         dual.save(dir, "dual_sce");
+
+        // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
+        Session flushed;
+        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 9; i++) flushed.frame(ps, i);
+        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        need(flushed.decoder.onFlush_sm() == C2_OK, "flush");
+        flushed.works.clear();
+        flushed.formats.clear();
+        for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
+        flushed.save(dir, "ps_flush");
+        if (comparisonOnly) return 0;
+
         for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"pce3", &pce3}, {"pce4", &pce4}, {"fixed3", &fixed3}, {"fixed4", &fixed4},
                  {"he", &he}, {"ps", &ps}}) {
@@ -298,16 +314,6 @@ int main(int argc, char** argv) {
                 s.send({}, C2FrameData::FLAG_END_OF_STREAM);
             s.save(dir, drain ? "pce4_drain" : "pce4_empty_eos");
         }
-        // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
-        Session flushed;
-        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
-        for (int i = 0; i < 9; i++) flushed.frame(ps, i);
-        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
-        need(flushed.decoder.onFlush_sm() == C2_OK, "flush");
-        flushed.works.clear();
-        flushed.formats.clear();
-        for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
-        flushed.save(dir, "ps_flush");
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

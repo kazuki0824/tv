@@ -773,16 +773,16 @@ class MaleicacidLiveSession(
         val stateBeforeAttempt = playbackState
         val requiresCas = servicePolicy.requiresCas
         val protectedLinkage = requiresCas && casLinkageReady
-        val shouldAttempt =
-            PlaybackStartTransitions.shouldAttempt(
+        val previousSelection =
+            PlaybackStartTransitions.previousSelectionForSamePlayback(
                 stateBeforeAttempt,
                 selection,
                 requiresCas,
                 protectedLinkage,
-            ) { previous, next ->
-                keepPlaybackAudioConfiguration(stateBeforeAttempt, previous, next)
-            }
-        if (!shouldAttempt) {
+            )
+        if (previousSelection != null &&
+            keepPlaybackAudioConfiguration(stateBeforeAttempt, previousSelection, selection)
+        ) {
             PlaybackStartTransitions.request(stateBeforeAttempt)?.selection = selection
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
@@ -900,7 +900,7 @@ class MaleicacidLiveSession(
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
         val output = currentAudioOutput(service, audioComponents)
-        val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
+        val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
                 val requested =
@@ -1122,12 +1122,10 @@ class MaleicacidLiveSession(
         service: AribService,
         defaultComponentGroupTags: Set<Int>?,
         output: PlaybackPipeline.AudioPresentationOutput?,
-        audioComponents: Map<Int, AribComponentEntry>,
     ): List<TunerController.TisTrack> =
         TunerSelectionPolicy.withDualMonoPresentations(
             tunerController.tracksFor(service.streams, defaultComponentGroupTags),
-            { track -> output?.selectable == true && track.pid == output.pid },
-        ) { componentTag -> componentTag?.let(audioComponents::get) }
+        ) { track -> output?.selectable == true && track.pid == output.pid }
 
     private fun updateTracks(service: AribService) {
         val currentEvent = currentProgramEvent(service.serviceKey)
@@ -1142,33 +1140,14 @@ class MaleicacidLiveSession(
     ) {
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
         val output = currentAudioOutput(service, audioComponents)
-        val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
+        val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
         val audioMetadataByTrackId =
             tracks
                 .filter { it.type == TvTrackInfo.TYPE_AUDIO }
                 .associate { track ->
                     val component = track.componentTag?.let(audioComponents::get)
-                    val projected = AudioTrackMetadataPolicy.project(track.streamType, track.language, component)
-                    val presentationLabel =
-                        when (track.audioPresentation) {
-                            PlaybackPipeline.DualMonoPresentation.MAIN -> "主音声"
-                            PlaybackPipeline.DualMonoPresentation.SUB -> "副音声"
-                            PlaybackPipeline.DualMonoPresentation.MAIN_SUB -> "主音声＋副音声"
-                            null -> null
-                        }
                     track.id to
-                        projected.copy(
-                            language =
-                                if (track.audioPresentation == PlaybackPipeline.DualMonoPresentation.SUB) {
-                                    component?.secondLanguage?.takeIf { it.isNotBlank() }
-                                } else {
-                                    projected.language
-                                },
-                            description =
-                                listOfNotNull(projected.description, presentationLabel)
-                                    .joinToString(" / ")
-                                    .takeIf { it.isNotBlank() },
-                        )
+                        AudioTrackMetadataPolicy.project(track.streamType, track.language, component, track.audioPresentation)
                 }
         val videoMetadataByTrackId =
             tracks
@@ -1186,7 +1165,7 @@ class MaleicacidLiveSession(
                 val builder = TvTrackInfo.Builder(track.type, track.id)
                 val audioMetadata = audioMetadataByTrackId[track.id]
                 val videoMetadata = videoMetadataByTrackId[track.id]
-                val language = audioMetadata?.language ?: track.language
+                val language = if (audioMetadata != null) audioMetadata.language else track.language
                 LanguageCodeNormalizer.normalizeForTvTrackLanguage(language)?.let(builder::setLanguage)
                 if (track.type == TvTrackInfo.TYPE_AUDIO && audioMetadata != null) {
                     audioMetadata.encoding?.let(builder::setEncoding)
