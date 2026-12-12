@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""固定版FDKと、適用前後の実C2処理を同じ入力で検証する。"""
+
+import array
+import concurrent.futures
+import csv
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def run(command, **kwargs):
+    subprocess.run(command, check=True, **kwargs)
+
+
+def prepare(source, destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp"]:
+        path = source / name
+        if path.exists():
+            (destination / name).write_bytes(path.read_bytes())
+    text = (source / "C2SoftAacDec.cpp").read_text()
+    # Androidのinclude、パラメーター格納、factoryだけをホスト境界に置換する。
+    # process、リング操作、drain、flush、およびFDK呼出しは原文をコンパイルする。
+    text = re.sub(r"^#include .*$", "", text, flags=re.M)
+    first = text.index("class C2SoftAacDec::IntfImpl :")
+    last = text.index("C2SoftAacDec::C2SoftAacDec(", first)
+    text = text[:first] + '#include "intf.h"\n\n' + text[last:]
+    text = text[:text.index("class C2SoftAacDecFactory")] + "\n}\n"
+    (destination / "decoder.cpp").write_text(
+        '#include "C2SoftAacDec.h"\n#include "tpdec_lib.h"\n' + text
+    )
+
+
+def read_pcm(directory, name):
+    samples = array.array("h")
+    samples.frombytes((directory / f"{name}.pcm").read_bytes())
+    return list(samples)
+
+
+def rows(directory, name):
+    with (directory / f"{name}.csv").open() as stream:
+        return [[int(value) for value in row] for row in csv.reader(stream)]
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def validate(baseline, patched):
+    fixtures = ["lc1", "lc2", "pce3", "pce4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
+    formats = {
+        "lc1": (24000, 1, 0x4, 1024), "lc2": (24000, 2, 0xC, 2048),
+        "pce3": (48000, 3, 0x40C, 3072), "pce4": (48000, 4, 0xCC, 4096),
+        "he": (48000, 2, 0xC, 4096), "ps": (48000, 2, 0xC, 4096),
+        "implicit_ps": (48000, 2, 0xC, 4096), "front": (48000, 2, 0xC, 2048),
+        "rear1": (48000, 1, 0x4, 1024), "rear2": (48000, 2, 0xC, 2048),
+    }
+    for name in fixtures:
+        expected = read_pcm(baseline, name + "_normal")
+        check(any(expected), name + ": reference PCM is silent")
+        check(read_pcm(patched, name + "_normal") == expected, name + ": normal PCM regression")
+        check(read_pcm(patched, name + "_same") == expected, name + ": repeated CSD changed PCM")
+        for suffix in ["_normal", "_same"]:
+            check(all(tuple(row[3:7]) == formats[name] for row in rows(patched, name + suffix)),
+                  name + suffix + ": output format notification/PCM length")
+    for name in ["pce3", "pce4", "he", "ps"]:
+        check(read_pcm(patched, name + "_adts") == read_pcm(patched, name + "_normal"), name + ": ADTS differs")
+        check(rows(patched, name + "_adts") == rows(patched, name + "_normal"), name + ": ADTS output format/PTS")
+    front = read_pcm(baseline, "front_normal")
+    for channels, mask in [(3, 0x40C), (4, 0xCC)]:
+        name = f"pce{channels}_normal"
+        rear = read_pcm(baseline, f"rear{channels - 2}_normal")
+        expected = []
+        for frame in range(len(front) // 2):
+            expected.extend(front[frame * 2:frame * 2 + 2])
+            expected.extend(rear[frame * (channels - 2):(frame + 1) * (channels - 2)])
+        check(read_pcm(patched, name) == expected, name + ": front/rear PCM differs from separate sources")
+        check(all(row[5] == mask and row[6] == 1024 * channels for row in rows(patched, name)), name + ": mask/length")
+    pcm = read_pcm(patched, "pce4_normal")
+    expected = pcm[:9 * 4096]
+    for index in range(9 * 4096, len(pcm), 4):
+        expected.extend(pcm[index + 2:index + 4] + pcm[index:index + 2])
+    check(read_pcm(patched, "layout4") == expected, "pending work received the next PCE's channel order")
+    layout_rows = rows(patched, "layout4")
+    check(all(row[5] == (0xCC if i < 9 else 0x30C) for i, row in enumerate(layout_rows)), "PCE mask update")
+    for name in ["pce3", "pce4", "ps"]:
+        for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
+            result = read_pcm(patched, f"{name}_limit{old}-{new}")
+            native_channels = {"pce3": 3, "pce4": 4, "ps": 2}[name]
+            channels = min(native_channels, new)
+            mask = {1: 0x4, 2: 0xC, 3: 0x40C, 4: 0xCC}[channels]
+            samples = (2048 if name == "ps" else 1024) * channels
+            following = rows(patched, f"{name}_limit{old}-{new}")[9:]
+            check(len(following) == 13 and all(
+                row[3] == 48000 and row[4] == channels and row[5] == mask and row[6] == samples
+                for row in following
+            ), name + ": new output width/mask/PCM length differs from limit")
+            if name == "ps" and old != 1 and new != 1:
+                check(result == read_pcm(patched, "ps_normal"), "unchanged PS output width interrupted PCM")
+            else:
+                prefix = read_pcm(patched, f"{name}_prefix{old}")
+                check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
+                expected_rows = rows(patched, f"{name}_prefix{old}")
+                observed = rows(patched, f"{name}_limit{old}-{new}")[:9]
+                check(observed == expected_rows, name + ": old work size/PTS/format changed")
+    for name in ["pce4_empty_eos", "pce4_drain"]:
+        check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")
+    check(read_pcm(patched, "ps_flush") == read_pcm(baseline, "ps_flush"), "flush continuation regressed")
+    check(all(tuple(row[3:7]) == formats["ps"] for row in rows(patched, "ps_flush")),
+          "flush lost the last delivered output format")
+    for path in patched.glob("*.csv"):
+        for row in rows(patched, path.stem):
+            check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
+    print(f"AAC host checks: {len(list(patched.glob('*.csv')))} scenarios per source revision passed; "
+          "real 2/1 and 2/2 PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
+          "channel limits, EOS/drain/flush")
+
+
+def main():
+    platform, fdk, build = map(Path, sys.argv[1:])
+    adapter = Path(__file__).resolve().parent
+    compiler = os.environ.get("CXX", "c++")
+    includes = [arg for path in sorted(fdk.glob("lib*/include")) for arg in ["-I", str(path)]]
+    objects = build / "fdk-objects"
+    objects.mkdir(parents=True, exist_ok=True)
+
+    def compile_fdk(source):
+        target = objects / (source.parent.parent.name + "_" + source.stem + ".o")
+        run([compiler, "-std=c++17", "-O2", "-DSUPPRESS_BUILD_DATE_INFO", *includes, "-c", str(source), "-o", str(target)])
+        return str(target)
+
+    # 固定版Android.bpのlibFraunhoferAACと同じモジュールの翻訳単位を使う。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as workers:
+        compiled = list(workers.map(compile_fdk, sorted(fdk.glob("lib*/src/*.cpp"))))
+    library = objects / "libfdk.a"
+    run(["ar", "rcs", str(library), *compiled])
+    source = platform / "media/codec2/components/aac"
+    original = build / "original-aac"
+    original.mkdir(exist_ok=True)
+    for name in ["C2SoftAacDec.cpp", "C2SoftAacDec.h", "DrcPresModeWrap.cpp", "DrcPresModeWrap.h"]:
+        (original / name).write_bytes(subprocess.check_output(
+            ["git", "show", "HEAD:media/codec2/components/aac/" + name], cwd=platform
+        ))
+    results = []
+    for name, path in [("baseline", original), ("patched", source)]:
+        destination = build / name
+        prepare(path, destination)
+        log = destination / "utils/Log.h"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("#pragma once\n#define ALOGV(...) ((void)0)\n")
+        executable = destination / "test"
+        run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
+             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"), str(library), "-o", str(executable)])
+        result = destination / "results"
+        run([str(executable), str(result)])
+        results.append(result)
+    validate(*results)
+
+
+if __name__ == "__main__":
+    main()
