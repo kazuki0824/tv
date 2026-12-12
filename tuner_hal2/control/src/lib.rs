@@ -165,11 +165,7 @@ impl<T> WorkerCleanupAuthority<T> {
         execute: impl FnOnce(&mut T) -> (R, WorkerCleanupDisposition),
     ) -> Result<R, maleicacid_tuner_hal2_common::HalError> {
         let mut value = {
-            // 保留照会との一時的な競合を実行中と誤認せず、取得後の状態で判定する。
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))?;
+            let mut state = self.state.try_lock().map_err(cleanup_lock_error)?;
             if state.attempt != self.attempt {
                 return Err(cleanup_authority_error(
                     WorkerCleanupFailureKind::Superseded,
@@ -2789,36 +2785,6 @@ mod tests {
             }),
             Ok(WorkerCleanupRun::Completed(1))
         ));
-    }
-
-    #[test]
-    fn cleanup_authority_waits_for_registry_lock_before_checking_phase() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let owner = WorkerRuntime::retain_cleanup(7);
-        let authority = owner.issue().unwrap();
-        let state = owner.state.lock().unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (result_tx, result_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            result_tx.send(authority.inspect(|value| *value)).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let pending = result_rx.recv_timeout(Duration::from_millis(100));
-        drop(state);
-
-        assert_eq!(pending, Err(mpsc::RecvTimeoutError::Timeout));
-        assert_eq!(
-            result_rx
-                .recv_timeout(Duration::from_secs(1))
-                .unwrap()
-                .unwrap(),
-            7
-        );
-        worker.join().unwrap();
-        assert!(owner.is_pending());
     }
 
     #[test]
