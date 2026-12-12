@@ -392,7 +392,7 @@ class PlaybackStartGateTest {
         state: PlaybackStartState,
         request: PlaybackStartRequest,
     ): Boolean =
-        PlaybackStartTransitions.shouldAttempt(
+        shouldAttemptPlaybackStart(
             state,
             request.selection,
             request.requiresCas,
@@ -413,4 +413,15 @@ class PlaybackStartGateTest {
             requiresCas = false,
             casLinkageReady = false,
         )
+}
+
+internal fun shouldAttemptPlaybackStart(
+    state: PlaybackStartState,
+    selection: TunerController.AvStreamSelection,
+    requiresCas: Boolean,
+    casLinkageReady: Boolean,
+): Boolean {
+    val previous =
+        PlaybackStartTransitions.previousSelectionForSamePlayback(state, selection, requiresCas, casLinkageReady)
+    return previous == null || !CodecFormatPolicy.sameAudioConfiguration(previous, selection)
 }

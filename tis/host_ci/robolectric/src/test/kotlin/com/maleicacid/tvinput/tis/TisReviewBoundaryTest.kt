@@ -10,7 +10,6 @@ import android.content.ContextWrapper
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import android.media.tv.TvTrackInfo
-import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -369,27 +368,10 @@ class TisReviewBoundaryTest {
                 componentType = null,
                 language = "jpn",
             )
-        val unchanged =
-            TunerSelectionPolicy.withDualMonoPresentations(listOf(base), { false }) {
-                error("出力未確定の音声ESでEITを再検索しました")
-            }
+        val unchanged = TunerSelectionPolicy.withDualMonoPresentations(listOf(base)) { false }
         check(unchanged == listOf(base))
-        val descriptor =
-            AribComponentEntry(
-                esPid = base.pid,
-                componentTag = base.componentTag,
-                language = "jpn",
-                secondLanguage = "eng",
-                dualMono = true,
-            )
         val alternate = base.copy(id = "audio:275:17", pid = TsPid(275), componentTag = 0x11)
-        val lookedUpTags = mutableListOf<Int?>()
-        val displayed =
-            TunerSelectionPolicy.withDualMonoPresentations(listOf(base, alternate), { it.pid == base.pid }) { tag ->
-                lookedUpTags += tag
-                descriptor
-            }
-        check(lookedUpTags == listOf(base.componentTag))
+        val displayed = TunerSelectionPolicy.withDualMonoPresentations(listOf(base, alternate)) { it.pid == base.pid }
         check(displayed.last() == alternate)
         val advertised = displayed.dropLast(1)
         check(advertised.map { it.id } == listOf("audio:274:16:main", "audio:274:16:sub", "audio:274:16:main_sub"))
@@ -402,7 +384,6 @@ class TisReviewBoundaryTest {
         check(advertised.map { it.audioPresentation } == expectedPresentations)
         check(advertised.map { it.pid }.distinct() == listOf(base.pid))
         check(advertised.all { TunerSelectionPolicy.physicalAudioTrackId(it) == base.id })
-        check(advertised[1].language == "eng")
     }
 
     @Test fun videoTrackGeometryRequiresExactPositiveDimensions() {
@@ -529,7 +510,7 @@ class TisReviewBoundaryTest {
         method.invoke(session, unavailable)
         val stopped = field.get(session) as PlaybackStartState
         check(stopped == PlaybackStartState.Stopped)
-        check(PlaybackStartTransitions.shouldAttempt(stopped, selection, requiresCas = true, casLinkageReady = true))
+        check(shouldAttemptPlaybackStart(stopped, selection, requiresCas = true, casLinkageReady = true))
     }
 
     @Test fun setupRejectsAmbiguousFrameworkInputRegistration() {

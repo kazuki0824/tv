@@ -1015,12 +1015,22 @@ fn compare_aac_decoder_configuration(first: &[u8], second: &[u8], in_band_pce: b
     if first == second {
         return true;
     }
-    let Some((left, a_settings, a, a_tail)) = comparison_asc(first) else {
+    let Some(left) = comparison_asc(first) else {
         return false;
     };
-    let Some((right, b_settings, b, b_tail)) = comparison_asc(second) else {
+    let Some(right) = comparison_asc(second) else {
         return false;
     };
+    compare_parsed_aac_configuration(first, left, second, right, in_band_pce)
+}
+
+fn compare_parsed_aac_configuration(
+    first: &[u8],
+    (left, a_settings, a, a_tail): AacComparison<'_>,
+    second: &[u8],
+    (right, b_settings, b, b_tail): AacComparison<'_>,
+    in_band_pce: bool,
+) -> bool {
     left == right
         && a_settings == b_settings
         && same_asc_tail(first, a_tail, second, b_tail)
@@ -1043,14 +1053,14 @@ fn same_mixdown(first: &[u8], a: &ProgramConfig<'_>, second: &[u8], b: &ProgramC
     )
 }
 
-fn comparison_asc(
-    bytes: &[u8],
-) -> Option<(
+type AacComparison<'a> = (
     AudioSpecificConfigHeader,
     AacGaSettings,
-    Option<ProgramConfig<'_>>,
+    Option<ProgramConfig<'a>>,
     usize,
-)> {
+);
+
+fn comparison_asc(bytes: &[u8]) -> Option<AacComparison<'_>> {
     let mut bits = AudioConfigBits { bytes, offset: 0 };
     let header = read_asc_header(&mut bits)?;
     if !matches!(header.audio_object_type, 2 | 5) {
@@ -1126,11 +1136,25 @@ pub fn same_effective_aac_decoder_configuration(
     let Some(input) = comparison_program_config(submitted) else {
         return same_aac_decoder_configuration(configured, requested);
     };
-    let Some(output) = comparison_program_config(requested) else {
+    let Some(requested_config) = comparison_asc(requested) else {
         return false;
     };
-    same_in_band_aac_decoder_configuration(configured, requested)
-        && same_mixdown(submitted, &input, requested, &output)
+    let Some(output) = requested_config.2.as_ref() else {
+        return false;
+    };
+    if !same_mixdown(submitted, &input, requested, output) {
+        return false;
+    }
+    configured == requested
+        || comparison_asc(configured).is_some_and(|configured_config| {
+            compare_parsed_aac_configuration(
+                configured,
+                configured_config,
+                requested,
+                requested_config,
+                true,
+            )
+        })
 }
 
 /// Codec再生成用ASCは外部の設定を保ち、投入済みPCEの係数だけを差し替える。
