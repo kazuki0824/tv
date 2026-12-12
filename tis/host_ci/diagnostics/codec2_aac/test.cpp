@@ -339,11 +339,12 @@ int main(int argc, char** argv) {
             }
         }
         auto saveCsdChange = [&](const std::string& name, const Encoded& first, const Encoded& second,
-                                 int limit = 8, bool keepsGeometry = false) {
+                                 int limit = 8, bool keepsGeometry = false, int nextLimit = 0) {
             Session switched(limit);
             switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; i++) switched.frame(first, i);
             const auto beforeSwitch = flushDecodeCalls;
+            if (nextLimit > 0) switched.intf->maxChannels = nextLimit;
             switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
             if (keepsGeometry) need(flushDecodeCalls == beforeSwitch, "unchanged PCM geometry drained on CSD");
             for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
@@ -398,6 +399,22 @@ int main(int argc, char** argv) {
                 savePrefix(name, *encoded, 1);
                 savePrefix(name, *encoded, 2);
                 saveFixedLimit(name + "_mono", *encoded, 1, 0, 22);
+            }
+        }
+        saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, false, 2);
+        const auto lcMono = encode(2, 1, 48000);
+        saveCsdChange("lc1_to_lc2", lcMono, front, 1, false, 2);
+        for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"eld_v2", &eldV2}, {"eld_v2_sbr", &eldV2Sbr}}) {
+            for (bool alternate : {false, true}) {
+                Session switched(2);
+                switched.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 22; i++) {
+                    switched.intf->maxChannels = alternate ? (i % 2 == 0 ? 2 : 1) :
+                            (i >= 9 && i < 14 ? 1 : 2);
+                    switched.frame(*encoded, i, i == 21);
+                }
+                switched.save(dir, name + (alternate ? "_alternate_limits" : "_return_limit"));
             }
         }
         const auto fixed6 = encode(2, 6, 48000);

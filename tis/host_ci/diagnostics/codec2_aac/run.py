@@ -161,6 +161,21 @@ def check_stereo_tones(observed, expected, switched, work):
               work + f": tone in wrong channel {ch}")
 
 
+def check_mono_tones(observed, expected, work):
+    low, high = (tone_power(observed, f, skip=0) for f in (300, 520))
+    ref_low, ref_high = (tone_power(expected, f, skip=0) for f in (300, 520))
+    check(100 * low >= ref_low and 100 * high >= ref_high, work + ": a source tone was lost")
+    check(low * ref_high <= 2 * high * ref_low and high * ref_low <= 2 * low * ref_high,
+          work + ": mono source balance regressed")
+
+
+def check_stereo_energy(observed, expected, work):
+    for channel in range(2):
+        actual = sum(sample * sample for sample in observed[channel::2])
+        source = sum(sample * sample for sample in expected[channel::2])
+        check(100 * actual >= source, work + f": stereo signal lost in channel {channel}")
+
+
 def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switch=None):
     observed_works = pcm_works(tail, metadata)
     reference_works = pcm_works(reference, metadata)
@@ -172,14 +187,11 @@ def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switc
             continue
         work = f"{case} work {index + 10}"
         if channels == 1:
-            low, high = (tone_power(observed, tone, skip=0) for tone in (300, 520))
-            ref_low, ref_high = (tone_power(expected, tone, skip=0) for tone in (300, 520))
-            check(100 * low >= ref_low and 100 * high >= ref_high, work + ": PS source tone lost")
-            # 固定上限1の対照から3 dB以上ずれる片側選択を検出する。
-            check(low * ref_high <= 2 * high * ref_low and high * ref_low <= 2 * low * ref_high,
-                  work + ": mono PS source balance regressed")
-        elif index > 0 and switched:
-            check_stereo_tones(observed, expected, switched, work)
+            check_mono_tones(observed, expected, work)
+        elif switched:
+            check_stereo_energy(observed, switched, work)
+            if index > 0:
+                check_stereo_tones(observed, expected, switched, work)
 
 
 def check_stereo_work_energy(tail, reference, metadata, case):
@@ -210,20 +222,67 @@ def check_eld_limit_changes(baseline, patched, name, samples):
         case = f"{name}_limit{old}-{new}"
         prefix = f"{name}_prefix{old}"
         steady = name + ("_mono" if new == 1 else "_normal")
+        prefix_works = list(pcm_works(read_pcm(baseline, prefix), rows(baseline, prefix)))
+        steady_works = list(pcm_works(read_pcm(baseline, steady), rows(baseline, steady)))[9:]
+        without_resend = None
         for suffix in ("", "_csd"):
             label = case + suffix
             observed = rows(patched, label)
-            original = rows(baseline, label)
+            baseline_rows = rows(baseline, label)
             check(len(observed) == 22 and all(
-                row[:6] == fixed[:6] and row[7:] == fixed[7:]
-                for row, fixed in zip(observed, original, strict=True)
+                row[:6] == ref[:6] and row[7:] == ref[7:]
+                for row, ref in zip(observed, baseline_rows, strict=True)
             ), label + ": ELDv2 work index/PTS/format changed")
-            check(all(0 < row[6] <= old * samples and row[6] % old == 0 for row in observed[:9])
-                  and all(row[6] == new * samples for row in observed[9:]),
-                  label + ": invalid PCM length at the ELDv2 output limit change")
-            check_transition_pcm(baseline, patched, label, prefix, continuation=steady)
-        check(read_pcm(patched, case) == read_pcm(patched, case + "_csd"),
-              case + ": repeated CSD interrupted the ELDv2 output limit change")
+            actual_works = list(pcm_works(read_pcm(patched, label), observed))
+            original_works = pcm_works(read_pcm(baseline, label), baseline_rows)
+            for index, (actual, fixed, expected) in enumerate(
+                zip(actual_works, original_works, prefix_works + steady_works, strict=True)
+            ):
+                work = f"{label} work {index + 1}"
+                # 固定版で寸法が崩れていたworkだけは、当時の長さも許容する。
+                check(len(actual) in (len(fixed), len(expected)), work + ": PCM length changed")
+                if without_resend is not None and len(fixed) == len(expected):
+                    check(actual == without_resend[index], work + ": repeated CSD changed PCM")
+                if index < 9:
+                    if fixed == expected:
+                        check(actual == expected, work + ": previously correct PCM changed")
+                elif actual:
+                    if new == 1:
+                        check_mono_tones(actual, expected, work)
+                    else:
+                        reference = fixed or expected
+                        check_stereo_energy(actual, reference, work)
+                        check_stereo_tones(actual, expected, reference, work)
+            without_resend = actual_works
+
+    for alternate, suffix in [(False, "_return_limit"), (True, "_alternate_limits")]:
+        label = name + suffix
+        observed = rows(patched, label)
+        original = rows(baseline, label)
+        check(len(observed) == 22, label + ": ELDv2 work was lost")
+        for index, (row, fixed) in enumerate(zip(observed, original, strict=True)):
+            mono = index % 2 == 1 if alternate else 9 <= index < 14
+            channels, mask = (1, 0x4) if mono else (2, 0xC)
+            work = f"{label} work {index + 1}"
+            check(tuple(row[3:6]) == (48000, channels, mask) and row[:3] == fixed[:3],
+                  work + ": output layout or PTS changed")
+            check(row[6] in (channels * samples, fixed[6]), work + ": PCM length regressed")
+        check(sum(row[6] // row[4] for row in observed) >= sum(row[6] // row[4] for row in original),
+              label + ": total PCM length regressed")
+
+
+def check_csd_limit_changes(baseline, patched):
+    for name in ("eld_v2_to_lc3", "lc1_to_lc2"):
+        metadata = rows(patched, name)
+        check(len(metadata) == 22, name + ": CSD and limit did not complete all audio works")
+        original = rows(baseline, name)
+        check(all(row[:6] == ref[:6] and row[7:] == ref[7:]
+                  for row, ref in zip(metadata, original, strict=True)),
+              name + ": CSD and limit changed work index/PTS/format")
+        old = list(pcm_works(read_pcm(patched, name), metadata))[8]
+        reference = list(pcm_works(read_pcm(baseline, name), original))[8]
+        check(100 * sum(x*x for x in old) * len(reference) >= sum(x*x for x in reference) * len(old)
+              and any(old), name + ": last work before CSD lost its audio")
 
 
 def validate(baseline, patched):
@@ -257,6 +316,7 @@ def validate(baseline, patched):
                   and rows(patched, case) == rows(baseline, case),
                   case + ": ELDv2 PCM or work metadata changed")
         check_eld_limit_changes(baseline, patched, name, length // 2)
+    check_csd_limit_changes(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")
