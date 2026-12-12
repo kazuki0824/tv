@@ -52,7 +52,7 @@ def check(condition, message):
 
 
 def tone_power(channel, frequency, rate=48000):
-    # 既存fixtureの音源周波数を直接照合する。先頭4 AUを除き、各AUにHann窓を掛ける。
+    # 先頭4区間を除き、1024サンプルごとにHann窓を掛けて音源周波数を照合する。
     size = 1024
     weights = []
     for index in range(size):
@@ -66,30 +66,48 @@ def tone_power(channel, frequency, rate=48000):
     return power
 
 
-def check_transition_pcm(baseline, patched, case, prefix, tones, rate=48000):
+def check_pcm_work_energy(pcm, reference, metadata, case):
+    check(len(pcm) == len(reference), case + ": PCM length differs from reference")
+    start = 0
+    for index, row in enumerate(metadata):
+        stop = start + row[6]
+        expected = sum(sample * sample for sample in reference[start:stop])
+        observed = sum(sample * sample for sample in pcm[start:stop])
+        # 境界波形に依存せず、固定試験音より20 dB以上小さいworkを検出する。
+        check(100 * observed >= expected, f"{case}: work {index} lost its audio")
+        start = stop
+    check(start == len(pcm), case + ": PCM length disagrees with completed works")
+
+
+def check_transition_pcm(baseline, patched, case, prefix, tones, rate=48000, *,
+                         independent_tones=False, continuation=None):
     reference = read_pcm(baseline, case)
-    stable = read_pcm(patched, prefix)
+    stable = read_pcm(baseline, prefix)
     pcm = read_pcm(patched, case)
     # 単独でEOSまで処理した旧設定のPCMと一致する範囲を保護する。
     # 無修正版の切替境界にある波形差まで必須にしない。
-    end = next((i for i, (old, expected) in enumerate(zip(reference, stable)) if old != expected), len(stable))
-    check(end >= rows(patched, prefix)[0][6] and pcm[:end] == stable[:end],
+    end = next((i for i, (old, expected) in enumerate(zip(reference, stable)) if old != expected),
+               min(len(reference), len(stable)))
+    check(end >= rows(baseline, prefix)[0][6] and pcm[:end] == stable[:end],
           case + ": PCM regressed in the previously correct prefix")
-    stride = len(tones)
-    tail = pcm[len(stable):]
-    following = rows(patched, case)[9:]
-    start = 0
-    for row in following:
-        stop = start + row[6]
-        check(any(tail[start:stop]), case + ": silent PCM after the transition")
-        start = stop
-    check(start == len(tail), case + ": PCM length disagrees with completed works")
+    metadata = rows(patched, case)
+    tail = pcm[sum(row[6] for row in metadata[:9]):]
+    following = metadata[9:]
+    continuation = continuation or case
+    reference_prefix_samples = sum(row[6] for row in rows(baseline, continuation)[:9])
+    reference_end = reference_prefix_samples + sum(row[6] for row in following)
+    reference_tail = read_pcm(baseline, continuation)[reference_prefix_samples:reference_end]
+    check_pcm_work_energy(tail, reference_tail, following, case)
     for index, frequency in enumerate(tones):
-        channel = tail[index::stride]
+        channel = tail[index::len(tones)]
         wanted = tone_power(channel, frequency, rate)
-        adjacent = tone_power(channel, frequency + 110, rate)
-        check(wanted > 10 * adjacent,
-              f"{case}: source tone missing from channel {index} after the transition")
+        if independent_tones:
+            other = max(tone_power(channel, tone, rate) for tone in tones if tone != frequency)
+            check(wanted > 100 * other, f"{case}: tone in wrong channel {index} after the transition")
+        else:
+            adjacent = tone_power(channel, frequency + 110, rate)
+            check(wanted > 10 * adjacent,
+                  f"{case}: source tone missing from channel {index} after the transition")
 
 
 def validate(baseline, patched):
@@ -184,7 +202,12 @@ def validate(baseline, patched):
             tuple(row[3:7]) == (rates[i >= 9], 4, 0x41C, 4096) for i, row in enumerate(observed)
         ), case + ": output rate/mask/PCM length")
         source = "fixed4_44100" if direction == "up" else "fixed4"
-        check_transition_pcm(baseline, patched, case, source + "_prefix8", (300, 520, 740, 960), rates[1])
+        check_transition_pcm(baseline, patched, case, source + "_prefix8", (300, 520, 740, 960), rates[1],
+                             independent_tones=True)
+    for case, channels, mask in [("fixed3_to_fixed4_limit2", 2, 0xC), ("fixed6_to_fixed3_limit1", 1, 0x4)]:
+        metadata = rows(patched, case)
+        check(len(metadata) == 22 and all(tuple(row[3:7]) == (48000, channels, mask, 1024 * channels)
+                                         for row in metadata), case + ": limited output format changed")
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
             case = f"{name}_limit{old}-{new}"
@@ -193,33 +216,48 @@ def validate(baseline, patched):
             channels = min(native_channels, new)
             mask = {1: 0x4, 2: 0xC, 3: 0x40C, 4: 0xCC}[channels]
             samples = (2048 if name == "ps" else 1024) * channels
-            following = rows(patched, case)[9:]
+            metadata = rows(patched, case)
+            following = metadata[9:]
+            # PSの既存不具合は、固定版で実際に長さが異なるworkだけ許容する。
+            legacy = rows(baseline, case) if name == "ps" and 1 in (old, new) else None
             check(len(following) == 13 and all(
-                row[3] == 48000 and row[4] == channels and row[5] == mask and row[6] == samples
-                for row in following
+                tuple(row[3:6]) == (48000, channels, mask)
+                and (row[6] == samples or (legacy is not None and row[6] == legacy[i][6]))
+                for i, row in enumerate(following, start=9)
             ), name + ": new output width/mask/PCM length differs from limit")
             if name == "ps" and old != 1 and new != 1:
                 check(result == read_pcm(patched, "ps_normal"), "unchanged PS output width interrupted PCM")
             else:
-                if name == "ps" and old == 1:
-                    check_transition_pcm(baseline, patched, case, "ps_prefix1", (300, 520))
-                elif name != "ps":
+                if name == "ps":
+                    tones = (300,) if new == 1 else (300, 520)
+                    continuation = "ps_mono" if new == 1 else "ps_normal"
+                    check_transition_pcm(baseline, patched, case, f"ps_prefix{old}", tones,
+                                         continuation=continuation)
+                    expected_rows = rows(baseline, f"{name}_prefix{old}")
+                    check(all(
+                        row[:6] == expected[:6] and row[6] in (expected[6], reference[6])
+                        for row, expected, reference in zip(metadata[:9], expected_rows, legacy[:9])
+                    ), name + ": old work size/PTS/format regressed")
+                else:
                     prefix = read_pcm(patched, f"{name}_prefix{old}")
                     check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
-                expected_rows = rows(patched, f"{name}_prefix{old}")
-                observed = rows(patched, case)[:9]
-                check(observed == expected_rows, name + ": old work size/PTS/format changed")
+                    expected_rows = rows(patched, f"{name}_prefix{old}")
+                    check(metadata[:9] == expected_rows, name + ": old work size/PTS/format changed")
     for name in ["pce4_empty_eos", "pce4_drain"]:
         check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")
     check(read_pcm(patched, "ps_flush") == read_pcm(baseline, "ps_flush"), "flush continuation regressed")
     check(all(tuple(row[3:7]) == formats["ps"] for row in rows(patched, "ps_flush")),
           "resume lost the queried PS output format")
-    fault = read_pcm(patched, "ps_flush_fault")
-    check(any(fault) and fault in (read_pcm(baseline, "ps_flush_fault"), read_pcm(patched, "ps_flush")),
-          "a single flush decode error stopped or changed resumed PCM")
     recovery = rows(patched, "ps_flush_fault")
     check(len(recovery) == 13 and recovery == rows(baseline, "ps_flush_fault"),
           "recovered PS work size/PTS/format differs from LineageOS")
+    fault = read_pcm(patched, "ps_flush_fault")
+    reference_fault = read_pcm(baseline, "ps_flush_fault")
+    reference_clean = read_pcm(baseline, "ps_flush")
+    check(len(fault) == len(reference_fault) == len(reference_clean) and all(
+        observed == old or old != clean for observed, old, clean in zip(fault, reference_fault, reference_clean)
+    ), "a single flush decode error changed PCM shared by both reference runs")
+    check_pcm_work_energy(fault, reference_fault, recovery, "ps_flush_fault")
     for codec in ("lc", "ps"):
         reference = f"{codec}_pool_0"
         expected = read_pcm(baseline, reference)
