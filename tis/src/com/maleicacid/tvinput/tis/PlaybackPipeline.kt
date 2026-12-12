@@ -30,6 +30,7 @@ import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AacConfigurationProbeException
 import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.NativeAribSiParser
@@ -545,15 +546,16 @@ class PlaybackPipeline(
     fun updateAudioPresentation(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
-        dualMonoFor: (Int?) -> Boolean?,
+        componentFor: (Int?) -> AribComponentEntry?,
     ) {
         runOnPlaybackExecutorBlocking {
             val selection = activeSelection?.takeIf { it.serviceKey == service }
             val audio = selection?.audio
             if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
-            val stream = matchingAudioStream(audio, streams) ?: return@runOnPlaybackExecutorBlocking
+            val stream =
+                matchingAudioStream(selection, audio, streams, componentFor) ?: return@runOnPlaybackExecutorBlocking
             val tag = stream.componentTag
-            val eit = dualMonoFor(tag)
+            val eit = componentFor(tag)?.dualMono
             if (audio.componentTag != tag || selection.audioDualMono != eit) {
                 activeSelection = selection.copy(audio = audio.copy(componentTag = tag), audioDualMono = eit)
             }
@@ -564,23 +566,35 @@ class PlaybackPipeline(
     fun audioPresentationOutput(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
+        componentFor: (Int?) -> AribComponentEntry? = { null },
     ): AudioPresentationOutput? =
         runOnPlaybackExecutorBlocking {
-            val audio = activeSelection?.takeIf { it.serviceKey == service }?.audio
-            if (audio == null || audioFilter == null || matchingAudioStream(audio, streams) == null) {
-                return@runOnPlaybackExecutorBlocking null
-            }
+            val selection = activeSelection?.takeIf { it.serviceKey == service }
+            val audio = selection?.audio
+            if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
+            matchingAudioStream(selection, audio, streams, componentFor) ?: return@runOnPlaybackExecutorBlocking null
             audioDecoder?.presentationOutput(audio.elementaryPid)
         }
 
     private fun matchingAudioStream(
+        selection: TunerController.AvStreamSelection,
         audio: AribElementaryStream,
         streams: List<AribElementaryStream>,
-    ): AribElementaryStream? =
-        streams.firstOrNull {
-            it.elementaryPid == audio.elementaryPid && it.streamType == audio.streamType &&
-                TunerSelectionPolicy.isSupportedAudioStream(it)
-        }
+        componentFor: (Int?) -> AribComponentEntry?,
+    ): AribElementaryStream? {
+        val stream =
+            streams.firstOrNull {
+                it.elementaryPid == audio.elementaryPid && it.streamType == audio.streamType &&
+                    TunerSelectionPolicy.isSupportedAudioStream(it)
+            } ?: return null
+        val decoder = audioDecoder
+        val sameConfiguration =
+            CodecFormatPolicy.sameAudioConfiguration(selection, selection.copy(audio = stream)) { asc ->
+                decoder?.matchesConfiguredAac(asc) == true
+            }
+        val configuration = componentFor(stream.componentTag)?.channelConfiguration
+        return stream.takeIf { sameConfiguration && decoder?.canKeepChannelConfiguration(configuration) != false }
+    }
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, VideoFormatInfo) -> Unit) {
         runOnPlaybackExecutorBlocking { onVideoFormatDiscovered = callback }

@@ -899,7 +899,7 @@ class MaleicacidLiveSession(
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service)
+        val output = currentAudioOutput(service, audioComponents)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
@@ -1105,13 +1105,18 @@ class MaleicacidLiveSession(
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         tunerController.updateAudioPresentation(service.serviceKey, service.streams) { componentTag ->
-            componentTag?.let(audioComponents::get)?.dualMono
+            componentTag?.let(audioComponents::get)
         }
         updateTracks(service, currentEvent, audioComponents)
     }
 
-    private fun currentAudioOutput(service: AribService): PlaybackPipeline.AudioPresentationOutput? =
-        tunerController.audioPresentationOutput(service.serviceKey, service.streams)
+    private fun currentAudioOutput(
+        service: AribService,
+        audioComponents: Map<Int, AribComponentEntry>,
+    ): PlaybackPipeline.AudioPresentationOutput? =
+        tunerController.audioPresentationOutput(service.serviceKey, service.streams) { componentTag ->
+            componentTag?.let(audioComponents::get)
+        }
 
     private fun displayTracksFor(
         service: AribService,
@@ -1136,7 +1141,7 @@ class MaleicacidLiveSession(
         audioComponents: Map<Int, AribComponentEntry>,
     ) {
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service)
+        val output = currentAudioOutput(service, audioComponents)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
         val audioMetadataByTrackId =
             tracks

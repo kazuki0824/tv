@@ -22,6 +22,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
@@ -476,13 +477,14 @@ class TunerController(
     fun updateAudioPresentation(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
-        dualMonoFor: (Int?) -> Boolean?,
-    ) = playbackPipeline.updateAudioPresentation(service, streams, dualMonoFor)
+        componentFor: (Int?) -> AribComponentEntry?,
+    ) = playbackPipeline.updateAudioPresentation(service, streams, componentFor)
 
     fun audioPresentationOutput(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
-    ) = playbackPipeline.audioPresentationOutput(service, streams)
+        componentFor: (Int?) -> AribComponentEntry?,
+    ) = playbackPipeline.audioPresentationOutput(service, streams, componentFor)
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, PlaybackPipeline.VideoFormatInfo) -> Unit) {
         playbackPipeline.setOnVideoFormatDiscoveredCallback(callback)
