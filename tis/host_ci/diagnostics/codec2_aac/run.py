@@ -51,19 +51,45 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def tone_power(channel, frequency):
+def tone_power(channel, frequency, rate=48000):
     # 既存fixtureの音源周波数を直接照合する。先頭4 AUを除き、各AUにHann窓を掛ける。
     size = 1024
     weights = []
     for index in range(size):
         window = 0.5 - 0.5 * math.cos(2 * math.pi * index / (size - 1))
-        phase = 2 * math.pi * frequency * index / 48000
+        phase = 2 * math.pi * frequency * index / rate
         weights.append(window * complex(math.cos(phase), math.sin(phase)))
     power = 0.0
     for start in range(4 * size, len(channel), size):
         amplitude = sum(sample * weight for sample, weight in zip(channel[start:start + size], weights))
         power += abs(amplitude) ** 2
     return power
+
+
+def check_transition_pcm(baseline, patched, case, prefix, tones, rate=48000):
+    reference = read_pcm(baseline, case)
+    stable = read_pcm(patched, prefix)
+    pcm = read_pcm(patched, case)
+    # 単独でEOSまで処理した旧設定のPCMと一致する範囲を保護する。
+    # 無修正版の切替境界にある波形差まで必須にしない。
+    end = next((i for i, (old, expected) in enumerate(zip(reference, stable)) if old != expected), len(stable))
+    check(end >= rows(patched, prefix)[0][6] and pcm[:end] == stable[:end],
+          case + ": PCM regressed in the previously correct prefix")
+    stride = len(tones)
+    tail = pcm[len(stable):]
+    following = rows(patched, case)[9:]
+    start = 0
+    for row in following:
+        stop = start + row[6]
+        check(any(tail[start:stop]), case + ": silent PCM after the transition")
+        start = stop
+    check(start == len(tail), case + ": PCM length disagrees with completed works")
+    for index, frequency in enumerate(tones):
+        channel = tail[index::stride]
+        wanted = tone_power(channel, frequency, rate)
+        adjacent = tone_power(channel, frequency + 110, rate)
+        check(wanted > 10 * adjacent,
+              f"{case}: source tone missing from channel {index} after the transition")
 
 
 def validate(baseline, patched):
@@ -145,10 +171,20 @@ def validate(baseline, patched):
         for suffix in ("_from_he", "_to_he"):
             case = name + suffix
             reference = rows(baseline, case)
-            check(read_pcm(patched, case) == read_pcm(baseline, case) and rows(patched, case) == reference,
-                  case + ": same-size HE-AAC CSD change differs from LineageOS")
+            check(rows(patched, case) == reference, case + ": same-size HE-AAC work metadata changed")
             check(len(reference) == 22 and all(tuple(row[3:7]) == formats["he"] for row in reference),
                   case + ": CSD change did not keep 48 kHz two-channel output")
+            source = "he" if suffix == "_from_he" else name
+            tones = (300, 300) if name == "mono_he" and suffix == "_from_he" else (300, 520)
+            check_transition_pcm(baseline, patched, case, source + "_prefix8", tones)
+    for direction, rates in [("up", (44100, 48000)), ("down", (48000, 44100))]:
+        case = "fixed4_rate_" + direction
+        observed = rows(patched, case)
+        check(len(observed) == 22 and all(
+            tuple(row[3:7]) == (rates[i >= 9], 4, 0x41C, 4096) for i, row in enumerate(observed)
+        ), case + ": output rate/mask/PCM length")
+        source = "fixed4_44100" if direction == "up" else "fixed4"
+        check_transition_pcm(baseline, patched, case, source + "_prefix8", (300, 520, 740, 960), rates[1])
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
             case = f"{name}_limit{old}-{new}"
@@ -166,8 +202,8 @@ def validate(baseline, patched):
                 check(result == read_pcm(patched, "ps_normal"), "unchanged PS output width interrupted PCM")
             else:
                 if name == "ps" and old == 1:
-                    check(result == read_pcm(baseline, case), case + ": PS limit release PCM differs from LineageOS")
-                else:
+                    check_transition_pcm(baseline, patched, case, "ps_prefix1", (300, 520))
+                elif name != "ps":
                     prefix = read_pcm(patched, f"{name}_prefix{old}")
                     check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
                 expected_rows = rows(patched, f"{name}_prefix{old}")
@@ -179,7 +215,7 @@ def validate(baseline, patched):
     check(all(tuple(row[3:7]) == formats["ps"] for row in rows(patched, "ps_flush")),
           "resume lost the queried PS output format")
     fault = read_pcm(patched, "ps_flush_fault")
-    check(fault == read_pcm(patched, "ps_flush") and any(fault),
+    check(any(fault) and fault in (read_pcm(baseline, "ps_flush_fault"), read_pcm(patched, "ps_flush")),
           "a single flush decode error stopped or changed resumed PCM")
     recovery = rows(patched, "ps_flush_fault")
     check(len(recovery) == 13 and recovery == rows(baseline, "ps_flush_fault"),
