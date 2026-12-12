@@ -3815,10 +3815,9 @@ class PlaybackPipeline(
                     observed.copy(elementOrder = order, dualMono = fact, frontPair = pair)
                 }
             val presentationChanged = !samePresentation || recoveredFrontPair
-            val previouslySelectable = selectable
-            if (presentationChanged || !previouslySelectable) {
+            if (presentationChanged || !selectable) {
                 reconcilePresentation()
-                if (presentationChanged || selectable != previouslySelectable) {
+                if (presentationChanged || selectable) {
                     onAudioPresentationChanged(generation)
                 }
             }
