@@ -79,6 +79,14 @@ def check_pcm_work_energy(pcm, reference, metadata, case):
     check(start == len(pcm), case + ": PCM length disagrees with completed works")
 
 
+def check_transition_prefix_metadata(observed, standalone, baseline, case):
+    check(all(
+        row[:6] == expected[:6] and row[7:] == expected[7:]
+        and row[6] in (expected[6], legacy[6])
+        for row, expected, legacy in zip(observed[:9], standalone, baseline[:9], strict=True)
+    ), case + ": old work size/PTS/format regressed")
+
+
 def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None):
     reference = read_pcm(baseline, case)
     stable = read_pcm(baseline, prefix)
@@ -129,6 +137,49 @@ def check_work_channel_order(tail, reference, metadata, tones, case, rate=48000)
         start = stop
 
 
+def check_ps_work_balance(tail, reference, metadata, case, channels):
+    start = 0
+    for index, row in enumerate(metadata):
+        stop = start + row[6]
+        if stop == start:
+            continue
+        work = f"{case} work {index + 10}"
+        observed = tail[start:stop]
+        expected = reference[start:stop]
+        start = stop
+        if channels == 1:
+            low, high = (tone_power(observed, tone, skip=0) for tone in (300, 520))
+            ref_low, ref_high = (tone_power(expected, tone, skip=0) for tone in (300, 520))
+            # 固定上限1の対照から3 dB以上ずれる片側選択を検出する。
+            check(low > 0 and high > 0 and low * ref_high <= 2 * high * ref_low
+                  and high * ref_low <= 2 * low * ref_high, work + ": mono PS source balance regressed")
+        elif index > 0:
+            # 切替直後と、対照で位置を識別できないworkには分離を要求しない。
+            for channel, (wanted, other) in enumerate(((300, 520), (520, 300))):
+                source = expected[channel::2]
+                if tone_power(source, wanted, skip=0) > 2 * tone_power(source, other, skip=0):
+                    actual = observed[channel::2]
+                    check(tone_power(actual, wanted, skip=0) > 2 * tone_power(actual, other, skip=0),
+                          work + f": PS tone in wrong channel {channel}")
+
+
+def check_stereo_work_energy(tail, reference, metadata, case):
+    def energies(pcm):
+        left, right = pcm[::2], pcm[1::2]
+        return (sum(l * l for l in left), sum(r * r for r in right),
+                sum((l - r) ** 2 for l, r in zip(left, right)))
+
+    start = 0
+    for index, row in enumerate(metadata):
+        stop = start + row[6]
+        actual = energies(tail[start:stop])
+        expected = energies(reference[start:stop])
+        # 左右それぞれの信号と左右差を保ち、無音と片側の複製を検出する。
+        check(all(100 * value >= source for value, source in zip(actual, expected)),
+              f"{case} work {index + 10}: a stereo signal was lost or duplicated")
+        start = stop
+
+
 def validate(baseline, patched):
     fixtures = ["lc1", "lc2", "pce3", "pce4", "fixed3", "fixed4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
     formats = {
@@ -148,6 +199,17 @@ def validate(baseline, patched):
             metadata = rows(patched, name + suffix)
             check(len(metadata) == 22 and all(tuple(row[3:7]) == formats[name] for row in metadata),
                   name + suffix + ": output format notification/PCM length")
+    for name, length in [("eld_v2", 1024), ("eld_v2_sbr", 2048)]:
+        expected = read_pcm(baseline, name + "_normal")
+        metadata = rows(baseline, name + "_normal")
+        check(any(expected) and len(metadata) == 22 and all(
+            tuple(row[3:7]) == (48000, 2, 0xC, length) for row in metadata
+        ), name + ": reference did not decode stereo ELDv2")
+        for suffix in ("_normal", "_same"):
+            case = name + suffix
+            check(read_pcm(baseline, case) == read_pcm(patched, case) == expected
+                  and rows(patched, case) == rows(baseline, case),
+                  case + ": ELDv2 PCM or work metadata changed")
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")
@@ -216,8 +278,7 @@ def validate(baseline, patched):
             if suffix == "_to_he":
                 check_work_channel_order(tail, reference_tail, following, (300, 520), case)
             elif name == "ps":
-                # このPS試験音の定常出力では各chで担当音が少なくとも6 dB強い。
-                check_tone_tracks(tail, reference_tail, ((300,), (520,)), case, skip=4096, separation=2)
+                check_ps_work_balance(tail, reference_tail, following, case, 2)
             else:
                 check_tone_tracks(tail, reference_tail, ((300,), (300,)), case, skip=4096)
     for direction, rates in [("up", (44100, 48000)), ("down", (48000, 44100))]:
@@ -234,14 +295,18 @@ def validate(baseline, patched):
         metadata = rows(patched, case)
         check(len(metadata) == 22 and all(tuple(row[3:7]) == (48000, channels, mask, 1024 * channels)
                                          for row in metadata), case + ": limited output format changed")
-        check_transition_pcm(baseline, patched, case, prefix)
+        tail, reference_tail, following = check_transition_pcm(baseline, patched, case, prefix)
+        if channels == 2:
+            check_stereo_work_energy(tail, reference_tail, following, case)
     for codec, length in [("ld", 512), ("eld", 1024)]:
         case = "fixed3_to_" + codec
         metadata = rows(patched, case)
+        legacy = rows(baseline, case)
+        check_transition_prefix_metadata(metadata, rows(baseline, "fixed3_prefix2"), legacy, case)
         check(len(metadata) == 22 and all(
-            tuple(row[3:7]) == ((48000, 2, 0xC, 2048) if i < 9 else (48000, 1, 0x4, length))
-            for i, row in enumerate(metadata)
-        ), case + ": low-delay transition output format/PCM length")
+            row[:3] == expected[:3] and tuple(row[3:7]) == (48000, 1, 0x4, length)
+            for row, expected in zip(metadata[9:], legacy[9:])
+        ), case + ": low-delay transition output format/PCM length/PTS")
         tail, reference_tail, _ = check_transition_pcm(
             baseline, patched, case, "fixed3_prefix2", continuation=codec + "_continuation"
         )
@@ -268,18 +333,12 @@ def validate(baseline, patched):
             else:
                 if name == "ps":
                     continuation = "ps_mono" if new == 1 else "ps_normal"
-                    tail, reference_tail, _ = check_transition_pcm(
-                        baseline, patched, case, f"ps_prefix{old}", continuation=continuation
+                    prefix = f"ps_prefix{old}"
+                    tail, reference_tail, following = check_transition_pcm(
+                        baseline, patched, case, prefix, continuation=continuation
                     )
-                    if new == 1:
-                        check_tone_tracks(tail, reference_tail, ((300, 520),), case, skip=4096)
-                    else:
-                        check_tone_tracks(tail, reference_tail, ((300,), (520,)), case, skip=4096, separation=2)
-                    expected_rows = rows(baseline, f"{name}_prefix{old}")
-                    check(all(
-                        row[:6] == expected[:6] and row[6] in (expected[6], reference[6])
-                        for row, expected, reference in zip(metadata[:9], expected_rows, legacy[:9])
-                    ), name + ": old work size/PTS/format regressed")
+                    check_ps_work_balance(tail, reference_tail, following, case, channels)
+                    check_transition_prefix_metadata(metadata, rows(baseline, prefix), legacy, case)
                 else:
                     prefix = read_pcm(patched, f"{name}_prefix{old}")
                     check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
@@ -321,7 +380,7 @@ def validate(baseline, patched):
             check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
     print(f"AAC host checks: {len(list(baseline.glob('*.csv')))} baseline comparisons and "
           f"{len(list(patched.glob('*.csv')))} patched scenarios passed; "
-          "independent dual SCE, PCE and fixed 3/4ch PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
+          "independent dual SCE, PCE and fixed 3/4ch PCM/masks, pending PCE order, LC/HE/HEv2/ELDv2, repeated CSD, "
           "channel limits, EOS/drain/flush")
 
 

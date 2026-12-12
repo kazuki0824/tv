@@ -39,7 +39,8 @@ static void need(bool ok, const char* message) {
     if (!ok)
         throw std::runtime_error(message);
 }
-static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0) {
+static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
+                      bool eldDualRateSbr = false) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -47,9 +48,15 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
     };
     set(AACENC_AOT, aot);
     set(AACENC_SAMPLERATE, rate);
-    set(AACENC_CHANNELMODE, channels);
+    const bool eldV2 = aot == AOT_ER_AAC_ELD && channels == 2;
+    set(AACENC_CHANNELMODE, eldV2 ? static_cast<int>(MODE_212) : channels);
     set(AACENC_CHANNELORDER, 1);
-    set(AACENC_BITRATE, aot == 29 ? 32000 : 48000 * channels);
+    set(AACENC_BITRATE, aot == 29 ? 32000 : (eldV2 ? 64000 : 48000 * channels));
+    if (eldV2) {
+        set(AACENC_GRANULE_LENGTH, 512);
+        set(AACENC_SBR_MODE, eldDualRateSbr ? 1 : 0);
+        if (eldDualRateSbr) set(AACENC_SBR_RATIO, 2);
+    }
     set(AACENC_TRANSMUX, 0);
     set(AACENC_SIGNALING_MODE, signaling);
     need(aacEncEncode(encoder, nullptr, nullptr, nullptr, nullptr) == AACENC_OK, "encoder init");
@@ -250,6 +257,8 @@ int main(int argc, char** argv) {
         const auto he = encode(5, 2, 48000), ps = encode(29, 2, 48000),
                    implicitPs = encode(29, 2, 48000, 0);
         const auto monoHe = encode(5, 1, 48000);
+        const auto eldV2 = encode(AOT_ER_AAC_ELD, 2, 48000);
+        const auto eldV2Sbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, true);
         const std::vector<std::pair<std::string, const Encoded*>> fixtures{
             {"lc1", &lc1},
             {"lc2", &lc2},
@@ -260,12 +269,14 @@ int main(int argc, char** argv) {
             {"he", &he},
             {"ps", &ps},
             {"implicit_ps", &implicitPs},
+            {"eld_v2", &eldV2},
+            {"eld_v2_sbr", &eldV2Sbr},
             {"front", &front},
             {"rear1", &rear1},
             {"rear2", &rear2}};
         for (const auto& [name, e] : fixtures) {
             for (bool same : {false, true}) {
-                if (comparisonOnly && same) continue;
+                if (comparisonOnly && same && e != &eldV2 && e != &eldV2Sbr) continue;
                 Session s;
                 s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 22; i++) {

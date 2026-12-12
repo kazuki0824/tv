@@ -256,7 +256,7 @@ git -C frameworks/av apply \
 リポジトリのルートで `bash tis/host_ci/diagnostics/check_platform_patch.sh` を実行すると、固定版への適用、実Mixer provider、実helperの上方前3chの配置、固定C2/FDKの実復号をホストで検証する。C++17 compiler、Python 3、git、curl、tar、arと固定ソース取得先への接続を必要とする。
 
 - Mixerは実 `DualMonoBufferProvider` と `Track` の取得・返却・破棄処理を使い、PCM16/floatのOFF/LL/RR/LR、入力非破壊、flush後に新しい入力の先頭を進めないこと、Trackのメンバー破棄前に借用中のPCMを返すことを検査する。
-- AACはAndroidのバッファ・パラメーター格納・work完了境界をホスト用に置き換え、実C2のprocess・リング・drain・flushと実FDKを使う。主440 Hz・副1100 Hzの前方2 SCEは、TIS合成ASCとADTS指定で入力し、無修正版とのPCM一致、左右の分離、実通知の2ch/0xC、22個の音声workの長さ・PTS・一度だけの完了と最終EOSを検査する。2/1・2/2は独立した前方・後方入力のPCMと照合する。固定構成3/4ではraw AACとADTSの3/0・3/1を使い、PCMの位置順と実通知のマスクも照合する。旧workの長さ・順序・PTS、通常LC/HE/HEv2、同一CSD再送、出力上限変更、EOS・drain・flushを検査する。
+- AACはAndroidのバッファ・パラメーター格納・work完了境界をホスト用に置き換え、実C2のprocess・リング・drain・flushと実FDKを使う。主440 Hz・副1100 Hzの前方2 SCEは、TIS合成ASCとADTS指定で入力し、無修正版とのPCM一致、左右の分離、実通知の2ch/0xC、22個の音声workの長さ・PTS・一度だけの完了と最終EOSを検査する。2/1・2/2は独立した前方・後方入力のPCMと照合する。固定構成3/4ではraw AACとADTSの3/0・3/1を使い、PCMの位置順と実通知のマスクも照合する。旧workの長さ・順序・PTS、通常LC/HE/HEv2、同一CSD再送（AAC-ELD v2のSBR有無を含む）、出力上限変更、EOS・drain・flushを検査する。
 
 これらはAndroid上のCodec2サービス・AudioFlinger・端末出力の確認とは区別する。
 
