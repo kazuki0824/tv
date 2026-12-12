@@ -202,6 +202,9 @@ int main(int argc, char** argv) {
                    rear2 = encode(2, 2, 48000, 2, 440);
         const auto pce3 = combined(front, rear1, hex("118004c40400200000"));
         const auto pce4 = combined(front, rear2, hex("118004c40400211000"));
+        const auto fixed3 = encode(2, 3, 48000), fixed4 = encode(2, 4, 48000);
+        need(fixed3.asc.size() >= 2 && ((fixed3.asc[1] >> 3) & 0xf) == 3, "fixed 3ch ASC");
+        need(fixed4.asc.size() >= 2 && ((fixed4.asc[1] >> 3) & 0xf) == 4, "fixed 4ch ASC");
         const auto he = encode(5, 2, 48000), ps = encode(29, 2, 48000),
                    implicitPs = encode(29, 2, 48000, 0);
         const std::vector<std::pair<std::string, const Encoded*>> fixtures{
@@ -209,6 +212,8 @@ int main(int argc, char** argv) {
             {"lc2", &lc2},
             {"pce3", &pce3},
             {"pce4", &pce4},
+            {"fixed3", &fixed3},
+            {"fixed4", &fixed4},
             {"he", &he},
             {"ps", &ps},
             {"implicit_ps", &implicitPs},
@@ -244,7 +249,8 @@ int main(int argc, char** argv) {
              "dual SCE final work has no EOS");
         dual.save(dir, "dual_sce");
         for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
-                 {"pce3", &pce3}, {"pce4", &pce4}, {"he", &he}, {"ps", &ps}}) {
+                 {"pce3", &pce3}, {"pce4", &pce4}, {"fixed3", &fixed3}, {"fixed4", &fixed4},
+                 {"he", &he}, {"ps", &ps}}) {
             Session s(8, true);
             s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 22; i++) s.frame(*e, i, i == 21);

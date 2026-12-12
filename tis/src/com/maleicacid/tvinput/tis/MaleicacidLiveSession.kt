@@ -574,8 +574,7 @@ class MaleicacidLiveSession(
         // 登録可能と判定したPMT trackは、CA descriptor解決・CAS確立・AV再生開始を待たずに通知する。
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。
         if (decision.registrationReady && service != null) {
-            updateAudioPresentation(service)
-            updateTracks(service)
+            updateTracksFromSi(service)
         }
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
@@ -938,7 +937,7 @@ class MaleicacidLiveSession(
                             dualMonoPresentation = presentation
                             audioFallbackDisabled = false
                         }
-                        updateTracks(service)
+                        updateTracks(service, currentEvent, audioComponents)
                         return applied && notifiedAudioTrackId == requested.id
                     }
                 }
@@ -997,12 +996,12 @@ class MaleicacidLiveSession(
                             updatePlaybackStartState(current.copy(request = request))
                         }
                     }
-                    updateTracks(service)
+                    updateTracks(service, currentEvent, audioComponents)
                     requested.audioPresentation == null || notifiedAudioTrackId == requested.id
                 } else {
                     if (switched?.previousInputClosed == true) {
                         preferredAudioTrackId = null
-                        updateTracks(service)
+                        updateTracks(service, currentEvent, audioComponents)
                         publishAudioSelection(null)
                     } else {
                         preferredAudioTrackId = previousAudioTrackId
@@ -1102,11 +1101,13 @@ class MaleicacidLiveSession(
         notifyTrackSelected(TvTrackInfo.TYPE_AUDIO, id)
     }
 
-    private fun updateAudioPresentation(service: AribService) {
-        val audioComponents = audioComponentsByTag(currentProgramEvent(service.serviceKey))
+    private fun updateTracksFromSi(service: AribService) {
+        val currentEvent = currentProgramEvent(service.serviceKey)
+        val audioComponents = audioComponentsByTag(currentEvent)
         tunerController.updateAudioPresentation(service.serviceKey, service.streams) { componentTag ->
             componentTag?.let(audioComponents::get)?.dualMono
         }
+        updateTracks(service, currentEvent, audioComponents)
     }
 
     private fun currentAudioOutput(service: AribService): PlaybackPipeline.AudioPresentationOutput? =
@@ -1123,10 +1124,17 @@ class MaleicacidLiveSession(
             { track -> output?.selectable == true && track.pid == output.pid },
         ) { componentTag -> componentTag?.let(audioComponents::get) }
 
-    @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
     private fun updateTracks(service: AribService) {
         val currentEvent = currentProgramEvent(service.serviceKey)
-        val audioComponents = audioComponentsByTag(currentEvent)
+        updateTracks(service, currentEvent, audioComponentsByTag(currentEvent))
+    }
+
+    @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
+    private fun updateTracks(
+        service: AribService,
+        currentEvent: AribEvent?,
+        audioComponents: Map<Int, AribComponentEntry>,
+    ) {
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
         val output = currentAudioOutput(service)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
