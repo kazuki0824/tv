@@ -12,7 +12,7 @@ import java.nio.ByteBuffer
 internal class CodecHeaderProbe(
     private val kind: Kind,
 ) {
-    enum class Kind { MPEG2_VIDEO, AVC, HEVC, AAC_ADTS, MPEG_AUDIO }
+    enum class Kind { MPEG2_VIDEO, AVC, HEVC, MPEG_AUDIO }
 
     sealed interface Candidate {
         class Header(
@@ -91,10 +91,6 @@ internal class CodecHeaderProbe(
                 val nal = scanNal(byte, offset)
                 val config = nal?.let { hevc?.consume(it) }
                 config?.let { Candidate.Hevc(it, hevcFirstVclInInput) }
-            }
-
-            Kind.AAC_ADTS -> {
-                error("AACの構文検証はRustの完全フレーム判定を使います")
             }
         }
 

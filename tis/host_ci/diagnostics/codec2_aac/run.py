@@ -151,7 +151,17 @@ def validate(baseline, patched):
         check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")
     check(read_pcm(patched, "ps_flush") == read_pcm(baseline, "ps_flush"), "flush continuation regressed")
     check(all(tuple(row[3:7]) == formats["ps"] for row in rows(patched, "ps_flush")),
-          "flush lost the last delivered output format")
+          "resume lost the queried PS output format")
+    fault = read_pcm(patched, "ps_flush_fault")
+    check(fault == read_pcm(patched, "ps_flush") and any(fault),
+          "a single flush decode error stopped or changed resumed PCM")
+    recovery = rows(patched, "ps_flush_fault")
+    check(len(recovery) == 13 and recovery == rows(baseline, "ps_flush_fault"),
+          "recovered PS work size/PTS/format differs from LineageOS")
+    layout_after_flush = rows(patched, "layout4_flush")
+    check(len(layout_after_flush) == 12 and
+          all(tuple(row[3:7]) == (48000, 4, 0x30C, 4096) for row in layout_after_flush),
+          "resume lost the four-channel layout whose notifying work was flushed")
     for path in patched.glob("*.csv"):
         for row in rows(patched, path.stem):
             check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")

@@ -2256,7 +2256,7 @@ class PlaybackPipeline(
         protected var codec: MediaCodec? = null
         private var decoderReleased = false
 
-        protected val configurationProbe by lazy { CodecHeaderProbe(configurationProbeKind) }
+        private val configurationProbe by lazy { configurationProbeKind?.let(::CodecHeaderProbe) }
         private val pendingSamples = java.util.ArrayDeque<MediaSample>()
         private val availableInputIndexes = java.util.ArrayDeque<Int>()
 
@@ -2268,7 +2268,7 @@ class PlaybackPipeline(
         private var inputSubmission: InputSubmission? = null
         private val inputStopping = AtomicBoolean(false)
         protected abstract val budget: PlaybackBudget
-        protected abstract val configurationProbeKind: CodecHeaderProbe.Kind
+        protected abstract val configurationProbeKind: CodecHeaderProbe.Kind?
         protected abstract val generation: Long
         private var startupDeadline: DecoderStartupDeadline? = null
         private var startupTimeout: Runnable? = null
@@ -2425,7 +2425,7 @@ class PlaybackPipeline(
             sample: MediaSample,
             startupAacBytes: ByteArray?,
         ): Boolean {
-            if (codec != null || configurationProbeKind != CodecHeaderProbe.Kind.AAC_ADTS) return false
+            if (codec != null || configurationProbeKind != null) return false
             var unqueuedSample: MediaSample? = sample
             try {
                 val format = scanStartupAac(sample, startupAacBytes) ?: return false
@@ -2460,7 +2460,7 @@ class PlaybackPipeline(
                     return
                 }
                 codec = createBlockModelDecoder(format, startupAacBytes?.let { sample to it })
-                if (configurationProbeKind != CodecHeaderProbe.Kind.AAC_ADTS) configurationProbe.reset()
+                configurationProbe?.reset()
             }
             drainPendingInput()
         }
@@ -2483,10 +2483,8 @@ class PlaybackPipeline(
             sample: MediaSample,
             startupAacBytes: ByteArray?,
         ): MediaFormat? {
-            if (configurationProbeKind == CodecHeaderProbe.Kind.AAC_ADTS) {
-                return scanStartupAac(sample, startupAacBytes)
-            }
-            return scanStartupHeader(sample)
+            val probe = configurationProbe ?: return scanStartupAac(sample, startupAacBytes)
+            return scanStartupHeader(probe, sample)
         }
 
         private fun startupHeaderInput(sample: MediaSample): ByteBuffer {
@@ -2524,10 +2522,13 @@ class PlaybackPipeline(
             }
         }
 
-        private fun scanStartupHeader(sample: MediaSample): MediaFormat? {
+        private fun scanStartupHeader(
+            probe: CodecHeaderProbe,
+            sample: MediaSample,
+        ): MediaFormat? {
             val input = startupHeaderInput(sample)
             var format: MediaFormat? = null
-            configurationProbe.find(input) { candidate ->
+            probe.find(input) { candidate ->
                 format = formatFromBufferedHeader(candidate)
                 format != null
             }
@@ -2924,9 +2925,7 @@ class PlaybackPipeline(
 
         fun discardPendingInput() {
             clearPending()
-            if (codec == null && configurationProbeKind != CodecHeaderProbe.Kind.AAC_ADTS) {
-                configurationProbe.reset()
-            }
+            if (codec == null) configurationProbe?.reset()
             backpressureStartedAtMs = null
             // input index、codec、初回出力状態、時刻基準は同じ再生世代に保持する。
         }
@@ -3821,6 +3820,7 @@ class PlaybackPipeline(
             observed: AacFramePresentationDto,
         ): AribAacConfiguration? {
             val facts = stream.codecFacts
+            if (facts.resolved) NativeAribSiParser.configurationFromObservation(observed)?.let { return it }
             val inBandFacts = if (facts.audioConfigHex == null) facts else facts.copy(audioConfigHex = null)
             return CodecFormatPolicy.adtsAudioConfiguration(
                 bytes,
@@ -4142,7 +4142,7 @@ class PlaybackPipeline(
         private var outputDecoderMask: Int? = null
         override val budget = PlaybackBudget.forAudio(kind)
         override val configurationProbeKind =
-            if (kind == AudioCodecKind.AAC_ADTS) CodecHeaderProbe.Kind.AAC_ADTS else CodecHeaderProbe.Kind.MPEG_AUDIO
+            CodecHeaderProbe.Kind.MPEG_AUDIO.takeUnless { kind == AudioCodecKind.AAC_ADTS }
 
         fun canKeepChannelConfiguration(configuration: String?): Boolean {
             val current = outputPcmFormat ?: return true
@@ -4217,7 +4217,7 @@ class PlaybackPipeline(
             val observed = sample.startupAacLayout
             val facts = stream.codecFacts
             if (facts.resolved && facts.audioConfigHex == null && observed?.inBandConfiguration != null) {
-                sample.verifiedAacConfiguration?.let { return it }
+                return sample.verifiedAacConfiguration ?: NativeAribSiParser.configurationFromObservation(observed)
             }
             return try {
                 CodecFormatPolicy
@@ -4372,7 +4372,8 @@ class PlaybackPipeline(
                 // PMT付きprobeの候補ASCはPMT自身。PCEは元イベントから確認した値だけを使う。
                 val input =
                     try {
-                        CodecFormatPolicy
+                        val configuration = observed?.let(NativeAribSiParser::configurationFromObservation)
+                        configuration?.audioSpecificConfig ?: CodecFormatPolicy
                             .adtsAudioConfiguration(
                                 frame.value,
                                 stream.codecFacts.copy(audioConfigHex = null),

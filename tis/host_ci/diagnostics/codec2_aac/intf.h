@@ -1,7 +1,7 @@
-// Androidのパラメーター格納を置き換える。公開形式の検査にはworkの通知を使う。
+// Androidのパラメーター格納を置き換える。work通知と再開時の照会は別に扱う。
 class C2SoftAacDec::IntfImpl {
    public:
-    int maxChannels = 8, mask = 0;
+    int maxChannels = 8, sampleRate = 44100, channels = 1, mask = 0;
     bool adts = false;
     bool isAdts() const {
         return adts;
@@ -39,6 +39,10 @@ class C2SoftAacDec::IntfImpl {
     c2_status_t config(std::initializer_list<C2Param*> params, int,
                        std::vector<std::unique_ptr<C2SettingResult>>*) {
         for (auto p : params) {
+            if (p->kind == C2Param::RATE)
+                sampleRate = p->value;
+            if (p->kind == C2Param::COUNT)
+                channels = p->value;
             if (p->kind == C2Param::MASK)
                 mask = p->value;
         }
