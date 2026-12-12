@@ -1658,7 +1658,7 @@ class PlaybackFilterAdmissionTest {
             val constructor = type.declaredConstructors.single { it.parameterCount == 6 }.apply { isAccessible = true }
             val probe =
                 decoder.javaClass.superclass
-                    .getDeclaredMethod("probeHeader", type)
+                    .getDeclaredMethod("probeHeader", type, ByteArray::class.java)
                     .apply { isAccessible = true }
             repeat(7) { chunk ->
                 val bytes = ByteArray(64 * 1024)
@@ -1676,7 +1676,7 @@ class PlaybackFilterAdmissionTest {
                 val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
                 Shadow.extract<NativeLinearBlock>(block).data = bytes
                 val sample = constructor.newInstance(event, block, 0, bytes.size, 0L, false)
-                val format = probe.invoke(decoder, sample) as MediaFormat?
+                val format = probe.invoke(decoder, sample, null) as MediaFormat?
                 if (chunk < 6) {
                     assertEquals(null, format)
                 } else {
@@ -2953,6 +2953,8 @@ class PlaybackFilterAdmissionTest {
                 val first = Shadow.extract<NativeMediaEvent>(event).also { it.block = block }
                 deliver(ReflectionHelpers.getField(fixture.pipeline, "audioFilter"), event)
                 fixture.drain()
+                // 範囲検査とAAC本文取得だけが元のblockをmapする。
+                assertEquals(2, Shadow.extract<NativeLinearBlock>(block).maps)
                 val initialAsc =
                     assertNotNull(
                         NativeAribSiParser.probeAacConfiguration(
@@ -3147,6 +3149,7 @@ class PlaybackFilterAdmissionTest {
                     AacProbeBoundary.inheritedMatchTargetCalls.set(0)
                     val selected = fixture.feedAac(selectedFrame)
                     assertEquals(0, AacProbeBoundary.inheritedMatchTargetCalls.get())
+                    assertEquals(2, Shadow.extract<NativeLinearBlock>(requireNotNull(held.block)).maps)
                     assertEquals(if (compatible) 0 else 1, held.releases)
                     fixture.assertStartupAacSubmissions(if (compatible) listOf(held, selected) else listOf(selected))
                     assertTrue(fixture.unavailable.isEmpty())
@@ -7776,7 +7779,7 @@ class PlaybackFilterAdmissionTest {
         }
         val method =
             decoder.javaClass.superclass
-                .getDeclaredMethod("createBlockModelDecoder", MediaFormat::class.java)
+                .getDeclaredMethod("createBlockModelDecoder", MediaFormat::class.java, Pair::class.java, Function0::class.java)
                 .apply { isAccessible = true }
         val format =
             if (audio) {
@@ -7795,7 +7798,7 @@ class PlaybackFilterAdmissionTest {
                 )
             format.setByteBuffer("csd-0", ByteBuffer.wrap(asc.audioSpecificConfig))
         }
-        val codec = method.invoke(decoder, format) as MediaCodec
+        val codec = method.invoke(decoder, format, null, null) as MediaCodec
         Shadow.extract<NativeCodec>(codec).registeredName = codecName
         ReflectionHelpers.setField(decoder, "codec", codec)
         return codec
@@ -8338,11 +8341,11 @@ class PlaybackFilterAdmissionTest {
             channelConfiguration: Int,
             observedElementOrder: Int,
             verifiedProgramConfig: Boolean,
-            completeFrameOnly: Boolean,
+            requireVerifiedPce: Boolean,
         ): AacConfigurationProbeDto {
             val failure =
                 when {
-                    completeFrameOnly && failNextRecovery.getAndSet(false) -> "構成回復の障害注入"
+                    requireVerifiedPce && failNextRecovery.getAndSet(false) -> "構成回復の障害注入"
                     asc != null && failNextSignaledConfiguration.getAndSet(false) -> "明示ASC照合の障害注入"
                     inferMissingPceLayout && failNextInferredConfiguration.getAndSet(false) -> "新ASC合成の障害注入"
                     else -> null
@@ -8361,7 +8364,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
                 ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, verifiedProgramConfig),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, completeFrameOnly),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, requireVerifiedPce),
             )
         }
 
@@ -8757,11 +8760,14 @@ class PlaybackFilterAdmissionTest {
     @Implements(MediaCodec.LinearBlock::class)
     class NativeLinearBlock {
         var recycles = 0
+        var maps = 0
+            private set
         var data: ByteArray = byteArrayOf(0)
         var mapFailure: RuntimeException? = null
 
         @Implementation
         fun map(): ByteBuffer {
+            maps++
             mapFailure?.let { throw it }
             return ByteBuffer.wrap(data)
         }

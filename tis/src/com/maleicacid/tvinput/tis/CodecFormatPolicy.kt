@@ -175,7 +175,7 @@ internal object CodecFormatPolicy {
                     facts.audioConfigHex,
                     inferMissingPceLayout,
                     observed,
-                    completeFrameOnly = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
+                    requireVerifiedPce = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
                 )
             } catch (error: IllegalArgumentException) {
                 throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)

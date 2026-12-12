@@ -1204,15 +1204,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     channel_configuration: jint,
     observed_element_order: jint,
     verified_program_config: jboolean,
-    complete_frame_only: jboolean,
+    require_verified_pce: jboolean,
 ) -> jobject {
     use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
     use maleicacid_arib_si_engine_core::codec_signaling::{
         probe_adts_configuration_with_observed_layout, AacConfigurationProbe, AacProbeObservation,
     };
-    let complete_frame_only = complete_frame_only != 0;
-    let maximum = if complete_frame_only { 8191 } else { 64 * 1024 };
-    let input = bounded_codec_bytes(&mut env, &adts, maximum);
+    let input = bounded_codec_bytes(&mut env, &adts, 8191);
     let config = if asc.is_null() {
         Ok(None)
     } else {
@@ -1236,7 +1234,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
                 config.as_deref(),
                 infer_missing_pce_layout != 0,
                 observation,
-                complete_frame_only,
+                require_verified_pce != 0,
             )
         }
         (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {

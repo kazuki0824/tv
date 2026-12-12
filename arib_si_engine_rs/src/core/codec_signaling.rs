@@ -491,249 +491,157 @@ pub fn probe_adts_configuration_with_observed_layout(
     supplied_asc: Option<&[u8]>,
     infer_missing_pce_layout: bool,
     observation: Option<AacProbeObservation>,
-    complete_frame_only: bool,
+    require_verified_pce: bool,
 ) -> AacConfigurationProbe {
-    let mut cursor = 0usize;
-    while let Some(header) = bytes.get(cursor..).and_then(|tail| tail.get(..7)) {
-        let Some(header) = aac_elements::read_adts_header(header) else {
-            if complete_frame_only {
-                return AacConfigurationProbe::Pending;
-            }
-            cursor += 1;
-            continue;
+    let Some(header) = aac_elements::read_adts_header(bytes) else {
+        return AacConfigurationProbe::Pending;
+    };
+    if header.length != bytes.len() || header.length == header.payload {
+        return AacConfigurationProbe::Pending;
+    }
+    if header.raw_data_blocks != 0 {
+        return AacConfigurationProbe::Invalid {
+            reason: "ADTSのraw data block数が未対応です",
         };
-        let frame_end = cursor + header.length;
-        let complete = frame_end <= bytes.len();
-        if !complete
-            && (complete_frame_only
-                || header.configuration.channel_configuration == 0
-                || header.raw_data_blocks != 0)
-        {
-            return AacConfigurationProbe::Pending;
-        }
-        if header.raw_data_blocks != 0 {
+    }
+    let verified_pce = observation.is_some_and(|observed| {
+        observed.verified_program_config && observed.configuration == header.configuration
+    });
+    let starts_with_pce = header.starts_with_program_config(bytes);
+    // PMTの明示ASCがADTSヘッダと矛盾する場合は、PCEの破損で隠さず拒否する。
+    let supplied_config = if let Some(asc) = supplied_asc {
+        let Some(parsed) = parse_asc_header(asc) else {
             return AacConfigurationProbe::Invalid {
-                reason: "ADTSのraw data block数が未対応です",
+                reason: "AudioSpecificConfigが不正です",
             };
-        }
-        let verified_pce = observation.is_some_and(|observed| {
-            observed.verified_program_config
-                && cursor == 0
-                && header.length == bytes.len()
-                && observed.configuration == header.configuration
-        });
-        let inspect_complete = complete_frame_only
-            && supplied_asc.is_none()
-            && observation.is_none()
-            && header.length > header.payload
-            && complete;
-        let mut inspected = inspect_complete
-            .then(|| aac_elements::inspect_lc_frame(&bytes[cursor..frame_end], &header));
-        if inspected.as_ref().is_some_and(|(_, mismatch, _)| *mismatch) {
-            return AacConfigurationProbe::Disproved {
-                reason: "PCEの宣言と実際の音声要素が矛盾します",
-            };
-        }
-        if inspected
-            .as_ref()
-            .is_some_and(|(_, _, disproved)| *disproved)
-        {
-            return AacConfigurationProbe::Disproved {
-                reason: "受信済み音声要素の終端がADTS宣言長と矛盾します",
-            };
-        }
-        // PMTの明示ASCがADTSヘッダと矛盾する場合は、PCEの破損で隠さず拒否する。
-        let supplied_config = if let Some(asc) = supplied_asc {
-            let Some(parsed) = parse_asc_header(asc) else {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigが不正です",
-                };
-            };
-            if !matches!(parsed.audio_object_type, 2 | 5 | 29)
-                || parsed
-                    .core_audio_object_type
-                    .unwrap_or(parsed.audio_object_type)
-                    != 2
-                || parsed.sampling_frequency != header.sampling_frequency
-                || parsed.channel_configuration != header.configuration.channel_configuration as u8
-            {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigとADTSが不一致です",
-                };
-            }
-            let Some(channel_count) = parsed.channel_count else {
-                return AacConfigurationProbe::Invalid {
-                    reason: "AudioSpecificConfigのPCEまたはchannel構成が不正です",
-                };
-            };
-            Some(AacAdtsConfiguration {
-                audio_object_type: parsed.audio_object_type,
-                sampling_frequency: header.sampling_frequency,
-                extension_sampling_frequency: parsed.extension_sampling_frequency,
-                channel_configuration: header.configuration.channel_configuration as u8,
-                channel_count,
-                audio_specific_config_hex: hex(asc),
-            })
-        } else {
-            None
         };
-        if !verified_pce
-            && header.configuration.channel_configuration == 0
-            && header.starts_with_program_config(&bytes[cursor..])
+        if !matches!(parsed.audio_object_type, 2 | 5 | 29)
+            || parsed
+                .core_audio_object_type
+                .unwrap_or(parsed.audio_object_type)
+                != 2
+            || parsed.sampling_frequency != header.sampling_frequency
+            || parsed.channel_configuration != header.configuration.channel_configuration as u8
         {
-            let payload = &bytes[cursor + header.payload..];
-            let mut pce_header = AudioConfigBits {
-                bytes: payload,
-                offset: 3,
-            };
-            let _ = pce_header.read(4);
-            let pce_object_type = pce_header.read(2).map(|value| value as u8 + 1);
-            let pce_frequency_index = pce_header.read(4).map(|value| value as u8);
-            if pce_object_type.is_some_and(|value| value != header.configuration.profile as u8 + 1)
-                || pce_frequency_index.is_some_and(|value| {
-                    audio_frequency(value).is_none()
-                        || value != header.configuration.sampling_frequency_index as u8
-                })
-            {
-                return AacConfigurationProbe::Disproved {
-                    reason: "PCEのprofileまたは周波数がADTSと不一致です",
-                };
-            }
-            let mut bits = AudioConfigBits {
-                bytes: payload,
-                offset: 3,
-            };
-            let mut duplicate_tag = false;
-            let pce = read_program_config(&mut bits, true, true, &mut duplicate_tag);
-            if duplicate_tag {
-                return AacConfigurationProbe::Disproved {
-                    reason: "PCEの同種音声要素タグが重複しています",
-                };
-            }
-            if let Some(pce) = pce {
-                let end = header.payload + pce.comment_range.end;
-                if end >= header.length {
-                    return AacConfigurationProbe::Disproved {
-                        reason: "PCEコメントの後に音声要素の領域がありません",
-                    };
-                }
-                if end + 1 == header.length
-                    && bytes.get(cursor + end).is_some_and(|byte| byte >> 5 != 7)
-                {
-                    return AacConfigurationProbe::Disproved {
-                        reason: "PCEコメント後の音声要素が不完全です",
-                    };
-                }
-                if aac_elements::disproves_tail_after_pce(
-                    &bytes[cursor..frame_end],
-                    &header,
-                    pce.comment_range.end,
-                ) {
-                    return AacConfigurationProbe::Disproved {
-                        reason: "PCEコメント後の補助要素または終端がADTS宣言長と矛盾します",
-                    };
-                }
-            }
-        }
-        if complete_frame_only
-            && (header.length != bytes.len()
-                || header.length == header.payload
-                || (header.configuration.channel_configuration == 0
-                    && !header.starts_with_program_config(bytes)))
-        {
-            return AacConfigurationProbe::Pending;
-        }
-        let header_size = header.payload;
-        let object_type = header.configuration.profile as u8 + 1;
-        let frequency_index = header.configuration.sampling_frequency_index as u8;
-        let frequency = header.sampling_frequency;
-        let configuration = header.configuration.channel_configuration as u8;
-        if object_type != 2 {
             return AacConfigurationProbe::Invalid {
-                reason: "ADTSのobject typeが未対応です",
+                reason: "AudioSpecificConfigとADTSが不一致です",
             };
         }
-        if cursor + header_size > bytes.len() {
-            return AacConfigurationProbe::Pending;
-        }
-        if let Some(configuration) = supplied_config {
-            if complete && !verified_pce && header.starts_with_program_config(&bytes[cursor..]) {
-                let (_, mismatch, disproved) =
-                    aac_elements::inspect_lc_frame(&bytes[cursor..frame_end], &header);
-                if mismatch || disproved {
-                    return AacConfigurationProbe::Disproved {
-                        reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
-                    };
-                }
-            }
-            return AacConfigurationProbe::Ready { configuration };
-        }
-        let prefix = [
-            (object_type << 3) | (frequency_index >> 1),
-            ((frequency_index & 1) << 7) | (configuration << 3),
-        ];
-        let fixed_channels = channel_count_for_configuration(configuration);
-        let (channel_count, config_bytes) = if let Some(count) = fixed_channels {
+        let Some(channel_count) = parsed.channel_count else {
+            return AacConfigurationProbe::Invalid {
+                reason: "AudioSpecificConfigのPCEまたはchannel構成が不正です",
+            };
+        };
+        Some(AacAdtsConfiguration {
+            audio_object_type: parsed.audio_object_type,
+            sampling_frequency: header.sampling_frequency,
+            extension_sampling_frequency: parsed.extension_sampling_frequency,
+            channel_configuration: header.configuration.channel_configuration as u8,
+            channel_count,
+            audio_specific_config_hex: hex(asc),
+        })
+    } else {
+        None
+    };
+    let (mut parsed, mismatch, disproved) = if !verified_pce
+        && (starts_with_pce
+            || (require_verified_pce && supplied_asc.is_none() && observation.is_none()))
+    {
+        aac_elements::inspect_lc_frame(bytes, &header)
+    } else {
+        (None, false, false)
+    };
+    if mismatch
+        || disproved
+        || (starts_with_pce
+            && !verified_pce
+            && parsed.is_none()
+            && disproves_leading_program_config(bytes, &header))
+    {
+        return AacConfigurationProbe::Disproved {
+            reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
+        };
+    }
+    if require_verified_pce && header.configuration.channel_configuration == 0 && !starts_with_pce {
+        return AacConfigurationProbe::Pending;
+    }
+    let object_type = header.configuration.profile as u8 + 1;
+    let frequency_index = header.configuration.sampling_frequency_index as u8;
+    let frequency = header.sampling_frequency;
+    let configuration = header.configuration.channel_configuration as u8;
+    if object_type != 2 {
+        return AacConfigurationProbe::Invalid {
+            reason: "ADTSのobject typeが未対応です",
+        };
+    }
+    if let Some(configuration) = supplied_config {
+        return AacConfigurationProbe::Ready { configuration };
+    }
+    let prefix = [
+        (object_type << 3) | (frequency_index >> 1),
+        ((frequency_index & 1) << 7) | (configuration << 3),
+    ];
+    let (channel_count, config_bytes) =
+        if let Some(count) = channel_count_for_configuration(configuration) {
             (count, prefix.to_vec())
-        } else {
-            let payload = &bytes[cursor + header_size..frame_end];
-            let mut bits = AudioConfigBits {
-                bytes: payload,
-                offset: 0,
+        } else if !starts_with_pce {
+            let first_elements = infer_missing_pce_layout
+                .then(|| elements_without_pce(bytes, &header, observation))
+                .flatten();
+            let Some(first_elements) = first_elements else {
+                return AacConfigurationProbe::Pending;
             };
-            if bits.read(3) != Some(5) {
-                let first_elements = infer_missing_pce_layout
-                    .then(|| elements_without_pce(bytes, cursor, &header, observation))
-                    .flatten();
-                if let Some(first_elements) = first_elements {
-                    // STD-B32 5.2.3(2): 2 SCEは両方前方、CPE→SCE/CPEは前方と後方。
-                    let (front, back) = if first_elements[0].0 == 0 {
-                        (2, 0)
-                    } else {
-                        (1, 1)
-                    };
-                    let elements = first_elements.map(|(kind, tag)| (kind << 4) | tag);
-                    let channel_count = 2 + first_elements[0].0 + first_elements[1].0;
-                    let mut config = prefix.to_vec();
-                    let mut index = 0;
-                    for (value, width) in [
-                        (0, 4),
-                        (1, 2),
-                        (frequency_index, 4),
-                        (front, 4),
-                        (0, 4),
-                        (back, 4),
-                        (0, 2),
-                        (0, 3),
-                        (0, 4),
-                        (0, 3),
-                        (elements[0], 5),
-                        (elements[1], 5),
-                    ] {
-                        for bit in (0..width).rev() {
-                            if index % 8 == 0 {
-                                config.push(0);
-                            }
-                            config[2 + index / 8] |= ((value >> bit) & 1) << (7 - index % 8);
-                            index += 1;
-                        }
+            // STD-B32 5.2.3(2): 2 SCEは両方前方、CPE→SCE/CPEは前方と後方。
+            let (front, back) = if first_elements[0].0 == 0 {
+                (2, 0)
+            } else {
+                (1, 1)
+            };
+            let elements = first_elements.map(|(kind, tag)| (kind << 4) | tag);
+            let channel_count = 2 + first_elements[0].0 + first_elements[1].0;
+            let mut config = prefix.to_vec();
+            let mut index = 0;
+            for (value, width) in [
+                (0, 4),
+                (1, 2),
+                (frequency_index, 4),
+                (front, 4),
+                (0, 4),
+                (back, 4),
+                (0, 2),
+                (0, 3),
+                (0, 4),
+                (0, 3),
+                (elements[0], 5),
+                (elements[1], 5),
+            ] {
+                for bit in (0..width).rev() {
+                    if index % 8 == 0 {
+                        config.push(0);
                     }
-                    config.push(0);
-                    return AacConfigurationProbe::Ready {
-                        configuration: AacAdtsConfiguration {
-                            audio_object_type: object_type,
-                            sampling_frequency: frequency,
-                            extension_sampling_frequency: None,
-                            channel_configuration: 0,
-                            channel_count,
-                            audio_specific_config_hex: hex(&config),
-                        },
-                    };
+                    config[2 + index / 8] |= ((value >> bit) & 1) << (7 - index % 8);
+                    index += 1;
                 }
-                cursor = frame_end;
-                continue;
             }
-            let Some(pce) = parse_program_config(&mut bits) else {
+            config.push(0);
+            (channel_count, config)
+        } else {
+            let payload = &bytes[header.payload..];
+            let checked = verified_pce
+                || parsed.as_ref().is_some_and(|frame| {
+                    frame.program_config_matches && frame.supported_arib_layout
+                });
+            // 全体観測で読み取ったPCEをそのまま使い、ASC生成のためだけに読み直さない。
+            let pce = parsed
+                .as_mut()
+                .and_then(|frame| frame.program_config.take())
+                .or_else(|| {
+                    parse_program_config(&mut AudioConfigBits {
+                        bytes: payload,
+                        offset: 3,
+                    })
+                });
+            let Some(pce) = pce else {
                 return AacConfigurationProbe::Invalid {
                     reason: "ADTSのPCEが不正です",
                 };
@@ -744,36 +652,11 @@ pub fn probe_adts_configuration_with_observed_layout(
                 };
             }
             if pce.element_heights.is_none() {
-                if complete_frame_only {
-                    return AacConfigurationProbe::Invalid {
-                        reason: "PCEの高さ拡張が不正です",
-                    };
-                }
-                cursor = frame_end;
-                continue;
+                return AacConfigurationProbe::Invalid {
+                    reason: "PCEの高さ拡張が不正です",
+                };
             }
-            let checked = if verified_pce {
-                Some(true)
-            } else {
-                let frame = &bytes[cursor..frame_end];
-                let (parsed, program_mismatch, disproved) = inspected
-                    .take()
-                    .unwrap_or_else(|| aac_elements::inspect_lc_frame(frame, &header));
-                if program_mismatch || disproved {
-                    if !complete_frame_only && frame_end < bytes.len() {
-                        cursor = frame_end;
-                        continue;
-                    }
-                    return AacConfigurationProbe::Disproved {
-                        reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
-                    };
-                }
-                parsed.map(|parsed| {
-                    parsed.program_config_matches
-                        && (!complete_frame_only || parsed.supported_arib_layout)
-                })
-            };
-            if complete_frame_only && checked != Some(true) {
+            if require_verified_pce && !checked {
                 return AacConfigurationProbe::Invalid {
                     reason: "PCEとADTSの音声要素を照合できません",
                 };
@@ -790,36 +673,57 @@ pub fn probe_adts_configuration_with_observed_layout(
             config.extend_from_slice(&payload[pce.comment_range]);
             (pce.channel_count, config)
         };
-        return AacConfigurationProbe::Ready {
-            configuration: AacAdtsConfiguration {
-                audio_object_type: object_type,
-                sampling_frequency: frequency,
-                extension_sampling_frequency: None,
-                channel_configuration: configuration,
-                channel_count,
-                audio_specific_config_hex: hex(&config_bytes),
-            },
-        };
+    AacConfigurationProbe::Ready {
+        configuration: AacAdtsConfiguration {
+            audio_object_type: object_type,
+            sampling_frequency: frequency,
+            extension_sampling_frequency: None,
+            channel_configuration: configuration,
+            channel_count,
+            audio_specific_config_hex: hex(&config_bytes),
+        },
     }
-    AacConfigurationProbe::Pending
+}
+
+// 全体観測が未判定でも、採用しないPCEを含めて確定できる破損だけを補足する。
+fn disproves_leading_program_config(bytes: &[u8], header: &aac_elements::AdtsHeader) -> bool {
+    let payload = &bytes[header.payload..];
+    let mut bits = AudioConfigBits {
+        bytes: payload,
+        offset: 7,
+    };
+    let object_type = bits.read(2).map(|value| value as i32);
+    let frequency_index = bits.read(4).map(|value| value as i32);
+    if object_type.is_some_and(|value| value != header.configuration.profile)
+        || frequency_index
+            .is_some_and(|value| value != header.configuration.sampling_frequency_index)
+    {
+        return true;
+    }
+    bits.offset = 3;
+    let mut duplicate_tag = false;
+    let pce = read_program_config(&mut bits, true, true, &mut duplicate_tag);
+    duplicate_tag
+        || pce.is_some_and(|pce| {
+            let end = pce.comment_range.end;
+            end >= payload.len()
+                || (end + 1 == payload.len() && payload[end] >> 5 != 7)
+                || aac_elements::disproves_tail_after_pce(bytes, header, end)
+        })
 }
 
 fn elements_without_pce(
     bytes: &[u8],
-    cursor: usize,
     header: &aac_elements::AdtsHeader,
     observation: Option<AacProbeObservation>,
 ) -> Option<[(u8, u8); 2]> {
-    let frame_end = cursor + header.length;
-    if cursor == 0 && frame_end == bytes.len() {
-        if let Some(order) = observation
-            .filter(|observed| observed.configuration == header.configuration)
-            .and_then(|observed| observed.element_order)
-        {
-            return Some(unpack_element_order(order));
-        }
+    if let Some(order) = observation
+        .filter(|observed| observed.configuration == header.configuration)
+        .and_then(|observed| observed.element_order)
+    {
+        return Some(unpack_element_order(order));
     }
-    let frame = aac_elements::parse_frame_with_header(&bytes[cursor..frame_end], header)?;
+    let frame = aac_elements::parse_frame_with_header(bytes, header)?;
     frame
         .program_config
         .is_none()
@@ -1784,30 +1688,23 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_adts_does_not_inspect_the_payload() {
-        // 固定構成の照会にはヘッダだけで足りる。本文を確認する入口は完成まで待つ。
+    fn incomplete_adts_does_not_authorize_configuration() {
         let fixed = [0xff, 0xf1, 0x4d, 0xc0, 1, 0x3f, 0xfc];
-        assert!(matches!(
-            probe_adts_configuration(&fixed, None, false),
-            AacConfigurationProbe::Ready { .. }
-        ));
-        assert!(matches!(
-            probe_adts_configuration_with_observed_layout(&fixed, None, false, None, true),
-            AacConfigurationProbe::Pending
-        ));
         let mut incomplete = DUAL_MONO_ADTS[..9].to_vec();
         incomplete[8] = 0xff;
-        for complete_frame_only in [false, true] {
-            assert!(matches!(
-                probe_adts_configuration_with_observed_layout(
-                    &incomplete,
-                    None,
-                    false,
-                    None,
-                    complete_frame_only
-                ),
-                AacConfigurationProbe::Pending
-            ));
+        for frame in [&fixed[..], &incomplete[..]] {
+            for require_verified_pce in [false, true] {
+                assert!(matches!(
+                    probe_adts_configuration_with_observed_layout(
+                        frame,
+                        None,
+                        false,
+                        None,
+                        require_verified_pce
+                    ),
+                    AacConfigurationProbe::Pending
+                ));
+            }
         }
     }
 
@@ -2075,8 +1972,7 @@ mod tests {
             ));
             assert!(matches!(
                 probe_adts_configuration(&[invalid, verified_program].concat(), None, false),
-                AacConfigurationProbe::Ready { configuration }
-                    if configuration.audio_specific_config_hex == "118004c40400200003ac1043"
+                AacConfigurationProbe::Pending
             ));
         }
         let mut reserved_frequency = DUAL_MONO_ADTS.to_vec();
@@ -2268,7 +2164,7 @@ mod tests {
         later.extend_from_slice(DUAL_MONO_ADTS);
         assert!(matches!(
             probe_adts_configuration(&later, None, false),
-            AacConfigurationProbe::Ready { .. }
+            AacConfigurationProbe::Pending
         ));
         assert!(matches!(
             probe_adts_configuration(&DUAL_MONO_ADTS[..13], None, false),
