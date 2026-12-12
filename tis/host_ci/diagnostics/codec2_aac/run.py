@@ -158,6 +158,17 @@ def validate(baseline, patched):
     recovery = rows(patched, "ps_flush_fault")
     check(len(recovery) == 13 and recovery == rows(baseline, "ps_flush_fault"),
           "recovered PS work size/PTS/format differs from LineageOS")
+    for codec in ("lc", "ps"):
+        reference = f"{codec}_pool_0"
+        expected = read_pcm(baseline, reference)
+        for failures in (0, 1, 2):
+            name = f"{codec}_pool_{failures}"
+            check(read_pcm(baseline, name) == read_pcm(patched, name) == expected and any(expected),
+                  name + ": flush after allocation failure changed PCM")
+            check(rows(baseline, name) == rows(patched, name) == rows(baseline, reference),
+                  name + ": flush after allocation failure changed work metadata")
+            check((baseline / (name + ".flush")).read_text() == (patched / (name + ".flush")).read_text(),
+                  name + ": flush after allocation failure changed FDK drain count")
     layout_after_flush = rows(patched, "layout4_flush")
     check(len(layout_after_flush) == 12 and
           all(tuple(row[3:7]) == (48000, 4, 0x30C, 4096) for row in layout_after_flush),

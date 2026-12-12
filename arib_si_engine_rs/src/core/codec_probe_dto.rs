@@ -54,7 +54,6 @@ pub struct AacFramePresentationDto {
     pub element_order: Option<i32>,
     pub has_program_config: bool,
     pub fixed_adts_configuration: bool,
-    pub verified_program_config: bool,
     pub in_band_configuration: Option<AacAdtsConfigurationDto>,
 }
 
@@ -97,7 +96,6 @@ impl AacFramePresentationDto {
             element_order: None,
             has_program_config: false,
             fixed_adts_configuration: false,
-            verified_program_config: false,
             in_band_configuration: None,
         }
     }

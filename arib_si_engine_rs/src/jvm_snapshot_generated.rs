@@ -305,7 +305,7 @@ pub(super) fn aac_frame_to_java<'local>(
     let result = new_generated(
         env,
         "AacFramePresentationDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZZLcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/AacProbeStatusDto;Lcom/maleicacid/tvinput/aribsi/generated/AdtsConfigurationDto;Ljava/lang/Boolean;Lcom/maleicacid/tvinput/aribsi/generated/AacFrontPairDto;Ljava/lang/Integer;ZZLcom/maleicacid/tvinput/aribsi/generated/AacAdtsConfigurationDto;)V",
         &[
             JValue::Object(&status),
             JValue::Object(&configuration),
@@ -314,7 +314,6 @@ pub(super) fn aac_frame_to_java<'local>(
             JValue::Object(&element_order),
             JValue::Bool(u8::from(value.has_program_config)),
             JValue::Bool(u8::from(value.fixed_adts_configuration)),
-            JValue::Bool(u8::from(value.verified_program_config)),
             JValue::Object(&in_band_configuration),
         ],
     );

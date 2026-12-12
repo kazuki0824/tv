@@ -164,7 +164,7 @@ internal object CodecFormatPolicy {
         bytes: ByteArray,
         facts: AribCodecFacts,
         inferMissingPceLayout: Boolean = false,
-        observed: AacFramePresentationDto? = null,
+        requireVerifiedPce: Boolean = false,
     ): AribAacConfiguration? {
         if (!facts.resolved) throw UnsupportedCodecFormat("未解決のAAC記述子です")
         return try {
@@ -172,13 +172,23 @@ internal object CodecFormatPolicy {
                 bytes,
                 facts.audioConfigHex,
                 inferMissingPceLayout,
-                observed,
-                requireVerifiedPce = observed?.hasProgramConfig == true && observed.configuration?.channelConfiguration == 0,
+                requireVerifiedPce,
             )
         } catch (error: IllegalArgumentException) {
             throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
         }
     }
+
+    fun observedAacConfiguration(
+        observed: AacFramePresentationDto,
+        facts: AribCodecFacts,
+        inferMissingPceLayout: Boolean,
+    ): AribAacConfiguration? =
+        try {
+            NativeAribSiParser.configurationFromObservation(observed, facts.audioConfigHex, inferMissingPceLayout)
+        } catch (error: IllegalArgumentException) {
+            throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
+        }
 
     @Suppress("MagicNumber")
     internal fun aacAudioFormat(

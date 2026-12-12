@@ -3711,8 +3711,8 @@ class PlaybackFilterAdmissionTest {
         val observed48 = parser.adtsPresentation(stereo48)
         assertEquals(48_000, parser.configurationFromObservation(observed48)?.samplingFrequency)
         assertEquals(false, parser.adtsPresentation(stereo32).dualMono)
-        assertNull(parser.probeAacConfiguration(byteArrayOf(), null, observed = observed48))
-        assertEquals(32_000, parser.probeAacConfiguration(stereo32, null, observed = observed48)?.samplingFrequency)
+        assertNull(parser.probeAacConfiguration(byteArrayOf(), null))
+        assertEquals(32_000, parser.probeAacConfiguration(stereo32, null)?.samplingFrequency)
         val dual48 = byteArrayOf(-1, -8, 76, 0, 2, 32, 4, 94, 87, 0, -56, 0, 0, 22, 64, 0, 56)
 
         fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -6252,6 +6252,33 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Test
+    fun completeAdtsProbeUsesEachAuEvenWhenHeadersAgree() {
+        val parser = NativeAribSiParser
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        val surround = aacBytes("fff84c0002e004fe7f20640001900002264000190000e0")
+        val dualObservation = parser.adtsPresentation(dual)
+        val surroundObservation = parser.adtsPresentation(surround)
+        assertEquals(dualObservation.configuration, surroundObservation.configuration)
+        val cases = listOf(Triple(dual, dualObservation, 2), Triple(surround, surroundObservation, 4))
+        for ((au, observed, channels) in cases) {
+            val projected = parser.configurationFromObservation(observed, inferMissingPceLayout = true)
+            val probed = parser.probeAacConfiguration(au, null, inferMissingPceLayout = true)
+            assertEquals(channels, projected?.channelCount)
+            assertEquals(projected, probed)
+        }
+        val valid = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
+        val corrupt = aacBytes("fff84c00038004799fa0988080040000206400019000000c80007000")
+        val verified = parser.adtsPresentation(valid)
+        assertEquals(3, parser.configurationFromObservation(verified)?.channelCount)
+        assertEquals(verified.configuration, parser.adtsPresentation(corrupt).configuration)
+        assertTrue(
+            assertFailsWith<AacConfigurationProbeException> {
+                parser.probeAacConfiguration(corrupt, null, requireVerifiedPce = true)
+            }.disproved,
+        )
+    }
+
     private fun verifyAacConfigurationAcrossJni(
         dual: ByteArray,
         stereo: ByteArray,
@@ -8357,19 +8384,53 @@ class PlaybackFilterAdmissionTest {
         }
 
         @Implementation
-        @Suppress("LongParameterList")
         fun nativeProbeAacConfiguration(
             adts: ByteArray,
             asc: ByteArray?,
             inferMissingPceLayout: Boolean,
+            requireVerifiedPce: Boolean,
+        ): AacConfigurationProbeDto {
+            failAacConfiguration(asc, inferMissingPceLayout, requireVerifiedPce)
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeProbeAacConfiguration",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, adts),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inferMissingPceLayout),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, requireVerifiedPce),
+            )
+        }
+
+        @Implementation
+        @Suppress("LongParameterList")
+        fun nativeConfigurationFromAacObservation(
+            asc: ByteArray?,
             mpegId: Int,
             profile: Int,
             samplingFrequencyIndex: Int,
             channelConfiguration: Int,
-            observedElementOrder: Int,
-            verifiedProgramConfig: Boolean,
-            requireVerifiedPce: Boolean,
+            elementOrder: Int,
         ): AacConfigurationProbeDto {
+            failAacConfiguration(asc, inferMissingPceLayout = true, requireVerifiedPce = false)
+            return Shadow.directlyOn(
+                parser,
+                NativeAribSiParser.Companion::class.java,
+                "nativeConfigurationFromAacObservation",
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, elementOrder),
+            )
+        }
+
+        private fun failAacConfiguration(
+            asc: ByteArray?,
+            inferMissingPceLayout: Boolean,
+            requireVerifiedPce: Boolean,
+        ) {
             val failure =
                 when {
                     requireVerifiedPce && failNextRecovery.getAndSet(false) -> "構成回復の障害注入"
@@ -8378,21 +8439,6 @@ class PlaybackFilterAdmissionTest {
                     else -> null
                 }
             if (failure != null) throw NativeSiException("JNI_INPUT", failure)
-            return Shadow.directlyOn(
-                parser,
-                NativeAribSiParser.Companion::class.java,
-                "nativeProbeAacConfiguration",
-                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, adts),
-                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, asc),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, inferMissingPceLayout),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, mpegId),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, profile),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, samplingFrequencyIndex),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, channelConfiguration),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, observedElementOrder),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, verifiedProgramConfig),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, requireVerifiedPce),
-            )
         }
 
         @Implementation
