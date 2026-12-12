@@ -3,15 +3,26 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.MediaFormat
+import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import org.junit.Test
 
 class PlaybackPtsAndBudgetContractTest {
+    private fun adtsAudioFormat(
+        bytes: ByteArray,
+        facts: AribCodecFacts,
+        codec: String,
+    ): MediaFormat? {
+        val config = CodecFormatPolicy.adtsAudioConfiguration(bytes, facts) ?: return null
+        return CodecFormatPolicy.aacAudioFormat(config, codec)
+    }
+
     @Test fun pceBootstrapsDualMonoThroughTheSharedNativeParser() {
         fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val adts = bytes("fff14c0002fffca0990000000201ab0000000010000038")
         val format =
             requireNotNull(
-                CodecFormatPolicy.adtsAudioFormat(
+                adtsAudioFormat(
                     adts,
                     com.maleicacid.tvinput.aribsi
                         .AribCodecFacts(),
@@ -24,7 +35,7 @@ class PlaybackPtsAndBudgetContractTest {
         val actual = ByteArray(config.remaining()).also(config::get)
         check(actual.contentEquals(bytes("118004c80000001001ab")))
         check(
-            CodecFormatPolicy.adtsAudioFormat(
+            adtsAudioFormat(
                 adts.copyOf(13),
                 com.maleicacid.tvinput.aribsi
                     .AribCodecFacts(),
@@ -33,7 +44,7 @@ class PlaybackPtsAndBudgetContractTest {
         )
         check(
             runCatching {
-                CodecFormatPolicy.adtsAudioFormat(
+                adtsAudioFormat(
                     ByteArray(65537),
                     com.maleicacid.tvinput.aribsi
                         .AribCodecFacts(),
@@ -55,14 +66,14 @@ class PlaybackPtsAndBudgetContractTest {
                     com.maleicacid.tvinput.aribsi
                         .AribAudioConfigHeader(5, 24000, 2, 48000, 2),
             )
-        val format = requireNotNull(CodecFormatPolicy.adtsAudioFormat(bytes, facts, "HE-AAC"))
+        val format = requireNotNull(adtsAudioFormat(bytes, facts, "HE-AAC"))
         check(format.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) == 48000)
         check(format.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) == 2)
         check(format.getInteger(android.media.MediaFormat.KEY_PROFILE) == android.media.MediaCodecInfo.CodecProfileLevel.AACObjectHE)
         val csd = requireNotNull(format.getByteBuffer("csd-0"))
         check(csd.get() == 0x2b.toByte() && csd.get() == 0x11.toByte() && csd.get() == 0x88.toByte() && csd.get() == 0.toByte())
         val mismatch = facts.copy(audioConfigHex = "1210")
-        check(runCatching { CodecFormatPolicy.adtsAudioFormat(bytes, mismatch, "HE-AAC") }.exceptionOrNull() is UnsupportedCodecFormat)
+        check(runCatching { adtsAudioFormat(bytes, mismatch, "HE-AAC") }.exceptionOrNull() is UnsupportedCodecFormat)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -73,7 +84,7 @@ class PlaybackPtsAndBudgetContractTest {
         val facts =
             com.maleicacid.tvinput.aribsi
                 .AribCodecFacts()
-        val format = requireNotNull(CodecFormatPolicy.adtsAudioFormat(bytes, facts, "AAC"))
+        val format = requireNotNull(adtsAudioFormat(bytes, facts, "AAC"))
         check(format.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) == 8)
         check(format.getInteger(android.media.MediaFormat.KEY_AAC_PROFILE) == android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC)
         val pce =
@@ -81,10 +92,10 @@ class PlaybackPtsAndBudgetContractTest {
                 it[2] = 0x4c
                 it[3] = 0
             }
-        check(CodecFormatPolicy.adtsAudioFormat(pce, facts, "AAC") == null)
-        check(CodecFormatPolicy.adtsAudioFormat(bytes.copyOf(7), facts, "AAC") == null)
+        check(adtsAudioFormat(pce, facts, "AAC") == null)
+        check(adtsAudioFormat(bytes.copyOf(7), facts, "AAC") == null)
         val reservedFrequency = bytes.copyOf().also { it[2] = 0x7d }
-        check(CodecFormatPolicy.adtsAudioFormat(reservedFrequency, facts, "AAC") == null)
+        check(adtsAudioFormat(reservedFrequency, facts, "AAC") == null)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

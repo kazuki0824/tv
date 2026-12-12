@@ -577,10 +577,7 @@ pub fn probe_adts_configuration_with_observed_layout(
     if let Some(configuration) = supplied_config {
         return AacConfigurationProbe::Ready { configuration };
     }
-    let prefix = [
-        (object_type << 3) | (frequency_index >> 1),
-        ((frequency_index & 1) << 7) | (configuration << 3),
-    ];
+    let prefix = adts_asc_prefix(&header);
     let (channel_count, config_bytes) =
         if let Some(count) = channel_count_for_configuration(configuration) {
             (count, prefix.to_vec())
@@ -661,17 +658,7 @@ pub fn probe_adts_configuration_with_observed_layout(
                     reason: "PCEとADTSの音声要素を照合できません",
                 };
             }
-            let mut config = prefix.to_vec();
-            let mut output_bit = 16usize;
-            append_config_bits(
-                &mut config,
-                &mut output_bit,
-                payload,
-                pce.fields_start..pce.fields_end,
-            );
-            // ASC基準のbyte alignment後、元のcomment長とbytesを保つ。
-            config.extend_from_slice(&payload[pce.comment_range]);
-            (pce.channel_count, config)
+            (pce.channel_count, encode_pce_asc(prefix, payload, &pce))
         };
     AacConfigurationProbe::Ready {
         configuration: AacAdtsConfiguration {
@@ -683,6 +670,30 @@ pub fn probe_adts_configuration_with_observed_layout(
             audio_specific_config_hex: hex(&config_bytes),
         },
     }
+}
+
+fn adts_asc_prefix(header: &aac_elements::AdtsHeader) -> [u8; 2] {
+    let object_type = header.configuration.profile as u8 + 1;
+    let frequency_index = header.configuration.sampling_frequency_index as u8;
+    let configuration = header.configuration.channel_configuration as u8;
+    [
+        (object_type << 3) | (frequency_index >> 1),
+        ((frequency_index & 1) << 7) | (configuration << 3),
+    ]
+}
+
+fn encode_pce_asc(prefix: [u8; 2], payload: &[u8], pce: &ProgramConfig<'_>) -> Vec<u8> {
+    let mut config = prefix.to_vec();
+    let mut output_bit = 16usize;
+    append_config_bits(
+        &mut config,
+        &mut output_bit,
+        payload,
+        pce.fields_start..pce.fields_end,
+    );
+    // ASC基準のbyte alignment後、元のcomment長とbytesを保つ。
+    config.extend_from_slice(&payload[pce.comment_range.clone()]);
+    config
 }
 
 // 全体観測が未判定でも、採用しないPCEを含めて確定できる破損だけを補足する。
@@ -1305,6 +1316,39 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         && parsed
             .as_ref()
             .is_some_and(|parsed| parsed.program_config.is_none());
+    let in_band_configuration = if header.raw_data_blocks == 0 && configuration.profile == 1 {
+        let prefix = adts_asc_prefix(&header);
+        let channel_configuration = configuration.channel_configuration as u8;
+        let confirmed_pce = (channel_configuration == 0
+            && verified_program_config
+            && header.starts_with_program_config(frame))
+        .then(|| parsed.as_ref()?.program_config.as_ref())
+        .flatten();
+        let asc = if fixed_adts_configuration {
+            channel_count_for_configuration(channel_configuration)
+                .map(|count| (count, hex(&prefix)))
+        } else {
+            confirmed_pce.map(|pce| {
+                (
+                    pce.channel_count,
+                    hex(&encode_pce_asc(prefix, &frame[header.payload..], pce)),
+                )
+            })
+        };
+        asc.map(|(channel_count, audio_specific_config_hex)| {
+            AacAdtsConfiguration {
+                audio_object_type: 2,
+                sampling_frequency: header.sampling_frequency,
+                extension_sampling_frequency: None,
+                channel_configuration,
+                channel_count,
+                audio_specific_config_hex,
+            }
+            .into()
+        })
+    } else {
+        None
+    };
     let (dual_mono, front_pair, element_order, has_program_config) = match parsed {
         Some(parsed) => {
             let dual_mono = parsed.presentation == AacPresentation::DualMono;
@@ -1339,6 +1383,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
         has_program_config,
         fixed_adts_configuration,
         verified_program_config,
+        in_band_configuration,
     }
 }
 
@@ -1900,6 +1945,13 @@ mod tests {
             let result = frame_presentation_dto(&mono);
             assert_eq!(result.dual_mono, in_scope.then_some(false), "{rate} Hz");
             assert_eq!(result.fixed_adts_configuration, in_scope, "{rate} Hz");
+            assert_eq!(
+                result
+                    .in_band_configuration
+                    .map(|config| config.sampling_frequency),
+                in_scope.then_some(rate as i32),
+                "{rate} Hz"
+            );
             let mut mpeg4 = mono;
             mpeg4[1] = 0xf1;
             let result = frame_presentation_dto(&mpeg4);
@@ -1919,6 +1971,22 @@ mod tests {
         let presentation = frame_presentation_dto(DUAL_MONO_ADTS);
         assert_eq!(presentation.dual_mono, None);
         assert!(presentation.has_program_config);
+        assert!(presentation.in_band_configuration.is_none());
+        // 終端付きの2/2は、同一の走査で得たPCEから規格のASCを組み立てる。
+        let complete_pce = [
+            0xff, 0xf8, 0x4c, 0x00, 0x03, 0xc0, 0x04, 0x76, 0xf1, 0xa0, 0x98, 0x80, 0x80, 0x04,
+            0x22, 0x00, 0x20, 0x64, 0x00, 0x01, 0x90, 0x00, 0x02, 0x26, 0x40, 0x00, 0x19, 0x00,
+            0x00, 0xe0,
+        ];
+        let observed = frame_presentation_dto(&complete_pce);
+        assert!(observed.verified_program_config);
+        assert_eq!(
+            observed
+                .in_band_configuration
+                .unwrap()
+                .audio_specific_config_hex,
+            "118004c40400211000",
+        );
         let recover = |frame: &[u8]| {
             probe_adts_configuration_with_observed_layout(frame, None, false, None, true)
         };

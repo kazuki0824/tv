@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import android.util.Log
+import com.maleicacid.tvinput.aribsi.generated.AacAdtsConfigurationDto
 import com.maleicacid.tvinput.aribsi.generated.AacConfigurationMatchDto
 import com.maleicacid.tvinput.aribsi.generated.AacFramePresentationDto
 import com.maleicacid.tvinput.aribsi.generated.AacFrontPairDto
@@ -353,6 +354,7 @@ class NativeAribSiParser : AutoCloseable {
             observed: AacFramePresentationDto? = null,
             requireVerifiedPce: Boolean = false,
         ): AribAacConfiguration? {
+            if (ascHex == null) observed?.inBandConfiguration?.let { return it.toAacConfiguration() }
             val adtsConfiguration = observed?.configuration
             val result =
                 nativeProbeAacConfiguration(
@@ -377,18 +379,21 @@ class NativeAribSiParser : AutoCloseable {
                 }
 
                 com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Ready -> {
-                    val configuration = checkNotNull(result.configuration)
-                    AribAacConfiguration(
-                        configuration.audioObjectType,
-                        configuration.samplingFrequency,
-                        configuration.extensionSamplingFrequency,
-                        configuration.channelConfiguration,
-                        configuration.channelCount,
-                        codecConfigBytes(configuration.audioSpecificConfigHex, 512),
-                    )
+                    checkNotNull(result.configuration).toAacConfiguration()
                 }
             }
         }
+
+        @Suppress("MagicNumber")
+        private fun AacAdtsConfigurationDto.toAacConfiguration(): AribAacConfiguration =
+            AribAacConfiguration(
+                audioObjectType,
+                samplingFrequency,
+                extensionSamplingFrequency,
+                channelConfiguration,
+                channelCount,
+                codecConfigBytes(audioSpecificConfigHex, 512),
+            )
 
         @JvmStatic private external fun configuredFrontPair(asc: ByteArray): AacFrontPairDto?
 
