@@ -478,7 +478,7 @@ index 0000000..5c2893d
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..fb084fb 100644
+index c770d0c..ad91ba7 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -20,7 +20,6 @@
@@ -583,12 +583,12 @@ index c770d0c..fb084fb 100644
                  return [buffer = createLinearBuffer(block, 0, bufferSize)](
                          const std::unique_ptr<C2Work> &work) {
                      work->result = C2_OK;
-@@ -574,6 +586,59 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -574,6 +586,75 @@ void C2SoftAacDec::drainRingBuffer(
      }
  }
 
-+// FDKのASC解析を使い、AAC-LCのコアと明示された拡張構成を取得する。
-+static int readLcConfiguration(const UCHAR *data, size_t size, CSAudioSpecificConfig &asc) {
++// FDKのASC解析から既存のAAC系デコーダの出力寸法を判定する。
++static int readAacConfiguration(const UCHAR *data, size_t size, CSAudioSpecificConfig &asc) {
 +    // transportDec_OutOfBandConfigと同じ大きさのバッファを使う。
 +    UCHAR buffer[1024]{};
 +    if (size > sizeof(buffer)) return 0;
@@ -596,9 +596,17 @@ index c770d0c..fb084fb 100644
 +    FDK_BITSTREAM bits;
 +    FDKinitBitStream(&bits, buffer, sizeof(buffer), size * 8);
 +    CSTpCallBacks callbacks{};
-+    if (AudioSpecificConfig_Parse(&asc, &bits, 1, &callbacks, AC_CM_DET_CFG_CHANGE, 0,
-+                                  AOT_NULL_OBJECT) != TRANSPORTDEC_OK ||
-+            asc.m_aot != AOT_AAC_LC) {
++    const auto status = AudioSpecificConfig_Parse(&asc, &bits, 1, &callbacks, AC_CM_DET_CFG_CHANGE, 0,
++                                                   AOT_NULL_OBJECT);
++    // ELD-SBRではFDKがSBR callbackを要求する前に、コアと拡張レートまで読んでいる。
++    // ここではヘッダの寸法だけを使い、受理と拡張の適用はConfigRawに委ねる。
++    const bool eldSbrHeader = status == TRANSPORTDEC_UNSUPPORTED_FORMAT && asc.m_aot == AOT_ER_AAC_ELD &&
++            asc.m_sc.m_eldSpecificConfig.m_sbrPresentFlag == 1 &&
++            static_cast<int>(FDKgetValidBits(&bits)) >= 0;
++    if (status != TRANSPORTDEC_OK && !eldSbrHeader) {
++        return 0;
++    }
++    if (asc.m_aot != AOT_AAC_LC && asc.m_aot != AOT_ER_AAC_LD && asc.m_aot != AOT_ER_AAC_ELD) {
 +        return 0;
 +    }
 +    if (asc.m_channelConfiguration != 0) {
@@ -611,22 +619,30 @@ index c770d0c..fb084fb 100644
 +    return channels == 3 || channels == 4;
 +}
 +
-+static bool changesLcOutputGeometry(const CSAudioSpecificConfig &asc, int coreChannels,
-+                                    const CStreamInfo &current, int maxChannels) {
-+    const bool sameCore = current.aot == AOT_AAC_LC && current.aacNumChannels == coreChannels &&
++static bool changesAacOutputGeometry(const CSAudioSpecificConfig &asc, int coreChannels,
++                                     const CStreamInfo &current, int maxChannels) {
++    const bool sameLcCore = asc.m_aot == AOT_AAC_LC && current.aot == AOT_AAC_LC &&
++            current.aacNumChannels == coreChannels &&
 +            current.aacSampleRate == static_cast<int>(asc.m_samplingFrequency) &&
 +            current.aacSamplesPerFrame == static_cast<int>(asc.m_samplesPerFrame);
 +    // 拡張を宣言しない同じLCコアでは、AUで検出済みの暗黙SBR/PSを維持する。
-+    if (sameCore && asc.m_extensionAudioObjectType == AOT_NULL_OBJECT &&
++    if (sameLcCore && asc.m_extensionAudioObjectType == AOT_NULL_OBJECT &&
 +            current.extAot == AOT_NULL_OBJECT) {
 +        return false;
 +    }
 +
-+    const bool sbr = asc.m_sbrPresentFlag == 1;
++    const bool sbr = (asc.m_aot == AOT_ER_AAC_ELD ? asc.m_sc.m_eldSpecificConfig.m_sbrPresentFlag :
++                                                    asc.m_sbrPresentFlag) == 1;
 +    const int rate = sbr ? asc.m_extensionSamplingFrequency : asc.m_samplingFrequency;
-+    const int frameSize = asc.m_samplesPerFrame * rate / asc.m_samplingFrequency;
++    int frameSize = asc.m_samplesPerFrame * rate / asc.m_samplingFrequency;
++    if (asc.m_aot == AOT_ER_AAC_ELD) {
++        const int downscaledRate = asc.m_sc.m_eldSpecificConfig.m_downscaledSamplingFrequency;
++        if (downscaledRate > 0) {
++            frameSize = frameSize * downscaledRate / asc.m_samplingFrequency;
++        }
++    }
 +    // FDKはLCの単一SCEにSBRを適用すると、PSを許す出力上限で2chを出力できる。
-+    const int sourceChannels = sbr && coreChannels == 1 ? 2 : coreChannels;
++    const int sourceChannels = asc.m_aot == AOT_AAC_LC && sbr && coreChannels == 1 ? 2 : coreChannels;
 +    // 上限で1/2chに縮退した旧PCMには3/4chの位置順を適用しない。
 +    const bool layoutCoreChanges = needsMpegOrder(current.numChannels) &&
 +            current.aacNumChannels != coreChannels;
@@ -643,7 +659,7 @@ index c770d0c..fb084fb 100644
  void C2SoftAacDec::process(
          const std::unique_ptr<C2Work> &work,
          const std::shared_ptr<C2BlockPool> &pool) {
-@@ -584,6 +649,7 @@ void C2SoftAacDec::process(
+@@ -584,6 +665,7 @@ void C2SoftAacDec::process(
      work->worklets.front()->output.flags = work->input.flags;
 
      if (mSignalledError) {
@@ -651,7 +667,7 @@ index c770d0c..fb084fb 100644
          return;
      }
 
-@@ -610,15 +676,44 @@ void C2SoftAacDec::process(
+@@ -610,15 +692,44 @@ void C2SoftAacDec::process(
          codecConfig = true;
      }
  #endif
@@ -676,11 +692,11 @@ index c770d0c..fb084fb 100644
 +
      if (codecConfig && size > 0u) {
 -        // const_cast because of libAACdec method signature.
-+        CSAudioSpecificConfig asc;
-+        const int channels = readLcConfiguration(view.data() + offset, size, asc);
-+        const bool useMpegOrder = needsMpegOrder(channels);
++        CSAudioSpecificConfig asc{};
++        const int channels = readAacConfiguration(view.data() + offset, size, asc);
++        const bool useMpegOrder = needsMpegOrder(channels) && asc.m_aot == AOT_AAC_LC;
 +        const bool geometryChanges = channels > 0 &&
-+                changesLcOutputGeometry(asc, channels, *mStreamInfo, mAppliedMaxChannels);
++                changesAacOutputGeometry(asc, channels, *mStreamInfo, mAppliedMaxChannels);
 +        const bool layoutMappingChanges = needsMpegOrder(mStreamInfo->numChannels) &&
 +                useMpegOrder != mUsesMpegOrder;
 +        if (mStreamInfo->numChannels > 0 && (geometryChanges || layoutMappingChanges) &&
@@ -702,7 +718,7 @@ index c770d0c..fb084fb 100644
 
          if (decoderErr != AAC_DEC_OK) {
              ALOGE("aacDecoder_ConfigRaw decoderErr = 0x%4.4x", decoderErr);
-@@ -626,6 +721,8 @@ void C2SoftAacDec::process(
+@@ -626,6 +737,8 @@ void C2SoftAacDec::process(
              work->result = C2_CORRUPTED;
              return;
          }
@@ -711,7 +727,7 @@ index c770d0c..fb084fb 100644
          work->worklets.front()->output.flags = work->input.flags;
          work->worklets.front()->output.ordinal = work->input.ordinal;
          work->worklets.front()->output.buffers.clear();
-@@ -635,8 +732,6 @@ void C2SoftAacDec::process(
+@@ -635,8 +748,6 @@ void C2SoftAacDec::process(
      Info inInfo;
      inInfo.frameIndex = work->input.ordinal.frameIndex.peeku();
      inInfo.timestamp = work->input.ordinal.timestamp.peeku();
@@ -720,7 +736,7 @@ index c770d0c..fb084fb 100644
      while (size > 0u) {
          ALOGV("size = %zu", size);
          if (mIntf->isAdts()) {
-@@ -744,11 +839,6 @@ void C2SoftAacDec::process(
+@@ -744,11 +855,6 @@ void C2SoftAacDec::process(
          ALOGV("AAC decoder using MPEG-D DRC album mode %d", albumMode);
          aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
 
@@ -732,7 +748,7 @@ index c770d0c..fb084fb 100644
          mDrcWrap.update();
 
          UINT inBufferUsedLength = inBufferLength[0] - bytesValid[0];
-@@ -765,18 +855,14 @@ void C2SoftAacDec::process(
+@@ -765,18 +871,14 @@ void C2SoftAacDec::process(
                  break;
              }
 
@@ -751,7 +767,7 @@ index c770d0c..fb084fb 100644
 
              if (decoderErr != AAC_DEC_OK) {
                  ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -792,6 +878,11 @@ void C2SoftAacDec::process(
+@@ -792,6 +894,11 @@ void C2SoftAacDec::process(
              size_t numOutBytes =
                  mStreamInfo->frameSize * sizeof(int16_t) * mStreamInfo->numChannels;
 
@@ -763,7 +779,7 @@ index c770d0c..fb084fb 100644
              if (decoderErr == AAC_DEC_OK) {
                  if (!outputDelayRingBufferPutSamples(tmpOutBuffer,
                          mStreamInfo->frameSize * mStreamInfo->numChannels)) {
-@@ -816,11 +907,6 @@ void C2SoftAacDec::process(
+@@ -816,11 +923,6 @@ void C2SoftAacDec::process(
 
                  aacDecoder_SetParam(mAACDecoder, AAC_TPDEC_CLEAR_BUFFER, 1);
 
@@ -775,7 +791,7 @@ index c770d0c..fb084fb 100644
                  // fall through
              }
 
-@@ -845,15 +931,15 @@ void C2SoftAacDec::process(
+@@ -845,15 +947,15 @@ void C2SoftAacDec::process(
                      // mSignalledError = true;
                  // }
              } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
@@ -794,7 +810,7 @@ index c770d0c..fb084fb 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -970,7 +1056,7 @@ void C2SoftAacDec::process(
+@@ -970,7 +1072,7 @@ void C2SoftAacDec::process(
      }
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
@@ -803,7 +819,7 @@ index c770d0c..fb084fb 100644
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
          int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1065,15 @@ void C2SoftAacDec::process(
+@@ -979,11 +1081,15 @@ void C2SoftAacDec::process(
          }
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
@@ -821,7 +837,7 @@ index c770d0c..fb084fb 100644
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
      }
-@@ -1004,8 +1094,12 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1004,8 +1110,12 @@ c2_status_t C2SoftAacDec::drainInternal(
 
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
 
@@ -835,7 +851,7 @@ index c770d0c..fb084fb 100644
 
      if (eos) {
          auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1034,93 +1128,44 @@ c2_status_t C2SoftAacDec::drain(
+@@ -1034,93 +1144,44 @@ c2_status_t C2SoftAacDec::drain(
  }
 
  c2_status_t C2SoftAacDec::onFlush_sm() {

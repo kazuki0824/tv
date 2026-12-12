@@ -328,13 +328,13 @@ int main(int argc, char** argv) {
             }
         }
         auto saveCsdChange = [&](const std::string& name, const Encoded& first, const Encoded& second,
-                                 int limit = 8) {
+                                 int limit = 8, bool keepsGeometry = false) {
             Session switched(limit);
             switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; i++) switched.frame(first, i);
             const auto beforeSwitch = flushDecodeCalls;
             switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
-            if (limit <= 2) need(flushDecodeCalls == beforeSwitch, "limited output drained on CSD");
+            if (keepsGeometry) need(flushDecodeCalls == beforeSwitch, "unchanged PCM geometry drained on CSD");
             for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
             switched.save(dir, name);
         };
@@ -355,29 +355,38 @@ int main(int argc, char** argv) {
             }
             limited.save(dir, name + "_limit" + std::to_string(old) + "-" + std::to_string(next));
         };
-        auto saveFixedLimit = [&](const std::string& name, const Encoded& encoded, int limit, int frames) {
+        auto saveFixedLimit = [&](const std::string& name, const Encoded& encoded, int limit,
+                                  int start, int end) {
             Session fixed(limit);
             fixed.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
-            for (int i = 0; i < frames; i++) fixed.frame(encoded, i, i == frames - 1);
+            for (int i = start; i < end; i++) fixed.frame(encoded, i, i == end - 1);
             fixed.save(dir, name);
         };
         auto savePrefix = [&](const std::string& name, const Encoded& encoded, int limit) {
-            saveFixedLimit(name + "_prefix" + std::to_string(limit), encoded, limit, 9);
+            saveFixedLimit(name + "_prefix" + std::to_string(limit), encoded, limit, 0, 9);
         };
-        savePrefix("ps", ps, 1);
-        savePrefix("ps", ps, 8);
+        const auto fixed6 = encode(2, 6, 48000);
+        saveCsdChange("fixed3_to_fixed4_limit2", fixed3, fixed4, 2, true);
+        saveCsdChange("fixed6_to_fixed3_limit1", fixed6, fixed3, 1, true);
+        for (const auto& [name, aot] : std::vector<std::pair<std::string, int>>{{"ld", 23}, {"eld", 39}}) {
+            const auto lowDelay = encode(aot, 1, 48000);
+            saveCsdChange("fixed3_to_" + name, fixed3, lowDelay, 2);
+            if (comparisonOnly) saveFixedLimit(name + "_continuation", lowDelay, 2, 9, 22);
+        }
         if (comparisonOnly) {
+            savePrefix("ps", ps, 1);
+            savePrefix("ps", ps, 8);
             savePrefix("he", he, 8);
             savePrefix("mono_he", monoHe, 8);
             savePrefix("fixed4", fixed4, 8);
             savePrefix("fixed4_44100", fixed4_44100, 8);
-            saveFixedLimit("ps_mono", ps, 1, 22);
+            savePrefix("fixed3", fixed3, 2);
+            savePrefix("fixed6", fixed6, 1);
+            saveFixedLimit("ps_mono", ps, 1, 0, 22);
             saveLimitChange("ps", ps, 1, 8);
             saveLimitChange("ps", ps, 8, 1);
             return 0;
         }
-        saveCsdChange("fixed3_to_fixed4_limit2", fixed3, fixed4, 2);
-        saveCsdChange("fixed6_to_fixed3_limit1", encode(2, 6, 48000), fixed3, 1);
 
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
