@@ -5709,7 +5709,26 @@ class PlaybackFilterAdmissionTest {
             drainRouteAudioNotifications(session)
             assertEquals("選択:$physical:main_sub", published.last())
             assertEquals(AudioTrack.DUAL_MONO_MODE_LR, native.modes.last())
+
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val audio = requireNotNull(selection.audio).copy(componentTag = 0x11)
+            val service = snapshot.services.single().copy(streams = listOfNotNull(selection.video, audio))
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
+            published.clear()
+            refreshAudioTracks(session)
+            val updated = TunerSelectionPolicy.trackIdForAudio(audio)
+            assertFalse(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, sub))
+            assertTrue(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "$updated:sub"))
+            drainRouteAudioNotifications(session)
+            val expectedList = "一覧:$updated:main,$updated:sub,$updated:main_sub"
+            assertEquals(listOf(expectedList, "選択:$updated:main_sub", "選択:$updated:sub"), published)
+            assertEquals(AudioTrack.DUAL_MONO_MODE_RR, native.modes.last())
             assertEquals(waiting, ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState"))
+            assertEquals(result.generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            val currentDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertTrue(codec === ReflectionHelpers.getField<MediaCodec>(currentDecoder, "codec"))
             assertTrue(track === ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
         }
     }

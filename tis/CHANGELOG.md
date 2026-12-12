@@ -111,6 +111,11 @@
 - `bee018c968a180dbcae840a44dc667e025ea0855` で、変更されたRobolectric試験ファイルに含まれる11クラス129件（Robolectric 4.16.1 / SDK 35）とホストJUnit 40クラス386件が成功した。固定実TSの8件はRobolectricの129件に含む。[Robolectric CI](https://github.com/kazuki0824/tv/actions/runs/49359887947)・[TIS ホストCI](https://github.com/kazuki0824/tv/actions/runs/49359887687)。
 - 対象LineageOSツリーと接続端末がないため、Soongビルド、端末上のatest・CTS・VTS、QEMUでの画面確認と実チューナーでの走査は未実施。
 
+# 2026-12-12 同一音声PIDでPMTのタグが変わった場合も主副を選択可能にする（#241）
+
+- SI更新時に再生中の音声ESの `component_tag` とEITの主副情報を同じ再生ownerで反映し、TIFに公開するIDと選択時に照合するIDをそろえた。タグだけの変更ではCodec・AudioTrack・MediaSyncと再生世代を維持する。
+- 映像初回出力待ちの既存試験にPMTのタグ更新を追加し、旧IDの非公開と拒否、新IDでの副音声適用、一覧と選択の通知順を検証する。
+
 # 2026-12-12 SI更新の番組判定を共有し、実Mixerと固定3/4chの回帰を追加（#241）
 
 - SI更新では現在番組と有効な音声記述子を一度だけ解決し、音声モードの適用とトラック通知で共有する。音声選択後の公開も選択時に使った番組を使う。番組終了をまたぐ場合の回帰を既存の再生試験に追加した。

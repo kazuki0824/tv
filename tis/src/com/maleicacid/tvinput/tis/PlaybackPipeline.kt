@@ -549,13 +549,19 @@ class PlaybackPipeline(
     ) {
         runOnPlaybackExecutorBlocking {
             val selection = activeSelection?.takeIf { it.serviceKey == service }
-            val pid = selection?.audio?.elementaryPid
-            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
+            val audio = selection?.audio
+            if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
             val stream =
-                streams.firstOrNull { it.elementaryPid == pid && TunerSelectionPolicy.isSupportedAudioStream(it) }
+                streams.firstOrNull {
+                    it.elementaryPid == audio.elementaryPid && it.streamType == audio.streamType &&
+                        TunerSelectionPolicy.isSupportedAudioStream(it)
+                }
                     ?: return@runOnPlaybackExecutorBlocking
-            val eit = dualMonoFor(stream.componentTag)
-            if (selection.audioDualMono != eit) activeSelection = selection.copy(audioDualMono = eit)
+            val tag = stream.componentTag
+            val eit = dualMonoFor(tag)
+            if (audio.componentTag != tag || selection.audioDualMono != eit) {
+                activeSelection = selection.copy(audio = audio.copy(componentTag = tag), audioDualMono = eit)
+            }
             audioDecoder?.updateEitPresentation(eit)
         }
     }
