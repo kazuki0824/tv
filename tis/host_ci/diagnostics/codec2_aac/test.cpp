@@ -357,14 +357,19 @@ int main(int argc, char** argv) {
         const auto fixed4_44100 = encode(2, 4, 44100);
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
-        auto saveLimitChange = [&](const std::string& name, const Encoded& encoded, int old, int next) {
+        auto saveLimitChange = [&](const std::string& name, const Encoded& encoded, int old, int next,
+                                   bool resendCsd = false) {
             Session limited(old);
             limited.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 22; i++) {
-                if (i == 9) limited.intf->maxChannels = next;
+                if (i == 9) {
+                    limited.intf->maxChannels = next;
+                    if (resendCsd) limited.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                }
                 limited.frame(encoded, i, i == 21);
             }
-            limited.save(dir, name + "_limit" + std::to_string(old) + "-" + std::to_string(next));
+            limited.save(dir, name + "_limit" + std::to_string(old) + "-" + std::to_string(next) +
+                         (resendCsd ? "_csd" : ""));
         };
         auto saveFixedLimit = [&](const std::string& name, const Encoded& encoded, int limit,
                                   int start, int end) {
@@ -376,6 +381,25 @@ int main(int argc, char** argv) {
         auto savePrefix = [&](const std::string& name, const Encoded& encoded, int limit) {
             saveFixedLimit(name + "_prefix" + std::to_string(limit), encoded, limit, 0, 9);
         };
+        for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"eld_v2", &eldV2}, {"eld_v2_sbr", &eldV2Sbr}}) {
+            for (bool resendCsd : {false, true}) {
+                saveLimitChange(name, *encoded, 1, 2, resendCsd);
+                saveLimitChange(name, *encoded, 2, 1, resendCsd);
+            }
+            Session endsBeforeLimit(2);
+            endsBeforeLimit.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; i++) endsBeforeLimit.frame(*encoded, i);
+            endsBeforeLimit.intf->maxChannels = 1;
+            endsBeforeLimit.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+            endsBeforeLimit.send({}, C2FrameData::FLAG_END_OF_STREAM);
+            endsBeforeLimit.save(dir, name + "_limit_pending_eos");
+            if (comparisonOnly) {
+                savePrefix(name, *encoded, 1);
+                savePrefix(name, *encoded, 2);
+                saveFixedLimit(name + "_mono", *encoded, 1, 0, 22);
+            }
+        }
         const auto fixed6 = encode(2, 6, 48000);
         saveCsdChange("fixed3_to_fixed4_limit2", fixed3, fixed4, 2, true);
         saveCsdChange("fixed6_to_fixed3_limit1", fixed6, fixed3, 1, true);

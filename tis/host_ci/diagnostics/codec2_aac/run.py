@@ -137,30 +137,49 @@ def check_work_channel_order(tail, reference, metadata, tones, case, rate=48000)
         start = stop
 
 
-def check_ps_work_balance(tail, reference, metadata, case, channels):
+def pcm_works(pcm, metadata):
     start = 0
-    for index, row in enumerate(metadata):
+    for row in metadata:
         stop = start + row[6]
-        if stop == start:
+        yield pcm[start:stop]
+        start = stop
+
+
+def check_stereo_tones(observed, expected, switched, work):
+    for ch, (wanted, other) in enumerate(((300, 520), (520, 300))):
+        ref_tone, ref_other = (tone_power(expected[ch::2], f, skip=0) for f in (wanted, other))
+        old_tone, old_other = (tone_power(switched[ch::2], f, skip=0) for f in (wanted, other))
+        if ref_tone <= ref_other or old_tone <= old_other:
+            continue
+        actual = tone_power(observed[ch::2], wanted, skip=0)
+        competitor = tone_power(observed[ch::2], other, skip=0)
+        check(100 * actual >= min(ref_tone, old_tone), work + f": tone lost in channel {ch}")
+        # 基準版の切替で得られた分離を上限にして、左右の逆転を検出する。
+        check(actual > competitor and (actual >= 2 * competitor
+              or actual * old_other >= competitor * old_tone
+              or actual * ref_other >= competitor * ref_tone),
+              work + f": tone in wrong channel {ch}")
+
+
+def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switch=None):
+    observed_works = pcm_works(tail, metadata)
+    reference_works = pcm_works(reference, metadata)
+    switch_works = fixed_switch if fixed_switch is not None else pcm_works(reference, metadata)
+    for index, (observed, expected, switched) in enumerate(
+        zip(observed_works, reference_works, switch_works, strict=True)
+    ):
+        if not observed:
             continue
         work = f"{case} work {index + 10}"
-        observed = tail[start:stop]
-        expected = reference[start:stop]
-        start = stop
         if channels == 1:
             low, high = (tone_power(observed, tone, skip=0) for tone in (300, 520))
             ref_low, ref_high = (tone_power(expected, tone, skip=0) for tone in (300, 520))
+            check(100 * low >= ref_low and 100 * high >= ref_high, work + ": PS source tone lost")
             # 固定上限1の対照から3 dB以上ずれる片側選択を検出する。
-            check(low > 0 and high > 0 and low * ref_high <= 2 * high * ref_low
-                  and high * ref_low <= 2 * low * ref_high, work + ": mono PS source balance regressed")
-        elif index > 0:
-            # 切替直後と、対照で位置を識別できないworkには分離を要求しない。
-            for channel, (wanted, other) in enumerate(((300, 520), (520, 300))):
-                source = expected[channel::2]
-                if tone_power(source, wanted, skip=0) > 2 * tone_power(source, other, skip=0):
-                    actual = observed[channel::2]
-                    check(tone_power(actual, wanted, skip=0) > 2 * tone_power(actual, other, skip=0),
-                          work + f": PS tone in wrong channel {channel}")
+            check(low * ref_high <= 2 * high * ref_low and high * ref_low <= 2 * low * ref_high,
+                  work + ": mono PS source balance regressed")
+        elif index > 0 and switched:
+            check_stereo_tones(observed, expected, switched, work)
 
 
 def check_stereo_work_energy(tail, reference, metadata, case):
@@ -175,9 +194,36 @@ def check_stereo_work_energy(tail, reference, metadata, case):
         actual = energies(tail[start:stop])
         expected = energies(reference[start:stop])
         # 左右それぞれの信号と左右差を保ち、無音と片側の複製を検出する。
+        work = f"{case} work {index + 10}"
         check(all(100 * value >= source for value, source in zip(actual, expected)),
-              f"{case} work {index + 10}: a stereo signal was lost or duplicated")
+              work + ": a stereo signal was lost or duplicated")
+        check_stereo_tones(tail[start:stop], reference[start:stop], reference[start:stop], work)
         start = stop
+
+
+def check_eld_limit_changes(baseline, patched, name, samples):
+    pending_eos = name + "_limit_pending_eos"
+    check(read_pcm(patched, pending_eos) == read_pcm(baseline, name + "_prefix2")
+          and rows(patched, pending_eos) == rows(baseline, pending_eos),
+          pending_eos + ": unapplied ELDv2 limit interrupted the old output")
+    for old, new in ((1, 2), (2, 1)):
+        case = f"{name}_limit{old}-{new}"
+        prefix = f"{name}_prefix{old}"
+        steady = name + ("_mono" if new == 1 else "_normal")
+        for suffix in ("", "_csd"):
+            label = case + suffix
+            observed = rows(patched, label)
+            original = rows(baseline, label)
+            check(len(observed) == 22 and all(
+                row[:6] == fixed[:6] and row[7:] == fixed[7:]
+                for row, fixed in zip(observed, original, strict=True)
+            ), label + ": ELDv2 work index/PTS/format changed")
+            check(all(0 < row[6] <= old * samples and row[6] % old == 0 for row in observed[:9])
+                  and all(row[6] == new * samples for row in observed[9:]),
+                  label + ": invalid PCM length at the ELDv2 output limit change")
+            check_transition_pcm(baseline, patched, label, prefix, continuation=steady)
+        check(read_pcm(patched, case) == read_pcm(patched, case + "_csd"),
+              case + ": repeated CSD interrupted the ELDv2 output limit change")
 
 
 def validate(baseline, patched):
@@ -210,6 +256,7 @@ def validate(baseline, patched):
             check(read_pcm(baseline, case) == read_pcm(patched, case) == expected
                   and rows(patched, case) == rows(baseline, case),
                   case + ": ELDv2 PCM or work metadata changed")
+        check_eld_limit_changes(baseline, patched, name, length // 2)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")
@@ -337,7 +384,8 @@ def validate(baseline, patched):
                     tail, reference_tail, following = check_transition_pcm(
                         baseline, patched, case, prefix, continuation=continuation
                     )
-                    check_ps_work_balance(tail, reference_tail, following, case, channels)
+                    fixed_switch = list(pcm_works(read_pcm(baseline, case), legacy))[9:]
+                    check_ps_work_balance(tail, reference_tail, following, case, channels, fixed_switch)
                     check_transition_prefix_metadata(metadata, rows(baseline, prefix), legacy, case)
                 else:
                     prefix = read_pcm(patched, f"{name}_prefix{old}")
