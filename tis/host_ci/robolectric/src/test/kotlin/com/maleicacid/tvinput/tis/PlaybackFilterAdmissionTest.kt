@@ -5735,6 +5735,39 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun pmtStreamTypeChangeDoesNotPublishOldAudioPresentation() {
+        registerAacDecoder()
+        withAacStartup { fixture, generation ->
+            val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection")
+            val session = fixture.audioSession(selection, selection, connectNotifications = true, serviceType = 2, generation = generation)
+            val audio = requireNotNull(selection.audio)
+            val physical = TunerSelectionPolicy.trackIdForAudio(audio)
+            val sub = "$physical:sub"
+            val published = observeRouteAudioNotifications(session, fixture.pipeline, sub)
+            fixture.feedAac(aacBytes("fff84c000220045e5700c8000016400038"))
+            fixture.applyAacPcmFormat(48_000, acceptDualMono = true)
+            drainRouteAudioNotifications(session)
+            assertTrue(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, sub))
+            drainRouteAudioNotifications(session)
+            assertEquals("選択:$sub", published.last())
+            val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
+            val native = Shadow.extract<DualMonoAudioTrack>(track)
+            val modes = native.modes.toList()
+
+            val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val service = snapshot.services.single().copy(streams = listOf(audio.copy(streamType = 0x04)))
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
+            published.clear()
+            refreshAudioTracks(session)
+            assertEquals(listOf("一覧:$physical", "選択:null"), published)
+            assertFalse(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, sub))
+            assertEquals(modes, native.modes)
+            assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+        }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun audioPresentationBurstPublishesLatestModeWithoutReleasingSession() {
         registerAacDecoder()
         val dual = aacBytes("fff84c000220045e5700c8000016400038")
