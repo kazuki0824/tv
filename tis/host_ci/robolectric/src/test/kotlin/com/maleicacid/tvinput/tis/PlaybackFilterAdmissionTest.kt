@@ -904,6 +904,55 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
+    fun audioOverflowAfterRejectedModeClearStopsPlaybackWithoutReleasingOwner() {
+        registerAacDecoder()
+        Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
+            val selection = fixture.audioSelection().copy(video = null)
+            val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
+            val start = fixture.pipeline.start(fixture.tuner, channel.copy(serviceType = 2), selection)
+            assertTrue(start.startedAudio, start.diagnostics.toString())
+            val sample = fixture.feedAac(aacBytes("fff84c000220045e5700c8000016400038"))
+            fixture.applyAacPcmFormat(48_000)
+            val track = Shadow.extract<DualMonoAudioTrack>(ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_LL), track.modes)
+            assertEquals(true, fixture.pipeline.setDualMonoPresentation(PlaybackPipeline.DualMonoPresentation.SUB))
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            val codec = Shadow.extract<NativeCodec>(ReflectionHelpers.getField<MediaCodec>(decoder, "codec"))
+            val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            val nativeFilter = Shadow.extract<NativeFilter>(filter)
+            val sync =
+                Shadow.extract<PlaybackStartupCleanupTest.NativeMediaSync>(
+                    ReflectionHelpers.getField<MediaSync>(fixture.pipeline, "mediaSync"),
+                )
+            var codecStops = 0
+            codec.onDecoderStop = { codecStops++ }
+            track.rejectMode = AudioTrack.DUAL_MONO_MODE_OFF
+
+            status(filter, Filter.STATUS_OVERFLOW)
+            val completion = runCatching { fixture.drain() }
+            assertFalse(fixture.released(), fixture.unavailable.toString())
+            completion.getOrThrow()
+            assertEquals(listOf(PlaybackPipeline.PlaybackUnavailableReason.AUDIO_UNAVAILABLE), fixture.unavailable.map { it.reason })
+            assertEquals(start.generation, fixture.unavailable.single().generation)
+            assertEquals(start.generation + 1, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_LL, AudioTrack.DUAL_MONO_MODE_RR, AudioTrack.DUAL_MONO_MODE_OFF), track.modes)
+            assertEquals(0, nativeFilter.flushes)
+            assertEquals(1, nativeFilter.closes)
+            assertEquals(1, codecStops)
+            assertEquals(1, codec.decoderReleases)
+            assertEquals(listOf("release"), sync.events)
+            assertEquals(1, sample.releases)
+            assertEquals(1, Shadow.extract<NativeLinearBlock>(assertNotNull(sample.block)).recycles)
+            assertNull(ReflectionHelpers.getField<Filter?>(fixture.pipeline, "audioFilter"))
+            assertNull(ReflectionHelpers.getField<Any?>(fixture.pipeline, "audioDecoder"))
+            assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
+            assertFalse(ReflectionHelpers.getField<ResourceCleanup>(fixture.pipeline, "resourceCleanup").hasPending)
+            assertTrue(fixture.failures.isEmpty())
+        }
+    }
+
     @Test
     fun failedAvFlushKeepsInputClosedUntilSuccessfulFlush() {
         for (audio in listOf(false, true)) {

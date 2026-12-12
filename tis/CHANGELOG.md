@@ -6,6 +6,7 @@
 - 固定LineageOSの無修正版、削除前、削除候補を同じC2/FDKと入力で比較した。no-SBR宣言解除後の即時・後着SBR/PSを18条件、従来の明示SBR/PS切替等を15条件で確認した。無修正版でも再現した一般形式変更時のPCM不一致はIssue #276の実装・検証で扱う。先頭AUにSBRがある場合だけを改善していた補助デコーダは残さず、後着SBRを含む一般的な解決を本変更の実績とはしていない。無修正版と比較していない条件を一括で既存不具合に分類しない。
 - 既存`check_platform_patch.sh`へ固定した実C2/FDKの49条件ずつの回帰を接続した。実エンコーダで作る2/1・2/2を独立した前方・後方のPCMと照合し、workへ返す形式通知、PCE変更前の旧配置、通常LC/HE/HEv2、同一CSD、出力上限変更前後の長さ・マスク・PTS、EOS・drain・flush、完了の重複を検査する。Androidのバッファ・パラメーター格納・完了通知境界だけを置換し、C2のprocess・リング・drain・flushやAAC演算は再実装していない。統合手順と既存CIのステップ名を更新した。固定版への適用から実処理の全49条件まで成功し、mask通知を削除した対照は失敗することを確認した。
 - TISの既存回帰に、LL未適用時とOFF拒否時の照会・一覧公開がモード変更や音声失敗を起こさないこと、有効入力で回復することを追加した。資源喪失のfixtureは、照会による暗黙更新に依存せずSI更新を明示する。本番と全試験をコンパイルし、SDK 35のRobolectric変更6クラス171件（PlaybackFilterAdmissionTest 123件）に成功した。SI・字幕JNIとHAL実行器は同じcheckoutからビルドした実装を使った。
+- OVERFLOW中のOFF解除失敗で再生が同期停止した場合は、既存のFilter識別と再生世代を再照合して、そのcallbackの後続処理を終了する。閉鎖済みFilterのflushとPlayback ownerの不要な終端を防ぎ、元の音声失敗と現行Filterのflush処理を維持した。実AAC入力・JNI判定・SUB適用からOFFだけを拒否する回帰は、修正前の`6f16a6b3`で再現し、修正後は単一の失敗通知・ownerの存続・各資源の一度だけの回収を確認した。PlaybackFilterAdmissionTest全124件が成功し、既存CIの期待件数と必須試験名を更新した。
 - Rust host workspace 256件、HALの保護付き2 SCE元bytes保持の回帰1件、Rust 1.85での生成Kotlin全56ファイル一致、全171対象Kotlinのktlint 1.8.0・detekt 1.23.8を確認した。公開形式仕様は40到達状態で成功し、世代変更時の更新を無効にする対照では期待した収束違反を検出した。
 - Android/Soong全体build、端末上のCTS・VTS、実MediaCodecサービス・AudioFlinger・virtio-sndの実出力は、対象LineageOSビルドツリーと接続端末がないため未実施。実C2/FDKのホスト検証を製品全体の適合確認とは扱わない。
 
