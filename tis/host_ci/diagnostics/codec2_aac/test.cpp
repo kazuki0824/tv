@@ -1,0 +1,294 @@
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <set>
+#include <sstream>
+
+#include "aacenc_lib.h"
+#include "decoder.cpp"
+using namespace android;
+using Bytes = std::vector<uint8_t>;
+struct Encoded {
+    Bytes asc;
+    std::vector<Bytes> frames;
+    int channels, rate, adtsChannels, adtsRate;
+};
+static void need(bool ok, const char* message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0) {
+    HANDLE_AACENCODER encoder = nullptr;
+    need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
+    auto set = [&](AACENC_PARAM p, unsigned v) {
+        need(aacEncoder_SetParam(encoder, p, v) == AACENC_OK, "encoder parameter");
+    };
+    set(AACENC_AOT, aot);
+    set(AACENC_SAMPLERATE, rate);
+    set(AACENC_CHANNELMODE, channels);
+    set(AACENC_CHANNELORDER, 1);
+    set(AACENC_BITRATE, aot == 29 ? 32000 : 48000 * channels);
+    set(AACENC_TRANSMUX, 0);
+    set(AACENC_SIGNALING_MODE, signaling);
+    need(aacEncEncode(encoder, nullptr, nullptr, nullptr, nullptr) == AACENC_OK, "encoder init");
+    AACENC_InfoStruct info{};
+    need(aacEncInfo(encoder, &info) == AACENC_OK, "encoder info");
+    Encoded out{
+        {info.confBuf, info.confBuf + info.confSize}, {}, channels, rate, aot == 29 ? 1 : channels,
+        (aot == 5 || aot == 29) ? rate / 2 : rate};
+    for (int frame = 0; frame < 40; frame++) {
+        std::vector<INT_PCM> pcm(info.frameLength * channels);
+        for (unsigned i = 0; i < info.frameLength; i++)
+            for (int c = 0; c < channels; c++)
+                pcm[i * channels + c] = static_cast<INT_PCM>(
+                    5000 * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
+                                    (frame * info.frameLength + i) / rate));
+        UCHAR encoded[8192];
+        void* input = pcm.data();
+        void* output = encoded;
+        int inId = IN_AUDIO_DATA, outId = OUT_BITSTREAM_DATA, inSize = pcm.size() * sizeof(INT_PCM),
+            outSize = sizeof(encoded), inElement = sizeof(INT_PCM), outElement = 1;
+        AACENC_BufDesc in{1, &input, &inId, &inSize, &inElement},
+            sink{1, &output, &outId, &outSize, &outElement};
+        AACENC_InArgs args{};
+        args.numInSamples = pcm.size();
+        AACENC_OutArgs result{};
+        need(aacEncEncode(encoder, &in, &sink, &args, &result) == AACENC_OK, "encode frame");
+        if (result.numOutBytes > 0)
+            out.frames.emplace_back(encoded, encoded + result.numOutBytes);
+    }
+    aacEncClose(&encoder);
+    return out;
+}
+static Bytes hex(const char* s) {
+    Bytes b;
+    while (*s) {
+        unsigned v;
+        std::sscanf(s, "%2x", &v);
+        b.push_back(v);
+        s += 2;
+    }
+    return b;
+}
+static Bytes adts(const Bytes& raw, int channels, int rate) {
+    int index = rate == 24000 ? 6 : 3;
+    unsigned n = raw.size() + 7;
+    Bytes b{0xff,
+            0xf1,
+            static_cast<uint8_t>(0x40 | (index << 2) | (channels >> 2)),
+            static_cast<uint8_t>((channels << 6) | (n >> 11)),
+            static_cast<uint8_t>(n >> 3),
+            static_cast<uint8_t>((n << 5) | 0x1f),
+            0xfc};
+    b.insert(b.end(), raw.begin(), raw.end());
+    return b;
+}
+// 別々の実エンコーダが生成したSCE/CPEを、ENDとCPEタグだけ調整して連結する。
+// 復号結果は元の独立した前方・後方入力と照合し、左右・前後の入れ替わりを検出する。
+static Encoded combined(const Encoded& front, const Encoded& rear, const Bytes& config) {
+    Encoded out{config, {}, front.channels + rear.channels, front.rate, 0, front.rate};
+    auto bits = [](const Bytes& raw) {
+        std::vector<int> b;
+        for (auto byte : raw)
+            for (int i = 7; i >= 0; --i) b.push_back((byte >> i) & 1);
+        while (b.back() == 0) b.pop_back();
+        need(b.size() >= 3 && b[b.size() - 2] && b[b.size() - 3], "raw ID_END");
+        b.resize(b.size() - 3);
+        return b;
+    };
+    for (size_t i = 0; i < front.frames.size(); i++) {
+        auto b = bits(front.frames[i]);
+        auto tail = bits(rear.frames[i]);
+        need(b[0] == 0 && b[1] == 0 && b[2] == 1, "front CPE");
+        if (rear.channels == 2) {
+            need(tail[2] == 1, "rear CPE");
+            tail[6] = 1;
+        }
+        b.insert(b.end(), tail.begin(), tail.end());
+        b.insert(b.end(), {1, 1, 1});
+        Bytes raw((b.size() + 7) / 8);
+        for (size_t j = 0; j < b.size(); j++) raw[j / 8] |= b[j] << (7 - j % 8);
+        out.frames.push_back(std::move(raw));
+    }
+    return out;
+}
+struct Session {
+    std::shared_ptr<C2SoftAacDec::IntfImpl> intf = std::make_shared<C2SoftAacDec::IntfImpl>();
+    C2SoftAacDec decoder{"test", 0, intf};
+    std::shared_ptr<C2BlockPool> pool = std::make_shared<C2BlockPool>();
+    std::map<uint64_t, std::unique_ptr<C2Work>> works;
+    std::map<uint64_t, std::array<int, 3>> formats;
+    std::set<uint64_t> completedFrames;
+    std::array<int, 3> deliveredFormat{};
+    uint64_t next = 0;
+    explicit Session(int limit = 8, bool adts = false) {
+        intf->maxChannels = limit;
+        intf->adts = adts;
+        decoder.completed = [&](uint64_t frame, const auto& fill) {
+            need(completedFrames.count(frame) == 0, "work completed twice");
+            need(works.at(frame)->workletsProcessed == 0, "completed work overwritten");
+            fill(works.at(frame));
+            recordCompletion(frame);
+        };
+        need(decoder.onInit() == C2_OK, "decoder init");
+    }
+    void recordCompletion(uint64_t frame) {
+        need(completedFrames.insert(frame).second, "work completed twice");
+        const auto& work = works.at(frame);
+        need(work->workletsProcessed == 1, "incomplete work delivered");
+        // 内部Intfの値ではなく、実際に返却した形式通知をクライアントと同じ順で適用する。
+        // flushで入力workを捨てても、最後に通知された形式は継承する。
+        for (const auto& parameter : work->worklets.front()->output.configUpdate) {
+            if (parameter->kind == C2Param::RATE)
+                deliveredFormat[0] = parameter->value;
+            if (parameter->kind == C2Param::COUNT)
+                deliveredFormat[1] = parameter->value;
+            if (parameter->kind == C2Param::MASK)
+                deliveredFormat[2] = parameter->value;
+        }
+        formats.emplace(frame, deliveredFormat);
+    }
+    uint64_t send(const Bytes& bytes, unsigned flags = 0) {
+        auto w = std::make_unique<C2Work>();
+        uint64_t id = next++;
+        w->input.flags = flags;
+        w->input.ordinal.frameIndex = id;
+        w->input.ordinal.timestamp = 1000000 + id * 40000;
+        if (!bytes.empty()) {
+            auto block = std::make_shared<C2LinearBlock>(bytes.size());
+            std::copy(bytes.begin(), bytes.end(), block->storage->begin());
+            w->input.buffers.push_back(createLinearBuffer(block, 0, bytes.size()));
+        }
+        works[id] = std::move(w);
+        decoder.process(works[id], pool);
+        if (works[id]->workletsProcessed == 1 && completedFrames.count(id) == 0) {
+            recordCompletion(id);
+        }
+        need(works[id]->result == C2_OK, "decoder process");
+        return id;
+    }
+    void frame(const Encoded& e, int index, bool eos = false) {
+        send(intf->adts ? adts(e.frames.at(index), e.adtsChannels, e.adtsRate) : e.frames.at(index),
+             eos ? C2FrameData::FLAG_END_OF_STREAM : 0);
+    }
+    void save(const std::filesystem::path& dir, const std::string& name) {
+        std::ofstream pcm(dir / (name + ".pcm"), std::ios::binary), meta(dir / (name + ".csv"));
+        for (auto& [id, w] : works) {
+            if (w->input.flags & C2FrameData::FLAG_CODEC_CONFIG)
+                continue;
+            auto& output = w->worklets.front()->output;
+            size_t size = 0;
+            for (auto& b : output.buffers)
+                for (auto& block : b->data().linearBlocks()) {
+                    auto v = block.map().get();
+                    pcm.write(reinterpret_cast<const char*>(v.data()), v.capacity());
+                    size += v.capacity();
+                }
+            auto f = formats.at(id);
+            meta << id << ',' << w->input.ordinal.timestamp.peeku() << ','
+                 << output.ordinal.timestamp.peeku() << ',' << f[0] << ',' << f[1] << ',' << f[2]
+                 << ',' << size / 2 << ',' << w->workletsProcessed << '\n';
+        }
+    }
+};
+int main(int argc, char** argv) {
+    try {
+        need(argc == 2, "results directory required");
+        std::filesystem::path dir = argv[1];
+        std::filesystem::create_directories(dir);
+        const auto lc1 = encode(2, 1, 24000), lc2 = encode(2, 2, 24000);
+        const auto front = encode(2, 2, 48000), rear1 = encode(2, 1, 48000, 2, 440),
+                   rear2 = encode(2, 2, 48000, 2, 440);
+        const auto pce3 = combined(front, rear1, hex("118004c40400200000"));
+        const auto pce4 = combined(front, rear2, hex("118004c40400211000"));
+        const auto he = encode(5, 2, 48000), ps = encode(29, 2, 48000),
+                   implicitPs = encode(29, 2, 48000, 0);
+        const std::vector<std::pair<std::string, const Encoded*>> fixtures{
+            {"lc1", &lc1},
+            {"lc2", &lc2},
+            {"pce3", &pce3},
+            {"pce4", &pce4},
+            {"he", &he},
+            {"ps", &ps},
+            {"implicit_ps", &implicitPs},
+            {"front", &front},
+            {"rear1", &rear1},
+            {"rear2", &rear2}};
+        for (const auto& [name, e] : fixtures) {
+            for (bool same : {false, true}) {
+                Session s;
+                s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 22; i++) {
+                    if (same && i == 9)
+                        s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    s.frame(*e, i, i == 21);
+                }
+                s.save(dir, name + (same ? "_same" : "_normal"));
+            }
+        }
+        for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"pce3", &pce3}, {"pce4", &pce4}, {"he", &he}, {"ps", &ps}}) {
+            Session s(8, true);
+            s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; i++) s.frame(*e, i, i == 21);
+            s.save(dir, name + "_adts");
+        }
+        for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {
+            for (auto limits :
+                 {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
+                Session s(limits.first);
+                s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 22; i++) {
+                    if (i == 9)
+                        s.intf->maxChannels = limits.second;
+                    s.frame(*e, i, i == 21);
+                }
+                s.save(dir, name + "_limit" + std::to_string(limits.first) + "-" +
+                                std::to_string(limits.second));
+            }
+            for (int limit : {1, 2, 8}) {
+                Session c(limit);
+                c.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; i++) c.frame(*e, i, i == 8);
+                c.save(dir, name + "_prefix" + std::to_string(limit));
+            }
+        }
+
+        // 同じ4chでも前後から前方へ配置が変わる。旧workには旧順を適用する。
+        Session layout;
+        layout.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 22; i++) {
+            if (i == 9)
+                layout.send(hex("118004c80000211000"), C2FrameData::FLAG_CODEC_CONFIG);
+            layout.frame(pce4, i, i == 21);
+        }
+        layout.save(dir, "layout4");
+        // 空EOSと明示drainでも同じPCMを全workへ返す。
+        for (bool drain : {false, true}) {
+            Session s;
+            s.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; i++) s.frame(pce4, i);
+            if (drain)
+                s.decoder.drain(SimpleC2Component::DRAIN_COMPONENT_WITH_EOS, s.pool);
+            else
+                s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+            s.save(dir, drain ? "pce4_drain" : "pce4_empty_eos");
+        }
+        // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
+        Session flushed;
+        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 9; i++) flushed.frame(ps, i);
+        flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        need(flushed.decoder.onFlush_sm() == C2_OK, "flush");
+        flushed.works.clear();
+        flushed.formats.clear();
+        for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
+        flushed.save(dir, "ps_flush");
+        std::cout << "Host AAC cases completed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

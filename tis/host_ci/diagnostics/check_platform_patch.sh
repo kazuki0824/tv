@@ -8,6 +8,7 @@ revision=c2d9d7b479e84a27c09468a41e39d7c6c58ae748
 aac=media/codec2/components/aac
 for path in media/libstagefright/MediaSync.cpp media/libstagefright/include/media/stagefright/MediaSync.h \
             "$aac/C2SoftAacDec.cpp" "$aac/C2SoftAacDec.h" \
+            "$aac/DrcPresModeWrap.cpp" "$aac/DrcPresModeWrap.h" \
             include/private/media/AudioTrackShared.h media/libaudioclient/AudioTrackShared.cpp \
             media/libaudioprocessing/include/media/BufferProviders.h \
             media/libaudioprocessing/tests/mixerops_tests.cpp \
@@ -32,8 +33,11 @@ fdk_revision=52095a61ef8bda4beb5eb1861ff81c117681c9c9
 curl --fail --location --retry 2 \
     "https://codeload.github.com/LineageOS/android_external_aac/tar.gz/$fdk_revision" \
     --output "$work/fdk.tar.gz"
-tar -xzf "$work/fdk.tar.gz" -C "$work" --strip-components=1 --wildcards '*/libAACdec/include/*' '*/libSYS/include/*'
+mkdir -p "$work/fdk"
+tar -xzf "$work/fdk.tar.gz" -C "$work/fdk" --strip-components=1
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
-    -I "$work/$aac" -I "$work/libAACdec/include" -I "$work/libSYS/include" \
+    -I "$work/$aac" -I "$work/fdk/libAACdec/include" -I "$work/fdk/libSYS/include" \
     "$repo/tis/host_ci/diagnostics/test_aac_output_channel_order.cpp" -o "$work/test_aac_output_channel_order"
 "$work/test_aac_output_channel_order"
+
+python3 "$repo/tis/host_ci/diagnostics/codec2_aac/run.py" "$work" "$work/fdk" "$work"

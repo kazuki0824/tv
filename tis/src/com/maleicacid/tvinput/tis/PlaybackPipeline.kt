@@ -542,21 +542,35 @@ class PlaybackPipeline(
         val applied: DualMonoPresentation?,
     )
 
-    fun audioPresentationOutput(
+    fun updateAudioPresentation(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
         dualMonoFor: (Int?) -> Boolean?,
-    ): AudioPresentationOutput? =
+    ) {
         runOnPlaybackExecutorBlocking {
             val selection = activeSelection?.takeIf { it.serviceKey == service }
             val pid = selection?.audio?.elementaryPid
-            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
+            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
             val stream =
                 streams.firstOrNull { it.elementaryPid == pid && TunerSelectionPolicy.isSupportedAudioStream(it) }
-                    ?: return@runOnPlaybackExecutorBlocking null
+                    ?: return@runOnPlaybackExecutorBlocking
             val eit = dualMonoFor(stream.componentTag)
             if (selection.audioDualMono != eit) activeSelection = selection.copy(audioDualMono = eit)
-            audioDecoder?.presentationOutput(pid, eit)
+            audioDecoder?.updateEitPresentation(eit)
+        }
+    }
+
+    fun audioPresentationOutput(
+        service: ServiceKey,
+        streams: List<AribElementaryStream>,
+    ): AudioPresentationOutput? =
+        runOnPlaybackExecutorBlocking {
+            val pid = activeSelection?.takeIf { it.serviceKey == service }?.audio?.elementaryPid
+            if (pid == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
+            if (streams.none { it.elementaryPid == pid && TunerSelectionPolicy.isSupportedAudioStream(it) }) {
+                return@runOnPlaybackExecutorBlocking null
+            }
+            audioDecoder?.presentationOutput(pid)
         }
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, VideoFormatInfo) -> Unit) {
@@ -1038,12 +1052,12 @@ class PlaybackPipeline(
             val switchGeneration = playbackGeneration
             audioFilter = null
             return runCatching {
-                audioDecoder?.invalidateAudioInput()
                 audioDecoder?.discardPendingInput()
                 resourceCleanup.retry()
                 closeFilter(oldFilter)
                 resourceCleanup.requireComplete()
                 createAndStartAvFilter(tuner, audio, isAudio = true).getOrThrow()
+                audioDecoder?.invalidateAudioInput()
                 // 開始成功した実入力と同時に選択を確定する。失敗時は同じ選択から再取得できる。
                 val applied =
                     audioDecoder?.changePresentationInput(
@@ -3359,6 +3373,7 @@ class PlaybackPipeline(
             signaledAacContradicted = false
             invalidateAacInputConfiguration()
             clearReceivedAacPresentation()
+            reconcilePresentation()
             onAudioPresentationChanged(generation)
         }
 
@@ -3799,9 +3814,13 @@ class PlaybackPipeline(
                 } else {
                     observed.copy(elementOrder = order, dualMono = fact, frontPair = pair)
                 }
-            if (!samePresentation || recoveredFrontPair) {
+            val presentationChanged = !samePresentation || recoveredFrontPair
+            val previouslySelectable = selectable
+            if (presentationChanged || !previouslySelectable) {
                 reconcilePresentation()
-                onAudioPresentationChanged(generation)
+                if (presentationChanged || selectable != previouslySelectable) {
+                    onAudioPresentationChanged(generation)
+                }
             }
         }
 
@@ -3998,12 +4017,12 @@ class PlaybackPipeline(
             }
         }
 
-        fun presentationOutput(
-            pid: TsPid,
-            eit: Boolean?,
-        ): AudioPresentationOutput? {
+        fun updateEitPresentation(eit: Boolean?) {
             eitDualMono = eit
             reconcilePresentation()
+        }
+
+        fun presentationOutput(pid: TsPid): AudioPresentationOutput? {
             if (audioTrack == null || (!selectable && appliedPresentation != null)) return null
             return AudioPresentationOutput(pid, selectable, appliedPresentation)
         }

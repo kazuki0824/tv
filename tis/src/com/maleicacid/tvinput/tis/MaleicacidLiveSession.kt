@@ -573,7 +573,10 @@ class MaleicacidLiveSession(
         val decision = currentServicePolicy()
         // 登録可能と判定したPMT trackは、CA descriptor解決・CAS確立・AV再生開始を待たずに通知する。
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。
-        if (decision.registrationReady) service?.let(::updateTracks)
+        if (decision.registrationReady && service != null) {
+            updateAudioPresentation(service)
+            updateTracks(service)
+        }
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
             val sdtDelivery = if ("SDT" in decision.reasons) " ${sectionIngestController.sdtDeliveryDiagnostic()}" else ""
@@ -897,15 +900,8 @@ class MaleicacidLiveSession(
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service, audioComponents)
+        val output = currentAudioOutput(service)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
-        val appliedAudioTrackId =
-            tracks
-                .firstOrNull { track ->
-                    output != null && track.type == TvTrackInfo.TYPE_AUDIO && track.pid == output.pid &&
-                        track.audioPresentation == output.applied
-                }?.id
-        if (appliedAudioTrackId != notifiedAudioTrackId) updateTracks(service)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
                 val requested =
@@ -938,11 +934,12 @@ class MaleicacidLiveSession(
                     val applied = tunerController.setDualMonoPresentation(presentation, physicalTrackId)
                     // 選択意図と実音声経路は別物。経路不在時は通常の音声再取得へ進む。
                     if (applied != null) {
-                        if (!applied) return false
-                        dualMonoPresentation = presentation
-                        audioFallbackDisabled = false
+                        if (applied) {
+                            dualMonoPresentation = presentation
+                            audioFallbackDisabled = false
+                        }
                         updateTracks(service)
-                        return notifiedAudioTrackId == requested.id
+                        return applied && notifiedAudioTrackId == requested.id
                     }
                 }
                 if (waitingForVideo) return false
@@ -1105,13 +1102,15 @@ class MaleicacidLiveSession(
         notifyTrackSelected(TvTrackInfo.TYPE_AUDIO, id)
     }
 
-    private fun currentAudioOutput(
-        service: AribService,
-        audioComponents: Map<Int, AribComponentEntry>,
-    ): PlaybackPipeline.AudioPresentationOutput? =
-        tunerController.audioPresentationOutput(service.serviceKey, service.streams) { componentTag ->
+    private fun updateAudioPresentation(service: AribService) {
+        val audioComponents = audioComponentsByTag(currentProgramEvent(service.serviceKey))
+        tunerController.updateAudioPresentation(service.serviceKey, service.streams) { componentTag ->
             componentTag?.let(audioComponents::get)?.dualMono
         }
+    }
+
+    private fun currentAudioOutput(service: AribService): PlaybackPipeline.AudioPresentationOutput? =
+        tunerController.audioPresentationOutput(service.serviceKey, service.streams)
 
     private fun displayTracksFor(
         service: AribService,
@@ -1129,7 +1128,7 @@ class MaleicacidLiveSession(
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service, audioComponents)
+        val output = currentAudioOutput(service)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output, audioComponents)
         val audioMetadataByTrackId =
             tracks

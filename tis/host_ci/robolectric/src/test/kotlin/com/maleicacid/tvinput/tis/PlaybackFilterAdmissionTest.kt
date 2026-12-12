@@ -4583,8 +4583,10 @@ class PlaybackFilterAdmissionTest {
             assertEquals(listOf(AudioTrack.DUAL_MONO_MODE_RR), modes)
             val pid = requireNotNull(selection.audio).elementaryPid
             fixture.verifySubWithUndecidedAac(selection, dual, aacBytes(ascHex))
-            assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") })
-            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio)) { false }
+            fixture.pipeline.updateAudioPresentation(selection.serviceKey, emptyList()) { error("現PIDがPMTにありません") }
+            assertNull(fixture.pipeline.audioPresentationOutput(selection.serviceKey, emptyList()))
+            fixture.pipeline.updateAudioPresentation(selection.serviceKey, listOfNotNull(selection.audio)) { false }
+            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, listOfNotNull(selection.audio))
             assertEquals(pid, state?.pid)
             assertEquals(false, state?.selectable)
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, Shadow.extract<DualMonoAudioTrack>(firstTrack).modes.last())
@@ -4626,11 +4628,11 @@ class PlaybackFilterAdmissionTest {
             assertEquals(0, good.releases)
             fixture.applyAacPcmFormat(48_000)
             val streams = listOf(audio)
-            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }?.selectable)
+            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams)?.selectable)
             fixture.feedAac(undecidableProtectedAac(dual, aacBytes(asc)))
-            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }?.selectable)
+            assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams)?.selectable)
             fixture.feedAac(dual)
-            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }
+            val state = fixture.pipeline.audioPresentationOutput(selection.serviceKey, streams)
             assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, state?.applied)
         }
     }
@@ -4644,7 +4646,7 @@ class PlaybackFilterAdmissionTest {
         val modes = Shadow.extract<DualMonoAudioTrack>(track).modes
         val streams = listOfNotNull(selection.audio)
 
-        fun output() = pipeline.audioPresentationOutput(selection.serviceKey, streams) { true }
+        fun output() = pipeline.audioPresentationOutput(selection.serviceKey, streams)
 
         AacProbeBoundary.failNext.set(true)
         feedAac(dualFrame)
@@ -5010,6 +5012,11 @@ class PlaybackFilterAdmissionTest {
             fun refresh(trackService: com.maleicacid.tvinput.aribsi.AribService = service) {
                 ReflectionHelpers.callInstanceMethod<Unit>(
                     session,
+                    "updateAudioPresentation",
+                    ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, trackService),
+                )
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
                     "updateTracks",
                     ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, trackService),
                 )
@@ -5045,13 +5052,26 @@ class PlaybackFilterAdmissionTest {
             assertFalse(fixture.selectAudio(session, "$physical:sub"))
             nativeTrack.accept = true
             val noticesBeforeSubtitle = selected.size
-            // 無効な字幕選択でも一覧評価で主副適用が回復したなら、音声一覧と選択を通知する。
+            val modesBeforeQuery = nativeTrack.modes.toList()
+            val failuresBeforeQuery = fixture.failures.toList()
+            // 選択検証・一覧の再公開・出力照会だけでは、未適用のLLを再試行しない。
             assertFalse(
                 MaleicacidLiveSession::class.java
                     .getDeclaredMethod("onSelectTrackOnSessionExecutor", Int::class.javaPrimitiveType, String::class.java)
                     .apply { isAccessible = true }
                     .invoke(session, TvTrackInfo.TYPE_SUBTITLE, "missing-subtitle") as Boolean,
             )
+            repeat(2) {
+                assertEquals(false, fixture.pipeline.audioPresentationOutput(selection.serviceKey, service.streams)?.selectable)
+                update()
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(modesBeforeQuery, nativeTrack.modes)
+            assertEquals(failuresBeforeQuery, fixture.failures)
+            assertEquals(noticesBeforeSubtitle, selected.size)
+            // 次の正常入力でLLの適用を再試行し、実適用済みの結果を一覧の後で通知する。
+            feed(dualFrame)
+            update()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(
                 listOf("$physical:main", "$physical:sub", "$physical:main_sub"),
@@ -5085,6 +5105,17 @@ class PlaybackFilterAdmissionTest {
                 "latestLiveSnapshot",
                 snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(ordinaryEvent))),
             )
+            val modesBeforeWithdrawalQuery = nativeTrack.modes.toList()
+            val failuresBeforeWithdrawalQuery = fixture.failures.toList()
+            nativeTrack.rejectMode = AudioTrack.DUAL_MONO_MODE_OFF
+            // EITの変更を照会しただけでは、OFFの失敗や音声経路の停止を発生させない。
+            repeat(2) {
+                assertEquals(true, fixture.pipeline.audioPresentationOutput(selection.serviceKey, service.streams)?.selectable)
+                update()
+            }
+            assertEquals(modesBeforeWithdrawalQuery, nativeTrack.modes)
+            assertEquals(failuresBeforeWithdrawalQuery, fixture.failures)
+            nativeTrack.rejectMode = null
             refresh()
             assertEquals(physical, selected.last())
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
@@ -5236,12 +5267,7 @@ class PlaybackFilterAdmissionTest {
             // EIT消失かつ現行AACの根拠も失効したら物理trackへ戻す。
             ReflectionHelpers.callInstanceMethod<Unit>(decoder, "invalidateAudioInput")
             ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(services = listOf(service)))
-            ReflectionHelpers.callInstanceMethod<Unit>(
-                session,
-                "updateTracks",
-                ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
-            )
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            refresh()
             assertEquals(physical, selected.last())
             assertEquals(PlaybackPipeline.DualMonoPresentation.SUB, ReflectionHelpers.getField<Any>(session, "dualMonoPresentation"))
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
@@ -5250,12 +5276,7 @@ class PlaybackFilterAdmissionTest {
                 "latestLiveSnapshot",
                 snapshot.copy(services = listOf(service), programs = snapshot.programs.copy(events = listOf(event))),
             )
-            ReflectionHelpers.callInstanceMethod<Unit>(
-                session,
-                "updateTracks",
-                ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, service),
-            )
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            refresh()
             feed(dualFrame)
             refresh()
             assertEquals("$physical:sub", selected.last())
@@ -6065,6 +6086,7 @@ class PlaybackFilterAdmissionTest {
                 }
             ReflectionHelpers.setField(session, "mSessionCallback", callback)
             ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+            refreshAudioTracks(session)
             assertTrue(fixture.selectAudio(session, sub))
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(null to sub, notifications.last())
@@ -6173,6 +6195,11 @@ class PlaybackFilterAdmissionTest {
 
     private fun refreshAudioTracks(session: MaleicacidLiveSession) {
         val snapshot = ReflectionHelpers.getField<com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "updateAudioPresentation",
+            ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, snapshot.services.single()),
+        )
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
             "updateTracks",
@@ -6385,7 +6412,7 @@ class PlaybackFilterAdmissionTest {
             assertEquals(1, sample.releases)
             assertNull(ReflectionHelpers.getField<AudioTrack?>(fixture.pipeline, "audioTrack"))
             assertTrue(oldModes.isEmpty())
-            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
+            assertNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)))
             assertTrue(oldModes.isEmpty())
         }
     }
@@ -6465,7 +6492,7 @@ class PlaybackFilterAdmissionTest {
                     assertNotNull(observed.elementOrder)
                     fixture.applyAacPcmFormat(48_000)
                     val output =
-                        assertNotNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)) { true })
+                        assertNotNull(fixture.pipeline.audioPresentationOutput(next.serviceKey, listOfNotNull(next.audio)))
                     assertFalse(output.selectable)
                     assertNull(output.applied)
                     refreshAudioTracks(session)

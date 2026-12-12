@@ -473,11 +473,16 @@ class TunerController(
         playbackPipeline.setOnAudioPresentationChanged(callback)
     }
 
-    fun audioPresentationOutput(
+    fun updateAudioPresentation(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
         dualMonoFor: (Int?) -> Boolean?,
-    ) = playbackPipeline.audioPresentationOutput(service, streams, dualMonoFor)
+    ) = playbackPipeline.updateAudioPresentation(service, streams, dualMonoFor)
+
+    fun audioPresentationOutput(
+        service: ServiceKey,
+        streams: List<AribElementaryStream>,
+    ) = playbackPipeline.audioPresentationOutput(service, streams)
 
     fun setOnVideoFormatDiscoveredCallback(callback: (Long, PlaybackPipeline.VideoFormatInfo) -> Unit) {
         playbackPipeline.setOnVideoFormatDiscoveredCallback(callback)

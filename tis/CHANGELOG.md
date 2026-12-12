@@ -1,3 +1,14 @@
+# 2026-12-12 音声状態の更新と照会を分離し、AACの補助デコーダを削除（#241）
+
+- `audioPresentationOutput()`を実適用済みの結果だけを返す照会にした。EITはSessionのSI更新から既存のPlayback ownerへ明示して適用し、選択要求の検証とトラック一覧の公開でAudioTrackのモード変更や失敗処理を実行しない。照会時の回復を補償していた選択処理も整理した。
+- 初回LL拒否後は、次の有効なAAC入力・SI更新・音声選択などの既存の更新契機で再試行する。入力失効では同じ更新境界で主副を照合し、PID切替では旧Filterの回収と新Filterの開始後に失効を処理する。private commandや論理音声選択の部分成功でも、実適用済みの選択を一覧の後に通知する。新しいworker・状態台帳・公開用キャッシュは追加していない。
+- C2 AACの`mPendingLcProbe`・`mPendingLcConfig`・先頭AUによる保留適用と不要になった転送helperを削除した。CSDは既存FDKへ直接適用する。CDDに必要な3/4chのPCM配置とマスク、workごとの旧PCM寸法・配置・PTS、出力上限変更の境界と同一CSDの連続性は維持する。
+- 固定LineageOSの無修正版、削除前、削除候補を同じC2/FDKと入力で比較した。no-SBR宣言解除後の即時・後着SBR/PSを18条件、従来の明示SBR/PS切替等を15条件で確認した。無修正版でも再現した一般形式変更時のPCM不一致はIssue #276の実装・検証で扱う。先頭AUにSBRがある場合だけを改善していた補助デコーダは残さず、後着SBRを含む一般的な解決を本変更の実績とはしていない。無修正版と比較していない条件を一括で既存不具合に分類しない。
+- 既存`check_platform_patch.sh`へ固定した実C2/FDKの49条件ずつの回帰を接続した。実エンコーダで作る2/1・2/2を独立した前方・後方のPCMと照合し、workへ返す形式通知、PCE変更前の旧配置、通常LC/HE/HEv2、同一CSD、出力上限変更前後の長さ・マスク・PTS、EOS・drain・flush、完了の重複を検査する。Androidのバッファ・パラメーター格納・完了通知境界だけを置換し、C2のprocess・リング・drain・flushやAAC演算は再実装していない。統合手順と既存CIのステップ名を更新した。固定版への適用から実処理の全49条件まで成功し、mask通知を削除した対照は失敗することを確認した。
+- TISの既存回帰に、LL未適用時とOFF拒否時の照会・一覧公開がモード変更や音声失敗を起こさないこと、有効入力で回復することを追加した。資源喪失のfixtureは、照会による暗黙更新に依存せずSI更新を明示する。本番と全試験をコンパイルし、SDK 35のRobolectric変更6クラス171件（PlaybackFilterAdmissionTest 123件）に成功した。SI・字幕JNIとHAL実行器は同じcheckoutからビルドした実装を使った。
+- Rust host workspace 256件、HALの保護付き2 SCE元bytes保持の回帰1件、Rust 1.85での生成Kotlin全56ファイル一致、全171対象Kotlinのktlint 1.8.0・detekt 1.23.8を確認した。公開形式仕様は40到達状態で成功し、世代変更時の更新を無効にする対照では期待した収束違反を検出した。
+- Android/Soong全体build、端末上のCTS・VTS、実MediaCodecサービス・AudioFlinger・virtio-sndの実出力は、対象LineageOSビルドツリーと接続端末がないため未実施。実C2/FDKのホスト検証を製品全体の適合確認とは扱わない。
+
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）
 
 - main由来のHEVC実装について、Annex-Bの境界走査を`CodecHeaderProbe`へ集約した。完成NALを`HevcConfigParser.consume()`へ渡し、HEVCでのparameter set再連結・架空の終端付加・開始コード再走査を削除した。`findHevc()`は型付き構成を返し、`PlaybackPipeline`はそれをMediaFormatと映像形式通知へ接続する。
