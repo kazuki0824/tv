@@ -118,10 +118,17 @@ class C2ReadView {
     }
 };
 class C2WriteView : public C2ReadView {
+    c2_status_t mapStatus;
+
    public:
-    using C2ReadView::C2ReadView;
+    C2WriteView(std::shared_ptr<std::vector<uint8_t>> data, size_t first, size_t length,
+                c2_status_t status)
+        : C2ReadView(data, first, length), mapStatus(status) {}
+    c2_status_t error() const {
+        return mapStatus;
+    }
     uint8_t* data() {
-        return storage->data() + start;
+        return mapStatus == C2_OK ? storage->data() + start : nullptr;
     }
 };
 template <class T>
@@ -135,12 +142,13 @@ class C2LinearBlock {
    public:
     std::shared_ptr<std::vector<uint8_t>> storage;
     size_t start = 0, size = 0;
+    c2_status_t mapStatus = C2_OK;
     explicit C2LinearBlock(size_t count)
         : storage(std::make_shared<std::vector<uint8_t>>(count)), size(count) {}
     C2LinearBlock(std::shared_ptr<std::vector<uint8_t>> data, size_t first, size_t count)
         : storage(data), start(first), size(count) {}
     HostMapping<C2WriteView> map() {
-        return {C2WriteView(storage, start, size)};
+        return {C2WriteView(storage, start, size, mapStatus)};
     }
     uint32_t capacity() const {
         return size;
@@ -171,6 +179,7 @@ struct C2MemoryUsage {
 class C2BlockPool {
    public:
     int failures = 0;
+    int mapFailures = 0;
     c2_status_t fetchLinearBlock(size_t size, C2MemoryUsage,
                                  std::shared_ptr<C2LinearBlock>* block) {
         if (failures > 0) {
@@ -178,6 +187,10 @@ class C2BlockPool {
             return C2_NO_MEMORY;
         }
         *block = std::make_shared<C2LinearBlock>(size);
+        if (mapFailures > 0) {
+            --mapFailures;
+            (*block)->mapStatus = C2_CORRUPTED;
+        }
         return C2_OK;
     }
 };

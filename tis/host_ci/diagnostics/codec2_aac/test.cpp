@@ -170,12 +170,19 @@ struct Session {
         }
         formats.emplace(frame, deliveredFormat);
     }
-    uint64_t send(const Bytes& bytes, unsigned flags = 0, std::optional<c2_status_t> expected = C2_OK) {
+    void applyPendingFlush() {
         if (flushPending) {
             flushPending = false;
-            // SimpleC2Componentは次のworkで内部flushを実行する。
+            // SimpleC2Componentは次のworkまたはdrainマーカーを処理する前に内部flushを実行する。
             (void)decoder.onFlush_sm();
         }
+    }
+    c2_status_t drain() {
+        applyPendingFlush();
+        return decoder.drain(SimpleC2Component::DRAIN_COMPONENT_WITH_EOS, pool);
+    }
+    uint64_t send(const Bytes& bytes, unsigned flags = 0, std::optional<c2_status_t> expected = C2_OK) {
+        applyPendingFlush();
         auto w = std::make_unique<C2Work>();
         uint64_t id = next++;
         w->input.flags = flags;
@@ -242,6 +249,7 @@ int main(int argc, char** argv) {
         need(fixed4.asc.size() >= 2 && ((fixed4.asc[1] >> 3) & 0xf) == 4, "fixed 4ch ASC");
         const auto he = encode(5, 2, 48000), ps = encode(29, 2, 48000),
                    implicitPs = encode(29, 2, 48000, 0);
+        const auto monoHe = encode(5, 1, 48000);
         const std::vector<std::pair<std::string, const Encoded*>> fixtures{
             {"lc1", &lc1},
             {"lc2", &lc2},
@@ -319,7 +327,47 @@ int main(int argc, char** argv) {
                 flushed.save(dir, name + "_pool_" + std::to_string(failures));
             }
         }
-        if (comparisonOnly) return 0;
+        for (const auto& [name, other] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"mono_he", &monoHe}, {"ps", &ps}}) {
+            for (bool reverse : {false, true}) {
+                const auto& first = reverse ? *other : he;
+                const auto& second = reverse ? he : *other;
+                Session switched;
+                switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; i++) switched.frame(first, i);
+                switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
+                switched.save(dir, name + (reverse ? "_to_he" : "_from_he"));
+            }
+        }
+        auto saveLimitChange = [&](const std::string& name, const Encoded& encoded, int old, int next) {
+            Session limited(old);
+            limited.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; i++) {
+                if (i == 9) limited.intf->maxChannels = next;
+                limited.frame(encoded, i, i == 21);
+            }
+            limited.save(dir, name + "_limit" + std::to_string(old) + "-" + std::to_string(next));
+        };
+        if (comparisonOnly) {
+            saveLimitChange("ps", ps, 1, 8);
+            return 0;
+        }
+
+        for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
+            Session failedMap;
+            failedMap.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; i++) {
+                if (i == 7) failedMap.pool->mapFailures = 1;
+                failedMap.send(encoded->frames.at(i), i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0,
+                               std::nullopt);
+            }
+            const auto failures = std::count_if(failedMap.works.begin(), failedMap.works.end(),
+                    [](const auto& entry) { return entry.second->result == C2_CORRUPTED; });
+            need(failedMap.pool->mapFailures == 0 && failures == 1, "mapping failure work count");
+            failedMap.save(dir, name + "_map_failure");
+        }
 
         for (bool checkHook : {true, false}) {
             Session failedFlush;
@@ -348,15 +396,7 @@ int main(int argc, char** argv) {
                  {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {
             for (auto limits :
                  {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
-                Session s(limits.first);
-                s.send(e->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = 0; i < 22; i++) {
-                    if (i == 9)
-                        s.intf->maxChannels = limits.second;
-                    s.frame(*e, i, i == 21);
-                }
-                s.save(dir, name + "_limit" + std::to_string(limits.first) + "-" +
-                                std::to_string(limits.second));
+                saveLimitChange(name, *e, limits.first, limits.second);
             }
             for (int limit : {1, 2, 8}) {
                 Session c(limit);
@@ -393,11 +433,17 @@ int main(int argc, char** argv) {
             s.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 22; i++) s.frame(pce4, i);
             if (drain)
-                s.decoder.drain(SimpleC2Component::DRAIN_COMPONENT_WITH_EOS, s.pool);
+                need(s.drain() == C2_OK, "explicit drain");
             else
                 s.send({}, C2FrameData::FLAG_END_OF_STREAM);
             s.save(dir, drain ? "pce4_drain" : "pce4_empty_eos");
         }
+        Session flushedDrain;
+        flushedDrain.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 9; i++) flushedDrain.frame(front, i);
+        flushedDrain.flushAndResume();
+        need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
+             "drain after flush completed discarded works");
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

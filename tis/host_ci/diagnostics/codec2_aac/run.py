@@ -110,6 +110,20 @@ def validate(baseline, patched):
             powers = [tone_power(samples, 300 + 220 * tone) for tone in range(channels)]
             wanted = powers.pop(index)
             check(wanted > 100 * max(powers), f"{name}: tone in wrong channel {index}")
+        normal_rows = rows(patched, name)
+        failed = f"fixed{channels}_map_failure"
+        failed_rows = rows(patched, failed)
+        omitted = [index for index, row in enumerate(failed_rows) if row[6] == 0]
+        check(len(failed_rows) == len(normal_rows) and len(omitted) == 1,
+              failed + ": mapping failure did not omit exactly one work's PCM")
+        index = omitted[0]
+        start = sum(row[6] for row in normal_rows[:index])
+        end = start + normal_rows[index][6]
+        check(read_pcm(patched, failed) == pcm[:start] + pcm[end:],
+              failed + ": mapping failure changed another work's PCM")
+        expected_metadata = normal_rows[index][:6] + [0, normal_rows[index][7]]
+        check(failed_rows == normal_rows[:index] + [expected_metadata] + normal_rows[index + 1:],
+              failed + ": mapping failure changed work metadata")
     front = read_pcm(baseline, "front_normal")
     for channels, mask in [(3, 0x40C), (4, 0xCC)]:
         name = f"pce{channels}_normal"
@@ -127,14 +141,23 @@ def validate(baseline, patched):
     check(read_pcm(patched, "layout4") == expected, "pending work received the next PCE's channel order")
     layout_rows = rows(patched, "layout4")
     check(all(row[5] == (0xCC if i < 9 else 0x30C) for i, row in enumerate(layout_rows)), "PCE mask update")
+    for name in ("mono_he", "ps"):
+        for suffix in ("_from_he", "_to_he"):
+            case = name + suffix
+            reference = rows(baseline, case)
+            check(read_pcm(patched, case) == read_pcm(baseline, case) and rows(patched, case) == reference,
+                  case + ": same-size HE-AAC CSD change differs from LineageOS")
+            check(len(reference) == 22 and all(tuple(row[3:7]) == formats["he"] for row in reference),
+                  case + ": CSD change did not keep 48 kHz two-channel output")
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
-            result = read_pcm(patched, f"{name}_limit{old}-{new}")
+            case = f"{name}_limit{old}-{new}"
+            result = read_pcm(patched, case)
             native_channels = {"pce3": 3, "pce4": 4, "ps": 2}[name]
             channels = min(native_channels, new)
             mask = {1: 0x4, 2: 0xC, 3: 0x40C, 4: 0xCC}[channels]
             samples = (2048 if name == "ps" else 1024) * channels
-            following = rows(patched, f"{name}_limit{old}-{new}")[9:]
+            following = rows(patched, case)[9:]
             check(len(following) == 13 and all(
                 row[3] == 48000 and row[4] == channels and row[5] == mask and row[6] == samples
                 for row in following
@@ -142,10 +165,13 @@ def validate(baseline, patched):
             if name == "ps" and old != 1 and new != 1:
                 check(result == read_pcm(patched, "ps_normal"), "unchanged PS output width interrupted PCM")
             else:
-                prefix = read_pcm(patched, f"{name}_prefix{old}")
-                check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
+                if name == "ps" and old == 1:
+                    check(result == read_pcm(baseline, case), case + ": PS limit release PCM differs from LineageOS")
+                else:
+                    prefix = read_pcm(patched, f"{name}_prefix{old}")
+                    check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
                 expected_rows = rows(patched, f"{name}_prefix{old}")
-                observed = rows(patched, f"{name}_limit{old}-{new}")[:9]
+                observed = rows(patched, case)[:9]
                 check(observed == expected_rows, name + ": old work size/PTS/format changed")
     for name in ["pce4_empty_eos", "pce4_drain"]:
         check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")
