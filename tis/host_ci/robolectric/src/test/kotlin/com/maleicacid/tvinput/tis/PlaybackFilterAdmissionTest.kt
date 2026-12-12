@@ -5061,12 +5061,7 @@ class PlaybackFilterAdmissionTest {
             fun refresh(trackService: com.maleicacid.tvinput.aribsi.AribService = service) {
                 ReflectionHelpers.callInstanceMethod<Unit>(
                     session,
-                    "updateAudioPresentation",
-                    ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, trackService),
-                )
-                ReflectionHelpers.callInstanceMethod<Unit>(
-                    session,
-                    "updateTracks",
+                    "updateTracksFromSi",
                     ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, trackService),
                 )
                 Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -5168,6 +5163,25 @@ class PlaybackFilterAdmissionTest {
             refresh()
             assertEquals(physical, selected.last())
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
+            // p/fが未確定のとき、実AudioTrackへの適用中に番組終了をまたいでも同じEITで通知する。
+            val ordinarySnapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val finishAt = System.currentTimeMillis() + 1_000L
+            val expiringEvent = event.copy(durationMillis = finishAt - event.startTimeMillis)
+            val expiringPrograms = ordinarySnapshot.programs.copy(events = listOf(expiringEvent), eitInstances = emptyList())
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", ordinarySnapshot.copy(programs = expiringPrograms))
+            nativeTrack.onModeChange = {
+                TimeUnit.MILLISECONDS.sleep((finishAt - System.currentTimeMillis()).coerceAtLeast(0L))
+            }
+            try {
+                refresh()
+            } finally {
+                nativeTrack.onModeChange = null
+            }
+            assertEquals(AudioTrack.DUAL_MONO_MODE_LL, nativeTrack.modes.last())
+            assertTrue(System.currentTimeMillis() >= finishAt)
+            assertEquals("eng", published.last().single { it.id == "$physical:sub" }.language)
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", ordinarySnapshot)
+            refresh()
             nativeTrack.accept = false
             ReflectionHelpers.setField(
                 session,
@@ -6204,6 +6218,7 @@ class PlaybackFilterAdmissionTest {
         var accept = true
         var rejectMode: Int? = null
         var route: AudioDeviceInfo? = null
+        var onModeChange: (() -> Unit)? = null
 
         companion object {
             val acceptOnNextRouteRead = ThreadLocal<Boolean>()
@@ -6222,6 +6237,7 @@ class PlaybackFilterAdmissionTest {
         @Implementation
         fun setDualMonoMode(mode: Int): Boolean {
             modes += mode
+            onModeChange?.invoke()
             return accept && mode != rejectMode
         }
     }
@@ -6246,12 +6262,7 @@ class PlaybackFilterAdmissionTest {
         val snapshot = ReflectionHelpers.getField<com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot>(session, "latestLiveSnapshot")
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
-            "updateAudioPresentation",
-            ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, snapshot.services.single()),
-        )
-        ReflectionHelpers.callInstanceMethod<Unit>(
-            session,
-            "updateTracks",
+            "updateTracksFromSi",
             ReflectionHelpers.ClassParameter.from(com.maleicacid.tvinput.aribsi.AribService::class.java, snapshot.services.single()),
         )
         drainRouteAudioNotifications(session)

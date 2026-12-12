@@ -67,10 +67,11 @@ def tone_power(channel, frequency):
 
 
 def validate(baseline, patched):
-    fixtures = ["lc1", "lc2", "pce3", "pce4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
+    fixtures = ["lc1", "lc2", "pce3", "pce4", "fixed3", "fixed4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
     formats = {
         "lc1": (24000, 1, 0x4, 1024), "lc2": (24000, 2, 0xC, 2048),
         "pce3": (48000, 3, 0x40C, 3072), "pce4": (48000, 4, 0xCC, 4096),
+        "fixed3": (48000, 3, 0x1C, 3072), "fixed4": (48000, 4, 0x41C, 4096),
         "he": (48000, 2, 0xC, 4096), "ps": (48000, 2, 0xC, 4096),
         "implicit_ps": (48000, 2, 0xC, 4096), "front": (48000, 2, 0xC, 2048),
         "rear1": (48000, 1, 0x4, 1024), "rear2": (48000, 2, 0xC, 2048),
@@ -81,7 +82,8 @@ def validate(baseline, patched):
         check(read_pcm(patched, name + "_normal") == expected, name + ": normal PCM regression")
         check(read_pcm(patched, name + "_same") == expected, name + ": repeated CSD changed PCM")
         for suffix in ["_normal", "_same"]:
-            check(all(tuple(row[3:7]) == formats[name] for row in rows(patched, name + suffix)),
+            metadata = rows(patched, name + suffix)
+            check(len(metadata) == 22 and all(tuple(row[3:7]) == formats[name] for row in metadata),
                   name + suffix + ": output format notification/PCM length")
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
@@ -96,9 +98,18 @@ def validate(baseline, patched):
         check(wanted > 0 and wanted > 10000 * leaked, f"dual SCE: {frequency} Hz separation below 40 dB")
         separation = 10 * math.log10(wanted / leaked) if leaked else math.inf
         print(f"dual SCE: {frequency} Hz separation {separation:.1f} dB")
-    for name in ["pce3", "pce4", "he", "ps"]:
+    for name in ["pce3", "pce4", "fixed3", "fixed4", "he", "ps"]:
         check(read_pcm(patched, name + "_adts") == read_pcm(patched, name + "_normal"), name + ": ADTS differs")
         check(rows(patched, name + "_adts") == rows(patched, name + "_normal"), name + ": ADTS output format/PTS")
+    for channels in (3, 4):
+        # encode()のWAV順入力を、FL/FR/FC（4chではBCも）の実PCMと照合する。
+        name = f"fixed{channels}_normal"
+        pcm = read_pcm(patched, name)
+        for index in range(channels):
+            samples = pcm[index::channels]
+            powers = [tone_power(samples, 300 + 220 * tone) for tone in range(channels)]
+            wanted = powers.pop(index)
+            check(wanted > 100 * max(powers), f"{name}: tone in wrong channel {index}")
     front = read_pcm(baseline, "front_normal")
     for channels, mask in [(3, 0x40C), (4, 0xCC)]:
         name = f"pce{channels}_normal"
@@ -145,7 +156,7 @@ def validate(baseline, patched):
         for row in rows(patched, path.stem):
             check(row[7] == 1 and row[1] == row[2], path.stem + ": uncompleted work or wrong PTS")
     print(f"AAC host checks: {len(list(patched.glob('*.csv')))} scenarios per source revision passed; "
-          "independent dual SCE, real 2/1 and 2/2 PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
+          "independent dual SCE, PCE and fixed 3/4ch PCM/masks, pending PCE order, LC/HE/HEv2, repeated CSD, "
           "channel limits, EOS/drain/flush")
 
 
