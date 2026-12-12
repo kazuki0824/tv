@@ -195,7 +195,35 @@ class VtsProfileTest(unittest.TestCase):
             validate_profile(profile)
 
     def test_resource_closure_compiles_and_checks_production_rust(self) -> None:
-        validate_resource_closure(self.profile())
+        with (
+            patch("vts_profile.resource_closure._pes_max_bytes", side_effect=AssertionError),
+            patch("vts_profile.resource_closure._read_filter_config_source", side_effect=AssertionError),
+            patch("vts_profile.resource_closure._playback_processing_contract", side_effect=AssertionError),
+            patch("vts_profile.resource_closure._ts_packet_size", side_effect=AssertionError),
+        ):
+            validate_resource_closure(self.profile())
+
+    def test_standard_resource_closure_preserves_record_fmq_budget_boundary(self) -> None:
+        profile = self.probe_profile()
+        profile["queues"]["record_dvr_bytes"] = 287 * 1024 * 1024
+        validate_resource_closure(profile)
+        profile["queues"]["record_dvr_bytes"] += 1
+        with self.assertRaisesRegex(ProfileError, "capability snapshot byte budget is exhausted"):
+            validate_resource_closure(profile)
+
+    def test_standard_resource_closure_rejects_missing_published_flow(self) -> None:
+        profile = self.profile()
+        profile["flows"]["playback"] = {"enabled": False}
+        profile["queues"].pop("playback_dvr_bytes")
+        with self.assertRaisesRegex(ProfileError, "published playback capability is unreachable"):
+            validate_resource_closure(profile)
+
+    def test_resource_closure_honors_overridden_pes_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            pes = Path(directory) / "ts_core.rs"
+            pes.write_text("pub const MAX_PES_BUFFER_BYTES: usize = 2 * 1024 * 1024;\n", encoding="utf-8")
+            with self.assertRaisesRegex(ProfileError, "PES runtime budget does not close"):
+                validate_resource_closure(self.profile(), pes_source=pes)
 
     def test_resource_closure_uses_production_rust_ssot(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
