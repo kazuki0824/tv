@@ -155,7 +155,8 @@ struct Session {
     std::map<uint64_t, c2_status_t> expectedResults;
     std::set<uint64_t> completedFrames;
     std::array<int, 3> deliveredFormat{};
-    std::optional<uint64_t> lastPcmFrame;
+    std::optional<uint64_t> lastPcmTimestamp;
+    bool deliveredEos = false;
     uint64_t next = 0;
     bool flushPending = false;
     explicit Session(int limit = 8, bool adts = false) {
@@ -185,16 +186,21 @@ struct Session {
         if (work->result == C2_OK) {
             const auto eos = C2FrameData::FLAG_END_OF_STREAM;
             need((output.flags & eos) == (input.flags & eos), "work returned incorrect EOS");
+            const auto timestamp = output.ordinal.timestamp.peeku();
             if (!output.buffers.empty() || (output.flags & eos)) {
                 need(output.ordinal.frameIndex.peeku() == frame, "work returned another frame index");
-                need(output.ordinal.timestamp.peeku() == input.ordinal.timestamp.peeku(),
-                     "work returned another PTS");
+                need(timestamp == input.ordinal.timestamp.peeku(), "work returned another PTS");
             }
             if (!output.buffers.empty()) {
                 need(output.buffers.size() == 1, "PCM work returned multiple buffers");
                 need(output.buffers.front()->data().linearBlocks().size() == 1,
                      "PCM work returned a buffer without exactly one linear block");
+                // listenerに届く順は形式変更をまたいで連続し、EOSより後にPCMを返さない。
+                need(!deliveredEos, "PCM work completed after EOS");
+                need(!lastPcmTimestamp || *lastPcmTimestamp < timestamp, "PCM works completed out of timestamp order");
+                lastPcmTimestamp = timestamp;
             }
+            if (output.flags & eos) deliveredEos = true;
         }
         if (config) need(output.buffers.empty(), "CSD work returned audio");
         // 通常は実際に返却された形式通知をクライアントと同じ順で適用する。
@@ -205,15 +211,6 @@ struct Session {
                 deliveredFormat[1] = parameter->value;
             if (parameter->kind == C2Param::MASK)
                 deliveredFormat[2] = parameter->value;
-        }
-        if (work->result == C2_OK && !output.buffers.empty()) {
-            // 同一形式のPCMは、保存順ではなくlistenerへ届いた完了順で照合する。
-            if (lastPcmFrame && formats.at(*lastPcmFrame) == deliveredFormat) {
-                const auto& previous = works.at(*lastPcmFrame)->worklets.front()->output;
-                need(previous.ordinal.timestamp.peeku() < output.ordinal.timestamp.peeku(),
-                     "PCM works completed out of timestamp order");
-            }
-            lastPcmFrame = frame;
         }
         formats.emplace(frame, deliveredFormat);
     }
@@ -263,7 +260,8 @@ struct Session {
         formats.clear();
         expectedResults.clear();
         completedFrames.clear();
-        lastPcmFrame.reset();
+        lastPcmTimestamp.reset();
+        deliveredEos = false;
         // CCodec::signalResumeは内部flushの戻り値を受け取らず、購読パラメーターを再照会する。
         deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
     }
