@@ -123,15 +123,26 @@ def check_work_timing(actual, switched, steady, case):
         work = f"{case} work {index + 1}"
         if fixed == expected:
             check(output == expected, work + ": PCM moved between work timestamps")
-        elif is_quiet(fixed) and is_quiet(expected):
-            check(is_quiet(output), work + ": quiet PCM moved between work timestamps")
+            continue
+        # 量子化1段以内で一致する対照は、workの一部分であっても別時刻のPCMを許さない。
+        if all(abs(left - right) <= 1 for left, right in zip(fixed, expected, strict=True)):
+            check(len(output) == len(expected) and all(
+                abs(left - right) <= 1 for left, right in zip(output, expected, strict=True)
+            ), work + ": PCM moved between work timestamps")
+        elif is_quiet(expected):
+            if is_quiet(fixed):
+                check(is_quiet(output), work + ": quiet PCM moved between work timestamps")
+            else:
+                # 静かな対照と切替版に残る残響は許し、他のworkの有音区間を区別する。
+                check(pcm_energy(output) <= 4 * pcm_energy(fixed), work + ": quiet PCM moved between work timestamps")
         else:
             neighbors = steady[index - 1:index] + steady[index + 1:index + 2]
             adjacent = min((pcm_distance(expected, other) for other in neighbors if len(other) == len(expected)),
                            default=0)
             # 同時刻の対照間のRMS差が隣のworkとの差の1/4未満なら、時刻を識別できる。
-            if 16 * pcm_distance(fixed, expected) < adjacent:
-                check(len(output) == len(expected) and 4 * pcm_distance(output, expected) < adjacent,
+            same_work = pcm_distance(fixed, expected)
+            if 16 * same_work < adjacent:
+                check(len(output) == len(expected) and pcm_distance(output, expected) <= 4 * same_work,
                       work + ": PCM moved between work timestamps")
 
 
@@ -201,28 +212,37 @@ def read_works(directory, case):
     return list(pcm_works(read_pcm(directory, case), rows(directory, case)))
 
 
-def check_source_tones(observed, switched, expected, tracks, work):
+def check_source_tones(observed, switched, expected, tracks, work, *, competing=()):
     channels = len(tracks)
     for channel, frequencies in enumerate(tracks):
-        fixed_power = [tone_power(switched[channel::channels], f, skip=0) for f in frequencies]
-        steady_power = [tone_power(expected[channel::channels], f, skip=0) for f in frequencies]
+        fixed_pcm = switched[channel::channels]
+        steady_pcm = expected[channel::channels]
+        actual_pcm = observed[channel::channels]
+        fixed_power = [tone_power(fixed_pcm, f, skip=0) for f in frequencies]
+        steady_power = [tone_power(steady_pcm, f, skip=0) for f in frequencies]
         # 両対照で十分な電力のある音源だけを、この位置で保護する。
         fixed_floor = max(fixed_power) / 100
         steady_floor = max(steady_power) / 100
         for f, fixed, steady in zip(frequencies, fixed_power, steady_power, strict=True):
             if fixed > fixed_floor and steady > steady_floor:
-                actual = tone_power(observed[channel::channels], f, skip=0)
+                actual = tone_power(actual_pcm, f, skip=0)
                 check(100 * actual >= min(fixed, steady),
                       f"{work}: source tone {f} Hz lost from channel {channel}")
+                if competing and all(
+                    power > max(tone_power(pcm, other, skip=0) for other in competing)
+                    for power, pcm in ((fixed, fixed_pcm), (steady, steady_pcm))
+                ):
+                    check(actual > max(tone_power(actual_pcm, other, skip=0) for other in competing),
+                          f"{work}: source tone {f} Hz was replaced in channel {channel}")
 
 
-def check_tail_sources(baseline, case, steady, tail, following, tracks):
+def check_tail_sources(baseline, case, steady, tail, following, tracks, *, competing=()):
     count = len(following)
     for i, (actual, switched, expected) in enumerate(zip(
         pcm_works(tail, following), read_works(baseline, case)[-count:],
         read_works(baseline, steady)[-count:], strict=True
     ), start=10):
-        check_source_tones(actual, switched, expected, tracks, f"{case} work {i}")
+        check_source_tones(actual, switched, expected, tracks, f"{case} work {i}", competing=competing)
 
 
 def check_ordered_tones(observed, expected, switched, work, *, tones=(300, 520), rate=48000, separation=2):
@@ -261,10 +281,12 @@ def check_mono_tones(observed, expected, work, switched=None):
           work + ": mono source balance regressed")
 
 
-def check_stereo_energy(observed, expected, work):
+def check_stereo_energy(observed, expected, work, *, independent=None):
     for channel in range(2):
         actual = pcm_energy(observed[channel::2])
         source = pcm_energy(expected[channel::2])
+        if independent is not None:
+            source = min(source, pcm_energy(independent[channel::2]))
         check(100 * actual >= source, work + f": stereo signal lost in channel {channel}")
 
 
@@ -577,7 +599,7 @@ def validate(baseline, patched):
         tail, _, following = check_transition_pcm(
             baseline, patched, case, "fixed3_prefix2", continuation=continuation
         )
-        check_tail_sources(baseline, case, continuation, tail, following, ((300,),))
+        check_tail_sources(baseline, case, continuation, tail, following, ((300,),), competing=(520, 740))
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
             case = f"{name}_limit{old}-{new}"
@@ -621,21 +643,21 @@ def validate(baseline, patched):
                                              read_works(baseline, f"{name}_steady{old}")[:9], case)
                     steady = name + (f"_steady{new}" if new < 8 else "_normal")
                     audio_tones = (300, 520, 740, 960)[:native_channels]
-                    tracks = (audio_tones,) * channels if new < 8 else tuple((f,) for f in audio_tones)
+                    tracks = (audio_tones,) * channels
                     fixed_rows = rows(baseline, case)[9:]
                     for i, (actual, switched, expected, fixed_row) in enumerate(zip(
                         actual_works[9:], fixed_works[9:],
                         read_works(baseline, steady)[9:], fixed_rows, strict=True
                     ), start=10):
                         work = f"{case} work {i}"
-                        if new == 8 and not is_quiet(actual) and not is_quiet(expected):
+                        if new == 8 and any(actual):
                             # 独立復号が位置を示す。基準版が空でも、実際に返したネイティブPCMを検査する。
-                            check_tone_tracks(actual, expected, tracks, work, separation=100)
+                            check_ordered_tones(actual, expected, expected, work, tones=audio_tones, separation=100)
                         if fixed_row[4] == channels and any(switched):
                             if channels == 2:
-                                check_stereo_energy(actual, switched, work)
+                                check_stereo_energy(actual, switched, work, independent=expected)
                             else:
-                                check(100 * pcm_energy(actual) >= pcm_energy(switched),
+                                check(100 * pcm_energy(actual) >= min(pcm_energy(switched), pcm_energy(expected)),
                                       work + ": PCM lost its audio")
                             if new < 8:
                                 check_source_tones(actual, switched, expected, tracks, work)
@@ -674,8 +696,13 @@ def validate(baseline, patched):
                   name + ": flush after allocation failure changed PCM")
             check(rows(baseline, name) == rows(patched, name) == rows(baseline, reference),
                   name + ": flush after allocation failure changed work metadata")
-            check((baseline / (name + ".flush")).read_text() == (patched / (name + ".flush")).read_text(),
-                  name + ": flush after allocation failure changed FDK drain count")
+            fixed_stats = [int(value) for value in (baseline / (name + ".flush")).read_text().split()]
+            actual_stats = [int(value) for value in (patched / (name + ".flush")).read_text().split()]
+            check(len(fixed_stats) == len(actual_stats) == (2 if failures < 2 else 1)
+                  and actual_stats[-1] == fixed_stats[-1], name + ": flush after allocation failure changed FDK drain count")
+            if failures < 2:
+                check(fixed_stats[0] > 0 and 100 * actual_stats[0] >= fixed_stats[0],
+                      name + ": PCM lost its audio before flush")
     layout_after_flush = rows(patched, "layout4_flush")
     check(len(layout_after_flush) == 12 and
           all(tuple(row[3:7]) == (48000, 4, 0x30C, 4096) for row in layout_after_flush),

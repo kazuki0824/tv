@@ -1,8 +1,8 @@
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -30,6 +30,7 @@ static AAC_DECODER_ERROR decodeFrameWithFlushFailure(
 #undef aacDecoder_DecodeFrame
 using namespace android;
 using Bytes = std::vector<uint8_t>;
+constexpr std::array<int, 3> stereo48{48000, 2, 0xC};
 struct Encoded {
     Bytes asc;
     std::vector<Bytes> frames;
@@ -150,14 +151,12 @@ struct Session {
     std::shared_ptr<C2BlockPool> pool = std::make_shared<C2BlockPool>();
     std::map<uint64_t, std::unique_ptr<C2Work>> works;
     std::map<uint64_t, std::array<int, 3>> formats;
-    std::map<uint64_t, std::optional<c2_status_t>> expectedResults;
+    std::map<uint64_t, c2_status_t> expectedResults;
     std::set<uint64_t> completedFrames;
     std::array<int, 3> deliveredFormat{};
-    const c2_status_t injectedFailure;
     uint64_t next = 0;
     bool flushPending = false;
-    explicit Session(int limit = 8, bool adts = false, c2_status_t injected = C2_OK)
-        : injectedFailure(injected) {
+    explicit Session(int limit = 8, bool adts = false) {
         intf->maxChannels = limit;
         intf->adts = adts;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
@@ -177,19 +176,23 @@ struct Session {
         const auto& input = work->input;
         const auto& output = work->worklets.front()->output;
         const bool config = (input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0;
-        const bool audio = !config && !input.buffers.empty();
-        const auto result = expected.mapped();
-        const bool accepted = result ? work->result == *result
-                : work->result == C2_OK || work->result == injectedFailure;
-        if (!accepted) {
+        if (work->result != expected.mapped()) {
             throw std::runtime_error("unexpected final status for work " + std::to_string(frame) +
                                      ": " + std::to_string(work->result));
         }
-        if (work->result == C2_OK && audio) {
-            if (!output.buffers.empty())
-                need(output.ordinal.frameIndex.peeku() == frame, "audio work returned another frame index");
+        if (work->result == C2_OK) {
             const auto eos = C2FrameData::FLAG_END_OF_STREAM;
-            need((output.flags & eos) == (input.flags & eos), "audio work returned incorrect EOS");
+            need((output.flags & eos) == (input.flags & eos), "work returned incorrect EOS");
+            if (!output.buffers.empty() || (output.flags & eos)) {
+                need(output.ordinal.frameIndex.peeku() == frame, "work returned another frame index");
+                need(output.ordinal.timestamp.peeku() == input.ordinal.timestamp.peeku(),
+                     "work returned another PTS");
+            }
+            if (!output.buffers.empty()) {
+                need(output.buffers.size() == 1, "PCM work returned multiple buffers");
+                need(output.buffers.front()->data().linearBlocks().size() == 1,
+                     "PCM work returned a buffer without exactly one linear block");
+            }
         }
         if (config) need(output.buffers.empty(), "CSD work returned audio");
         // 通常は実際に返却された形式通知をクライアントと同じ順で適用する。
@@ -214,7 +217,7 @@ struct Session {
         applyPendingFlush();
         return decoder.drain(SimpleC2Component::DRAIN_COMPONENT_WITH_EOS, pool);
     }
-    uint64_t send(const Bytes& bytes, unsigned flags = 0, std::optional<c2_status_t> expected = C2_OK) {
+    uint64_t send(const Bytes& bytes, unsigned flags = 0, c2_status_t expected = C2_OK) {
         applyPendingFlush();
         auto w = std::make_unique<C2Work>();
         uint64_t id = next++;
@@ -238,7 +241,12 @@ struct Session {
         return send(intf->adts ? adts(e.frames.at(index), e.adtsChannels, e.adtsRate) : e.frames.at(index),
                     eos ? C2FrameData::FLAG_END_OF_STREAM : 0);
     }
-    void flushAndResume() {
+    void flushAndResume(const std::array<int, 3>& expectedFormat) {
+        for (uint64_t frame : completedFrames) {
+            const auto& output = works.at(frame)->worklets.front()->output;
+            if (!output.buffers.empty())
+                need(formats.at(frame) == expectedFormat, "PCM work returned wrong format before flush");
+        }
         flushPending = true;
         works.clear();
         formats.clear();
@@ -326,9 +334,6 @@ int main(int argc, char** argv) {
         dual.send(hex("118004c80000001000"), C2FrameData::FLAG_CODEC_CONFIG);
         for (int i = 0; i < 22; i++)
             dual.send(dualSce, i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0);
-        need((dual.works.at(dual.next - 1)->worklets.front()->output.flags &
-              C2FrameData::FLAG_END_OF_STREAM) != 0,
-             "dual SCE final work has no EOS");
         dual.save(dir, "dual_sce");
 
         // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
@@ -338,7 +343,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 9; i++) flushed.frame(ps, i);
             if (!failOnce) flushed.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
             flushDecodeFailures = failOnce ? 1 : 0;
-            flushed.flushAndResume();
+            flushed.flushAndResume(stereo48);
             for (int i = 9; i < 22; i++) flushed.frame(ps, i, i == 21);
             need(flushDecodeFailures == 0, "flush failure was not injected");
             flushed.save(dir, failOnce ? "ps_flush_fault" : "ps_flush");
@@ -347,39 +352,43 @@ int main(int argc, char** argv) {
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"lc", &front}, {"ps", &ps}}) {
             for (int failures : {0, 1, 2}) {
-                Session flushed(8, false, C2_NO_MEMORY);
+                Session flushed;
                 flushed.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 9; i++) {
                     if (i == 7) flushed.pool->failures = failures;
-                    flushed.send(encoded->frames.at(i), 0, std::nullopt);
+                    // i == 7からの確保失敗は、その時点で返す遅延出力ID 6から発生する。
+                    const auto expected = i >= 5 && i < 5 + failures ? C2_NO_MEMORY : C2_OK;
+                    flushed.send(encoded->frames.at(i), 0, expected);
                 }
                 const auto failedWorks = std::count_if(flushed.works.begin(), flushed.works.end(),
                         [](const auto& entry) { return entry.second->result == C2_NO_MEMORY; });
                 need(flushed.pool->failures == 0 && failedWorks == failures, "allocation failure work count");
-                if (failures == 1) {
-                    // 1回失敗した直後にクライアントへ返した復帰workを、flushで消す前に確認する。
+                const auto fixture = name + "_pool_" + std::to_string(failures);
+                std::ofstream flushStats(dir / (fixture + ".flush"));
+                if (failures < 2) {
+                    // 既に返したID 7のPCM電力を、固定版の同じworkと比較するために保存する。
                     const auto& recovered = *flushed.works.at(7);
-                    size_t bytes = 0;
-                    bool audible = false;
-                    for (const auto& buffer : recovered.worklets.front()->output.buffers) {
-                        for (auto& block : buffer->data().linearBlocks()) {
-                            auto view = block.map().get();
-                            bytes += view.capacity();
-                            audible |= std::any_of(view.data(), view.data() + view.capacity(),
-                                                   [](uint8_t value) { return value != 0; });
-                        }
-                    }
+                    const auto& buffers = recovered.worklets.front()->output.buffers;
+                    need(recovered.workletsProcessed == 1 && recovered.result == C2_OK && buffers.size() == 1,
+                         "allocation recovery PCM before flush");
+                    auto view = buffers.front()->data().linearBlocks().front().map().get();
                     const size_t samples = name == "lc" ? 2048 : 4096;
-                    need(recovered.workletsProcessed == 1 && recovered.result == C2_OK &&
-                            bytes == samples * sizeof(int16_t) && audible, "allocation recovery PCM before flush");
+                    need(view.error() == C2_OK && view.capacity() == samples * sizeof(int16_t),
+                         "allocation recovery PCM length before flush");
+                    uint64_t energy = 0;
+                    for (size_t offset = 0; offset < view.capacity(); offset += sizeof(int16_t)) {
+                        int16_t sample;
+                        std::memcpy(&sample, view.data() + offset, sizeof(sample));
+                        energy += sample * sample;
+                    }
+                    flushStats << energy << '\n';
                 }
                 const auto beforeFlush = flushDecodeCalls;
-                flushed.flushAndResume();
+                flushed.flushAndResume(stereo48);
                 flushed.frame(*encoded, 9);
-                std::ofstream drainCount(dir / (name + "_pool_" + std::to_string(failures) + ".flush"));
-                drainCount << flushDecodeCalls - beforeFlush << '\n';
+                flushStats << flushDecodeCalls - beforeFlush << '\n';
                 for (int i = 10; i < 22; i++) flushed.frame(*encoded, i, i == 21);
-                flushed.save(dir, name + "_pool_" + std::to_string(failures));
+                flushed.save(dir, fixture);
             }
         }
         auto saveCsdChange = [&](const std::string& name, const Encoded& first, const Encoded& second,
@@ -521,7 +530,7 @@ int main(int argc, char** argv) {
                 Session flushed;
                 flushed.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 10; i++) flushed.frame(*encoded, i);
-                flushed.flushAndResume();
+                flushed.flushAndResume(stereo48);
                 for (int i = 10; i < 22; i++) flushed.frame(*encoded, i, i == 21);
                 flushed.save(dir, name);
             }
@@ -530,12 +539,13 @@ int main(int argc, char** argv) {
 
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
-            Session failedMap(8, false, C2_CORRUPTED);
+            Session failedMap;
             failedMap.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 22; i++) {
                 if (i == 7) failedMap.pool->mapFailures = 1;
+                // マップ失敗も、i == 7で返す遅延出力ID 6に属する。
                 failedMap.send(encoded->frames.at(i), i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0,
-                               std::nullopt);
+                               i == 5 ? C2_CORRUPTED : C2_OK);
             }
             const auto failures = std::count_if(failedMap.works.begin(), failedMap.works.end(),
                     [](const auto& entry) { return entry.second->result == C2_CORRUPTED; });
@@ -551,8 +561,8 @@ int main(int argc, char** argv) {
             if (checkHook) {
                 need(failedFlush.decoder.onFlush_sm() == C2_CORRUPTED, "unrecoverable internal flush reported success");
             } else {
-                failedFlush.flushAndResume();
-                need(failedFlush.deliveredFormat == std::array<int, 3>{48000, 2, 0xC}, "resume format query");
+                failedFlush.flushAndResume(stereo48);
+                need(failedFlush.deliveredFormat == stereo48, "resume format query");
                 failedFlush.send(ps.frames.at(9), 0, C2_CORRUPTED);
             }
             need(flushDecodeFailures == 0, "flush retry did not reach FDK");
@@ -584,7 +594,7 @@ int main(int argc, char** argv) {
         const auto newLayoutWork = flushedLayout.frame(pce4, 9);
         need(flushedLayout.completedFrames.count(newLayoutWork) == 0 &&
              flushedLayout.deliveredFormat[2] == 0xCC, "new layout was already notified");
-        flushedLayout.flushAndResume();
+        flushedLayout.flushAndResume({48000, 4, 0xCC});
         need(flushedLayout.deliveredFormat[2] == 0x30C, "resume did not publish the queried layout");
         for (int i = 10; i < 22; i++) flushedLayout.frame(pce4, i, i == 21);
         flushedLayout.save(dir, "layout4_flush");
@@ -597,18 +607,12 @@ int main(int argc, char** argv) {
                 need(s.drain() == C2_OK, "explicit drain");
             else
                 s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-            for (const auto& entry : s.works) {
-                const auto& work = entry.second;
-                const auto eos = C2FrameData::FLAG_END_OF_STREAM;
-                need((work->worklets.front()->output.flags & eos) == (work->input.flags & eos),
-                     "empty EOS must reach only the EOS work");
-            }
             s.save(dir, drain ? "pce4_drain" : "pce4_empty_eos");
         }
         Session flushedDrain;
         flushedDrain.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
         for (int i = 0; i < 9; i++) flushedDrain.frame(front, i);
-        flushedDrain.flushAndResume();
+        flushedDrain.flushAndResume(stereo48);
         need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
              "drain after flush completed discarded works");
         std::cout << "Host AAC cases completed\n";
