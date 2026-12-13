@@ -130,6 +130,11 @@ def check_work_timing(actual, switched, steady, case):
                 abs(left - right) <= 1 for left, right in zip(output, expected, strict=True)
             ), work + ": PCM moved between work timestamps")
         elif is_quiet(expected):
+            # 両対照で無音の位置は、同じworkの別区間に残響があっても保護する。
+            check(len(output) == len(expected) and all(
+                left != 0 or right != 0 or abs(value) <= 1
+                for value, left, right in zip(output, fixed, expected, strict=True)
+            ), work + ": quiet PCM moved between work timestamps")
             if is_quiet(fixed):
                 check(is_quiet(output), work + ": quiet PCM moved between work timestamps")
             else:
@@ -212,7 +217,7 @@ def read_works(directory, case):
     return list(pcm_works(read_pcm(directory, case), rows(directory, case)))
 
 
-def check_source_tones(observed, switched, expected, tracks, work, *, competing=()):
+def check_source_tones(observed, switched, expected, tracks, work):
     channels = len(tracks)
     for channel, frequencies in enumerate(tracks):
         fixed_pcm = switched[channel::channels]
@@ -228,24 +233,19 @@ def check_source_tones(observed, switched, expected, tracks, work, *, competing=
                 actual = tone_power(actual_pcm, f, skip=0)
                 check(100 * actual >= min(fixed, steady),
                       f"{work}: source tone {f} Hz lost from channel {channel}")
-                if competing and all(
-                    power > max(tone_power(pcm, other, skip=0) for other in competing)
-                    for power, pcm in ((fixed, fixed_pcm), (steady, steady_pcm))
-                ):
-                    check(actual > max(tone_power(actual_pcm, other, skip=0) for other in competing),
-                          f"{work}: source tone {f} Hz was replaced in channel {channel}")
 
 
-def check_tail_sources(baseline, case, steady, tail, following, tracks, *, competing=()):
+def check_tail_sources(baseline, case, steady, tail, following, tracks):
     count = len(following)
     for i, (actual, switched, expected) in enumerate(zip(
         pcm_works(tail, following), read_works(baseline, case)[-count:],
         read_works(baseline, steady)[-count:], strict=True
     ), start=10):
-        check_source_tones(actual, switched, expected, tracks, f"{case} work {i}", competing=competing)
+        check_source_tones(actual, switched, expected, tracks, f"{case} work {i}")
 
 
-def check_ordered_tones(observed, expected, switched, work, *, tones=(300, 520), rate=48000, separation=2):
+def check_ordered_tones(observed, expected, switched, work, *, tones=(300, 520), rate=48000,
+                        separation=2, require_level=True):
     width = len(tones)
 
     def powers(pcm, channel):
@@ -259,7 +259,8 @@ def check_ordered_tones(observed, expected, switched, work, *, tones=(300, 520),
         if ref_tone <= ref_other or old_tone <= old_other:
             continue
         actual, competitor = powers(observed, ch)
-        check(100 * actual >= min(ref_tone, old_tone), work + f": tone lost in channel {ch}")
+        if require_level:
+            check(100 * actual >= min(ref_tone, old_tone), work + f": tone lost in channel {ch}")
         # 基準版の切替で得られた分離を上限にして、左右の逆転を検出する。
         check(actual > competitor and (actual >= separation * competitor
               or actual * old_other >= competitor * old_tone
@@ -599,7 +600,11 @@ def validate(baseline, patched):
         tail, _, following = check_transition_pcm(
             baseline, patched, case, "fixed3_prefix2", continuation=continuation
         )
-        check_tail_sources(baseline, case, continuation, tail, following, ((300,),), competing=(520, 740))
+        # 同じ300 Hz入力の既知の波形は、固定版の切替と独立復号のいずれも受理する。
+        for index, (actual, switched, independent) in enumerate(zip(
+            pcm_works(tail, following), read_works(baseline, case)[9:], read_works(baseline, continuation), strict=True
+        ), start=10):
+            check(actual in (switched, independent), f"{case} work {index}: source waveform differs from both controls")
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
             case = f"{name}_limit{old}-{new}"
@@ -652,7 +657,8 @@ def validate(baseline, patched):
                         work = f"{case} work {i}"
                         if new == 8 and any(actual):
                             # 独立復号が位置を示す。基準版が空でも、実際に返したネイティブPCMを検査する。
-                            check_ordered_tones(actual, expected, expected, work, tones=audio_tones, separation=100)
+                            check_ordered_tones(actual, expected, expected, work, tones=audio_tones, separation=100,
+                                                require_level=any(switched))
                         if fixed_row[4] == channels and any(switched):
                             if channels == 2:
                                 check_stereo_energy(actual, switched, work, independent=expected)

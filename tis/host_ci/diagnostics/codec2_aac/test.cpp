@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -154,6 +155,7 @@ struct Session {
     std::map<uint64_t, c2_status_t> expectedResults;
     std::set<uint64_t> completedFrames;
     std::array<int, 3> deliveredFormat{};
+    std::optional<uint64_t> lastPcmFrame;
     uint64_t next = 0;
     bool flushPending = false;
     explicit Session(int limit = 8, bool adts = false) {
@@ -204,6 +206,15 @@ struct Session {
             if (parameter->kind == C2Param::MASK)
                 deliveredFormat[2] = parameter->value;
         }
+        if (work->result == C2_OK && !output.buffers.empty()) {
+            // 同一形式のPCMは、保存順ではなくlistenerへ届いた完了順で照合する。
+            if (lastPcmFrame && formats.at(*lastPcmFrame) == deliveredFormat) {
+                const auto& previous = works.at(*lastPcmFrame)->worklets.front()->output;
+                need(previous.ordinal.timestamp.peeku() < output.ordinal.timestamp.peeku(),
+                     "PCM works completed out of timestamp order");
+            }
+            lastPcmFrame = frame;
+        }
         formats.emplace(frame, deliveredFormat);
     }
     void applyPendingFlush() {
@@ -252,14 +263,17 @@ struct Session {
         formats.clear();
         expectedResults.clear();
         completedFrames.clear();
+        lastPcmFrame.reset();
         // CCodec::signalResumeは内部flushの戻り値を受け取らず、購読パラメーターを再照会する。
         deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
     }
     void save(const std::filesystem::path& dir, const std::string& name) {
         std::ofstream pcm(dir / (name + ".pcm"), std::ios::binary), meta(dir / (name + ".csv"));
         for (auto& [id, w] : works) {
-            if (w->input.flags & C2FrameData::FLAG_CODEC_CONFIG)
+            if (w->input.flags & C2FrameData::FLAG_CODEC_CONFIG) {
+                need(completedFrames.count(id) == 1, "CSD work did not complete before EOS or drain");
                 continue;
+            }
             auto& output = w->worklets.front()->output;
             size_t size = 0;
             for (auto& b : output.buffers)
