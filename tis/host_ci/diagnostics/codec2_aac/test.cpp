@@ -66,11 +66,14 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
         {info.confBuf, info.confBuf + info.confSize}, {}, channels, rate, aot == 29 ? 1 : channels,
         (aot == 5 || aot == 29) ? rate / 2 : rate};
     for (int frame = 0; frame < 40; frame++) {
+        // 44.1 kHzへの切替に時刻のわかる無音区間を入れる。
+        const bool quiet = rate == 44100 && (frame == 13 || frame == 14 || frame == 17 || frame == 18);
+        const int amplitude = quiet ? 0 : 5000;
         std::vector<INT_PCM> pcm(info.frameLength * channels);
         for (unsigned i = 0; i < info.frameLength; i++)
             for (int c = 0; c < channels; c++)
                 pcm[i * channels + c] = static_cast<INT_PCM>(
-                    5000 * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
+                    amplitude * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
                                     (frame * info.frameLength + i) / rate));
         UCHAR encoded[8192];
         void* input = pcm.data();
@@ -147,6 +150,7 @@ struct Session {
     std::shared_ptr<C2BlockPool> pool = std::make_shared<C2BlockPool>();
     std::map<uint64_t, std::unique_ptr<C2Work>> works;
     std::map<uint64_t, std::array<int, 3>> formats;
+    std::map<uint64_t, c2_status_t> expectedResults;
     std::set<uint64_t> completedFrames;
     std::array<int, 3> deliveredFormat{};
     uint64_t next = 0;
@@ -166,6 +170,11 @@ struct Session {
         need(completedFrames.insert(frame).second, "work completed twice");
         const auto& work = works.at(frame);
         need(work->workletsProcessed == 1, "incomplete work delivered");
+        auto expected = expectedResults.extract(frame);
+        if (!expected.empty() && work->result != expected.mapped()) {
+            throw std::runtime_error("unexpected final status for work " + std::to_string(frame) +
+                                     ": " + std::to_string(work->result));
+        }
         // 通常は実際に返却された形式通知をクライアントと同じ順で適用する。
         for (const auto& parameter : work->worklets.front()->output.configUpdate) {
             if (parameter->kind == C2Param::RATE)
@@ -201,11 +210,11 @@ struct Session {
             w->input.buffers.push_back(createLinearBuffer(block, 0, bytes.size()));
         }
         works[id] = std::move(w);
+        if (expected) expectedResults.emplace(id, *expected);
         decoder.process(works[id], pool);
         if (works[id]->workletsProcessed == 1 && completedFrames.count(id) == 0) {
             recordCompletion(id);
         }
-        if (expected) need(works[id]->result == *expected, "decoder process");
         return id;
     }
     uint64_t frame(const Encoded& e, int index, bool eos = false) {
@@ -216,6 +225,7 @@ struct Session {
         flushPending = true;
         works.clear();
         formats.clear();
+        expectedResults.clear();
         completedFrames.clear();
         // CCodec::signalResumeは内部flushの戻り値を受け取らず、購読パラメーターを再照会する。
         deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
@@ -437,6 +447,23 @@ int main(int argc, char** argv) {
             saveCsdChange("fixed3_to_" + name, fixed3, lowDelay, 2);
             if (comparisonOnly) saveFixedLimit(name + "_continuation", lowDelay, 2, 9, 22);
         }
+        for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {
+            for (auto limits :
+                 {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
+                saveLimitChange(name, *e, limits.first, limits.second);
+            }
+            if (name != "ps") {
+                if (comparisonOnly) {
+                    for (int limit : {1, 2}) {
+                        saveFixedLimit(name + "_steady" + std::to_string(limit), *e, limit, 0, 22);
+                    }
+                } else {
+                    for (int limit : {1, 2, 8}) savePrefix(name, *e, limit);
+                }
+            }
+        }
+
         if (comparisonOnly) {
             savePrefix("ps", ps, 1);
             savePrefix("ps", ps, 8);
@@ -447,8 +474,21 @@ int main(int argc, char** argv) {
             savePrefix("fixed3", fixed3, 2);
             savePrefix("fixed6", fixed6, 1);
             saveFixedLimit("ps_mono", ps, 1, 0, 22);
-            saveLimitChange("ps", ps, 1, 8);
-            saveLimitChange("ps", ps, 8, 1);
+            saveFixedLimit("mono_he_normal", monoHe, 8, 0, 22);
+            saveFixedLimit("fixed4_44100_normal", fixed4_44100, 8, 0, 22);
+            saveFixedLimit("fixed3_steady1", fixed3, 1, 0, 22);
+            saveFixedLimit("fixed3_steady2", fixed3, 2, 0, 22);
+            saveFixedLimit("fixed4_steady2", fixed4, 2, 0, 22);
+            // 配置変更済みの4ch再開時のPCMを、独立した前後2chで照合する。
+            for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                     {"front_flush", &front}, {"rear2_flush", &rear2}}) {
+                Session flushed;
+                flushed.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 10; i++) flushed.frame(*encoded, i);
+                flushed.flushAndResume();
+                for (int i = 10; i < 22; i++) flushed.frame(*encoded, i, i == 21);
+                flushed.save(dir, name);
+            }
             return 0;
         }
 
@@ -490,16 +530,6 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 22; i++) s.frame(*e, i, i == 21);
             s.save(dir, name + "_adts");
         }
-        for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
-                 {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {
-            for (auto limits :
-                 {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
-                saveLimitChange(name, *e, limits.first, limits.second);
-            }
-            if (name != "ps") {
-                for (int limit : {1, 2, 8}) savePrefix(name, *e, limit);
-            }
-        }
 
         // 同じ4chでも前後から前方へ配置が変わる。旧workには旧順を適用する。
         Session layout;
@@ -531,6 +561,12 @@ int main(int argc, char** argv) {
                 need(s.drain() == C2_OK, "explicit drain");
             else
                 s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+            for (const auto& entry : s.works) {
+                const auto& work = entry.second;
+                const auto eos = C2FrameData::FLAG_END_OF_STREAM;
+                need((work->worklets.front()->output.flags & eos) == (work->input.flags & eos),
+                     "empty EOS must reach only the EOS work");
+            }
             s.save(dir, drain ? "pce4_drain" : "pce4_empty_eos");
         }
         Session flushedDrain;
