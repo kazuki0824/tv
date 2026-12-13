@@ -150,12 +150,14 @@ struct Session {
     std::shared_ptr<C2BlockPool> pool = std::make_shared<C2BlockPool>();
     std::map<uint64_t, std::unique_ptr<C2Work>> works;
     std::map<uint64_t, std::array<int, 3>> formats;
-    std::map<uint64_t, c2_status_t> expectedResults;
+    std::map<uint64_t, std::optional<c2_status_t>> expectedResults;
     std::set<uint64_t> completedFrames;
     std::array<int, 3> deliveredFormat{};
+    const c2_status_t injectedFailure;
     uint64_t next = 0;
     bool flushPending = false;
-    explicit Session(int limit = 8, bool adts = false) {
+    explicit Session(int limit = 8, bool adts = false, c2_status_t injected = C2_OK)
+        : injectedFailure(injected) {
         intf->maxChannels = limit;
         intf->adts = adts;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
@@ -171,12 +173,27 @@ struct Session {
         const auto& work = works.at(frame);
         need(work->workletsProcessed == 1, "incomplete work delivered");
         auto expected = expectedResults.extract(frame);
-        if (!expected.empty() && work->result != expected.mapped()) {
+        need(!expected.empty(), "work completed without a submitted expectation");
+        const auto& input = work->input;
+        const auto& output = work->worklets.front()->output;
+        const bool config = (input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0;
+        const bool audio = !config && !input.buffers.empty();
+        const auto result = expected.mapped();
+        const bool accepted = result ? work->result == *result
+                : work->result == C2_OK || work->result == injectedFailure;
+        if (!accepted) {
             throw std::runtime_error("unexpected final status for work " + std::to_string(frame) +
                                      ": " + std::to_string(work->result));
         }
+        if (work->result == C2_OK && audio) {
+            if (!output.buffers.empty())
+                need(output.ordinal.frameIndex.peeku() == frame, "audio work returned another frame index");
+            const auto eos = C2FrameData::FLAG_END_OF_STREAM;
+            need((output.flags & eos) == (input.flags & eos), "audio work returned incorrect EOS");
+        }
+        if (config) need(output.buffers.empty(), "CSD work returned audio");
         // 通常は実際に返却された形式通知をクライアントと同じ順で適用する。
-        for (const auto& parameter : work->worklets.front()->output.configUpdate) {
+        for (const auto& parameter : output.configUpdate) {
             if (parameter->kind == C2Param::RATE)
                 deliveredFormat[0] = parameter->value;
             if (parameter->kind == C2Param::COUNT)
@@ -210,7 +227,7 @@ struct Session {
             w->input.buffers.push_back(createLinearBuffer(block, 0, bytes.size()));
         }
         works[id] = std::move(w);
-        if (expected) expectedResults.emplace(id, *expected);
+        expectedResults.emplace(id, expected);
         decoder.process(works[id], pool);
         if (works[id]->workletsProcessed == 1 && completedFrames.count(id) == 0) {
             recordCompletion(id);
@@ -330,7 +347,7 @@ int main(int argc, char** argv) {
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"lc", &front}, {"ps", &ps}}) {
             for (int failures : {0, 1, 2}) {
-                Session flushed;
+                Session flushed(8, false, C2_NO_MEMORY);
                 flushed.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 9; i++) {
                     if (i == 7) flushed.pool->failures = failures;
@@ -339,6 +356,23 @@ int main(int argc, char** argv) {
                 const auto failedWorks = std::count_if(flushed.works.begin(), flushed.works.end(),
                         [](const auto& entry) { return entry.second->result == C2_NO_MEMORY; });
                 need(flushed.pool->failures == 0 && failedWorks == failures, "allocation failure work count");
+                if (failures == 1) {
+                    // 1回失敗した直後にクライアントへ返した復帰workを、flushで消す前に確認する。
+                    const auto& recovered = *flushed.works.at(7);
+                    size_t bytes = 0;
+                    bool audible = false;
+                    for (const auto& buffer : recovered.worklets.front()->output.buffers) {
+                        for (auto& block : buffer->data().linearBlocks()) {
+                            auto view = block.map().get();
+                            bytes += view.capacity();
+                            audible |= std::any_of(view.data(), view.data() + view.capacity(),
+                                                   [](uint8_t value) { return value != 0; });
+                        }
+                    }
+                    const size_t samples = name == "lc" ? 2048 : 4096;
+                    need(recovered.workletsProcessed == 1 && recovered.result == C2_OK &&
+                            bytes == samples * sizeof(int16_t) && audible, "allocation recovery PCM before flush");
+                }
                 const auto beforeFlush = flushDecodeCalls;
                 flushed.flushAndResume();
                 flushed.frame(*encoded, 9);
@@ -496,7 +530,7 @@ int main(int argc, char** argv) {
 
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
-            Session failedMap;
+            Session failedMap(8, false, C2_CORRUPTED);
             failedMap.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 22; i++) {
                 if (i == 7) failedMap.pool->mapFailures = 1;
