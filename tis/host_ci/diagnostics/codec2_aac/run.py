@@ -121,14 +121,18 @@ def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None, 
     reference_tail = read_pcm(baseline, continuation)[reference_prefix_samples:reference_end]
     check_pcm_work_energy(tail, reference_tail, following, case)
     if steady:
-        # 切替を含む固定版と独立復号が一致する場合だけ、同じ時刻のPCMを必須にする。
+        # 切替を含む固定版と独立復号がPCM16の量子化1段以内なら、同じ時刻のPCMを要求する。
         for i, (actual, switched, expected) in enumerate(zip(
             pcm_works(tail, following), read_works(baseline, case)[9:],
             read_works(baseline, steady)[9:], strict=True
         ), start=10):
             work = f"{case} work {i}"
-            if switched and switched == expected:
-                check(actual == expected, work + ": PCM moved between work timestamps")
+            error = (max(abs(left - right) for left, right in zip(switched, expected))
+                     if switched and len(switched) == len(expected) else None)
+            if error is not None and error <= 1:
+                check(len(actual) == len(expected) and all(
+                    abs(left - right) <= error for left, right in zip(actual, expected)
+                ), work + ": PCM moved between work timestamps")
             elif switched and expected and is_quiet(switched) and is_quiet(expected):
                 check(is_quiet(actual), work + ": quiet PCM moved between work timestamps")
     return tail, reference_tail, following
@@ -235,12 +239,16 @@ def check_stereo_energy(observed, expected, work):
         check(100 * actual >= source, work + f": stereo signal lost in channel {channel}")
 
 
-def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switch=None):
+def stereo_difference_energy(pcm):
+    return sum((left - right) ** 2 for left, right in zip(pcm[::2], pcm[1::2]))
+
+
+def check_ps_work_balance(tail, reference, metadata, case, channels, independent, fixed_switch=None):
     observed_works = pcm_works(tail, metadata)
     reference_works = pcm_works(reference, metadata)
     switch_works = fixed_switch if fixed_switch is not None else pcm_works(reference, metadata)
-    for index, (observed, expected, switched) in enumerate(
-        zip(observed_works, reference_works, switch_works, strict=True)
+    for index, (observed, expected, switched, steady) in enumerate(
+        zip(observed_works, reference_works, switch_works, independent, strict=True)
     ):
         if not observed:
             continue
@@ -249,6 +257,9 @@ def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switc
             check_mono_tones(observed, expected, work)
         elif switched:
             check_stereo_energy(observed, switched, work)
+            # PS切替直後の分離度は固定せず、両対照にある左右差の完全消失を検出する。
+            if stereo_difference_energy(switched) and stereo_difference_energy(steady):
+                check(stereo_difference_energy(observed) > 0, work + ": PS stereo difference was lost")
             if index > 0:
                 check_stereo_tones(observed, expected, switched, work)
             else:
@@ -258,8 +269,7 @@ def check_ps_work_balance(tail, reference, metadata, case, channels, fixed_switc
 def check_stereo_work_energy(tail, reference, metadata, case):
     def energies(pcm):
         left, right = pcm[::2], pcm[1::2]
-        return (sum(l * l for l in left), sum(r * r for r in right),
-                sum((l - r) ** 2 for l, r in zip(left, right)))
+        return (pcm_energy(left), pcm_energy(right), stereo_difference_energy(pcm))
 
     start = 0
     for index, row in enumerate(metadata):
@@ -482,7 +492,7 @@ def validate(baseline, patched):
             if suffix == "_to_he":
                 check_work_channel_order(tail, reference_tail, following, (300, 520), case)
             elif name == "ps":
-                check_ps_work_balance(tail, reference_tail, following, case, 2)
+                check_ps_work_balance(tail, reference_tail, following, case, 2, read_works(baseline, steady)[9:])
             else:
                 check_tail_sources(baseline, case, steady, tail, following, ((300,),) * 2)
     for direction, rates in [("up", (44100, 48000)), ("down", (48000, 44100))]:
@@ -553,7 +563,8 @@ def validate(baseline, patched):
                         baseline, patched, case, prefix, continuation=continuation
                     )
                     fixed_switch = list(pcm_works(read_pcm(baseline, case), legacy))[9:]
-                    check_ps_work_balance(tail, reference_tail, following, case, channels, fixed_switch)
+                    check_ps_work_balance(tail, reference_tail, following, case, channels,
+                                          read_works(baseline, continuation)[9:], fixed_switch)
                     check_transition_prefix_metadata(metadata, rows(baseline, prefix), legacy, case)
                 else:
                     prefix = read_pcm(patched, f"{name}_prefix{old}")
@@ -576,7 +587,13 @@ def validate(baseline, patched):
                             else:
                                 check(100 * pcm_energy(actual) >= pcm_energy(switched),
                                       work + ": PCM lost its audio")
-                            check_source_tones(actual, switched, expected, tracks, work)
+                            if new == 8:
+                                # 3chの基準版は復帰後の順序が異なるため、独立復号を位置の対照にする。
+                                check_tone_tracks(actual, expected, tracks, work, separation=100)
+                            else:
+                                check_source_tones(actual, switched, expected, tracks, work)
+                                if channels == 2:
+                                    check_stereo_tones(actual, expected, switched, work)
     pce4_rows = rows(patched, "pce4_normal")
     for name in ["pce4_empty_eos", "pce4_drain"]:
         check(read_pcm(patched, name) == pcm, name + ": incomplete PCM")

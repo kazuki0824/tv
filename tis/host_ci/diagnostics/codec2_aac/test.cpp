@@ -451,6 +451,8 @@ int main(int argc, char** argv) {
                  {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {
             for (auto limits :
                  {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
+                // PSの同幅切替は、パッチ版の通常復号を対照にする。
+                if (comparisonOnly && name == "ps" && limits.first != 1 && limits.second != 1) continue;
                 saveLimitChange(name, *e, limits.first, limits.second);
             }
             if (name != "ps") {
