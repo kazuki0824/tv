@@ -402,8 +402,7 @@ int main(int argc, char** argv) {
             }
         }
         saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, false, 2);
-        const auto lcMono = encode(2, 1, 48000);
-        saveCsdChange("lc1_to_lc2", lcMono, front, 1, false, 2);
+        saveCsdChange("lc1_to_lc2", rear1, front, 1, false, 2);
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"eld_v2", &eldV2}, {"eld_v2_sbr", &eldV2Sbr}}) {
             for (bool alternate : {false, true}) {
@@ -413,6 +412,19 @@ int main(int argc, char** argv) {
                     switched.intf->maxChannels = alternate ? (i % 2 == 0 ? 2 : 1) :
                             (i >= 9 && i < 14 ? 1 : 2);
                     switched.frame(*encoded, i, i == 21);
+                }
+                if (!alternate) {
+                    std::vector<std::pair<uint64_t, int>> channelUpdates;
+                    for (const auto& [id, work] : switched.works) {
+                        for (const auto& update : work->worklets.front()->output.configUpdate) {
+                            if (update->kind == C2Param::COUNT) {
+                                channelUpdates.emplace_back(id, update->value);
+                            }
+                        }
+                    }
+                    // CSDはwork 0。公開幅が変わる音声workだけが幅を通知する。
+                    const std::vector<std::pair<uint64_t, int>> expected{{1, 2}, {10, 1}, {15, 2}};
+                    need(channelUpdates == expected, "ELDv2 channel count notified without a format change");
                 }
                 switched.save(dir, name + (alternate ? "_alternate_limits" : "_return_limit"));
             }

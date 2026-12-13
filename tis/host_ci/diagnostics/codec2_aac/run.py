@@ -87,14 +87,18 @@ def check_transition_prefix_metadata(observed, standalone, baseline, case):
     ), case + ": old work size/PTS/format regressed")
 
 
+def matching_pcm_prefix(first, second):
+    return next((i for i, (left, right) in enumerate(zip(first, second)) if left != right),
+                min(len(first), len(second)))
+
+
 def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None):
     reference = read_pcm(baseline, case)
     stable = read_pcm(baseline, prefix)
     pcm = read_pcm(patched, case)
     # 単独でEOSまで処理した旧設定のPCMと一致する範囲を保護する。
     # 無修正版の切替境界にある波形差まで必須にしない。
-    end = next((i for i, (old, expected) in enumerate(zip(reference, stable)) if old != expected),
-               min(len(reference), len(stable)))
+    end = matching_pcm_prefix(reference, stable)
     check(end >= rows(baseline, prefix)[0][6] and pcm[:end] == stable[:end],
           case + ": PCM regressed in the previously correct prefix")
     metadata = rows(patched, case)
@@ -218,12 +222,14 @@ def check_eld_limit_changes(baseline, patched, name, samples):
     check(read_pcm(patched, pending_eos) == read_pcm(baseline, name + "_prefix2")
           and rows(patched, pending_eos) == rows(baseline, pending_eos),
           pending_eos + ": unapplied ELDv2 limit interrupted the old output")
+    steady_works = {}
+    for channels, suffix in ((1, "_mono"), (2, "_normal")):
+        steady = name + suffix
+        steady_works[channels] = list(pcm_works(read_pcm(baseline, steady), rows(baseline, steady)))
     for old, new in ((1, 2), (2, 1)):
         case = f"{name}_limit{old}-{new}"
         prefix = f"{name}_prefix{old}"
-        steady = name + ("_mono" if new == 1 else "_normal")
         prefix_works = list(pcm_works(read_pcm(baseline, prefix), rows(baseline, prefix)))
-        steady_works = list(pcm_works(read_pcm(baseline, steady), rows(baseline, steady)))[9:]
         without_resend = None
         for suffix in ("", "_csd"):
             label = case + suffix
@@ -236,7 +242,7 @@ def check_eld_limit_changes(baseline, patched, name, samples):
             actual_works = list(pcm_works(read_pcm(patched, label), observed))
             original_works = pcm_works(read_pcm(baseline, label), baseline_rows)
             for index, (actual, fixed, expected) in enumerate(
-                zip(actual_works, original_works, prefix_works + steady_works, strict=True)
+                zip(actual_works, original_works, prefix_works + steady_works[new][9:], strict=True)
             ):
                 work = f"{label} work {index + 1}"
                 # 固定版で寸法が崩れていたworkだけは、当時の長さも許容する。
@@ -244,8 +250,8 @@ def check_eld_limit_changes(baseline, patched, name, samples):
                 if without_resend is not None and len(fixed) == len(expected):
                     check(actual == without_resend[index], work + ": repeated CSD changed PCM")
                 if index < 9:
-                    if fixed == expected:
-                        check(actual == expected, work + ": previously correct PCM changed")
+                    end = matching_pcm_prefix(fixed, expected)
+                    check(actual[:end] == expected[:end], work + ": previously correct PCM changed")
                 elif actual:
                     if new == 1:
                         check_mono_tones(actual, expected, work)
@@ -260,29 +266,48 @@ def check_eld_limit_changes(baseline, patched, name, samples):
         observed = rows(patched, label)
         original = rows(baseline, label)
         check(len(observed) == 22, label + ": ELDv2 work was lost")
-        for index, (row, fixed) in enumerate(zip(observed, original, strict=True)):
+        actual_works = pcm_works(read_pcm(patched, label), observed)
+        fixed_works = pcm_works(read_pcm(baseline, label), original)
+        for index, (row, fixed, actual, reference) in enumerate(
+            zip(observed, original, actual_works, fixed_works, strict=True)
+        ):
             mono = index % 2 == 1 if alternate else 9 <= index < 14
             channels, mask = (1, 0x4) if mono else (2, 0xC)
             work = f"{label} work {index + 1}"
             check(tuple(row[3:6]) == (48000, channels, mask) and row[:3] == fixed[:3],
                   work + ": output layout or PTS changed")
             check(row[6] in (channels * samples, fixed[6]), work + ": PCM length regressed")
+            if reference:
+                expected = steady_works[channels][index]
+                if mono:
+                    check_mono_tones(actual, expected, work)
+                else:
+                    check_stereo_energy(actual, reference, work)
+                    check_stereo_tones(actual, expected, reference, work)
         check(sum(row[6] // row[4] for row in observed) >= sum(row[6] // row[4] for row in original),
               label + ": total PCM length regressed")
 
 
 def check_csd_limit_changes(baseline, patched):
-    for name in ("eld_v2_to_lc3", "lc1_to_lc2"):
+    for name, prefix in (("eld_v2_to_lc3", "eld_v2_sbr_prefix1"), ("lc1_to_lc2", "rear1_normal")):
         metadata = rows(patched, name)
         check(len(metadata) == 22, name + ": CSD and limit did not complete all audio works")
         original = rows(baseline, name)
         check(all(row[:6] == ref[:6] and row[7:] == ref[7:]
                   for row, ref in zip(metadata, original, strict=True)),
               name + ": CSD and limit changed work index/PTS/format")
-        old = list(pcm_works(read_pcm(patched, name), metadata))[8]
-        reference = list(pcm_works(read_pcm(baseline, name), original))[8]
+        actual_works = list(pcm_works(read_pcm(patched, name), metadata))
+        fixed_works = list(pcm_works(read_pcm(baseline, name), original))
+        old, reference = actual_works[8], fixed_works[8]
+        check(len(old) in (len(reference), rows(baseline, prefix)[8][6]),
+              name + ": last work before CSD changed length")
         check(100 * sum(x*x for x in old) * len(reference) >= sum(x*x for x in reference) * len(old)
               and any(old), name + ": last work before CSD lost its audio")
+        for index, (actual, fixed) in enumerate(zip(actual_works[9:], fixed_works[9:], strict=True), start=10):
+            if fixed:
+                work = f"{name} work {index}"
+                check(len(actual) == len(fixed), work + ": PCM length changed")
+                check(100 * sum(x*x for x in actual) >= sum(x*x for x in fixed), work + ": PCM lost its audio")
 
 
 def validate(baseline, patched):

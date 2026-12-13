@@ -899,7 +899,7 @@ index c770d0c..73ed644 100644
                  // }
              } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
 -                       (mStreamInfo->numChannels != prevNumChannels)) {
-+                       (mStreamInfo->numChannels != prevNumChannels) ||
++                       (!eldOutput && mStreamInfo->numChannels != prevNumChannels) ||
 +                       (channelMask != mIntf->getChannelMask())) {
                  ALOGI("Reconfiguring decoder: %d->%d Hz, %d->%d channels",
                        prevSampleRate, mStreamInfo->sampleRate,
