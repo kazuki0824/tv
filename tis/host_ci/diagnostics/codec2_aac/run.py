@@ -494,6 +494,8 @@ def check_csd_boundaries(baseline, patched):
         check(any(observed[8]), case + ": old PS PCM lost at the CSD boundary")
         # ASC再適用直後はSBRの再検出による波形差を許し、独立対照の音量と継続後の信号を保つ。
         check_continuation(case, independent)
+        for index in range(8, 11):
+            check_stereo_energy(observed[index], independent[index], f"{case} AU {index + 1}")
         for index in range(11, 22):
             check(64 * pcm_distance(observed[index], independent[index]) <= pcm_energy(independent[index]),
                   f"{case} AU {index + 1}: continued PS waveform differs from standalone decode")
@@ -596,8 +598,38 @@ def check_pce_recovery_and_mixing(baseline, patched):
                         check(condition, f"{case} AU {index + 1}: {tone} Hz mapped incorrectly to channel {channel}")
 
 
+def check_continuing_implicit_he(baseline, patched):
+    for channels in range(1, 7):
+        for limit in (1, 2, 8):
+            for ending in range(3):
+                stem = f"implicit_he_c{channels}_l{limit}_e{ending}_r"
+                steady = read_pcm(patched, stem + "0")
+                control = [row[3:] for row in rows(patched, stem + "0")]
+                if channels == 2 and limit == 2:
+                    check(steady == read_pcm(baseline, stem + "0"), stem + ": steady HE control changed")
+                positions = (2, 3, 9) if channels == 2 and limit == 2 else (2,)
+                for position in positions:
+                    case = stem + str(position)
+                    check(read_pcm(patched, case) == steady, case + ": CSD interrupted continued HE audio")
+                    check([row[3:] for row in rows(patched, case)] == control,
+                          case + ": CSD changed HE work format or completion")
+
+
 def check_restored_aac_core(baseline, patched):
     dual_pcm = read_works(baseline, "dual_sce")
+
+    def old_works(case, boundary, tail_length):
+        if boundary == "flush":
+            return read_works(patched, case + "_before"), rows(patched, case + "_before")
+        return read_works(patched, case)[:-tail_length], rows(patched, case)[:-tail_length]
+
+    def check_dual_tones(work, source, width, name):
+        if width == 2:
+            check_ordered_tones(work, source, source, name, tones=(440, 1100), separation=100)
+        else:
+            mono = [(left + right) // 2 for left, right in zip(source[::2], source[1::2], strict=True)]
+            check_tone_tracks(work, mono, ((440, 1100),), name)
+
     for boundary in ("direct", "flush", "drain"):
         for limit in range(1, 9):
             case = f"dual_sce_restore_{boundary}{limit}"
@@ -607,11 +639,13 @@ def check_restored_aac_core(baseline, patched):
             fmt = (48000, width, 0x4 if width == 1 else 0xC, 1024 * width)
             check([tuple(row[3:7]) for row in metadata[-17:-1]] == [fmt] * 16
                   and metadata[-1][6] == 0, case + ": restored PCE or EOS format changed")
+            before, old_format = old_works(case, boundary, 17)
+            check(len(before) >= 7 and all(tuple(row[3:7]) == fmt for row in old_format),
+                  case + ": previous tagged configuration did not return correctly")
+            for index, work in enumerate(before):
+                check_dual_tones(work, dual_pcm[index], width, f"{case} old AU {index + 1}")
             for index, work in enumerate(tail):
-                check(not is_quiet(work), f"{case} AU {index + 1}: restored PCE is silent")
-                if width == 2:
-                    check_ordered_tones(work, dual_pcm[index], dual_pcm[index],
-                                        f"{case} AU {index + 1}", tones=(440, 1100), separation=100)
+                check_dual_tones(work, dual_pcm[index], width, f"{case} restored AU {index + 1}")
 
         for name, width in (("ps", 1), ("he_mono", 1), ("he_stereo", 2)):
             case = f"implicit_{name}_to_lc_{boundary}"
@@ -622,19 +656,44 @@ def check_restored_aac_core(baseline, patched):
             check([tuple(row[3:7]) for row in metadata[-17:-1]] == [fmt] * 16
                   and metadata[-1][6] == 0, case + ": reused ASC did not restore 24 kHz LC")
             check(resumed == standalone, case + ": restored LC PCM differs from the plain LC reference")
+            before, old_format = old_works(case, boundary, 17)
+            ref_case = "implicit_ps_normal" if name == "ps" else f"implicit_he_c{width}_l2_e0_r0"
+            check(len(before) >= 3 and all(tuple(row[3:7]) == (48000, 2, 0xC, 4096) for row in old_format),
+                  case + ": old HE or PS format changed")
+            for index, (work, reference) in enumerate(zip(before, read_works(baseline, ref_case))):
+                if not is_quiet(reference):
+                    check_stereo_energy(work, reference, f"{case} old AU {index + 1}")
 
+    front = read_works(baseline, "front_normal")
+    rear = read_works(baseline, "rear2_normal")
     for location in ("back", "side"):
         for limit in (1, 2, 3):
             for boundary in ("raise", "flush", "stereo"):
                 case = f"pce_no_mask_{location}_{boundary}{limit}"
                 metadata = rows(patched, case)
                 tail = read_works(patched, case)[-14:-1]
-                width = min(limit, 2) if boundary == "stereo" else 4
+                previous_width = min(limit, 2)
+                width = previous_width if boundary == "stereo" else 4
                 mask = {1: 0x4, 2: 0xC, 4: 0}[width]
                 fmt = (48000, width, mask, 1024 * width)
                 check([tuple(row[3:7]) for row in metadata[-14:-1]] == [fmt] * 13
                       and metadata[-1][6] == 0, case + ": continued output or EOS has the wrong format")
-                check(not any(is_quiet(work) for work in tail), case + ": PCE without mask muted subsequent work")
+                before, old_format = old_works(case, boundary, 14)
+                old_fmt = (48000, previous_width, 0x4 if previous_width == 1 else 0xC, 1024 * previous_width)
+                check(len(before) >= 7 and all(tuple(row[3:7]) == old_fmt for row in old_format)
+                      and all(not any(work) for work in before), case + ": unmapped PCM was not silent")
+                for index, work in enumerate(tail, start=9):
+                    name = f"{case} restored AU {index + 1}"
+                    if width == 1:
+                        check_tone_tracks(work, front[index][::2], ((300, 520),), name)
+                    elif width == 2:
+                        check_ordered_tones(work, front[index], front[index], name, separation=100)
+                    else:
+                        # マスク0では位置を仮定せず、入力4音が出力全体に残ることを確認する。
+                        for tone, source, slot in ((300, front, 0), (520, front, 1), (740, rear, 0), (960, rear, 1)):
+                            observed = sum(tone_power(work[channel::4], tone, skip=0) for channel in range(4))
+                            control = tone_power(source[index][slot::2], tone, skip=0)
+                            check(100 * observed >= control, f"{name}: source tone {tone} Hz was lost")
 
 
 def validate(baseline, patched):
@@ -672,6 +731,7 @@ def validate(baseline, patched):
     check_csd_limit_changes(baseline, patched)
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
+    check_continuing_implicit_he(baseline, patched)
     check_restored_aac_core(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")

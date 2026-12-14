@@ -268,9 +268,10 @@ struct Session {
         lastPcmTimestamp.reset();
         deliveredEos = false;
     }
-    void save(const std::filesystem::path& dir, const std::string& name) {
+    void save(const std::filesystem::path& dir, const std::string& name, bool completedOnly = false) {
         std::ofstream pcm(dir / (name + ".pcm"), std::ios::binary), meta(dir / (name + ".csv"));
         for (auto& [id, w] : works) {
+            if (completedOnly && completedFrames.count(id) == 0) continue;
             if (w->input.flags & C2FrameData::FLAG_CODEC_CONFIG) {
                 need(completedFrames.count(id) == 1, "CSD work did not complete before EOS or drain");
                 continue;
@@ -357,6 +358,30 @@ int main(int argc, char** argv) {
             dual.send(dualSce, i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0);
         dual.save(dir, "dual_sce");
 
+        for (int channels = 1; channels <= 6; ++channels) {
+            const auto implicitHe = encode(5, channels, 48000, 0);
+            for (int limit : {1, 2, 8}) {
+                for (int ending = 0; ending < 3; ++ending) {
+                    for (int resendAt : {0, 2, 3, 9}) {
+                        if (comparisonOnly && resendAt != 0) continue;
+                        // 2 AUの再送を全組合せで、3/9 AU時点をステレオの代表条件で確認する。
+                        if (resendAt > 2 && (channels != 2 || limit != 2)) continue;
+                        Session s(limit);
+                        s.send(implicitHe.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int i = 0; i < 15; ++i) {
+                            if (resendAt != 0 && i == resendAt)
+                                s.send(implicitHe.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            s.frame(implicitHe, i, i == 14 && ending == 0);
+                        }
+                        if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        if (ending == 2) need(s.drain() == C2_OK, "drain continued implicit HE");
+                        s.save(dir, "implicit_he_c" + std::to_string(channels) + "_l" +
+                               std::to_string(limit) + "_e" + std::to_string(ending) + "_r" + std::to_string(resendAt));
+                    }
+                }
+            }
+        }
+
         if (!comparisonOnly) {
             const auto original = hex("118004c80000001000");
             Bytes shifted(dualSce.begin() + 7, dualSce.end());
@@ -371,12 +396,16 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < 3; ++i) s.send(dualSce);
                     s.send(adts(updatePce, 0, 48000));
                     for (int i = 4; i < 9; ++i) s.send(adts(shifted, 0, 48000));
-                    if (boundary == "flush") s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
+                    const auto fixture = "dual_sce_restore_" + std::string(boundary) + std::to_string(limit);
+                    if (boundary == "flush") {
+                        s.save(dir, fixture + "_before", true);
+                        s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
+                    }
                     if (boundary == "drain") need(s.drain() == C2_OK, "drain before restoring ASC tags");
                     s.send(original, C2FrameData::FLAG_CODEC_CONFIG);
                     for (int i = 0; i < 16; ++i) s.send(dualSce);
                     s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                    s.save(dir, "dual_sce_restore_" + std::string(boundary) + std::to_string(limit));
+                    s.save(dir, fixture);
                 }
             }
 
@@ -391,12 +420,16 @@ int main(int argc, char** argv) {
                     Session s(2);
                     s.send(extended->asc, C2FrameData::FLAG_CODEC_CONFIG);
                     for (int i = 0; i < 9; ++i) s.frame(*extended, i);
-                    if (boundary == "flush") s.flushAndResume(stereo48);
+                    const auto fixture = "implicit_" + name + "_to_lc_" + std::string(boundary);
+                    if (boundary == "flush") {
+                        s.save(dir, fixture + "_before", true);
+                        s.flushAndResume(stereo48);
+                    }
                     if (boundary == "drain") need(s.drain() == C2_OK, "drain before restoring the LC core");
                     s.send(plain->asc, C2FrameData::FLAG_CODEC_CONFIG);
                     for (int i = 0; i < 16; ++i) s.frame(*plain, i);
                     s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                    s.save(dir, "implicit_" + name + "_to_lc_" + std::string(boundary));
+                    s.save(dir, fixture);
                 }
             }
         }
@@ -689,10 +722,13 @@ int main(int argc, char** argv) {
                         Session s(limit);
                         s.send(pce->asc, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int i = 0; i < 9; ++i) s.frame(*pce, i);
+                        const auto fixture = "pce_no_mask_" + name + "_" + std::string(boundary) +
+                                std::to_string(limit);
                         if (boundary == "stereo") {
                             s.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
                         } else {
                             if (boundary == "flush") {
+                                s.save(dir, fixture + "_before", true);
                                 const int width = std::min(limit, 2);
                                 s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
                             }
@@ -701,7 +737,7 @@ int main(int argc, char** argv) {
                         const auto& next = boundary == "stereo" ? front : *pce;
                         for (int i = 9; i < 22; ++i) s.frame(next, i);
                         s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                        s.save(dir, "pce_no_mask_" + name + "_" + std::string(boundary) + std::to_string(limit));
+                        s.save(dir, fixture);
                     }
                 }
             }
