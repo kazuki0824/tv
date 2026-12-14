@@ -575,7 +575,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
                 val activity = controller.get()
                 val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
                 val layout = start.parent as ViewGroup
-                val time = layout.getChildAt(layout.childCount - 2)
+                val time = layout.getChildAt(layout.childCount - 3)
                 val diagnostics = List(rows) { ChannelScanController.ScanDiagnostic(candidate, "受信できません") }
                 val result = ChannelScanController.ScanResult(rows, 0, diagnostics)
                 val main = shadowOf(Looper.getMainLooper())
@@ -627,8 +627,8 @@ class SetupScanInteractionTest : SetupActivityTest() {
             val scroll = root.getChildAt(0) as ScrollView
             scroll.isSmoothScrollingEnabled = false
             val layout = scroll.getChildAt(0) as ViewGroup
-            val time = layout.getChildAt(layout.childCount - 2)
-            val target = layout.getChildAt(layout.childCount - 1)
+            val time = layout.getChildAt(layout.childCount - 3)
+            val target = layout.getChildAt(layout.childCount - 2)
             check(time.requestFocus())
             for ((key, button) in listOf(KeyEvent.KEYCODE_DPAD_DOWN to target, KeyEvent.KEYCODE_DPAD_UP to time)) {
                 check(scroll.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))

@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.app.Activity
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.DialogInterface
 import android.os.Looper
@@ -223,6 +224,96 @@ class DailyEpgScheduleTest {
             release.countDown()
             controller.close()
         }
+    }
+
+    @Test
+    fun resumeRefreshesTheExistingClockAfterAnotherScreenChangesTime() {
+        val intent = registerSetupInput { true }.createSetupIntent()
+
+        fun clock(activity: SetupActivity): Button {
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val layout = start.parent as LinearLayout
+            return layout.getChildAt(layout.indexOfChild(start) + 2) as Button
+        }
+
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput().use { first ->
+            val original = clock(first.get())
+            check("23:00" in original.text)
+            first.pause()
+            Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput().use { second ->
+                clock(second.get()).performClick()
+                val dialog = ShadowAlertDialog.getLatestAlertDialog() as TimePickerDialog
+                dialog.updateTime(11, 22)
+                dialog.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                check("11:22" in clock(second.get()).text)
+            }
+            first.resume().awaitInput()
+            check(clock(first.get()) === original && "11:22" in original.text)
+        }
+    }
+
+    @Test
+    fun newerSelectionSurvivesAnOlderScreenResumingForTheSameInput() {
+        try {
+            checkTwoScreens(allFirst = true)
+            checkTwoScreens(allFirst = false)
+        } finally {
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+        }
+    }
+
+    private fun checkTwoScreens(allFirst: Boolean) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var saving = false
+        val input =
+            registerSetupInput {
+                if (saving) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                true
+            }
+        val intent = input.createSetupIntent()
+        val first = Robolectric.buildActivity(SetupActivity::class.java, intent)
+        try {
+            val a = first.setup().awaitInput().get()
+            val prefs = a.createDeviceProtectedStorageContext().getSharedPreferences("daily_epg", 0)
+            prefs.edit().putStringSet("services", setOf("1/2/3")).apply()
+            val decision = selectionButton(a, allFirst)
+            saving = true
+            decision.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            check(entered.await(5, TimeUnit.SECONDS))
+            first.pause()
+            release.countDown()
+            a.awaitInput()
+            check(prefs.getStringSet("services", null) == setOf("1/2/3"))
+            val expected = if (allFirst) emptySet<String>() else null
+            Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput().use { second ->
+                selectionButton(second.get(), !allFirst).performClick()
+                second.awaitInput()
+                check(prefs.getStringSet("services", null) == expected)
+            }
+            first.resume().awaitInput()
+            check(prefs.getStringSet("services", null) == expected)
+        } finally {
+            release.countDown()
+            first.close()
+        }
+    }
+
+    private fun selectionButton(
+        activity: SetupActivity,
+        all: Boolean,
+    ): Button {
+        val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
+        queryEmptyChannels(activity, targets)
+        activity.awaitInput()
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        check(dialog.isShowing)
+        return dialog.getButton(if (all) DialogInterface.BUTTON_NEUTRAL else DialogInterface.BUTTON_POSITIVE)
     }
 
     @Test

@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.ProgressBar
 import android.widget.TextView
 import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeFilter
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTuner
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +30,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
@@ -44,7 +46,7 @@ import java.util.concurrent.atomic.AtomicReference
     shadows = [
         NativeTuner::class,
         TunerFrontendLeaseTransitionTest.NativeTrm::class,
-        TunerFrontendLeaseTransitionTest.NativeFilter::class,
+        NativeFilter::class,
         TunerFrontendLeaseTransitionTest.SiEngineBoundary::class,
     ],
 )
@@ -209,6 +211,56 @@ class SetupScanProgressTest {
             ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
                 test(scan, checkNotNull(NativeTuner.current))
             }
+        }
+    }
+
+    @Test
+    fun cancellationDuringTuneSkipsInitialFiltersAcrossAllFrontendTypes() {
+        val candidates =
+            listOf(
+                JapanIsdbScanPlan.isdbtUhf13To62().first(),
+                JapanIsdbScanPlan.isdbs110CsBands().first(),
+                JapanIsdbScanPlan.isdbsBsBands().first(),
+            )
+        for (candidate in candidates) {
+            verifyFilterCancellation(candidate, 0)
+        }
+    }
+
+    @Test
+    fun cancellationWhileStartingFiltersStopsAtTheCurrentFilterAndReleasesAllObjects() {
+        val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
+        verifyFilterCancellation(candidate, 1)
+        // TDTとTOTは一つのPIDに対して二つのFilterを確保してから順に開始する。
+        verifyFilterCancellation(candidate, 6)
+    }
+
+    private fun verifyFilterCancellation(
+        candidate: ScanCandidate,
+        cancelAt: Int,
+    ) {
+        var starts = 0
+        lateinit var sdk: NativeTuner
+        NativeTuner.successfulTunes = true
+        try {
+            withSetupScan { scan, tuner ->
+                sdk = tuner
+                NativeTuner.onTuneRequest = { if (cancelAt == 0) check(scan.requestCancelScan()) }
+                NativeFilter.onStart = {
+                    starts++
+                    if (starts == cancelAt) check(scan.requestCancelScan())
+                }
+                val result = scan.startInitialScan(listOf(candidate))
+                check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+                check(tuner.requested.size == 1 && starts == cancelAt)
+                check(tuner.filters.size == if (cancelAt == 6) 7 else cancelAt)
+                check(tuner.filters.all { Shadow.extract<NativeFilter>(it).closes == 1 })
+            }
+            check(sdk.fullClosed == 1 && sdk.filters.all { Shadow.extract<NativeFilter>(it).closes == 1 })
+        } finally {
+            NativeTuner.successfulTunes = false
+            NativeTuner.onTuneRequest = null
+            NativeFilter.onStart = null
         }
     }
 

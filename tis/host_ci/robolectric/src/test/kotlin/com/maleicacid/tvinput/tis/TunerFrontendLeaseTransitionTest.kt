@@ -981,7 +981,9 @@ class TunerFrontendLeaseTransitionTest {
     class SiEngineBoundary {
         @Implementation(methodName = "__constructor__")
         @Suppress("UNUSED_PARAMETER")
-        fun construct(context: Context) = Unit
+        fun construct(context: Context) {
+            onCreate?.invoke()
+        }
 
         @Implementation
         fun ingestSection(
@@ -1007,6 +1009,10 @@ class TunerFrontendLeaseTransitionTest {
 
         @Implementation
         fun close() = Unit
+
+        companion object {
+            var onCreate: (() -> Unit)? = null
+        }
     }
 
     companion object {

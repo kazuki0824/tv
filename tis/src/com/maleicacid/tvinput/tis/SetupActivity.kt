@@ -23,16 +23,22 @@ class SetupActivity :
     Activity(),
     ChannelScanManager.Listener {
     private lateinit var statusView: TextView
+    private lateinit var diagnosticsView: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var scanButton: Button
     private lateinit var cancelButton: Button
     private var epgTargets: DailyEpgSchedule.TargetSelection? = null
+    private var displayedStart: ScanState? = null
+        set(value) {
+            if (field !== value) scanButton.discardClick()
+            field = value
+        }
+
     private var displayedScan: ScanState.Running? = null
         set(value) {
-            if (field?.generation != value?.generation || field?.purpose != value?.purpose) {
+            if (!field.sameScan(value)) {
                 // 旧表示で押したキーと、タッチを離してから配送されるクリックを次の走査に渡さない。
-                cancelButton.cancelPendingInputEvents()
-                cancelButton.isPressed = false
+                cancelButton.discardClick()
             }
             field = value
             cancelButton.isEnabled = value != null
@@ -40,7 +46,9 @@ class SetupActivity :
 
     private lateinit var layout: LinearLayout
     private val inputWorker = Executors.newSingleThreadExecutor()
-    private var checks: SetupInputChecks? = null
+
+    @Volatile private var checks: SetupInputChecks? = null
+    private var resumeFocus: (() -> Unit)? = null
     private var inputId: String? = null
     private var inputAvailable = false
     private var setupRequest: SetupScanRequest? = null
@@ -58,21 +66,15 @@ class SetupActivity :
         layout.setPadding(padding, padding, padding, padding)
         statusView = TextView(this)
         statusView.textSize = STATUS_TEXT_SIZE_SP
+        // 元の操作が失効したときは、方向キーで移動するまで新しい中止ボタンへ自動遷移させない。
+        statusView.setOnFocusChangeListener { view, focused -> if (!focused) view.isFocusable = false }
+        diagnosticsView = TextView(this)
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         scanButton =
             Button(this).apply {
                 text = START_SCAN
                 isEnabled = false
-                onEnabledClick {
-                    val retry = !inputAvailable
-                    val state = ChannelScanManager.currentState()
-                    checks?.scanAction(state) { id ->
-                        if (!retry && isEnabled && state === ChannelScanManager.currentState()) {
-                            val accepted = ChannelScanManager.startIfIdle(this@SetupActivity, id, ::onScanStartRejected)
-                            if (accepted != null) setupRequest = accepted
-                        }
-                    }
-                }
+                onEnabledClick { checks?.startOrRetry() }
             }
         cancelButton =
             Button(this).apply {
@@ -108,20 +110,33 @@ class SetupActivity :
 
     override fun onPause() {
         checks = null
+        if (inputAvailable) resumeFocus = rememberFocus()
         ChannelScanManager.removeListener(this)
         inputAvailable = false
         displayedScan = null
-        scanButton.cancelPendingInputEvents()
-        scanButton.isPressed = false
+        displayedStart = null
+        scanButton.discardClick()
         scanButton.isEnabled = false
+        diagnosticsView.text = null
         progressBar.visibility = View.GONE
         statusView.text = CHECKING_INPUT
         epgTargets?.pause()
         super.onPause()
     }
 
-    private fun verifyInput(action: (String?) -> Unit) {
-        checks?.verify(action) ?: action(null)
+    private fun rememberFocus(): (() -> Unit)? {
+        val button = layout.findFocus()
+        if (button !is Button || button !in listOf(scanButton, cancelButton, epgTargets?.button)) return null
+        val previous = displayedScan
+        // 照合中に時刻ボタンへ自動遷移させず、利用者の方向キー操作は優先する。
+        statusView.isFocusable = true
+        if (!statusView.requestFocus()) statusView.isFocusable = false
+        return {
+            val sameTarget = button !== cancelButton || previous.sameScan(displayedScan)
+            if (statusView.isFocused && button.isEnabled && sameTarget) {
+                button.requestFocus()
+            }
+        }
     }
 
     private fun setInputAvailable(available: Boolean) {
@@ -131,26 +146,35 @@ class SetupActivity :
             scanButton.isEnabled = false
             return
         }
-        val first = epgTargets == null
-        if (first) epgTargets = DailyEpgSchedule.addSettings(this, layout, ::verifyInput)
+        if (epgTargets == null) {
+            epgTargets = DailyEpgSchedule.addSettings(this, layout) { action -> checks?.verify(action) ?: action(null) }
+            layout.addView(diagnosticsView)
+        }
         if (inputAvailable && available) return
         inputAvailable = available
-        scanButton.cancelPendingInputEvents()
-        scanButton.isPressed = false
+        scanButton.discardClick()
         epgTargets?.setInput(inputId.takeIf { available })
         if (available) {
             scanButton.text = START_SCAN
             ChannelScanManager.addListener(this)
-            if (first) statusView.showPendingBootSync()
+            if (DirectBootGuard.isPending(applicationContext)) {
+                statusView.text =
+                    getString(R.string.boot_epg_sync_pending_status, statusView.text, "SetupActivity.onResume")
+            }
+            resumeFocus?.invoke()
         } else {
             ChannelScanManager.removeListener(this)
             displayedScan = null
+            displayedStart = null
+            diagnosticsView.text = null
+            statusView.isFocusable = false
             progressBar.visibility = View.GONE
             statusView.text = "テレビ入力を確認できません。入力が戻ったら再確認してください。"
             scanButton.text = "テレビ入力を再確認"
             scanButton.isEnabled = true
             setResult(RESULT_CANCELED)
         }
+        resumeFocus = null
     }
 
     private fun onScanStartRejected(failure: ScanState.Failed?) {
@@ -190,13 +214,18 @@ class SetupActivity :
         val progress = running?.progress
         val blocked = ChannelScanManager.isTunerReleaseBlocked()
         val canOperate = inputAvailable && setupRequest?.published != true
-        scanButton.isEnabled = canOperate && running == null && !blocked
+        displayedStart = state.takeIf { canOperate && running == null && !blocked }
+        scanButton.isEnabled = displayedStart != null
         displayedScan = running?.takeIf { canOperate && (progress == null || progress.candidate != null) }
         progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
         if (progress != null) {
             progressBar.max = progress.total
             progressBar.progress = progress.completed
         }
+        diagnosticsView.text =
+            (state as? ScanState.Completed)?.result?.diagnostics?.joinToString("\n") {
+                "${it.candidate.displayChannel}: ${it.message}"
+            }
         statusView.text =
             if (blocked) {
                 "$RELEASE_WARNING\n前回の結果　${scanStatusText(state)}"
@@ -212,6 +241,19 @@ class SetupActivity :
         private var pendingScan: ScanState? = null
         private var finishPending = false
 
+        fun startOrRetry() {
+            if (setupRequest?.published == true) return finishPublished()
+            val state = displayedStart
+            if (state != null && state !== ChannelScanManager.currentState()) return
+            scanAction(state ?: ChannelScanManager.currentState()) { verified ->
+                // 再確認だけのクリックでは、入力が復帰しても走査を開始しない。
+                if (state != null && state === displayedStart && state === ChannelScanManager.currentState()) {
+                    val accepted = ChannelScanManager.startIfIdle(this@SetupActivity, verified, ::onScanStartRejected)
+                    if (accepted != null) setupRequest = accepted
+                }
+            }
+        }
+
         fun scanAction(
             target: ScanState,
             action: (String) -> Unit,
@@ -219,7 +261,7 @@ class SetupActivity :
             val pending = pendingScan
             val sameTarget =
                 if (target is ScanState.Running && pending is ScanState.Running) {
-                    target.generation == pending.generation && target.purpose == pending.purpose
+                    target.sameScan(pending)
                 } else {
                     target === pending
                 }
@@ -247,7 +289,8 @@ class SetupActivity :
         fun verify(action: (String?) -> Unit) {
             val wasAvailable = inputAvailable
             inputWorker.execute {
-                val own = TisInputIdResolver.isOwnInputId(applicationContext, id)
+                // 失効後もUIでの後始末は行い、未着手のBinder呼び出しだけを省く。
+                val own = checks === this && TisInputIdResolver.isOwnInputId(applicationContext, id)
                 runOnUiThread {
                     // 先行する照合で入力を失ったら、待機していた操作を復帰時に実行しない。
                     val lost = wasAvailable && !inputAvailable
@@ -286,15 +329,17 @@ class SetupActivity :
     }
 }
 
+private fun ScanState.Running?.sameScan(other: ScanState.Running?): Boolean =
+    this?.generation == other?.generation && this?.purpose == other?.purpose
+
 // 押下後にボタンが無効になっても、配送待ちのクリックは届くことがある。
-private fun Button.onEnabledClick(action: () -> Unit) {
-    setOnClickListener { if (isEnabled) action() }
+private fun Button.discardClick() {
+    cancelPendingInputEvents()
+    isPressed = false
 }
 
-private fun TextView.showPendingBootSync() {
-    if (DirectBootGuard.pendingState(context.applicationContext).pending) {
-        text = context.getString(R.string.boot_epg_sync_pending_status, text, "SetupActivity.onCreate")
-    }
+private fun Button.onEnabledClick(action: () -> Unit) {
+    setOnClickListener { if (isEnabled) action() }
 }
 
 private fun Intent?.resolveInputId(): String? {
@@ -320,14 +365,9 @@ private fun scanStatusText(state: ScanState): String =
         }
 
         is ScanState.Completed -> {
-            val diagnostics =
-                state.result.diagnostics.joinToString("\n") {
-                    "${it.candidate.displayChannel}: ${it.message}"
-                }
             val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
             "${purposeLabel(state.purpose)} 完了\n" +
-                "$unit=${state.result.scanned} 公開数=${state.result.published}" +
-                if (diagnostics.isNotBlank()) "\n$diagnostics" else ""
+                "$unit=${state.result.scanned} 公開数=${state.result.published}"
         }
 
         is ScanState.Failed -> {
@@ -385,7 +425,7 @@ private fun View.inSafeScrollArea(): FrameLayout {
     }
     val scroll = ScrollView(context)
     scroll.addView(this)
-    // 診断の追加で、フォーカスを保ったボタンが画面外へ移動する場合がある。
+    // 結果や警告の行数が変わった場合も、決定先のボタンを表示範囲に収める。
     addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
         val button = findFocus() as? Button
         if (bottom != oldBottom && button != null) {

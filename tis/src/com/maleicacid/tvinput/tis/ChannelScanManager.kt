@@ -193,21 +193,7 @@ object ChannelScanManager {
             Runnable {
                 val result =
                     runCatching {
-                        val createdEngine = AribSiEngine(appContext)
-                        task.engine = createdEngine
-                        val createdController =
-                            ChannelScanController(
-                                appContext,
-                                inputId,
-                                createdEngine,
-                                task.purpose,
-                                task.cancelRequested,
-                                task.publicationLock,
-                            )
-                        task.controller = createdController
-                        if (!isCurrentGeneration(generation)) return@runCatching null
-                        if (isCancelledGeneration(generation)) createdController.cancelScan()
-                        createdController.startInitialScan { progress -> updateSetupProgress(task, progress) }
+                        prepareController(task, inputId)?.startInitialScan { progress -> updateSetupProgress(task, progress) }
                     }
                 result
                     .onSuccess { scanResult ->
@@ -256,14 +242,7 @@ object ChannelScanManager {
                         }
                     }.onFailure { e ->
                         Log.w(LogTags.TIS, "チャンネル scan に失敗しました inputId=$inputId", e)
-                        if (isCancelledGeneration(generation)) {
-                            setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, ScanPurpose.SETUP_SCAN))
-                        } else {
-                            setTerminalStateIfCurrent(
-                                generation,
-                                ScanState.Failed(e.message ?: "不明な例外", generation, ScanPurpose.SETUP_SCAN),
-                            )
-                        }
+                        endPreparation(task, e)
                     }
                 finishScanIfCurrent(generation)
                 drainPendingBootEpgSyncIfIdle(appContext, "SCAN_FINISHED")
@@ -316,14 +295,14 @@ object ChannelScanManager {
         }
         val generation = task.generation
         if (!startDecision(scanRunning = false).allowed) {
-            setTerminalStateIfCurrent(generation, ScanState.Idle)
+            endPreparation(task)
             finishScanIfCurrent(generation)
             deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
             return null
         }
         executor.execute {
             if (!startDecision(scanRunning = false).allowed) {
-                setTerminalStateIfCurrent(generation, ScanState.Idle)
+                endPreparation(task)
                 finishScanIfCurrent(generation)
                 deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
                 onFinished?.invoke(generation, true)
@@ -333,25 +312,13 @@ object ChannelScanManager {
             var needsReschedule = !periodic
             val result =
                 runCatching {
-                    val createdEngine = AribSiEngine(appContext)
-                    task.engine = createdEngine
-                    val createdController =
-                        ChannelScanController(
-                            appContext,
-                            inputId,
-                            createdEngine,
-                            task.purpose,
-                            task.cancelRequested,
-                            task.publicationLock,
-                        )
-                    task.controller = createdController
-                    if (!isCurrentGeneration(generation)) return@runCatching null
-                    if (isCancelledGeneration(generation)) createdController.cancelScan()
-                    createdController.startBootEpgSync(targetSnapshot)
+                    prepareController(task, inputId)?.startBootEpgSync(targetSnapshot)
                 }
             result
                 .onSuccess { scanResult ->
-                    if (scanResult != null) {
+                    if (scanResult == null) {
+                        deferBootRefresh("BOOT_EPG_CANCELLED")
+                    } else {
                         val terminalCancel =
                             scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
                         val terminalResourceLost =
@@ -374,11 +341,7 @@ object ChannelScanManager {
                 }.onFailure { e ->
                     if (!periodic) DirectBootGuard.markTunerUnavailable(appContext)
                     Log.w(LogTags.TIS, "EPG同期に失敗しました inputId=$inputId", e)
-                    if (isCancelledGeneration(generation)) {
-                        setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, purpose))
-                    } else {
-                        setTerminalStateIfCurrent(generation, ScanState.Failed(e.message ?: "不明な例外", generation, purpose))
-                    }
+                    endPreparation(task, e)
                 }
             if (!finishScanIfCurrent(generation)) {
                 needsReschedule = true
@@ -427,35 +390,21 @@ object ChannelScanManager {
         }
         val generation = task.generation
         if (activeLiveSessions.isNotEmpty() || sessionCreationsInProgress.get() > 0 || activePlaybackPipelines.get() > 0) {
-            setTerminalStateIfCurrent(generation, ScanState.Idle)
+            endPreparation(task)
             finishScanIfCurrent(generation)
             markBackgroundMaintenanceSkipped("LIVE_SESSION_STARTING_OR_ACTIVE", source)
             return false
         }
         executor.execute {
             if (activeLiveSessions.isNotEmpty() || sessionCreationsInProgress.get() > 0 || activePlaybackPipelines.get() > 0) {
-                setTerminalStateIfCurrent(generation, ScanState.Idle)
+                endPreparation(task)
                 finishScanIfCurrent(generation)
                 markBackgroundMaintenanceSkipped("LIVE_SESSION_STARTING_OR_ACTIVE", source)
                 return@execute
             }
             val result =
                 runCatching {
-                    val createdEngine = AribSiEngine(appContext)
-                    task.engine = createdEngine
-                    val createdController =
-                        ChannelScanController(
-                            appContext,
-                            inputId,
-                            createdEngine,
-                            task.purpose,
-                            task.cancelRequested,
-                            task.publicationLock,
-                        )
-                    task.controller = createdController
-                    if (!isCurrentGeneration(generation)) return@runCatching null
-                    if (isCancelledGeneration(generation)) createdController.cancelScan()
-                    createdController.startBackgroundChannelMaintenance()
+                    prepareController(task, inputId)?.startBackgroundChannelMaintenance()
                 }
             result
                 .onSuccess { scanResult ->
@@ -478,14 +427,7 @@ object ChannelScanManager {
                     }
                 }.onFailure { e ->
                     Log.w(LogTags.TIS, "background channel maintenance に失敗しました inputId=$inputId source=$source", e)
-                    if (isCancelledGeneration(generation)) {
-                        setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, ScanPurpose.BACKGROUND_MAINTENANCE))
-                    } else {
-                        setTerminalStateIfCurrent(
-                            generation,
-                            ScanState.Failed(e.message ?: "不明な例外", generation, ScanPurpose.BACKGROUND_MAINTENANCE),
-                        )
-                    }
+                    endPreparation(task, e)
                 }
             finishScanIfCurrent(generation)
             drainPendingBootEpgSyncIfIdle(appContext, "BACKGROUND_MAINTENANCE_FINISHED")
@@ -601,8 +543,41 @@ object ChannelScanManager {
 
     private fun isCurrentGeneration(generation: Int): Boolean = activeTask.get()?.generation == generation
 
-    private fun isCancelledGeneration(generation: Int): Boolean =
-        activeTask.get()?.let { it.generation == generation && it.cancelRequested.get() } == true
+    // 確保した順に所有を記録し、中止後は次の資源を開かず共通の終了処理へ戻す。
+    private fun prepareController(
+        task: ActiveScanTask,
+        inputId: String,
+    ): ChannelScanController? {
+        if (task.cancelRequested.get()) return null
+        val engine = AribSiEngine(task.context)
+        task.engine = engine
+        val controller =
+            if (task.cancelRequested.get()) {
+                null
+            } else {
+                ChannelScanController(
+                    task.context,
+                    inputId,
+                    engine,
+                    task.purpose,
+                    task.cancelRequested,
+                    task.publicationLock,
+                )
+            }
+        task.controller = controller
+        return controller?.takeIf { activeTask.get() === task && !task.cancelRequested.get() }
+    }
+
+    // 中止済みならcancelIfCurrentが確定した状態を保つ。走査結果に含まれる登録取り消し失敗は別途通知する。
+    @Synchronized
+    private fun endPreparation(
+        task: ActiveScanTask,
+        failure: Throwable? = null,
+    ) {
+        if (activeTask.get() !== task || task.cancelRequested.get()) return
+        val terminal = failure?.let { ScanState.Failed(it.message ?: "不明な例外", task.generation, task.purpose) }
+        setState(terminal ?: ScanState.Idle)
+    }
 
     // 中止と進捗を同じ排他区間で判定し、終端を過去の進捗で上書きしない。
     @Synchronized

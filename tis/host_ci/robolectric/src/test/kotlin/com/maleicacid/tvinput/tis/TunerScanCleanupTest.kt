@@ -33,6 +33,7 @@ import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.sat
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.terrestrial
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeFilter
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTuner
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.SiEngineBoundary
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -45,6 +46,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
@@ -65,6 +67,140 @@ import java.util.concurrent.locks.ReentrantLock
     ],
 )
 class TunerScanCleanupTest {
+    @Test
+    fun cancellingBeforeTheWorkerStartsSkipsBothResourcesAndFinishesEpgJobs() {
+        val engines = AtomicInteger()
+        val tuners = NativeTuner.instances.size
+        SiEngineBoundary.onCreate = { engines.incrementAndGet() }
+        try {
+            for (purpose in ScanPurpose.entries) {
+                verifyQueuedScan(purpose, cancel = true, live = false)
+                check(engines.get() == 0 && NativeTuner.instances.size == tuners)
+                check(!ChannelScanManager.isTunerReleaseBlocked())
+            }
+        } finally {
+            SiEngineBoundary.onCreate = null
+        }
+    }
+
+    @Test
+    fun aLiveSessionStartingWhileQueuedCannotOverwriteAcceptedCancellation() {
+        for (purpose in ScanPurpose.entries - ScanPurpose.SETUP_SCAN) {
+            verifyQueuedScan(purpose, cancel = true, live = true)
+            verifyQueuedScan(purpose, cancel = false, live = true)
+        }
+    }
+
+    private fun verifyQueuedScan(
+        purpose: ScanPurpose,
+        cancel: Boolean,
+        live: Boolean,
+    ) {
+        val manager = ChannelScanManager
+        val release = CompletableFuture<Unit>()
+        val creations = ReflectionHelpers.getField<AtomicInteger>(manager, "sessionCreationsInProgress")
+        val previous = creations.get()
+        manager.prepareEpgRefresh { release.get(5, TimeUnit.SECONDS) }
+        val finished = mutableListOf<Int>()
+        try {
+            val running = startWorker(purpose, finished)
+            if (cancel) check(manager.cancelIfCurrent(running.generation, purpose))
+            if (live) creations.incrementAndGet()
+            release.complete(Unit)
+            awaitWorker(running, finished)
+            val expected = if (cancel) ScanState.Cancelled(running.generation, purpose) else ScanState.Idle
+            check(manager.currentState() == expected)
+        } finally {
+            release.complete(Unit)
+            if (live) creations.set(previous)
+        }
+    }
+
+    @Test
+    fun cancellationWhileWorkerWaitsToPublishInitializationFailureWins() {
+        try {
+            for (purpose in ScanPurpose.entries) {
+                verifyInitializationFailure(purpose, cancel = false)
+                verifyInitializationFailure(purpose, cancel = true)
+            }
+        } finally {
+            SiEngineBoundary.onCreate = null
+        }
+    }
+
+    private fun verifyInitializationFailure(
+        purpose: ScanPurpose,
+        cancel: Boolean,
+    ) {
+        val manager = ChannelScanManager
+        val worker = CompletableFuture<Thread>()
+        SiEngineBoundary.onCreate = {
+            worker.complete(Thread.currentThread())
+            error("初期化失敗")
+        }
+        val finished = mutableListOf<Int>()
+        val running =
+            synchronized(manager) {
+                val scan = startWorker(purpose, finished)
+                val thread = worker.get(5, TimeUnit.SECONDS)
+                // 終端通知のロック待ちに入ってから同じ世代を中止する。
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (thread.state != Thread.State.BLOCKED) {
+                    check(System.nanoTime() < deadline)
+                    Thread.yield()
+                }
+                if (cancel) check(manager.cancelIfCurrent(scan.generation, purpose))
+                scan
+            }
+        awaitWorker(running, finished)
+        val state = manager.currentState()
+        if (cancel) {
+            check(state == ScanState.Cancelled(running.generation, purpose))
+        } else {
+            check(state is ScanState.Failed && state.generation == running.generation && state.purpose == purpose)
+        }
+    }
+
+    private fun startWorker(
+        purpose: ScanPurpose,
+        finished: MutableList<Int>,
+    ): ScanState.Running {
+        val manager = ChannelScanManager
+        val context = RuntimeEnvironment.getApplication()
+        val input = "scan-cleanup"
+        when (purpose) {
+            ScanPurpose.SETUP_SCAN -> {
+                checkNotNull(manager.startIfIdle(context, input))
+            }
+
+            ScanPurpose.BACKGROUND_MAINTENANCE -> {
+                check(manager.startBackgroundChannelMaintenanceIfIdle(context, input))
+            }
+
+            ScanPurpose.BOOT_EPG_SYNC, ScanPurpose.PERIODIC_EPG_REFRESH -> {
+                val periodic = purpose == ScanPurpose.PERIODIC_EPG_REFRESH
+                val id =
+                    manager.startEpgRefreshIfIdle(context, input, emptyList(), periodic) { generation, _ ->
+                        finished.add(generation)
+                    }
+                checkNotNull(id)
+            }
+        }
+        return manager.currentState() as ScanState.Running
+    }
+
+    private fun awaitWorker(
+        running: ScanState.Running,
+        finished: List<Int>,
+    ) {
+        val done = CompletableFuture<Unit>()
+        ChannelScanManager.prepareEpgRefresh { done.complete(Unit) }
+        done.get(5, TimeUnit.SECONDS)
+        val epg = running.purpose == ScanPurpose.BOOT_EPG_SYNC || running.purpose == ScanPurpose.PERIODIC_EPG_REFRESH
+        check(finished == if (epg) listOf(running.generation) else emptyList())
+        check(ReflectionHelpers.getField<AtomicReference<*>>(ChannelScanManager, "activeTask").get() == null)
+    }
+
     @Test
     fun successfulScanCloseReleasesOwnerAndAllowsNextScan() {
         val controller = controller()

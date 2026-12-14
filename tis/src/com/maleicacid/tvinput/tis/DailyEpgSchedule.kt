@@ -19,6 +19,9 @@ import java.time.format.DateTimeFormatter
 
 internal object DailyEpgSchedule {
     const val ACTION = "com.maleicacid.tvinput.DAILY_EPG"
+
+    // 局設定は全画面で一つ。メインスレッドで最後に決定した操作だけが保存できる。
+    private var latestSelection: Any? = null
     private val defaultTime = LocalTime.parse("23:00")
 
     private fun preferences(context: Context) =
@@ -95,13 +98,14 @@ internal object DailyEpgSchedule {
             }, current.hour, current.minute, true).show()
         }
         layout.addView(clock)
-        return TargetSelection(activity, verifyInput).also { layout.addView(it.button) }
+        return TargetSelection(activity, verifyInput, ::updateLabel).also { layout.addView(it.button) }
     }
 
     // 問い合わせとダイアログは画面の局選択ボタンにだけ属する。
     class TargetSelection(
         private val activity: Activity,
         private val verifyInput: ((String?) -> Unit) -> Unit,
+        private val refreshTime: () -> Unit,
     ) {
         private var pendingSave: ((String?) -> Unit)? = null
         private var discardResult = false
@@ -136,6 +140,7 @@ internal object DailyEpgSchedule {
                     button.isEnabled = true
                 }
             } else {
+                refreshTime()
                 button.visibility = Button.VISIBLE
                 dialog?.show()
             }
@@ -182,8 +187,10 @@ internal object DailyEpgSchedule {
             if (source !== dialog) return
             // 決定済みの選択だけを同じ画面に残し、一時停止を挟んだら再開時の照合で確定する。
             dialog = null
+            val decision = Any()
+            latestSelection = decision
             pendingSave = { current ->
-                if (current == id) {
+                if (current == id && latestSelection === decision) {
                     val editor = preferences(activity).edit()
                     if (keys == null) editor.remove("services") else editor.putStringSet("services", keys)
                     editor.apply()

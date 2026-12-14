@@ -1105,7 +1105,13 @@ class TunerController(
             }
         return if (result == Tuner.RESULT_SUCCESS) {
             initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly)
-            TuneOutcome(true, result, channel, tuneGeneration)
+            if (tuneAccepted) {
+                TuneOutcome(true, result, channel, tuneGeneration)
+            } else {
+                // 世代を有効にしなかった場合は、走査側の世代終了処理に入らない。
+                resetBeforeTune()
+                cancelledSetupTune()
+            }
         } else {
             val cleanupFailure = runCatching { activeTuner.clearOnTuneEventListener() }.exceptionOrNull()
             if (cleanupFailure != null) {
@@ -1168,6 +1174,7 @@ class TunerController(
         completeTuneInitialization(
             prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly) },
             commit = {
+                if (isSetupCancelled()) return@completeTuneInitialization
                 currentTune = channel
                 this.eitPfActualOnly = eitPfActualOnly
                 if (channel?.uri != null) sectionFilterTargets = setOf(channel.serviceKey)
@@ -1183,10 +1190,12 @@ class TunerController(
         eitPfActualOnly: Boolean,
     ) {
         initialSectionPids.forEach { pid ->
+            if (isSetupCancelled()) return
             val handle =
                 SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
                     createSectionFilter(pid, generation, eitPfActualOnly)
                 }
+            if (isSetupCancelled()) return
             check(handle.isOpen) { "初期section filterを開始できません pid=$pid" }
         }
         Log.d(LogTags.TIS, "初期 section filter を開きます inputId=$inputId pids=${sectionFilterHandles.keys} generation=$generation")
@@ -1323,11 +1332,14 @@ class TunerController(
             }
         sectionFilterHandles[pid] = handle
         try {
+            // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
+                if (isSetupCancelled()) return handle
                 val filter =
                     openSectionFilterObject(tunerInstance, pid, callback)
                         ?: error("section openFilterがnullを返しました pid=$pid")
                 artifacts += SectionFilterArtifact(filter)
+                if (isSetupCancelled()) return handle
                 val config =
                     TsFilterConfiguration
                         .builder()
@@ -1338,11 +1350,7 @@ class TunerController(
                 check(configured == Tuner.RESULT_SUCCESS) { "section configureに失敗しました pid=$pid result=$configured" }
             }
             sectionFilters[pid] = artifacts.map { it.filter }
-            for (artifact in artifacts) {
-                val started = artifact.filter.start()
-                check(started == Tuner.RESULT_SUCCESS) { "section startに失敗しました pid=$pid result=$started" }
-                artifact.started = true
-            }
+            startSectionFilters(pid, artifacts)
             return handle
         } catch (error: RuntimeException) {
             try {
@@ -1354,6 +1362,18 @@ class TunerController(
             sectionFilterHandles.remove(pid)
             Log.w(LogTags.TIS, "section filter群の準備に失敗しました inputId=$inputId pid=$pid", error)
             return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
+        }
+    }
+
+    private fun startSectionFilters(
+        pid: TsPid,
+        artifacts: List<SectionFilterArtifact>,
+    ) {
+        for (artifact in artifacts) {
+            if (isSetupCancelled()) return
+            val started = artifact.filter.start()
+            check(started == Tuner.RESULT_SUCCESS) { "section startに失敗しました pid=$pid result=$started" }
+            artifact.started = true
         }
     }
 
