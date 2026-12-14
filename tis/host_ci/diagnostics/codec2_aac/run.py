@@ -630,6 +630,16 @@ def check_csd_boundaries(baseline, patched):
                 check(actual[9:] == reference[9:],
                       case + ": new PCM differs from the independent layout")
 
+    for transport in ("raw", "adts"):
+        case = f"pce_mix_{transport}_rotating"
+        references = [read_works(patched, f"pce_mix_{transport}_tone_{layout}") for layout in range(3)]
+        expected = [references[0 if index < 9 else (index - 8) % len(references)][index]
+                    for index in range(22)]
+        check(audio_rows(case) == [lc_format(48000, 2)] * 22,
+              case + ": successive PCE changes altered the output geometry")
+        check(read_works(patched, case) == expected,
+              case + ": successive PCE changes mixed PCM with the wrong layout")
+
     drain_cases = sorted(baseline.glob("implicit_lc_drain_*.csv"))
     check(len(drain_cases) == 120, "missing non-EOS AAC drain comparisons")
     for expected in drain_cases:

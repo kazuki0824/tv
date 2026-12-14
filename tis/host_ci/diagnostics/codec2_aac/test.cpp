@@ -457,7 +457,7 @@ static void saveLowerPce(const std::filesystem::path& dir, const std::string& la
     }
 }
 
-static void savePceMixChanges(const std::filesystem::path& dir) {
+static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& frontTone, const Encoded& rearTone) {
     // 切替直後のworkには、境界より前に始まる音も含まれる。
     const auto front = encode(2, 2, 48000, 2, 0, {}, 7);
     const auto rear = encode(2, 2, 48000, 2, 440, {}, 7);
@@ -494,6 +494,31 @@ static void savePceMixChanges(const std::filesystem::path& dir) {
                 switched.save(dir, name + "_to_" + std::to_string(nextLayout));
             }
         }
+    }
+
+    // 旧配置のPCMが残っている間に、次のASCが届く場合の各workを照合する。
+    const std::array continuous{
+        combined(placements[0].asc, {&frontTone, &rearTone}),
+        combined(placements[1].asc, {&frontTone, &rearTone}),
+        combined(placements[2].asc, {&frontTone, &rearTone}),
+    };
+    for (bool useAdts : {false, true}) {
+        const std::string name = useAdts ? "pce_mix_adts" : "pce_mix_raw";
+        for (size_t layout = 0; layout < continuous.size(); ++layout) {
+            const auto& input = continuous[layout];
+            Session steady(3, useAdts);
+            steady.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; ++i) steady.frame(input, i, i == 21);
+            steady.save(dir, name + "_tone_" + std::to_string(layout));
+        }
+        Session rotating(3, useAdts);
+        rotating.send(continuous[0].asc, C2FrameData::FLAG_CODEC_CONFIG);
+        for (int i = 0; i < 22; ++i) {
+            const auto& input = continuous[i < 9 ? 0 : (i - 8) % continuous.size()];
+            if (i >= 9) rotating.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            rotating.frame(input, i, i == 21);
+        }
+        rotating.save(dir, name + "_rotating");
     }
 }
 
@@ -1052,7 +1077,7 @@ int main(int argc, char** argv) {
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
         if (!comparisonOnly) {
-            savePceMixChanges(dir);
+            savePceMixChanges(dir, front, rear2);
             Session prefix(2);
             prefix.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; ++i) prefix.frame(front, i, i == 8);
