@@ -4,9 +4,10 @@
 - `ChannelScanController.startInitialScan()` に進捗通知を追加した。BSのTS展開前に物理チャンネル単位で数え、最後の候補を処理した後に全件完了を通知する。選局順と結果の集計は維持した。
 - `ScanState.Running` に `SetupScanProgress` を追加した。`ChannelScanManager` は設定スキャンから進捗を受け、世代と中止要求を確認し、終端通知と排他して更新する。
 - `SetupActivity` は状態通知から初期表示も行い、`setupScanText()` と `physicalChannelLabel()` で準備中、走査中の放送種別・物理チャンネルと完了数、結果反映中を表示する。走査の終了時に進捗バーを隠す。
-- `DESIGN_JA.md` に設定画面の配置、走査の計数単位と表示の寿命を記載した。
-- `SetupScanProgressTest` に画面上端の余白、開始と中止、再表示、BSのTS展開の4件を追加し、Robolectric CIの実行対象と件数検査に含めた。`RealTsConsecutiveScanTest` の2件で、連続走査の進捗と結果反映への遷移を検査する。
-- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連6クラス25件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
+- `ChannelScanManager` は再試行不能なチューナー解放失敗を `ActiveScanTask` に保持し、走査結果を保ったまま画面へ通知する。`SetupActivity` の `renderScanState()` は開始を無効にし、端末の再起動を案内する。再試行できる解放失敗では終了待ちの案内を維持した。
+- `DESIGN_JA.md` に設定画面の配置、走査の計数単位と表示の寿命、解放失敗時の開始拒否の区別を記載した。
+- `SetupScanProgressTest` に画面上端の余白、開始と中止、再表示、BSのTS展開、Enterで開始後のTuner解放失敗の5件を追加し、Robolectric CIの実行対象と件数検査に含めた。`RealTsConsecutiveScanTest` の2件で連続走査の進捗と結果反映への遷移を検査する。`TunerScanCleanupTest` で再試行可能なFilter解放失敗と再試行不能なFrontend解放失敗の表示を区別した。
+- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連6クラス26件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
 - 対象LineageOSツリーと接続端末がないため、Soongビルド、端末上のatest・CTS・VTS、QEMUでの画面確認と実チューナーでの走査は未実施。
 
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）

@@ -233,7 +233,7 @@ class TunerScanCleanupTest {
     }
 
     @Test
-    fun failedScanWithPendingCleanupReportsBusyInsteadOfOldTerminalFailure() {
+    fun retryableCleanupReportsBusyUntilAnIrreversibleFrontendFailure() {
         val owner =
             ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(
                 ChannelScanManager,
@@ -253,7 +253,8 @@ class TunerScanCleanupTest {
         try {
             NativeTuner.successfulTunes = true
             check(controller.tuneForScan(terrestrial()).success)
-            sdk.frontendCloseResult = Tuner.RESULT_UNKNOWN_ERROR
+            val filter = Shadow.extract<NativeFilter>(sdk.filters.first())
+            filter.rejectClose = true
             ReflectionHelpers.callInstanceMethod<Unit>(
                 ChannelScanManager,
                 "setTerminalStateIfCurrent",
@@ -267,15 +268,23 @@ class TunerScanCleanupTest {
             check(startSetupScan(activity) == null)
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
             check(status.text.toString().contains("前のスキャンを終了中"))
+            check("再起動" !in status.text)
             check(!status.text.toString().contains(previousFailure.message))
             check(ChannelScanManager.currentState() === previousFailure)
             check(task.closing && owner.get() === task && task.controller === controller)
             check(sdk.closeCalls == 0 && !sdk.oneShotClosed)
-            sdk.frontendCloseResult = Tuner.RESULT_SUCCESS
+            filter.rejectClose = false
+            sdk.frontendCloseResult = Tuner.RESULT_UNKNOWN_ERROR
             check(!finishSetupScan(7))
-            check(owner.get() === task)
+            check("端末を再起動" in status.text && "少し待って" !in status.text)
+            check(startSetupScan(activity) == null)
+            managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
+            check("端末を再起動" in status.text && "前のスキャンを終了中" !in status.text)
+            check(ChannelScanManager.currentState() === previousFailure && owner.get() === task)
+            check(sdk.closed == 1 && sdk.closeCalls == 0)
         } finally {
             sdk.frontendCloseResult = Tuner.RESULT_SUCCESS
+            sdk.filters.forEach { Shadow.extract<NativeFilter>(it).rejectClose = false }
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
             runCatching { controller.release() }
             owner.compareAndSet(task, null)

@@ -83,6 +83,10 @@ class SetupActivity :
     }
 
     private fun onScanStartRejected(failure: ScanState.Failed?) {
+        if (ChannelScanManager.isTunerReleaseBlocked()) {
+            renderScanState(ChannelScanManager.currentState())
+            return
+        }
         statusView.text =
             if (failure != null) {
                 scanStatusText(failure)
@@ -105,17 +109,8 @@ class SetupActivity :
 
     override fun onScanStateChanged(state: ScanState) {
         runOnUiThread {
-            if (ChannelScanManager.currentState() !== state) return@runOnUiThread
-            val running = state is ScanState.Running
-            scanButton.isEnabled = !invalidInputId && !running
-            cancelButton.isEnabled = running
-            val progress = (state as? ScanState.Running)?.progress
-            progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
-            if (progress != null) {
-                progressBar.max = progress.total
-                progressBar.progress = progress.completed
-            }
-            statusView.text = scanStatusText(state)
+            if (isFinishing || isDestroyed || ChannelScanManager.currentState() !== state) return@runOnUiThread
+            renderScanState(state)
             when (state) {
                 is ScanState.Completed -> {
                     if (shouldFinishSetupForState(state, setupGeneration, invalidInputId)) {
@@ -143,6 +138,26 @@ class SetupActivity :
                 }
             }
         }
+    }
+
+    private fun renderScanState(state: ScanState) {
+        val running = state is ScanState.Running
+        val blocked = ChannelScanManager.isTunerReleaseBlocked()
+        scanButton.isEnabled = !invalidInputId && !running && !blocked
+        cancelButton.isEnabled = running
+        val progress = (state as? ScanState.Running)?.progress
+        progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
+        if (progress != null) {
+            progressBar.max = progress.total
+            progressBar.progress = progress.completed
+        }
+        statusView.text =
+            if (blocked) {
+                "チューナーの解放に失敗したため、スキャンを開始できません。端末を再起動してください。\n" +
+                    "前回の結果　${scanStatusText(state)}"
+            } else {
+                scanStatusText(state)
+            }
     }
 
     private fun scanStatusText(state: ScanState): String =

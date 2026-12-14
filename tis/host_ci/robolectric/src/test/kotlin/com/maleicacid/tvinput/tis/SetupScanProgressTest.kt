@@ -10,6 +10,7 @@ import android.media.tv.ITvInputManager
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -28,6 +29,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -67,8 +69,7 @@ class SetupScanProgressTest {
         }
     }
 
-    @Test
-    fun clickShowsFirstPhysicalChannelAndCancelRetiresTheProgress() {
+    private fun registerInput(): TvInputInfo {
         val context = RuntimeEnvironment.getApplication()
         val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
         val manager =
@@ -78,13 +79,25 @@ class SetupScanProgressTest {
                 },
                 0,
             )
+        shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
+        return input
+    }
+
+    private fun awaitScanWorker() {
+        val drained = CountDownLatch(1)
+        ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+        check(drained.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun clickShowsFirstPhysicalChannelAndCancelRetiresTheProgress() {
+        val input = registerInput()
         val tuning = CountDownLatch(1)
         val release = CountDownLatch(1)
         NativeTuner.onTuneRequest = {
             tuning.countDown()
             check(release.await(10, TimeUnit.SECONDS))
         }
-        shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
         try {
             Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().use { controller ->
                 val activity = controller.get()
@@ -108,10 +121,52 @@ class SetupScanProgressTest {
         } finally {
             release.countDown()
             NativeTuner.onTuneRequest = null
-            shadowOf(context).removeSystemService(Context.TV_INPUT_SERVICE)
-            val drained = CountDownLatch(1)
-            ChannelScanManager.prepareEpgRefresh { drained.countDown() }
-            check(drained.await(5, TimeUnit.SECONDS))
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+            awaitScanWorker()
+        }
+    }
+
+    @Test
+    fun failedTunerCloseBlocksStartImmediatelyAndAfterReopening() {
+        val owner =
+            ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(
+                ChannelScanManager,
+                "activeTask",
+            )
+        check(owner.get() == null)
+        val previous = ChannelScanManager.currentState()
+        val input = registerInput()
+        NativeTuner.instances.clear()
+        NativeTuner.successfulTunes = false
+        NativeTuner.onTuneRequest = { checkNotNull(NativeTuner.current).failNextFullClose = true }
+        try {
+            val intent = input.createSetupIntent()
+            repeat(2) { attempt ->
+                Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+                    val activity = controller.get()
+                    val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                    val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+                    val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                    if (attempt == 0) {
+                        check(start.isEnabled && start.requestFocus())
+                        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                            check(start.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
+                        }
+                        awaitScanWorker()
+                        shadowOf(Looper.getMainLooper()).idle()
+                    }
+                    check(!start.isEnabled && !cancel.isEnabled)
+                    check("端末を再起動" in status.text && "少し待って" !in status.text)
+                    val failure = ChannelScanManager.currentState() as ScanState.Failed
+                    check(failure.message in status.text)
+                    check(NativeTuner.instances.single().closeCalls == 1)
+                }
+            }
+        } finally {
+            NativeTuner.onTuneRequest = null
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+            owner.set(null)
+            ReflectionHelpers.setField(ChannelScanManager, "state", previous)
         }
     }
 

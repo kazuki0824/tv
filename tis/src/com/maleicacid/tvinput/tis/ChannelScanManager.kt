@@ -71,6 +71,8 @@ object ChannelScanManager {
         val context: Context,
     ) {
         @Volatile var closing = false
+
+        @Volatile var tunerReleaseBlocked = false
         val cancelRequested = AtomicBoolean(false)
         val publicationLock = Any()
 
@@ -106,6 +108,8 @@ object ChannelScanManager {
     @Volatile private var state: ScanState = ScanState.Idle
 
     fun currentState(): ScanState = state
+
+    internal fun isTunerReleaseBlocked(): Boolean = activeTask.get()?.tunerReleaseBlocked == true
 
     fun addListener(listener: Listener) {
         listeners += listener
@@ -636,6 +640,11 @@ object ChannelScanManager {
         val task = activeTask.get()?.takeIf { it.generation == generation } ?: return true
         val released =
             finishScanRelease(task, activeTask) { error ->
+                if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
+                    // 走査の終端理由と未解放の所有を維持し、次の走査を開始できないことだけを通知する。
+                    task.tunerReleaseBlocked = true
+                    notifyListeners(state)
+                }
                 Log.w(
                     LogTags.TIS,
                     if (error is TunerOneShotCloseFailure) {
@@ -745,6 +754,10 @@ object ChannelScanManager {
 
     private fun setState(newState: ScanState) {
         state = newState
+        notifyListeners(newState)
+    }
+
+    private fun notifyListeners(newState: ScanState) {
         listeners.forEach { listener -> runCatching { listener.onScanStateChanged(newState) } }
     }
 
