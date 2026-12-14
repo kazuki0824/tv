@@ -625,13 +625,59 @@ def check_continuing_implicit_he(baseline, patched):
                   case + ": tag change or restoration interrupted HE audio")
 
 
-def check_implicit_to_explicit_sbr(patched):
+def check_implicit_lc_boundaries(baseline, patched):
+    for family in ("he", "ps"):
+        for pce in ("", "_pce"):
+            for adts in ("", "_adts"):
+                name = f"implicit_lc_raise_{family}{pce}{adts}"
+                old = read_works(baseline, name + "_before")
+                control = [row[3:] for row in rows(baseline, name + "_before")]
+                level = [pcm_energy(work) for work in old]
+                check(len(old) == 9 and 0 < 16 * level[-1] < max(level),
+                      name + ": fixed reference did not have a quiet tail after the pulse")
+                for ending in range(3):
+                    stem = f"{name}_lc_{ending}"
+                    resumed = read_works(baseline, stem)
+                    resumed_format = [row[3:] for row in rows(baseline, stem)]
+                    for limit in range(2, 9):
+                        case = f"{name}_{limit}_{ending}"
+                        pcm = read_works(patched, case)
+                        fmt = [row[3:] for row in rows(patched, case)]
+                        check(fmt[:9] == control and pcm[:9] == old,
+                              case + ": new limit changed the pending mono PCM")
+                        check(fmt[9:] == resumed_format and pcm[9:] == resumed,
+                              case + ": resumed LC changed at the new limit")
+
+    for kind in range(7):
+        for pce in ("", "_pce") if kind <= 2 else ("",):
+            for adts in ("", "_adts"):
+                for limit in (1, 2, 8):
+                    for ending in range(3):
+                        name = f"implicit_lc_flush_{kind}{pce}{adts}_{limit}_{ending}"
+                        reference = rows(baseline, name)
+                        observed = rows(patched, name)
+                        masks = {3: 0x1C, 4: 0x41C}
+                        check(len(observed) == len(reference) and all(
+                            actual[:5] == control[:5] and actual[6:] == control[6:]
+                            and actual[5] == masks.get(actual[4], control[5])
+                            for actual, control in zip(observed, reference)
+                        ), name + ": first LC work or later format changed after flush")
+                        check(read_pcm(patched, name) == read_pcm(baseline, name),
+                              name + ": LC PCM changed after flush")
+
+
+def check_implicit_to_explicit_sbr(baseline, patched):
     for source, targets in ((0, (0, 1)), (1, (0, 1)), (2, (2,))):
         for old_limit in range(1, 9):
             prefix = f"implicit_extension_prefix_{source}_{old_limit}"
             old_pcm = read_pcm(patched, prefix)
             old_format = [row[3:] for row in rows(patched, prefix)]
-            check(len(old_format) == 9 and any(old_pcm), prefix + ": standalone old PCM missing")
+            fixed_old = read_works(baseline, prefix)
+            check(len(old_format) == 9 and len(fixed_old) == 9 and not is_quiet(fixed_old[-1]),
+                  prefix + ": standalone old work 9 did not contain audio")
+            check(old_pcm == read_pcm(baseline, prefix)
+                  and old_format == [row[3:] for row in rows(baseline, prefix)],
+                  prefix + ": standalone old PCM or format changed")
             for target in targets:
                 new_limits = (1,) if old_limit == 1 else range(2, 9)
                 for new_limit in new_limits:
@@ -651,8 +697,10 @@ def check_implicit_to_explicit_sbr(patched):
                     geometry = (48000, width, 0x4 if width == 1 else 0xC, width * 2048)
                     check([tuple(row[3:7]) for row in metadata[:-1]] == [geometry] * 13
                           and metadata[-1][6] == 0, name + ": explicit extension did not resume")
-                    check(not any(is_quiet(work) for work in read_works(patched, name)[3:-1]),
-                          name + ": resumed explicit extension lost audio")
+                    fixed_name = f"explicit_extension_resume_{target}_{new_limit}"
+                    check([row[3:] for row in metadata] == [row[3:] for row in rows(baseline, fixed_name)]
+                          and read_pcm(patched, name) == read_pcm(baseline, fixed_name),
+                          name + ": resumed PCM or format differs from standalone decode")
 
 
 def check_restored_aac_core(baseline, patched):
@@ -774,7 +822,8 @@ def validate(baseline, patched):
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
     check_continuing_implicit_he(baseline, patched)
-    check_implicit_to_explicit_sbr(patched)
+    check_implicit_lc_boundaries(baseline, patched)
+    check_implicit_to_explicit_sbr(baseline, patched)
     check_restored_aac_core(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")

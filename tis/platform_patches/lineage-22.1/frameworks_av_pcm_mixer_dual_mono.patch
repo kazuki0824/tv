@@ -478,7 +478,7 @@ index 0000000..7956392
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..0b4bda5 100644
+index c770d0c..07fdf64 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,12 @@
@@ -828,7 +828,7 @@ index c770d0c..0b4bda5 100644
          return;
      }
 
-@@ -610,22 +839,95 @@ void C2SoftAacDec::process(
+@@ -610,22 +839,101 @@ void C2SoftAacDec::process(
          codecConfig = true;
      }
  #endif
@@ -895,8 +895,7 @@ index c770d0c..0b4bda5 100644
 +        return;
 +    }
 +
-+    // 新AUまたは新しい構成まで、旧workを復号した上限を保つ。
-+    if (hasAudio || (hasCsd && (oldChannels == 0 || csdChangesGeometry))) {
++    const auto applyOutputLimit = [&]() {
 +        // FDKの縮退式がないPCEは、ネイティブ復号したPCMを既存リングの手前で混ぜる。
 +        int decoderLimit = mixChannels ? MAX_CHANNEL_COUNT : requestedLimit;
 +        if (eldV2 && !csdChangesGeometry && requestedLimit == 1 &&
@@ -906,13 +905,20 @@ index c770d0c..0b4bda5 100644
 +        }
 +        if (decoderLimit != mAppliedMaxChannels) {
 +            if (aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, decoderLimit) != AAC_DEC_OK) {
-+                mSignalledError = true;
-+                work->result = C2_CORRUPTED;
-+                return;
++                return false;
 +            }
 +            mAppliedMaxChannels = decoderLimit;
 +        }
 +        mPceMixChannels = mixChannels;
++        return true;
++    };
++
++    // 判定待ちのAUでは、旧PCMの排出が必要か分かるまで上限を変更しない。
++    if (((hasAudio && !mCheckImplicitSbr) || (hasCsd && (oldChannels == 0 || csdChangesGeometry))) &&
++            !applyOutputLimit()) {
++        mSignalledError = true;
++        work->result = C2_CORRUPTED;
++        return;
 +    }
 +
 +    if (hasCsd) {
@@ -939,7 +945,7 @@ index c770d0c..0b4bda5 100644
          work->worklets.front()->output.flags = work->input.flags;
          work->worklets.front()->output.ordinal = work->input.ordinal;
          work->worklets.front()->output.buffers.clear();
-@@ -635,8 +937,6 @@ void C2SoftAacDec::process(
+@@ -635,8 +943,6 @@ void C2SoftAacDec::process(
      Info inInfo;
      inInfo.frameIndex = work->input.ordinal.frameIndex.peeku();
      inInfo.timestamp = work->input.ordinal.timestamp.peeku();
@@ -948,7 +954,7 @@ index c770d0c..0b4bda5 100644
      while (size > 0u) {
          ALOGV("size = %zu", size);
          if (mIntf->isAdts()) {
-@@ -693,6 +993,23 @@ void C2SoftAacDec::process(
+@@ -693,6 +999,24 @@ void C2SoftAacDec::process(
              inBufferLength[0] = size;
          }
 
@@ -960,7 +966,8 @@ index c770d0c..0b4bda5 100644
 +                // 拡張が続いても、PCEを再適用して帯域内で更新されたタグを元に戻す。
 +                const bool reapplyCsd = !*hasSbr || mStreamInfo->channelConfig == 0;
 +                if ((!*hasSbr && !finishOutputFormat(pool)) ||
-+                        (reapplyCsd && aacDecoder_ConfigRaw(mAACDecoder, &csd, &csdSize) != AAC_DEC_OK)) {
++                        (reapplyCsd && aacDecoder_ConfigRaw(mAACDecoder, &csd, &csdSize) != AAC_DEC_OK) ||
++                        !applyOutputLimit()) {
 +                    mSignalledError = true;
 +                    work->result = C2_CORRUPTED;
 +                    return;
@@ -972,7 +979,7 @@ index c770d0c..0b4bda5 100644
          // Fill and decode
          bytesValid[0] = inBufferLength[0];
 
-@@ -744,11 +1061,6 @@ void C2SoftAacDec::process(
+@@ -744,11 +1068,6 @@ void C2SoftAacDec::process(
          ALOGV("AAC decoder using MPEG-D DRC album mode %d", albumMode);
          aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
 
@@ -984,7 +991,7 @@ index c770d0c..0b4bda5 100644
          mDrcWrap.update();
 
          UINT inBufferUsedLength = inBufferLength[0] - bytesValid[0];
-@@ -765,18 +1077,14 @@ void C2SoftAacDec::process(
+@@ -765,18 +1084,14 @@ void C2SoftAacDec::process(
                  break;
              }
 
@@ -1003,7 +1010,7 @@ index c770d0c..0b4bda5 100644
 
              if (decoderErr != AAC_DEC_OK) {
                  ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -789,39 +1097,35 @@ void C2SoftAacDec::process(
+@@ -789,39 +1104,35 @@ void C2SoftAacDec::process(
                  return;
              }
 
@@ -1069,7 +1076,7 @@ index c770d0c..0b4bda5 100644
              }
 
              /*
-@@ -838,22 +1142,22 @@ void C2SoftAacDec::process(
+@@ -838,22 +1149,22 @@ void C2SoftAacDec::process(
               * Thus, we could not say for sure whether a stream is
               * AAC+/eAAC+ until the first data frame is decoded.
               */
@@ -1098,7 +1105,7 @@ index c770d0c..0b4bda5 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -943,9 +1247,10 @@ void C2SoftAacDec::process(
+@@ -943,9 +1254,10 @@ void C2SoftAacDec::process(
          } while (decoderErr == AAC_DEC_OK);
      }
 
@@ -1111,7 +1118,7 @@ index c770d0c..0b4bda5 100644
      if (numSamplesInOutput > 0) {
          size_t actualOutputPortDelay = (outputDelay + numSamplesInOutput - 1) / numSamplesInOutput;
          if (actualOutputPortDelay > mOutputPortDelay) {
-@@ -970,7 +1275,7 @@ void C2SoftAacDec::process(
+@@ -970,7 +1282,7 @@ void C2SoftAacDec::process(
      }
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
@@ -1120,7 +1127,7 @@ index c770d0c..0b4bda5 100644
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
          int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1284,15 @@ void C2SoftAacDec::process(
+@@ -979,11 +1291,15 @@ void C2SoftAacDec::process(
          }
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
@@ -1138,7 +1145,7 @@ index c770d0c..0b4bda5 100644
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
      }
-@@ -1004,8 +1313,12 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1004,8 +1320,12 @@ c2_status_t C2SoftAacDec::drainInternal(
 
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
 
@@ -1152,12 +1159,15 @@ index c770d0c..0b4bda5 100644
 
      if (eos) {
          auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1034,93 +1347,54 @@ c2_status_t C2SoftAacDec::drain(
+@@ -1034,93 +1354,57 @@ c2_status_t C2SoftAacDec::drain(
  }
 
  c2_status_t C2SoftAacDec::onFlush_sm() {
 -    drainDecoder();
 +    const bool flushed = !mSignalledError && drainDecoder(true);
++    // 再開時に再送されたASCは、flush前の連続再生履歴から独立して適用する。
++    mAcceptedCsd.clear();
++    mCheckImplicitSbr = false;
      mBuffersInfo.clear();
 -
 -    int avail;

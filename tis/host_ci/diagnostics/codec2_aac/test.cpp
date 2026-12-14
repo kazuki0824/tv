@@ -43,7 +43,7 @@ static void need(bool ok, const char* message) {
         throw std::runtime_error(message);
 }
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
-                      bool eldDualRateSbr = false) {
+                      bool eldDualRateSbr = false, std::optional<int> pulseFrame = std::nullopt) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -71,7 +71,8 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
     for (int frame = 0; frame < 40; frame++) {
         // 44.1 kHzへの切替に時刻のわかる無音区間を入れる。
         const bool quiet = rate == 44100 && (frame == 13 || frame == 14 || frame == 17 || frame == 18);
-        const int amplitude = quiet ? 0 : 5000;
+        int amplitude = quiet ? 0 : 5000;
+        if (pulseFrame) amplitude = frame == *pulseFrame ? 8000 : 0;
         std::vector<INT_PCM> pcm(info.frameLength * channels);
         for (unsigned i = 0; i < info.frameLength; i++)
             for (int c = 0; c < channels; c++)
@@ -387,6 +388,106 @@ int main(int argc, char** argv) {
             }
         }
 
+        // CSD直後の6 AUを同じ終端条件で送り、最後の遅延workまで取得する。
+        auto finishSix = [](Session& s, const Encoded& next, int ending) {
+            for (int au = 0; au < 6; ++au) s.frame(next, au, au == 5 && ending == 0);
+            if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+            if (ending == 2) need(s.drain() == C2_OK, "drain after resuming AAC");
+        };
+        const auto quietLc = encode(2, 1, 24000, 2, 0, false, -1);
+        const auto hePulse = encode(5, 1, 48000, 0, 0, false, 5);
+        const auto psPulse = encode(29, 2, 48000, 0, 0, false, 4);
+        for (const auto* source : {&hePulse, &psPulse}) {
+            for (bool usePce : {false, true}) {
+                const auto asc = usePce ? hex("1300058400000000") : source->asc;
+                for (bool useAdts : {false, true}) {
+                    auto previous = *source;
+                    auto next = quietLc;
+                    if (usePce) previous.adtsChannels = next.adtsChannels = 0;
+                    const std::string family = source == &hePulse ? "he" : "ps";
+                    const auto name = "implicit_lc_raise_" + family + (usePce ? "_pce" : "") +
+                            (useAdts ? "_adts" : "");
+                    if (comparisonOnly) {
+                        Session old(1, useAdts);
+                        old.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int au = 0; au < 9; ++au) old.frame(previous, au);
+                        need(old.drain() == C2_OK, "drain old AAC pulse independently");
+                        old.save(dir, name + "_before");
+                        for (int ending = 0; ending < 3; ++ending) {
+                            Session resumed(1, useAdts);
+                            resumed.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            finishSix(resumed, next, ending);
+                            resumed.save(dir, name + "_lc_" + std::to_string(ending));
+                        }
+                    } else {
+                        for (int limit = 2; limit <= 8; ++limit) {
+                            for (int ending = 0; ending < 3; ++ending) {
+                                Session s(1, useAdts);
+                                s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                for (int au = 0; au < 9; ++au) s.frame(previous, au);
+                                s.intf->maxChannels = limit;
+                                s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                finishSix(s, next, ending);
+                                s.save(dir, name + "_" + std::to_string(limit) + "_" + std::to_string(ending));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int kind = 0; kind <= 6; ++kind) {
+            const bool psSource = kind == 0;
+            const int channels = psSource ? 1 : kind;
+            const auto implicit = psSource ? implicitPs : encode(5, channels, 48000, 0);
+            auto lc = encode(2, channels, 24000);
+            lc.frames.front().resize(lc.frames.front().size() / 2);
+            for (bool usePce : {false, true}) {
+                if (usePce && channels > 2) continue;
+                const auto asc = usePce ? (channels == 2 ? hex("1300058400002000") : hex("1300058400000000"))
+                                        : implicit.asc;
+                auto previous = implicit;
+                lc.adtsChannels = usePce ? 0 : channels;
+                if (usePce) previous.adtsChannels = 0;
+                for (bool useAdts : {false, true}) {
+                    for (int limit : {1, 2, 8}) {
+                        for (int ending = 0; ending < 3; ++ending) {
+                            Session s(limit, useAdts);
+                            s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int au = 0; au < 9; ++au) s.frame(previous, au);
+                            s.flushAndResume(s.deliveredFormat);
+                            s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            finishSix(s, lc, ending);
+                            const auto name = "implicit_lc_flush_" + std::to_string(kind) + (usePce ? "_pce" : "") +
+                                    (useAdts ? "_adts" : "") + "_" + std::to_string(limit) + "_" + std::to_string(ending);
+                            s.save(dir, name);
+                        }
+                    }
+                }
+            }
+        }
+
+        const auto implicitHeMono = encode(5, 1, 48000, 0);
+        const auto implicitHeStereo = encode(5, 2, 48000, 0);
+        const std::array<const Encoded*, 3> implicitStreams{&implicitPs, &implicitHeMono, &implicitHeStereo};
+        const std::array<const Encoded*, 3> explicitStreams{&ps, &monoHe, &he};
+        if (comparisonOnly) {
+            for (size_t i = 0; i < implicitStreams.size(); ++i) {
+                for (int limit = 1; limit <= 8; ++limit) {
+                    Session old(limit);
+                    old.send(implicitStreams[i]->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int au = 0; au < 9; ++au) old.frame(*implicitStreams[i], au);
+                    need(old.drain() == C2_OK, "drain fixed implicit HE");
+                    old.save(dir, "implicit_extension_prefix_" + std::to_string(i) + "_" + std::to_string(limit));
+
+                    Session resumed(limit);
+                    resumed.send(explicitStreams[i]->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int au = 0; au < 13; ++au) resumed.frame(*explicitStreams[i], au);
+                    resumed.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    resumed.save(dir, "explicit_extension_resume_" + std::to_string(i) + "_" + std::to_string(limit));
+                }
+            }
+        }
         if (!comparisonOnly) {
             const auto original = hex("118004c80000001000");
             Bytes shifted(dualSce.begin() + 7, dualSce.end());
@@ -414,8 +515,6 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const auto implicitHeMono = encode(5, 1, 48000, 0);
-            const auto implicitHeStereo = encode(5, 2, 48000, 0);
             for (const auto* implicit : {&implicitHeMono, &implicitHeStereo}) {
                 const bool stereo = implicit->channels == 2;
                 const auto asc = stereo ? hex("1300058400002000") : hex("1300058400000000");
@@ -440,8 +539,6 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const std::array<const Encoded*, 3> implicitStreams{&implicitPs, &implicitHeMono, &implicitHeStereo};
-            const std::array<const Encoded*, 3> explicitStreams{&ps, &monoHe, &he};
             for (size_t from = 0; from < implicitStreams.size(); ++from) {
                 const auto& implicit = *implicitStreams[from];
                 for (int oldLimit = 1; oldLimit <= 8; ++oldLimit) {
