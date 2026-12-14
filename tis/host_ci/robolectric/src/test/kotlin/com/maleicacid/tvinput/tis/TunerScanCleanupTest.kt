@@ -3,6 +3,7 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.app.Application
 import android.content.Context
 import android.media.tv.tuner.DemuxCapabilities
 import android.media.tv.tuner.Tuner
@@ -18,6 +19,7 @@ import android.media.tv.tunerresourcemanager.ITunerResourceManager
 import android.media.tv.tunerresourcemanager.TunerResourceManager
 import android.net.Uri
 import android.os.Looper
+import android.os.RemoteException
 import android.widget.Button
 import android.widget.TextView
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -82,6 +84,58 @@ class TunerScanCleanupTest {
         } finally {
             SiEngineBoundary.onCreate = null
         }
+    }
+
+    class FailingUserService : Application() {
+        @Volatile var failLookup = false
+        val lookups = AtomicInteger()
+
+        override fun getSystemService(name: String): Any? {
+            if (name == USER_SERVICE && failLookup) {
+                lookups.incrementAndGet()
+                throw RemoteException("起動後EPG再登録時の照合失敗").rethrowFromSystemServer()
+            }
+            return super.getSystemService(name)
+        }
+    }
+
+    @Test
+    @Config(application = FailingUserService::class)
+    fun bootSchedulingFailureStillFinishesCancelledEpgJobs() {
+        val app = RuntimeEnvironment.getApplication() as FailingUserService
+        val manager = ChannelScanManager
+        DirectBootGuard.deferPending(app, "TEST_BOOT_PENDING")
+        app.failLookup = true
+        for (periodic in listOf(false, true)) {
+            val release = CompletableFuture<Unit>()
+            val finished = mutableListOf<Pair<Int, Boolean>>()
+            manager.prepareEpgRefresh { release.get(5, TimeUnit.SECONDS) }
+            val generation =
+                try {
+                    val started =
+                        checkNotNull(
+                            manager.startEpgRefreshIfIdle(
+                                app,
+                                "scan-cleanup",
+                                emptyList(),
+                                periodic,
+                            ) { id, reschedule -> finished.add(id to reschedule) },
+                        )
+                    val purpose = if (periodic) ScanPurpose.PERIODIC_EPG_REFRESH else ScanPurpose.BOOT_EPG_SYNC
+                    check(manager.cancelIfCurrent(started, purpose))
+                    started
+                } finally {
+                    release.complete(Unit)
+                }
+            val done = CompletableFuture<Unit>()
+            manager.prepareEpgRefresh { done.complete(Unit) }
+            done.get(5, TimeUnit.SECONDS)
+            check(finished == listOf(generation to !periodic))
+            check(manager.currentSnapshot().releaseStatus == ChannelScanManager.ReleaseStatus.NONE)
+            check(DirectBootGuard.isPending(app))
+        }
+        app.failLookup = false
+        check(app.lookups.get() == 2)
     }
 
     @Test

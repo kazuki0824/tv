@@ -310,6 +310,37 @@ class DailyEpgScheduleTest {
     }
 
     @Test
+    fun selectionLookupFailureChecksPublicationBeforeRemovingTheListener() {
+        for (all in listOf(false, true)) {
+            val calls = AtomicInteger()
+            var saving = false
+            val input =
+                registerSetupInput {
+                    if (saving && calls.incrementAndGet() == 1) throw TransactionTooLargeException()
+                    true
+                }
+            Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().awaitInput().use {
+                val activity = it.get()
+                val prefs = activity.createDeviceProtectedStorageContext().getSharedPreferences("daily_epg", 0)
+                val saved = setOf("1/2/3")
+                prefs.edit().putStringSet("services", saved).apply()
+                val decision = selectionButton(activity, all)
+                saving = true
+                decision.performClick()
+                val worker = ReflectionHelpers.getField<ExecutorService>(activity, "inputWorker")
+                worker.submit {}.get(5, TimeUnit.SECONDS)
+                val completed = recordSetupResult(activity)
+                val snapshot = ChannelScanManager.Snapshot(completed, ChannelScanManager.ReleaseStatus.NONE)
+                Handler(Looper.getMainLooper()).post { activity.onScanStateChanged(snapshot) }
+                activity.awaitInput()
+                check(calls.get() == 2 && activity.isFinishing)
+                check(shadowOf(activity).resultCode == Activity.RESULT_OK)
+                check(prefs.getStringSet("services", null) == saved)
+            }
+        }
+    }
+
+    @Test
     fun expiredListingLookupCannotPreventFinishingSetup() {
         for (blockedLookup in 1..2) verifyExpiredListingLookup(blockedLookup)
     }
@@ -437,12 +468,17 @@ class DailyEpgScheduleTest {
     }
 
     private fun publishSetupResult(activity: SetupActivity) {
+        val completed = recordSetupResult(activity)
+        activity.onScanStateChanged(ChannelScanManager.Snapshot(completed, ChannelScanManager.ReleaseStatus.NONE))
+    }
+
+    private fun recordSetupResult(activity: SetupActivity): ScanState.Completed {
         val request = SetupScanRequest(7)
         val published = ChannelScanController.ScanResult(1, 1, emptyList())
         val completed = ScanState.Completed(published, 7, ScanPurpose.SETUP_SCAN)
         ReflectionHelpers.setField(activity, "setupRequest", request)
         request.record(completed)
-        activity.onScanStateChanged(ChannelScanManager.Snapshot(completed, ChannelScanManager.ReleaseStatus.NONE))
+        return completed
     }
 
     @Test

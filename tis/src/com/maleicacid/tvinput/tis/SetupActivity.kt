@@ -357,8 +357,11 @@ class SetupActivity :
                         action(null)
                     } else {
                         val available = scanStartAllowed(id, own)
+                        // 購読を外す前に、通知待ちの自要求の公開成功を拾う。
+                        val finishAfterFailure = !available && !allowInputRecovery && setupRequest?.published == true
                         setInputAvailable(available)
                         action(id.takeIf { available })
+                        if (finishAfterFailure) finishPublished()
                     }
                 }
             }

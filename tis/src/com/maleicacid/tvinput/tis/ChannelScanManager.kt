@@ -714,6 +714,8 @@ object ChannelScanManager {
         )
     }
 
+    // 再登録用のシステムサービスが失敗しても、解放や実行中のジョブ完了を妨げない。
+    @Suppress("TooGenericExceptionCaught")
     private fun drainPendingBootEpgSyncIfIdle(
         context: Context,
         source: String,
@@ -727,7 +729,11 @@ object ChannelScanManager {
             return
         }
         Log.i(LogTags.TIS, "pending boot EPG 同期ジョブを再登録します source=$source")
-        BootEpgSyncScheduler.scheduleIfEligible(context.applicationContext, source)
+        try {
+            BootEpgSyncScheduler.scheduleIfEligible(context.applicationContext, source)
+        } catch (error: RuntimeException) {
+            Log.w(LogTags.TIS, "boot EPG 同期ジョブの再登録に失敗しました source=$source", error)
+        }
     }
 
     private fun markBackgroundMaintenanceSkipped(
