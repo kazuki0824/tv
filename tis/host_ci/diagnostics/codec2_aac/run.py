@@ -561,6 +561,9 @@ def check_pce_recovery_and_mixing(baseline, patched):
                 check(output[index] == pce4_downmix_reference(reference[index], width),
                       f"{case}: AU {index + 1} did not recover the known PCM")
 
+    front = read_works(baseline, "front_normal")
+    rear = read_works(baseline, "rear2_normal")
+    tone_sources = {300: (front, 0), 520: (front, 1), 740: (rear, 0), 960: (rear, 1)}
     for name, mask, native_tones in (
         ("sce_cpe", 0xCC, (300, 520, 740, 960)),
         ("cpe_sce", 0xCC, (300, 520, 740, 960)),
@@ -582,11 +585,18 @@ def check_pce_recovery_and_mixing(baseline, patched):
                 tuple(row[3:7]) == (48000, width, expected_mask, 1024 * width) for row in metadata
             ), case + ": PCE output format or work length changed")
             for index, (output, source) in enumerate(zip(read_works(patched, case), native, strict=True)):
+                work = f"{case} AU {index + 1}"
                 if index < 2:
+                    check(is_quiet(output), work + ": audio leaked into the quiet startup")
                     continue
                 if width == num_channels:
-                    check(output == source, case + ": output changed at native width")
-                    check_tone_tracks(output, source, tuple((tone,) for tone in native_tones), case, separation=100)
+                    check(output == source, work + ": output changed at native width")
+                    check_tone_tracks(output, source, tuple((tone,) for tone in native_tones), work, separation=100)
+                    for slot, tone in enumerate(native_tones):
+                        independent, channel = tone_sources[tone]
+                        wanted = tone_power(output[slot::width], tone, skip=0)
+                        control = tone_power(independent[index][channel::2], tone, skip=0)
+                        check(100 * wanted >= control, work + f": independent {tone} Hz level was lost")
                     continue
                 expected = tracks if width == 2 else (native_tones,)
                 for channel, tones in enumerate(expected):
@@ -598,6 +608,16 @@ def check_pce_recovery_and_mixing(baseline, patched):
                         check(condition, f"{case} AU {index + 1}: {tone} Hz mapped incorrectly to channel {channel}")
 
 
+def fixed_he_work_format(directory, case):
+    masks = {3: 0x1C, 4: 0x41C}
+    return [(rate, ch, masks.get(ch, mask), samples, completed)
+            for _, _, _, rate, ch, mask, samples, completed in rows(directory, case)]
+
+
+def work_format(directory, case):
+    return [tuple(row[3:]) for row in rows(directory, case)]
+
+
 def check_continuing_implicit_he(baseline, patched):
     for prefix, max_channels in (("implicit_he_c", 6), ("implicit_he_pce_c", 2)):
         for channels in range(1, max_channels + 1):
@@ -605,13 +625,15 @@ def check_continuing_implicit_he(baseline, patched):
                 for ending in range(3):
                     stem = f"{prefix}{channels}_l{limit}_e{ending}_r"
                     steady = read_pcm(patched, stem + "0")
-                    control = [row[3:] for row in rows(patched, stem + "0")]
+                    control = fixed_he_work_format(baseline, stem + "0")
                     check(steady == read_pcm(baseline, stem + "0"), stem + ": steady HE control changed")
+                    check(work_format(patched, stem + "0") == control,
+                          stem + ": steady HE work format differs from fixed reference")
                     positions = (2, 3, 9) if max_channels == 2 or (channels == 2 and limit == 2) else (2,)
                     for position in positions:
                         case = stem + str(position)
                         check(read_pcm(patched, case) == steady, case + ": CSD interrupted continued HE audio")
-                        check([row[3:] for row in rows(patched, case)] == control,
+                        check(work_format(patched, case) == control,
                               case + ": CSD changed HE work format or completion")
 
     for channels in (1, 2):
@@ -623,6 +645,66 @@ def check_continuing_implicit_he(baseline, patched):
                   case + ": tag restore changed work format or completion")
             check(read_pcm(patched, case) == read_pcm(baseline, control),
                   case + ": tag change or restoration interrupted HE audio")
+
+
+def check_implicit_he_reconfiguration(baseline, patched):
+    for kind in range(7):
+        for pce in ("", "_pce") if kind <= 2 else ("",):
+            for adts in ("", "_adts"):
+                for limit in (1, 2, 8):
+                    for ending in range(3):
+                        stem = f"implicit_he_late_{kind}{pce}{adts}_{limit}_{ending}_"
+                        control = read_pcm(baseline, stem + "0")
+                        expected = fixed_he_work_format(baseline, stem + "0")
+                        for position in (1, 2, 3, 9):
+                            case = stem + str(position)
+                            check(read_pcm(patched, case) == control,
+                                  case + ": late CSD interrupted HE after flush")
+                            check(work_format(patched, case) == expected,
+                                  case + ": late CSD changed HE work format or completion")
+
+        for limit in (1, 2, 8):
+            for ending in range(3):
+                stem = f"implicit_he_equivalent_{kind}_{limit}_{ending}_"
+                control = read_pcm(baseline, stem + "ref")
+                expected = fixed_he_work_format(baseline, stem + "ref")
+                for variant in range(9 if kind <= 2 else 3):
+                    case = stem + str(variant)
+                    check(read_pcm(patched, case) == control, case + ": equivalent ASC interrupted HE")
+                    check(work_format(patched, case) == expected,
+                          case + ": equivalent ASC changed HE work format or completion")
+
+    for channels, limit in ((2, 1), (3, 8), (4, 1), (4, 2)):
+        for suffix in ("", "_adts"):
+            for damaged in (1, 2):
+                case = f"implicit_bad_new_limit_{channels}_{limit}_{damaged}{suffix}"
+                width = min(channels, limit)
+                fmt = (48000, width, {1: 0x4, 2: 0xC, 3: 0x1C}[width], 2048 * width)
+                metadata = rows(patched, case)
+                check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
+                      case + ": damaged HE work retained the old channel limit")
+                check(not is_quiet(read_works(patched, case)[-2]), case + ": HE did not recover")
+
+
+def check_height_pce(patched):
+    for ending in range(3):
+        for tone, other in ((740, 1180), (1180, 740)):
+            native = f"pce_height_4_{ending}_{tone}"
+            mixed = f"pce_height_3_{ending}_{tone}"
+            for case, geometry in ((native, (48000, 4, 0x840C, 4096)),
+                                   (mixed, (48000, 2, 0xC, 2048))):
+                metadata = rows(patched, case)
+                check([tuple(row[3:7]) for row in metadata if row[6]] == [geometry] * 22,
+                      case + ": height output format or channel limit changed")
+            original = read_works(patched, native)
+            compact = read_works(patched, mixed)
+            for index in range(2, 22):
+                reference = tone_power(original[index][3::4], tone, skip=0)
+                for channel in range(2):
+                    pcm = compact[index][channel::2]
+                    power = tone_power(pcm, tone, skip=0)
+                    check(100 * power >= reference and power > 10 * tone_power(pcm, other, skip=0),
+                          f"{mixed} AU {index + 1}: {tone} Hz front-height signal missing on channel {channel}")
 
 
 def check_implicit_lc_boundaries(baseline, patched):
@@ -822,6 +904,8 @@ def validate(baseline, patched):
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
     check_continuing_implicit_he(baseline, patched)
+    check_implicit_he_reconfiguration(baseline, patched)
+    check_height_pce(patched)
     check_implicit_lc_boundaries(baseline, patched)
     check_implicit_to_explicit_sbr(baseline, patched)
     check_restored_aac_core(baseline, patched)

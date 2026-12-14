@@ -394,7 +394,6 @@ int main(int argc, char** argv) {
             if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
             if (ending == 2) need(s.drain() == C2_OK, "drain after resuming AAC");
         };
-        const auto quietLc = encode(2, 1, 24000, 2, 0, false, -1);
         const auto hePulse = encode(5, 1, 48000, 0, 0, false, 5);
         const auto psPulse = encode(29, 2, 48000, 0, 0, false, 4);
         for (const auto* source : {&hePulse, &psPulse}) {
@@ -402,7 +401,7 @@ int main(int argc, char** argv) {
                 const auto asc = usePce ? hex("1300058400000000") : source->asc;
                 for (bool useAdts : {false, true}) {
                     auto previous = *source;
-                    auto next = quietLc;
+                    auto next = lc1;
                     if (usePce) previous.adtsChannels = next.adtsChannels = 0;
                     const std::string family = source == &hePulse ? "he" : "ps";
                     const auto name = "implicit_lc_raise_" + family + (usePce ? "_pce" : "") +
@@ -462,6 +461,113 @@ int main(int argc, char** argv) {
                                     (useAdts ? "_adts" : "") + "_" + std::to_string(limit) + "_" + std::to_string(ending);
                             s.save(dir, name);
                         }
+                    }
+                }
+            }
+        }
+
+        // 固定構成と等価な、24 kHzコアのPCE表記。
+        const std::array<Bytes, 6> sameLayoutPce{
+            hex("1300058400000000"), hex("1300058400002000"), hex("130005880000010000"),
+            hex("13000588040001008000"), hex("13000588040001088000"), hex("13000588050001088000"),
+        };
+        for (int kind = 0; kind <= 6; ++kind) {
+            const int channels = std::max(kind, 1);
+            const auto implicit = kind == 0 ? implicitPs : encode(5, channels, 48000, 0);
+            const auto& pce = sameLayoutPce[channels - 1];
+            for (bool usePce : {false, true}) {
+                if (usePce && channels > 2) continue;
+                const auto& asc = usePce ? pce : implicit.asc;
+                auto stream = implicit;
+                if (usePce) stream.adtsChannels = 0;
+                for (bool useAdts : {false, true}) {
+                    for (int limit : {1, 2, 8}) {
+                        for (int ending = 0; ending < 3; ++ending) {
+                            for (int resend : {0, 1, 2, 3, 9}) {
+                                if (comparisonOnly != (resend == 0)) continue;
+                                Session s(limit, useAdts);
+                                s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                for (int au = 0; au < 9; ++au) s.frame(stream, au);
+                                s.flushAndResume(s.deliveredFormat);
+                                for (int au = 0; au < 13; ++au) {
+                                    if (au == resend && resend != 0) s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                    s.frame(stream, au + 9, au == 12 && ending == 0);
+                                }
+                                if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                                if (ending == 2) need(s.drain() == C2_OK, "drain after late HE CSD");
+                                s.save(dir, "implicit_he_late_" + std::to_string(kind) + (usePce ? "_pce" : "") +
+                                       (useAdts ? "_adts" : "") + "_" + std::to_string(limit) + "_" +
+                                       std::to_string(ending) + "_" + std::to_string(resend));
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                auto padded = implicit.asc;
+                padded.push_back(0);
+                std::vector<std::pair<Bytes, Bytes>> equivalents{{implicit.asc, pce}, {pce, implicit.asc},
+                                                                 {implicit.asc, padded}};
+                if (channels <= 2) {
+                    const auto numbered = hex(channels == 2 ? "17802ee010" : "17802ee008");
+                    auto comment = pce;
+                    comment.back() = 1;
+                    comment.push_back('a');
+                    auto another = comment;
+                    another.back() = 'b';
+                    auto tagged = pce;
+                    tagged.at(2) |= 0x10;
+                    equivalents.insert(equivalents.end(), {{implicit.asc, numbered}, {numbered, implicit.asc},
+                            {pce, comment}, {comment, pce}, {comment, another}, {pce, tagged}});
+                }
+                for (int limit : {1, 2, 8}) {
+                    for (int ending = 0; ending < 3; ++ending) {
+                        for (size_t index = 0; index < equivalents.size(); ++index) {
+                            if (comparisonOnly && index != 0) continue;
+                            const auto& [first, next] = equivalents[index];
+                            Session s(limit);
+                            s.send(first, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int au = 0; au < 15; ++au) {
+                                if (!comparisonOnly && au == 2) s.send(next, C2FrameData::FLAG_CODEC_CONFIG);
+                                s.frame(implicit, au, au == 14 && ending == 0);
+                            }
+                            if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                            if (ending == 2) need(s.drain() == C2_OK, "drain after equivalent HE ASC");
+                            s.save(dir, "implicit_he_equivalent_" + std::to_string(kind) + "_" +
+                                   std::to_string(limit) + "_" + std::to_string(ending) + "_" +
+                                   (comparisonOnly ? "ref" : std::to_string(index)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!comparisonOnly) {
+            const auto he2 = encode(5, 2, 48000, 0);
+            const auto he3 = encode(5, 3, 48000, 0);
+            const auto he4 = encode(5, 4, 48000, 0);
+            for (const auto& [source, pce, oldLimit, newLimit] :
+                 std::vector<std::tuple<const Encoded*, bool, int, int>>{
+                     {&he2, true, 8, 1}, {&he3, false, 2, 8}, {&he4, false, 8, 1}, {&he4, false, 8, 2}}) {
+                auto stream = *source;
+                if (pce) {
+                    stream.asc = sameLayoutPce[stream.channels - 1];
+                    stream.adtsChannels = 0;
+                }
+                for (bool useAdts : {false, true}) {
+                    for (int count : {1, 2}) {
+                        Session s(oldLimit, useAdts);
+                        s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int au = 0; au < 9; ++au) s.frame(stream, au);
+                        s.intf->maxChannels = newLimit;
+                        s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        auto damaged = stream;
+                        for (int au = 9; au < 9 + count; ++au)
+                            damaged.frames[au].resize(damaged.frames[au].size() / 2);
+                        for (int au = 9; au < 15; ++au) s.frame(damaged, au);
+                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        s.save(dir, "implicit_bad_new_limit_" + std::to_string(stream.channels) + "_" +
+                               std::to_string(newLimit) + "_" + std::to_string(count) + (useAdts ? "_adts" : ""));
                     }
                 }
             }
@@ -887,6 +993,23 @@ int main(int argc, char** argv) {
             for (const auto& [name, encoded] : customPces) {
                 for (int limit : {1, 2, 3, 8}) {
                     saveFixedLimit("custom_pce_" + name + "_" + std::to_string(limit), encoded, limit, 0, 22);
+                }
+            }
+            const auto higherFront = encode(2, 1, 48000, 2, 880);
+            const auto heightPce = hex("118004c8040020008003ac1043");
+            const auto height = combined(heightPce, {&front, &rear1, &backRight});
+            const auto shiftedHeight = combined(heightPce, {&front, &higherFront, &backRight});
+            for (int limit : {3, 4}) {
+                for (int ending = 0; ending < 3; ++ending) {
+                    for (const auto* stream : {&height, &shiftedHeight}) {
+                        Session s(limit);
+                        s.send(stream->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int au = 0; au < 22; ++au) s.frame(*stream, au, au == 21 && ending == 0);
+                        if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        if (ending == 2) need(s.drain() == C2_OK, "drain PCE with front height");
+                        s.save(dir, "pce_height_" + std::to_string(limit) + "_" + std::to_string(ending) +
+                               (stream == &height ? "_740" : "_1180"));
+                    }
                 }
             }
             const auto allBack = combined(hex("118004c00800211000"), {&front, &rear2});
