@@ -1,11 +1,14 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.tis.ChannelScanController.ScanTerminalOutcome
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
@@ -22,8 +25,15 @@ object ChannelScanManager {
     private const val EXHAUSTED_SCAN_GENERATION = -1
 
     interface Listener {
-        fun onScanStateChanged(state: ScanState)
+        fun onScanStateChanged(snapshot: Snapshot)
     }
+
+    enum class ReleaseStatus { NONE, PENDING, BLOCKED }
+
+    data class Snapshot(
+        val state: ScanState,
+        val releaseStatus: ReleaseStatus,
+    )
 
     data class BackgroundMaintenanceStartDecision(
         val allowed: Boolean,
@@ -54,8 +64,8 @@ object ChannelScanManager {
         val outcome = result.terminal.outcome
         val reason =
             when {
-                outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED -> "BOOT_EPG_CANCELLED"
-                outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST -> TUNER_RESOURCE_LOST
+                outcome == ScanTerminalOutcome.CANCELLED -> "BOOT_EPG_CANCELLED"
+                outcome == ScanTerminalOutcome.RESOURCE_LOST -> TUNER_RESOURCE_LOST
                 !result.coversEpgTargets(targets) -> "BOOT_EPG_INCOMPLETE_TARGET_SET"
                 else -> null
             }
@@ -110,11 +120,21 @@ object ChannelScanManager {
 
     fun currentState(): ScanState = state
 
-    internal fun isTunerReleaseBlocked(): Boolean = activeTask.get()?.tunerReleaseBlocked == true
+    @Synchronized
+    internal fun currentSnapshot(): Snapshot {
+        val task = activeTask.get()
+        val release =
+            when {
+                task?.tunerReleaseBlocked == true -> ReleaseStatus.BLOCKED
+                task != null && state !is ScanState.Running -> ReleaseStatus.PENDING
+                else -> ReleaseStatus.NONE
+            }
+        return Snapshot(state, release)
+    }
 
     fun addListener(listener: Listener) {
         listeners += listener
-        listener.onScanStateChanged(state)
+        listener.onScanStateChanged(currentSnapshot())
     }
 
     fun removeListener(listener: Listener) {
@@ -172,9 +192,7 @@ object ChannelScanManager {
         }
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    // setup terminalのtyped分岐は同一scan ownerで完結させ、状態写像だけを別ownerへ分散しない。
-    @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod")
+    @Suppress("MaxLineLength", "ReturnCount")
     internal fun startIfIdle(
         context: Context,
         inputId: String,
@@ -203,53 +221,7 @@ object ChannelScanManager {
                 result
                     .onSuccess { scanResult ->
                         if (scanResult != null) {
-                            when {
-                                scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED -> {
-                                    setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, ScanPurpose.SETUP_SCAN))
-                                }
-
-                                scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST -> {
-                                    setTerminalStateIfCurrent(
-                                        generation,
-                                        ScanState.Failed(
-                                            TUNER_RESOURCE_LOST,
-                                            generation,
-                                            ScanPurpose.SETUP_SCAN,
-                                        ),
-                                    )
-                                }
-
-                                scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED ||
-                                    scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.INTERNAL_FAILURE -> {
-                                    Log.w(
-                                        LogTags.TIS,
-                                        "setup scan failed generation=$generation outcome=${scanResult.terminal.outcome} " +
-                                            "detail=${scanResult.terminal.detail} scanned=${scanResult.scanned} " +
-                                            "diagnostics=${scanResult.diagnostics} publicationFailures=${scanResult.terminal.publicationFailures}",
-                                    )
-                                    setTerminalStateIfCurrent(
-                                        generation,
-                                        ScanState.Failed(
-                                            scanResult.terminal.detail,
-                                            generation,
-                                            ScanPurpose.SETUP_SCAN,
-                                            scanResult.terminal.publicationFailures,
-                                            scanResult.terminal.finalizationDiagnostics,
-                                        ),
-                                    )
-                                }
-
-                                else -> {
-                                    setTerminalStateIfCurrent(
-                                        generation,
-                                        ScanState.Completed(
-                                            scanResult,
-                                            generation,
-                                            ScanPurpose.SETUP_SCAN,
-                                        ),
-                                    )
-                                }
-                            }
+                            setTerminalStateIfCurrent(generation, setupScanState(generation, scanResult))
                         }
                     }.onFailure { e ->
                         Log.w(LogTags.TIS, "チャンネル scan に失敗しました inputId=$inputId", e)
@@ -260,6 +232,42 @@ object ChannelScanManager {
             }
         executor.execute(scanAction)
         return task.setupRequest
+    }
+
+    internal fun setupScanState(
+        generation: Int,
+        result: ChannelScanController.ScanResult,
+    ): ScanState {
+        val purpose = ScanPurpose.SETUP_SCAN
+        val terminal = result.terminal
+        val rollback = terminal.rollbackFailure
+        val normalCompletion =
+            when (terminal.outcome) {
+                ScanTerminalOutcome.COMPLETED -> ScanState.Completed(result, generation, purpose)
+                ScanTerminalOutcome.CANCELLED -> ScanState.Cancelled(generation, purpose)
+                else -> null
+            }
+        if (rollback == null && normalCompletion != null) return normalCompletion
+
+        val reason =
+            when (terminal.outcome) {
+                ScanTerminalOutcome.RESOURCE_LOST -> TUNER_RESOURCE_LOST
+                ScanTerminalOutcome.CANCELLED -> "設定スキャン中止"
+                else -> terminal.detail
+            }
+        Log.w(
+            LogTags.TIS,
+            "setup scan failed generation=$generation outcome=${terminal.outcome} detail=$reason " +
+                "scanned=${result.scanned} diagnostics=${result.diagnostics} " +
+                "publicationFailures=${terminal.publicationFailures} rollbackFailure=$rollback",
+        )
+        return ScanState.Failed(
+            if (rollback == null) reason else "新規登録の取り消しに失敗しました。",
+            generation,
+            purpose,
+            terminal.publicationFailures,
+            if (rollback == null) emptyList() else listOf(reason, rollback).filter(String::isNotBlank),
+        )
     }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
@@ -331,9 +339,9 @@ object ChannelScanManager {
                         deferBootRefresh("BOOT_EPG_CANCELLED")
                     } else {
                         val terminalCancel =
-                            scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
+                            scanResult.terminal.outcome == ScanTerminalOutcome.CANCELLED
                         val terminalResourceLost =
-                            scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST
+                            scanResult.terminal.outcome == ScanTerminalOutcome.RESOURCE_LOST
                         if (!periodic && finishBootTargets(appContext, requiredServiceKeys, scanResult)) {
                             shouldScheduleBackgroundMaintenance = true
                             needsReschedule = false
@@ -421,10 +429,10 @@ object ChannelScanManager {
                 .onSuccess { scanResult ->
                     if (scanResult != null) {
                         if (
-                            scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED
+                            scanResult.terminal.outcome == ScanTerminalOutcome.CANCELLED
                         ) {
                             setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, ScanPurpose.BACKGROUND_MAINTENANCE))
-                        } else if (scanResult.terminal.outcome == ChannelScanController.ScanTerminalOutcome.RESOURCE_LOST) {
+                        } else if (scanResult.terminal.outcome == ScanTerminalOutcome.RESOURCE_LOST) {
                             setTerminalStateIfCurrent(
                                 generation,
                                 ScanState.Failed(TUNER_RESOURCE_LOST, generation, ScanPurpose.BACKGROUND_MAINTENANCE),
@@ -614,14 +622,16 @@ object ChannelScanManager {
 
     private fun finishScanIfCurrent(generation: Int): Boolean {
         val task = activeTask.get()?.takeIf { it.generation == generation } ?: return true
-        val terminalBeforeRelease = state
         val released =
             finishScanRelease(task, activeTask) { error ->
                 if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
                     // 走査の終端理由と未解放の所有を維持し、次の走査を開始できないことだけを通知する。
-                    task.tunerReleaseBlocked = true
-                    val terminal = state
-                    notifyListeners(terminal)
+                    val terminal =
+                        synchronized(this) {
+                            task.tunerReleaseBlocked = true
+                            notifyListeners()
+                            state
+                        }
                     if (terminal is ScanState.Completed && terminal.publishedSetupFor(generation)) {
                         showSetupReleaseWarning(task.context)
                     }
@@ -636,7 +646,6 @@ object ChannelScanManager {
                     error,
                 )
             }
-        if (released && state === terminalBeforeRelease) notifyListeners(terminalBeforeRelease)
         if (released && task.purpose == ScanPurpose.PERIODIC_EPG_REFRESH) {
             drainPendingBootEpgSyncIfIdle(task.context, "PERIODIC_EPG_SCAN_RELEASED")
         }
@@ -653,7 +662,9 @@ object ChannelScanManager {
         task.closing = true
         return try {
             closeController(task)
-            owner.compareAndSet(task, null)
+            synchronized(this) {
+                if (owner.compareAndSet(task, null) && owner === activeTask) notifyListeners()
+            }
             true
         } catch (error: Exception) {
             // semantic終端理由は維持する。未解放資源はtask.closingと所有参照で表す。
@@ -739,11 +750,21 @@ object ChannelScanManager {
             activeTask.get()?.setupRequest?.record(newState)
         }
         state = newState
-        notifyListeners(newState)
+        notifyListeners()
     }
 
-    private fun notifyListeners(newState: ScanState) {
-        listeners.forEach { listener -> runCatching { listener.onScanStateChanged(newState) } }
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    // 呼び出し元は所有と走査状態を同期し、画面への配送は同じ排他区間の外で行う。
+    private fun notifyListeners() {
+        val recipients = listeners.toTypedArray()
+        if (recipients.isEmpty()) return
+        val snapshot = currentSnapshot()
+        mainHandler.post {
+            recipients.forEach { listener ->
+                if (listener in listeners) runCatching { listener.onScanStateChanged(snapshot) }
+            }
+        }
     }
 
     internal fun backgroundMaintenanceStartDecision(

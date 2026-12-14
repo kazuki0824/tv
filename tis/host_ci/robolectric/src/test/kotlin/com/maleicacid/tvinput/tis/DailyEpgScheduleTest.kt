@@ -34,7 +34,7 @@ class DailyEpgScheduleTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val layout = LinearLayout(activity)
-            DailyEpgSchedule.addSettings(activity, layout) { it("input.test") }
+            DailyEpgSchedule.addSettings(activity, layout) { it("input.test") }.setInput("input.test")
             val button = layout.getChildAt(1) as Button
             val resolver = shadowOf(activity.applicationContext.contentResolver)
             val main = shadowOf(Looper.getMainLooper())
@@ -80,6 +80,7 @@ class DailyEpgScheduleTest {
             prefs.edit().putStringSet("services", saved).apply()
             var input: String? = "test"
             val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it(input) }
+            selection.setInput("test")
             val main = shadowOf(Looper.getMainLooper())
             val button = selection.button
             queryEmptyChannels(activity, button)
@@ -384,7 +385,7 @@ class DailyEpgScheduleTest {
         val completed = ScanState.Completed(published, 7, ScanPurpose.SETUP_SCAN)
         ReflectionHelpers.setField(activity, "setupRequest", request)
         request.record(completed)
-        activity.onScanStateChanged(completed)
+        activity.onScanStateChanged(ChannelScanManager.Snapshot(completed, ChannelScanManager.ReleaseStatus.NONE))
     }
 
     @Test
@@ -482,6 +483,7 @@ class DailyEpgScheduleTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it("input.test") }
+            selection.setInput("input.test")
             val button = selection.button
             val calls = AtomicInteger()
             val started = CompletableFuture<Thread>()

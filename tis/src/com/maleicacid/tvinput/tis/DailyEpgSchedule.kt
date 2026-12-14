@@ -85,7 +85,8 @@ internal object DailyEpgSchedule {
             layout.addView(it.button)
         }
 
-    // 画面が持つ時刻設定と対象局の操作を一緒に終了する。
+    // 入力の照合とダイアログの寿命を同じ画面の状態で管理する。
+    @Suppress("TooManyFunctions")
     class TargetSelection(
         private val activity: Activity,
         private val verifyInput: ((String?) -> Unit) -> Unit,
@@ -96,24 +97,52 @@ internal object DailyEpgSchedule {
                 setOnClickListener { if (isEnabled) showTimeSelection() }
             }
 
-        private var pendingSave: ((String?) -> Unit)? = null
-        private var discardResult = false
-        private var dialog: AlertDialog? = null
+        private sealed interface Selection {
+            class Listing(
+                val inputId: String,
+            ) : Selection {
+                var discarded = false
+            }
+
+            class Choosing(
+                val dialog: AlertDialog,
+            ) : Selection
+
+            class Decided(
+                val inputId: String,
+                val keys: Set<String>?,
+            ) : Selection
+        }
+
+        private var selection: Selection? = null
+        private var inputId: String? = null
+        private var completing = false
         val button =
             Button(activity).apply {
                 setText(R.string.daily_epg_targets)
-                setOnClickListener {
-                    if (!isEnabled || visibility != Button.VISIBLE || timeDialog != null) return@setOnClickListener
-                    isEnabled = false
-                    discardResult = false
-                    verifyInput { id ->
-                        if (id == null || discardResult) isEnabled = true else chooseChannels(id)
-                    }
-                }
+                setOnClickListener { beginSelection() }
             }
 
         init {
             refreshTime()
+            renderSelection()
+        }
+
+        private fun renderSelection() {
+            button.visibility = if (inputId == null) Button.GONE else Button.VISIBLE
+            button.isEnabled = selection == null && !completing
+            clock.isEnabled = !completing
+        }
+
+        private fun beginSelection() {
+            val id = inputId ?: return
+            if (selection != null || completing || timeDialog != null) return
+            val listing = Selection.Listing(id)
+            selection = listing
+            renderSelection()
+            verifyInput { current ->
+                if (!listing.discarded && current == id) chooseChannels(listing) else clearSelection(listing)
+            }
         }
 
         private fun refreshTime() {
@@ -122,14 +151,14 @@ internal object DailyEpgSchedule {
         }
 
         private fun showTimeSelection() {
-            if (timeDialog != null || dialog != null) return
+            if (timeDialog != null || selection is Selection.Choosing || completing) return
             // 時刻設定を先に開いたら、応答待ちの局一覧を表示しない。
-            discardResult = true
+            (selection as? Selection.Listing)?.discarded = true
             val current = time(activity)
             lateinit var picker: TimePickerDialog
             picker =
                 TimePickerDialog(activity, { _, hour, minute ->
-                    if (picker === timeDialog && clock.isEnabled) {
+                    if (picker === timeDialog && !completing) {
                         val editor = preferences(activity).edit()
                         editor.putString("time", LocalTime.of(hour, minute).toString())
                         editor.apply()
@@ -143,67 +172,91 @@ internal object DailyEpgSchedule {
         }
 
         fun setCompleting(completing: Boolean) {
-            clock.isEnabled = !completing
+            this.completing = completing
             if (completing) {
                 val open = timeDialog
                 timeDialog = null
                 open?.dismiss()
-                closeSelection()
+                closeUnconfirmedSelection()
             }
+            renderSelection()
         }
 
         fun pause() {
-            button.visibility = Button.GONE
+            inputId = null
             button.cancelPendingInputEvents()
             button.isPressed = false
-            discardResult = true
-            dialog?.hide()
+            (selection as? Selection.Listing)?.discarded = true
+            (selection as? Selection.Choosing)?.dialog?.hide()
+            renderSelection()
         }
 
         fun setInput(id: String?) {
+            inputId = id
             if (id == null) {
-                pause()
-                closeSelection()
+                button.cancelPendingInputEvents()
+                button.isPressed = false
+                closeUnconfirmedSelection()
             } else {
                 refreshTime()
-                button.visibility = Button.VISIBLE
-                dialog?.show()
+                (selection as? Selection.Choosing)?.dialog?.show()
             }
-            finishSave(id)
+            (selection as? Selection.Decided)?.let { finishSave(it, id) }
+            renderSelection()
         }
 
-        // 受理済みの保存は残し、終了用の照合中は表示中・取得中の選択を閉じる。
-        private fun closeSelection() {
-            discardResult = true
-            val open = dialog ?: return
-            dialog = null
-            open.dismiss()
-            button.isEnabled = true
+        // 一覧取得は応答を受け取るまで枠を保持し、入力の消失と復帰で二重に起動しない。
+        private fun closeUnconfirmedSelection() {
+            when (val current = selection) {
+                is Selection.Listing -> {
+                    current.discarded = true
+                }
+
+                is Selection.Choosing -> {
+                    clearSelection(current)
+                    current.dialog.dismiss()
+                }
+
+                else -> {
+                    Unit
+                }
+            }
         }
 
-        private fun finishSave(id: String?) {
-            val save = pendingSave ?: return
-            pendingSave = null
-            button.isEnabled = true
-            save(id)
+        private fun clearSelection(expected: Selection) {
+            if (selection !== expected) return
+            selection = null
+            renderSelection()
         }
 
-        private fun chooseChannels(id: String) {
+        private fun finishSave(
+            decision: Selection.Decided,
+            verifiedId: String?,
+        ) {
+            if (selection !== decision) return
+            clearSelection(decision)
+            if (verifiedId != decision.inputId || latestSelection !== decision) return
+            val editor = preferences(activity).edit()
+            if (decision.keys == null) editor.remove("services") else editor.putStringSet("services", decision.keys)
+            editor.apply()
+        }
+
+        private fun chooseChannels(listing: Selection.Listing) {
             Thread {
-                val result = TvProviderWriter(activity.applicationContext, id).existingChannelsResult()
+                val result = TvProviderWriter(activity.applicationContext, listing.inputId).existingChannelsResult()
                 activity.runOnUiThread {
-                    if (discardResult || activity.isFinishing || activity.isDestroyed) {
-                        button.isEnabled = true
+                    if (listing.discarded || activity.isFinishing || activity.isDestroyed) {
+                        clearSelection(listing)
                         return@runOnUiThread
                     }
                     verifyInput { current ->
-                        if (discardResult || current != id) {
-                            button.isEnabled = true
+                        if (listing.discarded || current != listing.inputId) {
+                            clearSelection(listing)
                         } else {
                             result
-                                .onSuccess { channels -> showSelection(id, channels) }
+                                .onSuccess { channels -> showSelection(listing.inputId, channels) }
                                 .onFailure {
-                                    button.isEnabled = true
+                                    clearSelection(listing)
                                     val message = R.string.daily_epg_channels_unavailable
                                     Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
                                 }
@@ -214,24 +267,17 @@ internal object DailyEpgSchedule {
         }
 
         private fun saveSelection(
-            source: DialogInterface,
+            source: AlertDialog,
             id: String,
             keys: Set<String>?,
         ) {
-            if (source !== dialog) return
-            // 決定済みの選択だけを同じ画面に残し、一時停止を挟んだら再開時の照合で確定する。
-            dialog = null
-            val decision = Any()
+            if (inputId != id || completing || (selection as? Selection.Choosing)?.dialog !== source) return
+            // 一時停止中の応答では確定せず、再開時に照合した入力で決める。
+            val decision = Selection.Decided(id, keys)
             latestSelection = decision
-            pendingSave = { current ->
-                if (current == id && latestSelection === decision) {
-                    val editor = preferences(activity).edit()
-                    if (keys == null) editor.remove("services") else editor.putStringSet("services", keys)
-                    editor.apply()
-                }
-            }
+            selection = decision
             verifyInput { current ->
-                if (button.visibility == Button.VISIBLE) finishSave(current)
+                if (inputId != null) finishSave(decision, current)
             }
         }
 
@@ -243,7 +289,7 @@ internal object DailyEpgSchedule {
             val selected = prefs.getStringSet("services", null)
             val checked = BooleanArray(channels.size) { selected == null || identity(channels[it]) in selected }
             val names = channels.map { "${it.displayNumber} ${it.displayName}" }.toTypedArray()
-            val selection =
+            val dialog =
                 AlertDialog
                     .Builder(activity)
                     .setTitle(R.string.daily_epg_targets)
@@ -253,24 +299,22 @@ internal object DailyEpgSchedule {
                     .setNeutralButton(R.string.daily_epg_all_services, null)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setOnDismissListener { source ->
-                        if (source === dialog) {
-                            dialog = null
-                            button.isEnabled = true
-                        }
+                        val choosing = selection as? Selection.Choosing
+                        if (choosing != null && source === choosing.dialog) clearSelection(choosing)
                     }.create()
-            dialog = selection
-            selection.show()
+            selection = Selection.Choosing(dialog)
+            dialog.show()
             // 標準のDialogInterfaceリスナーは後から配送されるため、決定は実ボタンのクリック中に受け付ける。
-            selection.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                if (selection !== dialog || !selection.isShowing) return@setOnClickListener
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                if (!dialog.isShowing) return@setOnClickListener
                 val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
-                saveSelection(selection, id, keys)
-                selection.dismiss()
+                saveSelection(dialog, id, keys)
+                dialog.dismiss()
             }
-            selection.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
-                if (selection !== dialog || !selection.isShowing) return@setOnClickListener
-                saveSelection(selection, id, null)
-                selection.dismiss()
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                if (!dialog.isShowing) return@setOnClickListener
+                saveSelection(dialog, id, null)
+                dialog.dismiss()
             }
         }
     }

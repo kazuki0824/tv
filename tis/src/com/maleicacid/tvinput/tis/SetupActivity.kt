@@ -155,7 +155,7 @@ class SetupActivity :
         if (epgTargets == null) {
             epgTargets =
                 DailyEpgSchedule.addSettings(this, layout) { action ->
-                    checks?.verifyEpgInput(action) ?: action(null)
+                    checks?.verify(action) ?: action(null)
                 }
             layout.addView(diagnosticsView)
         }
@@ -186,7 +186,8 @@ class SetupActivity :
     }
 
     private fun onScanStartRejected(failure: ScanState.Failed?) {
-        renderScanState(failure ?: ChannelScanManager.currentState())
+        val snapshot = ChannelScanManager.currentSnapshot()
+        if (failure == null || failure === snapshot.state) renderScanState(snapshot)
     }
 
     // 同一プロセスに戻ったBinderだけが元の要求を参照できる。画面やチューナーは保持しない。
@@ -200,18 +201,22 @@ class SetupActivity :
         super.onSaveInstanceState(outState)
     }
 
-    override fun onScanStateChanged(state: ScanState) {
+    override fun onScanStateChanged(snapshot: ChannelScanManager.Snapshot) {
         runOnUiThread {
             if (isFinishing || isDestroyed || !inputAvailable) return@runOnUiThread
-            if (ChannelScanManager.currentState() === state) renderScanState(state)
+            val current = ChannelScanManager.currentSnapshot()
+            if (current.state === snapshot.state && current.releaseStatus == snapshot.releaseStatus) {
+                renderScanState(snapshot)
+            }
             if (setupRequest?.published == true) checks?.finishPublished()
         }
     }
 
-    private fun renderScanState(state: ScanState) {
+    private fun renderScanState(snapshot: ChannelScanManager.Snapshot) {
+        val state = snapshot.state
         val running = state as? ScanState.Running
         val progress = running?.progress
-        val blocked = ChannelScanManager.isTunerReleaseBlocked()
+        val blocked = snapshot.releaseStatus == ChannelScanManager.ReleaseStatus.BLOCKED
         val canOperate = inputAvailable && setupRequest?.published != true
         displayedStart = state.takeIf { canOperate && running == null && !blocked }
         scanButton.isEnabled = displayedStart != null
@@ -240,7 +245,7 @@ class SetupActivity :
                     null
                 }
             }
-        val waitingForRelease = running == null && ChannelScanManager.isScanRunning()
+        val waitingForRelease = snapshot.releaseStatus == ChannelScanManager.ReleaseStatus.PENDING
         val status = scanStatusText(state, blocked, waitingForRelease)
         statusView.text =
             if (DirectBootGuard.isPending(applicationContext)) {
@@ -299,14 +304,11 @@ class SetupActivity :
                 finishPending = false
                 if (verified == null && checks === this) epgTargets?.setCompleting(false)
                 if (verified != null) {
+                    epgTargets?.setInput(verified)
                     setResult(RESULT_OK)
                     finish()
                 }
             }
-        }
-
-        fun verifyEpgInput(action: (String?) -> Unit) {
-            if (finishPending) action(null) else verify(action)
         }
 
         fun verify(action: (String?) -> Unit) {

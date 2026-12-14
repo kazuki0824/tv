@@ -750,12 +750,19 @@ class TunerFrontendLeaseTransitionTest {
             onConstruction?.invoke(this)
         }
 
+        private var notifyResourceLost: (() -> Unit)? = null
+
+        fun loseResources() = checkNotNull(notifyResourceLost).invoke()
+
+        fun hasTuneListener(): Boolean = ReflectionHelpers.getField<Any?>(actual, "mOnTuneEventListener") != null
+
         @Implementation
-        @Suppress("UNUSED_PARAMETER")
         fun setResourceLostListener(
             executor: Executor,
             listener: Tuner.OnResourceLostListener,
-        ) = Unit
+        ) {
+            notifyResourceLost = { executor.execute { listener.onResourceLost(actual) } }
+        }
 
         @Implementation
         fun clearOnTuneEventListener() {

@@ -52,6 +52,28 @@ import java.util.concurrent.atomic.AtomicReference
 )
 class SetupScanProgressTest {
     @Test
+    fun setupCancellationDuringRetunePreparationDoesNotRegisterAnotherListener() {
+        var cancelled = false
+        val candidate = TunerFrontendLeaseTransitionTest.terrestrial()
+        NativeTuner.successfulTunes = true
+        try {
+            val tuner = TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled })
+            tuner.use { controller ->
+                controller.setOnTuneEventCallback { _, _ -> }
+                check(controller.tuneForScan(candidate).success)
+                val sdk = checkNotNull(NativeTuner.current)
+                check(sdk.hasTuneListener())
+                val result = controller.tuneForScan(candidate) { cancelled = true }
+                check(!result.success && "設定スキャン中止" in result.message)
+                check(!sdk.hasTuneListener() && sdk.requested.size == 1)
+            }
+            check(NativeTuner.current?.closeCalls == 1)
+        } finally {
+            NativeTuner.successfulTunes = false
+        }
+    }
+
+    @Test
     fun statusClearsTheTopInsetWithoutAnActionBarOrAccumulatedPadding() {
         Robolectric.buildActivity(SetupActivity::class.java).setup().awaitInput().use { controller ->
             val activity = controller.get()
@@ -110,7 +132,7 @@ class SetupScanProgressTest {
                 check("UHF 13ch" in status.text && "0 / 125" in status.text)
                 check(cancel.performClick())
                 activity.awaitInput()
-                activity.onScanStateChanged(running)
+                activity.onScanStateChanged(ChannelScanManager.Snapshot(running, ChannelScanManager.ReleaseStatus.NONE))
                 check(bar.visibility == View.GONE && "中止" in status.text)
                 check(start.isEnabled && !cancel.isEnabled)
             }

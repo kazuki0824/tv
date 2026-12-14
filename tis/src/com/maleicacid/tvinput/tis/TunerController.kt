@@ -354,7 +354,7 @@ class TunerController(
 
     // Android 15 Tuner.close()は失敗時もone-shot。再closeのno-opを解放成功と見なさない。
     private var tunerCloseFailure: Throwable? = null
-    private var tuner: Tuner? = createTuner()
+    private var tuner: Tuner? = beginSetupSdkOperation { createTuner() }
 
     // 直近のSDK frontend type要求（scan/tune実行前にも記録）。実リースの取得事実ではない。
     private var frontendLeaseType: Int? = null
@@ -377,10 +377,16 @@ class TunerController(
             captionInputAllowed = ::captionInputAllowed,
         )
 
+    // SDK操作の発行前だけを判定する。取得済みの所有記録と解放は中止後も続ける。
+    private inline fun <T> beginSetupSdkOperation(operation: () -> T): T? {
+        if (isSetupCancelled()) return null
+        return operation()
+    }
+
     // close成功後の再生成失敗は次の公開操作で再試行する。閉鎖済みinstanceは再利用しない。
     private fun availableTuner(): Tuner? {
         if (tunerCloseFailure != null) return null
-        return tuner ?: createTuner()?.also { tuner = it }
+        return tuner ?: beginSetupSdkOperation { createTuner() }?.also { tuner = it }
     }
 
     @Suppress("TooGenericExceptionCaught", "MaxLineLength")
@@ -637,15 +643,16 @@ class TunerController(
             }
             frontendLeaseType = null
         }
-        if (isSetupCancelled()) return null
+        val queried = runCatching { beginSetupSdkOperation { tunerInstance.availableFrontendInfos.orEmpty() } }
         val infos =
-            runCatching { tunerInstance.availableFrontendInfos.orEmpty() }.getOrElse { error ->
+            queried.getOrElse { error ->
                 return BsFrontendSelectionResult(
                     null,
                     Tuner.RESULT_UNKNOWN_ERROR,
                     "利用可能frontend一覧の取得に失敗しました: ${error.message}",
                 )
-            }
+            } ?: return null
+        if (isSetupCancelled()) return null
         val capabilities =
             infos.map { info ->
                 BsFrontendCapability(
@@ -670,15 +677,14 @@ class TunerController(
                         Tuner.RESULT_UNKNOWN_ERROR,
                         "frontend一覧と選択候補が一致しません id=${candidate.frontendId}",
                     )
-            if (isSetupCancelled()) return null
             val result =
-                runCatching { tunerInstance.applyFrontend(info) }.getOrElse { error ->
+                runCatching { beginSetupSdkOperation { tunerInstance.applyFrontend(info) } }.getOrElse { error ->
                     return BsFrontendSelectionResult(
                         null,
                         Tuner.RESULT_UNKNOWN_ERROR,
                         "frontend適用中に例外が発生しました id=${candidate.frontendId}: ${error.message}",
                     )
-                }
+                } ?: return null
             if (result == Tuner.RESULT_UNAVAILABLE) continue
             if (result != Tuner.RESULT_SUCCESS) {
                 return BsFrontendSelectionResult(
@@ -688,6 +694,7 @@ class TunerController(
                 )
             }
             frontendLeaseType = info.type
+            if (isSetupCancelled()) return null
             val source = BsFrontendSelectionPolicy.sourceFor(candidate)
             return BsFrontendSelectionResult(source, Tuner.RESULT_SUCCESS)
         }
@@ -776,18 +783,23 @@ class TunerController(
                 operation.startFailed(Tuner.RESULT_UNAVAILABLE, "BS探索前のTuner再作成に失敗しました")
                 return operation
             }
+
+        fun scan(callback: ScanCallback): Int =
+            activeTuner.scan(
+                settings,
+                Tuner.SCAN_TYPE_AUTO,
+                controllerControlExecutor,
+                callback,
+            )
+
         val callback =
             object : ScanCallback {
                 override fun onLocked() {
                     if (streamIdDiscovery !== operation || !operation.active) return
-                    if (isSetupCancelled()) {
+                    beginSetupSdkOperation { operation.continueAfterLock { scan(this) } } ?: run {
                         // 停止に失敗した場合も所有を残し、待機終了時の通常の解放経路で再試行する。
                         runCatching { cancelStreamIdDiscoveryOnController() }
                             .onFailure { Log.w(LogTags.TIS, "中止したBS探索の停止に失敗しました", it) }
-                        return
-                    }
-                    operation.continueAfterLock {
-                        activeTuner.scan(settings, Tuner.SCAN_TYPE_AUTO, controllerControlExecutor, this)
                     }
                 }
 
@@ -836,12 +848,13 @@ class TunerController(
 
                 override fun onDvbtCellIdsReported(dvbtCellIds: IntArray) = Unit
             }
-        if (isSetupCancelled()) return null
-        streamIdDiscovery = operation
-        // scan失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
-        frontendLeaseType = settings.type
-        operation.start { activeTuner.scan(settings, Tuner.SCAN_TYPE_AUTO, controllerControlExecutor, callback) }
-        return operation
+        return beginSetupSdkOperation {
+            streamIdDiscovery = operation
+            // scan失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
+            frontendLeaseType = settings.type
+            operation.start { scan(callback) }
+            operation
+        }
     }
 
     private fun cancelStreamIdDiscoveryOnController() {
@@ -1051,9 +1064,7 @@ class TunerController(
                 closeTunerAfterFrontendRelease(tunerInstance)
                 tuner = null
                 frontendLeaseType = null
-                if (!isSetupCancelled()) {
-                    tuner = createTuner() ?: error("異種frontend切替後のTuner再生成に失敗しました")
-                }
+                tuner = beginSetupSdkOperation { createTuner() ?: error("異種frontend切替後のTuner再生成に失敗しました") }
             }
         }.exceptionOrNull()
 
@@ -1093,20 +1104,22 @@ class TunerController(
                 )
             }
         val activeTuner = tuner ?: return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, "Tuner再生成に失敗しました")
-        if (!armTuneEventListener(activeTuner, nextGeneration)) {
+        val armed = beginSetupSdkOperation { armTuneEventListener(activeTuner, nextGeneration) } ?: return cancelledSetupTune()
+        if (!armed) {
             return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, "frontend tune event listenerを登録できません")
         }
-        // 旧資源の解放やリスナー登録中に受け付けた中止もSDKへの発行前に反映する。
-        if (isSetupCancelled()) return cancelledSetupTune()
-        // tune失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
-        // これは実リース取得済みの判定ではなく、次回の異種要求前に安全に解放するための保守値。
-        frontendLeaseType = settings.type
         val result =
-            runCatching { activeTuner.tune(settings) }.getOrElse { e ->
+            runCatching {
+                beginSetupSdkOperation {
+                    // tune失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
+                    frontendLeaseType = settings.type
+                    activeTuner.tune(settings)
+                }
+            }.getOrElse { e ->
                 runCatching { activeTuner.clearOnTuneEventListener() }.onFailure(e::addSuppressed)
                 Log.w(LogTags.TIS, "Tuner.tune が例外を返しました inputId=$inputId channel=$channel", e)
                 return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, e.message.orEmpty())
-            }
+            } ?: return cancelledSetupTune()
         return if (result == Tuner.RESULT_SUCCESS) {
             initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly)
             if (tuneAccepted) {
@@ -1234,8 +1247,7 @@ class TunerController(
     private fun sectionFilterCapacity(tunerInstance: Tuner): Int = tunerInstance.demuxCapabilities?.sectionFilterCount ?: 0
 
     private fun availableSectionFilterCapacity(tunerInstance: Tuner): Int? {
-        if (isSetupCancelled()) return null
-        val capacity = sectionFilterCapacity(tunerInstance)
+        val capacity = beginSetupSdkOperation { sectionFilterCapacity(tunerInstance) } ?: return null
         return capacity.takeUnless { isSetupCancelled() }
     }
 
@@ -1259,18 +1271,20 @@ class TunerController(
         callback: FilterCallback,
     ): Filter? {
         fun open() =
-            tunerInstance.openFilter(
-                Filter.TYPE_TS,
-                Filter.SUBTYPE_SECTION,
-                SECTION_FILTER_BUFFER_BYTES,
-                filterCallbackExecutor,
-                callback,
-            )
+            beginSetupSdkOperation {
+                tunerInstance.openFilter(
+                    Filter.TYPE_TS,
+                    Filter.SUBTYPE_SECTION,
+                    SECTION_FILTER_BUFFER_BYTES,
+                    filterCallbackExecutor,
+                    callback,
+                )
+            }
 
         // 他demuxが枠を返していれば既存の受信を保つ。実際に拒否された場合だけ低優先EITの枠を譲る。
         var filter = open()
         val canYield = filter == null && tuneAccepted && !isSetupCancelled()
-        if (canYield && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1) && !isSetupCancelled()) {
+        if (canYield && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1)) {
             filter = open()
         }
         if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT && !isSetupCancelled()) {
@@ -1345,7 +1359,6 @@ class TunerController(
         try {
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
-                if (isSetupCancelled()) return handle
                 val filter = openSectionFilterObject(tunerInstance, pid, callback)
                 if (filter != null) artifacts += SectionFilterArtifact(filter)
                 if (isSetupCancelled()) return handle
@@ -1356,7 +1369,7 @@ class TunerController(
                         .setTpid(pid.value)
                         .setSettings(settings)
                         .build()
-                val configured = filter.configure(config)
+                val configured = beginSetupSdkOperation { filter.configure(config) } ?: return handle
                 check(configured == Tuner.RESULT_SUCCESS) { "section configureに失敗しました pid=$pid result=$configured" }
             }
             sectionFilters[pid] = artifacts.map { it.filter }
@@ -1380,8 +1393,7 @@ class TunerController(
         artifacts: List<SectionFilterArtifact>,
     ) {
         for (artifact in artifacts) {
-            if (isSetupCancelled()) return
-            val started = artifact.filter.start()
+            val started = beginSetupSdkOperation { artifact.filter.start() } ?: return
             check(started == Tuner.RESULT_SUCCESS) { "section startに失敗しました pid=$pid result=$started" }
             artifact.started = true
         }

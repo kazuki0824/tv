@@ -56,7 +56,7 @@ class ChannelScanController(
         val outcome: ScanTerminalOutcome,
         val detail: String = "",
         val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
-        val finalizationDiagnostics: List<String> = emptyList(),
+        val rollbackFailure: String? = null,
     )
 
     data class ScanResult(
@@ -406,9 +406,16 @@ class ChannelScanController(
                     onRollbackFailure = { rollbackFailure = it },
                     onCommitFailure = { onProgress(progress.copy(rollingBack = true)) },
                 )
-            if (finalization.isFailure) {
-                terminal =
-                    failedSetupFinalization(checkNotNull(finalization.exceptionOrNull()), rollbackFailure, terminalFailure ?: terminal)
+            finalization.exceptionOrNull()?.let { failure ->
+                if (completed) {
+                    val message = "setup channel可視性transactionに失敗しました: ${failure.message ?: "不明な失敗"}"
+                    Log.w(LogTags.TIS, message, failure)
+                    terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
+                }
+                rollbackFailure?.let { error ->
+                    Log.w(LogTags.TIS, "新規登録の取り消しに失敗しました", error)
+                    terminal = terminal.copy(rollbackFailure = error.message ?: error::class.java.simpleName)
+                }
             }
             ScanResult(
                 scannedCandidates,
@@ -418,25 +425,6 @@ class ChannelScanController(
                 terminal = terminal,
             )
         }
-    }
-
-    private fun failedSetupFinalization(
-        failure: Throwable,
-        rollbackFailure: Throwable?,
-        previous: ScanTerminal,
-    ): ScanTerminal {
-        val message = "setup channel可視性transactionに失敗しました: ${failure.message ?: "不明な失敗"}"
-        Log.w(LogTags.TIS, message, failure)
-        if (rollbackFailure == null) {
-            return ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message, previous.publicationFailures)
-        }
-        val firstFailure = if (rollbackFailure === failure) previous.detail else message
-        return ScanTerminal(
-            ScanTerminalOutcome.INTERNAL_FAILURE,
-            "新規登録の取り消しに失敗しました。",
-            previous.publicationFailures,
-            listOf(firstFailure, rollbackFailure.message.orEmpty()).filter(String::isNotBlank),
-        )
     }
 
     fun startBootEpgSync(targetChannels: List<ChannelRecord>): ScanResult =

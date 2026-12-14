@@ -77,7 +77,7 @@ class TunerScanCleanupTest {
             for (purpose in ScanPurpose.entries) {
                 verifyQueuedScan(purpose, cancel = true, live = false)
                 check(engines.get() == 0 && NativeTuner.instances.size == tuners)
-                check(!ChannelScanManager.isTunerReleaseBlocked())
+                check(ChannelScanManager.currentSnapshot().releaseStatus != ChannelScanManager.ReleaseStatus.BLOCKED)
             }
         } finally {
             SiEngineBoundary.onCreate = null
@@ -471,13 +471,12 @@ class TunerScanCleanupTest {
             )
         val managerExecutor = ReflectionHelpers.getField<ExecutorService>(ChannelScanManager, "executor")
         val oldState = ChannelScanManager.currentState()
-        check(owner.get() == null)
         val activityController = createSetupActivity()
         val activity = activityController.get()
         val controller = controller()
         val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.SETUP_SCAN, activity.applicationContext)
         task.controller = controller
-        owner.set(task)
+        check(owner.compareAndSet(null, task))
         val previousFailure = ScanState.Failed("PREVIOUS_SCAN_TUNE_FAILED", 7, ScanPurpose.SETUP_SCAN)
         val sdk = checkNotNull(NativeTuner.current)
         try {
@@ -493,18 +492,19 @@ class TunerScanCleanupTest {
             )
             check(!finishSetupScan(7))
             check(task.closing && owner.get() === task && task.controller === controller)
+            shadowOf(Looper.getMainLooper()).idle()
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             check(status.text.toString().contains(previousFailure.message))
             check(startSetupScan(activity) == null)
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
             check("前のスキャンを終了中" in status.text && "再起動" !in status.text)
             check(previousFailure.message in status.text)
-            check(ChannelScanManager.currentState() === previousFailure)
             check(task.closing && owner.get() === task && task.controller === controller)
             check(sdk.closeCalls == 0 && !sdk.oneShotClosed)
             filter.rejectClose = false
             sdk.frontendCloseResult = Tuner.RESULT_UNKNOWN_ERROR
             check(!finishSetupScan(7))
+            shadowOf(Looper.getMainLooper()).idle()
             check("端末を再起動" in status.text && "少し待って" !in status.text)
             check(startSetupScan(activity) == null)
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
@@ -532,12 +532,17 @@ class TunerScanCleanupTest {
             val current = ScanState.Running(0L, 8, ScanPurpose.SETUP_SCAN)
             ReflectionHelpers.setField(ChannelScanManager, "state", current)
             ReflectionHelpers.setField(activity, "setupRequest", SetupScanRequest(8))
-            activity.onScanStateChanged(current)
+            activity.onScanStateChanged(ChannelScanManager.currentSnapshot())
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             val scan = ReflectionHelpers.getField<Button>(activity, "scanButton")
             val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
             val currentText = status.text.toString()
-            activity.onScanStateChanged(ScanState.Failed("OLD_FAILURE", 7, ScanPurpose.SETUP_SCAN))
+            activity.onScanStateChanged(
+                ChannelScanManager.Snapshot(
+                    ScanState.Failed("OLD_FAILURE", 7, ScanPurpose.SETUP_SCAN),
+                    ChannelScanManager.ReleaseStatus.BLOCKED,
+                ),
+            )
             check(status.text.toString() == currentText)
             check(!scan.isEnabled && cancel.isEnabled)
             check(!activity.isFinishing)
