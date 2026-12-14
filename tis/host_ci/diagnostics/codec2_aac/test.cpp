@@ -360,23 +360,28 @@ int main(int argc, char** argv) {
 
         for (int channels = 1; channels <= 6; ++channels) {
             const auto implicitHe = encode(5, channels, 48000, 0);
-            for (int limit : {1, 2, 8}) {
-                for (int ending = 0; ending < 3; ++ending) {
-                    for (int resendAt : {0, 2, 3, 9}) {
-                        if (comparisonOnly && resendAt != 0) continue;
-                        // 2 AUの再送を全組合せで、3/9 AU時点をステレオの代表条件で確認する。
-                        if (resendAt > 2 && (channels != 2 || limit != 2)) continue;
-                        Session s(limit);
-                        s.send(implicitHe.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                        for (int i = 0; i < 15; ++i) {
-                            if (resendAt != 0 && i == resendAt)
-                                s.send(implicitHe.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                            s.frame(implicitHe, i, i == 14 && ending == 0);
+            const auto pce = channels == 2 ? hex("1300058400002000") : hex("1300058400000000");
+            for (bool usePce : {false, true}) {
+                if (usePce && channels > 2) continue;
+                const auto& asc = usePce ? pce : implicitHe.asc;
+                for (int limit : {1, 2, 8}) {
+                    for (int ending = 0; ending < 3; ++ending) {
+                        for (int resendAt : {0, 2, 3, 9}) {
+                            if (comparisonOnly && resendAt != 0) continue;
+                            if (!usePce && resendAt > 2 && (channels != 2 || limit != 2)) continue;
+                            Session s(limit);
+                            s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int i = 0; i < 15; ++i) {
+                                if (resendAt != 0 && i == resendAt)
+                                    s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                s.frame(implicitHe, i, i == 14 && ending == 0);
+                            }
+                            if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                            if (ending == 2) need(s.drain() == C2_OK, "drain continued implicit HE");
+                            const std::string prefix = usePce ? "implicit_he_pce_c" : "implicit_he_c";
+                            s.save(dir, prefix + std::to_string(channels) + "_l" + std::to_string(limit) +
+                                   "_e" + std::to_string(ending) + "_r" + std::to_string(resendAt));
                         }
-                        if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                        if (ending == 2) need(s.drain() == C2_OK, "drain continued implicit HE");
-                        s.save(dir, "implicit_he_c" + std::to_string(channels) + "_l" +
-                               std::to_string(limit) + "_e" + std::to_string(ending) + "_r" + std::to_string(resendAt));
                     }
                 }
             }
@@ -411,6 +416,71 @@ int main(int argc, char** argv) {
 
             const auto implicitHeMono = encode(5, 1, 48000, 0);
             const auto implicitHeStereo = encode(5, 2, 48000, 0);
+            for (const auto* implicit : {&implicitHeMono, &implicitHeStereo}) {
+                const bool stereo = implicit->channels == 2;
+                const auto asc = stereo ? hex("1300058400002000") : hex("1300058400000000");
+                const auto inBandPce = stereo ? hex("a0b08000048000") : hex("a0b08000008000");
+                for (int limit : {1, 2, 8}) {
+                    Session s(limit);
+                    s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 15; ++i) {
+                        if (i == 9) s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        if (i < 3 || i >= 9) {
+                            s.frame(*implicit, i);
+                            continue;
+                        }
+                        Bytes shifted = implicit->frames.at(i);
+                        shifted.front() = (shifted.front() & 0xE1) | 0x04;  // タグ0を2に変更。
+                        if (i == 3) shifted.insert(shifted.begin(), inBandPce.begin(), inBandPce.end());
+                        s.send(shifted);
+                    }
+                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    s.save(dir, "implicit_he_pce_tag_c" + std::to_string(implicit->channels) +
+                           "_l" + std::to_string(limit));
+                }
+            }
+
+            const std::array<const Encoded*, 3> implicitStreams{&implicitPs, &implicitHeMono, &implicitHeStereo};
+            const std::array<const Encoded*, 3> explicitStreams{&ps, &monoHe, &he};
+            for (size_t from = 0; from < implicitStreams.size(); ++from) {
+                const auto& implicit = *implicitStreams[from];
+                for (int oldLimit = 1; oldLimit <= 8; ++oldLimit) {
+                    const auto source = std::to_string(from) + "_" + std::to_string(oldLimit);
+                    Session control(oldLimit);
+                    control.send(implicit.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 9; ++i) control.frame(implicit, i);
+                    need(control.drain() == C2_OK, "drain standalone implicit HE");
+                    control.save(dir, "implicit_extension_prefix_" + source);
+                    for (size_t to = 0; to < explicitStreams.size(); ++to) {
+                        if ((from == 2) != (to == 2)) continue;
+                        const auto& explicitStream = *explicitStreams[to];
+                        for (int newLimit = 1; newLimit <= 8; ++newLimit) {
+                            if ((oldLimit == 1) != (newLimit == 1)) continue;
+                            for (const std::string_view operation : {"eos", "drain", "flush"}) {
+                                Session s(oldLimit);
+                                s.send(implicit.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                for (int i = 0; i < 9; ++i) s.frame(implicit, i);
+                                s.intf->maxChannels = newLimit;
+                                s.send(explicitStream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                const auto name = "implicit_to_explicit_" + source + "_" + std::to_string(to) +
+                                        "_" + std::to_string(newLimit) + "_" + std::string(operation);
+                                if (operation == "flush") {
+                                    s.save(dir, name + "_before");
+                                    const int width = std::min(2, oldLimit);
+                                    s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
+                                    for (int i = 0; i < 13; ++i) s.frame(explicitStream, i);
+                                }
+                                if (operation == "drain") {
+                                    need(s.drain() == C2_OK, "drain after implicit to explicit CSD");
+                                } else {
+                                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                                }
+                                s.save(dir, name);
+                            }
+                        }
+                    }
+                }
+            }
             for (const auto& [name, extended, plain] :
                  std::vector<std::tuple<std::string, const Encoded*, const Encoded*>>{
                      {"ps", &implicitPs, &lc1}, {"he_mono", &implicitHeMono, &lc1},

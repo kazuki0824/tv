@@ -599,20 +599,60 @@ def check_pce_recovery_and_mixing(baseline, patched):
 
 
 def check_continuing_implicit_he(baseline, patched):
-    for channels in range(1, 7):
-        for limit in (1, 2, 8):
-            for ending in range(3):
-                stem = f"implicit_he_c{channels}_l{limit}_e{ending}_r"
-                steady = read_pcm(patched, stem + "0")
-                control = [row[3:] for row in rows(patched, stem + "0")]
-                if channels == 2 and limit == 2:
+    for prefix, max_channels in (("implicit_he_c", 6), ("implicit_he_pce_c", 2)):
+        for channels in range(1, max_channels + 1):
+            for limit in (1, 2, 8):
+                for ending in range(3):
+                    stem = f"{prefix}{channels}_l{limit}_e{ending}_r"
+                    steady = read_pcm(patched, stem + "0")
+                    control = [row[3:] for row in rows(patched, stem + "0")]
                     check(steady == read_pcm(baseline, stem + "0"), stem + ": steady HE control changed")
-                positions = (2, 3, 9) if channels == 2 and limit == 2 else (2,)
-                for position in positions:
-                    case = stem + str(position)
-                    check(read_pcm(patched, case) == steady, case + ": CSD interrupted continued HE audio")
-                    check([row[3:] for row in rows(patched, case)] == control,
-                          case + ": CSD changed HE work format or completion")
+                    positions = (2, 3, 9) if max_channels == 2 or (channels == 2 and limit == 2) else (2,)
+                    for position in positions:
+                        case = stem + str(position)
+                        check(read_pcm(patched, case) == steady, case + ": CSD interrupted continued HE audio")
+                        check([row[3:] for row in rows(patched, case)] == control,
+                              case + ": CSD changed HE work format or completion")
+
+    for channels in (1, 2):
+        for limit in (1, 2, 8):
+            case = f"implicit_he_pce_tag_c{channels}_l{limit}"
+            control = f"implicit_he_pce_c{channels}_l{limit}_e1_r0"
+            check(rows(patched, case)[-1][6] == 0, case + ": EOS work contained PCM")
+            check([row[3:] for row in rows(patched, case)] == [row[3:] for row in rows(baseline, control)],
+                  case + ": tag restore changed work format or completion")
+            check(read_pcm(patched, case) == read_pcm(baseline, control),
+                  case + ": tag change or restoration interrupted HE audio")
+
+
+def check_implicit_to_explicit_sbr(patched):
+    for source, targets in ((0, (0, 1)), (1, (0, 1)), (2, (2,))):
+        for old_limit in range(1, 9):
+            prefix = f"implicit_extension_prefix_{source}_{old_limit}"
+            old_pcm = read_pcm(patched, prefix)
+            old_format = [row[3:] for row in rows(patched, prefix)]
+            check(len(old_format) == 9 and any(old_pcm), prefix + ": standalone old PCM missing")
+            for target in targets:
+                new_limits = (1,) if old_limit == 1 else range(2, 9)
+                for new_limit in new_limits:
+                    case = f"implicit_to_explicit_{source}_{old_limit}_{target}_{new_limit}"
+                    for ending in ("drain", "eos", "flush_before"):
+                        name = case + "_" + ending
+                        metadata = rows(patched, name)
+                        check([row[3:] for row in metadata[:9]] == old_format,
+                              name + ": old work format or completion changed")
+                        check(len(metadata) == (10 if ending == "eos" else 9)
+                              and (ending != "eos" or metadata[-1][6] == 0),
+                              name + ": did not finish all old works and the terminal operation")
+                        check(read_pcm(patched, name) == old_pcm, name + ": original delayed PCM changed")
+                    name = case + "_flush"
+                    metadata = rows(patched, name)
+                    width = min(new_limit, 2)
+                    geometry = (48000, width, 0x4 if width == 1 else 0xC, width * 2048)
+                    check([tuple(row[3:7]) for row in metadata[:-1]] == [geometry] * 13
+                          and metadata[-1][6] == 0, name + ": explicit extension did not resume")
+                    check(not any(is_quiet(work) for work in read_works(patched, name)[3:-1]),
+                          name + ": resumed explicit extension lost audio")
 
 
 def check_restored_aac_core(baseline, patched):
@@ -685,7 +725,9 @@ def check_restored_aac_core(baseline, patched):
                 for index, work in enumerate(tail, start=9):
                     name = f"{case} restored AU {index + 1}"
                     if width == 1:
-                        check_tone_tracks(work, front[index][::2], ((300, 520),), name)
+                        left, right = front[index][::2], front[index][1::2]
+                        mono = [(a + b) // 2 for a, b in zip(left, right, strict=True)]
+                        check_tone_tracks(work, mono, ((300, 520),), name)
                     elif width == 2:
                         check_ordered_tones(work, front[index], front[index], name, separation=100)
                     else:
@@ -732,6 +774,7 @@ def validate(baseline, patched):
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
     check_continuing_implicit_he(baseline, patched)
+    check_implicit_to_explicit_sbr(patched)
     check_restored_aac_core(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
