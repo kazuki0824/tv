@@ -612,7 +612,9 @@ int main(int argc, char** argv) {
         const auto lowerFront = encode(2, 1, 48000);
         const auto lowerMiddle = encode(2, 2, 48000, 2, 220);
         const auto bottomBack4 = combined(hex("118004c8040001008003ac080b"), {&lowerFront, &lowerMiddle, &lowerRear});
-        for (const auto* source : {&bottomBack, &bottomBack4}) {
+        const auto splitFront = combined(hex("118004c8040000110003ac187b"), {&lowerFront, &rear1, &lowerRear});
+        for (const auto& [layout, source] : std::array<std::pair<const char*, const Encoded*>, 3>{{
+                     {"3", &bottomBack}, {"4", &bottomBack4}, {"3_split_front", &splitFront}}}) {
             for (bool useAdts : {false, true}) {
                 for (int limit : {1, 2, 3}) {
                     if (limit == 3 && (comparisonOnly || source->channels != 4)) continue;
@@ -622,7 +624,7 @@ int main(int argc, char** argv) {
                         for (int au = 0; au < 22; ++au) s.frame(*source, au, au == 21 && ending == 0);
                         if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
                         if (ending == 2) need(s.drain() == C2_OK, "drain PCE with lower rear channel");
-                        s.save(dir, "pce_bottom_back_" + std::to_string(source->channels) + "_" + std::to_string(limit) +
+                        s.save(dir, std::string("pce_bottom_back_") + layout + "_" + std::to_string(limit) +
                                (useAdts ? "_adts_" : "_raw_") + std::to_string(ending));
                     }
                 }

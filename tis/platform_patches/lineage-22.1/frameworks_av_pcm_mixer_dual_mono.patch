@@ -478,7 +478,7 @@ index 0000000..7956392
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..b3be5d7 100644
+index c770d0c..d291130 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,12 @@
@@ -688,8 +688,8 @@ index c770d0c..b3be5d7 100644
 +    const auto *backHeights = pce.BackElementHeightInfo;
 +    const auto *backEnd = backHeights + pce.NumBackChannelElements;
 +    if (std::find(backHeights, backEnd, bottomLayer) != backEnd) {
-+        // 後方下部付きの2/1・3/1でも、前方の高さが異なるとFDKは1音を失う。
-+        return std::any_of(frontHeights, frontEnd,
++        // 後方下部付きの3/1で前方の高さが異なるとFDKは1音を失う。
++        return front == 3 && std::any_of(frontHeights, frontEnd,
 +                [first = frontHeights[0]](UCHAR height) { return height != first; });
 +    }
 +    const auto nonHorizontal = [](UCHAR height) { return height != 0; };

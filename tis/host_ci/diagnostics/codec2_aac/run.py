@@ -723,12 +723,12 @@ def check_pending_pce_after_flush(baseline, patched):
 
 
 def check_height_pce(baseline, patched):
-    for channels in (3, 4):
+    for layout, channels in (("3", 3), ("4", 4), ("3_split_front", 3)):
         for limit in range(1, channels):
             for transport in ("raw", "adts"):
                 for ending in range(3):
-                    case = f"pce_bottom_back_{channels}_{limit}_{transport}_{ending}"
-                    control = f"pce_bottom_back_{channels}_{min(limit, 2)}_{transport}_{ending}"
+                    case = f"pce_bottom_back_{layout}_{limit}_{transport}_{ending}"
+                    control = f"pce_bottom_back_{layout}_{min(limit, 2)}_{transport}_{ending}"
                     check(work_format(patched, case) == work_format(baseline, control),
                           case + ": lower rear downmix changed format or work length")
                     pcm = read_pcm(patched, case)
