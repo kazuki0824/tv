@@ -33,7 +33,10 @@ object ChannelScanManager {
     data class Snapshot(
         val state: ScanState,
         val releaseStatus: ReleaseStatus,
-    )
+    ) {
+        internal fun canStartFrom(expectedState: ScanState = state): Boolean =
+            state === expectedState && state !is ScanState.Running && releaseStatus != ReleaseStatus.BLOCKED
+    }
 
     data class BackgroundMaintenanceStartDecision(
         val allowed: Boolean,
@@ -159,7 +162,7 @@ object ChannelScanManager {
         val scanOwner = activeTask.get()
         executor.execute {
             activeLiveSessions.forEach { it.retryReleaseIfPending() }
-            scanOwner?.takeIf { it.closing }?.let { finishScanIfCurrent(it.generation) }
+            scanOwner?.takeIf { it.closing && !it.tunerReleaseBlocked }?.let { finishScanIfCurrent(it.generation) }
         }
     }
 
@@ -203,7 +206,8 @@ object ChannelScanManager {
         val appContext = context.applicationContext
         val admission =
             synchronized(this) {
-                if (expectedState != null && state !== expectedState) {
+                val snapshot = currentSnapshot()
+                if (!snapshot.canStartFrom(expectedState ?: snapshot.state)) {
                     ScanAdmission(null)
                 } else {
                     retryPendingRelease()
@@ -562,7 +566,7 @@ object ChannelScanManager {
         return ScanAdmission(task)
     }
 
-    internal fun isScanRunning(): Boolean = activeTask.get() != null
+    private fun isScanRunning(): Boolean = activeTask.get() != null
 
     private fun isCurrentGeneration(generation: Int): Boolean = activeTask.get()?.generation == generation
 

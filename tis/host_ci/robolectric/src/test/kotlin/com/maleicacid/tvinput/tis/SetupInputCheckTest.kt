@@ -34,6 +34,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -701,6 +702,117 @@ class SetupInputExpiryTest : SetupActivityTest() {
             }
             owner.set(null)
         }
+    }
+
+    @Test
+    fun blockedReleaseExpiresTheDisplayedStart() {
+        val empty = ChannelScanController.ScanResult(1, 0, emptyList())
+        val states =
+            listOf(
+                ScanState.Failed("選局拒否", running.generation, running.purpose),
+                ScanState.Cancelled(running.generation, running.purpose),
+                ScanState.Completed(empty, running.generation, running.purpose),
+            )
+        for (state in states) {
+            verifyBlockedStart(state, lookupStarted = false)
+            verifyBlockedStart(state, lookupStarted = true)
+        }
+    }
+
+    private fun verifyBlockedStart(
+        state: ScanState,
+        lookupStarted: Boolean,
+    ) {
+        lookup = { true }
+        val manager = ChannelScanManager
+        val task = ActiveScanTask(running.generation, running.purpose, context)
+        val closes = AtomicInteger()
+        task.closing = true
+        task.controller =
+            AutoCloseable {
+                closes.incrementAndGet()
+                throw TunerOneShotCloseFailure(IllegalStateException("解放不能"))
+            }
+        owner.set(task)
+        publish(state)
+        openSetup().use { controller ->
+            val activity = controller.get()
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val calls = AtomicInteger()
+            val worker = ReflectionHelpers.getField<ExecutorService>(activity, "inputWorker")
+            if (!lookupStarted) worker.execute { check(release.await(5, TimeUnit.SECONDS)) }
+            lookup = {
+                calls.incrementAndGet()
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                throw TransactionTooLargeException()
+            }
+            try {
+                check(start.performClick())
+                if (lookupStarted) check(entered.await(5, TimeUnit.SECONDS))
+                check(!finishRelease(task.generation))
+                shadowOf(Looper.getMainLooper()).idle()
+                check(!start.isEnabled && "端末を再起動" in status.text)
+                verifyBlockedAdmission(state)
+            } finally {
+                release.countDown()
+            }
+            activity.awaitInput()
+            check(!start.isEnabled && "端末を再起動" in status.text)
+            check(calls.get() == if (lookupStarted) 1 else 0)
+            check(owner.get() === task && manager.currentState() === state && closes.get() == 1)
+        }
+        owner.set(null)
+    }
+
+    private fun verifyBlockedAdmission(state: ScanState) {
+        val manager = ChannelScanManager
+        var rejected = 0
+        val done = CountDownLatch(1)
+        check(
+            manager.startIfIdle(context, "test", state) {
+                check(it == null && !Thread.holdsLock(manager))
+                rejected++
+            } == null,
+        )
+        check(rejected == 1)
+        manager.prepareEpgRefresh { done.countDown() }
+        check(done.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun finishRelease(generation: Int): Boolean =
+        ReflectionHelpers.callInstanceMethod(
+            ChannelScanManager,
+            "finishScanIfCurrent",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, generation),
+        )
+
+    @Test
+    fun startRemainsValidWhenPendingReleaseSucceeds() {
+        val manager = ChannelScanManager
+        val task = ActiveScanTask(running.generation, running.purpose, context)
+        val failed = ScanState.Failed("選局拒否", task.generation, task.purpose)
+        owner.set(task)
+        publish(failed)
+        val shown = manager.currentSnapshot()
+        check(shown.releaseStatus == ChannelScanManager.ReleaseStatus.PENDING && shown.canStartFrom())
+        check(finishRelease(task.generation))
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        manager.prepareEpgRefresh { check(release.await(5, TimeUnit.SECONDS)) }
+        try {
+            checkNotNull(manager.startIfIdle(context, "test", shown.state))
+            val next = manager.currentState() as ScanState.Running
+            check(manager.cancelIfCurrent(next.generation, next.purpose))
+        } finally {
+            release.countDown()
+            manager.prepareEpgRefresh { drained.countDown() }
+            check(drained.await(5, TimeUnit.SECONDS))
+        }
+        check(owner.get() == null)
     }
 
     @Test

@@ -218,7 +218,7 @@ class SetupActivity :
         val progress = running?.progress
         val blocked = snapshot.releaseStatus == ChannelScanManager.ReleaseStatus.BLOCKED
         val canOperate = inputAvailable && setupRequest?.published != true
-        displayedStart = state.takeIf { canOperate && running == null && !blocked }
+        displayedStart = state.takeIf { canOperate && snapshot.canStartFrom() }
         scanButton.isEnabled = displayedStart != null
         displayedScan = running?.takeIf { canOperate && it.acceptsCancel }
         progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
@@ -278,9 +278,9 @@ class SetupActivity :
                     }
                 }
 
-                state === ChannelScanManager.currentState() -> {
+                ChannelScanManager.currentSnapshot().canStartFrom(state) -> {
                     scanAction(state) { verified ->
-                        if (state === displayedStart && state === ChannelScanManager.currentState()) {
+                        if (state === displayedStart) {
                             val accepted =
                                 ChannelScanManager.startIfIdle(
                                     this@SetupActivity,
@@ -309,9 +309,14 @@ class SetupActivity :
         }
 
         private fun scanActionIsCurrent(target: ScanState): Boolean {
-            val current = ChannelScanManager.currentState()
-            val acceptsAction = (current as? ScanState.Running)?.acceptsCancel ?: true
-            return pendingScan === target && target.matchesScanAction(current) && acceptsAction
+            if (pendingScan !== target) return false
+            val snapshot = ChannelScanManager.currentSnapshot()
+            return if (target is ScanState.Running) {
+                val current = snapshot.state as? ScanState.Running
+                target.sameScan(current) && current?.acceptsCancel == true
+            } else {
+                snapshot.canStartFrom(target)
+            }
         }
 
         private fun ScanState.matchesScanAction(other: ScanState?): Boolean =
