@@ -473,6 +473,9 @@ def check_eld_v2_return(baseline, patched):
             prefix_meta = rows(baseline, label + "_prefix")
             steady = read_works(baseline, label + "_fresh")
             steady_meta = [row[3:] for row in rows(baseline, label + "_fresh")]
+            lc_control = "front_mono" if limit == 1 else "front_normal"
+            lc = read_works(baseline, lc_control)
+            lc_meta = [row[3:] for row in rows(baseline, lc_control)]
             for between in (0, 1, 9):
                 for end in ("audio_eos", "empty_eos", "drain"):
                     case = f"{label}_{between}_{end}"
@@ -484,6 +487,9 @@ def check_eld_v2_return(baseline, patched):
                     check(metadata[:9] == prefix_meta and pcm[:9] == prefix,
                           case + ": old ELDv2 PCM or format changed before LC")
                     start = 9 + between
+                    check([row[3:] for row in metadata[9:start]] == lc_meta[:between],
+                          case + ": intermediate LC format, completion or PCM length changed")
+                    check(pcm[9:start] == lc[:between], case + ": intermediate LC PCM differs from a fresh decoder")
                     check([row[3:] for row in metadata[start:]] == steady_meta,
                           case + ": ELDv2 return format, completion or PCM length changed")
                     check(pcm[start:] == steady, case + ": ELDv2 return PCM differs from a fresh decoder")

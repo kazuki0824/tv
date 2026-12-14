@@ -1082,6 +1082,7 @@ int main(int argc, char** argv) {
             fixed.save(dir, name);
         };
         if (comparisonOnly) {
+            saveFixedLimit("front_mono", front, 1, 0, 22);
             for (int limit : {1, 2}) {
                 const auto suffix = std::to_string(limit);
                 saveFixedLimit("front44100_steady" + suffix, front44100, limit, 0, 22);
