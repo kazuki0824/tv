@@ -488,6 +488,18 @@ def check_csd_boundaries(baseline, patched):
     implicit_ps = {1: read_works(baseline, "implicit_ps_mono"),
                    2: read_works(baseline, "implicit_ps_normal")}
 
+    def check_ps_audio_resume(case, independent, previous):
+        observed = [work for work in read_works(patched, case) if work]
+        check(observed[:8] == previous[:8], case + ": unchanged PS prefix was modified")
+        check(any(observed[8]), case + ": old PS PCM lost at the CSD boundary")
+        # ASC再適用直後はSBRの再検出による波形差を許し、独立対照の音量と継続後の信号を保つ。
+        check_continuation(case, independent)
+        for index in range(11, 22):
+            check(64 * pcm_distance(observed[index], independent[index]) <= pcm_energy(independent[index]),
+                  f"{case} AU {index + 1}: continued PS waveform differs from standalone decode")
+
+    check_ps_audio_resume("implicit_ps_same", implicit_ps[2], implicit_ps[2])
+
     for limit in range(2, 9):
         for old, new in ((limit, 1), (1, limit)):
             case = f"lc_rate_limit{old}-{new}"
@@ -521,11 +533,15 @@ def check_csd_boundaries(baseline, patched):
             for ending in ("audio", "eos", "drain"):
                 reference = f"implicit_ps_resend{limit}-{new}_{ending}"
                 case = reference + "_csd"
-                check(read_pcm(patched, case) == read_pcm(patched, reference)
-                      and audio_rows(case) == audio_rows(reference), case + ": same ASC changed pending PCM")
+                check(audio_rows(case) == audio_rows(reference), case + ": same ASC changed the work format")
                 check(any(read_works(patched, case)[8]), case + ": same ASC silenced the last old work")
-                if ending == "audio":
-                    check_continuation(case, implicit_ps[min(new, 2)])
+                if ending == "audio" and new == limit:
+                    check_ps_audio_resume(case, implicit_ps[2], read_works(patched, reference))
+                else:
+                    check(read_pcm(patched, case) == read_pcm(patched, reference),
+                          case + ": same ASC changed PCM at termination or limit change")
+                    if ending == "audio":
+                        check_continuation(case, implicit_ps[1])
 
 
 def check_pce_recovery_and_mixing(baseline, patched):
@@ -568,7 +584,7 @@ def check_pce_recovery_and_mixing(baseline, patched):
                     continue
                 if width == num_channels:
                     check(output == source, case + ": output changed at native width")
-                    check_tone_tracks(output, source, tuple((tone,) for tone in native_tones), case)
+                    check_tone_tracks(output, source, tuple((tone,) for tone in native_tones), case, separation=100)
                     continue
                 expected = tracks if width == 2 else (native_tones,)
                 for channel, tones in enumerate(expected):
@@ -578,6 +594,47 @@ def check_pce_recovery_and_mixing(baseline, patched):
                         control = tone_power(source[native_channel::num_channels], tone, skip=0)
                         condition = 100 * actual >= control if tone in tones else 100 * actual < control
                         check(condition, f"{case} AU {index + 1}: {tone} Hz mapped incorrectly to channel {channel}")
+
+
+def check_restored_aac_core(baseline, patched):
+    dual_pcm = read_works(baseline, "dual_sce")
+    for boundary in ("direct", "flush", "drain"):
+        for limit in range(1, 9):
+            case = f"dual_sce_restore_{boundary}{limit}"
+            width = min(limit, 2)
+            metadata = rows(patched, case)
+            tail = read_works(patched, case)[-17:-1]
+            fmt = (48000, width, 0x4 if width == 1 else 0xC, 1024 * width)
+            check([tuple(row[3:7]) for row in metadata[-17:-1]] == [fmt] * 16
+                  and metadata[-1][6] == 0, case + ": restored PCE or EOS format changed")
+            for index, work in enumerate(tail):
+                check(not is_quiet(work), f"{case} AU {index + 1}: restored PCE is silent")
+                if width == 2:
+                    check_ordered_tones(work, dual_pcm[index], dual_pcm[index],
+                                        f"{case} AU {index + 1}", tones=(440, 1100), separation=100)
+
+        for name, width in (("ps", 1), ("he_mono", 1), ("he_stereo", 2)):
+            case = f"implicit_{name}_to_lc_{boundary}"
+            metadata = rows(patched, case)
+            resumed = read_works(patched, case)[-17:-1]
+            standalone = read_works(baseline, f"lc{width}_normal")[:16]
+            fmt = (24000, width, 0x4 if width == 1 else 0xC, 1024 * width)
+            check([tuple(row[3:7]) for row in metadata[-17:-1]] == [fmt] * 16
+                  and metadata[-1][6] == 0, case + ": reused ASC did not restore 24 kHz LC")
+            check(resumed == standalone, case + ": restored LC PCM differs from the plain LC reference")
+
+    for location in ("back", "side"):
+        for limit in (1, 2, 3):
+            for boundary in ("raise", "flush", "stereo"):
+                case = f"pce_no_mask_{location}_{boundary}{limit}"
+                metadata = rows(patched, case)
+                tail = read_works(patched, case)[-14:-1]
+                width = min(limit, 2) if boundary == "stereo" else 4
+                mask = {1: 0x4, 2: 0xC, 4: 0}[width]
+                fmt = (48000, width, mask, 1024 * width)
+                check([tuple(row[3:7]) for row in metadata[-14:-1]] == [fmt] * 13
+                      and metadata[-1][6] == 0, case + ": continued output or EOS has the wrong format")
+                check(not any(is_quiet(work) for work in tail), case + ": PCE without mask muted subsequent work")
 
 
 def validate(baseline, patched):
@@ -594,7 +651,8 @@ def validate(baseline, patched):
         expected = read_pcm(baseline, name + "_normal")
         check(any(expected), name + ": reference PCM is silent")
         check(read_pcm(patched, name + "_normal") == expected, name + ": normal PCM regression")
-        check(read_pcm(patched, name + "_same") == expected, name + ": repeated CSD changed PCM")
+        if name != "implicit_ps":  # 暗黙PSのASC再適用はcheck_csd_boundariesで境界も照合する。
+            check(read_pcm(patched, name + "_same") == expected, name + ": repeated CSD changed PCM")
         for suffix in ["_normal", "_same"]:
             metadata = rows(patched, name + suffix)
             check(len(metadata) == 22 and all(tuple(row[3:7]) == formats[name] for row in metadata),
@@ -614,6 +672,7 @@ def validate(baseline, patched):
     check_csd_limit_changes(baseline, patched)
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
+    check_restored_aac_core(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")

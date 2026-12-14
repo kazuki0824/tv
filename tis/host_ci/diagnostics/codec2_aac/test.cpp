@@ -357,6 +357,50 @@ int main(int argc, char** argv) {
             dual.send(dualSce, i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0);
         dual.save(dir, "dual_sce");
 
+        if (!comparisonOnly) {
+            const auto original = hex("118004c80000001000");
+            Bytes shifted(dualSce.begin() + 7, dualSce.end());
+            shifted.front() = 0x05; // 最初のSCEの要素タグを0から2へ変更。
+            auto updatePce = hex("a0990000008200");
+            updatePce.insert(updatePce.end(), shifted.begin(), shifted.end());
+            for (int limit = 1; limit <= 8; ++limit) {
+                const int width = std::min(limit, 2);
+                for (const std::string_view boundary : {"direct", "flush", "drain"}) {
+                    Session s(limit, true);
+                    s.send(original, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 3; ++i) s.send(dualSce);
+                    s.send(adts(updatePce, 0, 48000));
+                    for (int i = 4; i < 9; ++i) s.send(adts(shifted, 0, 48000));
+                    if (boundary == "flush") s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
+                    if (boundary == "drain") need(s.drain() == C2_OK, "drain before restoring ASC tags");
+                    s.send(original, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 16; ++i) s.send(dualSce);
+                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    s.save(dir, "dual_sce_restore_" + std::string(boundary) + std::to_string(limit));
+                }
+            }
+
+            const auto implicitHeMono = encode(5, 1, 48000, 0);
+            const auto implicitHeStereo = encode(5, 2, 48000, 0);
+            for (const auto& [name, extended, plain] :
+                 std::vector<std::tuple<std::string, const Encoded*, const Encoded*>>{
+                     {"ps", &implicitPs, &lc1}, {"he_mono", &implicitHeMono, &lc1},
+                     {"he_stereo", &implicitHeStereo, &lc2}}) {
+                need(extended->asc == plain->asc, "implicit SBR uses the LC core ASC");
+                for (const std::string_view boundary : {"direct", "flush", "drain"}) {
+                    Session s(2);
+                    s.send(extended->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 9; ++i) s.frame(*extended, i);
+                    if (boundary == "flush") s.flushAndResume(stereo48);
+                    if (boundary == "drain") need(s.drain() == C2_OK, "drain before restoring the LC core");
+                    s.send(plain->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 16; ++i) s.frame(*plain, i);
+                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    s.save(dir, "implicit_" + name + "_to_lc_" + std::string(boundary));
+                }
+            }
+        }
+
         // flushで旧workを返した後も、受理済みのASCで次の入力を処理できる。
         for (bool failOnce : {false, true}) {
             Session flushed;
@@ -634,6 +678,31 @@ int main(int argc, char** argv) {
             for (const auto& [name, encoded] : customPces) {
                 for (int limit : {1, 2, 3, 8}) {
                     saveFixedLimit("custom_pce_" + name + "_" + std::to_string(limit), encoded, limit, 0, 22);
+                }
+            }
+            const auto allBack = combined(hex("118004c00800211000"), {&front, &rear2});
+            const auto allSide = combined(hex("118004c08000211000"), {&front, &rear2});
+            for (const auto& [name, pce] : std::vector<std::pair<std::string, const Encoded*>>{
+                     {"back", &allBack}, {"side", &allSide}}) {
+                for (int limit : {1, 2, 3}) {
+                    for (const std::string_view boundary : {"raise", "flush", "stereo"}) {
+                        Session s(limit);
+                        s.send(pce->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int i = 0; i < 9; ++i) s.frame(*pce, i);
+                        if (boundary == "stereo") {
+                            s.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        } else {
+                            if (boundary == "flush") {
+                                const int width = std::min(limit, 2);
+                                s.flushAndResume({48000, width, width == 1 ? 0x4 : 0xC});
+                            }
+                            s.intf->maxChannels = 8;
+                        }
+                        const auto& next = boundary == "stereo" ? front : *pce;
+                        for (int i = 9; i < 22; ++i) s.frame(next, i);
+                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        s.save(dir, "pce_no_mask_" + name + "_" + std::string(boundary) + std::to_string(limit));
+                    }
                 }
             }
             for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
