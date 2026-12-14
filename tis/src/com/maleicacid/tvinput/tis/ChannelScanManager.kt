@@ -373,9 +373,8 @@ object ChannelScanManager {
                     endPreparation(task, e)
                 }
             if (!finishScanIfCurrent(generation)) {
-                needsReschedule = true
                 shouldScheduleBackgroundMaintenance = false
-                deferBootRefresh("SCAN_RELEASE_PENDING")
+                if (!periodic) DirectBootGuard.markSkipped(appContext, "SCAN_RELEASE_PENDING")
             }
             onFinished?.invoke(generation, needsReschedule)
             if (shouldScheduleBackgroundMaintenance) {
@@ -487,13 +486,13 @@ object ChannelScanManager {
         if (!decision.shouldCancel) return
         task ?: return
         if (task.cancelRequested.get()) return
-        if (decision.deferBootEpgSync) {
+        val cancelled = cancelIfCurrent(task.generation, task.purpose)
+        if (cancelled && decision.deferBootEpgSync) {
             markBootEpgSyncDeferred(
                 task.context,
                 decision.diagnosticReason ?: "LIVE_SESSION_PREEMPTED_RUNNING_BOOT_EPG_SYNC",
             )
         }
-        cancelIfCurrent(task.generation, task.purpose)
     }
 
     internal fun liveSessionPreemptDecision(

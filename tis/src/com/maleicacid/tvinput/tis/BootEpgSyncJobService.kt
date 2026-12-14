@@ -154,18 +154,18 @@ open class BootEpgSyncJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         val run = activeRun.get()
-        val retry = !periodic && DirectBootGuard.isPending(applicationContext)
-        if (run == null || run.params.jobId != params.jobId) return retry
-        run.stopped.set(true)
-        val generation = run.scanGeneration.getAndSet(0)
-        if (generation != 0) {
-            val purpose = if (periodic) ScanPurpose.PERIODIC_EPG_REFRESH else ScanPurpose.BOOT_EPG_SYNC
-            ChannelScanManager.cancelIfCurrent(generation, purpose)
+        if (run != null && run.params.jobId == params.jobId) {
+            run.stopped.set(true)
+            val generation = run.scanGeneration.getAndSet(0)
+            if (generation != 0) {
+                val purpose = if (periodic) ScanPurpose.PERIODIC_EPG_REFRESH else ScanPurpose.BOOT_EPG_SYNC
+                ChannelScanManager.cancelIfCurrent(generation, purpose)
+            }
+            if (!periodic) DirectBootGuard.markSkipped(applicationContext, "BOOT_EPG_JOB_STOPPED")
+            run.completionDelivered.compareAndSet(false, true)
+            activeRun.compareAndSet(run, null)
         }
-        if (retry) deferBootWork("BOOT_EPG_JOB_STOPPED")
-        run.completionDelivered.compareAndSet(false, true)
-        activeRun.compareAndSet(run, null)
-        return retry
+        return !periodic && DirectBootGuard.isPending(applicationContext)
     }
 
     private fun deferBootWork(reason: String) {

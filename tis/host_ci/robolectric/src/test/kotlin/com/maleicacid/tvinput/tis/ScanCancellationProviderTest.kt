@@ -32,6 +32,7 @@ import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -397,6 +398,110 @@ class ScanCancellationProviderTest {
                 controller.close()
                 engine.close()
             }
+        }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class BootEpgCompletionRaceTest {
+    @Test
+    fun liveStartOnlyDefersBootWorkWhenCancellationIsAccepted() {
+        val context = RuntimeEnvironment.getApplication()
+        for (completed in listOf(false, true)) {
+            withBootTask(context) { task ->
+                val manager = ChannelScanManager
+                if (completed) completeBootScan(task, noEit = false)
+                manager.beginLiveSessionCreation()
+                try {
+                    assertEquals(!completed, task.cancelRequested.get())
+                    assertEquals(!completed, DirectBootGuard.isPending(context))
+                } finally {
+                    manager.finishLiveSessionCreation(context)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun jobStopDoesNotRescheduleBootWorkCompletedWhileCancellationWaits() {
+        for (noEit in listOf(false, true)) {
+            val service = Robolectric.buildService(BootEpgSyncJobService::class.java).create().get()
+            withBootTask(service.applicationContext) { task ->
+                val params = Shadow.newInstanceOf(JobParameters::class.java)
+                bindRunningJobFixture(service, params, task)
+                val stop = FutureTask { service.onStopJob(params) }
+                val worker = Thread(stop)
+                synchronized(ChannelScanManager) {
+                    worker.start()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (worker.stackTrace.none { it.methodName == "cancelIfCurrent" }) {
+                        check(System.nanoTime() < deadline)
+                        Thread.yield()
+                    }
+                    completeBootScan(task, noEit)
+                }
+                assertFalse(stop.get(5, TimeUnit.SECONDS))
+                assertFalse(DirectBootGuard.isPending(service))
+                assertFalse(task.cancelRequested.get())
+            }
+        }
+    }
+
+    private fun completeBootScan(
+        task: ChannelScanManager.ActiveScanTask,
+        noEit: Boolean,
+    ) {
+        val targets = setOf(ServiceKey(1, 2, 3))
+        val result =
+            ChannelScanController.ScanResult(
+                scanned = 1,
+                published = if (noEit) 0 else 1,
+                diagnostics = emptyList(),
+                committedServiceKeys = if (noEit) emptySet() else targets,
+                servicesWithoutRequestedEit = if (noEit) targets else emptySet(),
+            )
+        check(ChannelScanManager.finishBootTargets(task.context, targets, result))
+        val completed = ScanState.Completed(result, task.generation, task.purpose)
+        ReflectionHelpers.setField(ChannelScanManager, "state", completed)
+    }
+
+    private fun bindRunningJobFixture(
+        service: BootEpgSyncJobService,
+        params: JobParameters,
+        task: ChannelScanManager.ActiveScanTask,
+    ) {
+        val cls = BootEpgSyncJobService::class.java.declaredClasses.single { it.simpleName == "RunContext" }
+        val ctor = cls.declaredConstructors.single { it.parameterCount == 5 }.apply { isAccessible = true }
+        val run =
+            ctor.newInstance(
+                params,
+                AtomicBoolean(),
+                AtomicBoolean(),
+                AtomicInteger(task.generation),
+                AtomicReference<Any?>(),
+            )
+        ReflectionHelpers.getField<AtomicReference<Any?>>(service, "activeRun").set(run)
+    }
+
+    private fun withBootTask(
+        context: Context,
+        verify: (ChannelScanManager.ActiveScanTask) -> Unit,
+    ) {
+        val manager = ChannelScanManager
+        val owner =
+            ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(manager, "activeTask")
+        val previous = manager.currentState()
+        val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.BOOT_EPG_SYNC, context)
+        check(owner.compareAndSet(null, task))
+        try {
+            DirectBootGuard.markBootEpgSyncRequested(context, "test")
+            ReflectionHelpers.setField(manager, "state", ScanState.Running(0L, task.generation, task.purpose))
+            verify(task)
+        } finally {
+            owner.set(null)
+            ReflectionHelpers.setField(manager, "state", previous)
+            DirectBootGuard.clearPending(context)
         }
     }
 }
