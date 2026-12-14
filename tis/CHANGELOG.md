@@ -95,7 +95,7 @@
 
 ## 検証結果と未実施項目
 
-- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連11クラス121件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
+- `bee018c968a180dbcae840a44dc667e025ea0855` で、変更されたRobolectric試験ファイルに含まれる11クラス129件（Robolectric 4.16.1 / SDK 35）とホストJUnit 40クラス386件が成功した。固定実TSの8件はRobolectricの129件に含む。[Robolectric CI](https://github.com/kazuki0824/tv/actions/runs/49359887947)・[TIS ホストCI](https://github.com/kazuki0824/tv/actions/runs/49359887687)。
 - 対象LineageOSツリーと接続端末がないため、Soongビルド、端末上のatest・CTS・VTS、QEMUでの画面確認と実チューナーでの走査は未実施。
 
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）
