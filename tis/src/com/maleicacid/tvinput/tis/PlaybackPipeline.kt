@@ -1527,14 +1527,7 @@ class PlaybackPipeline(
                     audioDualMono = selection.audioDualMono,
                     audioChannelConfiguration = configuration,
                 )
-            val eitChanged = current.audioDualMono != selection.audioDualMono
-            if (eitChanged) {
-                decoder?.updateEitPresentation(selection.audioDualMono)
-            }
-            if (decoder != null && !withdrawalPending && (updatedAudio != null || eitChanged)) {
-                // 構成を照合できず解除した選択も、同じ再生世代で再評価する。
-                onAudioPresentationChanged(playbackGeneration)
-            }
+            decoder?.publishRefreshedAudioPresentation(selection.audioDualMono, updatedAudio != null)
             true
         }
 
@@ -4103,8 +4096,21 @@ class PlaybackPipeline(
             reconcilePresentation()
         }
 
+        fun publishRefreshedAudioPresentation(
+            eit: Boolean?,
+            signalingChanged: Boolean,
+        ) {
+            val eitChanged = eitDualMono != eit
+            if (eitChanged) updateEitPresentation(eit)
+            // 構成を照合できず解除した選択も、同じ再生世代で再評価する。
+            if (!pendingAacWithdrawal && (signalingChanged || eitChanged)) {
+                onAudioPresentationChanged(generation)
+            }
+        }
+
         fun presentationOutput(pid: TsPid): AudioPresentationOutput? {
-            if (audioTrack == null || pendingAacWithdrawal || (!selectable && appliedPresentation != null)) return null
+            val modeIsUnconfirmed = !selectable && appliedPresentation != null
+            if (audioTrack == null || pendingAacWithdrawal || modeIsUnconfirmed) return null
             return AudioPresentationOutput(pid, selectable, appliedPresentation)
         }
 
