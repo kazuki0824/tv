@@ -1,7 +1,7 @@
 ------------------ MODULE SessionAudioPublication ------------------
 EXTENDS Naturals
 
-CONSTANT RefreshOnGeneration
+CONSTANTS RefreshOnGeneration, TracksFirst
 VARIABLES current, output, accepted, pending, published, selected, refresh
 vars == <<current, output, accepted, pending, published, selected, refresh>>
 
@@ -14,8 +14,10 @@ Init ==
     /\ output \in Modes \cup {"physical", "none"}
     /\ accepted = 0
     /\ pending = TRUE
-    /\ published = {"physical"}
-    /\ selected = "none"
+    /\ \/ /\ published = {"physical"}
+          /\ selected \in {"physical", "none"}
+       \/ /\ published = Modes
+          /\ selected \in Modes
     /\ refresh = FALSE
 
 AcceptRoute ==
@@ -38,7 +40,7 @@ PublishTracks ==
 
 PublishSelection ==
     /\ refresh
-    /\ published = TargetTracks
+    /\ (~TracksFirst \/ published = TargetTracks)
     /\ selected' = output
     /\ refresh' = FALSE
     /\ UNCHANGED <<current, output, accepted, pending, published>>
@@ -53,6 +55,10 @@ Spec ==
     /\ WF_vars(PublishTracks)
     /\ WF_vars(PublishSelection)
 
-SelectionWasPublished == selected = "none" \/ selected \in published
+(* 一覧の通知後には旧選択が残り得る。選択通知はIDが変わる時点だけを検査する。 *)
+SelectionFollowsTracks ==
+    [][selected' # selected =>
+           /\ published = TargetTracks
+           /\ (selected' = "none" \/ selected' \in published)]_vars
 PublicationConverges == <>[](accepted = current /\ published = TargetTracks /\ selected = output)
 =====================================================================

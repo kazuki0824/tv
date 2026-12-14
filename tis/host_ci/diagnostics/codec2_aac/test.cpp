@@ -837,8 +837,17 @@ int main(int argc, char** argv) {
                     const auto empty = termination != 0 ? std::optional{s.send({})} : std::nullopt;
                     if (termination == 2) {
                         need(s.drain() == C2_OK, "drain after empty work and limit update");
-                        // 明示drainの比較対象は、空入力より前に送った22個のAU。
-                        s.works.erase(empty.value());
+                        const auto id = empty.value();
+                        if (!comparisonOnly) {
+                            const auto& work = *s.works.at(id);
+                            const auto& output = work.worklets.front()->output;
+                            need(s.completedFrames.count(id) == 1 && work.workletsProcessed == 1 &&
+                                 work.result == C2_OK && output.buffers.empty() &&
+                                 (output.flags & C2FrameData::FLAG_END_OF_STREAM) == 0,
+                                 "empty work did not complete without PCM or EOS before drain comparison");
+                        }
+                        // 固定版とのPCM比較には、空入力より前に送った22個のAUを使う。
+                        s.works.erase(id);
                     } else {
                         s.send({}, C2FrameData::FLAG_END_OF_STREAM);
                     }
