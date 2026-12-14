@@ -48,7 +48,8 @@ struct EldEncoding {
     bool surround = true;
 };
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
-                      EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt) {
+                      EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt,
+                      int metadataMode = 0, int programRefDb = 0) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -69,6 +70,12 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
     }
     set(AACENC_TRANSMUX, 0);
     set(AACENC_SIGNALING_MODE, signaling);
+    if (metadataMode != 0) set(AACENC_METADATA_MODE, metadataMode);
+    AACENC_MetaData metadata{};
+    metadata.drc_profile = AACENC_METADATA_DRC_NONE;
+    metadata.comp_profile = AACENC_METADATA_DRC_NONE;
+    metadata.prog_ref_level_present = 1;
+    metadata.prog_ref_level = programRefDb * 65536;
     need(aacEncEncode(encoder, nullptr, nullptr, nullptr, nullptr) == AACENC_OK, "encoder init");
     AACENC_InfoStruct info{};
     need(aacEncInfo(encoder, &info) == AACENC_OK, "encoder info");
@@ -87,11 +94,13 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
                     amplitude * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
                                     (frame * info.frameLength + i) / rate));
         UCHAR encoded[8192];
-        void* input = pcm.data();
+        void* input[] = {pcm.data(), &metadata};
         void* output = encoded;
-        int inId = IN_AUDIO_DATA, outId = OUT_BITSTREAM_DATA, inSize = pcm.size() * sizeof(INT_PCM),
-            outSize = sizeof(encoded), inElement = sizeof(INT_PCM), outElement = 1;
-        AACENC_BufDesc in{1, &input, &inId, &inSize, &inElement},
+        int inIds[] = {IN_AUDIO_DATA, IN_METADATA_SETUP};
+        int inSizes[] = {static_cast<int>(pcm.size() * sizeof(INT_PCM)), sizeof(metadata)};
+        int inElements[] = {sizeof(INT_PCM), sizeof(metadata)};
+        int outId = OUT_BITSTREAM_DATA, outSize = sizeof(encoded), outElement = 1;
+        AACENC_BufDesc in{metadataMode == 0 ? 1 : 2, input, inIds, inSizes, inElements},
             sink{1, &output, &outId, &outSize, &outElement};
         AACENC_InArgs args{};
         args.numInSamples = pcm.size();
@@ -353,8 +362,40 @@ static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool compar
     }
 }
 
-static void saveLowerPce(const std::filesystem::path& dir, const std::string& layout, const Encoded& encoded) {
-    for (int limit : {3, 4}) {
+static void saveDrcAfterEldChange(const std::filesystem::path& dir, bool comparisonOnly,
+                                  const Encoded& eldV2, const Encoded& eldV2Sbr) {
+    for (int level : {17, 23, 29}) {
+        for (int mode : {1, 2}) {
+            auto lc = encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level);
+            const auto label = "eld_drc_" + std::to_string(level) + "_" + std::to_string(mode);
+            if (comparisonOnly) {
+                Session control;
+                control.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 26; ++i) control.frame(lc, i);
+                control.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                control.save(dir, label + "_fresh");
+                continue;
+            }
+            for (const std::string_view boundary : {"direct", "drain", "flush"}) {
+                Session s;
+                s.send(eldV2Sbr.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; ++i) s.frame(eldV2Sbr, i);
+                s.send(eldV2.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; ++i) s.frame(eldV2, i);
+                if (boundary == "drain") need(s.drain() == C2_OK, "drain before AAC-LC with DRC");
+                if (boundary == "flush") s.flushAndResume(stereo48);
+                s.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 26; ++i) s.frame(lc, i);
+                s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                s.save(dir, label + "_" + std::string(boundary));
+            }
+        }
+    }
+}
+
+static void saveLowerPce(const std::filesystem::path& dir, const std::string& layout, const Encoded& encoded,
+                         std::initializer_list<int> limits = {3, 4}) {
+    for (int limit : limits) {
         for (bool useAdts : {false, true}) {
             for (int ending = 0; ending < 3; ++ending) {
                 Session s(limit, useAdts);
@@ -1026,6 +1067,7 @@ int main(int argc, char** argv) {
             }
         }
         saveLowDelayCsdChanges(dir, comparisonOnly, eldV2, eldV2Sbr);
+        saveDrcAfterEldChange(dir, comparisonOnly, eldV2, eldV2Sbr);
         saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, 2);
         saveCsdChange("lc1_to_lc2", rear1, front, 1, 2);
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
@@ -1172,6 +1214,18 @@ int main(int argc, char** argv) {
                     std::copy(code.begin(), code.end(), positioned.end() - code.size());
                     saveLowerPce(dir, layout + "_" + height, combined(positioned, {&front, &rear2}));
                 }
+            }
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"back_3_top", hex("118004c40400010003ac6014")},
+                     {"back_3_bottom", hex("118004c40400010003aca05a")},
+                     {"side_3_top", hex("118004c44000010003ac6014")},
+                     {"side_3_bottom", hex("118004c44000010003aca05a")}}) {
+                saveLowerPce(dir, layout, combined(asc, {&frontLeft, &lowerMiddle}), {1, 2, 3});
+            }
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"mixed_back_floor_last", hex("118004c4080020008003ac080b")},
+                     {"mixed_back_floor_first", hex("118004c4080020008003ac20d3")}}) {
+                saveLowerPce(dir, layout, combined(asc, {&front, &rear1, &backRight}), {1, 2, 3, 4});
             }
             const auto allBack = combined(hex("118004c00800211000"), {&front, &rear2});
             const auto allSide = combined(hex("118004c08000211000"), {&front, &rear2});

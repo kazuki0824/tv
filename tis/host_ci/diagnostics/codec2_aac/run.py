@@ -462,16 +462,23 @@ def check_low_delay_csd_changes(baseline, patched):
             index = 0 if end == "flush" else 9
             check(len(actual[index:]) == 13 and [row[3:] for row in metadata[index:]] ==
                   [row[3:] for row in steady_meta], case + ": resumed low-delay PCM format or length changed")
-            if label in eld_v2:
-                check(actual[index:] == steady, case + ": new ELDv2 PCM differs from a fresh decoder")
-            else:
-                for n, (pcm, fixed, row) in enumerate(zip(actual[index:], steady, steady_meta, strict=True), start=1):
-                    width = row[4]
-                    for channel in range(width):
-                        reference = fixed[channel::width]
-                        observed = pcm[channel::width]
-                        check(not is_quiet(reference) and 100 * pcm_energy(observed) >= pcm_energy(reference),
-                              f"{case} AU {n}: low-delay AAC did not resume on channel {channel}")
+            check(actual[index:] == steady, case + ": resumed low-delay PCM differs from a fresh decoder")
+
+
+def check_drc_after_eld_change(baseline, patched):
+    for level in (17, 23, 29):
+        for mode in (1, 2):
+            label = f"eld_drc_{level}_{mode}"
+            fresh = read_works(baseline, label + "_fresh")
+            fixed_format = [row[3:] for row in rows(baseline, label + "_fresh")]
+            for boundary in ("direct", "drain", "flush"):
+                case = label + "_" + boundary
+                metadata = rows(patched, case)
+                check(len(metadata) == (27 if boundary == "flush" else 45),
+                      case + ": AAC-LC did not complete all work after ELDv2")
+                check([row[3:] for row in metadata[-27:]] == fixed_format and
+                      read_works(patched, case)[-27:] == fresh,
+                      case + ": AAC-LC DRC or PCM changed after reopening ELDv2")
 
 
 def check_csd_limit_changes(baseline, patched):
@@ -838,47 +845,64 @@ def check_height_pce(baseline, patched):
 
 
 def check_lower_pce(baseline, patched):
-    single = ("cpe_top", "cpe_bottom", "sce_top", "sce_bottom")
-    layouts = [case + suffix for case in single for suffix in ("", "_shift")]
-    layouts += [f"{position}_pair_{height}" for position in ("back", "side")
-                for height in ("normal", "top", "bottom")]
     front = read_works(baseline, "front_normal")
     rear = read_works(baseline, "rear2_normal")
-    for layout in layouts:
-        is_pair = "_pair_" in layout
-        frequency = 1180 if layout.endswith("_shift") else 300
+    center, left, right = (23170, 23170), (23170, 0), (0, 23170)
+    layouts = []
+    for layout in ("cpe_top", "cpe_bottom", "sce_top", "sce_bottom"):
+        for suffix, tone in (("", 300), ("_shift", 1180)):
+            layouts.append((layout + suffix, (tone, 520, 740, 960), (center, left, right, center), (3,)))
+    for position in ("back", "side"):
+        for height in ("normal", "top", "bottom"):
+            front_gain = 32768 if height == "normal" else 23170
+            layouts.append((f"{position}_pair_{height}", (300, 520, 740, 960),
+                            ((front_gain, 0), (0, front_gain), left, right), (3,)))
+        for height in ("top", "bottom"):
+            layouts.append((f"{position}_3_{height}", (300, 520, 740), (center, left, right), (1, 2)))
+    for position, tones in (("first", (300, 520, 960, 740)), ("last", (300, 520, 740, 960))):
+        layouts.append((f"mixed_back_floor_{position}", tones,
+                        ((32768, 0), (0, 32768), center, center), (1, 2, 3)))
+
+    for layout, tones, gains, limits in layouts:
+        channels = len(tones)
+        divisor = max(map(sum, zip(*gains)))
         for transport in ("raw", "adts"):
             for ending in range(3):
-                native = f"pce_lower_{layout}_4_{transport}_{ending}"
-                mixed = f"pce_lower_{layout}_3_{transport}_{ending}"
-                for case, geometry in ((native, (48000, 4, 0, 4096)), (mixed, (48000, 2, 0xC, 2048))):
-                    check([tuple(row[3:7]) for row in rows(patched, case) if row[6]] == [geometry] * 22,
-                          case + ": lower PCE output geometry changed")
-                original = read_works(patched, native)
-                stereo = read_works(patched, mixed)
-                check(all(is_quiet(work) for work in original[:2] + stereo[:2]),
-                      mixed + ": lower PCE pre-roll contains audio")
-                control = [front[10][::2], front[10][1::2], rear[10][::2], rear[10][1::2]]
-                tones = (frequency, 520, 740, 960)
-                for slot, hz in enumerate(tones):
-                    level = tone_power(original[10][slot::4], hz, skip=0)
-                    threshold = tone_power(control[slot], 300 if hz == 1180 else hz, skip=0)
-                    check(100 * level >= threshold and all(
-                        level > 100 * tone_power(original[10][slot::4], other, skip=0)
-                        for other in tones if other != hz
-                    ), f"{native}: {hz} Hz missing or out of order in native output")
-                for n, (pcm, compact) in enumerate(zip(original[:22], stereo[:22], strict=True), start=1):
-                    if is_pair:
-                        # 前方が上下層なら、後方・側方と同じ -3 dB の係数を使う。
-                        expected = pce4_downmix_reference(pcm, 2, 32768 if layout.endswith("_normal") else 23170)
-                    else:
+                native = f"pce_lower_{layout}_{channels}_{transport}_{ending}"
+                check([tuple(row[3:7]) for row in rows(patched, native) if row[6]] ==
+                      [(48000, channels, 0, 1024 * channels)] * 22,
+                      native + ": lower PCE native output geometry changed")
+                original = read_works(patched, native)[:22]
+                check(all(is_quiet(work) for work in original[:2]), native + ": lower PCE pre-roll contains audio")
+                for index, pcm in enumerate(original[2:], start=2):
+                    control = {300: front[index][::2], 520: front[index][1::2],
+                               740: rear[index][::2], 960: rear[index][1::2]}
+                    for slot, hz in enumerate(tones):
+                        source = pcm[slot::channels]
+                        level = tone_power(source, hz, skip=0)
+                        source_hz = 300 if hz == 1180 else hz
+                        threshold = tone_power(control[source_hz], source_hz, skip=0)
+                        check(100 * level >= threshold and all(
+                            level > 100 * tone_power(source, other, skip=0) for other in tones if other != hz
+                        ), f"{native} AU {index + 1}: {hz} Hz missing or out of order")
+                for limit in limits:
+                    mixed = f"pce_lower_{layout}_{limit}_{transport}_{ending}"
+                    width = min(limit, 2)
+                    geometry = (48000, width, 0x4 if width == 1 else 0xC, 1024 * width)
+                    check([tuple(row[3:7]) for row in rows(patched, mixed) if row[6]] == [geometry] * 22,
+                          mixed + ": lower PCE downmix output geometry changed")
+                    output = read_works(patched, mixed)[:22]
+                    check(all(is_quiet(work) for work in output[:2]), mixed + ": lower PCE pre-roll contains audio")
+                    for n, (pcm, compact) in enumerate(zip(original, output, strict=True), start=1):
                         expected = []
-                        for center, left, right, back in zip(pcm[::4], pcm[1::4], pcm[2::4], pcm[3::4], strict=True):
-                            expected.extend((int((center + left + back) / 3), int((center + right + back) / 3)))
-                    check(compact == expected, f"{mixed} AU {n}: lower PCE fold lost or moved a source")
-                    if n > 2:
-                        check(all(not is_quiet(compact[slot::2]) for slot in range(2)),
-                              f"{mixed} AU {n}: lower PCE fold is silent")
+                        for samples in zip(*(pcm[slot::channels] for slot in range(channels)), strict=True):
+                            left_sum = sum(value * gain[0] for value, gain in zip(samples, gains, strict=True))
+                            right_sum = sum(value * gain[1] for value, gain in zip(samples, gains, strict=True))
+                            if width == 1:
+                                expected.append(int((left_sum + right_sum) / (2 * divisor)))
+                            else:
+                                expected.extend((int(left_sum / divisor), int(right_sum / divisor)))
+                        check(compact == expected, f"{mixed} AU {n}: lower PCE fold lost or moved a source")
 
 
 def check_implicit_lc_boundaries(baseline, patched):
@@ -1075,6 +1099,7 @@ def validate(baseline, patched):
                   case + ": ELDv2 PCM or work metadata changed")
         check_eld_limit_changes(baseline, patched, name, length // 2)
     check_low_delay_csd_changes(baseline, patched)
+    check_drc_after_eld_change(baseline, patched)
     check_csd_limit_changes(baseline, patched)
     check_csd_boundaries(baseline, patched)
     check_pce_recovery_and_mixing(baseline, patched)
