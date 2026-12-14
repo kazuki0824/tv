@@ -116,8 +116,10 @@ def pcm_distance(first, second):
     return sum((left - right) ** 2 for left, right in zip(first, second, strict=True))
 
 
-def check_work_timing(actual, switched, steady, case):
-    for index, (output, fixed, expected) in enumerate(zip(actual, switched, steady[9:], strict=True), start=9):
+def check_work_timing(actual, switched, steady, metadata, case):
+    for index, (output, fixed, expected, row) in enumerate(zip(
+        actual, switched, steady[9:], metadata, strict=True
+    ), start=9):
         if not fixed or len(fixed) != len(expected):
             continue
         work = f"{case} work {index + 1}"
@@ -130,11 +132,14 @@ def check_work_timing(actual, switched, steady, case):
                 abs(left - right) <= 1 for left, right in zip(output, expected, strict=True)
             ), work + ": PCM moved between work timestamps")
         elif is_quiet(expected):
-            # 両対照で無音の位置は、同じworkの別区間に残響があっても保護する。
-            check(len(output) == len(expected) and all(
-                left != 0 or right != 0 or abs(value) <= 1
-                for value, left, right in zip(output, fixed, expected, strict=True)
-            ), work + ": quiet PCM moved between work timestamps")
+            # 別のチャンネルに音があるフレームでは、波形が偶然ゼロを横切る位置を無音と見なさない。
+            width = row[4]
+            check(len(output) == len(expected), work + ": quiet PCM length changed")
+            for start in range(0, len(expected), width):
+                stop = start + width
+                if not any(fixed[start:stop]) and not any(expected[start:stop]):
+                    check(all(abs(sample) <= 1 for sample in output[start:stop]),
+                          work + ": quiet PCM moved between work timestamps")
             if is_quiet(fixed):
                 check(is_quiet(output), work + ": quiet PCM moved between work timestamps")
             else:
@@ -173,7 +178,7 @@ def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None, 
     check_pcm_work_energy(tail, reference_tail, following, case,
                           steady=steady_works[9:] if steady_works is not None else None)
     if steady:
-        check_work_timing(pcm_works(tail, following), read_works(baseline, case)[9:], steady_works, case)
+        check_work_timing(pcm_works(tail, following), read_works(baseline, case)[9:], steady_works, following, case)
     return tail, reference_tail, following
 
 
@@ -457,6 +462,46 @@ def check_csd_limit_changes(baseline, patched):
                 check_source_tones(actual, fixed, expected, (tones,) * 2, work)
 
 
+def check_csd_boundaries(patched):
+    def audio_rows(case):
+        return [tuple(row[3:7]) for row in rows(patched, case) if row[6]]
+
+    def lc_format(rate, limit):
+        channels = min(limit, 2)
+        return rate, channels, 0x4 if channels == 1 else 0xC, 1024 * channels
+
+    for limit in range(2, 9):
+        for old, new in ((limit, 1), (1, limit)):
+            case = f"lc_rate_limit{old}-{new}"
+            check(audio_rows(case) == [lc_format(48000, old)] * 9 + [lc_format(44100, new)] * 13,
+                  case + ": rate and output limit changed the wrong works")
+            check(any(read_works(patched, case)[8]), case + ": old PCM lost at the CSD boundary")
+        if limit >= 3:
+            case = f"pce3_to_front_limit2-{limit}"
+            check(audio_rows(case) == [lc_format(48000, 2)] * 22,
+                  case + ": previous CSD inflated the new stream width")
+
+    for case, prefix, new_rate in (("lc_rate", "front_csd_prefix2", 44100),
+                                   ("pce3_to_front", "pce3_prefix2", 48000),
+                                   ("front_to_pce4", "front_csd_prefix2", 48000)):
+        for ending in ("eos", "drain"):
+            name = f"{case}_csd_{ending}"
+            check(audio_rows(name) == [lc_format(48000, 2)] * 9
+                  and read_pcm(patched, name) == read_pcm(patched, prefix), name + ": CSD changed old PCM")
+        name = f"{case}_csd_resume"
+        check(audio_rows(name) == [lc_format(new_rate, 2)] * 13 and any(read_pcm(patched, name)),
+              name + ": flush after CSD lost the new stream")
+
+    for limit in range(2, 9):
+        for new in (1, limit):
+            for ending in ("audio", "eos", "drain"):
+                reference = f"implicit_ps_resend{limit}-{new}_{ending}"
+                case = reference + "_csd"
+                check(read_pcm(patched, case) == read_pcm(patched, reference)
+                      and audio_rows(case) == audio_rows(reference), case + ": same ASC changed pending PCM")
+                check(any(read_works(patched, case)[8]), case + ": same ASC silenced the last old work")
+
+
 def validate(baseline, patched):
     fixtures = ["lc1", "lc2", "pce3", "pce4", "fixed3", "fixed4", "he", "ps", "implicit_ps", "front", "rear1", "rear2"]
     formats = {
@@ -489,6 +534,7 @@ def validate(baseline, patched):
                   case + ": ELDv2 PCM or work metadata changed")
         check_eld_limit_changes(baseline, patched, name, length // 2)
     check_csd_limit_changes(baseline, patched)
+    check_csd_boundaries(patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")
@@ -691,7 +737,8 @@ def validate(baseline, patched):
                         check_agreeing_works(actual_works[:9], fixed_works[:9],
                                              read_works(baseline, f"{name}_steady{old}")[:9], case)
                     if name == "pce4" and old < 8:
-                        check(result[:8 * 1024 * old] == pce4_mix[old][:8 * 1024 * old],
+                        prefix_samples = 9 * 1024 * old
+                        check(result[:prefix_samples] == pce4_mix[old][:prefix_samples],
                               case + ": old 2/2 output differs from independent front/rear PCM")
                     steady = name + (f"_steady{new}" if new < 8 else "_normal")
                     audio_tones = (300, 520, 740, 960)[:native_channels]
@@ -711,6 +758,9 @@ def validate(baseline, patched):
                             reference = pce4_mix[new][(i - 1) * samples:i * samples]
                             tracks = ((300, 740), (520, 960)) if channels == 2 else (audio_tones,)
                             check_source_tones(actual, reference, reference, tracks, work)
+                            if channels == 2:
+                                for tones in ((300, 520), (740, 960)):
+                                    check_ordered_tones(actual, reference, reference, work, tones=tones)
                             continue
                         if fixed_row[4] == channels and any(switched):
                             if channels == 2:

@@ -7,6 +7,7 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 
 #include "aacenc_lib.h"
 #include "aacdecoder_lib.h"
@@ -414,14 +415,12 @@ int main(int argc, char** argv) {
             }
         }
         auto saveCsdChange = [&](const std::string& name, const Encoded& first, const Encoded& second,
-                                 int limit = 8, bool keepsGeometry = false, int nextLimit = 0) {
+                                 int limit = 8, int nextLimit = 0) {
             Session switched(limit);
             switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; i++) switched.frame(first, i);
-            const auto beforeSwitch = flushDecodeCalls;
             if (nextLimit > 0) switched.intf->maxChannels = nextLimit;
             switched.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
-            if (keepsGeometry) need(flushDecodeCalls == beforeSwitch, "unchanged PCM geometry drained on CSD");
             for (int i = 9; i < 22; i++) switched.frame(second, i, i == 21);
             switched.save(dir, name);
         };
@@ -433,6 +432,73 @@ int main(int argc, char** argv) {
         const auto fixed4_44100 = encode(2, 4, 44100);
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
+        if (!comparisonOnly) {
+            const auto front44100 = encode(2, 2, 44100);
+            Session prefix(2);
+            prefix.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; ++i) prefix.frame(front, i, i == 8);
+            prefix.save(dir, "front_csd_prefix2");
+            auto feedSwitch = [&](const std::string& name, const Encoded& first, const Encoded& second,
+                                  int limit, int nextLimit) {
+                Session s(limit);
+                s.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; ++i) s.frame(first, i);
+                s.intf->maxChannels = nextLimit;
+                s.send(second.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 9; i < 22; ++i) s.frame(second, i);
+                s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                s.save(dir, name + std::to_string(limit) + "-" + std::to_string(nextLimit));
+            };
+            for (int limit = 2; limit <= 8; ++limit) {
+                feedSwitch("lc_rate_limit", front, front44100, limit, 1);
+                feedSwitch("lc_rate_limit", front, front44100, 1, limit);
+                if (limit >= 3) feedSwitch("pce3_to_front_limit", pce3, front, 2, limit);
+            }
+            for (const auto& [name, encoded, next] :
+                 std::vector<std::tuple<std::string, const Encoded*, const Encoded*>>{
+                     {"lc_rate", &front, &front44100}, {"pce3_to_front", &pce3, &front},
+                     {"front_to_pce4", &front, &pce4}}) {
+                for (const std::string_view ending : {"eos", "drain", "resume"}) {
+                    Session s(2);
+                    s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 9; ++i) s.frame(*encoded, i);
+                    s.send(next->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    if (ending == "drain") {
+                        need(s.drain() == C2_OK, "drain after CSD without a new AU");
+                    } else {
+                        if (ending == "resume") {
+                            s.flushAndResume(stereo48);
+                            for (int i = 9; i < 22; ++i) s.frame(*next, i);
+                        }
+                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    }
+                    s.save(dir, name + "_csd_" + std::string(ending));
+                }
+            }
+            for (int limit = 2; limit <= 8; ++limit) {
+                for (int nextLimit : {1, limit}) {
+                    for (const std::string_view ending : {"audio", "eos", "drain"}) {
+                        for (bool resend : {false, true}) {
+                            Session s(limit);
+                            s.send(implicitPs.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int i = 0; i < 9; ++i) s.frame(implicitPs, i);
+                            s.intf->maxChannels = nextLimit;
+                            if (resend) s.send(implicitPs.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            if (ending == "drain") {
+                                need(s.drain() == C2_OK, "drain after resending implicit PS CSD");
+                            } else {
+                                if (ending == "audio") {
+                                    for (int i = 9; i < 22; ++i) s.frame(implicitPs, i);
+                                }
+                                s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                            }
+                            s.save(dir, "implicit_ps_resend" + std::to_string(limit) + "-" +
+                                   std::to_string(nextLimit) + "_" + std::string(ending) + (resend ? "_csd" : ""));
+                        }
+                    }
+                }
+            }
+        }
         auto saveLimitChange = [&](const std::string& name, const Encoded& encoded, int old, int next,
                                    bool resendCsd = false) {
             Session limited(old);
@@ -476,8 +542,8 @@ int main(int argc, char** argv) {
                 saveFixedLimit(name + "_mono", *encoded, 1, 0, 22);
             }
         }
-        saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, false, 2);
-        saveCsdChange("lc1_to_lc2", rear1, front, 1, false, 2);
+        saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, 2);
+        saveCsdChange("lc1_to_lc2", rear1, front, 1, 2);
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"eld_v2", &eldV2}, {"eld_v2_sbr", &eldV2Sbr}}) {
             for (bool alternate : {false, true}) {
@@ -505,8 +571,8 @@ int main(int argc, char** argv) {
             }
         }
         const auto fixed6 = encode(2, 6, 48000);
-        saveCsdChange("fixed3_to_fixed4_limit2", fixed3, fixed4, 2, true);
-        saveCsdChange("fixed6_to_fixed3_limit1", fixed6, fixed3, 1, true);
+        saveCsdChange("fixed3_to_fixed4_limit2", fixed3, fixed4, 2);
+        saveCsdChange("fixed6_to_fixed3_limit1", fixed6, fixed3, 1);
         for (const auto& [name, aot] : std::vector<std::pair<std::string, int>>{{"ld", 23}, {"eld", 39}}) {
             const auto lowDelay = encode(aot, 1, 48000);
             saveCsdChange("fixed3_to_" + name, fixed3, lowDelay, 2);
