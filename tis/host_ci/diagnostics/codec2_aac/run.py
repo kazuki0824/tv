@@ -614,16 +614,21 @@ def check_csd_boundaries(baseline, patched):
             check(read_works(patched, case)[:9] == pce3_steady[:9], case + ": old PCE PCM changed at the CSD boundary")
             check_continuation(case, stereo48, stereo=True)
 
-    for layout in (0, 1):
+    for layout in range(9):
         for transport in ("raw", "adts"):
             label = f"pce_mix_change_{layout}_{transport}"
             prefix = read_works(patched, label + "_prefix")
-            for suffix in ("_switch", "_same"):
-                case = label + suffix
+            for next_layout in range(9):
+                case = f"{label}_to_{next_layout}"
+                reference = read_works(patched, f"pce_mix_change_{next_layout}_{transport}_steady")
+                check(not is_quiet(reference[9]), case + ": steady decode has no boundary signal")
                 check(audio_rows(case) == [lc_format(48000, 2)] * 22,
                       case + ": PCE downmix changed the output geometry")
-                check(read_works(patched, case)[:9] == prefix,
+                actual = read_works(patched, case)
+                check(actual[:9] == prefix,
                       case + ": old PCM was mixed with the new PCE layout")
+                check(actual[9:] == reference[9:],
+                      case + ": new PCM differs from the independent layout")
 
     drain_cases = sorted(baseline.glob("implicit_lc_drain_*.csv"))
     check(len(drain_cases) == 120, "missing non-EOS AAC drain comparisons")
@@ -631,12 +636,12 @@ def check_csd_boundaries(baseline, patched):
         case = expected.stem
         # 固定版の3/4chマスクは、復号結果と一致する既存のCDD向けマスクで照合する。
         masks = {3: 0x1C, 4: 0x41C}
-        fixed = rows(baseline, case)[9:]
-        observed = rows(patched, case)[9:]
+        fixed = rows(baseline, case)
+        observed = rows(patched, case)
         check(len(observed) == len(fixed) and all(
             a[:5] == f[:5] and a[6:] == f[6:] and a[5] == masks.get(a[4], f[5])
             for a, f in zip(observed, fixed)
-        ) and read_works(patched, case)[9:] == read_works(baseline, case)[9:],
+        ) and read_works(patched, case) == read_works(baseline, case),
               case + ": a repeated ASC after a non-EOS drain did not restore LC")
 
     for case, prefix, new_rate, independent in (

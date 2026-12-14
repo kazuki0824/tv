@@ -5750,14 +5750,40 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
-    fun withdrawalMatchRecoveryPublishesEitDualMonoRemoval() {
+    fun withdrawalMatchRecoveryPublishesEitDualMonoRemoval() = verifyAacSignalingPublication(dualMono = false, failures = 1)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun withdrawalMatchRecoveryRepublishesUnchangedEit() = verifyAacSignalingPublication(dualMono = true, failures = 1)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun pendingWithdrawalRepublishesOnAacInput() = verifyAacSignalingPublication(dualMono = true, failures = 2, failuresAfterSi = 1)
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun lateAscMatchRecoveryRepublishesUnchangedEit() =
+        verifyAacSignalingPublication(dualMono = true, failures = 1, initialAsc = null, nextAsc = "118004c80000001000")
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun ascCommentMatchRecoveryRepublishesUnchangedEit() =
+        verifyAacSignalingPublication(dualMono = true, failures = 2, nextAsc = "118004c8000000100141")
+
+    private fun verifyAacSignalingPublication(
+        dualMono: Boolean,
+        failures: Int,
+        failuresAfterSi: Int = 0,
+        initialAsc: String? = "118004c80000001000",
+        nextAsc: String? = null,
+    ) {
         registerAacDecoder()
         Fixture(RuntimeEnvironment.getApplication()).use { fixture ->
             val initial = fixture.audioSelection()
             val audio =
                 requireNotNull(initial.audio).copy(
                     componentTag = 0x10,
-                    codecFacts = AribCodecFacts(audioConfigHex = "118004c80000001000"),
+                    codecFacts = AribCodecFacts(audioConfigHex = initialAsc),
                 )
             val selection = initial.copy(video = null, audio = audio, audioDualMono = true)
             val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
@@ -5769,7 +5795,8 @@ class PlaybackFilterAdmissionTest {
             val physical = TunerSelectionPolicy.trackIdForAudio(audio)
             val sub = "$physical:sub"
             val published = observeRouteAudioNotifications(session, fixture.pipeline, sub)
-            fixture.feedAac(aacBytes("fff84c000320047ca9a09900000002014100c8000016400038"))
+            val frame = aacBytes("fff84c000320047ca9a09900000002014100c8000016400038")
+            fixture.feedAac(frame)
             fixture.applyAacPcmFormat(48_000, acceptDualMono = true)
             refreshAudioTracks(session)
             assertTrue(fixture.selectAudio(session, sub))
@@ -5778,18 +5805,24 @@ class PlaybackFilterAdmissionTest {
             val track = ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack")
             val native = Shadow.extract<DualMonoAudioTrack>(track)
             assertEquals(AudioTrack.DUAL_MONO_MODE_RR, native.modes.last())
-            val withdrawn = audio.copy(codecFacts = AribCodecFacts())
-            val service = installAudioLayoutEvent(session, withdrawn, channelConfiguration = null, dualMono = false)
+            val updated = audio.copy(codecFacts = AribCodecFacts(audioConfigHex = nextAsc))
+            val service = installAudioLayoutEvent(session, updated, channelConfiguration = null, dualMono = dualMono)
             published.clear()
-            AacProbeBoundary.failMixdownComparisons.set(1)
+            AacProbeBoundary.failMixdownComparisons.set(failures)
             try {
                 refreshAudioTracks(session)
-                assertEquals(0, AacProbeBoundary.failMixdownComparisons.get())
+                assertEquals(failuresAfterSi, AacProbeBoundary.failMixdownComparisons.get())
                 assertEquals(listOf("一覧:$physical", "選択:null"), published)
                 assertTrue(invokeMaybeStartPlayback(session, service))
                 drainRouteAudioNotifications(session)
-                assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, native.modes.last())
-                assertEquals("選択:$physical", published.last())
+                if (failuresAfterSi > 0) {
+                    assertEquals("選択:null", published.last())
+                    fixture.feedAac(frame)
+                    drainRouteAudioNotifications(session)
+                }
+                val mode = if (dualMono) AudioTrack.DUAL_MONO_MODE_RR else AudioTrack.DUAL_MONO_MODE_OFF
+                assertEquals(mode, native.modes.last())
+                assertEquals("選択:${if (dualMono) sub else physical}", published.last())
                 assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             } finally {
                 AacProbeBoundary.failMixdownComparisons.set(0)

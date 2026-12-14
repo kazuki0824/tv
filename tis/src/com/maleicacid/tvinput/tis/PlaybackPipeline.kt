@@ -1527,8 +1527,12 @@ class PlaybackPipeline(
                     audioDualMono = selection.audioDualMono,
                     audioChannelConfiguration = configuration,
                 )
-            if (decoder != null && current.audioDualMono != selection.audioDualMono) {
-                decoder.updateEitPresentation(selection.audioDualMono)
+            val eitChanged = current.audioDualMono != selection.audioDualMono
+            if (eitChanged) {
+                decoder?.updateEitPresentation(selection.audioDualMono)
+            }
+            if (decoder != null && !withdrawalPending && (updatedAudio != null || eitChanged)) {
+                // 構成を照合できず解除した選択も、同じ再生世代で再評価する。
                 onAudioPresentationChanged(playbackGeneration)
             }
             true
@@ -3374,9 +3378,11 @@ class PlaybackPipeline(
             val format = verifiedAacInputConfiguration ?: return false
             val verified = format.audioSpecificConfig
             val matches = matchWithdrawnAacConfiguration(configured, verified) ?: return false
-            pendingAacWithdrawal = false
             configuredAacMatchesInput = matches
-            if (!matches) {
+            if (matches) {
+                completeAacWithdrawal()
+            } else {
+                pendingAacWithdrawal = false
                 restartAfterUnsignaledAacMismatch(format)
             }
             return matches
@@ -4028,7 +4034,13 @@ class PlaybackPipeline(
 
         private fun recordUnsignaledAacMatch(matches: Boolean?) {
             if (matches != null) configuredAacMatchesInput = matches
-            if (matches == true && verifiedAacInputConfiguration == null) pendingAacWithdrawal = false
+            if (matches == true && verifiedAacInputConfiguration == null) completeAacWithdrawal()
+        }
+
+        private fun completeAacWithdrawal() {
+            if (!pendingAacWithdrawal) return
+            pendingAacWithdrawal = false
+            onAudioPresentationChanged(generation)
         }
 
         private fun restartForDetectedAacConfiguration(
@@ -4038,7 +4050,7 @@ class PlaybackPipeline(
             val asc = format.audioSpecificConfig
             val changed = !sameInBandAacConfiguration(configured, asc)
             configuredAacMatchesInput = !changed
-            if (!changed) pendingAacWithdrawal = false
+            if (!changed) completeAacWithdrawal()
             return changed && restartPlaybackWithAacConfiguration(generation, format)
         }
 
@@ -4092,7 +4104,7 @@ class PlaybackPipeline(
         }
 
         fun presentationOutput(pid: TsPid): AudioPresentationOutput? {
-            if (audioTrack == null || (!selectable && appliedPresentation != null)) return null
+            if (audioTrack == null || pendingAacWithdrawal || (!selectable && appliedPresentation != null)) return null
             return AudioPresentationOutput(pid, selectable, appliedPresentation)
         }
 

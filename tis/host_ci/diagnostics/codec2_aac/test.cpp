@@ -457,10 +457,20 @@ static void saveLowerPce(const std::filesystem::path& dir, const std::string& la
     }
 }
 
-static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& front, const Encoded& rear) {
+static void savePceMixChanges(const std::filesystem::path& dir) {
+    // 切替直後のworkには、境界より前に始まる音も含まれる。
+    const auto front = encode(2, 2, 48000, 2, 0, {}, 7);
+    const auto rear = encode(2, 2, 48000, 2, 440, {}, 7);
     const std::array placements{
         combined(hex("118004c40400211000"), {&front, &rear}),
+        combined(hex("118004c44000211000"), {&front, &rear}),
         combined(hex("118004c80000211000"), {&front, &rear}),
+        combined(hex("118004c40400211003ac20d3"), {&front, &rear}),
+        combined(hex("118004c40400211003ac6014"), {&front, &rear}),
+        combined(hex("118004c40400211003aca05a"), {&front, &rear}),
+        combined(hex("118004c44000211003ac20d3"), {&front, &rear}),
+        combined(hex("118004c44000211003ac6014"), {&front, &rear}),
+        combined(hex("118004c44000211003aca05a"), {&front, &rear}),
     };
     for (size_t layout = 0; layout < placements.size(); ++layout) {
         const auto& first = placements[layout];
@@ -470,14 +480,18 @@ static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& f
             prefix.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; ++i) prefix.frame(first, i, i == 8);
             prefix.save(dir, name + "_prefix");
-            for (bool change : {false, true}) {
-                const auto& next = placements[change ? 1 - layout : layout];
+            Session steady(3, useAdts);
+            steady.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; ++i) steady.frame(first, i, i == 21);
+            steady.save(dir, name + "_steady");
+            for (size_t nextLayout = 0; nextLayout < placements.size(); ++nextLayout) {
+                const auto& next = placements[nextLayout];
                 Session switched(3, useAdts);
                 switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 9; ++i) switched.frame(first, i);
                 switched.send(next.asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 9; i < 22; ++i) switched.frame(next, i, i == 21);
-                switched.save(dir, name + (change ? "_switch" : "_same"));
+                switched.save(dir, name + "_to_" + std::to_string(nextLayout));
             }
         }
     }
@@ -1038,7 +1052,7 @@ int main(int argc, char** argv) {
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
         if (!comparisonOnly) {
-            savePceMixChanges(dir, front, rear2);
+            savePceMixChanges(dir);
             Session prefix(2);
             prefix.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; ++i) prefix.frame(front, i, i == 8);
