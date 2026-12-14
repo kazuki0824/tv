@@ -155,7 +155,7 @@ class SetupActivity :
         if (epgTargets == null) {
             epgTargets =
                 DailyEpgSchedule.addSettings(this, layout) { action ->
-                    checks?.verify(action) ?: action(null)
+                    checks?.verify(action = action) ?: action(null)
                 }
             layout.addView(diagnosticsView)
         }
@@ -259,7 +259,7 @@ class SetupActivity :
     private inner class SetupInputChecks(
         private val id: String,
     ) {
-        private var pendingScan: ScanState? = null
+        @Volatile private var pendingScan: ScanState? = null
         private var finishPending = false
 
         fun startOrRetry() {
@@ -280,25 +280,25 @@ class SetupActivity :
             target: ScanState,
             action: (String) -> Unit,
         ) {
-            val pending = pendingScan
-            val sameTarget =
-                if (target is ScanState.Running && pending is ScanState.Running) {
-                    target.sameScan(pending)
-                } else {
-                    target === pending
-                }
-            if (sameTarget || finishPending) return
+            if (target.matchesScanAction(pendingScan) || finishPending) return
             pendingScan = target
-            verify { verified ->
+            verify(isRequestCurrent = { scanActionIsCurrent(target) }) { verified ->
                 if (pendingScan !== target) return@verify
                 pendingScan = null
                 if (verified != null && setupRequest?.published != true) action(verified)
             }
         }
 
+        private fun scanActionIsCurrent(target: ScanState): Boolean =
+            pendingScan === target && target.matchesScanAction(ChannelScanManager.currentState())
+
+        private fun ScanState.matchesScanAction(other: ScanState?): Boolean =
+            if (this is ScanState.Running) sameScan(other as? ScanState.Running) else this === other
+
         fun finishPublished() {
             if (finishPending) return
             finishPending = true
+            pendingScan = null
             epgTargets?.setCompleting(true)
             verify { verified ->
                 finishPending = false
@@ -311,15 +311,20 @@ class SetupActivity :
             }
         }
 
-        fun verify(action: (String?) -> Unit) {
+        fun verify(
+            isRequestCurrent: () -> Boolean = { true },
+            action: (String?) -> Unit,
+        ) {
             val wasAvailable = inputAvailable
             inputWorker.execute {
                 // 失効後もUIでの後始末は行い、未着手のBinder呼び出しだけを省く。
-                val own = checks === this && TisInputIdResolver.isOwnInputId(applicationContext, id)
+                val own =
+                    checks === this && isRequestCurrent() && TisInputIdResolver.isOwnInputId(applicationContext, id)
                 runOnUiThread {
                     // 先行する照合で入力を失ったら、待機していた操作を復帰時に実行しない。
                     val lost = wasAvailable && !inputAvailable
-                    val current = checks === this && intent.resolveInputId() == id && !lost
+                    val sameInput = checks === this && intent.resolveInputId() == id && !lost
+                    val current = sameInput && isRequestCurrent()
                     if (!current || isFinishing || isDestroyed) {
                         action(null)
                     } else {

@@ -239,9 +239,17 @@ class SetupInputCheckTest : SetupActivityTest() {
     @Test
     fun newCancelDuringPreviousLookupStillTargetsTheNewScan() {
         verifyCancelAcrossScans(pressAgain = true)
+        verifyCancelAcrossScans(pressAgain = true, failAt = 1)
+        verifyCancelAcrossScans(pressAgain = true, failAt = 2)
+        verifyCancelAcrossScans(pressAgain = true, failAt = 1, lastGeneration = 9)
     }
 
-    private fun verifyCancelAcrossScans(pressAgain: Boolean) {
+    private fun verifyCancelAcrossScans(
+        pressAgain: Boolean,
+        failAt: Int? = null,
+        lastGeneration: Int = 8,
+    ) {
+        lookup = { true }
         publish(running)
         owner.set(ActiveScanTask(7, running.purpose, context))
         openSetup().use { controller ->
@@ -250,31 +258,51 @@ class SetupInputCheckTest : SetupActivityTest() {
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
-            val next = ActiveScanTask(8, running.purpose, context)
+            val lookups = AtomicInteger()
+            val main = shadowOf(Looper.getMainLooper())
             lookup = {
                 check(Looper.myLooper() !== Looper.getMainLooper())
-                entered.countDown()
-                release.await(5, TimeUnit.SECONDS)
+                val call = lookups.incrementAndGet()
+                if (call == 1) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                if (call == failAt) throw TransactionTooLargeException()
+                true
             }
             try {
                 check(cancel.performClick() && entered.await(5, TimeUnit.SECONDS))
                 Thread { publish(ScanState.Failed("選局拒否", 7, running.purpose)) }.apply { start() }.join()
-                shadowOf(Looper.getMainLooper()).idle()
+                main.idle()
                 check("選局拒否" in status.text && !cancel.isEnabled)
-                owner.set(next)
-                publish(running.copy(generation = 8))
-                shadowOf(Looper.getMainLooper()).idle()
-                check(cancel.isEnabled)
-                if (pressAgain) {
-                    check(cancel.requestFocus())
-                    check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
-                    check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
-                }
+                replaceScansWhileLookupIsPending(cancel, 8..lastGeneration, pressAgain)
             } finally {
                 release.countDown()
             }
             activity.awaitInput()
-            check(next.cancelRequested.get() == pressAgain)
+            check(checkNotNull(owner.get()).cancelRequested.get() == (pressAgain && failAt != 2))
+            check(("テレビ入力を確認できません" in status.text) == (failAt == 2))
+            check(lookups.get() == if (pressAgain) 2 else 1)
+        }
+    }
+
+    private fun replaceScansWhileLookupIsPending(
+        cancel: Button,
+        generations: IntRange,
+        pressAgain: Boolean,
+    ) {
+        val main = shadowOf(Looper.getMainLooper())
+        for (generation in generations) {
+            owner.set(ActiveScanTask(generation, running.purpose, context))
+            publish(running.copy(generation = generation))
+            main.idle()
+            check(cancel.isEnabled)
+            if (pressAgain) {
+                check(cancel.requestFocus())
+                check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+                check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+                main.idle()
+            }
         }
     }
 

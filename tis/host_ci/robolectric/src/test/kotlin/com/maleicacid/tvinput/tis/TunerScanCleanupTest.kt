@@ -438,7 +438,19 @@ class TunerScanCleanupTest {
         try {
             ReflectionHelpers.setField(manager, "state", failure)
             check(!finishSetupScan(7) && attempts.get() == 1)
-            check(startSetupScan(activity) == null)
+            val staleDrained = CompletableFuture<Unit>()
+            var rejected = 0
+            check(
+                manager.startIfIdle(activity, "test", ScanState.Idle(6)) {
+                    check(it == null && !Thread.holdsLock(manager))
+                    rejected++
+                } == null,
+            )
+            check(rejected == 1)
+            manager.prepareEpgRefresh { staleDrained.complete(Unit) }
+            staleDrained.get(5, TimeUnit.SECONDS)
+            check(attempts.get() == 1 && owner.get() === task)
+            check(startSetupScan(activity, failure) == null)
             manager.prepareEpgRefresh { firstRetry.complete(Unit) }
             firstRetry.get(5, TimeUnit.SECONDS)
             shadowOf(Looper.getMainLooper()).idle()
@@ -553,8 +565,11 @@ class TunerScanCleanupTest {
         }
     }
 
-    private fun startSetupScan(activity: SetupActivity): SetupScanRequest? =
-        ChannelScanManager.startIfIdle(activity, "test") { failure ->
+    private fun startSetupScan(
+        activity: SetupActivity,
+        expectedState: ScanState? = null,
+    ): SetupScanRequest? =
+        ChannelScanManager.startIfIdle(activity, "test", expectedState) { failure ->
             ReflectionHelpers.callInstanceMethod<Unit>(
                 activity,
                 "onScanStartRejected",

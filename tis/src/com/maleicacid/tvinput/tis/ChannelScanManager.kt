@@ -103,7 +103,7 @@ object ChannelScanManager {
         @Volatile var engine: AutoCloseable? = null
     }
 
-    // 呼出しごとの受付結果。taskなし・failureなしは既存scanによる拒否であり、状態として保持しない。
+    // 呼出しごとの受付結果。taskなし・failureなしの拒否は走査状態として保持しない。
     private data class ScanAdmission(
         val task: ActiveScanTask?,
         val failure: ScanState.Failed? = null,
@@ -156,9 +156,10 @@ object ChannelScanManager {
 
     /** 新しいschedulerを設けず、既存のscan/live受付時に未完了の所有だけを再試行する。 */
     private fun retryPendingRelease() {
+        val scanOwner = activeTask.get()
         executor.execute {
             activeLiveSessions.forEach { it.retryReleaseIfPending() }
-            activeTask.get()?.takeIf { it.closing }?.let { finishScanIfCurrent(it.generation) }
+            scanOwner?.takeIf { it.closing }?.let { finishScanIfCurrent(it.generation) }
         }
     }
 
@@ -192,19 +193,22 @@ object ChannelScanManager {
         }
     }
 
-    @Suppress("MaxLineLength", "ReturnCount")
+    @Suppress("MaxLineLength")
     internal fun startIfIdle(
         context: Context,
         inputId: String,
         expectedState: ScanState? = null,
         onRejected: (ScanState.Failed?) -> Unit = {},
     ): SetupScanRequest? {
-        retryPendingRelease()
         val appContext = context.applicationContext
         val admission =
             synchronized(this) {
-                if (expectedState != null && state !== expectedState) return null
-                beginScan(ScanPurpose.SETUP_SCAN, appContext)
+                if (expectedState != null && state !== expectedState) {
+                    ScanAdmission(null)
+                } else {
+                    retryPendingRelease()
+                    beginScan(ScanPurpose.SETUP_SCAN, appContext)
+                }
             }
         val task =
             admission.task ?: run {
