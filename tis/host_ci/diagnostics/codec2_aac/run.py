@@ -683,10 +683,47 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 metadata = rows(patched, case)
                 check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
                       case + ": damaged HE work retained the old channel limit")
-                check(not is_quiet(read_works(patched, case)[-2]), case + ": HE did not recover")
+                restored = read_works(patched, case)[9 + damaged:-1]
+                for index, pcm in enumerate(restored, start=10 + damaged):
+                    for channel in range(width):
+                        check(not is_quiet(pcm[channel::width]),
+                              f"{case} AU {index}: HE did not recover on channel {channel}")
 
 
-def check_height_pce(patched):
+def check_pending_pce_after_flush(baseline, patched):
+    for kind in range(3):
+        for limit in (1, 2, 8):
+            width = min(limit, 2)
+            for transport in ("raw", "adts"):
+                for drain in ("", "_drain"):
+                    case = f"pce_accepted_before_flush_{kind}_{limit}_{transport}{drain}"
+                    actual = read_works(patched, case)
+                    reference = read_works(baseline, case)
+                    check(work_format(patched, case) == work_format(baseline, case),
+                          case + ": restoring PCE after flush changed format or work length")
+                    check(len(actual) == 14 and not actual[-1], case + ": resumed HE or EOS work missing")
+                    for index, (pcm, fixed) in enumerate(zip(actual[:-1], reference[:-1], strict=True), start=1):
+                        for channel in range(width):
+                            level = pcm_energy(pcm[channel::width])
+                            control = pcm_energy(fixed[channel::width])
+                            check(100 * level >= control and not is_quiet(pcm[channel::width]),
+                                  f"{case} AU {index}: accepted PCE was lost on channel {channel}")
+
+
+def check_height_pce(baseline, patched):
+    for channels in (3, 4):
+        for limit in range(1, channels):
+            for transport in ("raw", "adts"):
+                for ending in range(3):
+                    case = f"pce_bottom_back_{channels}_{limit}_{transport}_{ending}"
+                    control = f"pce_bottom_back_{channels}_{min(limit, 2)}_{transport}_{ending}"
+                    check(work_format(patched, case) == work_format(baseline, control),
+                          case + ": lower rear downmix changed format or work length")
+                    pcm = read_pcm(patched, case)
+                    reference = read_pcm(baseline, control)
+                    check(not is_quiet(reference) and pcm == reference,
+                          case + ": lower rear downmix did not preserve the fixed decoder audio")
+
     for ending in range(3):
         for tone, other in ((740, 1180), (1180, 740)):
             native = f"pce_height_4_{ending}_{tone}"
@@ -698,13 +735,23 @@ def check_height_pce(patched):
                       case + ": height output format or channel limit changed")
             original = read_works(patched, native)
             compact = read_works(patched, mixed)
+            native_tones = (300, 520, 960, tone)
             for index in range(2, 22):
-                reference = tone_power(original[index][3::4], tone, skip=0)
-                for channel in range(2):
+                work = f"{mixed} AU {index + 1}"
+                source = original[index]
+                check_tone_tracks(source, source, tuple((value,) for value in native_tones),
+                                  f"{native} AU {index + 1}", separation=100)
+                for channel, (own, opposite) in enumerate(((300, 520), (520, 300))):
                     pcm = compact[index][channel::2]
-                    power = tone_power(pcm, tone, skip=0)
-                    check(100 * power >= reference and power > 10 * tone_power(pcm, other, skip=0),
-                          f"{mixed} AU {index + 1}: {tone} Hz front-height signal missing on channel {channel}")
+                    for frequency in (own, 960, tone):
+                        slot = native_tones.index(frequency)
+                        reference = tone_power(source[slot::4], frequency, skip=0)
+                        check(100 * tone_power(pcm, frequency, skip=0) >= reference,
+                              f"{work}: {frequency} Hz missing on channel {channel}")
+                    check(tone_power(pcm, own, skip=0) > 100 * tone_power(pcm, opposite, skip=0),
+                          f"{work}: left and right no longer separated on channel {channel}")
+                    check(tone_power(pcm, tone, skip=0) > 10 * tone_power(pcm, other, skip=0),
+                          f"{work}: front-height signal has the wrong frequency on channel {channel}")
 
 
 def check_implicit_lc_boundaries(baseline, patched):
@@ -905,7 +952,8 @@ def validate(baseline, patched):
     check_pce_recovery_and_mixing(baseline, patched)
     check_continuing_implicit_he(baseline, patched)
     check_implicit_he_reconfiguration(baseline, patched)
-    check_height_pce(patched)
+    check_pending_pce_after_flush(baseline, patched)
+    check_height_pce(baseline, patched)
     check_implicit_lc_boundaries(baseline, patched)
     check_implicit_to_explicit_sbr(baseline, patched)
     check_restored_aac_core(baseline, patched)

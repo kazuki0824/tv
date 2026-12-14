@@ -163,9 +163,11 @@ struct Session {
         intf->maxChannels = limit;
         intf->adts = adts;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
+            const auto pending = works.find(frame);
+            if (pending == works.end()) return;  // SimpleC2Component::finish ignores work outside the pending queue.
             need(completedFrames.count(frame) == 0, "work completed twice");
-            need(works.at(frame)->workletsProcessed == 0, "completed work overwritten");
-            fill(works.at(frame));
+            need(pending->second->workletsProcessed == 0, "completed work overwritten");
+            fill(pending->second);
             recordCompletion(frame);
         };
         if (resetBeforeStart) decoder.onReset();
@@ -238,12 +240,11 @@ struct Session {
             std::copy(bytes.begin(), bytes.end(), block->storage->begin());
             w->input.buffers.push_back(createLinearBuffer(block, 0, bytes.size()));
         }
-        works[id] = std::move(w);
         expectedResults.emplace(id, expected);
-        decoder.process(works[id], pool);
-        if (works[id]->workletsProcessed == 1 && completedFrames.count(id) == 0) {
-            recordCompletion(id);
-        }
+        decoder.process(w, pool);
+        const bool completed = w->workletsProcessed == 1;
+        works.emplace(id, std::move(w));
+        if (completed) recordCompletion(id);
         return id;
     }
     uint64_t frame(const Encoded& e, int index, bool eos = false) {
@@ -577,6 +578,56 @@ int main(int argc, char** argv) {
         const auto implicitHeStereo = encode(5, 2, 48000, 0);
         const std::array<const Encoded*, 3> implicitStreams{&implicitPs, &implicitHeMono, &implicitHeStereo};
         const std::array<const Encoded*, 3> explicitStreams{&ps, &monoHe, &he};
+        for (size_t kind = 0; kind < implicitStreams.size(); ++kind) {
+            auto stream = *implicitStreams[kind];
+            const bool stereoCore = kind == 2;
+            const auto oldCsd = hex(stereoCore ? "1300058400002000" : "1300058400000000");
+            const auto newCsd = hex(stereoCore ? "1300058400002200" : "1300058400000200");
+            stream.adtsChannels = 0;
+            for (bool useAdts : {false, true}) {
+                for (int limit : {1, 2, 8}) {
+                    for (bool drainBeforeFlush : {false, true}) {
+                        Session s(limit, useAdts);
+                        s.send(oldCsd, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int au = 0; au < 9; ++au) s.frame(stream, au);
+                        s.send(newCsd, C2FrameData::FLAG_CODEC_CONFIG);
+                        if (drainBeforeFlush) need(s.drain() == C2_OK, "drain after PCE before flush");
+                        s.flushAndResume(s.deliveredFormat);
+                        for (int au = 9; au < 22; ++au) {
+                            auto payload = stream.frames.at(au);
+                            need((payload.front() & 0x1E) == 0, "unexpected original channel element tag");
+                            payload.front() |= 2; // CPE/SCE tag 0 becomes 1.
+                            s.send(useAdts ? adts(payload, 0, stream.adtsRate) : payload);
+                        }
+                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        s.save(dir, "pce_accepted_before_flush_" + std::to_string(kind) + "_" +
+                               std::to_string(limit) + (useAdts ? "_adts" : "_raw") +
+                               (drainBeforeFlush ? "_drain" : ""));
+                    }
+                }
+            }
+        }
+        const auto bottomBack = combined(hex("118004c40400200003ac20d3"), {&front, &rear1});
+        const auto lowerRear = encode(2, 1, 48000, 2, 660);
+        const auto lowerFront = encode(2, 1, 48000);
+        const auto lowerMiddle = encode(2, 2, 48000, 2, 220);
+        const auto bottomBack4 = combined(hex("118004c8040001008003ac080b"), {&lowerFront, &lowerMiddle, &lowerRear});
+        for (const auto* source : {&bottomBack, &bottomBack4}) {
+            for (bool useAdts : {false, true}) {
+                for (int limit : {1, 2, 3}) {
+                    if (limit == 3 && (comparisonOnly || source->channels != 4)) continue;
+                    for (int ending = 0; ending < 3; ++ending) {
+                        Session s(limit, useAdts);
+                        s.send(source->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int au = 0; au < 22; ++au) s.frame(*source, au, au == 21 && ending == 0);
+                        if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        if (ending == 2) need(s.drain() == C2_OK, "drain PCE with lower rear channel");
+                        s.save(dir, "pce_bottom_back_" + std::to_string(source->channels) + "_" + std::to_string(limit) +
+                               (useAdts ? "_adts_" : "_raw_") + std::to_string(ending));
+                    }
+                }
+            }
+        }
         if (comparisonOnly) {
             for (size_t i = 0; i < implicitStreams.size(); ++i) {
                 for (int limit = 1; limit <= 8; ++limit) {
