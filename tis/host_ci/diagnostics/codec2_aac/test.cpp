@@ -42,8 +42,13 @@ static void need(bool ok, const char* message) {
     if (!ok)
         throw std::runtime_error(message);
 }
+struct EldEncoding {
+    int sbrRatio = -1;
+    int frameSamples = 0;
+    bool surround = true;
+};
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
-                      bool eldDualRateSbr = false, std::optional<int> pulseFrame = std::nullopt) {
+                      EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -51,14 +56,16 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
     };
     set(AACENC_AOT, aot);
     set(AACENC_SAMPLERATE, rate);
-    const bool eldV2 = aot == AOT_ER_AAC_ELD && channels == 2;
+    const bool eldV2 = aot == AOT_ER_AAC_ELD && channels == 2 && eld.surround;
     set(AACENC_CHANNELMODE, eldV2 ? static_cast<int>(MODE_212) : channels);
     set(AACENC_CHANNELORDER, 1);
     set(AACENC_BITRATE, aot == 29 ? 32000 : (eldV2 ? 64000 : 48000 * channels));
-    if (eldV2) {
-        set(AACENC_GRANULE_LENGTH, 512);
-        set(AACENC_SBR_MODE, eldDualRateSbr ? 1 : 0);
-        if (eldDualRateSbr) set(AACENC_SBR_RATIO, 2);
+    if (eldV2 || eld.frameSamples > 0) {
+        set(AACENC_GRANULE_LENGTH, eld.frameSamples > 0 ? eld.frameSamples : 512);
+    }
+    if (aot == AOT_ER_AAC_ELD && (eldV2 || eld.sbrRatio >= 0)) {
+        set(AACENC_SBR_MODE, eld.sbrRatio > 0);
+        if (eld.sbrRatio > 0) set(AACENC_SBR_RATIO, eld.sbrRatio);
     }
     set(AACENC_TRANSMUX, 0);
     set(AACENC_SIGNALING_MODE, signaling);
@@ -293,6 +300,75 @@ struct Session {
         }
     }
 };
+static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool comparisonOnly,
+                                   const Encoded& eldV2, const Encoded& eldV2Sbr) {
+    const auto saveTransition = [&](const std::string& label, const Encoded& from, const Encoded& to,
+                                    int oldLimit, int newLimit, bool audioAfterChange) {
+        if (comparisonOnly) {
+            for (bool prefix : {true, false}) {
+                Session control(prefix ? oldLimit : newLimit);
+                const auto& stream = prefix ? from : to;
+                const int end = prefix ? 9 : 22;
+                control.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = prefix ? 0 : 9; i < end; ++i) control.frame(stream, i, i == end - 1);
+                control.save(dir, label + (prefix ? "_prefix" : "_fresh"));
+            }
+        }
+        for (const std::string_view end : {"eos", "drain", "flush"}) {
+            // 固定版の切替対照は、新旧とも取得できるSBR解除の条件に絞る。
+            if (comparisonOnly && (label != "eld_v2_switch_remove_sbr_8_8" || end != "eos")) continue;
+            Session s(oldLimit);
+            s.send(from.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; ++i) s.frame(from, i);
+            s.intf->maxChannels = newLimit;
+            s.send(to.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            if (end == "flush") s.flushAndResume(s.deliveredFormat);
+            if (audioAfterChange || end == "flush") {
+                for (int i = 9; i < 22; ++i) s.frame(to, i);
+            }
+            if (end == "drain") need(s.drain() == C2_OK, "drain after low-delay AAC change");
+            else s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+            s.save(dir, label + "_" + std::string(end));
+        }
+    };
+    const auto eldV2Sbr44 = encode(AOT_ER_AAC_ELD, 2, 44100, 2, 0, {2});
+    const auto eldV2Sbr480 = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {2, 480});
+    for (const auto& [change, from, to] : std::vector<std::tuple<std::string, const Encoded*, const Encoded*>>{
+             {"remove_sbr", &eldV2Sbr, &eldV2}, {"add_sbr", &eldV2, &eldV2Sbr},
+             {"rate", &eldV2Sbr44, &eldV2Sbr}, {"length", &eldV2Sbr, &eldV2Sbr480}}) {
+        for (const auto [oldLimit, newLimit] : {std::pair{8, 8}, std::pair{2, 1}, std::pair{1, 2}}) {
+            const std::string label = "eld_v2_switch_" + change + "_" + std::to_string(oldLimit) + "_" +
+                    std::to_string(newLimit);
+            saveTransition(label, *from, *to, oldLimit, newLimit, true);
+        }
+    }
+    const auto eldSbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {1, 512, false});
+    const auto eld = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {0, 512, false});
+    const auto ld = encode(AOT_ER_AAC_LD, 2, 48000);
+    for (const auto& [format, to] : {std::pair{"eld", &eld}, std::pair{"ld", &ld}}) {
+        for (int limit : {1, 2, 8}) {
+            const std::string label = std::string("eld_single_rate_to_") + format + "_" + std::to_string(limit);
+            saveTransition(label, eldSbr, *to, limit, limit, false);
+        }
+    }
+}
+
+static void saveLowerPce(const std::filesystem::path& dir, const std::string& layout, const Encoded& encoded) {
+    for (int limit : {3, 4}) {
+        for (bool useAdts : {false, true}) {
+            for (int ending = 0; ending < 3; ++ending) {
+                Session s(limit, useAdts);
+                s.send(encoded.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int au = 0; au < 22; ++au) s.frame(encoded, au, au == 21 && ending == 0);
+                if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                if (ending == 2) need(s.drain() == C2_OK, "drain PCE with lower back or side");
+                s.save(dir, "pce_lower_" + layout + "_" + std::to_string(limit) +
+                       (useAdts ? "_adts_" : "_raw_") + std::to_string(ending));
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const bool comparisonOnly = argc == 3 && std::string_view(argv[2]) == "--baseline";
@@ -317,7 +393,7 @@ int main(int argc, char** argv) {
                    implicitPs = encode(29, 2, 48000, 0);
         const auto monoHe = encode(5, 1, 48000);
         const auto eldV2 = encode(AOT_ER_AAC_ELD, 2, 48000);
-        const auto eldV2Sbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, true);
+        const auto eldV2Sbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {2});
         const std::vector<std::pair<std::string, const Encoded*>> fixtures{
             {"lc1", &lc1},
             {"lc2", &lc2},
@@ -395,8 +471,8 @@ int main(int argc, char** argv) {
             if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
             if (ending == 2) need(s.drain() == C2_OK, "drain after resuming AAC");
         };
-        const auto hePulse = encode(5, 1, 48000, 0, 0, false, 5);
-        const auto psPulse = encode(29, 2, 48000, 0, 0, false, 4);
+        const auto hePulse = encode(5, 1, 48000, 0, 0, {}, 5);
+        const auto psPulse = encode(29, 2, 48000, 0, 0, {}, 4);
         for (const auto* source : {&hePulse, &psPulse}) {
             for (bool usePce : {false, true}) {
                 const auto asc = usePce ? hex("1300058400000000") : source->asc;
@@ -949,6 +1025,7 @@ int main(int argc, char** argv) {
                 saveFixedLimit(name + "_mono", *encoded, 1, 0, 22);
             }
         }
+        saveLowDelayCsdChanges(dir, comparisonOnly, eldV2, eldV2Sbr);
         saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, 2);
         saveCsdChange("lc1_to_lc2", rear1, front, 1, 2);
         for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
@@ -1072,6 +1149,28 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                }
+            }
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"cpe_top", hex("118004c8040001008003ac58bc")},
+                     {"cpe_bottom", hex("118004c8040001008003aca862")}}) {
+                saveLowerPce(dir, layout, combined(asc, {&frontLeft, &lowerMiddle, &backRight}));
+                saveLowerPce(dir, layout + "_shift", combined(asc, {&higherFront, &lowerMiddle, &backRight}));
+            }
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"sce_top", hex("118004cc040000110c03ac5696")},
+                     {"sce_bottom", hex("118004cc040000110c03acaa6c")}}) {
+                saveLowerPce(dir, layout, combined(asc, {&frontLeft, &frontRight, &rear1, &backRight}));
+                saveLowerPce(dir, layout + "_shift", combined(asc, {&higherFront, &frontRight, &rear1, &backRight}));
+            }
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"back_pair", hex("118004c40400211003ac20d3")},
+                     {"side_pair", hex("118004c44000211003ac20d3")}}) {
+                for (const auto& [height, code] : std::array<std::pair<const char*, Bytes>, 3>{{
+                         {"normal", hex("20d3")}, {"top", hex("6014")}, {"bottom", hex("a05a")}}}) {
+                    auto positioned = asc;
+                    std::copy(code.begin(), code.end(), positioned.end() - code.size());
+                    saveLowerPce(dir, layout + "_" + height, combined(positioned, {&front, &rear2}));
                 }
             }
             const auto allBack = combined(hex("118004c00800211000"), {&front, &rear2});
