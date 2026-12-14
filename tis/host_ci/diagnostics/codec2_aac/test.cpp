@@ -575,7 +575,8 @@ int main(int argc, char** argv) {
             } else {
                 failedFlush.flushAndResume(stereo48);
                 need(failedFlush.deliveredFormat == stereo48, "resume format query");
-                failedFlush.send(ps.frames.at(9), 0, C2_CORRUPTED);
+                const auto resumedWork = failedFlush.send(ps.frames.at(9), 0, C2_CORRUPTED);
+                need(failedFlush.completedFrames.count(resumedWork) == 1, "work did not complete after failed flush");
             }
             need(flushDecodeFailures == 0, "flush retry did not reach FDK");
         }
