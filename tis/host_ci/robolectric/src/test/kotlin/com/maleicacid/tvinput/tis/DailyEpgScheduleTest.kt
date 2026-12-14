@@ -85,8 +85,8 @@ class DailyEpgScheduleTest {
             check(ShadowAlertDialog.getLatestAlertDialog()?.isShowing != true && button.isEnabled)
             input = "test"
             queryEmptyChannels(activity, button)
-            selection.setAvailable(false)
-            selection.setAvailable(true)
+            selection.setInput(null)
+            selection.setInput("test")
             main.idle()
             check(ShadowAlertDialog.getLatestAlertDialog()?.isShowing != true && button.isEnabled)
             for (action in listOf(DialogInterface.BUTTON_POSITIVE, DialogInterface.BUTTON_NEUTRAL)) {
@@ -104,10 +104,10 @@ class DailyEpgScheduleTest {
             main.idle()
             val old = ShadowAlertDialog.getLatestAlertDialog()
             check(old.isShowing)
-            selection.setAvailable(false)
+            selection.setInput(null)
             main.idle()
             check(!old.isShowing && prefs.getStringSet("services", null) == saved)
-            selection.setAvailable(true)
+            selection.setInput("test")
             queryEmptyChannels(activity, button)
             main.idle()
             val fresh = ShadowAlertDialog.getLatestAlertDialog()
@@ -166,6 +166,66 @@ class DailyEpgScheduleTest {
     }
 
     @Test
+    fun confirmedSelectionSurvivesPauseOnlyWithTheSameInputOnResume() {
+        try {
+            for (action in listOf(DialogInterface.BUTTON_POSITIVE, DialogInterface.BUTTON_NEUTRAL)) {
+                checkPausedSave(action, restored = true)
+                checkPausedSave(action, restored = false)
+            }
+        } finally {
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+        }
+    }
+
+    private fun checkPausedSave(
+        action: Int,
+        restored: Boolean,
+    ) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var saving = false
+        var available = true
+        val input =
+            registerSetupInput {
+                if (saving) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                available
+            }
+        val controller = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent())
+        try {
+            val activity = controller.setup().awaitInput().get()
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
+            val prefs = activity.createDeviceProtectedStorageContext().getSharedPreferences("daily_epg", 0)
+            val saved = setOf("1/2/3")
+            prefs.edit().putStringSet("services", saved).apply()
+            queryEmptyChannels(activity, targets)
+            activity.awaitInput()
+            saving = true
+            ShadowAlertDialog.getLatestAlertDialog().getButton(action).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            check(entered.await(5, TimeUnit.SECONDS))
+            controller.pause()
+            release.countDown()
+            activity.awaitInput()
+            check(prefs.getStringSet("services", null) == saved)
+            available = restored
+            controller.resume().awaitInput()
+            val expected =
+                when {
+                    !restored -> saved
+                    action == DialogInterface.BUTTON_POSITIVE -> emptySet()
+                    else -> null
+                }
+            check(prefs.getStringSet("services", null) == expected)
+        } finally {
+            release.countDown()
+            controller.close()
+        }
+    }
+
+    @Test
     fun lostAndRestoredInputCannotStartOverlappingChannelQueries() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
@@ -190,8 +250,8 @@ class DailyEpgScheduleTest {
             val worker = started.get(5, TimeUnit.SECONDS)
             try {
                 repeat(3) {
-                    selection.setAvailable(false)
-                    selection.setAvailable(true)
+                    selection.setInput(null)
+                    selection.setInput("input.test")
                     button.performClick()
                     check(!button.isEnabled)
                 }

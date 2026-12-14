@@ -103,6 +103,7 @@ internal object DailyEpgSchedule {
         private val activity: Activity,
         private val verifyInput: ((String?) -> Unit) -> Unit,
     ) {
+        private var pendingSave: ((String?) -> Unit)? = null
         private var discardResult = false
         private var dialog: AlertDialog? = null
         val button =
@@ -118,19 +119,34 @@ internal object DailyEpgSchedule {
                 }
             }
 
-        fun setAvailable(available: Boolean) {
-            button.visibility = if (available) Button.VISIBLE else Button.GONE
-            if (!available) {
-                button.cancelPendingInputEvents()
-                button.isPressed = false
-                // 問い合わせ中は古い結果だけを無効にし、応答が届くまで次の取得を許可しない。
-                discardResult = true
+        fun pause() {
+            button.visibility = Button.GONE
+            button.cancelPendingInputEvents()
+            button.isPressed = false
+            discardResult = true
+            dialog?.hide()
+        }
+
+        fun setInput(id: String?) {
+            if (id == null) {
+                pause()
                 if (dialog != null) {
                     dialog?.dismiss()
                     dialog = null
                     button.isEnabled = true
                 }
+            } else {
+                button.visibility = Button.VISIBLE
+                dialog?.show()
             }
+            finishSave(id)
+        }
+
+        private fun finishSave(id: String?) {
+            val save = pendingSave ?: return
+            pendingSave = null
+            button.isEnabled = true
+            save(id)
         }
 
         private fun chooseChannels(id: String) {
@@ -164,15 +180,17 @@ internal object DailyEpgSchedule {
             keys: Set<String>?,
         ) {
             if (source !== dialog) return
-            // 決定後の自動dismissで再取得を許さず、照合完了までボタンを無効に保つ。
+            // 決定済みの選択だけを同じ画面に残し、一時停止を挟んだら再開時の照合で確定する。
             dialog = null
-            verifyInput { current ->
-                button.isEnabled = true
-                if (!discardResult && current == id) {
+            pendingSave = { current ->
+                if (current == id) {
                     val editor = preferences(activity).edit()
                     if (keys == null) editor.remove("services") else editor.putStringSet("services", keys)
                     editor.apply()
                 }
+            }
+            verifyInput { current ->
+                if (button.visibility == Button.VISIBLE) finishSave(current)
             }
         }
 

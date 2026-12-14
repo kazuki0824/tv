@@ -66,7 +66,7 @@ class SetupActivity :
                 onEnabledClick {
                     val retry = !inputAvailable
                     val state = ChannelScanManager.currentState()
-                    checks?.scanAction { id ->
+                    checks?.scanAction(state) { id ->
                         if (!retry && isEnabled && state === ChannelScanManager.currentState()) {
                             val accepted = ChannelScanManager.startIfIdle(this@SetupActivity, id, ::onScanStartRejected)
                             if (accepted != null) setupRequest = accepted
@@ -80,7 +80,7 @@ class SetupActivity :
                 isEnabled = false
                 onEnabledClick {
                     val running = displayedScan ?: return@onEnabledClick
-                    checks?.scanAction {
+                    checks?.scanAction(running) {
                         if (isEnabled) ChannelScanManager.cancelIfCurrent(running.generation, running.purpose)
                     }
                 }
@@ -91,7 +91,7 @@ class SetupActivity :
         layout.addView(cancelButton)
         setContentView(layout.inSafeScrollArea())
         progressBar.visibility = View.GONE
-        statusView.text = "テレビ入力を確認しています。"
+        statusView.text = CHECKING_INPUT
     }
 
     override fun onResume() {
@@ -108,6 +108,15 @@ class SetupActivity :
 
     override fun onPause() {
         checks = null
+        ChannelScanManager.removeListener(this)
+        inputAvailable = false
+        displayedScan = null
+        scanButton.cancelPendingInputEvents()
+        scanButton.isPressed = false
+        scanButton.isEnabled = false
+        progressBar.visibility = View.GONE
+        statusView.text = CHECKING_INPUT
+        epgTargets?.pause()
         super.onPause()
     }
 
@@ -124,11 +133,11 @@ class SetupActivity :
         }
         val first = epgTargets == null
         if (first) epgTargets = DailyEpgSchedule.addSettings(this, layout, ::verifyInput)
-        if (!first && inputAvailable == available) return
+        if (inputAvailable && available) return
         inputAvailable = available
         scanButton.cancelPendingInputEvents()
         scanButton.isPressed = false
-        epgTargets?.setAvailable(available)
+        epgTargets?.setInput(inputId.takeIf { available })
         if (available) {
             scanButton.text = START_SCAN
             ChannelScanManager.addListener(this)
@@ -200,14 +209,25 @@ class SetupActivity :
     private inner class SetupInputChecks(
         private val id: String,
     ) {
-        private var scanPending = false
+        private var pendingScan: ScanState? = null
         private var finishPending = false
 
-        fun scanAction(action: (String) -> Unit) {
-            if (scanPending || finishPending) return
-            scanPending = true
+        fun scanAction(
+            target: ScanState,
+            action: (String) -> Unit,
+        ) {
+            val pending = pendingScan
+            val sameTarget =
+                if (target is ScanState.Running && pending is ScanState.Running) {
+                    target.generation == pending.generation && target.purpose == pending.purpose
+                } else {
+                    target === pending
+                }
+            if (sameTarget || finishPending) return
+            pendingScan = target
             verify { verified ->
-                scanPending = false
+                if (pendingScan !== target) return@verify
+                pendingScan = null
                 if (verified != null && setupRequest?.published != true) action(verified)
             }
         }
@@ -245,6 +265,7 @@ class SetupActivity :
     }
 
     companion object {
+        private const val CHECKING_INPUT = "テレビ入力を確認しています。"
         private const val START_SCAN = "チャンネルスキャン開始"
         private const val CONTENT_PADDING_DP = 24
         private const val STATUS_TEXT_SIZE_SP = 18f
@@ -259,7 +280,7 @@ class SetupActivity :
 
     override fun onDestroy() {
         inputWorker.shutdownNow()
-        epgTargets?.setAvailable(false)
+        epgTargets?.setInput(null)
         ChannelScanManager.removeListener(this)
         super.onDestroy()
     }

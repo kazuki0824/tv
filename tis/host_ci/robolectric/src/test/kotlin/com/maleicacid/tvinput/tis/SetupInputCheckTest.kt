@@ -4,10 +4,18 @@
 package com.maleicacid.tvinput.tis
 
 import android.app.Activity
+import android.app.Application
+import android.app.job.JobParameters
 import android.content.Context
+import android.media.tv.ITvInputManager
+import android.media.tv.TvInputInfo
+import android.media.tv.TvInputManager
 import android.os.Looper
 import android.os.TransactionTooLargeException
+import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
+import android.widget.ProgressBar
 import android.widget.TextView
 import com.maleicacid.tvinput.tis.ChannelScanManager.ActiveScanTask
 import org.junit.After
@@ -18,9 +26,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 abstract class SetupActivityTest {
@@ -64,6 +75,89 @@ abstract class SetupActivityTest {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class SetupInputCheckTest : SetupActivityTest() {
+    class InitialLookupFailure : Application() {
+        var failOnCreate = false
+        val calls = AtomicInteger()
+
+        override fun getSystemService(name: String): Any? {
+            if (name != TV_INPUT_SERVICE || !failOnCreate) return super.getSystemService(name)
+            return TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<TvInputInfo> {
+                        calls.incrementAndGet()
+                        throw TransactionTooLargeException("初回の入力一覧取得失敗")
+                    }
+                },
+                0,
+            )
+        }
+    }
+
+    @Test
+    @Config(application = InitialLookupFailure::class)
+    fun setupLeavesCheckingStateWhenTvInputManagerConstructionFails() {
+        val app = context as InitialLookupFailure
+        app.failOnCreate = true
+        openSetup().use { controller ->
+            val activity = controller.get()
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            check(app.calls.get() == 1 && !start.isEnabled && "不正な設定要求" in status.text)
+            app.failOnCreate = false
+            controller.pause().resume().awaitInput()
+            check(start.isEnabled)
+        }
+    }
+
+    @Test
+    @Config(application = InitialLookupFailure::class)
+    fun periodicJobFinishesWhenTvInputManagerConstructionFails() {
+        val app = context as InitialLookupFailure
+        val job = Robolectric.buildService(PeriodicEpgRefreshJobService::class.java).create().get()
+        val drained = CountDownLatch(1)
+        app.failOnCreate = true
+        check(job.onStartJob(Shadow.newInstanceOf(JobParameters::class.java)))
+        ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+        check(drained.await(5, TimeUnit.SECONDS))
+        shadowOf(Looper.getMainLooper()).idle()
+        check(app.calls.get() == 1 && Shadow.extract<ShadowJobService>(job).getIsJobFinished())
+    }
+
+    @Test
+    fun resumeWaitsForTheSameInputBeforeShowingNewProgress() {
+        publish(running)
+        openSetup().use { controller ->
+            val activity = controller.get()
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val bar = ReflectionHelpers.getField<ProgressBar>(activity, "progressBar")
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
+            val progress = SetupScanProgress(44, 125, JapanIsdbScanPlan.isdbtUhf13To62().first())
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            controller.pause()
+            lookup = {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                false
+            }
+            try {
+                controller.resume()
+                check(entered.await(5, TimeUnit.SECONDS))
+                publish(running.copy(generation = 8, progress = progress))
+                check("UHF" !in status.text && bar.visibility == View.GONE)
+                check(!cancel.isEnabled && !targets.isShown)
+            } finally {
+                release.countDown()
+            }
+            activity.awaitInput()
+            check("確認できません" in status.text && !cancel.isEnabled)
+            lookup = { true }
+            controller.pause().resume().awaitInput()
+            check("44 / 125" in status.text && cancel.isEnabled && targets.isShown)
+        }
+    }
+
     @Test
     fun failedInputLookupDeniesActionsAndPreservesThePublishedRequest() {
         val fail = { throw TransactionTooLargeException("一覧取得失敗") }
@@ -111,6 +205,15 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     fun pendingCancelLookupAllowsFailureRenderingAndCannotCancelTheNextScan() {
+        verifyCancelAcrossScans(pressAgain = false)
+    }
+
+    @Test
+    fun newCancelDuringPreviousLookupStillTargetsTheNewScan() {
+        verifyCancelAcrossScans(pressAgain = true)
+    }
+
+    private fun verifyCancelAcrossScans(pressAgain: Boolean) {
         publish(running)
         owner.set(ActiveScanTask(7, running.purpose, context))
         openSetup().use { controller ->
@@ -133,14 +236,16 @@ class SetupInputCheckTest : SetupActivityTest() {
                 owner.set(next)
                 publish(running.copy(generation = 8))
                 check(cancel.isEnabled)
+                if (pressAgain) {
+                    check(cancel.requestFocus())
+                    check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+                    check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+                }
             } finally {
                 release.countDown()
             }
             activity.awaitInput()
-            check(!next.cancelRequested.get())
-            cancel.performClick()
-            activity.awaitInput()
-            check(next.cancelRequested.get())
+            check(next.cancelRequested.get() == pressAgain)
         }
     }
 
