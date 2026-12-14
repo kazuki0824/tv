@@ -149,7 +149,7 @@ jobs:
           from pathlib import Path
 
           report = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest/TEST-com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest.xml")
-          for name, expected in (("TerrestrialEitFilterBudgetTest", 9), ("SectionMetricsBoundaryTest", 3), ("SetupScanProgressTest", 7), ("SetupScanInteractionTest", 5), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
+          for name, expected in (("TerrestrialEitFilterBudgetTest", 9), ("SectionMetricsBoundaryTest", 3), ("SetupScanProgressTest", 9), ("SetupScanInteractionTest", 9), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
               migrated = ET.parse(report.with_name(f"TEST-com.maleicacid.tvinput.tis.{name}.xml")).getroot()
               assert migrated.get("tests") == str(expected), migrated.attrib
               assert migrated.get("failures") == "0" and migrated.get("errors") == "0", migrated.attrib
@@ -225,7 +225,8 @@ jobs:
                                                                 "initialScanRegistersTheSameCandidateAfterSdtRetransmission"}, name
               if name == "RealTsConsecutiveScanTest":
                   assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
-                                                                  "previousCandidateSdtCallbackResumesDuringNextCollection"}, name
+                                                                  "previousCandidateSdtCallbackResumesDuringNextCollection",
+                                                                  "rejectedSecondTuneRetiresProgressBeforeRollback"}, name
               print(f"{name}: {len(cases)} passed")
               if name == "RealTsCaptionFactTest":
                   caption_metrics = (suite.findtext("system-out") or "").splitlines()

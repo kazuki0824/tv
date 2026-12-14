@@ -23,7 +23,7 @@ class DailyEpgScheduleTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val layout = LinearLayout(activity)
-            DailyEpgSchedule.addSettings(activity, layout, "input.test")
+            DailyEpgSchedule.addSettings(activity, layout) { "input.test" }
             val button = layout.getChildAt(1) as Button
             val resolver = shadowOf(activity.applicationContext.contentResolver)
             val main = shadowOf(Looper.getMainLooper())

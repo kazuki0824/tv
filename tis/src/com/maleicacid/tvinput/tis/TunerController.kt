@@ -595,13 +595,14 @@ class TunerController(
         val success: Boolean get() = source != null && resultCode == Tuner.RESULT_SUCCESS
     }
 
-    internal fun prepareBsCandidateSource(): BsFrontendSelectionResult =
+    // 中止時は次のfrontendを要求せず、SDKの選択失敗とは区別する。
+    internal fun prepareBsCandidateSource(isCancelled: () -> Boolean): BsFrontendSelectionResult? =
         callOnController {
-            prepareBsCandidateSourceOnController()
+            prepareBsCandidateSourceOnController(isCancelled)
         }
 
     @Suppress("LongMethod", "ReturnCount")
-    private fun prepareBsCandidateSourceOnController(): BsFrontendSelectionResult {
+    private fun prepareBsCandidateSourceOnController(isCancelled: () -> Boolean): BsFrontendSelectionResult? {
         if (tunerCloseFailure != null) {
             return BsFrontendSelectionResult(null, Tuner.RESULT_UNKNOWN_ERROR, "Tuner.close失敗後は資源解放未確定のため再利用不可")
         }
@@ -668,6 +669,7 @@ class TunerController(
                         Tuner.RESULT_UNKNOWN_ERROR,
                         "frontend一覧と選択候補が一致しません id=${candidate.frontendId}",
                     )
+            if (isCancelled()) return null
             val result =
                 runCatching { tunerInstance.applyFrontend(info) }.getOrElse { error ->
                     return BsFrontendSelectionResult(

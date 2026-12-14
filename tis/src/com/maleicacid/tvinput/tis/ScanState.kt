@@ -10,7 +10,7 @@ enum class ScanPurpose {
 data class SetupScanProgress(
     val completed: Int,
     val total: Int,
-    // 全物理チャンネルの走査が済み、結果を反映している間は選局対象がない。
+    // 結果の反映中と途中失敗による新規登録の取り消し中には選局対象がない。
     val candidate: ScanCandidate?,
 )
 

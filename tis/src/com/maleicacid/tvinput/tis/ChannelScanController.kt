@@ -201,6 +201,7 @@ class ChannelScanController(
         var published = 0
         var successfulCandidates = 0
         var scannedCandidates = 0
+        var completedChannels = 0
         var terminalFailure: ScanTerminal? = null
         val insertedChannelIds = linkedSetOf<Long>()
         val initialBrowsablePendingChannelIds = linkedSetOf<Long>()
@@ -292,10 +293,10 @@ class ChannelScanController(
         }
 
         try {
-            scanLoop@ for ((index, candidate) in candidates.withIndex()) {
+            scanLoop@ for (candidate in candidates) {
                 if (cancelled.get() || terminalResourceLostObserved) break
                 // BSの探索と同一周波数の全TSを合わせて一つの物理チャンネルとして数える。
-                onProgress(SetupScanProgress(index, candidates.size, candidate))
+                onProgress(SetupScanProgress(completedChannels, candidates.size, candidate))
                 if (cancelled.get() || terminalResourceLostObserved) break
                 val executionCandidates =
                     if (
@@ -303,7 +304,7 @@ class ChannelScanController(
                         candidate.streamSelector == com.maleicacid.tvinput.common.StreamSelector.NONE
                     ) {
                         if (bsCandidateSource == null) {
-                            val selection = tunerController.prepareBsCandidateSource()
+                            val selection = tunerController.prepareBsCandidateSource(cancelled::get) ?: break@scanLoop
                             if (cancelled.get() || terminalResourceLostObserved) break@scanLoop
                             if (!selection.success) {
                                 val message =
@@ -361,6 +362,8 @@ class ChannelScanController(
                 for (executionCandidate in executionCandidates) {
                     if (!scanExecutionCandidate(executionCandidate)) break@scanLoop
                 }
+                if (terminalResourceLostObserved) break
+                completedChannels++
             }
         } catch (error: Exception) {
             val failure = setupScanInternalFailure(error)
@@ -378,9 +381,9 @@ class ChannelScanController(
                     resourceLost = terminalResourceLostObserved,
                     terminalFailure = terminalFailure,
                 )
-            // 中止の受付を閉じてから、全候補の処理完了と結果の反映開始を知らせる。
-            if (terminal.outcome == ScanTerminalOutcome.COMPLETED && candidates.isNotEmpty()) {
-                onProgress(SetupScanProgress(candidates.size, candidates.size, null))
+            // 反映・取り消しのどちらもProviderを待つ前に選局表示を終了する。受理済みの中止表示は保つ。
+            if (terminal.outcome != ScanTerminalOutcome.CANCELLED && candidates.isNotEmpty()) {
+                onProgress(SetupScanProgress(completedChannels, candidates.size, null))
             }
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(

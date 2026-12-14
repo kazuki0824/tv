@@ -3,6 +3,8 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.Context
 import android.content.pm.ProviderInfo
 import android.media.tv.TvContract
@@ -47,19 +49,36 @@ class RealTsConsecutiveScanTest {
     @Test(timeout = 60000)
     fun previousCandidateSdtCallbackResumesDuringNextCollection() = scanPair(true)
 
+    @Test(timeout = 60000)
+    fun rejectedSecondTuneRetiresProgressBeforeRollback() = scanPair(delayLastSdt = false, rejectSecond = true)
+
     // 同一scanと旧callbackの寿命を一つのtry/finallyで管理する。
     @Suppress("LongMethod", "NestedBlockDepth")
-    private fun scanPair(delayLastSdt: Boolean) {
+    private fun scanPair(
+        delayLastSdt: Boolean,
+        rejectSecond: Boolean = false,
+    ) {
         val (expected, sections) = realTsSections()
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val provider = TvProviderVisibilityTransactionTest.VisibilityProvider()
+        val deleting = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val provider =
+            object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
+                override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+                    if (rejectSecond && operations.any { it.isDelete }) {
+                        assertEquals(3, operations.count { it.isDelete })
+                        deleting.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                    }
+                    return super.applyBatch(operations)
+                }
+            }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val first = TunerFrontendLeaseTransitionTest.terrestrial()
         val second = first.copy(displayChannel = "14", frequencyHz = FrequencyHz(479_142_857L))
         val worker = Executors.newFixedThreadPool(2)
         val tuned = Semaphore(0)
-        val resume = CountDownLatch(1)
         val boundary = TunerFrontendLeaseTransitionTest.NativeTuner
         boundary.successfulTunes = true
         boundary.onTuneRequest = { tuned.release() }
@@ -72,7 +91,10 @@ class RealTsConsecutiveScanTest {
                     val updates = mutableListOf<SetupScanProgress>()
                     val job =
                         worker.submit<ChannelScanController.ScanResult> {
-                            scan.startInitialScan(listOf(first, second)) { updates += it }
+                            scan.startInitialScan(listOf(first, second)) {
+                                updates += it
+                                if (rejectSecond && it.candidate == second) boundary.successfulTunes = false
+                            }
                         }
                     try {
                         advanceUntil("候補13の選局") { tuned.tryAcquire() }
@@ -99,6 +121,19 @@ class RealTsConsecutiveScanTest {
                         }
                         verifyRequiredSi(engine, first)
                         advanceUntil("候補14の選局") { tuned.tryAcquire() }
+                        if (rejectSecond) {
+                            check(deleting.await(5, TimeUnit.SECONDS))
+                            assertEquals(SetupScanProgress(1, 2, null), updates.last())
+                            check(!scan.requestCancelScan())
+                            registeredChannels(context, first)
+                            resume.countDown()
+                            val result = job.get(5, TimeUnit.SECONDS)
+                            val rejected = ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED
+                            assertEquals(rejected, result.terminal.outcome)
+                            val writer = TvProviderWriter(context, "real-ts-setup")
+                            check(writer.existingChannelsResult().getOrThrow().isEmpty())
+                            return
+                        }
                         assertTrue(tuner.currentGeneration() > generation)
                         assertEquals(1, oldShadow.closes)
                         val rows = registeredChannels(context, first)

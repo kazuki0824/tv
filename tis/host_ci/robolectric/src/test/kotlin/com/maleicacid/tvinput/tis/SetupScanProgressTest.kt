@@ -9,6 +9,7 @@ import android.graphics.Insets
 import android.media.tv.ITvInputManager
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.frontend.FrontendStatus
 import android.os.Looper
 import android.view.KeyEvent
@@ -194,30 +195,74 @@ class SetupScanProgressTest {
         }
     }
 
-    @Test
-    fun cancellationDuringBsProgressSkipsFrontendAcquisition() {
+    private fun withBsScan(test: (ChannelScanController, NativeTuner) -> Unit) {
         val context = RuntimeEnvironment.getApplication()
         AribSiEngine(context).use { engine ->
             ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
-                val sdk = checkNotNull(NativeTuner.current)
-                val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands()) { check(scan.requestCancelScan()) }
-                check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
-                check(sdk.applied.isEmpty() && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+                test(scan, checkNotNull(NativeTuner.current))
             }
         }
     }
 
     @Test
+    fun cancellationDuringBsProgressSkipsFrontendAcquisition() {
+        withBsScan { scan, sdk ->
+            val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands()) { check(scan.requestCancelScan()) }
+            check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+            check(sdk.applied.isEmpty() && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+        }
+    }
+
+    @Test
     fun cancellationDuringBsFrontendAcquisitionSkipsStreamDiscovery() {
-        val context = RuntimeEnvironment.getApplication()
-        AribSiEngine(context).use { engine ->
-            ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
-                val sdk = checkNotNull(NativeTuner.current)
-                sdk.frontendCapabilities = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
-                sdk.onFrontendApplied = { check(scan.requestCancelScan()) }
+        withBsScan { scan, sdk ->
+            sdk.frontendCapabilities = mapOf(7 to intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS))
+            sdk.applyResult = {
+                check(scan.requestCancelScan())
+                Tuner.RESULT_SUCCESS
+            }
+            val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands())
+            check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+            check(sdk.applied.size == 1 && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+        }
+    }
+
+    @Test
+    fun bsCancellationDuringListingOrUnavailableFrontendStopsBeforeNextApply() {
+        for (duringListing in listOf(true, false)) {
+            withBsScan { scan, sdk ->
+                val attempts = mutableListOf<Int>()
+                val dynamic = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
+                sdk.frontendCapabilities = mapOf(7 to dynamic, 8 to intArrayOf())
+                if (duringListing) sdk.onFrontendList = { check(scan.requestCancelScan()) }
+                sdk.applyResult = { id ->
+                    attempts += id
+                    check(scan.requestCancelScan())
+                    Tuner.RESULT_UNAVAILABLE
+                }
                 val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands())
                 check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
-                check(sdk.applied.size == 1 && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+                check(attempts == if (duringListing) emptyList() else listOf(7))
+                check(sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun bsRetriesDynamicFrontendsBeforeFallingBackToStaticCandidates() {
+        val dynamic = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
+        for (dynamicAvailable in listOf(true, false)) {
+            withBsScan { scan, sdk ->
+                val attempts = mutableListOf<Int>()
+                sdk.frontendCapabilities = mapOf(7 to dynamic, 8 to intArrayOf(), 9 to dynamic)
+                sdk.applyResult = { id ->
+                    attempts += id
+                    if (id == 8 || (id == 9 && dynamicAvailable)) Tuner.RESULT_SUCCESS else Tuner.RESULT_UNAVAILABLE
+                }
+                scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands().take(1))
+                check(attempts == if (dynamicAvailable) listOf(7, 9) else listOf(7, 9, 8))
+                check(sdk.scanned.isNotEmpty() == dynamicAvailable)
+                check(sdk.requested.isNotEmpty() != dynamicAvailable)
             }
         }
     }
@@ -233,21 +278,23 @@ class SetupScanProgressTest {
             ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
                 val result = scan.startInitialScan(candidates) { updates += it }
                 check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
-                check(updates == listOf(SetupScanProgress(0, 2, candidates[0]), SetupScanProgress(1, 2, candidates[1])))
-                check(updates.last().candidate?.displayChannel == "BS09")
+                val first = SetupScanProgress(0, 2, candidates[0])
+                val second = SetupScanProgress(1, 2, candidates[1])
+                check(updates == listOf(first, second, SetupScanProgress(1, 2, null)))
+                check(second.candidate?.displayChannel == "BS09")
                 check(checkNotNull(NativeTuner.current).applied.size == 1)
             }
         }
     }
 }
 
-internal fun registerSetupInput(): TvInputInfo {
+internal fun registerSetupInput(available: () -> Boolean = { true }): TvInputInfo {
     val context = RuntimeEnvironment.getApplication()
     val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
     val manager =
         TvInputManager(
             object : ITvInputManager.Default() {
-                override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
+                override fun getTvInputList(userId: Int) = if (available()) listOf(input) else emptyList()
             },
             0,
         )

@@ -74,8 +74,8 @@ internal object DailyEpgSchedule {
     fun addSettings(
         activity: Activity,
         layout: LinearLayout,
-        inputId: String,
-    ) {
+        inputId: () -> String?,
+    ): Button {
         val clock = Button(activity)
 
         fun updateLabel() {
@@ -94,17 +94,19 @@ internal object DailyEpgSchedule {
             }, current.hour, current.minute, true).show()
         }
         layout.addView(clock)
-        layout.addView(
+        val targets =
             Button(activity).apply {
                 setText(R.string.daily_epg_targets)
                 setOnClickListener {
-                    if (isEnabled) {
+                    if (isEnabled && visibility == Button.VISIBLE) {
+                        val id = inputId() ?: return@setOnClickListener
                         isEnabled = false
-                        chooseChannels(activity, inputId, this)
+                        chooseChannels(activity, id, this)
                     }
                 }
-            },
-        )
+            }
+        layout.addView(targets)
+        return targets
     }
 
     private fun chooseChannels(
@@ -116,6 +118,10 @@ internal object DailyEpgSchedule {
             val result = TvProviderWriter(activity.applicationContext, inputId).existingChannelsResult()
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (button.visibility != Button.VISIBLE) {
+                    button.isEnabled = true
+                    return@runOnUiThread
+                }
                 result
                     .onSuccess { channels ->
                         showSelection(activity, channels, button)

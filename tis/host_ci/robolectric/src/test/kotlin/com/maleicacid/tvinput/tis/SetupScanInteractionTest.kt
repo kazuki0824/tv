@@ -9,7 +9,9 @@ import android.content.Intent
 import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -48,7 +50,8 @@ import java.util.concurrent.atomic.AtomicReference
 )
 class SetupScanInteractionTest {
     private val context = RuntimeEnvironment.getApplication()
-    private val intent = registerSetupInput().createSetupIntent()
+    private var inputAvailable = true
+    private val intent = registerSetupInput { inputAvailable }.createSetupIntent()
     private val previous = ChannelScanManager.currentState()
     private val owner = ReflectionHelpers.getField<AtomicReference<ActiveScanTask?>>(ChannelScanManager, "activeTask")
     private val running = ScanState.Running(0L, 7, ScanPurpose.SETUP_SCAN)
@@ -108,6 +111,123 @@ class SetupScanInteractionTest {
     }
 
     @Test
+    fun staleTouchClickQueuedAfterMaintenanceNotificationCannotCancelIt() {
+        val boot = running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC)
+        publish(boot)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val next = ActiveScanTask(8, ScanPurpose.BACKGROUND_MAINTENANCE, context)
+            val main = shadowOf(Looper.getMainLooper())
+            main.idle()
+            val location = IntArray(2)
+            cancel.getLocationInWindow(location)
+            val x = location[0] + cancel.width / 2f
+            val y = location[1] + cancel.height / 2f
+            val down = SystemClock.uptimeMillis()
+
+            fun touch(action: Int) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+                check(activity.dispatchTouchEvent(event))
+                event.recycle()
+            }
+
+            touch(MotionEvent.ACTION_DOWN)
+            owner.set(next)
+            Thread {
+                publish(ScanState.Completed(ChannelScanController.ScanResult(0, 0, emptyList()), 7, boot.purpose))
+                publish(ScanState.Running(0L, 8, next.purpose))
+            }.apply { start() }.join()
+            touch(MotionEvent.ACTION_UP)
+            main.idle()
+            check(!next.cancelRequested.get() && cancel.isEnabled)
+            touch(MotionEvent.ACTION_DOWN)
+            touch(MotionEvent.ACTION_UP)
+            main.idle()
+            check(next.cancelRequested.get())
+        }
+    }
+
+    @Test
+    fun heldConfirmKeySurvivesOnlyProgressOfTheSameScan() {
+        for (key in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER)) {
+            publish(running)
+            Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+                val cancel = ReflectionHelpers.getField<Button>(controller.get(), "cancelButton")
+                check(cancel.requestFocus())
+                for (next in listOf(running.copy(generation = 8), running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC))) {
+                    verifyHeldKey(cancel, key, next)
+                }
+            }
+        }
+    }
+
+    private fun verifyHeldKey(
+        cancel: Button,
+        key: Int,
+        next: ScanState.Running,
+    ) {
+        val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
+        publish(running)
+        check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)) && cancel.isPressed)
+        val task = ActiveScanTask(next.generation, next.purpose, context)
+        owner.set(task)
+        publish(next)
+        cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
+        check(!task.cancelRequested.get())
+        check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
+        if (next.purpose == ScanPurpose.SETUP_SCAN) {
+            publish(next.copy(progress = SetupScanProgress(0, 1, candidate)))
+        }
+        check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key)))
+        check(task.cancelRequested.get())
+    }
+
+    @Test
+    fun missingRegisteredInputSuspendsOperationsUntilTheSameInputReturns() {
+        publish(ScanState.Idle)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val targets = ReflectionHelpers.getField<Button>(activity, "epgTargets")
+            val task = ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context)
+            inputAvailable = false
+            start.performClick()
+            check(owner.get() == null && targets.visibility == View.GONE)
+            owner.set(task)
+            publish(running)
+            targets.performClick()
+            cancel.performClick()
+            check(!task.cancelRequested.get() && !cancel.isEnabled && "確認できません" in status.text)
+            controller.pause().stop()
+            inputAvailable = true
+            controller.restart().start().resume()
+            check(!start.isEnabled && cancel.isEnabled && targets.isShown && "準備中" in status.text)
+            publish(ScanState.Idle)
+            owner.set(null)
+            inputAvailable = false
+            targets.performClick()
+            check(targets.visibility == View.GONE && "再確認" in start.text)
+            inputAvailable = true
+            start.performClick()
+            check(start.isEnabled && "スキャン開始" in start.text && targets.isShown && owner.get() == null)
+            val tuned = CountDownLatch(1)
+            TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { tuned.countDown() }
+            try {
+                start.performClick()
+                check(tuned.await(5, TimeUnit.SECONDS))
+            } finally {
+                TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
+                val drained = CountDownLatch(1)
+                ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
+            }
+        }
+    }
+
+    @Test
     fun emptyBsBandsCloseCancellationBeforeReportingFullProgress() {
         val task = ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context)
         owner.set(task)
@@ -116,7 +236,7 @@ class SetupScanInteractionTest {
             val activity = controller.get()
             val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
             check(cancel.isEnabled)
-            val result = scanEmptyBands(task, cancel)
+            val result = finalizeBsBands(task, cancel, setOf(7, 11, 17))
             check(result.scanned == 0 && result.published == 0)
             publish(ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN))
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
@@ -124,11 +244,28 @@ class SetupScanInteractionTest {
         }
     }
 
-    private fun scanEmptyBands(
+    @Test
+    fun failedScanShowsRollbackWithOnlyCompletedChannels() {
+        val task = ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context)
+        owner.set(task)
+        publish(running)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val result = finalizeBsBands(task, cancel, setOf(7, 9))
+            check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
+            check("取り消し" in status.text && "1 / 2" in status.text && "BS09" !in status.text)
+            check(!cancel.isEnabled)
+        }
+    }
+
+    private fun finalizeBsBands(
         task: ActiveScanTask,
         cancel: Button,
+        channels: Set<Int>,
     ): ChannelScanController.ScanResult {
-        val bands = JapanIsdbScanPlan.isdbsBsBands().filter { it.physicalChannel in setOf(7, 11, 17) }
+        val bands = JapanIsdbScanPlan.isdbsBsBands().filter { it.physicalChannel in channels }
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val executor = Executors.newSingleThreadExecutor()

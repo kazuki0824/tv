@@ -531,7 +531,7 @@ class TunerFrontendLeaseTransitionTest {
             check(controller.tuneForScan(satellite()).success)
             val oldSdk = checkNotNull(NativeTuner.current)
             check(oldSdk.filters.isNotEmpty())
-            val selected = controller.prepareBsCandidateSource()
+            val selected = checkNotNull(controller.prepareBsCandidateSource { false })
             check(selected.success)
             check(oldSdk.fullClosed == 1)
             check(oldSdk.closed == 1)
@@ -666,8 +666,9 @@ class TunerFrontendLeaseTransitionTest {
         val filters = mutableListOf<Filter>()
         val filterCallbacks = mutableMapOf<Filter, FilterCallback>()
         val applied = mutableListOf<Int>()
-        var frontendCapabilities = intArrayOf()
-        var onFrontendApplied: (() -> Unit)? = null
+        var frontendCapabilities = mapOf(7 to intArrayOf())
+        var onFrontendList: (() -> Unit)? = null
+        var applyResult: (Int) -> Int = { Tuner.RESULT_SUCCESS }
         private var heldType: Int? = null
 
         companion object {
@@ -805,9 +806,10 @@ class TunerFrontendLeaseTransitionTest {
         fun getAvailableFrontendInfos(): List<FrontendInfo> {
             val constructor = FrontendInfo::class.java.declaredConstructors.single { it.parameterCount == 10 }
             constructor.isAccessible = true
-            val info =
+            onFrontendList?.invoke()
+            return frontendCapabilities.map { (id, capabilities) ->
                 constructor.newInstance(
-                    7,
+                    id,
                     FrontendSettings.TYPE_ISDBS,
                     1_000_000_000L,
                     2_000_000_000L,
@@ -815,19 +817,20 @@ class TunerFrontendLeaseTransitionTest {
                     0,
                     0L,
                     0,
-                    frontendCapabilities,
+                    capabilities,
                     null,
                 ) as FrontendInfo
-            return listOf(info)
+            }
         }
 
         @Implementation
         fun applyFrontend(info: FrontendInfo): Int {
             check(fullClosed == 0 && heldType == null)
+            applied += info.type
+            val result = applyResult(info.id)
+            if (result != Tuner.RESULT_SUCCESS) return result
             heldType = info.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
-            applied += info.type
-            onFrontendApplied?.invoke()
             return Tuner.RESULT_SUCCESS
         }
 

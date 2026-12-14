@@ -127,7 +127,7 @@ class TunerScanCleanupTest {
             check(again.message.contains("資源解放未確定"))
             check(sdk.closeCalls == 1 && sdk.requested == listOf(FrontendSettings.TYPE_ISDBS))
             check(NativeTuner.instances.size == 1)
-            val bs = controller.prepareBsCandidateSource()
+            val bs = checkNotNull(controller.prepareBsCandidateSource { false })
             check(!bs.success && bs.resultCode == Tuner.RESULT_UNKNOWN_ERROR)
             check(sdk.closeCalls == 1 && sdk.applied.isEmpty())
             // terminal releaseもAOSPのclose再呼出しno-opを成功判定せず、実行器のみ閉じる。
