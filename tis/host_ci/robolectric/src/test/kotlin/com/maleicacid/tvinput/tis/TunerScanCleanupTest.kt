@@ -359,6 +359,7 @@ class TunerScanCleanupTest {
             check(startSetupScan(activity) == null)
             check("チャンネルスキャンを準備中です。" in status.text)
             check("前のスキャンを終了中" !in status.text)
+            ReflectionHelpers.setField(ChannelScanManager, "state", ScanState.Cancelled(7, ScanPurpose.SETUP_SCAN))
             owner.set(null)
             generation.set(Int.MAX_VALUE)
             check(startSetupScan(activity) == null)

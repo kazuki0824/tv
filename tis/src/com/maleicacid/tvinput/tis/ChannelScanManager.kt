@@ -162,7 +162,9 @@ object ChannelScanManager {
         val scanOwner = activeTask.get()
         executor.execute {
             activeLiveSessions.forEach { it.retryReleaseIfPending() }
-            scanOwner?.takeIf { it.closing && !it.tunerReleaseBlocked }?.let { finishScanIfCurrent(it.generation) }
+            scanOwner
+                ?.takeIf { it.closing && (!it.tunerReleaseBlocked || it.engine != null) }
+                ?.let { finishScanIfCurrent(it.generation) }
         }
     }
 
@@ -670,10 +672,13 @@ object ChannelScanManager {
         task.closing = true
         return try {
             closeController(task)
-            synchronized(this) {
-                if (owner.compareAndSet(task, null) && owner === activeTask) notifyListeners()
+            val released = !task.tunerReleaseBlocked
+            if (released) {
+                synchronized(this) {
+                    if (owner.compareAndSet(task, null) && owner === activeTask) notifyListeners()
+                }
             }
-            true
+            released
         } catch (error: Exception) {
             // semantic終端理由は維持する。未解放資源はtask.closingと所有参照で表す。
             reportFailure(error)
@@ -743,8 +748,10 @@ object ChannelScanManager {
     private fun closeController(task: ActiveScanTask) {
         SectionFilterPolicy.completeCleanup(
             {
-                task.controller?.close()
-                task.controller = null
+                if (!task.tunerReleaseBlocked) {
+                    task.controller?.close()
+                    task.controller = null
+                }
             },
             {
                 task.engine?.close()

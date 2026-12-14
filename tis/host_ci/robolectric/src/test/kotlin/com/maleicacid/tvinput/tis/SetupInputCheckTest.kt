@@ -816,6 +816,42 @@ class SetupInputExpiryTest : SetupActivityTest() {
     }
 
     @Test
+    fun liveAdmissionRetriesOnlyTheRemainingEngineAfterBlockedTunerRelease() {
+        val manager = ChannelScanManager
+        val task = ActiveScanTask(running.generation, running.purpose, context)
+        val terminal = ScanState.Cancelled(task.generation, task.purpose)
+        val tunerCloses = AtomicInteger()
+        val engineCloses = AtomicInteger()
+        task.controller =
+            AutoCloseable {
+                tunerCloses.incrementAndGet()
+                throw TunerOneShotCloseFailure(IllegalStateException("チューナー解放不能"))
+            }
+        task.engine =
+            AutoCloseable {
+                check(engineCloses.incrementAndGet() > 1) { "一時的なSIエンジン解放失敗" }
+            }
+        owner.set(task)
+        publish(terminal)
+        check(!finishRelease(task.generation))
+        check(tunerCloses.get() == 1 && engineCloses.get() == 1 && task.engine != null)
+        repeat(2) {
+            val drained = CountDownLatch(1)
+            manager.beginLiveSessionCreation()
+            try {
+                manager.prepareEpgRefresh { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
+            } finally {
+                manager.finishLiveSessionCreation(context)
+            }
+            check(tunerCloses.get() == 1 && engineCloses.get() == 2 && task.engine == null)
+            check(owner.get() === task && task.controller != null)
+            val snapshot = manager.currentSnapshot()
+            check(snapshot.state === terminal && snapshot.releaseStatus == ChannelScanManager.ReleaseStatus.BLOCKED)
+        }
+    }
+
+    @Test
     fun manualInputRetryRestoresTheLatestScanState() {
         val states =
             listOf(
