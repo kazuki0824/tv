@@ -207,19 +207,12 @@ internal object DailyEpgSchedule {
 
         // 一覧取得は応答を受け取るまで枠を保持し、入力の消失と復帰で二重に起動しない。
         private fun closeUnconfirmedSelection() {
-            when (val current = selection) {
-                is Selection.Listing -> {
-                    current.discarded = true
-                }
-
-                is Selection.Choosing -> {
-                    clearSelection(current)
-                    current.dialog.dismiss()
-                }
-
-                else -> {
-                    Unit
-                }
+            val current = selection
+            if (current is Selection.Listing) {
+                current.discarded = true
+            } else if (current is Selection.Choosing) {
+                clearSelection(current)
+                current.dialog.dismiss()
             }
         }
 
