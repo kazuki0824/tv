@@ -18,7 +18,9 @@ data class SetupScanProgress(
 
 sealed class ScanState {
     // 待機へ戻っても、前回の待機中に押した開始操作を引き継がない。
-    class Idle : ScanState()
+    data class Idle(
+        val generation: Int? = null,
+    ) : ScanState()
 
     data class Running(
         val startedAtMillis: Long,

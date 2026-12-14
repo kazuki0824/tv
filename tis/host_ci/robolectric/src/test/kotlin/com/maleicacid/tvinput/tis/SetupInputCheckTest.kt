@@ -280,7 +280,7 @@ class SetupInputCheckTest : SetupActivityTest() {
         val boot = running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC)
         val result = ChannelScanController.ScanResult(1, 0, emptyList())
         verifyPressAcrossUnrenderedScan(boot, ScanState.Completed(result, boot.generation, boot.purpose))
-        verifyPressAcrossUnrenderedScan(boot, ScanState.Idle())
+        verifyPressAcrossUnrenderedScan(boot, ScanState.Idle(boot.generation))
     }
 
     private fun verifyPressAcrossUnrenderedScan(
@@ -336,7 +336,7 @@ class SetupInputCheckTest : SetupActivityTest() {
                 true
             }
             check(start.performClick())
-            val idle = ScanState.Idle()
+            val idle = ScanState.Idle(running.generation)
             try {
                 check(entered.await(5, TimeUnit.SECONDS))
                 Thread {

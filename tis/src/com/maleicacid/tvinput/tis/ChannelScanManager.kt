@@ -586,7 +586,7 @@ object ChannelScanManager {
     ) {
         if (activeTask.get() !== task || task.cancelRequested.get()) return
         val terminal = failure?.let { ScanState.Failed(it.message ?: "不明な例外", task.generation, task.purpose) }
-        setState(terminal ?: ScanState.Idle())
+        setState(terminal ?: ScanState.Idle(task.generation))
     }
 
     // 中止と進捗を同じ排他区間で判定し、終端を過去の進捗で上書きしない。

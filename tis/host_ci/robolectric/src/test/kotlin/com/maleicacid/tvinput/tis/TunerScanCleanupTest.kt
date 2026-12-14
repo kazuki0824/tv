@@ -112,7 +112,7 @@ class TunerScanCleanupTest {
             if (cancel) {
                 check(state == ScanState.Cancelled(running.generation, purpose))
             } else {
-                check(state is ScanState.Idle)
+                check(state == ScanState.Idle(running.generation))
             }
         } finally {
             release.complete(Unit)
