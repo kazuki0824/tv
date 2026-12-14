@@ -217,6 +217,20 @@ def read_works(directory, case):
     return list(pcm_works(read_pcm(directory, case), rows(directory, case)))
 
 
+def pce4_downmix_reference(native, channels):
+    front, rear = 32768, 23170
+    gain = front + rear
+    mixed = []
+    for left, right, back_left, back_right in zip(native[::4], native[1::4], native[2::4], native[3::4], strict=True):
+        mixed_left = left * front + back_left * rear
+        mixed_right = right * front + back_right * rear
+        if channels == 1:
+            mixed.append(int((mixed_left + mixed_right) / (2 * gain)))
+        else:
+            mixed.extend((int(mixed_left / gain), int(mixed_right / gain)))
+    return mixed
+
+
 def check_source_tones(observed, switched, expected, tracks, work):
     channels = len(tracks)
     for channel, frequencies in enumerate(tracks):
@@ -605,6 +619,36 @@ def validate(baseline, patched):
             pcm_works(tail, following), read_works(baseline, case)[9:], read_works(baseline, continuation), strict=True
         ), start=10):
             check(actual in (switched, independent), f"{case} work {index}: source waveform differs from both controls")
+    check(read_pcm(patched, "front_reset_before_start") == read_pcm(baseline, "front_normal")
+          and rows(patched, "front_reset_before_start") == rows(baseline, "front_normal"),
+          "first start after reset differed from normal start")
+    for name in ("ps", "implicit_ps", "mono_he"):
+        for limit in (2, 6, 8):
+            for termination in range(3):
+                case = f"{name}_empty_limit{limit}_{termination}"
+                check(read_pcm(patched, case) == read_pcm(baseline, case)
+                      and rows(patched, case) == rows(baseline, case), case + ": empty work changed pending PCM")
+
+    pce4_mix = {channels: pce4_downmix_reference(pcm, channels) for channels in (1, 2)}
+    for case in ("pce4_steady2", "pce4_steady2_adts"):
+        check(read_pcm(patched, case) == pce4_mix[2], case + ": stereo lost or misplaced front/rear PCM")
+        captured = rows(patched, case)
+        check(len(captured) == 22 and all(tuple(row[3:7]) == (48000, 2, 0xC, 2048) for row in captured),
+              case + ": stereo layout changed during playback")
+        check(all(any(work) for work in read_works(patched, case)[1:-2]), case + ": silent PCM before drain")
+    for name, width in (("pce3", 3), ("pce4", 4), ("fixed3", 3), ("fixed4", 4)):
+        for limit in (3, 4, 5, 7):
+            reference = name + "_normal" if width <= limit else name + "_steady2"
+            control = patched if reference == "pce4_steady2" else baseline
+            geometry = formats[name] if width <= limit else (48000, 2, 0xC, 2048)
+            for previous in (2, 8):
+                case = f"{name}_restart{previous}-{limit}"
+                check(read_pcm(patched, case) == read_pcm(control, reference),
+                      case + ": PCM depends on the previous limit")
+                observed = rows(patched, case)
+                check(len(observed) == 22 and all(tuple(row[3:7]) == geometry for row in observed),
+                      case + ": format depends on the previous limit")
+
     for name in ["pce3", "pce4", "ps"]:
         for old, new in [(8, 2), (2, 8), (8, 1), (1, 8)]:
             case = f"{name}_limit{old}-{new}"
@@ -643,9 +687,12 @@ def validate(baseline, patched):
                     check(metadata[:9] == expected_rows, name + ": old work size/PTS/format changed")
                     actual_works = read_works(patched, case)
                     fixed_works = read_works(baseline, case)
-                    if old < 8:
+                    if name == "pce3" and old < 8:
                         check_agreeing_works(actual_works[:9], fixed_works[:9],
                                              read_works(baseline, f"{name}_steady{old}")[:9], case)
+                    if name == "pce4" and old < 8:
+                        check(result[:8 * 1024 * old] == pce4_mix[old][:8 * 1024 * old],
+                              case + ": old 2/2 output differs from independent front/rear PCM")
                     steady = name + (f"_steady{new}" if new < 8 else "_normal")
                     audio_tones = (300, 520, 740, 960)[:native_channels]
                     tracks = (audio_tones,) * channels
@@ -659,6 +706,12 @@ def validate(baseline, patched):
                             # 独立復号が位置を示す。基準版が空でも、実際に返したネイティブPCMを検査する。
                             check_ordered_tones(actual, expected, expected, work, tones=audio_tones, separation=100,
                                                 require_level=any(switched))
+                        if name == "pce4" and new < 8:
+                            # 2/2の固定版は中間workが無音になるため、独立した前後音源の縮退結果と照合する。
+                            reference = pce4_mix[new][(i - 1) * samples:i * samples]
+                            tracks = ((300, 740), (520, 960)) if channels == 2 else (audio_tones,)
+                            check_source_tones(actual, reference, reference, tracks, work)
+                            continue
                         if fixed_row[4] == channels and any(switched):
                             if channels == 2:
                                 check_stereo_energy(actual, switched, work, independent=expected)

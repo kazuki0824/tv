@@ -2504,19 +2504,15 @@ class PlaybackPipeline(
                 throw UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError)
             }
             val bytes = startupAacBytes ?: ByteArray(sample.size).also { startupHeaderInput(sample).get(it) }
-            if (savedError != null &&
-                canDiscardStartupCandidate(
-                    bytes,
-                    UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
-                )
-            ) {
+            if (savedError != null && invalidateStartupAscAndCheckDiscard(bytes, savedError)) {
                 discardStartupFrame(sample)
                 return null
             }
             return try {
                 formatFromCompleteAac(bytes, sample)
             } catch (error: UnsupportedCodecFormat) {
-                if (!canDiscardStartupCandidate(bytes, error)) throw error
+                val cause = error.cause as? IllegalArgumentException ?: throw error
+                if (!invalidateStartupAscAndCheckDiscard(bytes, cause)) throw error
                 discardStartupFrame(sample)
                 null
             }
@@ -2811,9 +2807,9 @@ class PlaybackPipeline(
             sample: MediaSample,
         ): MediaFormat? = null
 
-        protected open fun canDiscardStartupCandidate(
+        protected open fun invalidateStartupAscAndCheckDiscard(
             bytes: ByteArray,
-            error: UnsupportedCodecFormat,
+            cause: IllegalArgumentException,
         ): Boolean = false
 
         protected abstract fun formatFromBufferedHeader(candidate: CodecHeaderProbe.Candidate): MediaFormat?
@@ -2844,12 +2840,7 @@ class PlaybackPipeline(
                 sample.startupAacLayout = null
                 val savedError = sample.aacConfigurationError
                 sample.aacConfigurationError = null
-                val knownRejected =
-                    savedError != null &&
-                        canDiscardStartupCandidate(
-                            frame.value,
-                            UnsupportedCodecFormat(savedError.message ?: "AAC構成が不正です", savedError),
-                        )
+                val knownRejected = savedError != null && invalidateStartupAscAndCheckDiscard(frame.value, savedError)
                 val reason =
                     when {
                         knownRejected -> "STARTUP_AAC_UNSUPPORTED_EVENT"
@@ -4305,15 +4296,14 @@ class PlaybackPipeline(
                 null
             }
 
-        override fun canDiscardStartupCandidate(
+        override fun invalidateStartupAscAndCheckDiscard(
             bytes: ByteArray,
-            error: UnsupportedCodecFormat,
+            cause: IllegalArgumentException,
         ): Boolean {
-            if (kind != AudioCodecKind.AAC_ADTS || error.cause !is IllegalArgumentException) return false
+            if (kind != AudioCodecKind.AAC_ADTS) return false
             invalidateMismatchedStartupAsc(bytes)
             // 明示ASCの不一致は構文破損と別。最初のprobeの型付き判定をそのまま用いる。
-            val cause = error.cause as? AacConfigurationProbeException
-            val rejected = cause?.disproved == true
+            val rejected = (cause as? AacConfigurationProbeException)?.disproved == true
             return stream.codecFacts.audioConfigHex == null || rejected
         }
 

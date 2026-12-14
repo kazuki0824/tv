@@ -9,7 +9,7 @@
 
 # 2026-11-30 CRC付きAAC 2 SCEのHAL回帰試験を記録（#241）
 
-- 既存の `protected_two_sce_frame_is_delivered_with_its_original_bytes` で、正常CRCとCRCの1ビットを反転させたAAC ADTSの2 SCEフレームをそれぞれ配送し、元のpayloadとPTSが保持されることを確認する。
+- `protected_two_sce_frame_is_delivered_with_its_original_bytes` を追加する。正常CRCとCRCの1ビットを反転させたAAC ADTSの2 SCEフレームをそれぞれ配送し、元のpayloadとPTSが保持されることを確認する。
 
 # 2026-11-30 スキャン継続時の要求比較を型付きに変更（#116）
 

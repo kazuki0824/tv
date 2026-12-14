@@ -159,7 +159,7 @@ struct Session {
     bool deliveredEos = false;
     uint64_t next = 0;
     bool flushPending = false;
-    explicit Session(int limit = 8, bool adts = false) {
+    explicit Session(int limit = 8, bool adts = false, bool resetBeforeStart = false) {
         intf->maxChannels = limit;
         intf->adts = adts;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
@@ -168,6 +168,7 @@ struct Session {
             fill(works.at(frame));
             recordCompletion(frame);
         };
+        if (resetBeforeStart) decoder.onReset();
         need(decoder.onInit() == C2_OK, "decoder init");
     }
     void recordCompletion(uint64_t frame) {
@@ -255,15 +256,18 @@ struct Session {
             if (!output.buffers.empty())
                 need(formats.at(frame) == expectedFormat, "PCM work returned wrong format before flush");
         }
+        clearOutputs();
         flushPending = true;
+        // CCodec::signalResumeは内部flushの戻り値を受け取らず、購読パラメーターを再照会する。
+        deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
+    }
+    void clearOutputs() {
         works.clear();
         formats.clear();
         expectedResults.clear();
         completedFrames.clear();
         lastPcmTimestamp.reset();
         deliveredEos = false;
-        // CCodec::signalResumeは内部flushの戻り値を受け取らず、購読パラメーターを再照会する。
-        deliveredFormat = {intf->sampleRate, intf->channels, intf->mask};
     }
     void save(const std::filesystem::path& dir, const std::string& name) {
         std::ofstream pcm(dir / (name + ".pcm"), std::ios::binary), meta(dir / (name + ".csv"));
@@ -298,6 +302,12 @@ int main(int argc, char** argv) {
                    rear2 = encode(2, 2, 48000, 2, 440);
         const auto pce3 = combined(front, rear1, hex("118004c40400200000"));
         const auto pce4 = combined(front, rear2, hex("118004c40400211000"));
+        if (!comparisonOnly) {
+            Session resetBeforeStart(8, false, true);
+            resetBeforeStart.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 22; i++) resetBeforeStart.frame(front, i, i == 21);
+            resetBeforeStart.save(dir, "front_reset_before_start");
+        }
         const auto fixed3 = encode(2, 3, 48000), fixed4 = encode(2, 4, 48000);
         need(fixed3.asc.size() >= 2 && ((fixed3.asc[1] >> 3) & 0xf) == 3, "fixed 3ch ASC");
         need(fixed4.asc.size() >= 2 && ((fixed4.asc[1] >> 3) & 0xf) == 4, "fixed 4ch ASC");
@@ -501,6 +511,50 @@ int main(int argc, char** argv) {
             const auto lowDelay = encode(aot, 1, 48000);
             saveCsdChange("fixed3_to_" + name, fixed3, lowDelay, 2);
             if (comparisonOnly) saveFixedLimit(name + "_continuation", lowDelay, 2, 9, 22);
+        }
+        for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                 {"ps", &ps}, {"implicit_ps", &implicitPs}, {"mono_he", &monoHe}}) {
+            for (int limit : {2, 6, 8}) {
+                for (int termination = 0; termination < 3; ++termination) {
+                    Session s(1);
+                    s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 22; ++i) s.frame(*encoded, i);
+                    s.intf->maxChannels = limit;
+                    const auto empty = termination != 0 ? std::optional{s.send({})} : std::nullopt;
+                    if (termination == 2) {
+                        need(s.drain() == C2_OK, "drain after empty work and limit update");
+                        // 明示drainの比較対象は、空入力より前に送った22個のAU。
+                        s.works.erase(empty.value());
+                    } else {
+                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    }
+                    s.save(dir, name + "_empty_limit" + std::to_string(limit) + "_" + std::to_string(termination));
+                }
+            }
+        }
+        if (!comparisonOnly) {
+            for (bool adts : {false, true}) {
+                Session s(2, adts);
+                s.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 22; ++i) s.frame(pce4, i, i == 21);
+                s.save(dir, adts ? "pce4_steady2_adts" : "pce4_steady2");
+            }
+            for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
+                     {"pce3", &pce3}, {"pce4", &pce4}, {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
+                for (int previous : {2, 8}) {
+                    for (int limit : {3, 4, 5, 7}) {
+                        Session s(previous);
+                        s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int i = 0; i < 10; ++i) s.frame(*encoded, i, i == 9);
+                        need(s.decoder.onStop() == C2_OK, "stop before output limit change");
+                        s.clearOutputs();
+                        s.intf->maxChannels = limit;
+                        s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        for (int i = 0; i < 22; ++i) s.frame(*encoded, i, i == 21);
+                        s.save(dir, name + "_restart" + std::to_string(previous) + "-" + std::to_string(limit));
+                    }
+                }
+            }
         }
         for (const auto& [name, e] : std::vector<std::pair<std::string, const Encoded*>>{
                  {"pce3", &pce3}, {"pce4", &pce4}, {"ps", &ps}}) {

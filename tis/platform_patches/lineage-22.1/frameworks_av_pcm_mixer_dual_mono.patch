@@ -478,7 +478,7 @@ index 0000000..5c2893d
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..73ed644 100644
+index c770d0c..b6018d4 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -20,7 +20,6 @@
@@ -505,9 +505,26 @@ index c770d0c..73ed644 100644
      int32_t getDrcOutputLoudness() const { return (mDrcOutputLoudness->value <= 0 ? -mDrcOutputLoudness->value * 4. + 0.5 : -1); }
 
  private:
-@@ -405,7 +406,12 @@ status_t C2SoftAacDec::initDecoder() {
+@@ -335,6 +336,13 @@ void C2SoftAacDec::onRelease() {
+     mOutputDelayRingBuffer.reset();
+ }
+
++// FDKの上限は1、2、6、8。入力が要求以内なら、FDKの上限でネイティブ幅を止めない。
++static int fdkOutputLimit(int requested, int sourceChannels) {
++    if (requested <= 2 || requested == 6 || requested == 8) return requested;
++    if (sourceChannels > 0 && sourceChannels <= requested) return requested < 6 ? 6 : 8;
++    return requested < 6 ? 2 : 6;
++}
++
+ status_t C2SoftAacDec::initDecoder() {
+     ALOGV("initDecoder()");
+     status_t status = UNKNOWN_ERROR;
+@@ -403,9 +411,16 @@ status_t C2SoftAacDec::initDecoder() {
+     aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
+
      // AAC_PCM_MAX_OUTPUT_CHANNELS
-     u_int32_t maxChannelCount = mIntf->getMaxChannelCount();
+-    u_int32_t maxChannelCount = mIntf->getMaxChannelCount();
++    const int maxChannelCount = fdkOutputLimit(mIntf->getMaxChannelCount(), 0);
      ALOGV("AAC decoder using maximum output channel count %d", maxChannelCount);
 -    aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, maxChannelCount);
 +    mAppliedMaxChannels = MAX_CHANNEL_COUNT;
@@ -515,11 +532,13 @@ index c770d0c..73ed644 100644
 +        mAppliedMaxChannels = maxChannelCount;
 +    }
 +    mConfiguredChannels = 0;
++    mConfiguredPce22 = false;
++    mPceMixChannels = 0;
 +    mUsesMpegOrder = false;
 
      return status;
  }
-@@ -494,29 +500,26 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -494,29 +509,26 @@ void C2SoftAacDec::drainRingBuffer(
          const std::unique_ptr<C2Work> &work,
          const std::shared_ptr<C2BlockPool> &pool,
          bool eos) {
@@ -555,7 +574,7 @@ index c770d0c..73ed644 100644
                      -> std::function<void(const std::unique_ptr<C2Work>&)> {
                  auto fillEmptyWork = [](
                          const std::unique_ptr<C2Work> &work, c2_status_t err) {
-@@ -540,10 +543,17 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -540,10 +552,17 @@ void C2SoftAacDec::drainRingBuffer(
                  c2_status_t err = pool->fetchLinearBlock(bufferSize, usage, &block);
                  if (err != C2_OK) {
                      ALOGD("failed to fetch a linear block (%d)", err);
@@ -574,7 +593,7 @@ index c770d0c..73ed644 100644
                  INT_PCM *outBuffer = reinterpret_cast<INT_PCM *>(wView.data());
                  int32_t ns = outputDelayRingBufferGetSamples(outBuffer, numSamples);
                  if (ns != numSamples) {
-@@ -551,6 +561,8 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -551,6 +570,8 @@ void C2SoftAacDec::drainRingBuffer(
                      mSignalledError = true;
                      return std::bind(fillEmptyWork, _1, C2_CORRUPTED);
                  }
@@ -583,7 +602,7 @@ index c770d0c..73ed644 100644
                  return [buffer = createLinearBuffer(block, 0, bufferSize)](
                          const std::unique_ptr<C2Work> &work) {
                      work->result = C2_OK;
-@@ -574,6 +586,130 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -574,6 +595,158 @@ void C2SoftAacDec::drainRingBuffer(
      }
  }
 
@@ -617,6 +636,34 @@ index c770d0c..73ed644 100644
 +        CProgramConfig_GetDefault(&asc.m_progrConfigElement, asc.m_channelConfiguration);
 +    }
 +    return asc.m_progrConfigElement.NumChannels;
++}
++
++static bool isPce22(const CSAudioSpecificConfig &asc, int channels) {
++    const auto &pce = asc.m_progrConfigElement;
++    return channels == 4 && asc.m_aot == AOT_AAC_LC && asc.m_channelConfiguration == 0 &&
++            pce.NumFrontChannelElements == 1 && pce.FrontElementIsCpe[0] &&
++            pce.NumBackChannelElements == 1 && pce.BackElementIsCpe[0] &&
++            pce.FrontElementHeightInfo[0] == 0 && pce.BackElementHeightInfo[0] == 0;
++}
++
++static bool mixPce22(INT_PCM *pcm, const CStreamInfo &stream, int channels) {
++    const auto order = getAacOutputChannelOrder(stream);
++    if (stream.numChannels != 4 || order.mask != 0xCC) return false;
++    // 1とsqrt(1/2)の比で同じ側の前後を混ぜる。係数和を1にしてクリップを避ける。
++    constexpr int front = 32768;
++    constexpr int rear = 23170;
++    for (int i = 0; i < stream.frameSize; ++i) {
++        const INT_PCM *input = pcm + i * 4;
++        const int left = input[order.source[0]] * front + input[order.source[2]] * rear;
++        const int right = input[order.source[1]] * front + input[order.source[3]] * rear;
++        if (channels == 1) {
++            pcm[i] = static_cast<INT_PCM>((static_cast<int64_t>(left) + right) / (2 * (front + rear)));
++        } else {
++            pcm[2 * i] = static_cast<INT_PCM>(left / (front + rear));
++            pcm[2 * i + 1] = static_cast<INT_PCM>(right / (front + rear));
++        }
++    }
++    return true;
 +}
 +
 +static bool needsMpegOrder(int channels) {
@@ -714,7 +761,7 @@ index c770d0c..73ed644 100644
  void C2SoftAacDec::process(
          const std::unique_ptr<C2Work> &work,
          const std::shared_ptr<C2BlockPool> &pool) {
-@@ -584,6 +720,7 @@ void C2SoftAacDec::process(
+@@ -584,6 +757,7 @@ void C2SoftAacDec::process(
      work->worklets.front()->output.flags = work->input.flags;
 
      if (mSignalledError) {
@@ -722,30 +769,41 @@ index c770d0c..73ed644 100644
          return;
      }
 
-@@ -610,15 +747,54 @@ void C2SoftAacDec::process(
+@@ -610,15 +784,71 @@ void C2SoftAacDec::process(
          codecConfig = true;
      }
  #endif
 -    if (codecConfig && size > 0u) {
 -        // const_cast because of libAACdec method signature.
 +    const int maxChannelCount = mIntf->getMaxChannelCount();
-+    // FDKが受理する上限値に限り、既存の出力上限を更新する。
-+    const bool supportedLimit = maxChannelCount == 1 || maxChannelCount == 2 ||
-+            maxChannelCount == 6 || maxChannelCount == 8;
-+    const int requestedLimit = supportedLimit ? maxChannelCount : mAppliedMaxChannels;
-+    const int oldChannels = mStreamInfo->numChannels;
-+    const bool eldV2 = isEldV2Stereo(*mStreamInfo);
-+    const int sourceChannels = std::max(mConfiguredChannels, mStreamInfo->aacNumChannels);
-+    const bool limitChangesWidth = requestedLimit != mAppliedMaxChannels &&
-+            (oldChannels > requestedLimit || (oldChannels == mAppliedMaxChannels &&
-+             sourceChannels > oldChannels && requestedLimit > oldChannels));
-+
 +    const bool hasCsd = codecConfig && size > 0u;
++    const bool hasAudio = !codecConfig && size > 0u;
 +    CSAudioSpecificConfig asc;
 +    const int channels = hasCsd ? readAacConfiguration(view.data() + offset, size, asc) : 0;
++    int sourceChannels = hasCsd ? channels : std::max(mConfiguredChannels, mStreamInfo->aacNumChannels);
++    if (!sourceChannels && hasAudio && mIntf->isAdts() && size >= 7) {
++        const auto *adts = view.data() + offset;
++        const int config = ((adts[2] & 1) << 2) | (adts[3] >> 6);
++        if (config != 0) {
++            CProgramConfig pce{};
++            CProgramConfig_GetDefault(&pce, config);
++            sourceChannels = pce.NumChannels;
++        }
++    }
++    const int requestedLimit = fdkOutputLimit(maxChannelCount, sourceChannels);
++    CStreamInfo oldFormat = *mStreamInfo;
++    if (mPceMixChannels) oldFormat.numChannels = mPceMixChannels;
++    const int oldChannels = oldFormat.numChannels;
++    const int oldLimit = mPceMixChannels ? mPceMixChannels : mAppliedMaxChannels;
++    const bool eldV2 = isEldV2Stereo(oldFormat);
++    const bool limitChangesWidth = hasAudio && requestedLimit != oldLimit &&
++            (oldChannels > requestedLimit || (oldChannels == oldLimit &&
++             sourceChannels > oldChannels && requestedLimit > oldChannels));
++
 +    const bool useMpegOrder = needsMpegOrder(channels) && asc.m_aot == AOT_AAC_LC;
++    const int csdLimit = channels == mConfiguredChannels ? oldLimit : requestedLimit;
 +    const bool csdChangesGeometry = hasCsd && (
-+            (channels > 0 && changesAacOutputGeometry(asc, channels, *mStreamInfo, requestedLimit)) ||
++            (channels > 0 && changesAacOutputGeometry(asc, channels, oldFormat, csdLimit)) ||
 +            (needsMpegOrder(oldChannels) && useMpegOrder != mUsesMpegOrder));
 +    if (oldChannels > 0 && (csdChangesGeometry || (!eldV2 && limitChangesWidth)) &&
 +            !finishOutputFormat(pool)) {
@@ -754,20 +812,26 @@ index c770d0c..73ed644 100644
 +        return;
 +    }
 +
-+    int decoderLimit = requestedLimit;
-+    if (eldV2 && !csdChangesGeometry) {
-+        if (codecConfig || size == 0u) {
-+            // CSD再送・空EOSでは、まだ音声を復号していない上限を反映しない。
-+            decoderLimit = mAppliedMaxChannels;
-+        } else if (requestedLimit == 1 && std::any_of(mBuffersInfo.begin(), mBuffersInfo.end(),
-+                [](const Info &pending) { return pending.pcmChannels == 2; })) {
-+            // 遅延中の旧ステレオPCMを返すまでは、FDKから左右の信号を得る。
++    // 新AUまたは新しい構成まで、旧workを復号した上限を保つ。
++    if (hasAudio || (hasCsd && (oldChannels == 0 || csdChangesGeometry))) {
++        const bool pce22 = hasCsd ? isPce22(asc, channels) : mConfiguredPce22;
++        const int mixChannels = pce22 && requestedLimit <= 2 ? requestedLimit : 0;
++        // FDKの縮退式がない水平2/2は、ネイティブ復号したPCMを既存リングの手前で混ぜる。
++        int decoderLimit = mixChannels ? MAX_CHANNEL_COUNT : requestedLimit;
++        if (eldV2 && !csdChangesGeometry && requestedLimit == 1 &&
++                std::any_of(mBuffersInfo.begin(), mBuffersInfo.end(),
++                            [](const Info &pending) { return pending.pcmChannels == 2; })) {
 +            decoderLimit = 2;
 +        }
-+    }
-+    if (decoderLimit != mAppliedMaxChannels &&
-+            aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, decoderLimit) == AAC_DEC_OK) {
-+        mAppliedMaxChannels = decoderLimit;
++        if (decoderLimit != mAppliedMaxChannels) {
++            if (aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, decoderLimit) != AAC_DEC_OK) {
++                mSignalledError = true;
++                work->result = C2_CORRUPTED;
++                return;
++            }
++            mAppliedMaxChannels = decoderLimit;
++        }
++        mPceMixChannels = mixChannels;
 +    }
 +
 +    if (hasCsd) {
@@ -784,16 +848,17 @@ index c770d0c..73ed644 100644
 
          if (decoderErr != AAC_DEC_OK) {
              ALOGE("aacDecoder_ConfigRaw decoderErr = 0x%4.4x", decoderErr);
-@@ -626,6 +802,8 @@ void C2SoftAacDec::process(
+@@ -626,6 +856,9 @@ void C2SoftAacDec::process(
              work->result = C2_CORRUPTED;
              return;
          }
 +        mConfiguredChannels = channels;
++        mConfiguredPce22 = isPce22(asc, channels);
 +        mUsesMpegOrder = useMpegOrder;
          work->worklets.front()->output.flags = work->input.flags;
          work->worklets.front()->output.ordinal = work->input.ordinal;
          work->worklets.front()->output.buffers.clear();
-@@ -635,8 +813,6 @@ void C2SoftAacDec::process(
+@@ -635,8 +868,6 @@ void C2SoftAacDec::process(
      Info inInfo;
      inInfo.frameIndex = work->input.ordinal.frameIndex.peeku();
      inInfo.timestamp = work->input.ordinal.timestamp.peeku();
@@ -802,7 +867,7 @@ index c770d0c..73ed644 100644
      while (size > 0u) {
          ALOGV("size = %zu", size);
          if (mIntf->isAdts()) {
-@@ -744,11 +920,6 @@ void C2SoftAacDec::process(
+@@ -744,11 +975,6 @@ void C2SoftAacDec::process(
          ALOGV("AAC decoder using MPEG-D DRC album mode %d", albumMode);
          aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
 
@@ -814,7 +879,7 @@ index c770d0c..73ed644 100644
          mDrcWrap.update();
 
          UINT inBufferUsedLength = inBufferLength[0] - bytesValid[0];
-@@ -765,18 +936,14 @@ void C2SoftAacDec::process(
+@@ -765,18 +991,14 @@ void C2SoftAacDec::process(
                  break;
              }
 
@@ -833,7 +898,7 @@ index c770d0c..73ed644 100644
 
              if (decoderErr != AAC_DEC_OK) {
                  ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -789,39 +956,30 @@ void C2SoftAacDec::process(
+@@ -789,39 +1011,36 @@ void C2SoftAacDec::process(
                  return;
              }
 
@@ -853,6 +918,7 @@ index c770d0c..73ed644 100644
 +            const bool eldOutput = isEldV2Stereo(*mStreamInfo);
 +            CStreamInfo outputFormat = *mStreamInfo;
 +            if (eldOutput && requestedLimit == 1) outputFormat.numChannels = 1;
++            if (mPceMixChannels) outputFormat.numChannels = mPceMixChannels;
 +
 +            // workごとのPCM幅と位置を記録してから、復号の遅延分を対応するworkに補う。
 +            inInfo.channelOrder = getAacOutputChannelOrder(outputFormat);
@@ -884,9 +950,14 @@ index c770d0c..73ed644 100644
 -
 -                // fall through
 +            }
++            if (mPceMixChannels && !mixPce22(tmpOutBuffer, *mStreamInfo, mPceMixChannels)) {
++                mSignalledError = true;
++                work->result = C2_CORRUPTED;
++                return;
++            }
 +            const bool queued = eldOutput
 +                    ? queueEldPcm(tmpOutBuffer, frames, decodedChannels, inInfo.pcmChannels)
-+                    : outputDelayRingBufferPutSamples(tmpOutBuffer, frames * decodedChannels);
++                    : outputDelayRingBufferPutSamples(tmpOutBuffer, frames * inInfo.pcmChannels);
 +            if (!queued) {
 +                mSignalledError = true;
 +                work->result = C2_CORRUPTED;
@@ -894,7 +965,7 @@ index c770d0c..73ed644 100644
              }
 
              /*
-@@ -845,15 +1003,15 @@ void C2SoftAacDec::process(
+@@ -845,15 +1064,15 @@ void C2SoftAacDec::process(
                      // mSignalledError = true;
                  // }
              } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
@@ -915,7 +986,20 @@ index c770d0c..73ed644 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -970,7 +1128,7 @@ void C2SoftAacDec::process(
+@@ -943,9 +1162,10 @@ void C2SoftAacDec::process(
+         } while (decoderErr == AAC_DEC_OK);
+     }
+
+-    int32_t outputDelay = mStreamInfo->outputDelay * mStreamInfo->numChannels;
++    const int pcmChannels = mPceMixChannels ? mPceMixChannels : mStreamInfo->numChannels;
++    int32_t outputDelay = mStreamInfo->outputDelay * pcmChannels;
+
+-    size_t numSamplesInOutput = mStreamInfo->frameSize * mStreamInfo->numChannels;
++    size_t numSamplesInOutput = mStreamInfo->frameSize * pcmChannels;
+     if (numSamplesInOutput > 0) {
+         size_t actualOutputPortDelay = (outputDelay + numSamplesInOutput - 1) / numSamplesInOutput;
+         if (actualOutputPortDelay > mOutputPortDelay) {
+@@ -970,7 +1190,7 @@ void C2SoftAacDec::process(
      }
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
@@ -924,7 +1008,7 @@ index c770d0c..73ed644 100644
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
          int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1137,15 @@ void C2SoftAacDec::process(
+@@ -979,11 +1199,15 @@ void C2SoftAacDec::process(
          }
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
@@ -942,7 +1026,7 @@ index c770d0c..73ed644 100644
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
      }
-@@ -1004,8 +1166,12 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1004,8 +1228,12 @@ c2_status_t C2SoftAacDec::drainInternal(
 
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
 
@@ -956,7 +1040,7 @@ index c770d0c..73ed644 100644
 
      if (eos) {
          auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1034,93 +1200,51 @@ c2_status_t C2SoftAacDec::drain(
+@@ -1034,93 +1262,54 @@ c2_status_t C2SoftAacDec::drain(
  }
 
  c2_status_t C2SoftAacDec::onFlush_sm() {
@@ -992,13 +1076,14 @@ index c770d0c..73ed644 100644
 -
 -        // run DRC check
 +bool C2SoftAacDec::drainDecoder(bool retryFlushError) {
++    if (mAACDecoder == nullptr || mStreamInfo == nullptr) return true;
 +    int pendingSamples = 0;
 +    for (const Info &info : mBuffersInfo) pendingSamples += info.pcmSamples;
 +    int remaining = pendingSamples - outputDelayRingBufferSamplesAvailable();
 +    const bool eldV2 = isEldV2Stereo(*mStreamInfo);
 +    // 早期EOSでは、先頭の遅延サンプルのうち未補償分を読み飛ばす。
-+    int padding = static_cast<int>(mStreamInfo->outputDelay) * mStreamInfo->numChannels
-+            - mOutputDelayCompensated;
++    const int pcmChannels = mPceMixChannels ? mPceMixChannels : mStreamInfo->numChannels;
++    int padding = static_cast<int>(mStreamInfo->outputDelay) * pcmChannels - mOutputDelayCompensated;
 +    while (remaining > 0) {
 +        INT_PCM pcm[2048 * MAX_CHANNEL_COUNT];
          mDrcWrap.submitStreamData(mStreamInfo);
@@ -1021,7 +1106,8 @@ index c770d0c..73ed644 100644
 -        int32_t tmpOutBufferSamples = mStreamInfo->frameSize * mStreamInfo->numChannels;
 -        if (tmpOutBufferSamples > mOutputDelayCompensated) {
 -            tmpOutBufferSamples = mOutputDelayCompensated;
-+        const int samples = mStreamInfo->frameSize * mStreamInfo->numChannels;
++        const int samples = mStreamInfo->frameSize *
++                (mPceMixChannels ? mPceMixChannels : mStreamInfo->numChannels);
 +        if (!IS_OUTPUT_VALID(error) || samples <= 0) {
 +            ALOGW("AAC drain failed: %#x", error);
 +            return false;
@@ -1075,6 +1161,7 @@ index c770d0c..73ed644 100644
 +            remaining = pendingSamples - outputDelayRingBufferSamplesAvailable();
 +            continue;
 +        }
++        if (mPceMixChannels && !mixPce22(pcm, *mStreamInfo, mPceMixChannels)) return false;
 +        const int skip = std::clamp(padding, 0, samples);
 +        padding -= skip;
 +        const int keep = std::min(remaining, samples - skip);
@@ -1087,7 +1174,7 @@ index c770d0c..73ed644 100644
 
  class C2SoftAacDecFactory : public C2ComponentFactory {
 diff --git a/media/codec2/components/aac/C2SoftAacDec.h b/media/codec2/components/aac/C2SoftAacDec.h
-index f85d45f..e495a0b 100644
+index f85d45f..0fec4ad 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.h
 +++ b/media/codec2/components/aac/C2SoftAacDec.h
 @@ -20,7 +20,7 @@
@@ -1099,12 +1186,14 @@ index f85d45f..e495a0b 100644
  #include "DrcPresModeWrap.h"
 
  namespace android {
-@@ -58,11 +58,15 @@ private:
+@@ -58,11 +58,17 @@ private:
      size_t mOutputBufferCount;
      bool mSignalledError;
      size_t mOutputPortDelay;
 +    int mAppliedMaxChannels = 0;
 +    int mConfiguredChannels = 0;
++    bool mConfiguredPce22 = false;
++    int mPceMixChannels = 0;
 +    bool mUsesMpegOrder = false;
      struct Info {
          uint64_t frameIndex;
@@ -1117,7 +1206,7 @@ index f85d45f..e495a0b 100644
      };
      std::list<Info> mBuffersInfo;
 
-@@ -77,7 +81,9 @@ private:
+@@ -77,7 +83,9 @@ private:
      void initPorts();
      status_t initDecoder();
      bool isConfigured() const;
@@ -1128,7 +1217,7 @@ index f85d45f..e495a0b 100644
 
      void drainRingBuffer(
              const std::unique_ptr<C2Work> &work,
-@@ -102,7 +108,6 @@ private:
+@@ -102,7 +110,6 @@ private:
      int32_t outputDelayRingBufferGetSamples(INT_PCM *samples, int numSamples);
      int32_t outputDelayRingBufferSamplesAvailable();
      int32_t outputDelayRingBufferSpaceLeft();
