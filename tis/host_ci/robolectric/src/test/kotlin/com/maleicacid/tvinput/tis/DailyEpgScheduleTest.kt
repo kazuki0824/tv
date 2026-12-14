@@ -4,16 +4,20 @@ import android.app.Activity
 import android.content.Context
 import android.content.DialogInterface
 import android.os.Looper
+import android.os.TransactionTooLargeException
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.fakes.BaseCursor
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -27,7 +31,7 @@ class DailyEpgScheduleTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val layout = LinearLayout(activity)
-            DailyEpgSchedule.addSettings(activity, layout) { "input.test" }
+            DailyEpgSchedule.addSettings(activity, layout) { it("input.test") }
             val button = layout.getChildAt(1) as Button
             val resolver = shadowOf(activity.applicationContext.contentResolver)
             val main = shadowOf(Looper.getMainLooper())
@@ -72,7 +76,7 @@ class DailyEpgScheduleTest {
             val saved = setOf("1/2/3")
             prefs.edit().putStringSet("services", saved).apply()
             var input: String? = "test"
-            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { input }
+            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it(input) }
             val main = shadowOf(Looper.getMainLooper())
             val button = selection.button
             queryEmptyChannels(activity, button)
@@ -115,10 +119,57 @@ class DailyEpgScheduleTest {
     }
 
     @Test
+    fun failedInputLookupCannotShowOrSaveChannelSelection() {
+        val failAt = AtomicInteger()
+        val input =
+            registerSetupInput {
+                if (failAt.decrementAndGet() == 0) throw TransactionTooLargeException("入力一覧取得失敗")
+                true
+            }
+        val controller = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent())
+        try {
+            val activity = controller.setup().awaitInput().get()
+            val button = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
+            val prefs = activity.createDeviceProtectedStorageContext().getSharedPreferences("daily_epg", 0)
+            val saved = setOf("1/2/3")
+            prefs.edit().putStringSet("services", saved).apply()
+            for (attempt in 1..2) {
+                failAt.set(attempt)
+                if (attempt == 1) button.performClick() else queryEmptyChannels(activity, button)
+                activity.awaitInput()
+                check(button.visibility == View.GONE && ShadowAlertDialog.getLatestAlertDialog()?.isShowing != true)
+                controller.pause().resume().awaitInput()
+                check(button.isShown && button.isEnabled)
+            }
+            for (action in listOf(DialogInterface.BUTTON_POSITIVE, DialogInterface.BUTTON_NEUTRAL)) {
+                queryEmptyChannels(activity, button)
+                activity.awaitInput()
+                val dialog = ShadowAlertDialog.getLatestAlertDialog()
+                check(dialog.isShowing)
+                failAt.set(1)
+                dialog.getButton(action).performClick()
+                activity.awaitInput()
+                check(!dialog.isShowing && button.visibility == View.GONE)
+                check(prefs.getStringSet("services", null) == saved)
+                controller.pause().resume().awaitInput()
+                check(button.isShown && button.isEnabled)
+            }
+            queryEmptyChannels(activity, button)
+            activity.awaitInput()
+            ShadowAlertDialog.getLatestAlertDialog().getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+            activity.awaitInput()
+            check(prefs.getStringSet("services", null) == emptySet<String>())
+        } finally {
+            controller.close()
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+        }
+    }
+
+    @Test
     fun lostAndRestoredInputCannotStartOverlappingChannelQueries() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
-            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { "input.test" }
+            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it("input.test") }
             val button = selection.button
             val calls = AtomicInteger()
             val started = CompletableFuture<Thread>()
@@ -173,6 +224,7 @@ class DailyEpgScheduleTest {
             },
         )
         button.performClick()
+        if (activity is SetupActivity) activity.awaitInput()
         val worker = started.get(5, TimeUnit.SECONDS)
         worker.join(TimeUnit.SECONDS.toMillis(5))
         check(!worker.isAlive)

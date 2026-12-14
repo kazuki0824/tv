@@ -342,3 +342,6 @@ private fun createSetupActivity() =
     Robolectric
         .buildActivity(SetupActivity::class.java, registerSetupInput().createSetupIntent())
         .create()
+        .start()
+        .resume()
+        .awaitInput()

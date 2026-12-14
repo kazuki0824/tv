@@ -27,9 +27,11 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -49,7 +51,7 @@ import java.util.concurrent.atomic.AtomicReference
 class SetupScanProgressTest {
     @Test
     fun statusClearsTheTopInsetWithoutAnActionBarOrAccumulatedPadding() {
-        Robolectric.buildActivity(SetupActivity::class.java).setup().use { controller ->
+        Robolectric.buildActivity(SetupActivity::class.java).setup().awaitInput().use { controller ->
             val activity = controller.get()
             check(activity.actionBar == null)
             val root = activity.requireViewById<ViewGroup>(android.R.id.content).getChildAt(0)
@@ -88,7 +90,8 @@ class SetupScanProgressTest {
             check(release.await(10, TimeUnit.SECONDS))
         }
         try {
-            Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().use { controller ->
+            val setup = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent())
+            setup.setup().awaitInput().use { controller ->
                 val activity = controller.get()
                 val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
                 val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
@@ -96,6 +99,7 @@ class SetupScanProgressTest {
                 val bar = ReflectionHelpers.getField<ProgressBar>(activity, "progressBar")
                 check(start.isEnabled && !cancel.isEnabled && bar.visibility == View.GONE)
                 check(start.performClick())
+                activity.awaitInput()
                 check(tuning.await(5, TimeUnit.SECONDS))
                 shadowOf(Looper.getMainLooper()).idle()
                 val running = ChannelScanManager.currentState() as ScanState.Running
@@ -103,6 +107,7 @@ class SetupScanProgressTest {
                 check(bar.max == 125 && bar.progress == 0)
                 check("UHF 13ch" in status.text && "0 / 125" in status.text)
                 check(cancel.performClick())
+                activity.awaitInput()
                 activity.onScanStateChanged(running)
                 check(bar.visibility == View.GONE && "中止" in status.text)
                 check(start.isEnabled && !cancel.isEnabled)
@@ -131,7 +136,7 @@ class SetupScanProgressTest {
         try {
             val intent = input.createSetupIntent()
             repeat(2) { attempt ->
-                Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+                Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput().use { controller ->
                     val activity = controller.get()
                     val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
                     val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
@@ -141,6 +146,7 @@ class SetupScanProgressTest {
                         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
                             check(start.dispatchKeyEvent(KeyEvent(action, KeyEvent.KEYCODE_ENTER)))
                         }
+                        activity.awaitInput()
                         awaitScanWorker()
                         shadowOf(Looper.getMainLooper()).idle()
                     }
@@ -181,7 +187,8 @@ class SetupScanProgressTest {
             for ((index, label) in expected) {
                 val progress = SetupScanProgress(index, plan.size, plan.getOrNull(index))
                 ReflectionHelpers.setField(ChannelScanManager, "state", running.copy(progress = progress))
-                Robolectric.buildActivity(SetupActivity::class.java, intent).create().use { controller ->
+                val setup = Robolectric.buildActivity(SetupActivity::class.java, intent)
+                setup.create().start().resume().awaitInput().use { controller ->
                     val status = ReflectionHelpers.getField<TextView>(controller.get(), "statusView")
                     val bar = ReflectionHelpers.getField<ProgressBar>(controller.get(), "progressBar")
                     check(label in status.text && "$index / 125" in status.text)
@@ -376,4 +383,17 @@ internal fun registerSetupInput(available: () -> Boolean = { true }): TvInputInf
         )
     shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
     return input
+}
+
+internal fun ActivityController<SetupActivity>.awaitInput() = apply { get().awaitInput() }
+
+internal fun SetupActivity.awaitInput() {
+    val main = shadowOf(Looper.getMainLooper())
+    main.idle()
+    val worker = ReflectionHelpers.getField<ExecutorService>(this, "inputWorker")
+    // 復帰時の購読で公開成功を検出した場合、もう一度入力を照合する。
+    repeat(2) {
+        worker.submit {}.get(5, TimeUnit.SECONDS)
+        main.idle()
+    }
 }

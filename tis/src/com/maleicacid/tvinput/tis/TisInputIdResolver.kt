@@ -14,7 +14,8 @@ import com.maleicacid.tvinput.common.LogTags
  */
 object TisInputIdResolver {
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("ReturnCount")
+    // TvInputManagerはBinderの失敗をRuntimeExceptionで呼出元へ返す。
+    @Suppress("ReturnCount", "TooGenericExceptionCaught")
     fun resolveOwnInputId(context: Context): String? {
         val ownComponent = ComponentName(context, MaleicacidTvInputService::class.java)
         val manager = context.getSystemService(TvInputManager::class.java)
@@ -22,8 +23,15 @@ object TisInputIdResolver {
             Log.w(LogTags.TIS, "TvInputManager が取得できないため自TIS inputIdを解決できません")
             return null
         }
+        val inputs =
+            try {
+                manager.tvInputList
+            } catch (error: RuntimeException) {
+                Log.w(LogTags.TIS, "TV入力一覧を取得できません", error)
+                return null
+            }
         val matches =
-            manager.tvInputList.filter { info ->
+            inputs.filter { info ->
                 isOwnInputInfo(
                     infoId = info.id,
                     servicePackageName = info.serviceInfo.packageName,

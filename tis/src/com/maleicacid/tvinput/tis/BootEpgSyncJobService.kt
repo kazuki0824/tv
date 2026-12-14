@@ -84,18 +84,10 @@ open class BootEpgSyncJobService : JobService() {
     }
 
     // periodic jobは次の定期枠で再試行し、Direct Bootの保留情報に触れない。
-    // TvInputManagerはBinderの例外をRuntimeExceptionで呼出元に返す。
-    @Suppress("TooGenericExceptionCaught")
     private fun startRefresh(run: RunContext) {
         ChannelScanManager.prepareEpgRefresh {
             if (activeRun.get() !== run || run.stopped.get()) return@prepareEpgRefresh
-            val inputId =
-                try {
-                    TisInputIdResolver.resolveOwnInputId(applicationContext)
-                } catch (error: RuntimeException) {
-                    Log.w(LogTags.TIS, "EPG同期のTV入力一覧を取得できません", error)
-                    null
-                }
+            val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
             if (inputId == null) {
                 mainHandler.post {
                     if (activeRun.get() === run && !run.stopped.get()) {
