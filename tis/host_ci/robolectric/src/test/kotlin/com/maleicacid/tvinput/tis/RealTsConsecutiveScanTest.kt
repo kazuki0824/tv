@@ -72,6 +72,12 @@ class RealTsConsecutiveScanTest {
         scanPair(false, publicationFailure = PublicationFailure(rejectPrograms = true, rejectRollback = true))
     }
 
+    @Test(timeout = 60000)
+    fun failedRollbackRetainsVisibilityOrTuneFailureDespiteNotificationFailure() {
+        scanPair(false, ScanTerminalOutcome.INTERNAL_FAILURE, rejectRollback = true)
+        scanPair(false, ScanTerminalOutcome.TUNE_REJECTED, rejectRollback = true)
+    }
+
     private data class PublicationFailure(
         val rejectChannel: Boolean = false,
         val rejectPrograms: Boolean = false,
@@ -100,7 +106,8 @@ class RealTsConsecutiveScanTest {
             )
             val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
             if (rejectRollback) {
-                assertTrue(terminal.detail, "局の取り消しを拒否" in terminal.detail)
+                assertTrue(terminal.detail, "新規登録の取り消しに失敗" in terminal.detail)
+                assertTrue("局の取り消しを拒否" in terminal.finalizationDiagnostics)
                 assertEquals(if (rejectChannel) 2 else 3, rows.size)
             } else {
                 assertEquals("スキャン結果の登録に失敗しました（エラー${expected.size}件）。", terminal.detail)
@@ -115,12 +122,13 @@ class RealTsConsecutiveScanTest {
         delayLastSdt: Boolean,
         failure: ScanTerminalOutcome? = null,
         publicationFailure: PublicationFailure? = null,
+        rejectRollback: Boolean = false,
     ) {
         val (expected, sections) = realTsSections()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val deleting = CountDownLatch(1)
         val resume = CountDownLatch(1)
-        val provider = rollbackProvider(failure, deleting, resume, publicationFailure)
+        val provider = rollbackProvider(failure, deleting, resume, publicationFailure, rejectRollback)
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val first = TunerFrontendLeaseTransitionTest.terrestrial()
@@ -177,13 +185,7 @@ class RealTsConsecutiveScanTest {
                             registeredChannels(context, first)
                             resume.countDown()
                             val result = job.get(5, TimeUnit.SECONDS)
-                            assertEquals(failure, result.terminal.outcome)
-                            assertTrue(result.terminal.publicationFailures.isEmpty())
-                            if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
-                                check("初期可視化を拒否" in result.terminal.detail)
-                            }
-                            val writer = TvProviderWriter(context, "real-ts-setup")
-                            check(writer.existingChannelsResult().getOrThrow().isEmpty())
+                            verifyFailedFinalization(result, failure, rejectRollback, context)
                             return
                         }
                         advanceUntil("候補14の選局") { tuned.tryAcquire() }
@@ -247,6 +249,31 @@ class RealTsConsecutiveScanTest {
         }
     }
 
+    private fun verifyFailedFinalization(
+        result: ChannelScanController.ScanResult,
+        failure: ScanTerminalOutcome,
+        rejectRollback: Boolean,
+        context: Context,
+    ) {
+        val terminal = result.terminal
+        val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
+        assertTrue(terminal.publicationFailures.isEmpty())
+        if (rejectRollback) {
+            assertEquals(ScanTerminalOutcome.INTERNAL_FAILURE, terminal.outcome)
+            assertTrue("新規登録の取り消しに失敗" in terminal.detail)
+            assertTrue("局の取り消しを拒否" in terminal.finalizationDiagnostics)
+            val cause = if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) "初期可視化を拒否" else "選局に失敗"
+            assertTrue(terminal.finalizationDiagnostics.any { cause in it })
+            assertTrue(terminal.finalizationDiagnostics.none { "進捗通知失敗" in it })
+            assertEquals(3, rows.size)
+        } else {
+            assertEquals(failure, terminal.outcome)
+            assertTrue(terminal.finalizationDiagnostics.isEmpty())
+            if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) assertTrue("初期可視化を拒否" in terminal.detail)
+            assertTrue(rows.isEmpty())
+        }
+    }
+
     private fun runPlan(
         scan: ChannelScanController,
         candidates: List<ScanCandidate>,
@@ -283,6 +310,7 @@ class RealTsConsecutiveScanTest {
         deleting: CountDownLatch,
         resume: CountDownLatch,
         publicationFailure: PublicationFailure?,
+        rejectRollback: Boolean,
     ): TvProviderVisibilityTransactionTest.VisibilityProvider =
         object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
             override fun insert(
@@ -311,6 +339,7 @@ class RealTsConsecutiveScanTest {
                     assertEquals(3, operations.count { it.isDelete })
                     deleting.countDown()
                     check(resume.await(10, TimeUnit.SECONDS))
+                    if (rejectRollback) throw OperationApplicationException("局の取り消しを拒否")
                 }
                 return super.applyBatch(operations)
             }

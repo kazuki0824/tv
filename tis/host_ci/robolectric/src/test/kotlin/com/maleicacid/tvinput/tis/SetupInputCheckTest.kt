@@ -419,6 +419,33 @@ class SetupInputCheckTest : SetupActivityTest() {
     }
 
     @Test
+    fun manualRetryKeepsFocusOnlyWhileTheInputIsUnavailable() {
+        for (moveFocus in listOf(false, true)) {
+            publish(ScanState.Idle())
+            openSetup().use { controller ->
+                val activity = controller.get()
+                val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets")
+                check(start.requestFocus())
+                lookup = { false }
+                check(start.performClick())
+                controller.awaitInput()
+                check("再確認" in start.text && start.isFocused)
+                check(start.performClick())
+                controller.awaitInput()
+                check("再確認" in start.text && start.isFocused)
+                lookup = { true }
+                check(start.performClick())
+                if (moveFocus) check(targets.clock.requestFocus())
+                controller.awaitInput()
+                check(start.isEnabled && !start.isFocused)
+                check(if (moveFocus) targets.clock.isFocused else status.isFocused)
+            }
+        }
+    }
+
+    @Test
     fun resumeKeepsTheFocusChosenDuringRevalidation() {
         publish(ScanState.Idle())
         openSetup().use { controller ->
@@ -443,6 +470,15 @@ class SetupInputCheckTest : SetupActivityTest() {
             val status = ReflectionHelpers.getField<TextView>(controller.get(), "statusView")
             val notice = Regex("起動後EPG同期は保留中です")
             check(notice.findAll(status.text).count() == 1)
+            val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
+            for (completed in listOf(0, 1, 2, 125)) {
+                val current = candidate.takeIf { completed < 125 }
+                publish(running.copy(progress = SetupScanProgress(completed, 125, current)))
+                check(notice.findAll(status.text).count() == 1)
+            }
+            DirectBootGuard.clearPending(context)
+            publish(ScanState.Idle())
+            check(notice.findAll(status.text).count() == 0)
             for (pending in listOf(true, false, true)) {
                 controller.pause()
                 if (pending) {

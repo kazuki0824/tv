@@ -125,6 +125,34 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun setupCancellationSkipsRemainingCapacityQueriesAndUnstartedEviction() {
+        for (cancelInCapabilityQuery in listOf(false, true)) {
+            withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, scan ->
+                check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+                val sdk = checkNotNull(NativeTuner.current)
+                sdk.sectionFilterCount = 16
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_ALL)
+                var count = 0
+                val expected = if (cancelInCapabilityQuery) 8 else 1
+                sdk.onSectionCapacity = {
+                    count++
+                    if (cancelInCapabilityQuery && count == expected) check(scan.requestCancelScan())
+                }
+                if (!cancelInCapabilityQuery) {
+                    sdk.sectionFilterCapacityReached = {
+                        check(scan.requestCancelScan())
+                        false
+                    }
+                }
+                deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_TEN)
+                check(count == expected)
+                check(TsPid.L_EIT in filters)
+            }
+        }
+    }
+
+    @Test
     fun scanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
         withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)

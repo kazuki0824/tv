@@ -288,6 +288,49 @@ class DailyEpgScheduleTest {
         }
     }
 
+    @Test
+    fun timeSelectionClosesOnSetupCompletionAndActivityDestruction() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var hold = false
+        val input =
+            registerSetupInput {
+                if (hold) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                true
+            }
+        val intent = input.createSetupIntent()
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput().use { controller ->
+            val activity = controller.get()
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets")
+            targets.clock.performClick()
+            val unfinished = ShadowAlertDialog.getLatestAlertDialog()
+            check(unfinished.isShowing)
+            hold = true
+            try {
+                publishSetupResult(activity)
+                check(entered.await(5, TimeUnit.SECONDS))
+                check(!unfinished.isShowing && !targets.clock.isEnabled)
+                targets.clock.performClick()
+                check(ShadowAlertDialog.getLatestAlertDialog() === unfinished && !unfinished.isShowing)
+            } finally {
+                release.countDown()
+            }
+            controller.awaitInput()
+            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+        }
+        hold = false
+        val setup = Robolectric.buildActivity(SetupActivity::class.java, intent).setup().awaitInput()
+        val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(setup.get(), "epgTargets")
+        targets.clock.performClick()
+        val abandoned = ShadowAlertDialog.getLatestAlertDialog()
+        check(abandoned.isShowing)
+        setup.close()
+        check(!abandoned.isShowing)
+    }
+
     private fun publishSetupResult(activity: SetupActivity) {
         val request = SetupScanRequest(7)
         val published = ChannelScanController.ScanResult(1, 1, emptyList())

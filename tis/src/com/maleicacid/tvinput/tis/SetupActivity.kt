@@ -160,16 +160,16 @@ class SetupActivity :
             layout.addView(diagnosticsView)
         }
         if (inputAvailable && available) return
+        if (available && scanButton.isEnabled && scanButton.isFocused) {
+            statusView.isFocusable = true
+            if (!statusView.requestFocus()) statusView.isFocusable = false
+        }
         inputAvailable = available
         scanButton.discardClick()
         epgTargets?.setInput(inputId.takeIf { available })
         if (available) {
             scanButton.text = START_SCAN
             ChannelScanManager.addListener(this)
-            if (DirectBootGuard.isPending(applicationContext)) {
-                statusView.text =
-                    getString(R.string.boot_epg_sync_pending_status, statusView.text, "SetupActivity.onResume")
-            }
         } else {
             ChannelScanManager.removeListener(this)
             displayedScan = null
@@ -237,21 +237,29 @@ class SetupActivity :
                 }
 
                 is ScanState.Failed -> {
-                    state.publicationFailures.joinToString("\n") {
-                        val service = it.serviceKey?.let { key -> "$key " }.orEmpty()
-                        "$service${it.operation}: ${it.message}"
-                    }
+                    val publication =
+                        state.publicationFailures.map {
+                            val service = it.serviceKey?.let { key -> "$key " }.orEmpty()
+                            "$service${it.operation}: ${it.message}"
+                        }
+                    (state.finalizationDiagnostics + publication).joinToString("\n")
                 }
 
                 else -> {
                     null
                 }
             }
-        statusView.text =
+        val status =
             if (blocked) {
                 "$RELEASE_WARNING\n前回の結果　${scanStatusText(state)}"
             } else {
                 scanStatusText(state)
+            }
+        statusView.text =
+            if (DirectBootGuard.isPending(applicationContext)) {
+                getString(R.string.boot_epg_sync_pending_status, status, "SetupActivity.renderScanState")
+            } else {
+                status
             }
     }
 
@@ -299,9 +307,10 @@ class SetupActivity :
         fun finishPublished() {
             if (finishPending) return
             finishPending = true
-            epgTargets?.closeSelection()
+            epgTargets?.setCompleting(true)
             verify { verified ->
                 finishPending = false
+                if (verified == null && checks === this) epgTargets?.setCompleting(false)
                 if (verified != null) {
                     setResult(RESULT_OK)
                     finish()
@@ -350,6 +359,7 @@ class SetupActivity :
 
     override fun onDestroy() {
         inputWorker.shutdownNow()
+        epgTargets?.setCompleting(true)
         epgTargets?.setInput(null)
         ChannelScanManager.removeListener(this)
         super.onDestroy()

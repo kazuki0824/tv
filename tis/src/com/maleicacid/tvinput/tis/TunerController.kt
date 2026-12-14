@@ -1232,6 +1232,12 @@ class TunerController(
     @Suppress("MaxLineLength")
     private fun sectionFilterCapacity(tunerInstance: Tuner): Int = tunerInstance.demuxCapabilities?.sectionFilterCount ?: 0
 
+    private fun availableSectionFilterCapacity(tunerInstance: Tuner): Int? {
+        if (isSetupCancelled()) return null
+        val capacity = sectionFilterCapacity(tunerInstance)
+        return capacity.takeUnless { isSetupCancelled() }
+    }
+
     private fun releaseLowerPriorityEit(
         pid: TsPid,
         maxOccupied: Int,
@@ -1281,7 +1287,7 @@ class TunerController(
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
         val requestedObjects = sectionSettingsForPid(pid, eitPfActualOnly).size
-        val capacity = sectionFilterCapacity(tunerInstance)
+        val capacity = availableSectionFilterCapacity(tunerInstance) ?: return UnavailableSectionFilterHandle(pid, "設定スキャン中止")
         if (pid !in eitLayerPids) releaseLowerPriorityEit(pid, capacity - requestedObjects)
         val currentObjects = currentSectionFilterObjectCount()
         if (capacity <= 0 || currentObjects > capacity - requestedObjects) {
@@ -1665,7 +1671,7 @@ class TunerController(
         val installed = sectionFilterHandles.keys.intersect(eitLayerPids)
         val allOpen = terrestrialEitPids.all { sectionFilterHandles[it]?.isOpen == true }
         if (installed.size == terrestrialEitPids.size && allOpen) return
-        val capacity = tuner?.let(::sectionFilterCapacity) ?: return
+        val capacity = tuner?.let(::availableSectionFilterCapacity) ?: return
         val occupied = sectionFilterHandles.filterKeys { it !in eitLayerPids }.values.sumOf { it.filterObjectCount }
         val available = terrestrialEitPids.take((capacity - occupied).coerceAtLeast(0)).toSet()
         SectionFilterPolicy.replaceDynamicPids(

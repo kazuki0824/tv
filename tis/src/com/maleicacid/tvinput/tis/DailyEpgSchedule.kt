@@ -79,34 +79,23 @@ internal object DailyEpgSchedule {
         activity: Activity,
         layout: LinearLayout,
         verifyInput: ((String?) -> Unit) -> Unit,
-    ): TargetSelection {
-        val clock = Button(activity)
-
-        fun updateLabel() {
-            val displayTime = time(activity).format(DateTimeFormatter.ofPattern("HH:mm"))
-            clock.text = activity.getString(R.string.daily_epg_time, displayTime)
+    ): TargetSelection =
+        TargetSelection(activity, verifyInput).also {
+            layout.addView(it.clock)
+            layout.addView(it.button)
         }
-        updateLabel()
-        clock.setOnClickListener {
-            val current = time(activity)
-            TimePickerDialog(activity, { _, hour, minute ->
-                val editor = preferences(activity).edit()
-                editor.putString("time", LocalTime.of(hour, minute).toString())
-                editor.apply()
-                arm(activity)
-                updateLabel()
-            }, current.hour, current.minute, true).show()
-        }
-        layout.addView(clock)
-        return TargetSelection(activity, verifyInput, ::updateLabel).also { layout.addView(it.button) }
-    }
 
-    // 問い合わせとダイアログは画面の局選択ボタンにだけ属する。
+    // 画面が持つ時刻設定と対象局の操作を一緒に終了する。
     class TargetSelection(
         private val activity: Activity,
         private val verifyInput: ((String?) -> Unit) -> Unit,
-        private val refreshTime: () -> Unit,
     ) {
+        private var timeDialog: TimePickerDialog? = null
+        val clock =
+            Button(activity).apply {
+                setOnClickListener { if (isEnabled) showTimeSelection() }
+            }
+
         private var pendingSave: ((String?) -> Unit)? = null
         private var discardResult = false
         private var dialog: AlertDialog? = null
@@ -122,6 +111,44 @@ internal object DailyEpgSchedule {
                     }
                 }
             }
+
+        init {
+            refreshTime()
+        }
+
+        private fun refreshTime() {
+            val displayTime = time(activity).format(DateTimeFormatter.ofPattern("HH:mm"))
+            clock.text = activity.getString(R.string.daily_epg_time, displayTime)
+        }
+
+        private fun showTimeSelection() {
+            if (timeDialog != null) return
+            val current = time(activity)
+            lateinit var picker: TimePickerDialog
+            picker =
+                TimePickerDialog(activity, { _, hour, minute ->
+                    if (picker === timeDialog && clock.isEnabled) {
+                        val editor = preferences(activity).edit()
+                        editor.putString("time", LocalTime.of(hour, minute).toString())
+                        editor.apply()
+                        arm(activity)
+                        refreshTime()
+                    }
+                }, current.hour, current.minute, true)
+            timeDialog = picker
+            picker.setOnDismissListener { if (timeDialog === picker) timeDialog = null }
+            picker.show()
+        }
+
+        fun setCompleting(completing: Boolean) {
+            clock.isEnabled = !completing
+            if (completing) {
+                val open = timeDialog
+                timeDialog = null
+                open?.dismiss()
+                closeSelection()
+            }
+        }
 
         fun pause() {
             button.visibility = Button.GONE
@@ -144,7 +171,7 @@ internal object DailyEpgSchedule {
         }
 
         // 受理済みの保存は残し、終了用の照合中は表示中・取得中の選択を閉じる。
-        fun closeSelection() {
+        private fun closeSelection() {
             discardResult = true
             val open = dialog ?: return
             dialog = null

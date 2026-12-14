@@ -234,6 +234,7 @@ object ChannelScanManager {
                                             generation,
                                             ScanPurpose.SETUP_SCAN,
                                             scanResult.terminal.publicationFailures,
+                                            scanResult.terminal.finalizationDiagnostics,
                                         ),
                                     )
                                 }

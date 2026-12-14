@@ -257,10 +257,11 @@ class TvProviderWriter private constructor(
         completed: Boolean,
         insertedChannelIds: Set<Long>,
         initialBrowsablePendingChannelIds: Set<Long>,
+        onRollbackFailure: (Throwable) -> Unit = {},
         onCommitFailure: () -> Unit = {},
     ): Result<Unit> {
         if (!completed) {
-            return channelStore.deleteChannels(insertedChannelIds).map {}
+            return channelStore.deleteChannels(insertedChannelIds).onFailure(onRollbackFailure).map {}
         }
         if (initialBrowsablePendingChannelIds.isEmpty()) {
             Log.i(LogTags.TIS, "setup channel初期可視化確定 inputId=$inputId pending=0 committed=0")
@@ -280,7 +281,10 @@ class TvProviderWriter private constructor(
                 ?: IllegalStateException("setup channel初期可視化に失敗しました")
         runCatching(onCommitFailure).onFailure { primary.addSuppressed(it) }
         val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
-        if (rollbackFailure != null) primary.addSuppressed(rollbackFailure)
+        if (rollbackFailure != null) {
+            primary.addSuppressed(rollbackFailure)
+            onRollbackFailure(rollbackFailure)
+        }
         return Result.failure(primary)
     }
 
