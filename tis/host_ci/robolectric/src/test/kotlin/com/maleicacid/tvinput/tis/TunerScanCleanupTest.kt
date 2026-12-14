@@ -357,6 +357,7 @@ class TunerScanCleanupTest {
             owner.set(task)
             ReflectionHelpers.setField(ChannelScanManager, "state", ScanState.Running(0L, 7, ScanPurpose.SETUP_SCAN))
             check(startSetupScan(activity) == null)
+            check("チャンネルスキャンを準備中です。" in status.text)
             check("前のスキャンを終了中" !in status.text)
             owner.set(null)
             generation.set(Int.MAX_VALUE)
@@ -419,7 +420,9 @@ class TunerScanCleanupTest {
             ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(manager, "activeTask")
         val previous = manager.currentState()
         val released = CompletableFuture<Unit>()
+        val firstRetry = CompletableFuture<Unit>()
         val done = CompletableFuture<Unit>()
+        val attempts = AtomicInteger()
         val activityController = createSetupActivity()
         val activity = activityController.get()
         val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
@@ -427,17 +430,29 @@ class TunerScanCleanupTest {
         val failure = ScanState.Failed("前回の登録に失敗", 7, ScanPurpose.SETUP_SCAN)
         check(owner.compareAndSet(null, task))
         task.closing = true
-        task.controller = AutoCloseable { released.get(5, TimeUnit.SECONDS) }
+        task.controller =
+            AutoCloseable {
+                if (attempts.incrementAndGet() < 3) error("一時的に解放できません")
+                released.get(5, TimeUnit.SECONDS)
+            }
         try {
             ReflectionHelpers.setField(manager, "state", failure)
+            check(!finishSetupScan(7) && attempts.get() == 1)
             check(startSetupScan(activity) == null)
+            manager.prepareEpgRefresh { firstRetry.complete(Unit) }
+            firstRetry.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            check(attempts.get() == 2 && owner.get() === task)
             check("前のスキャンを終了中" in status.text && failure.message in status.text)
+            check("もう一度「チャンネルスキャン開始」" in status.text)
+            check(startSetupScan(activity) == null)
             released.complete(Unit)
             manager.prepareEpgRefresh { done.complete(Unit) }
             done.get(5, TimeUnit.SECONDS)
             shadowOf(Looper.getMainLooper()).idle()
-            check(owner.get() == null && manager.currentState() === failure)
+            check(attempts.get() == 3 && owner.get() == null && manager.currentState() === failure)
             check("前のスキャンを終了中" !in status.text && failure.message in status.text)
+            check("もう一度「チャンネルスキャン開始」" !in status.text)
         } finally {
             released.complete(Unit)
             owner.compareAndSet(task, null)

@@ -409,7 +409,7 @@ private fun scanStatusText(
         }
     return when {
         blocked -> "$RELEASE_WARNING\n前回の結果　$result"
-        waitingForRelease -> "$result\n前のスキャンを終了中です。"
+        waitingForRelease -> "$result\n前のスキャンを終了中です。表示が続く場合は、もう一度「チャンネルスキャン開始」を押してください。"
         else -> result
     }
 }
