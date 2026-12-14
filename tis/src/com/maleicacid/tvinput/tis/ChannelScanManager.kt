@@ -73,6 +73,7 @@ object ChannelScanManager {
         @Volatile var closing = false
 
         @Volatile var tunerReleaseBlocked = false
+        val setupRequest = if (purpose == ScanPurpose.SETUP_SCAN) SetupScanRequest(generation) else null
         val cancelRequested = AtomicBoolean(false)
         val publicationLock = Any()
 
@@ -106,10 +107,6 @@ object ChannelScanManager {
     private val activeTask = AtomicReference<ActiveScanTask?>(null)
 
     @Volatile private var state: ScanState = ScanState.Idle
-
-    // 後続のEPG同期で進捗が置き換わっても、設定画面が自分の公開成功を照合できるようにする。
-    @Volatile internal var lastPublishedSetupGeneration: Int? = null
-        private set
 
     fun currentState(): ScanState = state
 
@@ -178,11 +175,11 @@ object ChannelScanManager {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // setup terminalのtyped分岐は同一scan ownerで完結させ、状態写像だけを別ownerへ分散しない。
     @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod")
-    fun startIfIdle(
+    internal fun startIfIdle(
         context: Context,
         inputId: String,
         onRejected: (ScanState.Failed?) -> Unit = {},
-    ): Int? {
+    ): SetupScanRequest? {
         retryPendingRelease()
         val appContext = context.applicationContext
         val admission = beginScan(ScanPurpose.SETUP_SCAN, appContext)
@@ -272,7 +269,7 @@ object ChannelScanManager {
                 drainPendingBootEpgSyncIfIdle(appContext, "SCAN_FINISHED")
             }
         executor.execute(scanAction)
-        return generation
+        return task.setupRequest
     }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
@@ -753,7 +750,7 @@ object ChannelScanManager {
 
     private fun setState(newState: ScanState) {
         if (newState is ScanState.Completed) {
-            newState.publishedSetupGeneration?.let { lastPublishedSetupGeneration = it }
+            activeTask.get()?.setupRequest?.record(newState)
         }
         state = newState
         notifyListeners(newState)

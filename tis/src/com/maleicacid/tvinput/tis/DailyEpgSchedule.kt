@@ -102,7 +102,7 @@ internal object DailyEpgSchedule {
         private val activity: Activity,
         private val inputId: () -> String?,
     ) {
-        private var query: Thread? = null
+        private var discardResult = false
         private var dialog: AlertDialog? = null
         val button =
             Button(activity).apply {
@@ -117,10 +117,13 @@ internal object DailyEpgSchedule {
             if (!available) {
                 button.cancelPendingInputEvents()
                 button.isPressed = false
-                query = null
-                dialog?.dismiss()
-                dialog = null
-                button.isEnabled = true
+                // 問い合わせ中は古い結果だけを無効にし、応答が届くまで次の取得を許可しない。
+                discardResult = true
+                if (dialog != null) {
+                    dialog?.dismiss()
+                    dialog = null
+                    button.isEnabled = true
+                }
             }
         }
 
@@ -129,28 +132,23 @@ internal object DailyEpgSchedule {
 
         private fun chooseChannels(id: String) {
             button.isEnabled = false
-            val worker =
-                Thread {
-                    val current = Thread.currentThread()
-                    val result = TvProviderWriter(activity.applicationContext, id).existingChannelsResult()
-                    activity.runOnUiThread {
-                        if (query !== current) return@runOnUiThread
-                        query = null
-                        if (!isCurrent(id)) {
-                            button.isEnabled = true
-                            return@runOnUiThread
-                        }
-                        result
-                            .onSuccess { channels -> showSelection(id, channels) }
-                            .onFailure {
-                                button.isEnabled = true
-                                val message = R.string.daily_epg_channels_unavailable
-                                Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
-                            }
+            discardResult = false
+            Thread {
+                val result = TvProviderWriter(activity.applicationContext, id).existingChannelsResult()
+                activity.runOnUiThread {
+                    if (discardResult || !isCurrent(id)) {
+                        button.isEnabled = true
+                        return@runOnUiThread
                     }
+                    result
+                        .onSuccess { channels -> showSelection(id, channels) }
+                        .onFailure {
+                            button.isEnabled = true
+                            val message = R.string.daily_epg_channels_unavailable
+                            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+                        }
                 }
-            query = worker
-            worker.start()
+            }.start()
         }
 
         private fun showSelection(

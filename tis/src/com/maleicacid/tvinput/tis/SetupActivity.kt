@@ -37,39 +37,43 @@ class SetupActivity :
 
     private var inputId: String? = null
     private var inputAvailable = false
-    private var setupGeneration: Int? = null
+    private var setupRequest: SetupScanRequest? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        restoreSetupRequest(savedInstanceState)
-        val layout =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                val padding = (CONTENT_PADDING_DP * resources.displayMetrics.density).roundToInt()
-                setPadding(padding, padding, padding, padding)
-            }
-        statusView = TextView(this).apply { textSize = STATUS_TEXT_SIZE_SP }
+        val requested = intent.resolveInputId()
+        val sameInput = requested != null && requested == savedInstanceState?.getString(STATE_INPUT_ID)
+        inputAvailable = scanStartAllowed(requested, TisInputIdResolver.isOwnInputId(this, requested))
+        // 保存したIDは再確認の対象に限る。現在の入力一覧との照合を省略しない。
+        inputId = requested.takeIf { sameInput || inputAvailable }
+        if (sameInput) setupRequest = lastNonConfigurationInstance as? SetupScanRequest
+
+        val layout = LinearLayout(this)
+        layout.orientation = LinearLayout.VERTICAL
+        val padding = (CONTENT_PADDING_DP * resources.displayMetrics.density).roundToInt()
+        layout.setPadding(padding, padding, padding, padding)
+        statusView = TextView(this)
+        statusView.textSize = STATUS_TEXT_SIZE_SP
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         scanButton =
             Button(this).apply {
                 text = START_SCAN
                 isEnabled = inputAvailable
-                setOnClickListener {
-                    if (!isEnabled) return@setOnClickListener
+                onEnabledClick {
                     val retry = !inputAvailable
-                    val id = verifiedInputId() ?: return@setOnClickListener
-                    if (retry) return@setOnClickListener
+                    val id = verifiedInputId() ?: return@onEnabledClick
+                    if (retry) return@onEnabledClick
                     val accepted = ChannelScanManager.startIfIdle(this@SetupActivity, id, ::onScanStartRejected)
-                    if (accepted != null) setupGeneration = accepted
+                    if (accepted != null) setupRequest = accepted
                 }
             }
         cancelButton =
             Button(this).apply {
                 text = "スキャン中止"
                 isEnabled = false
-                setOnClickListener {
+                onEnabledClick {
                     val running = displayedScan
-                    if (isEnabled && running != null && verifiedInputId() != null) {
+                    if (running != null && verifiedInputId() != null) {
                         ChannelScanManager.cancelIfCurrent(running.generation, running.purpose)
                     }
                 }
@@ -88,15 +92,6 @@ class SetupActivity :
             setInputAvailable(inputAvailable)
             if (inputAvailable) statusView.showPendingBootSync()
         }
-    }
-
-    private fun restoreSetupRequest(saved: Bundle?) {
-        val requested = intent.resolveInputId()
-        val sameRequest = requested != null && requested == saved?.getString(STATE_INPUT_ID)
-        inputAvailable = scanStartAllowed(requested, TisInputIdResolver.isOwnInputId(this, requested))
-        // 保存したIDは再確認の対象に限る。現在の入力一覧との照合を省略しない。
-        inputId = requested?.takeIf { sameRequest || inputAvailable }
-        if (sameRequest) setupGeneration = saved?.getInt(STATE_SETUP_GENERATION)?.takeIf { it > 0 }
     }
 
     override fun onResume() {
@@ -144,19 +139,18 @@ class SetupActivity :
             }
     }
 
+    // 世代番号はプロセス内だけで一意。画面再作成時に同じ要求を渡せる場合だけ引き継ぐ。
+    override fun onRetainNonConfigurationInstance(): Any? = setupRequest
+
     override fun onSaveInstanceState(outState: Bundle) {
         inputId?.let { outState.putString(STATE_INPUT_ID, it) }
-        setupGeneration?.let { outState.putInt(STATE_SETUP_GENERATION, it) }
         super.onSaveInstanceState(outState)
     }
 
     override fun onScanStateChanged(state: ScanState) {
         runOnUiThread {
             if (isFinishing || isDestroyed || !inputAvailable) return@runOnUiThread
-            val generation = setupGeneration
-            // 進捗だけを最新の通知に限定する。自画面の成功は次の同期が始まっても受け取る。
-            val published = shouldFinishSetupForState(state, generation, invalidInputId = !inputAvailable)
-            if (published || (generation != null && generation == ChannelScanManager.lastPublishedSetupGeneration)) {
+            if (setupRequest?.published == true) {
                 if (verifiedInputId() != null) {
                     setResult(RESULT_OK)
                     finish()
@@ -191,18 +185,11 @@ class SetupActivity :
         private const val CONTENT_PADDING_DP = 24
         private const val STATUS_TEXT_SIZE_SP = 18f
         private const val STATE_INPUT_ID = "maleicacid.verifiedSetupInput"
-        private const val STATE_SETUP_GENERATION = "maleicacid.setupGeneration"
 
         internal fun scanStartAllowed(
             candidateInputId: String?,
             isOwnInputId: Boolean,
         ): Boolean = !candidateInputId.isNullOrBlank() && isOwnInputId
-
-        internal fun shouldFinishSetupForState(
-            state: ScanState,
-            activeSetupGeneration: Int?,
-            invalidInputId: Boolean,
-        ): Boolean = !invalidInputId && state is ScanState.Completed && state.publishedSetupFor(activeSetupGeneration)
     }
 
     override fun onDestroy() {
@@ -210,6 +197,11 @@ class SetupActivity :
         ChannelScanManager.removeListener(this)
         super.onDestroy()
     }
+}
+
+// 押下後にボタンが無効になっても、配送待ちのクリックは届くことがある。
+private fun Button.onEnabledClick(action: () -> Unit) {
+    setOnClickListener { if (isEnabled) action() }
 }
 
 private fun TextView.showPendingBootSync() {

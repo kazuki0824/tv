@@ -287,15 +287,19 @@ class TvProviderWriterUpsertTest {
                 ),
             )
         val insertedId = requireNotNull(result.insertedChannelIds[key])
-        check(
-            writer
-                .finalizeSetupChannels(
-                    completed = true,
-                    insertedChannelIds = setOf(insertedId),
-                    initialBrowsablePendingChannelIds = result.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isFailure,
-        )
+        val pending = result.initialBrowsablePendingChannelIds.values.toSet()
+        val notification = IllegalStateException("通知失敗")
+        val failure = writer.finalizeSetupChannels(true, setOf(insertedId), pending) { throw notification }
+        val primary = checkNotNull(failure.exceptionOrNull())
+        check(primary.message == "browsable更新失敗" && primary.suppressed.single() === notification)
         check(!store.rows.containsKey(insertedId))
+
+        val failedStore = FakeChannelStore(failBrowsable = true, failDelete = true)
+        val failedWriter = TvProviderWriter("input.test", failedStore, testOnly = true)
+        val both = failedWriter.finalizeSetupChannels(true, setOf(insertedId), pending) { throw notification }
+        val error = checkNotNull(both.exceptionOrNull())
+        check(error.message == "browsable更新失敗")
+        check(error.suppressed.map { it.message } == listOf("通知失敗", "削除失敗"))
     }
 
     @Test fun unfinishedSetupPendingChannelIsRecoveredByNextSuccessfulScan() {
@@ -430,6 +434,7 @@ class TvProviderWriterUpsertTest {
     private class FakeChannelStore(
         private val failInsert: Boolean = false,
         private val failBrowsable: Boolean = false,
+        private val failDelete: Boolean = false,
         private val failUpdate: Boolean = false,
     ) : TvProviderWriter.ChannelStore {
         private var nextId = 1L
@@ -508,6 +513,7 @@ class TvProviderWriterUpsertTest {
         }
 
         override fun deleteChannels(channelIds: Set<Long>): Result<Int> {
+            if (failDelete) return Result.failure(IllegalStateException("削除失敗"))
             var deleted = 0
             channelIds.forEach { channelId ->
                 if (rows.remove(channelId) != null) deleted++

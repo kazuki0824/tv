@@ -31,11 +31,8 @@ sealed class ScanState {
         val generation: Int,
         val purpose: ScanPurpose,
     ) : ScanState() {
-        internal val publishedSetupGeneration: Int?
-            get() = generation.takeIf { purpose == ScanPurpose.SETUP_SCAN && result.published > 0 }
-
-        internal fun publishedSetupFor(expectedGeneration: Int?): Boolean =
-            expectedGeneration != null && publishedSetupGeneration == expectedGeneration
+        internal fun publishedSetupFor(expectedGeneration: Int): Boolean =
+            purpose == ScanPurpose.SETUP_SCAN && generation == expectedGeneration && result.published > 0
     }
 
     data class Failed(
@@ -48,4 +45,16 @@ sealed class ScanState {
         val generation: Int,
         val purpose: ScanPurpose,
     ) : ScanState()
+}
+
+// 画面と実行中のタスクがこの要求だけを共有する。後続の走査からは参照しない。
+internal class SetupScanRequest(
+    private val generation: Int,
+) {
+    @Volatile var published = false
+        private set
+
+    fun record(completion: ScanState.Completed) {
+        if (completion.publishedSetupFor(generation)) published = true
+    }
 }

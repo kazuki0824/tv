@@ -53,7 +53,6 @@ class SetupScanInteractionTest {
     private val context = RuntimeEnvironment.getApplication()
     private var inputAvailable = true
     private val intent = registerSetupInput { inputAvailable }.createSetupIntent()
-    private val previousPublication = ChannelScanManager.lastPublishedSetupGeneration
     private val previous = ChannelScanManager.currentState()
     private val owner = ReflectionHelpers.getField<AtomicReference<ActiveScanTask?>>(ChannelScanManager, "activeTask")
     private val running = ScanState.Running(0L, 7, ScanPurpose.SETUP_SCAN)
@@ -61,7 +60,6 @@ class SetupScanInteractionTest {
     @After
     fun restoreManager() {
         owner.set(null)
-        ReflectionHelpers.setField(ChannelScanManager, "lastPublishedSetupGeneration", previousPublication)
         ReflectionHelpers.setField(ChannelScanManager, "state", previous)
         shadowOf(context).removeSystemService(Context.TV_INPUT_SERVICE)
     }
@@ -235,7 +233,7 @@ class SetupScanInteractionTest {
         publish(running)
         val saved = Bundle()
         Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
-            ReflectionHelpers.setField(controller.get(), "setupGeneration", 7)
+            val request = startRequest(controller.get(), 7)
             inputAvailable = false
             controller.pause().resume().recreate()
             val activity = controller.get()
@@ -249,13 +247,89 @@ class SetupScanInteractionTest {
             inputAvailable = true
             controller.resume()
             check("UHF" in status.text && cancel.isEnabled && !start.isEnabled)
-            check(ReflectionHelpers.getField<Int>(activity, "setupGeneration") == 7)
+            check(ReflectionHelpers.getField<SetupScanRequest>(activity, "setupRequest") === request)
         }
         val foreign = Intent().putExtra("android.media.tv.extra.INPUT_ID", "other.input")
         Robolectric.buildActivity(SetupActivity::class.java, foreign).create(saved).use { controller ->
             val activity = controller.get()
             check("不正な設定要求" in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
-            check(ReflectionHelpers.getField<Int?>(activity, "setupGeneration") == null)
+            check(ReflectionHelpers.getField<SetupScanRequest?>(activity, "setupRequest") == null)
+        }
+    }
+
+    private fun startRequest(
+        activity: SetupActivity,
+        generation: Int,
+    ): SetupScanRequest {
+        val task = ActiveScanTask(generation, ScanPurpose.SETUP_SCAN, context)
+        owner.set(task)
+        val request = checkNotNull(task.setupRequest)
+        ReflectionHelpers.setField(activity, "setupRequest", request)
+        return request
+    }
+
+    @Test
+    fun publicationRechecksInputBeforeReturningSuccess() {
+        publish(running)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            startRequest(activity, 7)
+            val result = ChannelScanController.ScanResult(1, 1, emptyList())
+            val completed = ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN)
+            Thread { publish(completed) }.apply { start() }.join()
+            inputAvailable = false
+            shadowOf(Looper.getMainLooper()).idle()
+            check(!activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_CANCELED)
+            check("再確認" in ReflectionHelpers.getField<Button>(activity, "scanButton").text)
+            inputAvailable = true
+            controller.pause().resume()
+            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+        }
+    }
+
+    @Test
+    fun detachedScreenKeepsItsOwnPublicationAfterAnotherSetupSucceeds() {
+        publish(running)
+        val result = ChannelScanController.ScanResult(1, 1, emptyList())
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { first ->
+            startRequest(first.get(), 7)
+            inputAvailable = false
+            first.pause().resume()
+            publish(ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN))
+            check(!first.get().isFinishing)
+            inputAvailable = true
+            publish(running.copy(generation = 8))
+            Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { second ->
+                check(!second.get().isFinishing)
+                startRequest(second.get(), 8)
+                publish(ScanState.Completed(result, 8, ScanPurpose.SETUP_SCAN))
+                check(second.get().isFinishing && shadowOf(second.get()).resultCode == Activity.RESULT_OK)
+            }
+            first.pause().resume()
+            check(first.get().isFinishing && shadowOf(first.get()).resultCode == Activity.RESULT_OK)
+        }
+    }
+
+    @Test
+    fun bundleAloneCannotClaimAnotherRequestWithReusedGeneration() {
+        publish(running)
+        val saved = Bundle()
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { original ->
+            startRequest(original.get(), 7)
+            original.pause().saveInstanceState(saved)
+        }
+        owner.set(ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context))
+        val result = ChannelScanController.ScanResult(1, 1, emptyList())
+        publish(ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN))
+        check(owner.get()?.setupRequest?.published == true)
+        for (state in listOf(ChannelScanManager.currentState(), ScanState.Running(0L, 8, ScanPurpose.BOOT_EPG_SYNC))) {
+            publish(state)
+            val controller = Robolectric.buildActivity(SetupActivity::class.java, intent)
+            controller.create(saved).start().resume().use { restored ->
+                val activity = restored.get()
+                check(!activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_CANCELED)
+                check(ReflectionHelpers.getField<SetupScanRequest?>(activity, "setupRequest") == null)
+            }
         }
     }
 
@@ -273,11 +347,10 @@ class SetupScanInteractionTest {
         generation: Int,
         count: Int,
     ) {
-        ReflectionHelpers.setField(ChannelScanManager, "lastPublishedSetupGeneration", null as Int?)
         publish(running)
         Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
             val activity = controller.get()
-            ReflectionHelpers.setField(activity, "setupGeneration", 7)
+            startRequest(activity, 7)
             if (detached) {
                 inputAvailable = false
                 controller.pause().resume()
@@ -396,7 +469,7 @@ class SetupScanInteractionTest {
             owner.set(task)
             Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
                 val activity = controller.get()
-                ReflectionHelpers.setField(activity, "setupGeneration", 7)
+                ReflectionHelpers.setField(activity, "setupRequest", task.setupRequest)
                 val result = ChannelScanController.ScanResult(1, 1, emptyList())
                 val completed = ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN)
                 Thread { publish(completed) }.apply { start() }.join()

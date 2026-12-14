@@ -278,7 +278,7 @@ class TvProviderWriter private constructor(
         val primary =
             committed.exceptionOrNull()
                 ?: IllegalStateException("setup channel初期可視化に失敗しました")
-        onCommitFailure()
+        runCatching(onCommitFailure).onFailure { primary.addSuppressed(it) }
         val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
         if (rollbackFailure != null) primary.addSuppressed(rollbackFailure)
         return Result.failure(primary)

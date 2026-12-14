@@ -21,13 +21,14 @@ class SetupActivityBk10CompletionTest {
         val background = ScanState.Completed(result, generation = 7, purpose = ScanPurpose.BACKGROUND_MAINTENANCE)
         val empty = ScanState.Completed(result.copy(published = 0), generation = 7, purpose = ScanPurpose.SETUP_SCAN)
 
-        check(SetupActivity.shouldFinishSetupForState(current, activeSetupGeneration = 7, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(stale, activeSetupGeneration = 7, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(boot, activeSetupGeneration = 7, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(background, activeSetupGeneration = 7, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(empty, activeSetupGeneration = 7, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(current, activeSetupGeneration = null, invalidInputId = false))
-        check(!SetupActivity.shouldFinishSetupForState(current, activeSetupGeneration = 7, invalidInputId = true))
+        val request = SetupScanRequest(current.generation)
+        for (completion in listOf(stale, boot, background, empty)) {
+            request.record(completion)
+            check(!request.published)
+        }
+        request.record(current)
+        check(request.published)
+        check(!SetupScanRequest(current.generation).published)
     }
 
     @Test fun setupActivityDoesNotTreatForeignInputAsOwn() {

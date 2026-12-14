@@ -194,6 +194,11 @@ class ChannelScanController(
         candidates: List<ScanCandidate> = JapanIsdbScanPlan.defaultInitialScan(),
         onProgress: (SetupScanProgress) -> Unit = {},
     ): ScanResult {
+        fun reportProgress(progress: SetupScanProgress) {
+            runCatching { onProgress(progress) }
+                .onFailure { Log.w(LogTags.TIS, "設定スキャンの進捗通知に失敗しました", it) }
+        }
+
         terminalCancelObserved = cancelled.get()
         resetResourceLostState()
         skippedUnresolvedTransportCount = 0
@@ -296,7 +301,7 @@ class ChannelScanController(
             scanLoop@ for (candidate in candidates) {
                 if (cancelled.get() || terminalResourceLostObserved) break
                 // BSの探索と同一周波数の全TSを合わせて一つの物理チャンネルとして数える。
-                onProgress(SetupScanProgress(completedChannels, candidates.size, candidate))
+                reportProgress(SetupScanProgress(completedChannels, candidates.size, candidate))
                 if (cancelled.get() || terminalResourceLostObserved) break
                 val executionCandidates =
                     if (
@@ -385,7 +390,7 @@ class ChannelScanController(
             val completed = terminal.outcome == ScanTerminalOutcome.COMPLETED
             val progress = SetupScanProgress(completedChannels, candidates.size, null, rollingBack = !completed)
             if (terminal.outcome != ScanTerminalOutcome.CANCELLED && candidates.isNotEmpty()) {
-                onProgress(progress)
+                reportProgress(progress)
             }
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(

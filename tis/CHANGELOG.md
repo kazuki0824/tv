@@ -2,20 +2,20 @@
 
 - `AndroidManifest.xml` で `SetupActivity` だけ標準タイトルバーを外した。画面の余白をdpで指定し、システムバーと切り欠きを避けるスクロール領域に状態・進捗バー・操作ボタン・定期更新設定を配置した。
 - `ChannelScanController.startInitialScan()` に進捗通知を追加した。BSのTS展開前に物理チャンネル単位で数え、中止受付を閉じてから、結果反映時は全件完了、途中失敗時は完了済みの件数と新規登録の取り消しを通知する。進捗通知後とBSのフロントエンド確保後に加え、`TunerController` で一覧取得後の初回と再試行の各適用直前にも中止を確認する。選局順と結果の集計は維持した。
-- `TvProviderWriter.finalizeSetupChannels()` は初期可視化の確定失敗時にも削除前に通知する。全件完了のまま `SetupScanProgress.rollingBack` で取り消し表示に移る。
+- `TvProviderWriter.finalizeSetupChannels()` は初期可視化の確定失敗時にも削除前に通知する。全件完了のまま `SetupScanProgress.rollingBack` で取り消し表示に移る。進捗通知に失敗しても確定・削除を実行し、確定失敗と削除失敗の診断を維持する。
 - `ScanState.Running` に `SetupScanProgress` を追加した。`ChannelScanManager` は設定スキャンから進捗を受け、世代と中止要求を確認し、終端通知と排他して更新する。
 - `SetupActivity` は状態通知から初期表示も行い、`setupScanText()` と `physicalChannelLabel()` で準備中、走査中の放送種別・物理チャンネルと完了数、結果反映中を表示する。走査の終了時に進捗バーを隠す。
 - `ChannelScanManager` は再試行不能なチューナー解放失敗を `ActiveScanTask` に保持し、走査結果を保ったまま画面へ通知する。`SetupActivity` の `renderScanState()` は開始を無効にし、端末の再起動を案内する。再試行できる解放失敗では終了待ちの案内を維持した。
 - `JapanIsdbScanPlan` で110度CS右旋の表示名を修正した。選局周波数と保存用番号を維持し、設定スキャンの完了時にはBSをTSごとに数えた選局候補数と明記した。
 - `SetupActivity` は不正な入力IDで状態通知を購読せず、操作を無効にする。中止は表示中の世代と目的を `cancelIfCurrent()` に渡し、無条件の中止入口を削除した。中止対象の変更時は押下状態と配送待ちのクリックを取り消し、結果反映中・新規登録の取り消し中は中止を無効にした。余白をスクロール領域の外に移した。
-- `SetupActivity` と `DailyEpgSchedule` は確認済みの入力IDが一時的に消えた場合、購読と入力に依存する操作を止める。同じ入力の再確認で復帰し、自動では走査を開始しない。再作成時は起動要求と保存済みの入力IDを照合し、`ChannelScanManager` に残した設定スキャンの公開成功世代を使って後続のEPG同期中も自画面の成功を判定する。
-- `DailyEpgSchedule.TargetSelection` で局一覧の取得結果の表示と設定保存時に同じ入力を再確認する。入力消失時は古い問い合わせ結果と選択を破棄する。
+- `SetupActivity` と `DailyEpgSchedule` は確認済みの入力IDが一時的に消えた場合、購読と入力に依存する操作を止める。同じ入力の再確認で復帰し、自動では走査を開始しない。再作成時は起動要求と保存済みの入力IDを照合し、同じプロセスで保持した `SetupScanRequest` だけを引き継ぐ。自画面の公開成功を要求ごとに保持し、後続の設定スキャンや同期で失わないようにした。
+- `DailyEpgSchedule.TargetSelection` で局一覧の取得結果の表示と設定保存時に同じ入力を再確認する。入力消失時は古い問い合わせ結果と選択を破棄し、応答までは再取得を抑止する。
 - `ScanState.Completed.publishedSetupFor()` で同一世代の公開成功を判定し、画面が終了する場合も `showSetupReleaseWarning()` で再試行不能な解放失敗を一度だけ知らせる。
 - `DESIGN_JA.md` に設定画面の配置、走査の計数単位、中止の条件、解放失敗時の案内を記載した。
 - `SetupScanProgressTest` の9件で各帯域の表示、計数、BSの一覧取得・確保前後の中止と次候補への切替などを検査する。`TunerFrontendLeaseTransitionTest` の模擬チューナーで複数候補の能力と適用結果を設定できるようにした。
-- `SetupScanInteractionTest` の12件で入力IDの欠落・不一致と復帰、再作成、公開成功後の同期への移行、世代交代時のタッチ・決定キー、結果反映と新規登録の取り消し、公開成功後の案内、方向キー移動を検査する。`RealTsConsecutiveScanTest` の4件で正常時と旧コールバック遅延時の連続走査、次の選局拒否と初期可視化失敗時の削除待ちを検査する。`DailyEpgScheduleTest` の2件で局一覧の再取得と入力消失後の保存拒否を検査する。実行対象と件数・試験名の検査をRobolectric CIに反映した。
+- `SetupScanInteractionTest` の15件で入力IDの欠落・不一致と復帰、成功通知直前の入力消失、画面再作成、保存状態だけの復元、別の設定スキャンの成功、公開成功後の同期への移行、世代交代時のタッチ・決定キー、結果反映と新規登録の取り消し、公開成功後の案内、方向キー移動を検査する。`RealTsConsecutiveScanTest` の4件で正常時と旧コールバック遅延時の連続走査、次の選局拒否と初期可視化失敗時の削除待ち、進捗通知例外時の確定・削除を検査する。`DailyEpgScheduleTest` の3件で局一覧の再取得、応答待ち中の重複取得防止と入力消失後の保存拒否を検査する。実行対象と件数・試験名の検査をRobolectric CIに反映した。
 - `TunerScanCleanupTest` で再試行可能なFilter解放失敗と再試行不能なFrontend解放失敗の表示を区別した。
-- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連9クラス65件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
+- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連9クラス69件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
 - 対象LineageOSツリーと接続端末がないため、Soongビルド、端末上のatest・CTS・VTS、QEMUでの画面確認と実チューナーでの走査は未実施。
 
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）

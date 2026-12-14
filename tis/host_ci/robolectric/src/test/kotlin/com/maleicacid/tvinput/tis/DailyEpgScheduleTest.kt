@@ -15,7 +15,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.fakes.BaseCursor
 import org.robolectric.shadows.ShadowAlertDialog
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -109,6 +111,49 @@ class DailyEpgScheduleTest {
             fresh.getButton(DialogInterface.BUTTON_NEUTRAL).performClick()
             main.idle()
             check(!prefs.contains("services"))
+        }
+    }
+
+    @Test
+    fun lostAndRestoredInputCannotStartOverlappingChannelQueries() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { "input.test" }
+            val button = selection.button
+            val calls = AtomicInteger()
+            val started = CompletableFuture<Thread>()
+            val release = CountDownLatch(1)
+            shadowOf(activity.applicationContext.contentResolver).setCursor(
+                object : BaseCursor() {
+                    override fun moveToNext(): Boolean {
+                        calls.incrementAndGet()
+                        started.complete(Thread.currentThread())
+                        check(release.await(5, TimeUnit.SECONDS))
+                        return false
+                    }
+
+                    override fun close() = Unit
+                },
+            )
+            button.performClick()
+            val worker = started.get(5, TimeUnit.SECONDS)
+            try {
+                repeat(3) {
+                    selection.setAvailable(false)
+                    selection.setAvailable(true)
+                    button.performClick()
+                    check(!button.isEnabled)
+                }
+            } finally {
+                release.countDown()
+                worker.join(TimeUnit.SECONDS.toMillis(5))
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            check(!worker.isAlive && calls.get() == 1 && button.isEnabled)
+            check(ShadowAlertDialog.getLatestAlertDialog()?.isShowing != true)
+            queryEmptyChannels(activity, button)
+            shadowOf(Looper.getMainLooper()).idle()
+            check(ShadowAlertDialog.getLatestAlertDialog().isShowing)
         }
     }
 

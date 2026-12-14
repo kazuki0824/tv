@@ -120,6 +120,9 @@ class RealTsConsecutiveScanTest {
                             resume.countDown()
                             val result = job.get(5, TimeUnit.SECONDS)
                             assertEquals(failure, result.terminal.outcome)
+                            if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
+                                check("初期可視化を拒否" in result.terminal.detail)
+                            }
                             val writer = TvProviderWriter(context, "real-ts-setup")
                             check(writer.existingChannelsResult().getOrThrow().isEmpty())
                             return
@@ -197,6 +200,8 @@ class RealTsConsecutiveScanTest {
             if (failure == ScanTerminalOutcome.TUNE_REJECTED && it.candidate == second) {
                 TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = false
             }
+            // 進捗を受け取った側が失敗しても、選局・公開・取り消しのいずれも中断させない。
+            if (failure != null || it.candidate == null) error("進捗通知失敗")
         }
     }
 

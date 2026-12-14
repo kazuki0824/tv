@@ -209,7 +209,8 @@ class TunerScanCleanupTest {
         val activityController = createSetupActivity()
         val activity = activityController.get()
         val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
-        ReflectionHelpers.setField(activity, "setupGeneration", 7)
+        val request = SetupScanRequest(7)
+        ReflectionHelpers.setField(activity, "setupRequest", request)
         try {
             val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.SETUP_SCAN, activity.applicationContext)
             owner.set(task)
@@ -224,7 +225,7 @@ class TunerScanCleanupTest {
             check(status.text.toString() == "設定スキャン 失敗: SCAN_GENERATION_EXHAUSTED")
             check(!status.text.toString().contains("少し待って"))
             check(owner.get() == null && generation.get() == Int.MAX_VALUE)
-            check(ReflectionHelpers.getField<Int?>(activity, "setupGeneration") == 7)
+            check(ReflectionHelpers.getField<SetupScanRequest>(activity, "setupRequest") === request)
         } finally {
             owner.set(null)
             generation.set(oldGeneration)
@@ -303,7 +304,7 @@ class TunerScanCleanupTest {
         try {
             val current = ScanState.Running(0L, 8, ScanPurpose.SETUP_SCAN)
             ReflectionHelpers.setField(ChannelScanManager, "state", current)
-            ReflectionHelpers.setField(activity, "setupGeneration", 8)
+            ReflectionHelpers.setField(activity, "setupRequest", SetupScanRequest(8))
             activity.onScanStateChanged(current)
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             val scan = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -320,7 +321,7 @@ class TunerScanCleanupTest {
         }
     }
 
-    private fun startSetupScan(activity: SetupActivity): Int? =
+    private fun startSetupScan(activity: SetupActivity): SetupScanRequest? =
         ChannelScanManager.startIfIdle(activity, "test") { failure ->
             ReflectionHelpers.callInstanceMethod<Unit>(
                 activity,
