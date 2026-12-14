@@ -168,10 +168,16 @@ internal object DailyEpgSchedule {
                     }.setPositiveButton(android.R.string.ok) { source, _ ->
                         if (source === dialog && isCurrent(id)) {
                             val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
-                            prefs.edit().putStringSet("services", keys).apply()
+                            val editor = prefs.edit()
+                            editor.putStringSet("services", keys)
+                            editor.apply()
                         }
                     }.setNeutralButton(R.string.daily_epg_all_services) { source, _ ->
-                        if (source === dialog && isCurrent(id)) prefs.edit().remove("services").apply()
+                        if (source === dialog && isCurrent(id)) {
+                            val editor = prefs.edit()
+                            editor.remove("services")
+                            editor.apply()
+                        }
                     }.setNegativeButton(android.R.string.cancel, null)
                     .setOnDismissListener { source ->
                         if (source === dialog) {
