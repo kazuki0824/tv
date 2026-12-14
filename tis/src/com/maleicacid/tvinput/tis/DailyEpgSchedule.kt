@@ -78,7 +78,7 @@ internal object DailyEpgSchedule {
     fun addSettings(
         activity: Activity,
         layout: LinearLayout,
-        verifyInput: ((String?) -> Unit) -> Unit,
+        verifyInput: (() -> Boolean, (String?) -> Unit) -> Unit,
     ): TargetSelection =
         TargetSelection(activity, verifyInput).also {
             layout.addView(it.clock)
@@ -89,7 +89,7 @@ internal object DailyEpgSchedule {
     @Suppress("TooManyFunctions")
     class TargetSelection(
         private val activity: Activity,
-        private val verifyInput: ((String?) -> Unit) -> Unit,
+        private val verifyInput: (() -> Boolean, (String?) -> Unit) -> Unit,
     ) {
         private var timeDialog: TimePickerDialog? = null
         val clock =
@@ -101,7 +101,7 @@ internal object DailyEpgSchedule {
             class Listing(
                 val inputId: String,
             ) : Selection {
-                var discarded = false
+                @Volatile var discarded = false
             }
 
             class Choosing(
@@ -140,7 +140,7 @@ internal object DailyEpgSchedule {
             val listing = Selection.Listing(id)
             selection = listing
             renderSelection()
-            verifyInput { current ->
+            verifyInput({ !listing.discarded }) { current ->
                 if (!listing.discarded && current == id) chooseChannels(listing) else clearSelection(listing)
             }
         }
@@ -242,7 +242,7 @@ internal object DailyEpgSchedule {
                         clearSelection(listing)
                         return@runOnUiThread
                     }
-                    verifyInput { current ->
+                    verifyInput({ !listing.discarded }) { current ->
                         if (listing.discarded || current != listing.inputId) {
                             clearSelection(listing)
                         } else {
@@ -269,7 +269,7 @@ internal object DailyEpgSchedule {
             val decision = Selection.Decided(id, keys)
             latestSelection = decision
             selection = decision
-            verifyInput { current ->
+            verifyInput({ true }) { current ->
                 if (inputId != null) finishSave(decision, current)
             }
         }

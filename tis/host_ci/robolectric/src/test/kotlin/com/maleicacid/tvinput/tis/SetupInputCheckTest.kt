@@ -652,3 +652,95 @@ class SetupInputCheckTest : SetupActivityTest() {
         }
     }
 }
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], qualifiers = "w960dp-h540dp-land-television-xhdpi")
+class SetupInputExpiryTest : SetupActivityTest() {
+    @Test
+    fun expiredCancelLookupKeepsTheFinalScanResultVisible() {
+        for (rollingBack in listOf(false, true)) {
+            lookup = { true }
+            publish(running)
+            openSetup().use { controller ->
+                val activity = controller.get()
+                startRequest(activity, running.generation)
+                val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+                val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val calls = AtomicInteger()
+                lookup = {
+                    if (calls.incrementAndGet() == 1) {
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                        throw TransactionTooLargeException()
+                    }
+                    true
+                }
+                try {
+                    check(cancel.performClick() && entered.await(5, TimeUnit.SECONDS))
+                    val finalizing = SetupScanProgress(125, 125, null, rollingBack = rollingBack)
+                    publish(running.copy(progress = finalizing))
+                    shadowOf(Looper.getMainLooper()).idle()
+                    check(!cancel.isEnabled)
+                } finally {
+                    release.countDown()
+                }
+                activity.awaitInput()
+                if (rollingBack) {
+                    publish(ScanState.Failed("選局拒否", running.generation, running.purpose))
+                    activity.awaitInput()
+                    check("選局拒否" in status.text && !activity.isFinishing && calls.get() == 1)
+                } else {
+                    val result = ChannelScanController.ScanResult(1, 1, emptyList())
+                    publish(ScanState.Completed(result, running.generation, running.purpose))
+                    activity.awaitInput()
+                    check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+                    check(calls.get() == 2)
+                }
+            }
+            owner.set(null)
+        }
+    }
+
+    @Test
+    fun manualInputRetryRestoresTheLatestScanState() {
+        val states =
+            listOf(
+                running.copy(generation = 8, purpose = ScanPurpose.BOOT_EPG_SYNC),
+                ScanState.Idle(8),
+                ScanState.Failed("選局拒否", 8, running.purpose),
+            )
+        for (state in states) {
+            lookup = { true }
+            publish(ScanState.Idle())
+            openSetup().use { controller ->
+                val activity = controller.get()
+                val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+                val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                lookup = { false }
+                check(start.performClick())
+                activity.awaitInput()
+                check("再確認" in start.text)
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                lookup = {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    true
+                }
+                try {
+                    check(start.performClick() && entered.await(5, TimeUnit.SECONDS))
+                    publish(state)
+                } finally {
+                    release.countDown()
+                }
+                activity.awaitInput()
+                check("再確認" !in start.text && owner.get() == null)
+                check(cancel.isEnabled == (state is ScanState.Running))
+                if (state is ScanState.Failed) check(state.message in status.text)
+            }
+        }
+    }
+}

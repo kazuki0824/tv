@@ -23,6 +23,7 @@ import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -34,7 +35,10 @@ class DailyEpgScheduleTest {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val layout = LinearLayout(activity)
-            DailyEpgSchedule.addSettings(activity, layout) { it("input.test") }.setInput("input.test")
+            DailyEpgSchedule
+                .addSettings(activity, layout) { _, verified ->
+                    verified("input.test")
+                }.setInput("input.test")
             val button = layout.getChildAt(1) as Button
             val resolver = shadowOf(activity.applicationContext.contentResolver)
             val main = shadowOf(Looper.getMainLooper())
@@ -79,7 +83,8 @@ class DailyEpgScheduleTest {
             val saved = setOf("1/2/3")
             prefs.edit().putStringSet("services", saved).apply()
             var input: String? = "test"
-            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it(input) }
+            val selection =
+                DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { _, verified -> verified(input) }
             selection.setInput("test")
             val main = shadowOf(Looper.getMainLooper())
             val button = selection.button
@@ -299,6 +304,52 @@ class DailyEpgScheduleTest {
     }
 
     @Test
+    fun expiredListingLookupCannotPreventFinishingSetup() {
+        for (blockedLookup in 1..2) verifyExpiredListingLookup(blockedLookup)
+    }
+
+    private fun verifyExpiredListingLookup(blockedLookup: Int) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        var checkListing = false
+        val input =
+            registerSetupInput {
+                if (checkListing && calls.incrementAndGet() == blockedLookup) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    throw TransactionTooLargeException()
+                }
+                true
+            }
+        val setup = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().awaitInput()
+        setup.use { controller ->
+            val activity = controller.get()
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets")
+            checkListing = true
+            try {
+                if (blockedLookup == 1) {
+                    check(targets.button.performClick())
+                } else {
+                    queryEmptyChannels(activity, targets.button) {
+                        val worker = ReflectionHelpers.getField<ExecutorService>(activity, "inputWorker")
+                        worker.submit {}.get(5, TimeUnit.SECONDS)
+                        shadowOf(Looper.getMainLooper()).idle()
+                    }
+                    shadowOf(Looper.getMainLooper()).idle()
+                }
+                check(entered.await(5, TimeUnit.SECONDS))
+                publishSetupResult(activity)
+            } finally {
+                release.countDown()
+            }
+            activity.awaitInput()
+            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+            check(calls.get() == blockedLookup + 1)
+        }
+    }
+
+    @Test
     fun openingTimeSelectionDiscardsThePendingChannelSelection() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -482,7 +533,10 @@ class DailyEpgScheduleTest {
     fun lostAndRestoredInputCannotStartOverlappingChannelQueries() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
-            val selection = DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { it("input.test") }
+            val selection =
+                DailyEpgSchedule.addSettings(activity, LinearLayout(activity)) { _, verified ->
+                    verified("input.test")
+                }
             selection.setInput("input.test")
             val button = selection.button
             val calls = AtomicInteger()
@@ -525,6 +579,7 @@ class DailyEpgScheduleTest {
     private fun queryEmptyChannels(
         activity: Activity,
         button: Button,
+        awaitLookup: () -> Unit = { if (activity is SetupActivity) activity.awaitInput() },
     ) {
         val started = CompletableFuture<Thread>()
         shadowOf(activity.applicationContext.contentResolver).setCursor(
@@ -538,7 +593,7 @@ class DailyEpgScheduleTest {
             },
         )
         button.performClick()
-        if (activity is SetupActivity) activity.awaitInput()
+        awaitLookup()
         val worker = started.get(5, TimeUnit.SECONDS)
         worker.join(TimeUnit.SECONDS.toMillis(5))
         check(!worker.isAlive)

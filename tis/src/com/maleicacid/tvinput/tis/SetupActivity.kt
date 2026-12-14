@@ -154,8 +154,8 @@ class SetupActivity :
         }
         if (epgTargets == null) {
             epgTargets =
-                DailyEpgSchedule.addSettings(this, layout) { action ->
-                    checks?.verify(action = action) ?: action(null)
+                DailyEpgSchedule.addSettings(this, layout) { isRequestCurrent, action ->
+                    checks?.verify(isRequestCurrent, action) ?: action(null)
                 }
             layout.addView(diagnosticsView)
         }
@@ -220,7 +220,7 @@ class SetupActivity :
         val canOperate = inputAvailable && setupRequest?.published != true
         displayedStart = state.takeIf { canOperate && running == null && !blocked }
         scanButton.isEnabled = displayedStart != null
-        displayedScan = running?.takeIf { canOperate && (progress == null || progress.candidate != null) }
+        displayedScan = running?.takeIf { canOperate && it.acceptsCancel }
         progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
         if (progress != null) {
             progressBar.max = progress.total
@@ -261,17 +261,36 @@ class SetupActivity :
     ) {
         @Volatile private var pendingScan: ScanState? = null
         private var finishPending = false
+        private var retryPending = false
 
         fun startOrRetry() {
-            if (setupRequest?.published == true) return finishPublished()
             val state = displayedStart
-            if (state != null && state !== ChannelScanManager.currentState()) return
-            scanAction(state ?: ChannelScanManager.currentState()) { verified ->
-                // 再確認だけのクリックでは、入力が復帰しても走査を開始しない。
-                if (state != null && state === displayedStart && state === ChannelScanManager.currentState()) {
-                    val accepted =
-                        ChannelScanManager.startIfIdle(this@SetupActivity, verified, state, ::onScanStartRejected)
-                    if (accepted != null) setupRequest = accepted
+            when {
+                setupRequest?.published == true -> {
+                    finishPublished()
+                }
+
+                state == null -> {
+                    // 入力の手動再確認は走査状態から独立し、成功時には購読だけを再開する。
+                    if (!inputAvailable && !retryPending) {
+                        retryPending = true
+                        verify { retryPending = false }
+                    }
+                }
+
+                state === ChannelScanManager.currentState() -> {
+                    scanAction(state) { verified ->
+                        if (state === displayedStart && state === ChannelScanManager.currentState()) {
+                            val accepted =
+                                ChannelScanManager.startIfIdle(
+                                    this@SetupActivity,
+                                    verified,
+                                    state,
+                                    ::onScanStartRejected,
+                                )
+                            if (accepted != null) setupRequest = accepted
+                        }
+                    }
                 }
             }
         }
@@ -289,8 +308,11 @@ class SetupActivity :
             }
         }
 
-        private fun scanActionIsCurrent(target: ScanState): Boolean =
-            pendingScan === target && target.matchesScanAction(ChannelScanManager.currentState())
+        private fun scanActionIsCurrent(target: ScanState): Boolean {
+            val current = ChannelScanManager.currentState()
+            val acceptsAction = (current as? ScanState.Running)?.acceptsCancel ?: true
+            return pendingScan === target && target.matchesScanAction(current) && acceptsAction
+        }
 
         private fun ScanState.matchesScanAction(other: ScanState?): Boolean =
             if (this is ScanState.Running) sameScan(other as? ScanState.Running) else this === other
@@ -359,6 +381,9 @@ class SetupActivity :
         super.onDestroy()
     }
 }
+
+private val ScanState.Running.acceptsCancel: Boolean
+    get() = progress?.let { it.candidate != null } ?: true
 
 private fun ScanState.Running?.sameScan(other: ScanState.Running?): Boolean =
     this?.generation == other?.generation && this?.purpose == other?.purpose
