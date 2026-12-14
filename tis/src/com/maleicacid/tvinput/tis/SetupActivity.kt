@@ -155,7 +155,7 @@ class SetupActivity :
         if (epgTargets == null) {
             epgTargets =
                 DailyEpgSchedule.addSettings(this, layout) { isRequestCurrent, action ->
-                    checks?.verify(isRequestCurrent, action) ?: action(null)
+                    checks?.verify(isRequestCurrent, action = action) ?: action(null)
                 }
             layout.addView(diagnosticsView)
         }
@@ -327,7 +327,7 @@ class SetupActivity :
             finishPending = true
             pendingScan = null
             epgTargets?.setCompleting(true)
-            verify { verified ->
+            verify(allowInputRecovery = true) { verified ->
                 finishPending = false
                 if (verified == null && checks === this) epgTargets?.setCompleting(false)
                 if (verified != null) {
@@ -340,6 +340,7 @@ class SetupActivity :
 
         fun verify(
             isRequestCurrent: () -> Boolean = { true },
+            allowInputRecovery: Boolean = false,
             action: (String?) -> Unit,
         ) {
             val wasAvailable = inputAvailable
@@ -349,7 +350,7 @@ class SetupActivity :
                     checks === this && isRequestCurrent() && TisInputIdResolver.isOwnInputId(applicationContext, id)
                 runOnUiThread {
                     // 先行する照合で入力を失ったら、待機していた操作を復帰時に実行しない。
-                    val lost = wasAvailable && !inputAvailable
+                    val lost = !allowInputRecovery && wasAvailable && !inputAvailable
                     val sameInput = checks === this && intent.resolveInputId() == id && !lost
                     val current = sameInput && isRequestCurrent()
                     if (!current || isFinishing || isDestroyed) {

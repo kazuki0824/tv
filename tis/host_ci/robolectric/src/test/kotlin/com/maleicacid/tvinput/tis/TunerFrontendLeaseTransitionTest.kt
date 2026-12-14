@@ -752,6 +752,8 @@ class TunerFrontendLeaseTransitionTest {
 
         private var notifyResourceLost: (() -> Unit)? = null
 
+        val hasResourceLostListener: Boolean get() = notifyResourceLost != null
+
         fun loseResources() = checkNotNull(notifyResourceLost).invoke()
 
         fun hasTuneListener(): Boolean = ReflectionHelpers.getField<Any?>(actual, "mOnTuneEventListener") != null

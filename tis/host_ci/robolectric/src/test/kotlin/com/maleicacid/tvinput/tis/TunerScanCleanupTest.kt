@@ -380,8 +380,23 @@ class TunerScanCleanupTest {
 
     @Test
     fun cancelledBsPreparationSkipsFrontendListAfterConstructionOrClose() {
+        verifyCancelledInitialTuner()
         verifyCancelledBsPreparation(switchingBands = false)
         verifyCancelledBsPreparation(switchingBands = true)
+    }
+
+    private fun verifyCancelledInitialTuner() {
+        var cancelled = false
+        NativeTuner.instances.clear()
+        NativeTuner.onConstruction = { cancelled = true }
+        try {
+            TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled }).use {
+                check(cancelled && !NativeTuner.instances.single().hasResourceLostListener)
+            }
+            check(NativeTuner.instances.single().fullClosed == 1)
+        } finally {
+            NativeTuner.onConstruction = null
+        }
     }
 
     private fun verifyCancelledBsPreparation(switchingBands: Boolean) {
@@ -393,6 +408,7 @@ class TunerScanCleanupTest {
             TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled })
         try {
             val first = NativeTuner.instances.single()
+            check(first.hasResourceLostListener)
             if (switchingBands) {
                 check(controller.tuneForScan(terrestrial()).success)
                 NativeTuner.onConstruction = {
@@ -406,6 +422,7 @@ class TunerScanCleanupTest {
             check(controller.prepareBsCandidateSource() == null)
             check(cancelled && queries == 0 && NativeTuner.instances.all { it.applied.isEmpty() })
             check(NativeTuner.instances.size == if (switchingBands) 2 else 1)
+            if (switchingBands) check(!NativeTuner.instances.last().hasResourceLostListener)
         } finally {
             NativeTuner.onConstruction = null
             NativeTuner.successfulTunes = false

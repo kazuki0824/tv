@@ -3,6 +3,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.app.job.JobParameters
+import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ProviderInfo
@@ -406,6 +407,39 @@ class ScanCancellationProviderTest {
 @Config(sdk = [35])
 class BootEpgCompletionRaceTest {
     @Test
+    fun releasingTheScanOnRetryRechecksPendingBootWorkForEveryPurpose() {
+        val context = RuntimeEnvironment.getApplication()
+        shadowOf(checkNotNull(context.getSystemService(UserManager::class.java))).setUserUnlocked(true)
+        val scheduler = checkNotNull(context.getSystemService(JobScheduler::class.java))
+        val manager = ChannelScanManager
+        for (purpose in ScanPurpose.entries) {
+            scheduler.cancel(BootEpgSyncScheduler.JOB_ID)
+            withBootTask(context, purpose) { task ->
+                val terminal = ScanState.Cancelled(task.generation, task.purpose)
+                ReflectionHelpers.setField(manager, "state", terminal)
+                var attempts = 0
+                task.engine = AutoCloseable { check(++attempts == 2) { "一時的な解放失敗" } }
+                val released =
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        manager,
+                        "finishScanIfCurrent",
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, task.generation),
+                    )
+                assertFalse(released)
+                assertEquals(null, scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+                assertEquals(null, manager.startIfIdle(context, "test", terminal))
+                val drained = CountDownLatch(1)
+                manager.prepareEpgRefresh { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
+                assertEquals(2, attempts)
+                assertEquals(ChannelScanManager.ReleaseStatus.NONE, manager.currentSnapshot().releaseStatus)
+                checkNotNull(scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+            }
+        }
+        scheduler.cancel(BootEpgSyncScheduler.JOB_ID)
+    }
+
+    @Test
     fun liveStartOnlyDefersBootWorkWhenCancellationIsAccepted() {
         val context = RuntimeEnvironment.getApplication()
         for (completed in listOf(false, true)) {
@@ -486,13 +520,14 @@ class BootEpgCompletionRaceTest {
 
     private fun withBootTask(
         context: Context,
+        purpose: ScanPurpose = ScanPurpose.BOOT_EPG_SYNC,
         verify: (ChannelScanManager.ActiveScanTask) -> Unit,
     ) {
         val manager = ChannelScanManager
         val owner =
             ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(manager, "activeTask")
         val previous = manager.currentState()
-        val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.BOOT_EPG_SYNC, context)
+        val task = ChannelScanManager.ActiveScanTask(7, purpose, context)
         check(owner.compareAndSet(null, task))
         try {
             DirectBootGuard.markBootEpgSyncRequested(context, "test")

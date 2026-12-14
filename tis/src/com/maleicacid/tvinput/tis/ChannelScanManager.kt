@@ -182,8 +182,8 @@ object ChannelScanManager {
     }
 
     fun beginLiveSessionCreation() {
-        retryPendingRelease()
         sessionCreationsInProgress.updateAndGet { Math.addExact(it, 1) }
+        retryPendingRelease()
         preemptBootOrBackgroundScanForLiveSessionCreation()
     }
 
@@ -238,7 +238,6 @@ object ChannelScanManager {
                         endPreparation(task, e)
                     }
                 finishScanIfCurrent(generation)
-                drainPendingBootEpgSyncIfIdle(appContext, "SCAN_FINISHED")
             }
         executor.execute(scanAction)
         return task.setupRequest
@@ -458,7 +457,6 @@ object ChannelScanManager {
                     endPreparation(task, e)
                 }
             finishScanIfCurrent(generation)
-            drainPendingBootEpgSyncIfIdle(appContext, "BACKGROUND_MAINTENANCE_FINISHED")
         }
         return true
     }
@@ -631,34 +629,29 @@ object ChannelScanManager {
 
     private fun finishScanIfCurrent(generation: Int): Boolean {
         val task = activeTask.get()?.takeIf { it.generation == generation } ?: return true
-        val released =
-            finishScanRelease(task, activeTask) { error ->
-                if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
-                    // 走査の終端理由と未解放の所有を維持し、次の走査を開始できないことだけを通知する。
-                    val terminal =
-                        synchronized(this) {
-                            task.tunerReleaseBlocked = true
-                            notifyListeners()
-                            state
-                        }
-                    if (terminal is ScanState.Completed && terminal.publishedSetupFor(generation)) {
-                        showSetupReleaseWarning(task.context)
+        return finishScanRelease(task, activeTask) { error ->
+            if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
+                // 走査の終端理由と未解放の所有を維持し、次の走査を開始できないことだけを通知する。
+                val terminal =
+                    synchronized(this) {
+                        task.tunerReleaseBlocked = true
+                        notifyListeners()
+                        state
                     }
+                if (terminal is ScanState.Completed && terminal.publishedSetupFor(generation)) {
+                    showSetupReleaseWarning(task.context)
                 }
-                Log.w(
-                    LogTags.TIS,
-                    if (error is TunerOneShotCloseFailure) {
-                        "scan Tuner解放のone-shot失敗 generation=$generation（同じSDKへの再試行は不可）"
-                    } else {
-                        "scan解放の所有を再試行まで保持します generation=$generation"
-                    },
-                    error,
-                )
             }
-        if (released && task.purpose == ScanPurpose.PERIODIC_EPG_REFRESH) {
-            drainPendingBootEpgSyncIfIdle(task.context, "PERIODIC_EPG_SCAN_RELEASED")
+            Log.w(
+                LogTags.TIS,
+                if (error is TunerOneShotCloseFailure) {
+                    "scan Tuner解放のone-shot失敗 generation=$generation（同じSDKへの再試行は不可）"
+                } else {
+                    "scan解放の所有を再試行まで保持します generation=$generation"
+                },
+                error,
+            )
         }
-        return released
     }
 
     // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
@@ -669,20 +662,25 @@ object ChannelScanManager {
         reportFailure: (Exception) -> Unit,
     ): Boolean {
         task.closing = true
-        return try {
-            closeController(task)
-            val released = !task.tunerReleaseBlocked
-            if (released) {
-                synchronized(this) {
-                    if (owner.compareAndSet(task, null) && owner === activeTask) notifyListeners()
-                }
+        val released =
+            try {
+                closeController(task)
+                !task.tunerReleaseBlocked
+            } catch (error: Exception) {
+                // semantic終端理由は維持する。未解放資源はtask.closingと所有参照で表す。
+                reportFailure(error)
+                false
             }
-            released
-        } catch (error: Exception) {
-            // semantic終端理由は維持する。未解放資源はtask.closingと所有参照で表す。
-            reportFailure(error)
-            false
+        val scanSlotFreed =
+            synchronized(this) {
+                val cleared = released && owner.compareAndSet(task, null) && owner === activeTask
+                if (cleared) notifyListeners()
+                cleared
+            }
+        if (scanSlotFreed) {
+            drainPendingBootEpgSyncIfIdle(task.context, "SCAN_RELEASED")
         }
+        return released
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

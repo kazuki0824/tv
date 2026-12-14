@@ -241,6 +241,9 @@ class DailyEpgScheduleTest {
             for (key in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER)) {
                 verifySelectionDuringCompletion(all, confirmBeforeCompletion = true, key = key)
             }
+            for (failedLookups in listOf(setOf(1), setOf(2), setOf(1, 2))) {
+                verifySelectionDuringCompletion(all, confirmBeforeCompletion = true, failedLookups = failedLookups)
+            }
         }
     }
 
@@ -248,6 +251,7 @@ class DailyEpgScheduleTest {
         all: Boolean,
         confirmBeforeCompletion: Boolean,
         key: Int = KeyEvent.KEYCODE_ENTER,
+        failedLookups: Set<Int> = emptySet(),
     ) {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -255,9 +259,13 @@ class DailyEpgScheduleTest {
         var hold = false
         val input =
             registerSetupInput {
-                if (hold && calls.incrementAndGet() == 1) {
-                    entered.countDown()
-                    check(release.await(5, TimeUnit.SECONDS))
+                if (hold) {
+                    val call = calls.incrementAndGet()
+                    if (call == 1) {
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                    }
+                    if (call in failedLookups) throw TransactionTooLargeException()
                 }
                 true
             }
@@ -291,13 +299,11 @@ class DailyEpgScheduleTest {
                 release.countDown()
             }
             activity.awaitInput()
-            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
-            val expected =
-                when {
-                    !confirmBeforeCompletion -> saved
-                    all -> null
-                    else -> emptySet()
-                }
+            val finished = 2 !in failedLookups
+            check(activity.isFinishing == finished)
+            check(shadowOf(activity).resultCode == if (finished) Activity.RESULT_OK else Activity.RESULT_CANCELED)
+            val choice = if (all) null else emptySet<String>()
+            val expected = if (confirmBeforeCompletion && 1 !in failedLookups) choice else saved
             check(prefs.getStringSet("services", null) == expected)
             check(calls.get() == if (confirmBeforeCompletion) 2 else 1)
         }

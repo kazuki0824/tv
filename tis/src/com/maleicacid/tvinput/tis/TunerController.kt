@@ -393,11 +393,14 @@ class TunerController(
     private fun createTuner(): Tuner? {
         var created: Tuner? = null
         return try {
-            created = Tuner(context, tvInputSessionId, useCase)
-            created.setResourceLostListener(controllerControlExecutor) { callbackTuner ->
-                if (callbackTuner === tuner && !released) handleTunerResourceLostOnController()
+            val instance = Tuner(context, tvInputSessionId, useCase)
+            created = instance
+            beginSetupSdkOperation {
+                instance.setResourceLostListener(controllerControlExecutor) { callbackTuner ->
+                    if (callbackTuner === tuner && !released) handleTunerResourceLostOnController()
+                }
             }
-            created
+            instance
         } catch (error: RuntimeException) {
             runCatching { created?.close() }.exceptionOrNull()?.let { cleanup ->
                 tunerCloseFailure = cleanup
