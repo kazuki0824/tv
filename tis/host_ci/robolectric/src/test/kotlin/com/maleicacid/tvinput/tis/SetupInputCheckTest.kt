@@ -185,6 +185,7 @@ class SetupInputCheckTest : SetupActivityTest() {
             activity.awaitInput()
             val request = startRequest(activity, 7)
             publish(running)
+            shadowOf(Looper.getMainLooper()).idle()
             check(cancel.isEnabled)
             lookup = fail
             cancel.performClick()
@@ -195,6 +196,7 @@ class SetupInputCheckTest : SetupActivityTest() {
             check(cancel.isEnabled)
             lookup = fail
             publish(ScanState.Completed(ChannelScanController.ScanResult(1, 1, emptyList()), 7, ScanPurpose.SETUP_SCAN))
+            shadowOf(Looper.getMainLooper()).runOneTask()
             check("公開数=1" in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
             check(!activity.isFinishing && !start.isEnabled && !cancel.isEnabled)
             activity.awaitInput()
@@ -261,6 +263,7 @@ class SetupInputCheckTest : SetupActivityTest() {
                 check("選局拒否" in status.text && !cancel.isEnabled)
                 owner.set(next)
                 publish(running.copy(generation = 8))
+                shadowOf(Looper.getMainLooper()).idle()
                 check(cancel.isEnabled)
                 if (pressAgain) {
                     check(cancel.requestFocus())
@@ -374,7 +377,10 @@ class SetupInputCheckTest : SetupActivityTest() {
             val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
             val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
             for (button in listOf(start, targets, cancel)) {
-                if (button === cancel) publish(running)
+                if (button === cancel) {
+                    publish(running)
+                    shadowOf(Looper.getMainLooper()).idle()
+                }
                 check(button.requestFocus())
                 controller.pause().resume().awaitInput()
                 check(button.isFocused) { "復帰後の操作先が変わった ${button.text}" }
@@ -474,10 +480,12 @@ class SetupInputCheckTest : SetupActivityTest() {
             for (completed in listOf(0, 1, 2, 125)) {
                 val current = candidate.takeIf { completed < 125 }
                 publish(running.copy(progress = SetupScanProgress(completed, 125, current)))
+                shadowOf(Looper.getMainLooper()).idle()
                 check(notice.findAll(status.text).count() == 1)
             }
             DirectBootGuard.clearPending(context)
             publish(ScanState.Idle())
+            shadowOf(Looper.getMainLooper()).idle()
             check(notice.findAll(status.text).count() == 0)
             for (pending in listOf(true, false, true)) {
                 controller.pause()

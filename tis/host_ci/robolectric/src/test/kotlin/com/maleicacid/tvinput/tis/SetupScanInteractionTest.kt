@@ -149,16 +149,20 @@ class SetupScanInteractionTest : SetupActivityTest() {
     ) {
         val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
         publish(running)
+        val main = shadowOf(Looper.getMainLooper())
+        main.idle()
         check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)) && cancel.isPressed)
         val task = ActiveScanTask(next.generation, next.purpose, context)
         owner.set(task)
         publish(next)
+        main.idle()
         cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
         (cancel.context as SetupActivity).awaitInput()
         check(!task.cancelRequested.get())
         check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
         if (next.purpose == ScanPurpose.SETUP_SCAN) {
             publish(next.copy(progress = SetupScanProgress(0, 1, candidate)))
+            main.idle()
         }
         check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key)))
         (cancel.context as SetupActivity).awaitInput()
@@ -460,6 +464,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
             val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
             check("反映中" in status.text && !cancel.isEnabled)
             publish(running.copy(progress = progress.copy(rollingBack = true)))
+            shadowOf(Looper.getMainLooper()).idle()
             check("取り消し" in status.text && "1 / 1" in status.text && !cancel.isEnabled)
         }
     }
@@ -476,6 +481,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
             val result = finalizeBsBands(task, cancel, setOf(7, 11, 17))
             check(result.scanned == 0 && result.published == 0)
             publish(ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN))
+            shadowOf(Looper.getMainLooper()).idle()
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             check("選局候補数（BSはTSごと）=0" in status.text && !activity.isFinishing)
         }
@@ -582,6 +588,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
                 val completed = ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN)
                 // 状態通知を受け、ボタンが有効になってから次のレイアウトまでにフォーカスが移る。
                 publish(completed)
+                main.runOneTask()
                 check(start.requestFocus())
                 main.idle()
                 checkVisibleButton(start, rows)
