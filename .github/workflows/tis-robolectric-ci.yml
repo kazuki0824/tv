@@ -150,7 +150,7 @@ jobs:
           from pathlib import Path
 
           report = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest/TEST-com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest.xml")
-          for name, expected in (("TerrestrialEitFilterBudgetTest", 9), ("SectionMetricsBoundaryTest", 3), ("SetupScanProgressTest", 13), ("SetupScanInteractionTest", 18), ("SetupInputCheckTest", 17), ("DailyEpgScheduleTest", 7), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
+          for name, expected in (("TerrestrialEitFilterBudgetTest", 9), ("SectionMetricsBoundaryTest", 3), ("SetupScanProgressTest", 13), ("SetupScanInteractionTest", 18), ("SetupInputCheckTest", 17), ("DailyEpgScheduleTest", 8), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
               migrated = ET.parse(report.with_name(f"TEST-com.maleicacid.tvinput.tis.{name}.xml")).getroot()
               assert migrated.get("tests") == str(expected), migrated.attrib
               assert migrated.get("failures") == "0" and migrated.get("errors") == "0", migrated.attrib
@@ -181,7 +181,7 @@ jobs:
           assert resolver.get("failures") == "0" and resolver.get("errors") == "0", resolver.attrib
           assert resolver.get("skipped", "0") == "0", resolver.attrib
           lease = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.xml")).getroot()
-          assert lease.get("tests") == "16", lease.attrib
+          assert lease.get("tests") == "17", lease.attrib
           assert lease.get("failures") == "0" and lease.get("errors") == "0", lease.attrib
           assert lease.get("skipped", "0") == "0", lease.attrib
           for case in lease.findall("testcase"):

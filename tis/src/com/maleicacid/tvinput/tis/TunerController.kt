@@ -621,9 +621,8 @@ class TunerController(
                 "BS候補準備前のTuner更新に失敗しました: ${replacementFailure.message}",
             )
         }
-        val tunerInstance =
-            tuner
-                ?: return BsFrontendSelectionResult(null, Tuner.RESULT_UNAVAILABLE, "Tuner再作成に失敗しました")
+        // 解放と再生成の失敗は上で返した。残存Tunerがないのは中止で再生成を省いた場合だけ。
+        val tunerInstance = tuner ?: return null
         // 初回でTunerを再生成しなかった場合だけ、既存Frontendを閉じる。
         // 既に再生成したTunerにcloseFrontend()を再発行しない。
         if (tunerInstance === existingTuner) {
@@ -770,6 +769,7 @@ class TunerController(
             operation.startFailed(Tuner.RESULT_UNKNOWN_ERROR, "BS探索前のfrontend解放に失敗しました: ${closeFailure.message}")
             return operation
         }
+        if (isSetupCancelled()) return null
         val activeTuner =
             tuner ?: run {
                 operation.startFailed(Tuner.RESULT_UNAVAILABLE, "BS探索前のTuner再作成に失敗しました")
@@ -1050,7 +1050,9 @@ class TunerController(
                 closeTunerAfterFrontendRelease(tunerInstance)
                 tuner = null
                 frontendLeaseType = null
-                tuner = createTuner() ?: error("異種frontend切替後のTuner再生成に失敗しました")
+                if (!isSetupCancelled()) {
+                    tuner = createTuner() ?: error("異種frontend切替後のTuner再生成に失敗しました")
+                }
             }
         }.exceptionOrNull()
 
@@ -1076,6 +1078,7 @@ class TunerController(
         if (closeFailure != null) {
             return TuneOutcome(false, Tuner.RESULT_UNKNOWN_ERROR, channel, tuneGeneration, "frontend解放失敗: ${closeFailure.message}")
         }
+        if (isSetupCancelled()) return cancelledSetupTune()
         // 旧Filter失効と必要なFrontend解放の成功後、新Filter生成前に初期化する。
         afterOldSectionFiltersClosed?.invoke()
         val nextGeneration =

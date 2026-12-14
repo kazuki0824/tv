@@ -153,7 +153,10 @@ class SetupActivity :
             return
         }
         if (epgTargets == null) {
-            epgTargets = DailyEpgSchedule.addSettings(this, layout) { action -> checks?.verify(action) ?: action(null) }
+            epgTargets =
+                DailyEpgSchedule.addSettings(this, layout) { action ->
+                    checks?.verifyEpgInput(action) ?: action(null)
+                }
             layout.addView(diagnosticsView)
         }
         if (inputAvailable && available) return
@@ -296,6 +299,7 @@ class SetupActivity :
         fun finishPublished() {
             if (finishPending) return
             finishPending = true
+            epgTargets?.closeSelection()
             verify { verified ->
                 finishPending = false
                 if (verified != null) {
@@ -303,6 +307,10 @@ class SetupActivity :
                     finish()
                 }
             }
+        }
+
+        fun verifyEpgInput(action: (String?) -> Unit) {
+            if (finishPending) action(null) else verify(action)
         }
 
         fun verify(action: (String?) -> Unit) {

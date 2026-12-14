@@ -644,6 +644,43 @@ class TunerFrontendLeaseTransitionTest {
         )
     }
 
+    @Test
+    fun setupCancellationDuringOldTunerReleaseSkipsReplacementAcrossBands() {
+        val bs = JapanIsdbScanPlan.isdbsBsBands().first()
+        for (step in listOf("clearOnTuneEventListener", "closeFrontend", "close")) {
+            verifyCancelledTunerReplacement(step) { check(it.prepareBsCandidateSource() == null) }
+        }
+        verifyCancelledTunerReplacement("close") { check(!it.discoverIsdbsStreamIds(bs).success) }
+        verifyCancelledTunerReplacement("close") {
+            val outcome = it.tuneForScan(satellite())
+            check(!outcome.success && "設定スキャン中止" in outcome.message)
+        }
+    }
+
+    private fun verifyCancelledTunerReplacement(
+        releaseStep: String,
+        select: (TunerController) -> Unit,
+    ) {
+        var cancelled = false
+        NativeTuner.instances.clear()
+        NativeTuner.successfulTunes = true
+        try {
+            TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled }).use { controller ->
+                check(controller.tuneForScan(terrestrial()).success)
+                val first = NativeTuner.instances.single()
+                first.onReleaseStep = { if (it == releaseStep) cancelled = true }
+                select(controller)
+                check(cancelled && NativeTuner.instances.single() === first)
+                check(first.closeCalls == 1 && first.fullClosed == 1 && first.trm.frontendReleases == 1)
+                check(first.applied.isEmpty() && first.scanned.isEmpty())
+                check(first.requested == listOf(FrontendSettings.TYPE_ISDBT))
+            }
+            check(NativeTuner.instances.single().closeCalls == 1)
+        } finally {
+            NativeTuner.successfulTunes = false
+        }
+    }
+
     @Implements(Tuner::class)
     class NativeTuner {
         @RealObject private lateinit var actual: Tuner
@@ -666,6 +703,7 @@ class TunerFrontendLeaseTransitionTest {
         var oneShotClosed = false
         var closeCalls = 0
         var clearTuneListenerCalls = 0
+        var onReleaseStep: ((String) -> Unit)? = null
         val filters = mutableListOf<Filter>()
         val filterCallbacks = mutableMapOf<Filter, FilterCallback>()
         val applied = mutableListOf<Int>()
@@ -719,6 +757,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun clearOnTuneEventListener() {
             clearTuneListenerCalls++
+            onReleaseStep?.invoke("clearOnTuneEventListener")
             // Java側のリスナ解除は元のSDK実装で行い、監視による振舞いの変更を避ける。
             Shadow.directlyOn<Void, Tuner>(actual, Tuner::class.java, "clearOnTuneEventListener")
         }
@@ -845,6 +884,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun closeFrontend() {
             closed++
+            onReleaseStep?.invoke("closeFrontend")
             // 公開closeFrontend/releaseFrontendのnative失敗→TRM解放順は実SDKのJavaを実行する。
             Shadow.directlyOn<Void, Tuner>(actual, Tuner::class.java, "closeFrontend")
             heldType = null
@@ -862,6 +902,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun close() {
             closeCalls++
+            onReleaseStep?.invoke("close")
             if (oneShotClosed) return // Android 15: 2回目以降のcloseはno-op
             // SDK jarの版差に依存せず、対象LineageOS 22.1 close() finallyの不可逆性をモデル化する。
             oneShotClosed = true

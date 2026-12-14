@@ -227,6 +227,77 @@ class DailyEpgScheduleTest {
     }
 
     @Test
+    fun publishedSetupClosesSelectionAndKeepsDecisionsAlreadyAccepted() {
+        for (all in listOf(false, true)) {
+            verifySelectionDuringCompletion(all, confirmBeforeCompletion = false)
+            verifySelectionDuringCompletion(all, confirmBeforeCompletion = true)
+        }
+    }
+
+    private fun verifySelectionDuringCompletion(
+        all: Boolean,
+        confirmBeforeCompletion: Boolean,
+    ) {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        var hold = false
+        val input =
+            registerSetupInput {
+                if (hold && calls.incrementAndGet() == 1) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                true
+            }
+        val setup = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().awaitInput()
+        setup.use { controller ->
+            val activity = controller.get()
+            val saved = setOf("1/2/3")
+            val prefs = activity.createDeviceProtectedStorageContext().getSharedPreferences("daily_epg", 0)
+            prefs.edit().putStringSet("services", saved).apply()
+            val decision = selectionButton(activity, all)
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            hold = true
+            try {
+                if (confirmBeforeCompletion) {
+                    decision.performClick()
+                    shadowOf(Looper.getMainLooper()).idle()
+                    check(entered.await(5, TimeUnit.SECONDS))
+                }
+                publishSetupResult(activity)
+                check(entered.await(5, TimeUnit.SECONDS))
+                check(!dialog.isShowing && !activity.isFinishing)
+                if (!confirmBeforeCompletion) {
+                    decision.performClick()
+                    shadowOf(Looper.getMainLooper()).idle()
+                }
+            } finally {
+                release.countDown()
+            }
+            activity.awaitInput()
+            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+            val expected =
+                when {
+                    !confirmBeforeCompletion -> saved
+                    all -> null
+                    else -> emptySet()
+                }
+            check(prefs.getStringSet("services", null) == expected)
+            check(calls.get() == if (confirmBeforeCompletion) 2 else 1)
+        }
+    }
+
+    private fun publishSetupResult(activity: SetupActivity) {
+        val request = SetupScanRequest(7)
+        val published = ChannelScanController.ScanResult(1, 1, emptyList())
+        val completed = ScanState.Completed(published, 7, ScanPurpose.SETUP_SCAN)
+        ReflectionHelpers.setField(activity, "setupRequest", request)
+        request.record(completed)
+        activity.onScanStateChanged(completed)
+    }
+
+    @Test
     fun resumeRefreshesTheExistingClockAfterAnotherScreenChangesTime() {
         val intent = registerSetupInput { true }.createSetupIntent()
 

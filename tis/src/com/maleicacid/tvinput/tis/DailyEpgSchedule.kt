@@ -134,17 +134,22 @@ internal object DailyEpgSchedule {
         fun setInput(id: String?) {
             if (id == null) {
                 pause()
-                if (dialog != null) {
-                    dialog?.dismiss()
-                    dialog = null
-                    button.isEnabled = true
-                }
+                closeSelection()
             } else {
                 refreshTime()
                 button.visibility = Button.VISIBLE
                 dialog?.show()
             }
             finishSave(id)
+        }
+
+        // 受理済みの保存は残し、終了用の照合中は表示中・取得中の選択を閉じる。
+        fun closeSelection() {
+            discardResult = true
+            val open = dialog ?: return
+            dialog = null
+            open.dismiss()
+            button.isEnabled = true
         }
 
         private fun finishSave(id: String?) {
