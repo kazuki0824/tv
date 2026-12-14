@@ -63,6 +63,7 @@ class TunerController(
     private val useCase: Int = TvInputService.PRIORITY_HINT_USE_CASE_TYPE_LIVE,
     sessionId: String? = null,
     sessionContext: Context? = null,
+    private val isSetupCancelled: () -> Boolean = { false },
 ) : AutoCloseable {
     interface SectionFilterHandle : AutoCloseable {
         val pid: TsPid
@@ -596,13 +597,13 @@ class TunerController(
     }
 
     // 中止時は次のfrontendを要求せず、SDKの選択失敗とは区別する。
-    internal fun prepareBsCandidateSource(isCancelled: () -> Boolean): BsFrontendSelectionResult? =
+    internal fun prepareBsCandidateSource(): BsFrontendSelectionResult? =
         callOnController {
-            prepareBsCandidateSourceOnController(isCancelled)
+            if (isSetupCancelled()) null else prepareBsCandidateSourceOnController()
         }
 
     @Suppress("LongMethod", "ReturnCount")
-    private fun prepareBsCandidateSourceOnController(isCancelled: () -> Boolean): BsFrontendSelectionResult? {
+    private fun prepareBsCandidateSourceOnController(): BsFrontendSelectionResult? {
         if (tunerCloseFailure != null) {
             return BsFrontendSelectionResult(null, Tuner.RESULT_UNKNOWN_ERROR, "Tuner.close失敗後は資源解放未確定のため再利用不可")
         }
@@ -669,7 +670,7 @@ class TunerController(
                         Tuner.RESULT_UNKNOWN_ERROR,
                         "frontend一覧と選択候補が一致しません id=${candidate.frontendId}",
                     )
-            if (isCancelled()) return null
+            if (isSetupCancelled()) return null
             val result =
                 runCatching { tunerInstance.applyFrontend(info) }.getOrElse { error ->
                     return BsFrontendSelectionResult(
@@ -718,7 +719,10 @@ class TunerController(
         check(!sectionExecutor.isOwnerThread()) {
             "BS探索の待機はcontroller executor外で実行する必要があります"
         }
-        val operation = callOnController { startStreamIdDiscoveryOnController(seed) }
+        val operation =
+            callOnController {
+                if (isSetupCancelled()) null else startStreamIdDiscoveryOnController(seed)
+            } ?: return StreamIdDiscoveryResult(false, emptySet(), Tuner.RESULT_UNAVAILABLE, "BSスキャンは取消されました")
         val completed =
             try {
                 operation.await(timeoutMs)
@@ -744,7 +748,7 @@ class TunerController(
     // Tuner不在と旧Frontend解放失敗はSDK scan発行前に終了すべき独立した境界。
     // 長いcallback実装を条件分岐で包まず、operationの失敗を確定して即returnする。
     @Suppress("ReturnCount")
-    private fun startStreamIdDiscoveryOnController(seed: ScanCandidate): StreamIdDiscoveryOperation {
+    private fun startStreamIdDiscoveryOnController(seed: ScanCandidate): StreamIdDiscoveryOperation? {
         require(seed.kind == ScanCandidateKind.ISDB_S_BS && seed.streamSelector == StreamSelector.NONE)
         if (tunerCloseFailure != null) {
             return StreamIdDiscoveryOperation(tuneGeneration).also {
@@ -771,14 +775,18 @@ class TunerController(
                 operation.startFailed(Tuner.RESULT_UNAVAILABLE, "BS探索前のTuner再作成に失敗しました")
                 return operation
             }
-        streamIdDiscovery = operation
         val callback =
             object : ScanCallback {
                 override fun onLocked() {
-                    if (streamIdDiscovery === operation) {
-                        operation.continueAfterLock {
-                            activeTuner.scan(settings, Tuner.SCAN_TYPE_AUTO, controllerControlExecutor, this)
-                        }
+                    if (streamIdDiscovery !== operation || !operation.active) return
+                    if (isSetupCancelled()) {
+                        // 停止に失敗した場合も所有を残し、待機終了時の通常の解放経路で再試行する。
+                        runCatching { cancelStreamIdDiscoveryOnController() }
+                            .onFailure { Log.w(LogTags.TIS, "中止したBS探索の停止に失敗しました", it) }
+                        return
+                    }
+                    operation.continueAfterLock {
+                        activeTuner.scan(settings, Tuner.SCAN_TYPE_AUTO, controllerControlExecutor, this)
                     }
                 }
 
@@ -827,6 +835,8 @@ class TunerController(
 
                 override fun onDvbtCellIdsReported(dvbtCellIds: IntArray) = Unit
             }
+        if (isSetupCancelled()) return null
+        streamIdDiscovery = operation
         // scan失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
         frontendLeaseType = settings.type
         operation.start { activeTuner.scan(settings, Tuner.SCAN_TYPE_AUTO, controllerControlExecutor, callback) }
@@ -991,10 +1001,13 @@ class TunerController(
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
     ): TuneOutcome =
         callOnController {
+            if (isSetupCancelled()) return@callOnController cancelledSetupTune()
             tuneForScanOnController(candidate, eitPfActualOnly, afterOldSectionFiltersClosed).also { result ->
                 if (result.success) sectionFilterTargets = epgTargets
             }
         }
+
+    private fun cancelledSetupTune() = TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, null, tuneGeneration, "設定スキャン中止")
 
     private fun tuneForScanOnController(
         candidate: ScanCandidate,
@@ -1079,6 +1092,8 @@ class TunerController(
         if (!armTuneEventListener(activeTuner, nextGeneration)) {
             return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, "frontend tune event listenerを登録できません")
         }
+        // 旧資源の解放やリスナー登録中に受け付けた中止もSDKへの発行前に反映する。
+        if (isSetupCancelled()) return cancelledSetupTune()
         // tune失敗でもFrameworkがFrontendを取得済みの可能性があるため、呼出前に要求typeを記録する。
         // これは実リース取得済みの判定ではなく、次回の異種要求前に安全に解放するための保守値。
         frontendLeaseType = settings.type

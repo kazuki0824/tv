@@ -493,16 +493,18 @@ object ChannelScanManager {
         return true
     }
 
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
+    // 終端通知と同じ排他区間で受付を確定する。解放待ちの所有は中止対象に含めない。
+    @Synchronized
     @Suppress("ReturnCount")
     fun cancelIfCurrent(
         generation: Int,
         purpose: ScanPurpose,
     ): Boolean {
+        if (state !is ScanState.Running) return false
         val task = activeTask.get() ?: return false
-        if (task.generation != generation || task.purpose != purpose) return false
+        if (task.generation != generation || task.purpose != purpose || task.closing) return false
         if (!task.requestCancel()) return false
-        setTerminalStateIfCurrent(generation, ScanState.Cancelled(generation, purpose))
+        setState(ScanState.Cancelled(generation, purpose))
         return true
     }
 
@@ -520,11 +522,7 @@ object ChannelScanManager {
                 decision.diagnosticReason ?: "LIVE_SESSION_PREEMPTED_RUNNING_BOOT_EPG_SYNC",
             )
         }
-        if (!task.requestCancel()) return
-        setTerminalStateIfCurrent(
-            task.generation,
-            ScanState.Cancelled(task.generation, task.purpose),
-        )
+        cancelIfCurrent(task.generation, task.purpose)
     }
 
     internal fun liveSessionPreemptDecision(

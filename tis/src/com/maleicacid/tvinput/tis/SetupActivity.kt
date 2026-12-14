@@ -3,6 +3,7 @@ package com.maleicacid.tvinput.tis
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Binder
 import android.os.Bundle
 import android.view.View
 import android.view.WindowInsets
@@ -41,13 +42,7 @@ class SetupActivity :
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val requested = intent.resolveInputId()
-        val sameInput = requested != null && requested == savedInstanceState?.getString(STATE_INPUT_ID)
-        inputAvailable = scanStartAllowed(requested, TisInputIdResolver.isOwnInputId(this, requested))
-        // 保存したIDは再確認の対象に限る。現在の入力一覧との照合を省略しない。
-        inputId = requested.takeIf { sameInput || inputAvailable }
-        if (sameInput) setupRequest = lastNonConfigurationInstance as? SetupScanRequest
-
+        restoreSetupRequest(savedInstanceState)
         val layout = LinearLayout(this)
         layout.orientation = LinearLayout.VERTICAL
         val padding = (CONTENT_PADDING_DP * resources.displayMetrics.density).roundToInt()
@@ -91,6 +86,18 @@ class SetupActivity :
             epgTargets = DailyEpgSchedule.addSettings(this, layout, ::verifiedInputId)
             setInputAvailable(inputAvailable)
             if (inputAvailable) statusView.showPendingBootSync()
+        }
+    }
+
+    private fun restoreSetupRequest(saved: Bundle?) {
+        val requested = intent.resolveInputId()
+        inputAvailable = scanStartAllowed(requested, TisInputIdResolver.isOwnInputId(this, requested))
+        // 保存したIDは再確認の対象に限る。現在の入力一覧との照合を省略しない。
+        if (saved != null && requested != null && requested == saved.getString(STATE_INPUT_ID)) {
+            inputId = requested
+            setupRequest = (saved.getBinder(STATE_SETUP_REQUEST) as? SavedRequest)?.request
+        } else {
+            inputId = requested.takeIf { inputAvailable }
         }
     }
 
@@ -139,11 +146,14 @@ class SetupActivity :
             }
     }
 
-    // 世代番号はプロセス内だけで一意。画面再作成時に同じ要求を渡せる場合だけ引き継ぐ。
-    override fun onRetainNonConfigurationInstance(): Any? = setupRequest
+    // 同一プロセスに戻ったBinderだけが元の要求を参照できる。画面やチューナーは保持しない。
+    private class SavedRequest(
+        val request: SetupScanRequest,
+    ) : Binder()
 
     override fun onSaveInstanceState(outState: Bundle) {
         inputId?.let { outState.putString(STATE_INPUT_ID, it) }
+        setupRequest?.let { outState.putBinder(STATE_SETUP_REQUEST, SavedRequest(it)) }
         super.onSaveInstanceState(outState)
     }
 
@@ -184,6 +194,7 @@ class SetupActivity :
         private const val START_SCAN = "チャンネルスキャン開始"
         private const val CONTENT_PADDING_DP = 24
         private const val STATUS_TEXT_SIZE_SP = 18f
+        private const val STATE_SETUP_REQUEST = "maleicacid.setupRequest"
         private const val STATE_INPUT_ID = "maleicacid.verifiedSetupInput"
 
         internal fun scanStartAllowed(

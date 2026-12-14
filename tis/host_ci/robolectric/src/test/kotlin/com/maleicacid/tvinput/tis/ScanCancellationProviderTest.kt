@@ -278,6 +278,8 @@ class ScanCancellationProviderTest {
         owner.set(run)
         check(taskOwner.compareAndSet(null, task))
         try {
+            val running = ScanState.Running(0L, task.generation, task.purpose)
+            ReflectionHelpers.setField(ChannelScanManager, "state", running)
             service.onStopJob(params(18))
             check(owner.get() === run && !task.cancelRequested.get())
             // 完了通知がメインスレッドに届く前に、同じジョブの停止が届く。
@@ -293,6 +295,7 @@ class ScanCancellationProviderTest {
             check(stopped.get() && task.cancelRequested.get() && owner.get() == null)
             val next = ChannelScanManager.ActiveScanTask(10, ScanPurpose.PERIODIC_EPG_REFRESH, service)
             taskOwner.set(next)
+            ReflectionHelpers.setField(ChannelScanManager, "state", running.copy(generation = next.generation))
             service.onStopJob(stop)
             shadowOf(Looper.getMainLooper()).idle()
             assertFalse(next.cancelRequested.get())

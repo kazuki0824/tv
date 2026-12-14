@@ -30,6 +30,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -195,7 +196,7 @@ class SetupScanProgressTest {
         }
     }
 
-    private fun withBsScan(test: (ChannelScanController, NativeTuner) -> Unit) {
+    private fun withSetupScan(test: (ChannelScanController, NativeTuner) -> Unit) {
         val context = RuntimeEnvironment.getApplication()
         AribSiEngine(context).use { engine ->
             ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
@@ -205,8 +206,83 @@ class SetupScanProgressTest {
     }
 
     @Test
+    fun cancellationWhileQueuedPreventsTuneAndStreamDiscovery() {
+        val bs = JapanIsdbScanPlan.isdbsBsBands().first()
+        verifyQueuedCancellation(JapanIsdbScanPlan.isdbtUhf13To62().first())
+        verifyQueuedCancellation(JapanIsdbScanPlan.isdbs110CsBands().first())
+        verifyQueuedCancellation(bs)
+        verifyQueuedCancellation(bs, dynamic = true)
+    }
+
+    private fun verifyQueuedCancellation(
+        candidate: ScanCandidate,
+        dynamic: Boolean = false,
+    ) {
+        withSetupScan { scan, sdk ->
+            val tuner = ReflectionHelpers.getField<TunerController>(scan, "tunerController")
+            val executor = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val hold =
+                Runnable {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                }
+            val bs = candidate.kind == ScanCandidateKind.ISDB_S_BS
+            if (dynamic) {
+                sdk.frontendCapabilities = mapOf(7 to intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS))
+            }
+            sdk.applyResult = {
+                executor.executeControl(hold)
+                Tuner.RESULT_SUCCESS
+            }
+            val worker = Executors.newSingleThreadExecutor()
+            val job =
+                worker.submit<ChannelScanController.ScanResult> {
+                    scan.startInitialScan(listOf(candidate)) {
+                        if (!bs && it.candidate != null) executor.executeControl(hold)
+                    }
+                }
+            try {
+                check(entered.await(5, TimeUnit.SECONDS))
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (executor.queue.isEmpty() && System.nanoTime() < deadline) Thread.yield()
+                check(executor.queue.isNotEmpty() && scan.requestCancelScan())
+            } finally {
+                release.countDown()
+                worker.shutdown()
+            }
+            val result = job.get(5, TimeUnit.SECONDS)
+            check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+            check(sdk.requested.isEmpty() && sdk.scanned.isEmpty() && sdk.filters.isEmpty())
+            check(result.diagnostics.isEmpty() && sdk.applied.size == if (bs) 1 else 0)
+        }
+    }
+
+    @Test
+    fun bsLockContinuesOnlyBeforeCancellationAndReleasesTheScanOnce() {
+        for (cancel in listOf(false, true)) {
+            withSetupScan { scan, sdk ->
+                sdk.frontendCapabilities = mapOf(7 to intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS))
+                sdk.onScan = { executor, callback ->
+                    if (sdk.scanned.size == 1) {
+                        if (cancel) scan.requestCancelScan()
+                        executor.execute { callback.onLocked() }
+                    } else {
+                        executor.execute { callback.onScanStopped() }
+                    }
+                }
+                val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands().take(1))
+                check((result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED) == cancel)
+                check(sdk.scanned.size == if (cancel) 1 else 2)
+                check(sdk.scanStops == 1)
+            }
+        }
+    }
+
+    @Test
     fun cancellationDuringBsProgressSkipsFrontendAcquisition() {
-        withBsScan { scan, sdk ->
+        withSetupScan { scan, sdk ->
             val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands()) { check(scan.requestCancelScan()) }
             check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
             check(sdk.applied.isEmpty() && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
@@ -215,7 +291,7 @@ class SetupScanProgressTest {
 
     @Test
     fun cancellationDuringBsFrontendAcquisitionSkipsStreamDiscovery() {
-        withBsScan { scan, sdk ->
+        withSetupScan { scan, sdk ->
             sdk.frontendCapabilities = mapOf(7 to intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS))
             sdk.applyResult = {
                 check(scan.requestCancelScan())
@@ -230,7 +306,7 @@ class SetupScanProgressTest {
     @Test
     fun bsCancellationDuringListingOrUnavailableFrontendStopsBeforeNextApply() {
         for (duringListing in listOf(true, false)) {
-            withBsScan { scan, sdk ->
+            withSetupScan { scan, sdk ->
                 val attempts = mutableListOf<Int>()
                 val dynamic = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
                 sdk.frontendCapabilities = mapOf(7 to dynamic, 8 to intArrayOf())
@@ -252,7 +328,7 @@ class SetupScanProgressTest {
     fun bsRetriesDynamicFrontendsBeforeFallingBackToStaticCandidates() {
         val dynamic = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
         for (dynamicAvailable in listOf(true, false)) {
-            withBsScan { scan, sdk ->
+            withSetupScan { scan, sdk ->
                 val attempts = mutableListOf<Int>()
                 sdk.frontendCapabilities = mapOf(7 to dynamic, 8 to intArrayOf(), 9 to dynamic)
                 sdk.applyResult = { id ->

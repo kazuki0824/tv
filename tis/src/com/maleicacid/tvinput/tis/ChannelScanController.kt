@@ -153,6 +153,7 @@ class ChannelScanController(
             context,
             inputId,
             tunerPriorityHintUseCase(scanPurpose),
+            isSetupCancelled = { scanPurpose == ScanPurpose.SETUP_SCAN && cancelRequested.get() },
         )
     private val ingestController = SectionIngestController(engine)
     private val tvProviderWriter = TvProviderWriter(context, inputId)
@@ -230,6 +231,7 @@ class ChannelScanController(
                     }
                 metricsGeneration = tune.generation
                 if (!tune.success) {
+                    if (cancelled.get()) return false
                     val message = "選局に失敗しました result=${tune.resultCode} ${tune.message}"
                     diagnostics += ScanDiagnostic(candidate, message)
                     Log.w(LogTags.TIS, "scan tune rejected candidate=$candidate $message")
@@ -309,7 +311,7 @@ class ChannelScanController(
                         candidate.streamSelector == com.maleicacid.tvinput.common.StreamSelector.NONE
                     ) {
                         if (bsCandidateSource == null) {
-                            val selection = tunerController.prepareBsCandidateSource(cancelled::get) ?: break@scanLoop
+                            val selection = tunerController.prepareBsCandidateSource() ?: break@scanLoop
                             if (cancelled.get() || terminalResourceLostObserved) break@scanLoop
                             if (!selection.success) {
                                 val message =
@@ -323,6 +325,7 @@ class ChannelScanController(
                         when (bsCandidateSource) {
                             BsCandidateSource.DYNAMIC_STREAM_ID_LIST -> {
                                 val discovery = tunerController.discoverIsdbsStreamIds(candidate)
+                                if (cancelled.get()) break@scanLoop
                                 discovery.generation?.let { activateScanGeneration(it) }
                                 if (discovery.resourceLost || terminalResourceLostObserved) {
                                     discovery.generation?.let { scanGenerationFence.onLost(it) }

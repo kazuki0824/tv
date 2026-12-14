@@ -8,8 +8,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Insets
 import android.graphics.Rect
+import android.os.Binder
 import android.os.Bundle
 import android.os.Looper
+import android.os.Parcel
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -185,6 +187,51 @@ class SetupScanInteractionTest {
     }
 
     @Test
+    fun releasingEnterWhileEngineClosesKeepsTheCommittedFailure() {
+        val task = ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context)
+        task.controller = AutoCloseable {}
+        val closing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        task.engine =
+            AutoCloseable {
+                closing.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+            }
+        owner.set(task)
+        publish(running)
+        val failure = ScanState.Failed("選局拒否", 7, task.purpose)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            check(cancel.requestFocus())
+            check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+            val executor = Executors.newSingleThreadExecutor()
+            val job =
+                executor.submit<Boolean> {
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        ChannelScanManager,
+                        "setTerminalStateIfCurrent",
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, task.generation),
+                        ReflectionHelpers.ClassParameter.from(ScanState::class.java, failure),
+                    )
+                    ChannelScanManager.finishScanRelease(task, owner) { throw it }
+                }
+            try {
+                check(closing.await(5, TimeUnit.SECONDS))
+                check(task.controller == null && task.closing && cancel.isEnabled && cancel.isPressed)
+                check(cancel.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+                check(!task.cancelRequested.get() && ChannelScanManager.currentState() === failure)
+            } finally {
+                release.countDown()
+                executor.shutdown()
+            }
+            check(job.get(5, TimeUnit.SECONDS) && owner.get() == null)
+            shadowOf(Looper.getMainLooper()).idle()
+            check(failure.message in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
+        }
+    }
+
+    @Test
     fun missingRegisteredInputSuspendsOperationsUntilTheSameInputReturns() {
         publish(ScanState.Idle)
         Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
@@ -311,13 +358,54 @@ class SetupScanInteractionTest {
     }
 
     @Test
-    fun bundleAloneCannotClaimAnotherRequestWithReusedGeneration() {
+    fun sameRequestSurvivesActivityDestructionBeforeOrAfterPublication() {
+        for (publishFirst in listOf(false, true)) {
+            publish(running)
+            val saved = Bundle()
+            val request =
+                Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { original ->
+                    val started = startRequest(original.get(), 7)
+                    original.pause().stop().saveInstanceState(saved)
+                    started
+                }
+            val parcel = Parcel.obtain()
+            val restored =
+                try {
+                    parcel.writeBundle(saved)
+                    parcel.setDataPosition(0)
+                    checkNotNull(parcel.readBundle(javaClass.classLoader))
+                } finally {
+                    parcel.recycle()
+                }
+            val result = ChannelScanController.ScanResult(1, 1, emptyList())
+            val completed = ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN)
+            if (publishFirst) {
+                publish(completed)
+                owner.set(null)
+            }
+            Robolectric.buildActivity(SetupActivity::class.java, intent).create(restored).use { next ->
+                val activity = next.get()
+                check(ReflectionHelpers.getField<SetupScanRequest>(activity, "setupRequest") === request)
+                if (!publishFirst) {
+                    check(!activity.isFinishing)
+                    publish(completed)
+                }
+                check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+            }
+        }
+    }
+
+    @Test
+    fun foreignBinderCannotClaimAnotherRequestWithReusedGeneration() {
         publish(running)
         val saved = Bundle()
         Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { original ->
             startRequest(original.get(), 7)
             original.pause().saveInstanceState(saved)
         }
+        // プロセスをまたいだ場合は元のローカルBinderを取り出せない。
+        val key = saved.keySet().single { saved.getBinder(it) != null }
+        saved.putBinder(key, Binder())
         owner.set(ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context))
         val result = ChannelScanController.ScanResult(1, 1, emptyList())
         publish(ScanState.Completed(result, 7, ScanPurpose.SETUP_SCAN))

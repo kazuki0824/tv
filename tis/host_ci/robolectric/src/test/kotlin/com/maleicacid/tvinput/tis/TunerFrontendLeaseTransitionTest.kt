@@ -14,6 +14,7 @@ import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
 import android.media.tv.tuner.frontend.FrontendInfo
 import android.media.tv.tuner.frontend.FrontendSettings
+import android.media.tv.tuner.frontend.ScanCallback
 import android.media.tv.tunerresourcemanager.ITunerResourceManager
 import android.media.tv.tunerresourcemanager.TunerResourceManager
 import android.net.Uri
@@ -531,7 +532,7 @@ class TunerFrontendLeaseTransitionTest {
             check(controller.tuneForScan(satellite()).success)
             val oldSdk = checkNotNull(NativeTuner.current)
             check(oldSdk.filters.isNotEmpty())
-            val selected = checkNotNull(controller.prepareBsCandidateSource { false })
+            val selected = checkNotNull(controller.prepareBsCandidateSource())
             check(selected.success)
             check(oldSdk.fullClosed == 1)
             check(oldSdk.closed == 1)
@@ -649,6 +650,8 @@ class TunerFrontendLeaseTransitionTest {
 
         val requested = mutableListOf<Int>()
         val scanned = mutableListOf<Int>()
+        var onScan: ((Executor, ScanCallback) -> Unit)? = null
+        var scanStops = 0
         var closed = 0
         var frontendCloseResult = Tuner.RESULT_SUCCESS
         private var frontendClientClosed = false
@@ -732,21 +735,20 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        // SDKの固定signatureにexecutor/callbackが必要だが、開始失敗fixtureではcallbackを発火しない。
-        // 未使用引数を理由に余計なcallback状態・fake eventを保持しない。
-        @Suppress("UNUSED_PARAMETER")
         fun scan(
             settings: FrontendSettings,
             scanType: Int,
             executor: Executor,
-            callback: android.media.tv.tuner.frontend.ScanCallback,
+            callback: ScanCallback,
         ): Int {
             check(scanType == Tuner.SCAN_TYPE_AUTO)
             check(heldType == null || heldType == settings.type) { "SDKでは異種frontendを同一Tunerで探索できません" }
             scanned += settings.type
             heldType = settings.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
-            return Tuner.RESULT_UNAVAILABLE
+            val deliver = onScan ?: return Tuner.RESULT_UNAVAILABLE
+            deliver(executor, callback)
+            return Tuner.RESULT_SUCCESS
         }
 
         @Implementation
@@ -835,7 +837,10 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        fun cancelScanning(): Int = Tuner.RESULT_SUCCESS
+        fun cancelScanning(): Int {
+            scanStops++
+            return Tuner.RESULT_SUCCESS
+        }
 
         @Implementation
         fun closeFrontend() {
