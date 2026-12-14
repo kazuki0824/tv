@@ -108,8 +108,12 @@ class TunerScanCleanupTest {
             if (live) creations.incrementAndGet()
             release.complete(Unit)
             awaitWorker(running, finished)
-            val expected = if (cancel) ScanState.Cancelled(running.generation, purpose) else ScanState.Idle
-            check(manager.currentState() == expected)
+            val state = manager.currentState()
+            if (cancel) {
+                check(state == ScanState.Cancelled(running.generation, purpose))
+            } else {
+                check(state is ScanState.Idle)
+            }
         } finally {
             release.complete(Unit)
             if (live) creations.set(previous)

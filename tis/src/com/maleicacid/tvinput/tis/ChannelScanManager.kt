@@ -106,7 +106,7 @@ object ChannelScanManager {
     private val nextGeneration = AtomicInteger(0)
     private val activeTask = AtomicReference<ActiveScanTask?>(null)
 
-    @Volatile private var state: ScanState = ScanState.Idle
+    @Volatile private var state: ScanState = ScanState.Idle()
 
     fun currentState(): ScanState = state
 
@@ -178,11 +178,16 @@ object ChannelScanManager {
     internal fun startIfIdle(
         context: Context,
         inputId: String,
+        expectedState: ScanState? = null,
         onRejected: (ScanState.Failed?) -> Unit = {},
     ): SetupScanRequest? {
         retryPendingRelease()
         val appContext = context.applicationContext
-        val admission = beginScan(ScanPurpose.SETUP_SCAN, appContext)
+        val admission =
+            synchronized(this) {
+                if (expectedState != null && state !== expectedState) return null
+                beginScan(ScanPurpose.SETUP_SCAN, appContext)
+            }
         val task =
             admission.task ?: run {
                 onRejected(admission.failure)
@@ -220,11 +225,16 @@ object ChannelScanManager {
                                         LogTags.TIS,
                                         "setup scan failed generation=$generation outcome=${scanResult.terminal.outcome} " +
                                             "detail=${scanResult.terminal.detail} scanned=${scanResult.scanned} " +
-                                            "diagnostics=${scanResult.diagnostics}",
+                                            "diagnostics=${scanResult.diagnostics} publicationFailures=${scanResult.terminal.publicationFailures}",
                                     )
                                     setTerminalStateIfCurrent(
                                         generation,
-                                        ScanState.Failed(scanResult.terminal.detail, generation, ScanPurpose.SETUP_SCAN),
+                                        ScanState.Failed(
+                                            scanResult.terminal.detail,
+                                            generation,
+                                            ScanPurpose.SETUP_SCAN,
+                                            scanResult.terminal.publicationFailures,
+                                        ),
                                     )
                                 }
 
@@ -576,7 +586,7 @@ object ChannelScanManager {
     ) {
         if (activeTask.get() !== task || task.cancelRequested.get()) return
         val terminal = failure?.let { ScanState.Failed(it.message ?: "不明な例外", task.generation, task.purpose) }
-        setState(terminal ?: ScanState.Idle)
+        setState(terminal ?: ScanState.Idle())
     }
 
     // 中止と進捗を同じ排他区間で判定し、終端を過去の進捗で上書きしない。

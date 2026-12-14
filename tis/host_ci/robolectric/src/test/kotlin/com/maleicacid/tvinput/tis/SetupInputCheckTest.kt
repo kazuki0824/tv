@@ -166,7 +166,7 @@ class SetupInputCheckTest : SetupActivityTest() {
     fun failedInputLookupDeniesActionsAndPreservesThePublishedRequest() {
         val fail = { throw TransactionTooLargeException("一覧取得失敗") }
         lookup = fail
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -209,7 +209,7 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     fun manualRetryAfterPublicationFinishesWithOneFreshLookup() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -277,8 +277,18 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     fun startPressExpiresWhenTheInterveningScanWasNeverDrawn() {
+        val boot = running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC)
+        val result = ChannelScanController.ScanResult(1, 0, emptyList())
+        verifyPressAcrossUnrenderedScan(boot, ScanState.Completed(result, boot.generation, boot.purpose))
+        verifyPressAcrossUnrenderedScan(boot, ScanState.Idle())
+    }
+
+    private fun verifyPressAcrossUnrenderedScan(
+        running: ScanState.Running,
+        terminal: ScanState,
+    ) {
         for (key in listOf(null, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER)) {
-            publish(ScanState.Idle)
+            publish(ScanState.Idle())
             openSetup().use { controller ->
                 val activity = controller.get()
                 val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -298,26 +308,66 @@ class SetupInputCheckTest : SetupActivityTest() {
                         check(start.dispatchKeyEvent(KeyEvent(action, key)))
                     }
                 }
-                val boot = running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC)
-                val result = ChannelScanController.ScanResult(1, 0, emptyList())
-                val completed = ScanState.Completed(result, boot.generation, boot.purpose)
                 send(KeyEvent.ACTION_DOWN)
                 Thread {
-                    publish(boot)
-                    publish(completed)
+                    publish(running)
+                    publish(terminal)
                 }.apply { start() }.join()
                 check("開始できます" in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
                 send(KeyEvent.ACTION_UP)
                 controller.awaitInput()
-                check(start.isEnabled && ChannelScanManager.currentState() === completed && owner.get() == null)
+                check(start.isEnabled && ChannelScanManager.currentState() === terminal && owner.get() == null)
                 check(ReflectionHelpers.getField<SetupScanRequest?>(activity, "setupRequest") == null)
             }
         }
     }
 
     @Test
+    fun returningToIdleDuringInputLookupInvalidatesStart() {
+        publish(ScanState.Idle())
+        openSetup().use { controller ->
+            val activity = controller.get()
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            lookup = {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                true
+            }
+            check(start.performClick())
+            val idle = ScanState.Idle()
+            try {
+                check(entered.await(5, TimeUnit.SECONDS))
+                Thread {
+                    publish(running.copy(purpose = ScanPurpose.BOOT_EPG_SYNC))
+                    publish(idle)
+                }.apply { start() }.join()
+            } finally {
+                release.countDown()
+            }
+            controller.awaitInput()
+            check(start.isEnabled && ChannelScanManager.currentState() === idle && owner.get() == null)
+            val retire = CountDownLatch(1)
+            ChannelScanManager.prepareEpgRefresh { check(retire.await(5, TimeUnit.SECONDS)) }
+            try {
+                check(start.performClick())
+                controller.awaitInput()
+                val started = ChannelScanManager.currentState() as ScanState.Running
+                check(started.purpose == ScanPurpose.SETUP_SCAN)
+                check(ChannelScanManager.cancelIfCurrent(started.generation, started.purpose))
+            } finally {
+                retire.countDown()
+            }
+            val done = CountDownLatch(1)
+            ChannelScanManager.prepareEpgRefresh { done.countDown() }
+            check(done.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun resumeRestoresOnlyTheOriginalAction() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -338,8 +388,39 @@ class SetupInputCheckTest : SetupActivityTest() {
     }
 
     @Test
+    fun resumeRestoresRetryFocusOnlyWhileTheSameInputIsUnavailable() {
+        for (published in listOf(false, true)) {
+            publish(ScanState.Idle())
+            openSetup().use { controller ->
+                val activity = controller.get()
+                val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                lookup = { false }
+                if (published) {
+                    startRequest(activity, 7)
+                    val result = ChannelScanController.ScanResult(1, 1, emptyList())
+                    publish(ScanState.Completed(result, 7, running.purpose))
+                } else {
+                    check(start.performClick())
+                }
+                controller.awaitInput()
+                check("再確認" in start.text && start.requestFocus())
+                controller.pause().resume().awaitInput()
+                check("再確認" in start.text && start.isEnabled && start.isFocused)
+                lookup = { true }
+                controller.pause().resume().awaitInput()
+                if (published) {
+                    check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+                } else {
+                    check("開始" in start.text && start.isEnabled && !start.isFocused)
+                }
+            }
+            owner.set(null)
+        }
+    }
+
+    @Test
     fun resumeKeepsTheFocusChosenDuringRevalidation() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
@@ -355,7 +436,7 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     fun resumeRefreshesThePendingBootNoticeExactlyOnce() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         DirectBootGuard.markBootEpgSyncRequested(context, "test")
         val controller = openSetup()
         try {
@@ -426,17 +507,56 @@ class SetupInputCheckTest : SetupActivityTest() {
                 check("公開数=0" in status.text && status.fullyVisible() && start.isEnabled)
                 check(clock.isFocused && clock.fullyVisible())
                 check(diagnostics.text.lines().count { it.isNotBlank() } == rows)
-                ReflectionHelpers.callInstanceMethod<Boolean>(
-                    ChannelScanManager,
-                    "finishScanIfCurrent",
-                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 7),
-                )
+                check(!finishScan(7))
                 shadowOf(Looper.getMainLooper()).idle()
                 check("公開数=0" in status.text && "端末を再起動" in status.text && !start.isEnabled)
                 check(status.fullyVisible() && clock.isFocused && clock.fullyVisible())
             }
         }
     }
+
+    @Test
+    fun providerFailureSummaryAndReleaseWarningRemainVisibleWithLongDetails() {
+        val failures = (1..12).map { TvProviderWriter.Diagnostic(null, "update", "provider更新対象行なし id=$it") }
+        val terminal =
+            ReflectionHelpers.callInstanceMethod<ChannelScanController.ScanTerminal>(
+                ChannelScanController.Companion,
+                "setupPublicationFailureTerminal",
+                ReflectionHelpers.ClassParameter.from(List::class.java, failures),
+            )
+        val failure = ScanState.Failed(terminal.detail, 7, running.purpose, terminal.publicationFailures)
+        for (releaseFails in listOf(false, true)) {
+            publish(running.copy(progress = SetupScanProgress(1, 1, null, rollingBack = true)))
+            val task = ActiveScanTask(7, running.purpose, context)
+            if (releaseFails) {
+                task.controller = AutoCloseable { throw TunerOneShotCloseFailure(IllegalStateException("close")) }
+            }
+            owner.set(task)
+            openSetup().use { controller ->
+                val activity = controller.get()
+                val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                val diagnostics = ReflectionHelpers.getField<TextView>(activity, "diagnosticsView")
+                val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                val layout = start.parent as ViewGroup
+                val clock = layout.getChildAt(layout.indexOfChild(start) + 2)
+                check(clock.requestFocus())
+                publish(failure)
+                check(finishScan(7) == !releaseFails)
+                shadowOf(Looper.getMainLooper()).idle()
+                check("設定スキャン 失敗" in status.text && "登録に失敗" in status.text)
+                check(("端末を再起動" in status.text) == releaseFails && start.isEnabled == !releaseFails)
+                check(status.fullyVisible() && clock.isFocused && clock.fullyVisible())
+                check(diagnostics.text.lines() == failures.map { "${it.operation}: ${it.message}" })
+            }
+        }
+    }
+
+    private fun finishScan(generation: Int): Boolean =
+        ReflectionHelpers.callInstanceMethod(
+            ChannelScanManager,
+            "finishScanIfCurrent",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, generation),
+        )
 
     private fun View.fullyVisible(): Boolean {
         val visible = Rect()
@@ -445,7 +565,7 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     fun startCheckCannotOutliveTheDisplayedStateOrTheResumedScreen() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")

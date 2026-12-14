@@ -110,7 +110,7 @@ class SetupActivity :
 
     override fun onPause() {
         checks = null
-        if (inputAvailable) resumeFocus = rememberFocus()
+        if (inputAvailable || scanButton.isEnabled) resumeFocus = rememberFocus()
         ChannelScanManager.removeListener(this)
         inputAvailable = false
         displayedScan = null
@@ -128,11 +128,17 @@ class SetupActivity :
         val button = layout.findFocus()
         if (button !is Button || button !in listOf(scanButton, cancelButton, epgTargets?.button)) return null
         val previous = displayedScan
+        val wasAvailable = inputAvailable
         // 照合中に時刻ボタンへ自動遷移させず、利用者の方向キー操作は優先する。
         statusView.isFocusable = true
         if (!statusView.requestFocus()) statusView.isFocusable = false
         return {
-            val sameTarget = button !== cancelButton || previous.sameScan(displayedScan)
+            val sameTarget =
+                when (button) {
+                    scanButton -> inputAvailable == wasAvailable
+                    cancelButton -> previous.sameScan(displayedScan)
+                    else -> true
+                }
             if (statusView.isFocused && button.isEnabled && sameTarget) {
                 button.requestFocus()
             }
@@ -161,19 +167,18 @@ class SetupActivity :
                 statusView.text =
                     getString(R.string.boot_epg_sync_pending_status, statusView.text, "SetupActivity.onResume")
             }
-            resumeFocus?.invoke()
         } else {
             ChannelScanManager.removeListener(this)
             displayedScan = null
             displayedStart = null
             diagnosticsView.text = null
-            statusView.isFocusable = false
             progressBar.visibility = View.GONE
             statusView.text = "テレビ入力を確認できません。入力が戻ったら再確認してください。"
             scanButton.text = "テレビ入力を再確認"
             scanButton.isEnabled = true
             setResult(RESULT_CANCELED)
         }
+        resumeFocus?.invoke()
         resumeFocus = null
     }
 
@@ -223,8 +228,21 @@ class SetupActivity :
             progressBar.progress = progress.completed
         }
         diagnosticsView.text =
-            (state as? ScanState.Completed)?.result?.diagnostics?.joinToString("\n") {
-                "${it.candidate.displayChannel}: ${it.message}"
+            when (state) {
+                is ScanState.Completed -> {
+                    state.result.diagnostics.joinToString("\n") { "${it.candidate.displayChannel}: ${it.message}" }
+                }
+
+                is ScanState.Failed -> {
+                    state.publicationFailures.joinToString("\n") {
+                        val service = it.serviceKey?.let { key -> "$key " }.orEmpty()
+                        "$service${it.operation}: ${it.message}"
+                    }
+                }
+
+                else -> {
+                    null
+                }
             }
         statusView.text =
             if (blocked) {
@@ -248,7 +266,8 @@ class SetupActivity :
             scanAction(state ?: ChannelScanManager.currentState()) { verified ->
                 // 再確認だけのクリックでは、入力が復帰しても走査を開始しない。
                 if (state != null && state === displayedStart && state === ChannelScanManager.currentState()) {
-                    val accepted = ChannelScanManager.startIfIdle(this@SetupActivity, verified, ::onScanStartRejected)
+                    val accepted =
+                        ChannelScanManager.startIfIdle(this@SetupActivity, verified, state, ::onScanStartRejected)
                     if (accepted != null) setupRequest = accepted
                 }
             }

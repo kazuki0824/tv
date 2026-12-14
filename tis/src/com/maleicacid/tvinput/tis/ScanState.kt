@@ -17,7 +17,8 @@ data class SetupScanProgress(
 )
 
 sealed class ScanState {
-    object Idle : ScanState()
+    // 待機へ戻っても、前回の待機中に押した開始操作を引き継がない。
+    class Idle : ScanState()
 
     data class Running(
         val startedAtMillis: Long,
@@ -39,6 +40,7 @@ sealed class ScanState {
         val message: String,
         val generation: Int,
         val purpose: ScanPurpose,
+        val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
     ) : ScanState()
 
     data class Cancelled(

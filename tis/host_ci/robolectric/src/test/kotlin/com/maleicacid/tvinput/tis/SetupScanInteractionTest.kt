@@ -213,7 +213,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
 
     @Test
     fun missingRegisteredInputSuspendsOperationsUntilTheSameInputReturns() {
-        publish(ScanState.Idle)
+        publish(ScanState.Idle())
         openSetup().use { controller ->
             val activity = controller.get()
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
@@ -239,7 +239,7 @@ class SetupScanInteractionTest : SetupActivityTest() {
                 .resume()
                 .awaitInput()
             check(!start.isEnabled && cancel.isEnabled && targets.isShown && "準備中" in status.text)
-            publish(ScanState.Idle)
+            publish(ScanState.Idle())
             owner.set(null)
             inputAvailable = false
             targets.performClick()

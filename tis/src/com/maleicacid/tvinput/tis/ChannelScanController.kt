@@ -55,6 +55,7 @@ class ChannelScanController(
     data class ScanTerminal(
         val outcome: ScanTerminalOutcome,
         val detail: String = "",
+        val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
     )
 
     data class ScanResult(
@@ -1360,7 +1361,8 @@ class ChannelScanController(
             } else {
                 ScanTerminal(
                     ScanTerminalOutcome.INTERNAL_FAILURE,
-                    "TvProvider publishに失敗しました failures=$failures",
+                    "チャンネルの登録に失敗しました（${failures.size}件）。",
+                    failures,
                 )
             }
 
