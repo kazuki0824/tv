@@ -462,7 +462,7 @@ def check_csd_limit_changes(baseline, patched):
                 check_source_tones(actual, fixed, expected, (tones,) * 2, work)
 
 
-def check_csd_boundaries(patched):
+def check_csd_boundaries(baseline, patched):
     def audio_rows(case):
         return [tuple(row[3:7]) for row in rows(patched, case) if row[6]]
 
@@ -470,27 +470,51 @@ def check_csd_boundaries(patched):
         channels = min(limit, 2)
         return rate, channels, 0x4 if channels == 1 else 0xC, 1024 * channels
 
+    def check_continuation(case, independent, *, skip_old=9, rate=48000, stereo=False):
+        actual = [work for work in read_works(patched, case)[skip_old:] if work]
+        for index, (work, control) in enumerate(zip(actual, independent[9:], strict=True), start=10):
+            name = f"{case} AU {index}"
+            check(len(work) == len(control), name + ": PCM length differs from standalone decode")
+            if is_quiet(control):
+                continue
+            check(100 * pcm_energy(work) >= pcm_energy(control), name + ": new PCM lost")
+            if stereo:
+                check_ordered_tones(work, control, control, name, rate=rate)
+
+    lc44100 = {width: read_works(baseline, f"front44100_steady{width}") for width in (1, 2)}
+    stereo48 = read_works(baseline, "front_normal")
+    pce_reference = read_works(baseline, "pce4_normal")
+    pce_stereo = [pce4_downmix_reference(work, 2) for work in pce_reference]
+    implicit_ps = {1: read_works(baseline, "implicit_ps_mono"),
+                   2: read_works(baseline, "implicit_ps_normal")}
+
     for limit in range(2, 9):
         for old, new in ((limit, 1), (1, limit)):
             case = f"lc_rate_limit{old}-{new}"
             check(audio_rows(case) == [lc_format(48000, old)] * 9 + [lc_format(44100, new)] * 13,
                   case + ": rate and output limit changed the wrong works")
             check(any(read_works(patched, case)[8]), case + ": old PCM lost at the CSD boundary")
+            width = min(new, 2)
+            check_continuation(case, lc44100[width], rate=44100, stereo=width == 2)
         if limit >= 3:
             case = f"pce3_to_front_limit2-{limit}"
             check(audio_rows(case) == [lc_format(48000, 2)] * 22,
                   case + ": previous CSD inflated the new stream width")
+            check_continuation(case, stereo48, stereo=True)
 
-    for case, prefix, new_rate in (("lc_rate", "front_csd_prefix2", 44100),
-                                   ("pce3_to_front", "pce3_prefix2", 48000),
-                                   ("front_to_pce4", "front_csd_prefix2", 48000)):
+    for case, prefix, new_rate, independent in (
+        ("lc_rate", "front_csd_prefix2", 44100, lc44100[2]),
+        ("pce3_to_front", "pce3_prefix2", 48000, stereo48),
+        ("front_to_pce4", "front_csd_prefix2", 48000, pce_stereo),
+    ):
         for ending in ("eos", "drain"):
             name = f"{case}_csd_{ending}"
             check(audio_rows(name) == [lc_format(48000, 2)] * 9
                   and read_pcm(patched, name) == read_pcm(patched, prefix), name + ": CSD changed old PCM")
         name = f"{case}_csd_resume"
-        check(audio_rows(name) == [lc_format(new_rate, 2)] * 13 and any(read_pcm(patched, name)),
-              name + ": flush after CSD lost the new stream")
+        check(audio_rows(name) == [lc_format(new_rate, 2)] * 13,
+              name + ": format changed on resume after CSD")
+        check_continuation(name, independent, skip_old=0, rate=new_rate, stereo=True)
 
     for limit in range(2, 9):
         for new in (1, limit):
@@ -500,6 +524,60 @@ def check_csd_boundaries(patched):
                 check(read_pcm(patched, case) == read_pcm(patched, reference)
                       and audio_rows(case) == audio_rows(reference), case + ": same ASC changed pending PCM")
                 check(any(read_works(patched, case)[8]), case + ": same ASC silenced the last old work")
+                if ending == "audio":
+                    check_continuation(case, implicit_ps[min(new, 2)])
+
+
+def check_pce_recovery_and_mixing(baseline, patched):
+    reference = read_works(baseline, "pce4_normal")
+    for limit in (1, 2, 3):
+        width = min(limit, 2)
+        for suffix in ("", "_adts"):
+            case = f"pce4_bad_first{limit}{suffix}"
+            metadata = rows(patched, case)
+            output = read_works(patched, case)
+            check(len(output) == 23 and not output[0] and not output[-1], case + ": first AU or EOS produced PCM")
+            check(all(tuple(row[3:7]) == (48000, width, 0x4 if width == 1 else 0xC, 1024 * width)
+                      for row in metadata[1:-1]), case + ": did not recover output format")
+            for index in range(2, 22):
+                check(output[index] == pce4_downmix_reference(reference[index], width),
+                      f"{case}: AU {index + 1} did not recover the known PCM")
+
+    for name, mask, native_tones in (
+        ("sce_cpe", 0xCC, (300, 520, 740, 960)),
+        ("cpe_sce", 0xCC, (300, 520, 740, 960)),
+        ("all_sce", 0xCC, (300, 520, 740, 960)),
+        ("all_front", 0x30C, (740, 960, 300, 520)),
+        ("side", 0x180C, (300, 520, 740, 960)),
+        ("center_back", 0xD0, (300, 740, 960)),
+    ):
+        native_case = f"custom_pce_{name}_8"
+        native = read_works(patched, native_case)
+        num_channels = len(native_tones)
+        tracks = ((300, 740), (300, 960)) if num_channels == 3 else ((300, 740), (520, 960))
+        for limit in (1, 2, 3, 8):
+            case = f"custom_pce_{name}_{limit}"
+            width = num_channels if limit >= num_channels else min(limit, 2)
+            expected_mask = {1: 0x4, 2: 0xC, num_channels: mask}[width]
+            metadata = rows(patched, case)
+            check(len(metadata) == 22 and all(
+                tuple(row[3:7]) == (48000, width, expected_mask, 1024 * width) for row in metadata
+            ), case + ": PCE output format or work length changed")
+            for index, (output, source) in enumerate(zip(read_works(patched, case), native, strict=True)):
+                if index < 2:
+                    continue
+                if width == num_channels:
+                    check(output == source, case + ": output changed at native width")
+                    check_tone_tracks(output, source, tuple((tone,) for tone in native_tones), case)
+                    continue
+                expected = tracks if width == 2 else (native_tones,)
+                for channel, tones in enumerate(expected):
+                    for tone in native_tones:
+                        actual = tone_power(output[channel::width], tone, skip=0)
+                        native_channel = native_tones.index(tone)
+                        control = tone_power(source[native_channel::num_channels], tone, skip=0)
+                        condition = 100 * actual >= control if tone in tones else 100 * actual < control
+                        check(condition, f"{case} AU {index + 1}: {tone} Hz mapped incorrectly to channel {channel}")
 
 
 def validate(baseline, patched):
@@ -534,7 +612,8 @@ def validate(baseline, patched):
                   case + ": ELDv2 PCM or work metadata changed")
         check_eld_limit_changes(baseline, patched, name, length // 2)
     check_csd_limit_changes(baseline, patched)
-    check_csd_boundaries(patched)
+    check_csd_boundaries(baseline, patched)
+    check_pce_recovery_and_mixing(baseline, patched)
     dual = read_pcm(patched, "dual_sce")
     check(dual == read_pcm(baseline, "dual_sce"), "dual SCE: PCM regression")
     metadata = rows(patched, "dual_sce")

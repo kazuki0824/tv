@@ -52,7 +52,7 @@ parts = [
     between(tracks, "class DualMonoBufferProvider", "using ::android::aidl_utils"),
     between(tracks, "Track::~Track()", "status_t Track::initCheck()"),
     between(tracks, "status_t Track::getNextBuffer(", "// TODO: compensate for time shift"),
-    between(tracks, "AudioBufferProvider* Track::dualMonoBufferProvider_l()", "status_t Track::getAudioDescriptionMixLevel("),
+    between(tracks, "status_t Track::getDualMonoMode(", "status_t Track::getAudioDescriptionMixLevel("),
 ]
 for name, source in zip(("providers", "copy", "dual_mono", "track_destructor", "track_buffer", "track_mixer"), parts):
     (root / (name + ".inc")).write_text(source)

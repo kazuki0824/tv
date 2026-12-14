@@ -118,31 +118,29 @@ static Bytes adts(const Bytes& raw, int channels, int rate) {
     b.insert(b.end(), raw.begin(), raw.end());
     return b;
 }
-// 別々の実エンコーダが生成したSCE/CPEを、ENDとCPEタグだけ調整して連結する。
-// 復号結果は元の独立した前方・後方入力と照合し、左右・前後の入れ替わりを検出する。
-static Encoded combined(const Encoded& front, const Encoded& rear, const Bytes& config) {
-    Encoded out{config, {}, front.channels + rear.channels, front.rate, 0, front.rate};
-    auto bits = [](const Bytes& raw) {
-        std::vector<int> b;
-        for (auto byte : raw)
-            for (int i = 7; i >= 0; --i) b.push_back((byte >> i) & 1);
-        while (b.back() == 0) b.pop_back();
-        need(b.size() >= 3 && b[b.size() - 2] && b[b.size() - 3], "raw ID_END");
-        b.resize(b.size() - 3);
-        return b;
-    };
-    for (size_t i = 0; i < front.frames.size(); i++) {
-        auto b = bits(front.frames[i]);
-        auto tail = bits(rear.frames[i]);
-        need(b[0] == 0 && b[1] == 0 && b[2] == 1, "front CPE");
-        if (rear.channels == 2) {
-            need(tail[2] == 1, "rear CPE");
-            tail[6] = 1;
+// 独立符号化したSCE/CPEの音を保ち、ENDとタグだけを一つのAUに合わせる。
+static Encoded combined(const Bytes& config, std::initializer_list<const Encoded*> sources) {
+    const auto& first = **sources.begin();
+    Encoded out{config, {}, 0, first.rate, 0, first.rate};
+    for (const auto* source : sources) out.channels += source->channels;
+    for (size_t i = 0; i < first.frames.size(); ++i) {
+        std::vector<int> bits;
+        std::array<int, 2> nextTag{};
+        for (const auto* source : sources) {
+            const auto start = bits.size();
+            for (const auto byte : source->frames.at(i))
+                for (int bit = 7; bit >= 0; --bit) bits.push_back((byte >> bit) & 1);
+            while (bits.size() > start && bits.back() == 0) bits.pop_back();
+            const int kind = source->channels - 1;
+            need(bits.size() >= start + 10 && bits[bits.size() - 2] && bits[bits.size() - 3], "raw ID_END");
+            need(bits[start] == 0 && bits[start + 1] == 0 && bits[start + 2] == kind, "raw SCE/CPE");
+            bits.resize(bits.size() - 3);
+            const int tag = nextTag.at(kind)++;
+            for (int k = 0; k < 4; ++k) bits[start + 3 + k] = (tag >> (3 - k)) & 1;
         }
-        b.insert(b.end(), tail.begin(), tail.end());
-        b.insert(b.end(), {1, 1, 1});
-        Bytes raw((b.size() + 7) / 8);
-        for (size_t j = 0; j < b.size(); j++) raw[j / 8] |= b[j] << (7 - j % 8);
+        bits.insert(bits.end(), {1, 1, 1});
+        Bytes raw((bits.size() + 7) / 8);
+        for (size_t j = 0; j < bits.size(); ++j) raw[j / 8] |= bits[j] << (7 - j % 8);
         out.frames.push_back(std::move(raw));
     }
     return out;
@@ -301,8 +299,8 @@ int main(int argc, char** argv) {
         const auto lc1 = encode(2, 1, 24000), lc2 = encode(2, 2, 24000);
         const auto front = encode(2, 2, 48000), rear1 = encode(2, 1, 48000, 2, 440),
                    rear2 = encode(2, 2, 48000, 2, 440);
-        const auto pce3 = combined(front, rear1, hex("118004c40400200000"));
-        const auto pce4 = combined(front, rear2, hex("118004c40400211000"));
+        const auto pce3 = combined(hex("118004c40400200000"), {&front, &rear1});
+        const auto pce4 = combined(hex("118004c40400211000"), {&front, &rear2});
         if (!comparisonOnly) {
             Session resetBeforeStart(8, false, true);
             resetBeforeStart.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -429,11 +427,10 @@ int main(int argc, char** argv) {
             saveCsdChange(name + "_from_he", he, *other);
             saveCsdChange(name + "_to_he", *other, he);
         }
-        const auto fixed4_44100 = encode(2, 4, 44100);
+        const auto fixed4_44100 = encode(2, 4, 44100), front44100 = encode(2, 2, 44100);
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
         if (!comparisonOnly) {
-            const auto front44100 = encode(2, 2, 44100);
             Session prefix(2);
             prefix.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; ++i) prefix.frame(front, i, i == 8);
@@ -520,6 +517,13 @@ int main(int argc, char** argv) {
             for (int i = start; i < end; i++) fixed.frame(encoded, i, i == end - 1);
             fixed.save(dir, name);
         };
+        if (comparisonOnly) {
+            for (int limit : {1, 2}) {
+                const auto suffix = std::to_string(limit);
+                saveFixedLimit("front44100_steady" + suffix, front44100, limit, 0, 22);
+            }
+            saveFixedLimit("implicit_ps_mono", implicitPs, 1, 0, 22);
+        }
         auto savePrefix = [&](const std::string& name, const Encoded& encoded, int limit) {
             saveFixedLimit(name + "_prefix" + std::to_string(limit), encoded, limit, 0, 9);
         };
@@ -605,6 +609,33 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 22; ++i) s.frame(pce4, i, i == 21);
                 s.save(dir, adts ? "pce4_steady2_adts" : "pce4_steady2");
             }
+            for (int limit : {1, 2, 3}) {
+                for (bool useAdts : {false, true}) {
+                    Session s(limit, useAdts);
+                    s.send(pce4.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    Bytes first = pce4.frames.front();
+                    first.resize(first.size() / 2);
+                    s.send(useAdts ? adts(first, 0, pce4.rate) : first);
+                    for (int i = 1; i < 22; ++i) s.frame(pce4, i);
+                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    s.save(dir, "pce4_bad_first" + std::to_string(limit) + (useAdts ? "_adts" : ""));
+                }
+            }
+            const auto frontLeft = encode(2, 1, 48000), frontRight = encode(2, 1, 48000, 2, 220),
+                       backRight = encode(2, 1, 48000, 2, 660);
+            const std::vector<std::pair<std::string, Encoded>> customPces{
+                {"sce_cpe", combined(hex("118004c8040000180000"), {&frontLeft, &frontRight, &rear2})},
+                {"cpe_sce", combined(hex("118004c4080020008000"), {&front, &rear1, &backRight})},
+                {"all_sce", combined(hex("118004c8080000110c00"), {&frontLeft, &frontRight, &rear1, &backRight})},
+                {"all_front", combined(hex("118004c80000211000"), {&front, &rear2})},
+                {"side", combined(hex("118004c44000211000"), {&front, &rear2})},
+                {"center_back", combined(hex("118004c40400010000"), {&frontLeft, &rear2})},
+            };
+            for (const auto& [name, encoded] : customPces) {
+                for (int limit : {1, 2, 3, 8}) {
+                    saveFixedLimit("custom_pce_" + name + "_" + std::to_string(limit), encoded, limit, 0, 22);
+                }
+            }
             for (const auto& [name, encoded] : std::vector<std::pair<std::string, const Encoded*>>{
                      {"pce3", &pce3}, {"pce4", &pce4}, {"fixed3", &fixed3}, {"fixed4", &fixed4}}) {
                 for (int previous : {2, 8}) {
@@ -612,6 +643,7 @@ int main(int argc, char** argv) {
                         Session s(previous);
                         s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int i = 0; i < 10; ++i) s.frame(*encoded, i, i == 9);
+                        need(s.expectedResults.empty(), "unreturned audio work before stop after EOS");
                         need(s.decoder.onStop() == C2_OK, "stop before output limit change");
                         s.clearOutputs();
                         s.intf->maxChannels = limit;

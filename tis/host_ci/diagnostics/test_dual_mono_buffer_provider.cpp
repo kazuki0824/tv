@@ -6,8 +6,10 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 
 #define ALOGV(...) ((void)0)
+#define ALOGD_IF(...) ((void)0)
 #define ALOG_ASSERT(condition) assert(condition)
 #define LOG_ALWAYS_FATAL_IF(condition, ...) assert(!(condition))
 
@@ -15,6 +17,12 @@ namespace android {
 
 using status_t = int;
 constexpr status_t OK = 0;
+constexpr status_t NO_ERROR = OK;
+constexpr status_t BAD_VALUE = -22;
+constexpr status_t INVALID_OPERATION = -38;
+namespace audio_utils {
+using lock_guard = std::lock_guard<std::mutex>;
+}
 enum audio_format_t { AUDIO_FORMAT_PCM_16_BIT, AUDIO_FORMAT_PCM_FLOAT };
 enum audio_dual_mono_mode_t {
     AUDIO_DUAL_MONO_MODE_OFF,
@@ -65,6 +73,23 @@ public:
     size_t* releasedOnDestruction = nullptr;
 };
 
+template <class T>
+using sp = std::shared_ptr<T>;
+
+struct IAfThreadBase : std::enable_shared_from_this<IAfThreadBase> {
+    enum { MIXER };
+    int type() const { return MIXER; }
+    sp<IAfThreadBase> asIAfPlaybackThread() { return shared_from_this(); }
+    std::mutex& mutex() { return threadMutex; }
+    struct Stream {
+        status_t getDualMonoMode(audio_dual_mono_mode_t*) const { return INVALID_OPERATION; }
+        status_t setDualMonoMode(audio_dual_mono_mode_t) { return INVALID_OPERATION; }
+    } stream;
+    struct Output { Stream* stream; } output{&stream};
+    Output* getOutput_l() { return &output; }
+    std::mutex threadMutex;
+};
+
 class Track : public TrackBase {
 public:
     explicit Track(audio_format_t format) :
@@ -72,13 +97,14 @@ public:
     ~Track() override;
     status_t getNextBuffer(Buffer*) override;
     void releaseBuffer(Buffer*) override;
+    status_t getDualMonoMode(audio_dual_mono_mode_t*) const;
+    status_t setDualMonoMode(audio_dual_mono_mode_t);
     AudioBufferProvider* dualMonoBufferProvider_l();
     bool isDualMonoFlushPending_l() const;
     void resetDualMonoBufferProvider_l();
 
     ServerProxy proxy;
     struct { struct { struct { int32_t mFlush = 0; } mStreaming; } u; } cblk;
-    audio_dual_mono_mode_t mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
     bool mDualMonoFlushPending = false;
     size_t interceptedFrames = 0;
 
@@ -88,6 +114,12 @@ private:
     bool isStopped() const { return false; }
     bool isPaused() const { return false; }
     bool isOffloaded() const { return false; }
+    bool isOffloadedOrDirect() const { return false; }
+    struct ThreadHandle {
+        sp<IAfThreadBase> thread = std::make_shared<IAfThreadBase>();
+        sp<IAfThreadBase> promote() const { return thread; }
+    } mThread;
+    audio_dual_mono_mode_t mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
     void interceptBuffer(const Buffer& buffer) {
         assert(teePatchesAlive);
         interceptedFrames += buffer.frameCount;
@@ -126,7 +158,9 @@ void checkModes(audio_format_t format,
     };
     size_t released = 0;
     for (size_t index = 0; index < expected.size(); ++index) {
-        track.mDualMonoMode = modes[index];
+        assert(track.setDualMonoMode(modes[index]) == NO_ERROR);
+        audio_dual_mono_mode_t mode = AUDIO_DUAL_MONO_MODE_OFF;
+        assert(track.getDualMonoMode(&mode) == NO_ERROR && mode == modes[index]);
         auto* provider = track.dualMonoBufferProvider_l();
         AudioBufferProvider::Buffer buffer{nullptr, 2};
         assert(provider->getNextBuffer(&buffer) == OK && buffer.frameCount == 2);
@@ -147,7 +181,7 @@ void checkModeChangesDuringBorrow() {
     AudioBufferProvider::Buffer buffer{nullptr, 2};
     assert(provider->getNextBuffer(&buffer) == OK && buffer.raw == samples.data());
 
-    track.mDualMonoMode = AUDIO_DUAL_MONO_MODE_LL;
+    assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_LL) == NO_ERROR);
     assert(provider == track.dualMonoBufferProvider_l());
     buffer.frameCount = 1;
     provider->releaseBuffer(&buffer);
@@ -159,11 +193,11 @@ void checkModeChangesDuringBorrow() {
     provider->releaseBuffer(&buffer);
     assert(track.releasedFrames == 1);
 
-    track.mDualMonoMode = AUDIO_DUAL_MONO_MODE_RR;
+    assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_RR) == NO_ERROR);
     assert(provider == track.dualMonoBufferProvider_l());
     buffer = {nullptr, 1};
     assert(provider->getNextBuffer(&buffer) == OK && static_cast<int16_t*>(buffer.raw)[0] == 4);
-    track.mDualMonoMode = AUDIO_DUAL_MONO_MODE_OFF;
+    assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_OFF) == NO_ERROR);
     assert(provider == track.dualMonoBufferProvider_l());
     buffer.frameCount = 0;
     provider->releaseBuffer(&buffer);
@@ -180,7 +214,7 @@ void checkFlush() {
     std::array<int16_t, 4> before = {1, 2, 3, 4};
     std::array<int16_t, 4> after = {5, 6, 7, 8};
     track.proxy.samples = before.data();
-    track.mDualMonoMode = AUDIO_DUAL_MONO_MODE_LL;
+    assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_LL) == NO_ERROR);
     auto* provider = track.dualMonoBufferProvider_l();
     AudioBufferProvider::Buffer buffer{nullptr, 2};
     assert(provider->getNextBuffer(&buffer) == OK);
@@ -211,7 +245,7 @@ void checkTeardown() {
         Track track(AUDIO_FORMAT_PCM_16_BIT);
         track.releasedOnDestruction = &released;
         track.proxy.samples = input.data();
-        track.mDualMonoMode = AUDIO_DUAL_MONO_MODE_LL;
+        assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_LL) == NO_ERROR);
         auto* provider = track.dualMonoBufferProvider_l();
         AudioBufferProvider::Buffer buffer{nullptr, 2};
         assert(provider->getNextBuffer(&buffer) == OK);
