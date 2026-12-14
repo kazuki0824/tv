@@ -3,6 +3,7 @@ class C2SoftAacDec::IntfImpl {
    public:
     int maxChannels = 8, sampleRate = 44100, channels = 1, mask = 0;
     bool adts = false;
+    bool heavyCompression = true;
     bool isAdts() const {
         return adts;
     }
@@ -19,7 +20,7 @@ class C2SoftAacDec::IntfImpl {
         return 127;
     }
     int getDrcCompressMode() const {
-        return 1;
+        return heavyCompression ? 1 : 0;
     }
     int getDrcEffectType() const {
         return 3;

@@ -49,7 +49,7 @@ struct EldEncoding {
 };
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
                       EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt,
-                      int metadataMode = 0, int programRefDb = 0) {
+                      int metadataMode = 0, int programRefDb = 0, bool drcGainProbe = false) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -72,8 +72,12 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
     set(AACENC_SIGNALING_MODE, signaling);
     if (metadataMode != 0) set(AACENC_METADATA_MODE, metadataMode);
     AACENC_MetaData metadata{};
-    metadata.drc_profile = AACENC_METADATA_DRC_NONE;
+    metadata.drc_profile = drcGainProbe ? AACENC_METADATA_DRC_FILMSTANDARD : AACENC_METADATA_DRC_NONE;
     metadata.comp_profile = AACENC_METADATA_DRC_NONE;
+    if (drcGainProbe) {
+        metadata.drc_TargetRefLevel = -31 * 65536;
+        metadata.comp_TargetRefLevel = -23 * 65536;
+    }
     metadata.prog_ref_level_present = 1;
     metadata.prog_ref_level = programRefDb * 65536;
     need(aacEncEncode(encoder, nullptr, nullptr, nullptr, nullptr) == AACENC_OK, "encoder init");
@@ -87,6 +91,8 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
         const bool quiet = rate == 44100 && (frame == 13 || frame == 14 || frame == 17 || frame == 18);
         int amplitude = quiet ? 0 : 5000;
         if (pulseFrame) amplitude = frame == *pulseFrame ? 8000 : 0;
+        // 軽圧縮で増幅と減衰をそれぞれ適用する区間を作る。
+        if (drcGainProbe) amplitude = frame < 12 ? 100 : 25000;
         std::vector<INT_PCM> pcm(info.frameLength * channels);
         for (unsigned i = 0; i < info.frameLength; i++)
             for (int c = 0; c < channels; c++)
@@ -175,9 +181,10 @@ struct Session {
     bool deliveredEos = false;
     uint64_t next = 0;
     bool flushPending = false;
-    explicit Session(int limit = 8, bool adts = false, bool resetBeforeStart = false) {
+    explicit Session(int limit = 8, bool adts = false, bool resetBeforeStart = false, bool heavyCompression = true) {
         intf->maxChannels = limit;
         intf->adts = adts;
+        intf->heavyCompression = heavyCompression;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
             const auto pending = works.find(frame);
             if (pending == works.end()) return;  // SimpleC2Component::finish ignores work outside the pending queue.
@@ -362,22 +369,59 @@ static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool compar
     }
 }
 
+static void saveEldV2Return(const std::filesystem::path& dir, bool comparisonOnly, const Encoded& front,
+                             const Encoded& eldV2, const Encoded& eldV2Sbr) {
+    for (const auto& [format, eld] : {std::pair{"plain", &eldV2}, std::pair{"sbr", &eldV2Sbr}}) {
+        for (int limit : {1, 2, 8}) {
+            const auto label = "eld_v2_return_" + std::string(format) + "_" + std::to_string(limit);
+            if (comparisonOnly) {
+                for (bool prefix : {true, false}) {
+                    Session fixed(limit);
+                    fixed.send(eld->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    const int stop = prefix ? 9 : 22;
+                    for (int i = prefix ? 0 : 9; i < stop; ++i) fixed.frame(*eld, i, i == stop - 1);
+                    fixed.save(dir, label + (prefix ? "_prefix" : "_fresh"));
+                }
+            }
+            for (int between : {0, 1, 9}) {
+                for (const std::string_view end : {"audio_eos", "empty_eos", "drain"}) {
+                    // 無修正基準で復帰できた実例は、独立復号とは別に比較する。
+                    if (comparisonOnly && (format != std::string_view("plain") || limit != 8 ||
+                                           between != 9 || end != "empty_eos")) continue;
+                    Session s(limit);
+                    s.send(eld->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 9; ++i) s.frame(*eld, i);
+                    s.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < between; ++i) s.frame(front, i);
+                    s.send(eld->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 9; i < 22; ++i) s.frame(*eld, i, i == 21 && end == "audio_eos");
+                    if (end == "empty_eos") s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    if (end == "drain") need(s.drain() == C2_OK, "drain after returning to ELDv2");
+                    s.save(dir, label + "_" + std::to_string(between) + "_" + std::string(end));
+                }
+            }
+        }
+    }
+}
+
 static void saveDrcAfterEldChange(const std::filesystem::path& dir, bool comparisonOnly,
                                   const Encoded& eldV2, const Encoded& eldV2Sbr) {
     for (int level : {17, 23, 29}) {
         for (int mode : {1, 2}) {
-            auto lc = encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level);
             const auto label = "eld_drc_" + std::to_string(level) + "_" + std::to_string(mode);
-            if (comparisonOnly) {
-                Session control;
-                control.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = 0; i < 26; ++i) control.frame(lc, i);
-                control.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                control.save(dir, label + "_fresh");
-                continue;
-            }
             for (const std::string_view boundary : {"direct", "drain", "flush"}) {
-                Session s;
+                const bool light = level == 23 && mode == 1 && boundary == "direct";
+                if (comparisonOnly && boundary == "flush") continue;
+                if (comparisonOnly && boundary == "drain" && (level != 23 || mode != 1)) continue;
+                const auto lc = encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level, light);
+                Session s(8, false, false, /* heavyCompression */ !light);
+                if (comparisonOnly) {
+                    s.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    for (int i = 0; i < 26; ++i) s.frame(lc, i);
+                    s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                    s.save(dir, label + (light ? "_fresh_light" : "_fresh"));
+                    continue;
+                }
                 s.send(eldV2Sbr.asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 9; ++i) s.frame(eldV2Sbr, i);
                 s.send(eldV2.asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -1067,6 +1111,7 @@ int main(int argc, char** argv) {
             }
         }
         saveLowDelayCsdChanges(dir, comparisonOnly, eldV2, eldV2Sbr);
+        saveEldV2Return(dir, comparisonOnly, front, eldV2, eldV2Sbr);
         saveDrcAfterEldChange(dir, comparisonOnly, eldV2, eldV2Sbr);
         saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, 2);
         saveCsdChange("lc1_to_lc2", rear1, front, 1, 2);

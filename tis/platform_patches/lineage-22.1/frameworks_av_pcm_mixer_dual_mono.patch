@@ -495,7 +495,7 @@ index 0000000..2a294e2
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..c0889ff 100644
+index c770d0c..2450bdb 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,12 @@
@@ -981,8 +981,8 @@ index c770d0c..c0889ff 100644
 +        return;
 +    }
 +
-+    if (oldChannels > 0 && eldV2 && isEldV2Stereo(asc, channels) && drainBeforeCsd) {
-+        // 排出後のFDKは、寸法が変わるELD v2の新しいASCで復号を再開できない。
++    if (oldChannels > 0 && eldV2 && drainBeforeCsd) {
++        // ELD v2の排出後は、別形式を経由する場合も次のASCに備えてFDKを初期化する。
 +        aacDecoder_Close(mAACDecoder);
 +        if (initDecoder() != OK) {
              mSignalledError = true;

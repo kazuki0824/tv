@@ -465,13 +465,44 @@ def check_low_delay_csd_changes(baseline, patched):
             check(actual[index:] == steady, case + ": resumed low-delay PCM differs from a fresh decoder")
 
 
+def check_eld_v2_return(baseline, patched):
+    for format_name in ("plain", "sbr"):
+        for limit in (1, 2, 8):
+            label = f"eld_v2_return_{format_name}_{limit}"
+            prefix = read_works(baseline, label + "_prefix")
+            prefix_meta = rows(baseline, label + "_prefix")
+            steady = read_works(baseline, label + "_fresh")
+            steady_meta = [row[3:] for row in rows(baseline, label + "_fresh")]
+            for between in (0, 1, 9):
+                for end in ("audio_eos", "empty_eos", "drain"):
+                    case = f"{label}_{between}_{end}"
+                    pcm = read_works(patched, case)
+                    metadata = rows(patched, case)
+                    if end == "empty_eos":
+                        check(not pcm[-1], case + ": empty EOS contained PCM")
+                        pcm, metadata = pcm[:-1], metadata[:-1]
+                    check(metadata[:9] == prefix_meta and pcm[:9] == prefix,
+                          case + ": old ELDv2 PCM or format changed before LC")
+                    start = 9 + between
+                    check([row[3:] for row in metadata[start:]] == steady_meta,
+                          case + ": ELDv2 return format, completion or PCM length changed")
+                    check(pcm[start:] == steady, case + ": ELDv2 return PCM differs from a fresh decoder")
+    case = "eld_v2_return_plain_8_9_empty_eos"
+    fixed_after = rows(baseline, case)[18:31]
+    check(len(fixed_after) == 13 and [row[3:7] for row in fixed_after] ==
+          [row[3:7] for row in rows(patched, case)[18:31]] and
+          all(not is_quiet(pcm) for pcm in read_works(baseline, case)[18:31]),
+          case + ": ELDv2 return did not restore the fixed decoder format")
+
+
 def check_drc_after_eld_change(baseline, patched):
     for level in (17, 23, 29):
         for mode in (1, 2):
             label = f"eld_drc_{level}_{mode}"
-            fresh = read_works(baseline, label + "_fresh")
-            fixed_format = [row[3:] for row in rows(baseline, label + "_fresh")]
             for boundary in ("direct", "drain", "flush"):
+                control = label + ("_fresh_light" if (level, mode, boundary) == (23, 1, "direct") else "_fresh")
+                fresh = read_works(baseline, control)
+                fixed_format = [row[3:] for row in rows(baseline, control)]
                 case = label + "_" + boundary
                 metadata = rows(patched, case)
                 check(len(metadata) == (27 if boundary == "flush" else 45),
@@ -1099,6 +1130,7 @@ def validate(baseline, patched):
                   case + ": ELDv2 PCM or work metadata changed")
         check_eld_limit_changes(baseline, patched, name, length // 2)
     check_low_delay_csd_changes(baseline, patched)
+    check_eld_v2_return(baseline, patched)
     check_drc_after_eld_change(baseline, patched)
     check_csd_limit_changes(baseline, patched)
     check_csd_boundaries(baseline, patched)
