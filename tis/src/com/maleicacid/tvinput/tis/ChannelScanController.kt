@@ -410,7 +410,12 @@ class ChannelScanController(
                 finalization.exceptionOrNull()?.let { error ->
                     Log.w(LogTags.TIS, message, error)
                 } ?: Log.w(LogTags.TIS, message)
-                terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
+                terminal =
+                    ScanTerminal(
+                        ScanTerminalOutcome.INTERNAL_FAILURE,
+                        message,
+                        terminalFailure?.publicationFailures.orEmpty(),
+                    )
             }
             ScanResult(
                 scannedCandidates,
@@ -1361,7 +1366,7 @@ class ChannelScanController(
             } else {
                 ScanTerminal(
                     ScanTerminalOutcome.INTERNAL_FAILURE,
-                    "チャンネルの登録に失敗しました（${failures.size}件）。",
+                    "スキャン結果の登録に失敗しました（エラー${failures.size}件）。",
                     failures,
                 )
             }

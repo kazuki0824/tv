@@ -228,7 +228,9 @@ jobs:
                   assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
                                                                   "previousCandidateSdtCallbackResumesDuringNextCollection",
                                                                   "rejectedSecondTuneRetiresProgressBeforeRollback",
-                                                                  "visibilityCommitFailureSignalsRollbackWithFullProgress"}, name
+                                                                  "visibilityCommitFailureSignalsRollbackWithFullProgress",
+                                                                  "publicationFailureIdentifiesScanResultsForChannelsAndPrograms",
+                                                                  "rollbackFailureKeepsTheOriginalPublicationDiagnostics"}, name
               print(f"{name}: {len(cases)} passed")
               if name == "RealTsCaptionFactTest":
                   caption_metrics = (suite.findtext("system-out") or "").splitlines()

@@ -5,11 +5,13 @@ package com.maleicacid.tvinput.tis
 
 import android.content.ContentProviderOperation
 import android.content.ContentProviderResult
+import android.content.ContentValues
 import android.content.Context
 import android.content.OperationApplicationException
 import android.content.pm.ProviderInfo
 import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
@@ -57,17 +59,68 @@ class RealTsConsecutiveScanTest {
     @Test(timeout = 60000)
     fun visibilityCommitFailureSignalsRollbackWithFullProgress() = scanPair(false, ScanTerminalOutcome.INTERNAL_FAILURE)
 
+    @Test(timeout = 60000)
+    fun publicationFailureIdentifiesScanResultsForChannelsAndPrograms() {
+        scanPair(false, publicationFailure = PublicationFailure(rejectChannel = true))
+        scanPair(false, publicationFailure = PublicationFailure(rejectPrograms = true))
+        scanPair(false, publicationFailure = PublicationFailure(rejectChannel = true, rejectPrograms = true))
+    }
+
+    @Test(timeout = 60000)
+    fun rollbackFailureKeepsTheOriginalPublicationDiagnostics() {
+        scanPair(false, publicationFailure = PublicationFailure(rejectChannel = true, rejectRollback = true))
+        scanPair(false, publicationFailure = PublicationFailure(rejectPrograms = true, rejectRollback = true))
+    }
+
+    private data class PublicationFailure(
+        val rejectChannel: Boolean = false,
+        val rejectPrograms: Boolean = false,
+        val rejectRollback: Boolean = false,
+    ) {
+        fun verify(
+            result: ChannelScanController.ScanResult,
+            context: Context,
+        ) {
+            val terminal = result.terminal
+            assertEquals(ScanTerminalOutcome.INTERNAL_FAILURE, terminal.outcome)
+            val expected =
+                buildMap {
+                    if (rejectChannel) put(1432, "insert" to "局の追加を拒否")
+                    if (rejectPrograms) {
+                        put(1048, "program-insert" to "番組の追加を拒否")
+                        put(1049, "program-insert" to "番組の追加を拒否")
+                    }
+                }
+            assertEquals(expected.size, terminal.publicationFailures.size)
+            assertEquals(
+                expected,
+                terminal.publicationFailures.associate {
+                    checkNotNull(it.serviceKey).serviceId to (it.operation to it.message)
+                },
+            )
+            val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
+            if (rejectRollback) {
+                assertTrue(terminal.detail, "局の取り消しを拒否" in terminal.detail)
+                assertEquals(if (rejectChannel) 2 else 3, rows.size)
+            } else {
+                assertEquals("スキャン結果の登録に失敗しました（エラー${expected.size}件）。", terminal.detail)
+                assertTrue(rows.isEmpty())
+            }
+        }
+    }
+
     // 同一scanと旧callbackの寿命を一つのtry/finallyで管理する。
     @Suppress("LongMethod", "NestedBlockDepth")
     private fun scanPair(
         delayLastSdt: Boolean,
         failure: ScanTerminalOutcome? = null,
+        publicationFailure: PublicationFailure? = null,
     ) {
         val (expected, sections) = realTsSections()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val deleting = CountDownLatch(1)
         val resume = CountDownLatch(1)
-        val provider = rollbackProvider(failure, deleting, resume)
+        val provider = rollbackProvider(failure, deleting, resume, publicationFailure)
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val first = TunerFrontendLeaseTransitionTest.terrestrial()
@@ -86,7 +139,7 @@ class RealTsConsecutiveScanTest {
                     val updates = mutableListOf<SetupScanProgress>()
                     val job =
                         worker.submit<ChannelScanController.ScanResult> {
-                            runPlan(scan, first, second, failure, updates)
+                            runPlan(scan, listOf(first, second), failure, updates, publicationFailure)
                         }
                     try {
                         advanceUntil("候補13の選局") { tuned.tryAcquire() }
@@ -112,6 +165,11 @@ class RealTsConsecutiveScanTest {
                             }
                         }
                         verifyRequiredSi(engine, first)
+                        if (publicationFailure != null) {
+                            advanceUntil("登録失敗と取り消し") { job.isDone }
+                            publicationFailure.verify(job.get(), context)
+                            return
+                        }
                         if (failure != null) {
                             advanceUntil("新規登録の取り消し") { deleting.count == 0L }
                             verifyRollbackProgress(failure, updates)
@@ -120,6 +178,7 @@ class RealTsConsecutiveScanTest {
                             resume.countDown()
                             val result = job.get(5, TimeUnit.SECONDS)
                             assertEquals(failure, result.terminal.outcome)
+                            assertTrue(result.terminal.publicationFailures.isEmpty())
                             if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
                                 check("初期可視化を拒否" in result.terminal.detail)
                             }
@@ -162,6 +221,7 @@ class RealTsConsecutiveScanTest {
                         )
                         val completed = ChannelScanController.ScanTerminalOutcome.COMPLETED
                         assertEquals(result.toString(), completed, result.terminal.outcome)
+                        assertTrue(result.terminal.publicationFailures.isEmpty())
                         assertEquals(result.toString(), 2, result.successfulCandidates)
                         assertEquals(result.toString(), 6, result.published)
                         assertEquals(rows, registeredChannels(context, second))
@@ -189,15 +249,16 @@ class RealTsConsecutiveScanTest {
 
     private fun runPlan(
         scan: ChannelScanController,
-        first: ScanCandidate,
-        second: ScanCandidate,
+        candidates: List<ScanCandidate>,
         failure: ScanTerminalOutcome?,
         updates: MutableList<SetupScanProgress>,
+        publicationFailure: PublicationFailure?,
     ): ChannelScanController.ScanResult {
-        val plan = if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) listOf(first) else listOf(first, second)
+        if (publicationFailure != null) return scan.startInitialScan(candidates.take(1))
+        val plan = if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) candidates.take(1) else candidates
         return scan.startInitialScan(plan) {
             updates += it
-            if (failure == ScanTerminalOutcome.TUNE_REJECTED && it.candidate == second) {
+            if (failure == ScanTerminalOutcome.TUNE_REJECTED && it.candidate == candidates.last()) {
                 TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = false
             }
             // 進捗を受け取った側が失敗しても、選局・公開・取り消しのいずれも中断させない。
@@ -221,12 +282,30 @@ class RealTsConsecutiveScanTest {
         failure: ScanTerminalOutcome?,
         deleting: CountDownLatch,
         resume: CountDownLatch,
+        publicationFailure: PublicationFailure?,
     ): TvProviderVisibilityTransactionTest.VisibilityProvider =
         object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
+            override fun insert(
+                uri: Uri,
+                values: ContentValues?,
+            ): Uri {
+                val serviceId = values?.getAsInteger(TvContract.Channels.COLUMN_SERVICE_ID)
+                if (publicationFailure?.rejectChannel == true && serviceId == 1432) {
+                    error("局の追加を拒否")
+                }
+                if (publicationFailure?.rejectPrograms == true && uri == TvContract.Programs.CONTENT_URI) {
+                    error("番組の追加を拒否")
+                }
+                return super.insert(uri, values)
+            }
+
             override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
                 if (failure == ScanTerminalOutcome.INTERNAL_FAILURE && operations.all { it.isUpdate }) {
                     assertEquals(2, operations.size)
                     throw OperationApplicationException("初期可視化を拒否")
+                }
+                if (publicationFailure?.rejectRollback == true && operations.any { it.isDelete }) {
+                    throw OperationApplicationException("局の取り消しを拒否")
                 }
                 if (failure != null && operations.any { it.isDelete }) {
                     assertEquals(3, operations.count { it.isDelete })
