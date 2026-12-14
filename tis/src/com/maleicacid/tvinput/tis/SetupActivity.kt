@@ -2,24 +2,27 @@ package com.maleicacid.tvinput.tis
 
 import android.app.Activity
 import android.os.Bundle
-import android.view.ViewGroup
+import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import com.maleicacid.tvinput.R
+import kotlin.math.roundToInt
 
 class SetupActivity :
     Activity(),
     ChannelScanManager.Listener {
     private lateinit var statusView: TextView
+    private lateinit var progressBar: ProgressBar
     private lateinit var scanButton: Button
     private lateinit var cancelButton: Button
     private var inputId: String? = null
     private var invalidInputId: Boolean = false
     private var setupGeneration: Int? = null
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         inputId = resolveInputId()
@@ -28,19 +31,11 @@ class SetupActivity :
         val layout =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(CONTENT_PADDING_PX, CONTENT_PADDING_PX, CONTENT_PADDING_PX, CONTENT_PADDING_PX)
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                val padding = (CONTENT_PADDING_DP * resources.displayMetrics.density).roundToInt()
+                setPadding(padding, padding, padding, padding)
             }
-        statusView =
-            TextView(this).apply {
-                textSize = STATUS_TEXT_SIZE_SP
-                text =
-                    if (invalidInputId) {
-                        "Maleicacid TV入力 設定\n不正な設定要求です。inputIdがないか、このTvInputServiceに属していません。"
-                    } else {
-                        "Maleicacid TV入力 設定\nチャンネルスキャンを開始できます。"
-                    }
-            }
+        statusView = TextView(this).apply { textSize = STATUS_TEXT_SIZE_SP }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         scanButton =
             Button(this).apply {
                 text = "チャンネルスキャン開始"
@@ -68,10 +63,18 @@ class SetupActivity :
                 setOnClickListener { ChannelScanManager.cancel() }
             }
         layout.addView(statusView)
+        layout.addView(progressBar)
         layout.addView(scanButton)
         layout.addView(cancelButton)
         if (!invalidInputId) DailyEpgSchedule.addSettings(this, layout, requireNotNull(inputId))
-        setContentView(layout)
+        val scroll = ScrollView(this)
+        scroll.setOnApplyWindowInsetsListener { view, insets ->
+            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        scroll.addView(layout)
+        setContentView(scroll)
         ChannelScanManager.addListener(this)
         drainDirectBootPending("SetupActivity.onCreate")
         if (invalidInputId) {
@@ -106,6 +109,12 @@ class SetupActivity :
             val running = state is ScanState.Running
             scanButton.isEnabled = !invalidInputId && !running
             cancelButton.isEnabled = running
+            val progress = (state as? ScanState.Running)?.progress
+            progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
+            if (progress != null) {
+                progressBar.max = progress.total
+                progressBar.progress = progress.completed
+            }
             statusView.text = scanStatusText(state)
             when (state) {
                 is ScanState.Completed -> {
@@ -148,7 +157,7 @@ class SetupActivity :
 
             is ScanState.Running -> {
                 when (state.purpose) {
-                    ScanPurpose.SETUP_SCAN -> "チャンネルスキャン中です。"
+                    ScanPurpose.SETUP_SCAN -> setupScanText(state.progress)
                     ScanPurpose.BOOT_EPG_SYNC -> "起動後EPG同期を実行中です。"
                     ScanPurpose.PERIODIC_EPG_REFRESH -> "番組表を更新中です。"
                     ScanPurpose.BACKGROUND_MAINTENANCE -> "バックグラウンドチャンネル保守を実行中です。"
@@ -190,7 +199,7 @@ class SetupActivity :
     }
 
     companion object {
-        private const val CONTENT_PADDING_PX = 32
+        private const val CONTENT_PADDING_DP = 24
         private const val STATUS_TEXT_SIZE_SP = 18f
         private const val STATE_SETUP_GENERATION = "maleicacid.setupGeneration"
 
@@ -217,3 +226,29 @@ class SetupActivity :
         super.onDestroy()
     }
 }
+
+private fun setupScanText(progress: SetupScanProgress?): String {
+    if (progress == null) return "チャンネルスキャンを準備中です。"
+    val status = progress.candidate?.let { "${it.physicalChannelLabel()}をスキャン中です。" } ?: "スキャン結果を反映中です。"
+    return "$status\n物理チャンネル ${progress.completed} / ${progress.total} 完了"
+}
+
+private fun ScanCandidate.physicalChannelLabel(): String =
+    when (kind) {
+        ScanCandidateKind.ISDB_T_UHF -> {
+            "地上波 UHF ${displayChannel}ch"
+        }
+
+        ScanCandidateKind.ISDB_T_CATV -> {
+            "CATV ${displayChannel}ch"
+        }
+
+        ScanCandidateKind.ISDB_S_BS -> {
+            displayChannel
+        }
+
+        ScanCandidateKind.ISDB_S_110CS -> {
+            "110度CS $displayChannel" +
+                physicalChannel?.let { "（物理${it}ch）" }.orEmpty()
+        }
+    }

@@ -69,9 +69,10 @@ class RealTsConsecutiveScanTest {
                     val tuner = ReflectionHelpers.getField<TunerController>(scan, "tunerController")
                     val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
                     val ingest = ReflectionHelpers.getField<SectionIngestController>(scan, "ingestController")
+                    val updates = mutableListOf<SetupScanProgress>()
                     val job =
                         worker.submit<ChannelScanController.ScanResult> {
-                            scan.startInitialScan(listOf(first, second))
+                            scan.startInitialScan(listOf(first, second)) { updates += it }
                         }
                     try {
                         advanceUntil("候補13の選局") { tuned.tryAcquire() }
@@ -122,6 +123,14 @@ class RealTsConsecutiveScanTest {
                         verifyRequiredSi(engine, second)
                         advanceUntil("候補14の公開") { job.isDone }
                         val result = job.get()
+                        assertEquals(
+                            listOf(
+                                SetupScanProgress(0, 2, first),
+                                SetupScanProgress(1, 2, second),
+                                SetupScanProgress(2, 2, null),
+                            ),
+                            updates,
+                        )
                         val completed = ChannelScanController.ScanTerminalOutcome.COMPLETED
                         assertEquals(result.toString(), completed, result.terminal.outcome)
                         assertEquals(result.toString(), 2, result.successfulCandidates)

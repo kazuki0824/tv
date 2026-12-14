@@ -190,7 +190,10 @@ class ChannelScanController(
         "LoopWithTooManyJumpStatements",
         "MaxLineLength",
     )
-    fun startInitialScan(candidates: List<ScanCandidate> = JapanIsdbScanPlan.defaultInitialScan()): ScanResult {
+    fun startInitialScan(
+        candidates: List<ScanCandidate> = JapanIsdbScanPlan.defaultInitialScan(),
+        onProgress: (SetupScanProgress) -> Unit = {},
+    ): ScanResult {
         terminalCancelObserved = cancelled.get()
         resetResourceLostState()
         skippedUnresolvedTransportCount = 0
@@ -289,8 +292,10 @@ class ChannelScanController(
         }
 
         try {
-            scanLoop@ for (candidate in candidates) {
+            scanLoop@ for ((index, candidate) in candidates.withIndex()) {
                 if (cancelled.get() || terminalResourceLostObserved) break
+                // BSの探索と同一周波数の全TSを合わせて一つの物理チャンネルとして数える。
+                onProgress(SetupScanProgress(index, candidates.size, candidate))
                 val executionCandidates =
                     if (
                         candidate.kind == ScanCandidateKind.ISDB_S_BS &&
@@ -353,6 +358,9 @@ class ChannelScanController(
                 scannedCandidates += executionCandidates.size
                 for (executionCandidate in executionCandidates) {
                     if (!scanExecutionCandidate(executionCandidate)) break@scanLoop
+                }
+                if (index == candidates.lastIndex && !cancelled.get() && !terminalResourceLostObserved) {
+                    onProgress(SetupScanProgress(candidates.size, candidates.size, null))
                 }
             }
         } catch (error: Exception) {

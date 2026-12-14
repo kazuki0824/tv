@@ -202,7 +202,7 @@ object ChannelScanManager {
                         task.controller = createdController
                         if (!isCurrentGeneration(generation)) return@runCatching null
                         if (isCancelledGeneration(generation)) createdController.cancelScan()
-                        createdController.startInitialScan()
+                        createdController.startInitialScan { progress -> updateSetupProgress(task, progress) }
                     }
                 result
                     .onSuccess { scanResult ->
@@ -610,6 +610,19 @@ object ChannelScanManager {
     private fun isCancelledGeneration(generation: Int): Boolean =
         activeTask.get()?.let { it.generation == generation && it.cancelRequested.get() } == true
 
+    // 中止と進捗を同じ排他区間で判定し、終端を過去の進捗で上書きしない。
+    @Synchronized
+    private fun updateSetupProgress(
+        task: ActiveScanTask,
+        progress: SetupScanProgress,
+    ) {
+        val running = state as? ScanState.Running ?: return
+        if (running.generation == task.generation && !task.cancelRequested.get()) {
+            setState(running.copy(progress = progress))
+        }
+    }
+
+    @Synchronized
     private fun setTerminalStateIfCurrent(
         generation: Int,
         terminalState: ScanState,

@@ -7,6 +7,13 @@ enum class ScanPurpose {
     BACKGROUND_MAINTENANCE,
 }
 
+data class SetupScanProgress(
+    val completed: Int,
+    val total: Int,
+    // 全物理チャンネルの走査が済み、結果を反映している間は選局対象がない。
+    val candidate: ScanCandidate?,
+)
+
 sealed class ScanState {
     object Idle : ScanState()
 
@@ -14,6 +21,7 @@ sealed class ScanState {
         val startedAtMillis: Long,
         val generation: Int,
         val purpose: ScanPurpose,
+        val progress: SetupScanProgress? = null,
     ) : ScanState()
 
     data class Completed(

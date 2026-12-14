@@ -1,0 +1,155 @@
+// TVの画面寸法と物理チャンネルの走査順を具体値で固定する。
+@file:Suppress("MagicNumber")
+
+package com.maleicacid.tvinput.tis
+
+import android.content.ComponentName
+import android.content.Context
+import android.graphics.Insets
+import android.media.tv.ITvInputManager
+import android.media.tv.TvInputInfo
+import android.media.tv.TvInputManager
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.Button
+import android.widget.ProgressBar
+import android.widget.TextView
+import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTuner
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [35],
+    qualifiers = "w960dp-h540dp-land-television-xhdpi",
+    instrumentedPackages = ["com.maleicacid.tvinput.aribsi"],
+    shadows = [
+        NativeTuner::class,
+        TunerFrontendLeaseTransitionTest.NativeTrm::class,
+        TunerFrontendLeaseTransitionTest.NativeFilter::class,
+        TunerFrontendLeaseTransitionTest.SiEngineBoundary::class,
+    ],
+)
+class SetupScanProgressTest {
+    @Test
+    fun statusClearsTheTopInsetWithoutAnActionBarOrAccumulatedPadding() {
+        Robolectric.buildActivity(SetupActivity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            check(activity.actionBar == null)
+            val root = activity.requireViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val insets =
+                WindowInsets
+                    .Builder()
+                    .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 120, 0, 0))
+                    .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, 64))
+                    .build()
+            repeat(2) { root.dispatchApplyWindowInsets(insets) }
+            val width = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+            val height = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+            root.measure(width, height)
+            root.layout(0, 0, 1920, 1080)
+            check(root.paddingTop == 120 && root.paddingBottom == 64)
+            val location = IntArray(2)
+            status.getLocationInWindow(location)
+            check(status.isShown && status.height > 0 && location[1] >= 120)
+        }
+    }
+
+    @Test
+    fun clickShowsFirstPhysicalChannelAndCancelRetiresTheProgress() {
+        val context = RuntimeEnvironment.getApplication()
+        val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
+        val manager =
+            TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
+                },
+                0,
+            )
+        val tuning = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        NativeTuner.onTuneRequest = {
+            tuning.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
+        try {
+            Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().use { controller ->
+                val activity = controller.get()
+                val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+                val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+                val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+                val bar = ReflectionHelpers.getField<ProgressBar>(activity, "progressBar")
+                check(start.isEnabled && !cancel.isEnabled && bar.visibility == View.GONE)
+                check(start.performClick())
+                check(tuning.await(5, TimeUnit.SECONDS))
+                shadowOf(Looper.getMainLooper()).idle()
+                val running = ChannelScanManager.currentState() as ScanState.Running
+                check(!start.isEnabled && cancel.isEnabled && bar.visibility == View.VISIBLE)
+                check(bar.max == 125 && bar.progress == 0)
+                check("UHF 13ch" in status.text && "0 / 125" in status.text)
+                check(cancel.performClick())
+                activity.onScanStateChanged(running)
+                check(bar.visibility == View.GONE && "中止" in status.text)
+                check(start.isEnabled && !cancel.isEnabled)
+            }
+        } finally {
+            release.countDown()
+            NativeTuner.onTuneRequest = null
+            shadowOf(context).removeSystemService(Context.TV_INPUT_SERVICE)
+            val drained = CountDownLatch(1)
+            ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+            check(drained.await(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
+    fun reopenedSetupShowsCurrentBandAndCompletedCount() {
+        val previous = ChannelScanManager.currentState()
+        val plan = JapanIsdbScanPlan.defaultInitialScan()
+        val running = ScanState.Running(0L, 1, ScanPurpose.SETUP_SCAN)
+        try {
+            for ((index, label) in listOf(50 to "CATV C13ch", 101 to "BS01", 113 to "物理13ch", 125 to "結果を反映中")) {
+                val progress = SetupScanProgress(index, plan.size, plan.getOrNull(index))
+                ReflectionHelpers.setField(ChannelScanManager, "state", running.copy(progress = progress))
+                Robolectric.buildActivity(SetupActivity::class.java).create().use { controller ->
+                    val status = ReflectionHelpers.getField<TextView>(controller.get(), "statusView")
+                    val bar = ReflectionHelpers.getField<ProgressBar>(controller.get(), "progressBar")
+                    check(label in status.text && "$index / 125" in status.text)
+                    check(bar.visibility == View.VISIBLE && bar.max == 125 && bar.progress == index)
+                }
+            }
+        } finally {
+            ReflectionHelpers.setField(ChannelScanManager, "state", previous)
+        }
+    }
+
+    @Test
+    fun bsProgressCountsPhysicalCandidatesBeforeStreamExpansion() {
+        val context = RuntimeEnvironment.getApplication()
+        val candidates = JapanIsdbScanPlan.isdbsBsBands().filter { it.physicalChannel in setOf(7, 9) }
+        val updates = mutableListOf<SetupScanProgress>()
+        // BS07の固定候補は空、BS09には複数のTSがある。最初の明示選局で拒否させる。
+        NativeTuner.successfulTunes = false
+        AribSiEngine(context).use { engine ->
+            ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
+                val result = scan.startInitialScan(candidates) { updates += it }
+                check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
+                check(updates == listOf(SetupScanProgress(0, 2, candidates[0]), SetupScanProgress(1, 2, candidates[1])))
+                check(updates.last().candidate?.displayChannel == "BS09")
+            }
+        }
+    }
+}

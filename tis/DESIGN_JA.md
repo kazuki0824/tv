@@ -873,6 +873,14 @@ product側でシステムTVアプリにgrant可能な場合、SetupActivityは�
 
 SetupActivity は自分が開始した `SETUP_SCAN` purpose かつ同一 scan generation の Completed だけで `RESULT_OK` にする。過去の Completed、boot EPG sync、background maintenance の Completed で finish してはならない。
 
+### 設定スキャンの状態表示
+
+`SetupActivity` は標準のタイトルバーを表示しない。システムバーと画面の切り欠きを避け、状態、進捗バー、開始・中止ボタン、定期更新設定の順に縦に並べる。画面に収まらない場合はスクロールできる。
+
+`SETUP_SCAN` の開始直後は準備中と表示する。`ChannelScanController` は走査計画の各物理チャンネルに移る時点で、現在の候補、走査済みの数、計画の総数を通知する。走査中の候補は完了数に含めない。BSは同一周波数の探索と全TSの処理を合わせて1件とし、TS候補が空の場合もその周波数の処理を終えれば1件と数える。全候補の処理後は現在の候補を空にし、全件完了と結果の反映中であることを示す。受信の成否と登録件数は走査の進捗と分けて扱う。
+
+`ChannelScanManager` は同一世代の実行中に限って進捗を更新し、画面再作成時にも最新の状態を渡す。`SetupActivity` は最新の状態だけを描画し、中止・失敗・完了後とEPG同期中には設定スキャンの進捗バーを表示しない。
+
 ### Direct Boot の保留処理とライブセッションの優先順位
 
 `MaleicacidTvInputService.onCreate()` は Direct Boot の保留処理、起動時の EPG 同期、定期保守を直接開始しない。起動通知を受ける `BootReceiver` は `android.permission.RECEIVE_BOOT_COMPLETED` を宣言したうえで `ACTION_LOCKED_BOOT_COMPLETED` と `ACTION_BOOT_COMPLETED` を受信する。`ACTION_LOCKED_BOOT_COMPLETED` では `DirectBootEpgPending` の記録だけを行い、TvProvider、Tuner、JNI 経由の解析処理は起動しない。`ACTION_BOOT_COMPLETED` は利用者のロック解除後の正規の起動時入口とするが、この通知単独を無条件の再開保証とはしない。状態の正本はデバイス保護領域の `DirectBootEpgPending` とする。
