@@ -1,14 +1,17 @@
 package com.maleicacid.tvinput.tis
 
 import android.app.Activity
+import android.content.Context
 import android.os.Bundle
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.maleicacid.tvinput.R
 import kotlin.math.roundToInt
 
@@ -43,6 +46,9 @@ class SetupActivity :
                 setOnClickListener {
                     val resolved = inputId
                     if (!scanStartAllowed(resolved, TisInputIdResolver.isOwnInputId(this@SetupActivity, resolved))) {
+                        invalidInputId = true
+                        scanButton.isEnabled = false
+                        ChannelScanManager.removeListener(this@SetupActivity)
                         statusView.setText(R.string.invalid_setup_request)
                         setResult(RESULT_CANCELED)
                     } else {
@@ -60,25 +66,20 @@ class SetupActivity :
             Button(this).apply {
                 text = "スキャン中止"
                 isEnabled = false
-                setOnClickListener { ChannelScanManager.cancel() }
             }
         layout.addView(statusView)
         layout.addView(progressBar)
         layout.addView(scanButton)
         layout.addView(cancelButton)
         if (!invalidInputId) DailyEpgSchedule.addSettings(this, layout, requireNotNull(inputId))
-        val scroll = ScrollView(this)
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
-            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-            insets
-        }
-        scroll.addView(layout)
-        setContentView(scroll)
-        ChannelScanManager.addListener(this)
-        drainDirectBootPending("SetupActivity.onCreate")
+        setContentView(layout.inSafeScrollArea())
         if (invalidInputId) {
+            statusView.setText(R.string.invalid_setup_request)
+            progressBar.visibility = View.GONE
             setResult(RESULT_CANCELED)
+        } else {
+            ChannelScanManager.addListener(this)
+            drainDirectBootPending("SetupActivity.onCreate")
         }
     }
 
@@ -109,7 +110,8 @@ class SetupActivity :
 
     override fun onScanStateChanged(state: ScanState) {
         runOnUiThread {
-            if (isFinishing || isDestroyed || ChannelScanManager.currentState() !== state) return@runOnUiThread
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (invalidInputId || ChannelScanManager.currentState() !== state) return@runOnUiThread
             renderScanState(state)
             when (state) {
                 is ScanState.Completed -> {
@@ -141,11 +143,16 @@ class SetupActivity :
     }
 
     private fun renderScanState(state: ScanState) {
-        val running = state is ScanState.Running
+        val running = state as? ScanState.Running
+        val progress = running?.progress
         val blocked = ChannelScanManager.isTunerReleaseBlocked()
-        scanButton.isEnabled = !invalidInputId && !running && !blocked
-        cancelButton.isEnabled = running
-        val progress = (state as? ScanState.Running)?.progress
+        scanButton.isEnabled = !invalidInputId && running == null && !blocked
+        cancelButton.isEnabled = running != null && (progress == null || progress.candidate != null)
+        cancelButton.setOnClickListener {
+            if (cancelButton.isEnabled && running != null) {
+                ChannelScanManager.cancelIfCurrent(running.generation, running.purpose)
+            }
+        }
         progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
         if (progress != null) {
             progressBar.max = progress.total
@@ -153,8 +160,7 @@ class SetupActivity :
         }
         statusView.text =
             if (blocked) {
-                "チューナーの解放に失敗したため、スキャンを開始できません。端末を再起動してください。\n" +
-                    "前回の結果　${scanStatusText(state)}"
+                "$RELEASE_WARNING\n前回の結果　${scanStatusText(state)}"
             } else {
                 scanStatusText(state)
             }
@@ -163,11 +169,7 @@ class SetupActivity :
     private fun scanStatusText(state: ScanState): String =
         when (state) {
             is ScanState.Idle -> {
-                if (invalidInputId) {
-                    "不正な設定要求です。inputIdがないか、このTvInputServiceに属していません。"
-                } else {
-                    "チャンネルスキャンを開始できます。"
-                }
+                "チャンネルスキャンを開始できます。"
             }
 
             is ScanState.Running -> {
@@ -184,8 +186,9 @@ class SetupActivity :
                     state.result.diagnostics.joinToString("\n") {
                         "${it.candidate.displayChannel}: ${it.message}"
                     }
+                val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
                 "${purposeLabel(state.purpose)} 完了\n" +
-                    "スキャン数=${state.result.scanned} 公開数=${state.result.published}" +
+                    "$unit=${state.result.scanned} 公開数=${state.result.published}" +
                     if (diagnostics.isNotBlank()) "\n$diagnostics" else ""
             }
 
@@ -227,13 +230,7 @@ class SetupActivity :
             state: ScanState,
             activeSetupGeneration: Int?,
             invalidInputId: Boolean,
-        ): Boolean =
-            state is ScanState.Completed &&
-                !invalidInputId &&
-                activeSetupGeneration != null &&
-                state.purpose == ScanPurpose.SETUP_SCAN &&
-                state.generation == activeSetupGeneration &&
-                state.result.published > 0
+        ): Boolean = !invalidInputId && state is ScanState.Completed && state.publishedSetupFor(activeSetupGeneration)
     }
 
     override fun onDestroy() {
@@ -250,20 +247,31 @@ private fun setupScanText(progress: SetupScanProgress?): String {
 
 private fun ScanCandidate.physicalChannelLabel(): String =
     when (kind) {
-        ScanCandidateKind.ISDB_T_UHF -> {
-            "地上波 UHF ${displayChannel}ch"
-        }
-
-        ScanCandidateKind.ISDB_T_CATV -> {
-            "CATV ${displayChannel}ch"
-        }
-
-        ScanCandidateKind.ISDB_S_BS -> {
-            displayChannel
-        }
-
-        ScanCandidateKind.ISDB_S_110CS -> {
-            "110度CS $displayChannel" +
-                physicalChannel?.let { "（物理${it}ch）" }.orEmpty()
-        }
+        ScanCandidateKind.ISDB_T_UHF -> "地上波 UHF ${displayChannel}ch"
+        ScanCandidateKind.ISDB_T_CATV -> "CATV ${displayChannel}ch"
+        ScanCandidateKind.ISDB_S_BS -> displayChannel
+        ScanCandidateKind.ISDB_S_110CS -> "110度CS $displayChannel"
     }
+
+private const val RELEASE_WARNING = "チューナーの解放に失敗したため、スキャンを開始できません。端末を再起動してください。"
+
+// 公開後は設定画面が既に終了していることがある。画面の参照を保持せず結果とは別に知らせる。
+internal fun showSetupReleaseWarning(context: Context) {
+    context.mainExecutor.execute {
+        Toast.makeText(context, RELEASE_WARNING, Toast.LENGTH_LONG).show()
+    }
+}
+
+// ScrollViewの高さ自体を安全領域に合わせ、方向キー移動でフォーカス先を隠さない。
+private fun View.inSafeScrollArea(): FrameLayout {
+    val root = FrameLayout(context)
+    root.setOnApplyWindowInsetsListener { view, insets ->
+        val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+        insets
+    }
+    val scroll = ScrollView(context)
+    scroll.addView(this)
+    root.addView(scroll)
+    return root
+}

@@ -296,6 +296,7 @@ class ChannelScanController(
                 if (cancelled.get() || terminalResourceLostObserved) break
                 // BSの探索と同一周波数の全TSを合わせて一つの物理チャンネルとして数える。
                 onProgress(SetupScanProgress(index, candidates.size, candidate))
+                if (cancelled.get() || terminalResourceLostObserved) break
                 val executionCandidates =
                     if (
                         candidate.kind == ScanCandidateKind.ISDB_S_BS &&
@@ -303,6 +304,7 @@ class ChannelScanController(
                     ) {
                         if (bsCandidateSource == null) {
                             val selection = tunerController.prepareBsCandidateSource()
+                            if (cancelled.get() || terminalResourceLostObserved) break@scanLoop
                             if (!selection.success) {
                                 val message =
                                     "BS frontend選択に失敗しました result=${selection.resultCode} message=${selection.message}"
@@ -359,9 +361,6 @@ class ChannelScanController(
                 for (executionCandidate in executionCandidates) {
                     if (!scanExecutionCandidate(executionCandidate)) break@scanLoop
                 }
-                if (index == candidates.lastIndex && !cancelled.get() && !terminalResourceLostObserved) {
-                    onProgress(SetupScanProgress(candidates.size, candidates.size, null))
-                }
             }
         } catch (error: Exception) {
             val failure = setupScanInternalFailure(error)
@@ -379,6 +378,10 @@ class ChannelScanController(
                     resourceLost = terminalResourceLostObserved,
                     terminalFailure = terminalFailure,
                 )
+            // 中止の受付を閉じてから、全候補の処理完了と結果の反映開始を知らせる。
+            if (terminal.outcome == ScanTerminalOutcome.COMPLETED && candidates.isNotEmpty()) {
+                onProgress(SetupScanProgress(candidates.size, candidates.size, null))
+            }
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(
                     completed = terminal.outcome == ScanTerminalOutcome.COMPLETED,

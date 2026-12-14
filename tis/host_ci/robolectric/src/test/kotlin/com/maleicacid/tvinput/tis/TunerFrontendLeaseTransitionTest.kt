@@ -666,6 +666,8 @@ class TunerFrontendLeaseTransitionTest {
         val filters = mutableListOf<Filter>()
         val filterCallbacks = mutableMapOf<Filter, FilterCallback>()
         val applied = mutableListOf<Int>()
+        var frontendCapabilities = intArrayOf()
+        var onFrontendApplied: (() -> Unit)? = null
         private var heldType: Int? = null
 
         companion object {
@@ -813,7 +815,7 @@ class TunerFrontendLeaseTransitionTest {
                     0,
                     0L,
                     0,
-                    intArrayOf(),
+                    frontendCapabilities,
                     null,
                 ) as FrontendInfo
             return listOf(info)
@@ -825,6 +827,7 @@ class TunerFrontendLeaseTransitionTest {
             heldType = info.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
             applied += info.type
+            onFrontendApplied?.invoke()
             return Tuner.RESULT_SUCCESS
         }
 

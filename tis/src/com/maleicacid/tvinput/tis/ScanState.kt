@@ -28,7 +28,10 @@ sealed class ScanState {
         val result: ChannelScanController.ScanResult,
         val generation: Int,
         val purpose: ScanPurpose,
-    ) : ScanState()
+    ) : ScanState() {
+        internal fun publishedSetupFor(expectedGeneration: Int?): Boolean =
+            purpose == ScanPurpose.SETUP_SCAN && generation == expectedGeneration && result.published > 0
+    }
 
     data class Failed(
         val message: String,

@@ -9,6 +9,7 @@ import android.graphics.Insets
 import android.media.tv.ITvInputManager
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.media.tv.tuner.frontend.FrontendStatus
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
@@ -69,20 +70,6 @@ class SetupScanProgressTest {
         }
     }
 
-    private fun registerInput(): TvInputInfo {
-        val context = RuntimeEnvironment.getApplication()
-        val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
-        val manager =
-            TvInputManager(
-                object : ITvInputManager.Default() {
-                    override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
-                },
-                0,
-            )
-        shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
-        return input
-    }
-
     private fun awaitScanWorker() {
         val drained = CountDownLatch(1)
         ChannelScanManager.prepareEpgRefresh { drained.countDown() }
@@ -91,7 +78,7 @@ class SetupScanProgressTest {
 
     @Test
     fun clickShowsFirstPhysicalChannelAndCancelRetiresTheProgress() {
-        val input = registerInput()
+        val input = registerSetupInput()
         val tuning = CountDownLatch(1)
         val release = CountDownLatch(1)
         NativeTuner.onTuneRequest = {
@@ -135,7 +122,7 @@ class SetupScanProgressTest {
             )
         check(owner.get() == null)
         val previous = ChannelScanManager.currentState()
-        val input = registerInput()
+        val input = registerSetupInput()
         NativeTuner.instances.clear()
         NativeTuner.successfulTunes = false
         NativeTuner.onTuneRequest = { checkNotNull(NativeTuner.current).failNextFullClose = true }
@@ -173,21 +160,65 @@ class SetupScanProgressTest {
     @Test
     fun reopenedSetupShowsCurrentBandAndCompletedCount() {
         val previous = ChannelScanManager.currentState()
+        val intent = registerSetupInput().createSetupIntent()
         val plan = JapanIsdbScanPlan.defaultInitialScan()
         val running = ScanState.Running(0L, 1, ScanPurpose.SETUP_SCAN)
         try {
-            for ((index, label) in listOf(50 to "CATV C13ch", 101 to "BS01", 113 to "物理13ch", 125 to "結果を反映中")) {
+            val expected =
+                listOf(
+                    50 to "CATV C13ch",
+                    101 to "BS01",
+                    113 to "110度CS ND02",
+                    119 to "110度CS ND14",
+                    124 to "110度CS ND24",
+                    125 to "結果を反映中",
+                )
+            check(plan[113].frequencyHz.value == 1_613_000_000L && plan[113].physicalChannel == 13)
+            check(plan[119].frequencyHz.value == 1_853_000_000L && plan[119].physicalChannel == 19)
+            check(plan[124].frequencyHz.value == 2_053_000_000L && plan[124].physicalChannel == 24)
+            for ((index, label) in expected) {
                 val progress = SetupScanProgress(index, plan.size, plan.getOrNull(index))
                 ReflectionHelpers.setField(ChannelScanManager, "state", running.copy(progress = progress))
-                Robolectric.buildActivity(SetupActivity::class.java).create().use { controller ->
+                Robolectric.buildActivity(SetupActivity::class.java, intent).create().use { controller ->
                     val status = ReflectionHelpers.getField<TextView>(controller.get(), "statusView")
                     val bar = ReflectionHelpers.getField<ProgressBar>(controller.get(), "progressBar")
                     check(label in status.text && "$index / 125" in status.text)
                     check(bar.visibility == View.VISIBLE && bar.max == 125 && bar.progress == index)
+                    val cancel = ReflectionHelpers.getField<Button>(controller.get(), "cancelButton")
+                    check(cancel.isEnabled == (index < 125))
                 }
             }
         } finally {
             ReflectionHelpers.setField(ChannelScanManager, "state", previous)
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+        }
+    }
+
+    @Test
+    fun cancellationDuringBsProgressSkipsFrontendAcquisition() {
+        val context = RuntimeEnvironment.getApplication()
+        AribSiEngine(context).use { engine ->
+            ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
+                val sdk = checkNotNull(NativeTuner.current)
+                val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands()) { check(scan.requestCancelScan()) }
+                check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+                check(sdk.applied.isEmpty() && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun cancellationDuringBsFrontendAcquisitionSkipsStreamDiscovery() {
+        val context = RuntimeEnvironment.getApplication()
+        AribSiEngine(context).use { engine ->
+            ChannelScanController(context, "test", engine, ScanPurpose.SETUP_SCAN).use { scan ->
+                val sdk = checkNotNull(NativeTuner.current)
+                sdk.frontendCapabilities = intArrayOf(FrontendStatus.FRONTEND_STATUS_TYPE_STREAM_IDS)
+                sdk.onFrontendApplied = { check(scan.requestCancelScan()) }
+                val result = scan.startInitialScan(JapanIsdbScanPlan.isdbsBsBands())
+                check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
+                check(sdk.applied.size == 1 && sdk.scanned.isEmpty() && sdk.requested.isEmpty())
+            }
         }
     }
 
@@ -204,7 +235,22 @@ class SetupScanProgressTest {
                 check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
                 check(updates == listOf(SetupScanProgress(0, 2, candidates[0]), SetupScanProgress(1, 2, candidates[1])))
                 check(updates.last().candidate?.displayChannel == "BS09")
+                check(checkNotNull(NativeTuner.current).applied.size == 1)
             }
         }
     }
+}
+
+internal fun registerSetupInput(): TvInputInfo {
+    val context = RuntimeEnvironment.getApplication()
+    val input = TvInputInfo.Builder(context, ComponentName(context, MaleicacidTvInputService::class.java)).build()
+    val manager =
+        TvInputManager(
+            object : ITvInputManager.Default() {
+                override fun getTvInputList(userId: Int): List<TvInputInfo> = listOf(input)
+            },
+            0,
+        )
+    shadowOf(context).setSystemService(Context.TV_INPUT_SERVICE, manager)
+    return input
 }

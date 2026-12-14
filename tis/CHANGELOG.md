@@ -1,13 +1,16 @@
 # 2026-12-14 設定スキャンの状態表示と物理チャンネル別の進捗
 
 - `AndroidManifest.xml` で `SetupActivity` だけ標準タイトルバーを外した。画面の余白をdpで指定し、システムバーと切り欠きを避けるスクロール領域に状態・進捗バー・操作ボタン・定期更新設定を配置した。
-- `ChannelScanController.startInitialScan()` に進捗通知を追加した。BSのTS展開前に物理チャンネル単位で数え、最後の候補を処理した後に全件完了を通知する。選局順と結果の集計は維持した。
+- `ChannelScanController.startInitialScan()` に進捗通知を追加した。BSのTS展開前に物理チャンネル単位で数え、中止受付を閉じてから全件完了を通知する。進捗通知後とBSのフロントエンド確保後に中止を再確認する。選局順と結果の集計は維持した。
 - `ScanState.Running` に `SetupScanProgress` を追加した。`ChannelScanManager` は設定スキャンから進捗を受け、世代と中止要求を確認し、終端通知と排他して更新する。
 - `SetupActivity` は状態通知から初期表示も行い、`setupScanText()` と `physicalChannelLabel()` で準備中、走査中の放送種別・物理チャンネルと完了数、結果反映中を表示する。走査の終了時に進捗バーを隠す。
 - `ChannelScanManager` は再試行不能なチューナー解放失敗を `ActiveScanTask` に保持し、走査結果を保ったまま画面へ通知する。`SetupActivity` の `renderScanState()` は開始を無効にし、端末の再起動を案内する。再試行できる解放失敗では終了待ちの案内を維持した。
-- `DESIGN_JA.md` に設定画面の配置、走査の計数単位と表示の寿命、解放失敗時の開始拒否の区別を記載した。
-- `SetupScanProgressTest` に画面上端の余白、開始と中止、再表示、BSのTS展開、Enterで開始後のTuner解放失敗の5件を追加し、Robolectric CIの実行対象と件数検査に含めた。`RealTsConsecutiveScanTest` の2件で連続走査の進捗と結果反映への遷移を検査する。`TunerScanCleanupTest` で再試行可能なFilter解放失敗と再試行不能なFrontend解放失敗の表示を区別した。
-- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連6クラス26件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
+- `JapanIsdbScanPlan` で110度CS右旋の表示をND02～ND24に合わせた。選局周波数と保存用番号を維持し、設定スキャンの完了時にはBSをTSごとに数えた選局候補数と明記した。
+- `SetupActivity` は不正な入力IDで状態通知を購読せず、操作を無効にする。中止は表示中の世代と目的を `cancelIfCurrent()` に渡し、無条件の中止入口を削除した。反映中は中止を無効にし、余白をスクロール領域の外に移した。
+- `ScanState.Completed.publishedSetupFor()` で同一世代の公開成功を判定し、画面が終了する場合も `showSetupReleaseWarning()` で再試行不能な解放失敗を一度だけ知らせる。
+- `DESIGN_JA.md` に設定画面の配置、走査の計数単位、中止の条件、解放失敗時の案内を記載した。
+- `SetupScanProgressTest` に画面上端の余白、開始と中止、再表示、BSのTS展開、Enterで開始後のTuner解放失敗、BSの確保前後での中止の計7件を追加した。`TunerFrontendLeaseTransitionTest` の模擬チューナーで探索能力と確保時の中止を設定できるようにした。`SetupScanInteractionTest` に入力ID、世代交代、結果反映、公開成功後の案内、方向キー移動の5件を追加し、両試験クラスをRobolectric CIの実行対象と件数検査に含めた。`RealTsConsecutiveScanTest` の2件で連続走査の進捗と結果反映への遷移を検査する。`TunerScanCleanupTest` で再試行可能なFilter解放失敗と再試行不能なFrontend解放失敗の表示を区別した。
+- ホストJUnit 386件、Robolectric 4.16.1 / SDK 35の関連8クラス49件が成功した。変更したKotlinのktlint 1.8.0とdetekt 1.23.8、追跡対象のTIS XML 10件の解析も通過した。
 - 対象LineageOSツリーと接続端末がないため、Soongビルド、端末上のatest・CTS・VTS、QEMUでの画面確認と実チューナーでの走査は未実施。
 
 # 2026-12-10 HEVC起動構成の検証・参照選択を是正（#105）

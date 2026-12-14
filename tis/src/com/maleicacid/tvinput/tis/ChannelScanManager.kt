@@ -492,15 +492,6 @@ object ChannelScanManager {
         return true
     }
 
-    fun cancel() {
-        val task = activeTask.get() ?: return
-        if (!task.requestCancel()) return
-        setTerminalStateIfCurrent(
-            task.generation,
-            ScanState.Cancelled(task.generation, task.purpose),
-        )
-    }
-
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
     fun cancelIfCurrent(
@@ -643,7 +634,11 @@ object ChannelScanManager {
                 if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
                     // 走査の終端理由と未解放の所有を維持し、次の走査を開始できないことだけを通知する。
                     task.tunerReleaseBlocked = true
-                    notifyListeners(state)
+                    val terminal = state
+                    notifyListeners(terminal)
+                    if (terminal is ScanState.Completed && terminal.publishedSetupFor(generation)) {
+                        showSetupReleaseWarning(task.context)
+                    }
                 }
                 Log.w(
                     LogTags.TIS,

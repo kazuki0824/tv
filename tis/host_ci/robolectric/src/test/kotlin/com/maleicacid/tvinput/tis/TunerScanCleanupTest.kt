@@ -38,6 +38,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -205,7 +206,7 @@ class TunerScanCleanupTest {
         val oldGeneration = generation.get()
         val oldState = ChannelScanManager.currentState()
         check(owner.get() == null)
-        val activityController = Robolectric.buildActivity(SetupActivity::class.java).create()
+        val activityController = createSetupActivity()
         val activity = activityController.get()
         val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
         ReflectionHelpers.setField(activity, "setupGeneration", 7)
@@ -229,6 +230,7 @@ class TunerScanCleanupTest {
             generation.set(oldGeneration)
             ReflectionHelpers.setField(ChannelScanManager, "state", oldState)
             activityController.destroy()
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
         }
     }
 
@@ -242,7 +244,7 @@ class TunerScanCleanupTest {
         val managerExecutor = ReflectionHelpers.getField<ExecutorService>(ChannelScanManager, "executor")
         val oldState = ChannelScanManager.currentState()
         check(owner.get() == null)
-        val activityController = Robolectric.buildActivity(SetupActivity::class.java).create()
+        val activityController = createSetupActivity()
         val activity = activityController.get()
         val controller = controller()
         val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.SETUP_SCAN, activity.applicationContext)
@@ -267,9 +269,8 @@ class TunerScanCleanupTest {
             check(status.text.toString().contains(previousFailure.message))
             check(startSetupScan(activity) == null)
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
-            check(status.text.toString().contains("前のスキャンを終了中"))
-            check("再起動" !in status.text)
-            check(!status.text.toString().contains(previousFailure.message))
+            check("前のスキャンを終了中" in status.text && "再起動" !in status.text)
+            check(previousFailure.message !in status.text)
             check(ChannelScanManager.currentState() === previousFailure)
             check(task.closing && owner.get() === task && task.controller === controller)
             check(sdk.closeCalls == 0 && !sdk.oneShotClosed)
@@ -290,13 +291,14 @@ class TunerScanCleanupTest {
             owner.compareAndSet(task, null)
             ReflectionHelpers.setField(ChannelScanManager, "state", oldState)
             activityController.destroy()
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
         }
     }
 
     @Test
     fun oldScanNotificationCannotOverwriteNewScanUi() {
         val oldState = ChannelScanManager.currentState()
-        val activityController = Robolectric.buildActivity(SetupActivity::class.java).create()
+        val activityController = createSetupActivity()
         val activity = activityController.get()
         try {
             val current = ScanState.Running(0L, 8, ScanPurpose.SETUP_SCAN)
@@ -314,6 +316,7 @@ class TunerScanCleanupTest {
         } finally {
             ReflectionHelpers.setField(ChannelScanManager, "state", oldState)
             activityController.destroy()
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
         }
     }
 
@@ -333,3 +336,8 @@ class TunerScanCleanupTest {
             ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, generation),
         )
 }
+
+private fun createSetupActivity() =
+    Robolectric
+        .buildActivity(SetupActivity::class.java, registerSetupInput().createSetupIntent())
+        .create()
