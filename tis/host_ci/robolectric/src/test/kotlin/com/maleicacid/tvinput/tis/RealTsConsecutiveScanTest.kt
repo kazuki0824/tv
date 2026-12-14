@@ -6,6 +6,7 @@ package com.maleicacid.tvinput.tis
 import android.content.ContentProviderOperation
 import android.content.ContentProviderResult
 import android.content.Context
+import android.content.OperationApplicationException
 import android.content.pm.ProviderInfo
 import android.media.tv.TvContract
 import android.media.tv.tuner.filter.Filter
@@ -15,6 +16,7 @@ import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.ChannelScanController.ScanTerminalOutcome
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -50,29 +52,22 @@ class RealTsConsecutiveScanTest {
     fun previousCandidateSdtCallbackResumesDuringNextCollection() = scanPair(true)
 
     @Test(timeout = 60000)
-    fun rejectedSecondTuneRetiresProgressBeforeRollback() = scanPair(delayLastSdt = false, rejectSecond = true)
+    fun rejectedSecondTuneRetiresProgressBeforeRollback() = scanPair(false, ScanTerminalOutcome.TUNE_REJECTED)
+
+    @Test(timeout = 60000)
+    fun visibilityCommitFailureSignalsRollbackWithFullProgress() = scanPair(false, ScanTerminalOutcome.INTERNAL_FAILURE)
 
     // 同一scanと旧callbackの寿命を一つのtry/finallyで管理する。
     @Suppress("LongMethod", "NestedBlockDepth")
     private fun scanPair(
         delayLastSdt: Boolean,
-        rejectSecond: Boolean = false,
+        failure: ScanTerminalOutcome? = null,
     ) {
         val (expected, sections) = realTsSections()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val deleting = CountDownLatch(1)
         val resume = CountDownLatch(1)
-        val provider =
-            object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
-                override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
-                    if (rejectSecond && operations.any { it.isDelete }) {
-                        assertEquals(3, operations.count { it.isDelete })
-                        deleting.countDown()
-                        check(resume.await(10, TimeUnit.SECONDS))
-                    }
-                    return super.applyBatch(operations)
-                }
-            }
+        val provider = rollbackProvider(failure, deleting, resume)
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val first = TunerFrontendLeaseTransitionTest.terrestrial()
@@ -91,10 +86,7 @@ class RealTsConsecutiveScanTest {
                     val updates = mutableListOf<SetupScanProgress>()
                     val job =
                         worker.submit<ChannelScanController.ScanResult> {
-                            scan.startInitialScan(listOf(first, second)) {
-                                updates += it
-                                if (rejectSecond && it.candidate == second) boundary.successfulTunes = false
-                            }
+                            runPlan(scan, first, second, failure, updates)
                         }
                     try {
                         advanceUntil("候補13の選局") { tuned.tryAcquire() }
@@ -120,20 +112,19 @@ class RealTsConsecutiveScanTest {
                             }
                         }
                         verifyRequiredSi(engine, first)
-                        advanceUntil("候補14の選局") { tuned.tryAcquire() }
-                        if (rejectSecond) {
-                            check(deleting.await(5, TimeUnit.SECONDS))
-                            assertEquals(SetupScanProgress(1, 2, null), updates.last())
+                        if (failure != null) {
+                            advanceUntil("新規登録の取り消し") { deleting.count == 0L }
+                            verifyRollbackProgress(failure, updates)
                             check(!scan.requestCancelScan())
                             registeredChannels(context, first)
                             resume.countDown()
                             val result = job.get(5, TimeUnit.SECONDS)
-                            val rejected = ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED
-                            assertEquals(rejected, result.terminal.outcome)
+                            assertEquals(failure, result.terminal.outcome)
                             val writer = TvProviderWriter(context, "real-ts-setup")
                             check(writer.existingChannelsResult().getOrThrow().isEmpty())
                             return
                         }
+                        advanceUntil("候補14の選局") { tuned.tryAcquire() }
                         assertTrue(tuner.currentGeneration() > generation)
                         assertEquals(1, oldShadow.closes)
                         val rows = registeredChannels(context, first)
@@ -192,6 +183,54 @@ class RealTsConsecutiveScanTest {
             check(worker.awaitTermination(5, TimeUnit.SECONDS))
         }
     }
+
+    private fun runPlan(
+        scan: ChannelScanController,
+        first: ScanCandidate,
+        second: ScanCandidate,
+        failure: ScanTerminalOutcome?,
+        updates: MutableList<SetupScanProgress>,
+    ): ChannelScanController.ScanResult {
+        val plan = if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) listOf(first) else listOf(first, second)
+        return scan.startInitialScan(plan) {
+            updates += it
+            if (failure == ScanTerminalOutcome.TUNE_REJECTED && it.candidate == second) {
+                TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = false
+            }
+        }
+    }
+
+    private fun verifyRollbackProgress(
+        failure: ScanTerminalOutcome,
+        updates: List<SetupScanProgress>,
+    ) {
+        if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
+            assertEquals(SetupScanProgress(1, 1, null), updates[1])
+            assertEquals(SetupScanProgress(1, 1, null, rollingBack = true), updates.last())
+        } else {
+            assertEquals(SetupScanProgress(1, 2, null, rollingBack = true), updates.last())
+        }
+    }
+
+    private fun rollbackProvider(
+        failure: ScanTerminalOutcome?,
+        deleting: CountDownLatch,
+        resume: CountDownLatch,
+    ): TvProviderVisibilityTransactionTest.VisibilityProvider =
+        object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
+            override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+                if (failure == ScanTerminalOutcome.INTERNAL_FAILURE && operations.all { it.isUpdate }) {
+                    assertEquals(2, operations.size)
+                    throw OperationApplicationException("初期可視化を拒否")
+                }
+                if (failure != null && operations.any { it.isDelete }) {
+                    assertEquals(3, operations.count { it.isDelete })
+                    deleting.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+                return super.applyBatch(operations)
+            }
+        }
 
     private fun verifyRequiredSi(
         engine: AribSiEngine,

@@ -107,6 +107,10 @@ object ChannelScanManager {
 
     @Volatile private var state: ScanState = ScanState.Idle
 
+    // 後続のEPG同期で進捗が置き換わっても、設定画面が自分の公開成功を照合できるようにする。
+    @Volatile internal var lastPublishedSetupGeneration: Int? = null
+        private set
+
     fun currentState(): ScanState = state
 
     internal fun isTunerReleaseBlocked(): Boolean = activeTask.get()?.tunerReleaseBlocked == true
@@ -748,6 +752,9 @@ object ChannelScanManager {
     }
 
     private fun setState(newState: ScanState) {
+        if (newState is ScanState.Completed) {
+            newState.publishedSetupGeneration?.let { lastPublishedSetupGeneration = it }
+        }
         state = newState
         notifyListeners(newState)
     }

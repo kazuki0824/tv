@@ -382,14 +382,17 @@ class ChannelScanController(
                     terminalFailure = terminalFailure,
                 )
             // 反映・取り消しのどちらもProviderを待つ前に選局表示を終了する。受理済みの中止表示は保つ。
+            val completed = terminal.outcome == ScanTerminalOutcome.COMPLETED
+            val progress = SetupScanProgress(completedChannels, candidates.size, null, rollingBack = !completed)
             if (terminal.outcome != ScanTerminalOutcome.CANCELLED && candidates.isNotEmpty()) {
-                onProgress(SetupScanProgress(completedChannels, candidates.size, null))
+                onProgress(progress)
             }
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(
-                    completed = terminal.outcome == ScanTerminalOutcome.COMPLETED,
+                    completed = completed,
                     insertedChannelIds = insertedChannelIds,
                     initialBrowsablePendingChannelIds = initialBrowsablePendingChannelIds,
+                    onCommitFailure = { onProgress(progress.copy(rollingBack = true)) },
                 )
             if (finalization.isFailure) {
                 val message =

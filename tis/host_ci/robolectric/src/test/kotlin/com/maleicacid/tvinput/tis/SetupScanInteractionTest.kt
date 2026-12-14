@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Insets
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -52,6 +53,7 @@ class SetupScanInteractionTest {
     private val context = RuntimeEnvironment.getApplication()
     private var inputAvailable = true
     private val intent = registerSetupInput { inputAvailable }.createSetupIntent()
+    private val previousPublication = ChannelScanManager.lastPublishedSetupGeneration
     private val previous = ChannelScanManager.currentState()
     private val owner = ReflectionHelpers.getField<AtomicReference<ActiveScanTask?>>(ChannelScanManager, "activeTask")
     private val running = ScanState.Running(0L, 7, ScanPurpose.SETUP_SCAN)
@@ -59,6 +61,7 @@ class SetupScanInteractionTest {
     @After
     fun restoreManager() {
         owner.set(null)
+        ReflectionHelpers.setField(ChannelScanManager, "lastPublishedSetupGeneration", previousPublication)
         ReflectionHelpers.setField(ChannelScanManager, "state", previous)
         shadowOf(context).removeSystemService(Context.TV_INPUT_SERVICE)
     }
@@ -191,7 +194,7 @@ class SetupScanInteractionTest {
             val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
             val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
             val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
-            val targets = ReflectionHelpers.getField<Button>(activity, "epgTargets")
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
             val task = ActiveScanTask(7, ScanPurpose.SETUP_SCAN, context)
             inputAvailable = false
             start.performClick()
@@ -224,6 +227,92 @@ class SetupScanInteractionTest {
                 ChannelScanManager.prepareEpgRefresh { drained.countDown() }
                 check(drained.await(5, TimeUnit.SECONDS))
             }
+        }
+    }
+
+    @Test
+    fun recreationRemembersOnlyTheVerifiedInputAndRequiresRevalidation() {
+        publish(running)
+        val saved = Bundle()
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            ReflectionHelpers.setField(controller.get(), "setupGeneration", 7)
+            inputAvailable = false
+            controller.pause().resume().recreate()
+            val activity = controller.get()
+            val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
+            publish(running.copy(progress = SetupScanProgress(0, 1, candidate)))
+            check("再確認" in start.text && "UHF" !in status.text && !cancel.isEnabled)
+            controller.pause().saveInstanceState(saved)
+            inputAvailable = true
+            controller.resume()
+            check("UHF" in status.text && cancel.isEnabled && !start.isEnabled)
+            check(ReflectionHelpers.getField<Int>(activity, "setupGeneration") == 7)
+        }
+        val foreign = Intent().putExtra("android.media.tv.extra.INPUT_ID", "other.input")
+        Robolectric.buildActivity(SetupActivity::class.java, foreign).create(saved).use { controller ->
+            val activity = controller.get()
+            check("不正な設定要求" in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
+            check(ReflectionHelpers.getField<Int?>(activity, "setupGeneration") == null)
+        }
+    }
+
+    @Test
+    fun ownPublicationSurvivesNextSyncWhileDetachedOrWaitingForMainThread() {
+        for (detached in listOf(false, true)) {
+            for ((generation, count) in listOf(8 to 1, 7 to 0, 7 to 1)) {
+                verifyPublication(detached, generation, count)
+            }
+        }
+    }
+
+    private fun verifyPublication(
+        detached: Boolean,
+        generation: Int,
+        count: Int,
+    ) {
+        ReflectionHelpers.setField(ChannelScanManager, "lastPublishedSetupGeneration", null as Int?)
+        publish(running)
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            ReflectionHelpers.setField(activity, "setupGeneration", 7)
+            if (detached) {
+                inputAvailable = false
+                controller.pause().resume()
+            }
+            Thread {
+                val result = ChannelScanController.ScanResult(1, count, emptyList())
+                publish(ScanState.Completed(result, generation, ScanPurpose.SETUP_SCAN))
+                publish(ScanState.Running(0L, 10, ScanPurpose.BOOT_EPG_SYNC))
+            }.apply { start() }.join()
+            val main = shadowOf(Looper.getMainLooper())
+            if (detached) {
+                main.idle()
+                check(!activity.isFinishing)
+                inputAvailable = true
+                controller.pause().resume()
+            }
+            main.idle()
+            val success = generation == 7 && count > 0
+            check(activity.isFinishing == success)
+            check((shadowOf(activity).resultCode == Activity.RESULT_OK) == success)
+            if (!success) check("起動後EPG同期" in ReflectionHelpers.getField<TextView>(activity, "statusView").text)
+        }
+    }
+
+    @Test
+    fun commitFailureKeepsFullCountWhileSwitchingToRollback() {
+        val progress = SetupScanProgress(1, 1, null)
+        publish(running.copy(progress = progress))
+        Robolectric.buildActivity(SetupActivity::class.java, intent).setup().use { controller ->
+            val activity = controller.get()
+            val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            check("反映中" in status.text && !cancel.isEnabled)
+            publish(running.copy(progress = progress.copy(rollingBack = true)))
+            check("取り消し" in status.text && "1 / 1" in status.text && !cancel.isEnabled)
         }
     }
 

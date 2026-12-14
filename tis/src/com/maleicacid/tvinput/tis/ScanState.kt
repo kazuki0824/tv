@@ -12,6 +12,8 @@ data class SetupScanProgress(
     val total: Int,
     // 結果の反映中と途中失敗による新規登録の取り消し中には選局対象がない。
     val candidate: ScanCandidate?,
+    // 全件走査後でも初期可視化が失敗すると新規登録の取り消しに移る。
+    val rollingBack: Boolean = false,
 )
 
 sealed class ScanState {
@@ -29,8 +31,11 @@ sealed class ScanState {
         val generation: Int,
         val purpose: ScanPurpose,
     ) : ScanState() {
+        internal val publishedSetupGeneration: Int?
+            get() = generation.takeIf { purpose == ScanPurpose.SETUP_SCAN && result.published > 0 }
+
         internal fun publishedSetupFor(expectedGeneration: Int?): Boolean =
-            purpose == ScanPurpose.SETUP_SCAN && generation == expectedGeneration && result.published > 0
+            expectedGeneration != null && publishedSetupGeneration == expectedGeneration
     }
 
     data class Failed(

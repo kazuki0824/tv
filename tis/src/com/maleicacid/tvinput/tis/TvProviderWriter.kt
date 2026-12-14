@@ -257,6 +257,7 @@ class TvProviderWriter private constructor(
         completed: Boolean,
         insertedChannelIds: Set<Long>,
         initialBrowsablePendingChannelIds: Set<Long>,
+        onCommitFailure: () -> Unit = {},
     ): Result<Unit> {
         if (!completed) {
             return channelStore.deleteChannels(insertedChannelIds).map {}
@@ -277,6 +278,7 @@ class TvProviderWriter private constructor(
         val primary =
             committed.exceptionOrNull()
                 ?: IllegalStateException("setup channel初期可視化に失敗しました")
+        onCommitFailure()
         val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
         if (rollbackFailure != null) primary.addSuppressed(rollbackFailure)
         return Result.failure(primary)

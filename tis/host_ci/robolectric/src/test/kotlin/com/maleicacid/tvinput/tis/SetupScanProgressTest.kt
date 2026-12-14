@@ -280,7 +280,7 @@ class SetupScanProgressTest {
                 check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
                 val first = SetupScanProgress(0, 2, candidates[0])
                 val second = SetupScanProgress(1, 2, candidates[1])
-                check(updates == listOf(first, second, SetupScanProgress(1, 2, null)))
+                check(updates == listOf(first, second, SetupScanProgress(1, 2, null, rollingBack = true)))
                 check(second.candidate?.displayChannel == "BS09")
                 check(checkNotNull(NativeTuner.current).applied.size == 1)
             }

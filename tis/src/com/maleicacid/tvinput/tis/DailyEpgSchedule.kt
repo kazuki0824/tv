@@ -75,7 +75,7 @@ internal object DailyEpgSchedule {
         activity: Activity,
         layout: LinearLayout,
         inputId: () -> String?,
-    ): Button {
+    ): TargetSelection {
         val clock = Button(activity)
 
         fun updateLabel() {
@@ -94,70 +94,93 @@ internal object DailyEpgSchedule {
             }, current.hour, current.minute, true).show()
         }
         layout.addView(clock)
-        val targets =
+        return TargetSelection(activity, inputId).also { layout.addView(it.button) }
+    }
+
+    // 問い合わせとダイアログは画面の局選択ボタンにだけ属する。
+    class TargetSelection(
+        private val activity: Activity,
+        private val inputId: () -> String?,
+    ) {
+        private var query: Thread? = null
+        private var dialog: AlertDialog? = null
+        val button =
             Button(activity).apply {
                 setText(R.string.daily_epg_targets)
                 setOnClickListener {
-                    if (isEnabled && visibility == Button.VISIBLE) {
-                        val id = inputId() ?: return@setOnClickListener
-                        isEnabled = false
-                        chooseChannels(activity, id, this)
-                    }
+                    if (isEnabled && visibility == Button.VISIBLE) inputId()?.let(::chooseChannels)
                 }
             }
-        layout.addView(targets)
-        return targets
-    }
 
-    private fun chooseChannels(
-        activity: Activity,
-        inputId: String,
-        button: Button,
-    ) {
-        Thread {
-            val result = TvProviderWriter(activity.applicationContext, inputId).existingChannelsResult()
-            activity.runOnUiThread {
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                if (button.visibility != Button.VISIBLE) {
-                    button.isEnabled = true
-                    return@runOnUiThread
-                }
-                result
-                    .onSuccess { channels ->
-                        showSelection(activity, channels, button)
-                    }.onFailure {
-                        button.isEnabled = true
-                        Toast.makeText(activity, R.string.daily_epg_channels_unavailable, Toast.LENGTH_SHORT).show()
-                    }
+        fun setAvailable(available: Boolean) {
+            button.visibility = if (available) Button.VISIBLE else Button.GONE
+            if (!available) {
+                button.cancelPendingInputEvents()
+                button.isPressed = false
+                query = null
+                dialog?.dismiss()
+                dialog = null
+                button.isEnabled = true
             }
-        }.start()
-    }
+        }
 
-    private fun showSelection(
-        activity: Activity,
-        channels: List<ChannelRecord>,
-        button: Button,
-    ) {
-        val prefs = preferences(activity)
-        val selected = prefs.getStringSet("services", null)
-        val checked = BooleanArray(channels.size) { selected == null || identity(channels[it]) in selected }
-        val names = channels.map { "${it.displayNumber} ${it.displayName}" }.toTypedArray()
-        AlertDialog
-            .Builder(activity)
-            .setTitle(R.string.daily_epg_targets)
-            .setMultiChoiceItems(names, checked) { _, i, value ->
-                checked[i] = value
-            }.setPositiveButton(android.R.string.ok) { _, _ ->
-                val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
-                val editor = prefs.edit()
-                editor.putStringSet("services", keys)
-                editor.apply()
-            }.setNeutralButton(R.string.daily_epg_all_services) { _, _ ->
-                val editor = prefs.edit()
-                editor.remove("services")
-                editor.apply()
-            }.setNegativeButton(android.R.string.cancel, null)
-            .setOnDismissListener { button.isEnabled = true }
-            .show()
+        private fun isCurrent(id: String): Boolean =
+            !activity.isFinishing && !activity.isDestroyed && button.visibility == Button.VISIBLE && inputId() == id
+
+        private fun chooseChannels(id: String) {
+            button.isEnabled = false
+            val worker =
+                Thread {
+                    val current = Thread.currentThread()
+                    val result = TvProviderWriter(activity.applicationContext, id).existingChannelsResult()
+                    activity.runOnUiThread {
+                        if (query !== current) return@runOnUiThread
+                        query = null
+                        if (!isCurrent(id)) {
+                            button.isEnabled = true
+                            return@runOnUiThread
+                        }
+                        result
+                            .onSuccess { channels -> showSelection(id, channels) }
+                            .onFailure {
+                                button.isEnabled = true
+                                val message = R.string.daily_epg_channels_unavailable
+                                Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+                            }
+                    }
+                }
+            query = worker
+            worker.start()
+        }
+
+        private fun showSelection(
+            id: String,
+            channels: List<ChannelRecord>,
+        ) {
+            val prefs = preferences(activity)
+            val selected = prefs.getStringSet("services", null)
+            val checked = BooleanArray(channels.size) { selected == null || identity(channels[it]) in selected }
+            val names = channels.map { "${it.displayNumber} ${it.displayName}" }.toTypedArray()
+            dialog =
+                AlertDialog
+                    .Builder(activity)
+                    .setTitle(R.string.daily_epg_targets)
+                    .setMultiChoiceItems(names, checked) { _, i, value ->
+                        checked[i] = value
+                    }.setPositiveButton(android.R.string.ok) { source, _ ->
+                        if (source === dialog && isCurrent(id)) {
+                            val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
+                            prefs.edit().putStringSet("services", keys).apply()
+                        }
+                    }.setNeutralButton(R.string.daily_epg_all_services) { source, _ ->
+                        if (source === dialog && isCurrent(id)) prefs.edit().remove("services").apply()
+                    }.setNegativeButton(android.R.string.cancel, null)
+                    .setOnDismissListener { source ->
+                        if (source === dialog) {
+                            dialog = null
+                            button.isEnabled = true
+                        }
+                    }.show()
+        }
     }
 }

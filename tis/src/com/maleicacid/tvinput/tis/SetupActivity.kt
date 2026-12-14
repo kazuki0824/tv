@@ -23,17 +23,25 @@ class SetupActivity :
     private lateinit var progressBar: ProgressBar
     private lateinit var scanButton: Button
     private lateinit var cancelButton: Button
-    private var epgTargets: Button? = null
+    private var epgTargets: DailyEpgSchedule.TargetSelection? = null
     private var displayedScan: ScanState.Running? = null
+        set(value) {
+            if (field?.generation != value?.generation || field?.purpose != value?.purpose) {
+                // 旧表示で押したキーと、タッチを離してから配送されるクリックを次の走査に渡さない。
+                cancelButton.cancelPendingInputEvents()
+                cancelButton.isPressed = false
+            }
+            field = value
+            cancelButton.isEnabled = value != null
+        }
+
     private var inputId: String? = null
     private var inputAvailable = false
     private var setupGeneration: Int? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        inputId = intent.resolveInputId()?.takeIf { scanStartAllowed(it, TisInputIdResolver.isOwnInputId(this, it)) }
-        inputAvailable = inputId != null
-        setupGeneration = savedInstanceState?.getInt(STATE_SETUP_GENERATION)?.takeIf { it > 0 }
+        restoreSetupRequest(savedInstanceState)
         val layout =
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -71,18 +79,24 @@ class SetupActivity :
         layout.addView(scanButton)
         layout.addView(cancelButton)
         setContentView(layout.inSafeScrollArea())
-        if (!inputAvailable) {
+        if (inputId == null) {
             statusView.setText(R.string.invalid_setup_request)
             progressBar.visibility = View.GONE
             setResult(RESULT_CANCELED)
         } else {
             epgTargets = DailyEpgSchedule.addSettings(this, layout, ::verifiedInputId)
-            ChannelScanManager.addListener(this)
-            if (DirectBootGuard.pendingState(applicationContext).pending) {
-                val message = R.string.boot_epg_sync_pending_status
-                statusView.text = getString(message, statusView.text, "SetupActivity.onCreate")
-            }
+            setInputAvailable(inputAvailable)
+            if (inputAvailable) statusView.showPendingBootSync()
         }
+    }
+
+    private fun restoreSetupRequest(saved: Bundle?) {
+        val requested = intent.resolveInputId()
+        val sameRequest = requested != null && requested == saved?.getString(STATE_INPUT_ID)
+        inputAvailable = scanStartAllowed(requested, TisInputIdResolver.isOwnInputId(this, requested))
+        // 保存したIDは再確認の対象に限る。現在の入力一覧との照合を省略しない。
+        inputId = requested?.takeIf { sameRequest || inputAvailable }
+        if (sameRequest) setupGeneration = saved?.getInt(STATE_SETUP_GENERATION)?.takeIf { it > 0 }
     }
 
     override fun onResume() {
@@ -94,26 +108,27 @@ class SetupActivity :
     private fun verifiedInputId(): String? {
         val id = inputId ?: return null
         val available = TisInputIdResolver.isOwnInputId(this, id)
-        if (available != inputAvailable) {
-            inputAvailable = available
-            scanButton.cancelPendingInputEvents()
-            scanButton.isPressed = false
-            if (available) {
-                scanButton.text = START_SCAN
-                epgTargets?.visibility = View.VISIBLE
-                ChannelScanManager.addListener(this)
-            } else {
-                ChannelScanManager.removeListener(this)
-                updateCancelButton(null)
-                progressBar.visibility = View.GONE
-                epgTargets?.visibility = View.GONE
-                statusView.text = "テレビ入力を確認できません。入力が戻ったら再確認してください。"
-                scanButton.text = "テレビ入力を再確認"
-                scanButton.isEnabled = true
-                setResult(RESULT_CANCELED)
-            }
-        }
+        if (available != inputAvailable) setInputAvailable(available)
         return id.takeIf { available }
+    }
+
+    private fun setInputAvailable(available: Boolean) {
+        inputAvailable = available
+        scanButton.cancelPendingInputEvents()
+        scanButton.isPressed = false
+        epgTargets?.setAvailable(available)
+        if (available) {
+            scanButton.text = START_SCAN
+            ChannelScanManager.addListener(this)
+        } else {
+            ChannelScanManager.removeListener(this)
+            displayedScan = null
+            progressBar.visibility = View.GONE
+            statusView.text = "テレビ入力を確認できません。入力が戻ったら再確認してください。"
+            scanButton.text = "テレビ入力を再確認"
+            scanButton.isEnabled = true
+            setResult(RESULT_CANCELED)
+        }
     }
 
     private fun onScanStartRejected(failure: ScanState.Failed?) {
@@ -130,41 +145,25 @@ class SetupActivity :
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        inputId?.let { outState.putString(STATE_INPUT_ID, it) }
         setupGeneration?.let { outState.putInt(STATE_SETUP_GENERATION, it) }
         super.onSaveInstanceState(outState)
     }
 
     override fun onScanStateChanged(state: ScanState) {
         runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            if (!inputAvailable || ChannelScanManager.currentState() !== state) return@runOnUiThread
-            renderScanState(state)
-            when (state) {
-                is ScanState.Completed -> {
-                    if (shouldFinishSetupForState(state, setupGeneration, invalidInputId = !inputAvailable)) {
-                        setResult(RESULT_OK)
-                        finish()
-                    }
+            if (isFinishing || isDestroyed || !inputAvailable) return@runOnUiThread
+            val generation = setupGeneration
+            // 進捗だけを最新の通知に限定する。自画面の成功は次の同期が始まっても受け取る。
+            val published = shouldFinishSetupForState(state, generation, invalidInputId = !inputAvailable)
+            if (published || (generation != null && generation == ChannelScanManager.lastPublishedSetupGeneration)) {
+                if (verifiedInputId() != null) {
+                    setResult(RESULT_OK)
+                    finish()
                 }
-
-                is ScanState.Failed -> {
-                    if (state.purpose == ScanPurpose.SETUP_SCAN && state.generation == setupGeneration) {
-                        setResult(RESULT_CANCELED)
-                    }
-                }
-
-                is ScanState.Cancelled -> {
-                    if (state.purpose == ScanPurpose.SETUP_SCAN && state.generation == setupGeneration) {
-                        setResult(RESULT_CANCELED)
-                    }
-                }
-
-                is ScanState.Idle,
-                is ScanState.Running,
-                -> {
-                    // 完了前の状態では通知しない。
-                }
+                return@runOnUiThread
             }
+            if (ChannelScanManager.currentState() === state) renderScanState(state)
         }
     }
 
@@ -173,7 +172,7 @@ class SetupActivity :
         val progress = running?.progress
         val blocked = ChannelScanManager.isTunerReleaseBlocked()
         scanButton.isEnabled = inputAvailable && running == null && !blocked
-        updateCancelButton(running?.takeIf { progress == null || progress.candidate != null })
+        displayedScan = running?.takeIf { progress == null || progress.candidate != null }
         progressBar.visibility = if (progress == null) View.GONE else View.VISIBLE
         if (progress != null) {
             progressBar.max = progress.total
@@ -187,56 +186,11 @@ class SetupActivity :
             }
     }
 
-    private fun updateCancelButton(running: ScanState.Running?) {
-        val previous = displayedScan
-        if (previous?.generation != running?.generation || previous?.purpose != running?.purpose) {
-            // 旧表示で押したキーと、タッチを離してから配送されるクリックを次の走査に渡さない。
-            cancelButton.cancelPendingInputEvents()
-            cancelButton.isPressed = false
-        }
-        displayedScan = running
-        cancelButton.isEnabled = running != null
-    }
-
-    private fun scanStatusText(state: ScanState): String =
-        when (state) {
-            is ScanState.Idle -> {
-                "チャンネルスキャンを開始できます。"
-            }
-
-            is ScanState.Running -> {
-                when (state.purpose) {
-                    ScanPurpose.SETUP_SCAN -> setupScanText(state.progress)
-                    ScanPurpose.BOOT_EPG_SYNC -> "起動後EPG同期を実行中です。"
-                    ScanPurpose.PERIODIC_EPG_REFRESH -> "番組表を更新中です。"
-                    ScanPurpose.BACKGROUND_MAINTENANCE -> "バックグラウンドチャンネル保守を実行中です。"
-                }
-            }
-
-            is ScanState.Completed -> {
-                val diagnostics =
-                    state.result.diagnostics.joinToString("\n") {
-                        "${it.candidate.displayChannel}: ${it.message}"
-                    }
-                val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
-                "${purposeLabel(state.purpose)} 完了\n" +
-                    "$unit=${state.result.scanned} 公開数=${state.result.published}" +
-                    if (diagnostics.isNotBlank()) "\n$diagnostics" else ""
-            }
-
-            is ScanState.Failed -> {
-                "${purposeLabel(state.purpose)} 失敗: ${state.message}"
-            }
-
-            is ScanState.Cancelled -> {
-                "${purposeLabel(state.purpose)} 中止"
-            }
-        }
-
     companion object {
         private const val START_SCAN = "チャンネルスキャン開始"
         private const val CONTENT_PADDING_DP = 24
         private const val STATUS_TEXT_SIZE_SP = 18f
+        private const val STATE_INPUT_ID = "maleicacid.verifiedSetupInput"
         private const val STATE_SETUP_GENERATION = "maleicacid.setupGeneration"
 
         internal fun scanStartAllowed(
@@ -252,8 +206,15 @@ class SetupActivity :
     }
 
     override fun onDestroy() {
+        epgTargets?.setAvailable(false)
         ChannelScanManager.removeListener(this)
         super.onDestroy()
+    }
+}
+
+private fun TextView.showPendingBootSync() {
+    if (DirectBootGuard.pendingState(context.applicationContext).pending) {
+        text = context.getString(R.string.boot_epg_sync_pending_status, text, "SetupActivity.onCreate")
     }
 }
 
@@ -263,6 +224,41 @@ private fun Intent?.resolveInputId(): String? {
         ?: extras?.getString("android.media.tv.extra.input_id")
         ?: this?.getStringExtra("inputId")
 }
+
+private fun scanStatusText(state: ScanState): String =
+    when (state) {
+        is ScanState.Idle -> {
+            "チャンネルスキャンを開始できます。"
+        }
+
+        is ScanState.Running -> {
+            when (state.purpose) {
+                ScanPurpose.SETUP_SCAN -> setupScanText(state.progress)
+                ScanPurpose.BOOT_EPG_SYNC -> "起動後EPG同期を実行中です。"
+                ScanPurpose.PERIODIC_EPG_REFRESH -> "番組表を更新中です。"
+                ScanPurpose.BACKGROUND_MAINTENANCE -> "バックグラウンドチャンネル保守を実行中です。"
+            }
+        }
+
+        is ScanState.Completed -> {
+            val diagnostics =
+                state.result.diagnostics.joinToString("\n") {
+                    "${it.candidate.displayChannel}: ${it.message}"
+                }
+            val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
+            "${purposeLabel(state.purpose)} 完了\n" +
+                "$unit=${state.result.scanned} 公開数=${state.result.published}" +
+                if (diagnostics.isNotBlank()) "\n$diagnostics" else ""
+        }
+
+        is ScanState.Failed -> {
+            "${purposeLabel(state.purpose)} 失敗: ${state.message}"
+        }
+
+        is ScanState.Cancelled -> {
+            "${purposeLabel(state.purpose)} 中止"
+        }
+    }
 
 private fun purposeLabel(purpose: ScanPurpose): String =
     when (purpose) {
@@ -277,8 +273,8 @@ private fun setupScanText(progress: SetupScanProgress?): String {
     val status =
         when {
             progress.candidate != null -> "${progress.candidate.physicalChannelLabel()}をスキャン中です。"
-            progress.completed == progress.total -> "スキャン結果を反映中です。"
-            else -> "スキャンに失敗したため、新規登録を取り消しています。"
+            progress.rollingBack -> "スキャンに失敗したため、新規登録を取り消しています。"
+            else -> "スキャン結果を反映中です。"
         }
     return "$status\n物理チャンネル ${progress.completed} / ${progress.total} 完了"
 }
