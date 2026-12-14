@@ -602,7 +602,7 @@ class TunerController(
             if (isSetupCancelled()) null else prepareBsCandidateSourceOnController()
         }
 
-    @Suppress("LongMethod", "ReturnCount")
+    @Suppress("LongMethod", "ReturnCount", "CyclomaticComplexMethod")
     private fun prepareBsCandidateSourceOnController(): BsFrontendSelectionResult? {
         if (tunerCloseFailure != null) {
             return BsFrontendSelectionResult(null, Tuner.RESULT_UNKNOWN_ERROR, "Tuner.close失敗後は資源解放未確定のため再利用不可")
@@ -637,6 +637,7 @@ class TunerController(
             }
             frontendLeaseType = null
         }
+        if (isSetupCancelled()) return null
         val infos =
             runCatching { tunerInstance.availableFrontendInfos.orEmpty() }.getOrElse { error ->
                 return BsFrontendSelectionResult(

@@ -17,6 +17,7 @@ import android.media.tv.tuner.frontend.FrontendSettings
 import android.media.tv.tunerresourcemanager.ITunerResourceManager
 import android.media.tv.tunerresourcemanager.TunerResourceManager
 import android.net.Uri
+import android.os.Looper
 import android.widget.Button
 import android.widget.TextView
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -356,7 +357,7 @@ class TunerScanCleanupTest {
             owner.set(task)
             ReflectionHelpers.setField(ChannelScanManager, "state", ScanState.Running(0L, 7, ScanPurpose.SETUP_SCAN))
             check(startSetupScan(activity) == null)
-            check(status.text.toString().contains("前のスキャンを終了中"))
+            check("前のスキャンを終了中" !in status.text)
             owner.set(null)
             generation.set(Int.MAX_VALUE)
             check(startSetupScan(activity) == null)
@@ -370,6 +371,77 @@ class TunerScanCleanupTest {
             owner.set(null)
             generation.set(oldGeneration)
             ReflectionHelpers.setField(ChannelScanManager, "state", oldState)
+            activityController.destroy()
+            shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
+        }
+    }
+
+    @Test
+    fun cancelledBsPreparationSkipsFrontendListAfterConstructionOrClose() {
+        verifyCancelledBsPreparation(switchingBands = false)
+        verifyCancelledBsPreparation(switchingBands = true)
+    }
+
+    private fun verifyCancelledBsPreparation(switchingBands: Boolean) {
+        var cancelled = false
+        var queries = 0
+        NativeTuner.instances.clear()
+        NativeTuner.successfulTunes = true
+        val controller =
+            TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled })
+        try {
+            val first = NativeTuner.instances.single()
+            if (switchingBands) {
+                check(controller.tuneForScan(terrestrial()).success)
+                NativeTuner.onConstruction = {
+                    it.onFrontendList = { queries++ }
+                    cancelled = true
+                }
+            } else {
+                first.onFrontendList = { queries++ }
+                first.onReleaseStep = { if (it == "closeFrontend") cancelled = true }
+            }
+            check(controller.prepareBsCandidateSource() == null)
+            check(cancelled && queries == 0 && NativeTuner.instances.all { it.applied.isEmpty() })
+            check(NativeTuner.instances.size == if (switchingBands) 2 else 1)
+        } finally {
+            NativeTuner.onConstruction = null
+            NativeTuner.successfulTunes = false
+            controller.close()
+        }
+        check(NativeTuner.instances.all { it.fullClosed == 1 })
+    }
+
+    @Test
+    fun successfulReleaseRetryRemovesOnlyTheWaitNotice() {
+        val manager = ChannelScanManager
+        val owner =
+            ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(manager, "activeTask")
+        val previous = manager.currentState()
+        val released = CompletableFuture<Unit>()
+        val done = CompletableFuture<Unit>()
+        val activityController = createSetupActivity()
+        val activity = activityController.get()
+        val status = ReflectionHelpers.getField<TextView>(activity, "statusView")
+        val task = ChannelScanManager.ActiveScanTask(7, ScanPurpose.SETUP_SCAN, activity.applicationContext)
+        val failure = ScanState.Failed("前回の登録に失敗", 7, ScanPurpose.SETUP_SCAN)
+        check(owner.compareAndSet(null, task))
+        task.closing = true
+        task.controller = AutoCloseable { released.get(5, TimeUnit.SECONDS) }
+        try {
+            ReflectionHelpers.setField(manager, "state", failure)
+            check(startSetupScan(activity) == null)
+            check("前のスキャンを終了中" in status.text && failure.message in status.text)
+            released.complete(Unit)
+            manager.prepareEpgRefresh { done.complete(Unit) }
+            done.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+            check(owner.get() == null && manager.currentState() === failure)
+            check("前のスキャンを終了中" !in status.text && failure.message in status.text)
+        } finally {
+            released.complete(Unit)
+            owner.compareAndSet(task, null)
+            ReflectionHelpers.setField(manager, "state", previous)
             activityController.destroy()
             shadowOf(RuntimeEnvironment.getApplication()).removeSystemService(Context.TV_INPUT_SERVICE)
         }
@@ -411,7 +483,7 @@ class TunerScanCleanupTest {
             check(startSetupScan(activity) == null)
             managerExecutor.submit {}.get(5, TimeUnit.SECONDS)
             check("前のスキャンを終了中" in status.text && "再起動" !in status.text)
-            check(previousFailure.message !in status.text)
+            check(previousFailure.message in status.text)
             check(ChannelScanManager.currentState() === previousFailure)
             check(task.closing && owner.get() === task && task.controller === controller)
             check(sdk.closeCalls == 0 && !sdk.oneShotClosed)

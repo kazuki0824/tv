@@ -4,8 +4,10 @@ import android.app.Activity
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.DialogInterface
+import android.os.Handler
 import android.os.Looper
 import android.os.TransactionTooLargeException
+import android.view.KeyEvent
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
@@ -230,13 +232,16 @@ class DailyEpgScheduleTest {
     fun publishedSetupClosesSelectionAndKeepsDecisionsAlreadyAccepted() {
         for (all in listOf(false, true)) {
             verifySelectionDuringCompletion(all, confirmBeforeCompletion = false)
-            verifySelectionDuringCompletion(all, confirmBeforeCompletion = true)
+            for (key in listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER)) {
+                verifySelectionDuringCompletion(all, confirmBeforeCompletion = true, key = key)
+            }
         }
     }
 
     private fun verifySelectionDuringCompletion(
         all: Boolean,
         confirmBeforeCompletion: Boolean,
+        key: Int = KeyEvent.KEYCODE_ENTER,
     ) {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -261,11 +266,15 @@ class DailyEpgScheduleTest {
             hold = true
             try {
                 if (confirmBeforeCompletion) {
-                    decision.performClick()
+                    check(decision.requestFocus())
+                    check(decision.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key)))
+                    val handler = Handler(Looper.getMainLooper())
+                    handler.post { check(decision.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))) }
+                    handler.post { publishSetupResult(activity) }
                     shadowOf(Looper.getMainLooper()).idle()
-                    check(entered.await(5, TimeUnit.SECONDS))
+                } else {
+                    publishSetupResult(activity)
                 }
-                publishSetupResult(activity)
                 check(entered.await(5, TimeUnit.SECONDS))
                 check(!dialog.isShowing && !activity.isFinishing)
                 if (!confirmBeforeCompletion) {
@@ -285,6 +294,44 @@ class DailyEpgScheduleTest {
                 }
             check(prefs.getStringSet("services", null) == expected)
             check(calls.get() == if (confirmBeforeCompletion) 2 else 1)
+        }
+    }
+
+    @Test
+    fun openingTimeSelectionDiscardsThePendingChannelSelection() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var hold = false
+        val input =
+            registerSetupInput {
+                if (hold) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                true
+            }
+        val setup = Robolectric.buildActivity(SetupActivity::class.java, input.createSetupIntent()).setup().awaitInput()
+        setup.use { controller ->
+            val activity = controller.get()
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets")
+            hold = true
+            try {
+                check(targets.button.performClick())
+                check(entered.await(5, TimeUnit.SECONDS) && !targets.button.isEnabled)
+                check(targets.clock.performClick())
+                val picker = ShadowAlertDialog.getLatestAlertDialog() as TimePickerDialog
+                picker.updateTime(11, 22)
+                release.countDown()
+                controller.awaitInput()
+                check(ShadowAlertDialog.getLatestAlertDialog() === picker && picker.isShowing)
+                picker.getButton(DialogInterface.BUTTON_POSITIVE).performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                check("11:22" in targets.clock.text)
+                hold = false
+                selectionButton(activity, all = false)
+            } finally {
+                release.countDown()
+            }
         }
     }
 

@@ -186,16 +186,7 @@ class SetupActivity :
     }
 
     private fun onScanStartRejected(failure: ScanState.Failed?) {
-        if (ChannelScanManager.isTunerReleaseBlocked()) {
-            renderScanState(ChannelScanManager.currentState())
-            return
-        }
-        statusView.text =
-            if (failure != null) {
-                scanStatusText(failure)
-            } else {
-                "前のスキャンを終了中です。少し待ってから再度開始してください。"
-            }
+        renderScanState(failure ?: ChannelScanManager.currentState())
     }
 
     // 同一プロセスに戻ったBinderだけが元の要求を参照できる。画面やチューナーは保持しない。
@@ -249,12 +240,8 @@ class SetupActivity :
                     null
                 }
             }
-        val status =
-            if (blocked) {
-                "$RELEASE_WARNING\n前回の結果　${scanStatusText(state)}"
-            } else {
-                scanStatusText(state)
-            }
+        val waitingForRelease = running == null && ChannelScanManager.isScanRunning()
+        val status = scanStatusText(state, blocked, waitingForRelease)
         statusView.text =
             if (DirectBootGuard.isPending(applicationContext)) {
                 getString(R.string.boot_epg_sync_pending_status, status, "SetupActivity.renderScanState")
@@ -386,35 +373,46 @@ private fun Intent?.resolveInputId(): String? {
         ?: this?.getStringExtra("inputId")
 }
 
-private fun scanStatusText(state: ScanState): String =
-    when (state) {
-        is ScanState.Idle -> {
-            "チャンネルスキャンを開始できます。"
-        }
+private fun scanStatusText(
+    state: ScanState,
+    blocked: Boolean,
+    waitingForRelease: Boolean,
+): String {
+    val result =
+        when (state) {
+            is ScanState.Idle -> {
+                "チャンネルスキャンを開始できます。"
+            }
 
-        is ScanState.Running -> {
-            when (state.purpose) {
-                ScanPurpose.SETUP_SCAN -> setupScanText(state.progress)
-                ScanPurpose.BOOT_EPG_SYNC -> "起動後EPG同期を実行中です。"
-                ScanPurpose.PERIODIC_EPG_REFRESH -> "番組表を更新中です。"
-                ScanPurpose.BACKGROUND_MAINTENANCE -> "バックグラウンドチャンネル保守を実行中です。"
+            is ScanState.Running -> {
+                when (state.purpose) {
+                    ScanPurpose.SETUP_SCAN -> setupScanText(state.progress)
+                    ScanPurpose.BOOT_EPG_SYNC -> "起動後EPG同期を実行中です。"
+                    ScanPurpose.PERIODIC_EPG_REFRESH -> "番組表を更新中です。"
+                    ScanPurpose.BACKGROUND_MAINTENANCE -> "バックグラウンドチャンネル保守を実行中です。"
+                }
+            }
+
+            is ScanState.Completed -> {
+                val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
+                "${purposeLabel(state.purpose)} 完了\n" +
+                    "$unit=${state.result.scanned} 公開数=${state.result.published}"
+            }
+
+            is ScanState.Failed -> {
+                "${purposeLabel(state.purpose)} 失敗: ${state.message}"
+            }
+
+            is ScanState.Cancelled -> {
+                "${purposeLabel(state.purpose)} 中止"
             }
         }
-
-        is ScanState.Completed -> {
-            val unit = if (state.purpose == ScanPurpose.SETUP_SCAN) "選局候補数（BSはTSごと）" else "スキャン数"
-            "${purposeLabel(state.purpose)} 完了\n" +
-                "$unit=${state.result.scanned} 公開数=${state.result.published}"
-        }
-
-        is ScanState.Failed -> {
-            "${purposeLabel(state.purpose)} 失敗: ${state.message}"
-        }
-
-        is ScanState.Cancelled -> {
-            "${purposeLabel(state.purpose)} 中止"
-        }
+    return when {
+        blocked -> "$RELEASE_WARNING\n前回の結果　$result"
+        waitingForRelease -> "$result\n前のスキャンを終了中です。"
+        else -> result
     }
+}
 
 private fun purposeLabel(purpose: ScanPurpose): String =
     when (purpose) {

@@ -718,6 +718,7 @@ class TunerFrontendLeaseTransitionTest {
             val instances = mutableListOf<NativeTuner>()
             var successfulTunes = false
             var failNextConstruction = false
+            var onConstruction: ((NativeTuner) -> Unit)? = null
             var onTuneRequest: (() -> Unit)? = null
         }
 
@@ -746,6 +747,7 @@ class TunerFrontendLeaseTransitionTest {
             ReflectionHelpers.setField(actual, "mTunerResourceManager", manager)
             current = this
             instances += this
+            onConstruction?.invoke(this)
         }
 
         @Implementation

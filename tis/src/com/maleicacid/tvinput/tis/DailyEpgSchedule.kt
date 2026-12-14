@@ -103,7 +103,7 @@ internal object DailyEpgSchedule {
             Button(activity).apply {
                 setText(R.string.daily_epg_targets)
                 setOnClickListener {
-                    if (!isEnabled || visibility != Button.VISIBLE) return@setOnClickListener
+                    if (!isEnabled || visibility != Button.VISIBLE || timeDialog != null) return@setOnClickListener
                     isEnabled = false
                     discardResult = false
                     verifyInput { id ->
@@ -122,7 +122,9 @@ internal object DailyEpgSchedule {
         }
 
         private fun showTimeSelection() {
-            if (timeDialog != null) return
+            if (timeDialog != null || dialog != null) return
+            // 時刻設定を先に開いたら、応答待ちの局一覧を表示しない。
+            discardResult = true
             val current = time(activity)
             lateinit var picker: TimePickerDialog
             picker =
@@ -241,24 +243,35 @@ internal object DailyEpgSchedule {
             val selected = prefs.getStringSet("services", null)
             val checked = BooleanArray(channels.size) { selected == null || identity(channels[it]) in selected }
             val names = channels.map { "${it.displayNumber} ${it.displayName}" }.toTypedArray()
-            dialog =
+            val selection =
                 AlertDialog
                     .Builder(activity)
                     .setTitle(R.string.daily_epg_targets)
                     .setMultiChoiceItems(names, checked) { _, i, value ->
                         checked[i] = value
-                    }.setPositiveButton(android.R.string.ok) { source, _ ->
-                        val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
-                        saveSelection(source, id, keys)
-                    }.setNeutralButton(R.string.daily_epg_all_services) { source, _ ->
-                        saveSelection(source, id, null)
-                    }.setNegativeButton(android.R.string.cancel, null)
+                    }.setPositiveButton(android.R.string.ok, null)
+                    .setNeutralButton(R.string.daily_epg_all_services, null)
+                    .setNegativeButton(android.R.string.cancel, null)
                     .setOnDismissListener { source ->
                         if (source === dialog) {
                             dialog = null
                             button.isEnabled = true
                         }
-                    }.show()
+                    }.create()
+            dialog = selection
+            selection.show()
+            // 標準のDialogInterfaceリスナーは後から配送されるため、決定は実ボタンのクリック中に受け付ける。
+            selection.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                if (selection !== dialog || !selection.isShowing) return@setOnClickListener
+                val keys = channels.filterIndexed { i, _ -> checked[i] }.map(::identity).toSet()
+                saveSelection(selection, id, keys)
+                selection.dismiss()
+            }
+            selection.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                if (selection !== dialog || !selection.isShowing) return@setOnClickListener
+                saveSelection(selection, id, null)
+                selection.dismiss()
+            }
         }
     }
 }

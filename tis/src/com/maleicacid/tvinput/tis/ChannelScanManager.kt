@@ -550,7 +550,7 @@ object ChannelScanManager {
         return ScanAdmission(task)
     }
 
-    private fun isScanRunning(): Boolean = activeTask.get() != null
+    internal fun isScanRunning(): Boolean = activeTask.get() != null
 
     private fun isCurrentGeneration(generation: Int): Boolean = activeTask.get()?.generation == generation
 
@@ -614,6 +614,7 @@ object ChannelScanManager {
 
     private fun finishScanIfCurrent(generation: Int): Boolean {
         val task = activeTask.get()?.takeIf { it.generation == generation } ?: return true
+        val terminalBeforeRelease = state
         val released =
             finishScanRelease(task, activeTask) { error ->
                 if (error is TunerOneShotCloseFailure && !task.tunerReleaseBlocked) {
@@ -635,6 +636,7 @@ object ChannelScanManager {
                     error,
                 )
             }
+        if (released && state === terminalBeforeRelease) notifyListeners(terminalBeforeRelease)
         if (released && task.purpose == ScanPurpose.PERIODIC_EPG_REFRESH) {
             drainPendingBootEpgSyncIfIdle(task.context, "PERIODIC_EPG_SCAN_RELEASED")
         }
