@@ -187,7 +187,7 @@ struct Session {
         intf->heavyCompression = heavyCompression;
         decoder.completed = [&](uint64_t frame, const auto& fill) {
             const auto pending = works.find(frame);
-            if (pending == works.end()) return;  // SimpleC2Component::finish ignores work outside the pending queue.
+            if (pending == works.end()) return;  // SimpleC2Component::finishは保留キューにないworkを無視する。
             need(completedFrames.count(frame) == 0, "work completed twice");
             need(pending->second->workletsProcessed == 0, "completed work overwritten");
             fill(pending->second);
@@ -247,9 +247,9 @@ struct Session {
             (void)decoder.onFlush_sm();
         }
     }
-    c2_status_t drain() {
+    c2_status_t drain(uint32_t mode = SimpleC2Component::DRAIN_COMPONENT_WITH_EOS) {
         applyPendingFlush();
-        return decoder.drain(SimpleC2Component::DRAIN_COMPONENT_WITH_EOS, pool);
+        return decoder.drain(mode, pool);
     }
     uint64_t send(const Bytes& bytes, unsigned flags = 0, c2_status_t expected = C2_OK) {
         applyPendingFlush();
@@ -427,7 +427,10 @@ static void saveDrcAfterEldChange(const std::filesystem::path& dir, bool compari
                 s.send(eldV2.asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 9; ++i) s.frame(eldV2, i);
                 if (boundary == "drain") need(s.drain() == C2_OK, "drain before AAC-LC with DRC");
-                if (boundary == "flush") s.flushAndResume(stereo48);
+                if (boundary == "flush") {
+                    s.save(dir, label + "_before_flush", true);
+                    s.flushAndResume(stereo48);
+                }
                 s.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
                 for (int i = 0; i < 26; ++i) s.frame(lc, i);
                 s.send({}, C2FrameData::FLAG_END_OF_STREAM);
@@ -449,6 +452,32 @@ static void saveLowerPce(const std::filesystem::path& dir, const std::string& la
                 if (ending == 2) need(s.drain() == C2_OK, "drain PCE with lower back or side");
                 s.save(dir, "pce_lower_" + layout + "_" + std::to_string(limit) +
                        (useAdts ? "_adts_" : "_raw_") + std::to_string(ending));
+            }
+        }
+    }
+}
+
+static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& front, const Encoded& rear) {
+    const std::array placements{
+        combined(hex("118004c40400211000"), {&front, &rear}),
+        combined(hex("118004c80000211000"), {&front, &rear}),
+    };
+    for (size_t layout = 0; layout < placements.size(); ++layout) {
+        const auto& first = placements[layout];
+        for (bool useAdts : {false, true}) {
+            auto name = "pce_mix_change_" + std::to_string(layout) + (useAdts ? "_adts" : "_raw");
+            Session prefix(3, useAdts);
+            prefix.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            for (int i = 0; i < 9; ++i) prefix.frame(first, i, i == 8);
+            prefix.save(dir, name + "_prefix");
+            for (bool change : {false, true}) {
+                const auto& next = placements[change ? 1 - layout : layout];
+                Session switched(3, useAdts);
+                switched.send(first.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 0; i < 9; ++i) switched.frame(first, i);
+                switched.send(next.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                for (int i = 9; i < 22; ++i) switched.frame(next, i, i == 21);
+                switched.save(dir, name + (change ? "_switch" : "_same"));
             }
         }
     }
@@ -623,6 +652,20 @@ int main(int argc, char** argv) {
                                     (useAdts ? "_adts" : "") + "_" + std::to_string(limit) + "_" + std::to_string(ending);
                             s.save(dir, name);
                         }
+                        for (int damaged : {1, 2}) {
+                            auto next = lc;
+                            if (damaged == 2) next.frames[1].resize(next.frames[1].size() / 2);
+                            Session s(limit, useAdts);
+                            s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int au = 0; au < 9; ++au) s.frame(previous, au);
+                            need(s.drain(SimpleC2Component::DRAIN_COMPONENT_NO_EOS) == C2_OK,
+                                 "non-EOS drain before repeated AAC CSD");
+                            s.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            finishSix(s, next, 0);
+                            const auto name = "implicit_lc_drain_" + std::to_string(kind) + (usePce ? "_pce" : "") +
+                                    (useAdts ? "_adts" : "") + "_" + std::to_string(limit) + "_" + std::to_string(damaged);
+                            s.save(dir, name);
+                        }
                     }
                 }
             }
@@ -757,7 +800,7 @@ int main(int argc, char** argv) {
                         for (int au = 9; au < 22; ++au) {
                             auto payload = stream.frames.at(au);
                             need((payload.front() & 0x1E) == 0, "unexpected original channel element tag");
-                            payload.front() |= 2; // CPE/SCE tag 0 becomes 1.
+                            payload.front() |= 2; // CPE/SCEのタグを0から1に変える。
                             s.send(useAdts ? adts(payload, 0, stream.adtsRate) : payload);
                         }
                         s.send({}, C2FrameData::FLAG_END_OF_STREAM);
@@ -995,6 +1038,7 @@ int main(int argc, char** argv) {
         saveCsdChange("fixed4_rate_up", fixed4_44100, fixed4);
         saveCsdChange("fixed4_rate_down", fixed4, fixed4_44100);
         if (!comparisonOnly) {
+            savePceMixChanges(dir, front, rear2);
             Session prefix(2);
             prefix.send(front.asc, C2FrameData::FLAG_CODEC_CONFIG);
             for (int i = 0; i < 9; ++i) prefix.frame(front, i, i == 8);

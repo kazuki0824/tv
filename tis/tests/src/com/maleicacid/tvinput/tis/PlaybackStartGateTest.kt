@@ -174,7 +174,7 @@ class PlaybackStartGateTest {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("LongMethod", "MaxLineLength")
     @Test
-    fun samePidCodecConfigurationChangesRestartButDiagnosticsDoNot() {
+    fun samePidVideoAndAudioConfigurationsAreComparedAtTheirProductionBoundaries() {
         val video =
             AribElementaryStream(
                 TsPid(0x101),
@@ -197,18 +197,20 @@ class PlaybackStartGateTest {
         val videoChanged =
             selection.copy(video = video.copy(codecFacts = video.codecFacts.copy(avc = AribAvcSignaling(100, 0, 41))))
         val audioChanged = selection.copy(audio = audio.copy(codecFacts = audio.codecFacts.copy(audioConfigHex = "1210")))
+        check(previousSelection(state, PlaybackStartRequest(videoChanged, false, false)) == null)
+        check(previousSelection(state, PlaybackStartRequest(audioChanged, false, false)) == selection)
+        check(!CodecFormatPolicy.sameAudioConfiguration(selection, audioChanged))
         for (input in listOf(videoChanged, audioChanged)) {
             val changed = PlaybackStartRequest(input, false, false)
-            check(shouldAttempt(state, changed))
             val restarted = PlaybackStartTransitions.afterSuccessfulRestart(changed, 8L, true)
             check(PlaybackStartTransitions.acceptsGeneration(restarted, 8L))
-            check(!shouldAttempt(restarted, changed))
+            check(previousSelection(restarted, changed) == input)
         }
         val diagnosticOnly =
             selection.copy(
                 video = video.copy(codecFacts = video.codecFacts.copy(rawDescriptorsHex = "changed", profileLevel = "diagnostic only")),
             )
-        check(!shouldAttempt(state, PlaybackStartRequest(diagnosticOnly, false, false)))
+        check(previousSelection(state, PlaybackStartRequest(diagnosticOnly, false, false)) == selection)
     }
 
     @Test
@@ -231,7 +233,7 @@ class PlaybackStartGateTest {
         val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
         val state: PlaybackStartState = PlaybackStartState.Failed(request, pipelineGeneration = null)
 
-        check(!shouldAttempt(state, request)) {
+        check(previousSelection(state, request) == request.selection) {
             "失敗後に同じ再生入力でPlaybackPipeline.start()を再実行してはなりません"
         }
     }
@@ -241,7 +243,7 @@ class PlaybackStartGateTest {
         val state: PlaybackStartState = PlaybackStartState.Started(request, pipelineGeneration = 7L)
 
         repeat(5) {
-            check(!shouldAttempt(state, request)) {
+            check(previousSelection(state, request) == request.selection) {
                 "metadataだけのsection更新で再生を再起動してはなりません"
             }
         }
@@ -252,20 +254,20 @@ class PlaybackStartGateTest {
         val changed = request(videoPid = TsPid(0x0201), audioPid = TsPid(0x0202))
         var state: PlaybackStartState = PlaybackStartState.Started(first, pipelineGeneration = 7L)
 
-        check(shouldAttempt(state, changed))
+        check(previousSelection(state, changed) == null)
         state = PlaybackStartState.Starting(changed)
-        check(!shouldAttempt(state, changed))
+        check(previousSelection(state, changed) == changed.selection)
         state = PlaybackStartState.Started(changed, pipelineGeneration = 8L)
-        check(!shouldAttempt(state, changed))
+        check(previousSelection(state, changed) == changed.selection)
     }
 
     @Test fun surfaceReattachAllowsRetryingPreviouslyFailedInput() {
         val request = request(videoPid = TsPid(0x0101), audioPid = null)
         var state: PlaybackStartState = PlaybackStartState.Failed(request, pipelineGeneration = null)
 
-        check(!shouldAttempt(state, request))
+        check(previousSelection(state, request) == request.selection)
         state = PlaybackStartTransitions.allowRetry(state)
-        check(shouldAttempt(state, request)) {
+        check(previousSelection(state, request) == null) {
             "新しいSurfaceまたは外部条件変更では1回の再試行を許可する必要があります"
         }
     }
@@ -274,9 +276,9 @@ class PlaybackStartGateTest {
         val request = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
         var state: PlaybackStartState = PlaybackStartState.Started(request, pipelineGeneration = 7L)
 
-        check(!shouldAttempt(state, request))
+        check(previousSelection(state, request) == request.selection)
         state = PlaybackStartState.Idle
-        check(shouldAttempt(state, request))
+        check(previousSelection(state, request) == null)
     }
 
     @Test fun audioSwitchUsesRestartedGenerationAndWaitsForNewFirstOutput() {
@@ -388,11 +390,11 @@ class PlaybackStartGateTest {
         }
     }
 
-    private fun shouldAttempt(
+    private fun previousSelection(
         state: PlaybackStartState,
         request: PlaybackStartRequest,
-    ): Boolean =
-        shouldAttemptPlaybackStart(
+    ): TunerController.AvStreamSelection? =
+        PlaybackStartTransitions.previousSelectionForSamePlayback(
             state,
             request.selection,
             request.requiresCas,
@@ -413,15 +415,4 @@ class PlaybackStartGateTest {
             requiresCas = false,
             casLinkageReady = false,
         )
-}
-
-internal fun shouldAttemptPlaybackStart(
-    state: PlaybackStartState,
-    selection: TunerController.AvStreamSelection,
-    requiresCas: Boolean,
-    casLinkageReady: Boolean,
-): Boolean {
-    val previous =
-        PlaybackStartTransitions.previousSelectionForSamePlayback(state, selection, requiresCas, casLinkageReady)
-    return previous == null || !CodecFormatPolicy.sameAudioConfiguration(previous, selection)
 }

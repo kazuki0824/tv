@@ -513,6 +513,12 @@ def check_drc_after_eld_change(baseline, patched):
                 metadata = rows(patched, case)
                 check(len(metadata) == (27 if boundary == "flush" else 45),
                       case + ": AAC-LC did not complete all work after ELDv2")
+                prefix = rows(patched, label + "_before_flush") if boundary == "flush" else metadata[:18]
+                plain_count = len(prefix) - 9
+                check((1 <= plain_count <= 9 if boundary == "flush" else plain_count == 9) and
+                      [tuple(row[3:7]) for row in prefix] == [(48000, 2, 0xC, 2048)] * 9 +
+                      [(48000, 2, 0xC, 1024)] * plain_count,
+                      case + ": ELDv2 PCM was not decoded before reopening")
                 check([row[3:] for row in metadata[-27:]] == fixed_format and
                       read_works(patched, case)[-27:] == fresh,
                       case + ": AAC-LC DRC or PCM changed after reopening ELDv2")
@@ -571,6 +577,8 @@ def check_csd_boundaries(baseline, patched):
 
     lc44100 = {width: read_works(baseline, f"front44100_steady{width}") for width in (1, 2)}
     stereo48 = read_works(baseline, "front_normal")
+    mono48 = read_works(baseline, "front_mono")
+    pce3_steady = read_works(baseline, "pce3_steady2")
     pce_reference = read_works(baseline, "pce4_normal")
     pce_stereo = [pce4_downmix_reference(work, 2) for work in pce_reference]
     implicit_ps = {1: read_works(baseline, "implicit_ps_mono"),
@@ -595,14 +603,41 @@ def check_csd_boundaries(baseline, patched):
             case = f"lc_rate_limit{old}-{new}"
             check(audio_rows(case) == [lc_format(48000, old)] * 9 + [lc_format(44100, new)] * 13,
                   case + ": rate and output limit changed the wrong works")
-            check(any(read_works(patched, case)[8]), case + ": old PCM lost at the CSD boundary")
+            old_pcm = mono48 if old == 1 else stereo48
+            check(read_works(patched, case)[:9] == old_pcm[:9], case + ": old PCM changed at the CSD boundary")
             width = min(new, 2)
             check_continuation(case, lc44100[width], rate=44100, stereo=width == 2)
         if limit >= 3:
             case = f"pce3_to_front_limit2-{limit}"
             check(audio_rows(case) == [lc_format(48000, 2)] * 22,
                   case + ": previous CSD inflated the new stream width")
+            check(read_works(patched, case)[:9] == pce3_steady[:9], case + ": old PCE PCM changed at the CSD boundary")
             check_continuation(case, stereo48, stereo=True)
+
+    for layout in (0, 1):
+        for transport in ("raw", "adts"):
+            label = f"pce_mix_change_{layout}_{transport}"
+            prefix = read_works(patched, label + "_prefix")
+            for suffix in ("_switch", "_same"):
+                case = label + suffix
+                check(audio_rows(case) == [lc_format(48000, 2)] * 22,
+                      case + ": PCE downmix changed the output geometry")
+                check(read_works(patched, case)[:9] == prefix,
+                      case + ": old PCM was mixed with the new PCE layout")
+
+    drain_cases = sorted(baseline.glob("implicit_lc_drain_*.csv"))
+    check(len(drain_cases) == 120, "missing non-EOS AAC drain comparisons")
+    for expected in drain_cases:
+        case = expected.stem
+        # 固定版の3/4chマスクは、復号結果と一致する既存のCDD向けマスクで照合する。
+        masks = {3: 0x1C, 4: 0x41C}
+        fixed = rows(baseline, case)[9:]
+        observed = rows(patched, case)[9:]
+        check(len(observed) == len(fixed) and all(
+            a[:5] == f[:5] and a[6:] == f[6:] and a[5] == masks.get(a[4], f[5])
+            for a, f in zip(observed, fixed)
+        ) and read_works(patched, case)[9:] == read_works(baseline, case)[9:],
+              case + ": a repeated ASC after a non-EOS drain did not restore LC")
 
     for case, prefix, new_rate, independent in (
         ("lc_rate", "front_csd_prefix2", 44100, lc44100[2]),
@@ -859,7 +894,7 @@ def check_height_pce(baseline, patched):
                     reference = []
                     for slot, frequency in enumerate(native_tones):
                         independent, channel = fixed_tones[frequency]
-                        # The 1180 Hz fixture uses the same amplitude as the 740 Hz control.
+                        # 1180 Hzの試験音は、740 Hzの対照音と同じ振幅で生成する。
                         control_hz = 740 if frequency == 1180 else frequency
                         expected = tone_power(independent[index][channel::2], control_hz, skip=0)
                         signal = source[slot::4]

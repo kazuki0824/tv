@@ -1104,10 +1104,11 @@ class MaleicacidLiveSession(
     private fun updateTracksFromSi(service: AribService) {
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
-        tunerController.updateAudioPresentation(service.serviceKey, service.streams) { componentTag ->
-            componentTag?.let(audioComponents::get)
-        }
-        updateTracks(service, currentEvent, audioComponents)
+        val output =
+            tunerController.updateAudioPresentation(service.serviceKey, service.streams) { componentTag ->
+                componentTag?.let(audioComponents::get)
+            }
+        updateTracks(service, currentEvent, audioComponents, output)
     }
 
     private fun currentAudioOutput(
@@ -1137,9 +1138,9 @@ class MaleicacidLiveSession(
         service: AribService,
         currentEvent: AribEvent?,
         audioComponents: Map<Int, AribComponentEntry>,
+        output: PlaybackPipeline.AudioPresentationOutput? = currentAudioOutput(service, audioComponents),
     ) {
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service, audioComponents)
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
         val audioMetadataByTrackId =
             tracks

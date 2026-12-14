@@ -510,7 +510,14 @@ class TisReviewBoundaryTest {
         method.invoke(session, unavailable)
         val stopped = field.get(session) as PlaybackStartState
         check(stopped == PlaybackStartState.Stopped)
-        check(shouldAttemptPlaybackStart(stopped, selection, requiresCas = true, casLinkageReady = true))
+        val previous =
+            PlaybackStartTransitions.previousSelectionForSamePlayback(
+                stopped,
+                selection,
+                requiresCas = true,
+                casLinkageReady = true,
+            )
+        check(previous == null)
     }
 
     @Test fun setupRejectsAmbiguousFrameworkInputRegistration() {

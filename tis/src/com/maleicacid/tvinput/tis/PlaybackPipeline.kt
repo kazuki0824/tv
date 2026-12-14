@@ -557,21 +557,22 @@ class PlaybackPipeline(
         service: ServiceKey,
         streams: List<AribElementaryStream>,
         componentFor: (Int?) -> AribComponentEntry?,
-    ) {
+    ): AudioPresentationOutput? =
         runOnPlaybackExecutorBlocking {
             val selection = activeSelection?.takeIf { it.serviceKey == service }
             val audio = selection?.audio
-            if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking
+            if (audio == null || audioFilter == null) return@runOnPlaybackExecutorBlocking null
             val stream =
-                matchingAudioStream(selection, audio, streams, componentFor) ?: return@runOnPlaybackExecutorBlocking
+                matchingAudioStream(selection, audio, streams, componentFor)
+                    ?: return@runOnPlaybackExecutorBlocking null
             val tag = stream.componentTag
             val eit = componentFor(tag)?.dualMono
             if (audio.componentTag != tag || selection.audioDualMono != eit) {
                 activeSelection = selection.copy(audio = audio.copy(componentTag = tag), audioDualMono = eit)
             }
             audioDecoder?.updateEitPresentation(eit)
+            audioDecoder?.presentationOutput(audio.elementaryPid)
         }
-    }
 
     fun audioPresentationOutput(
         service: ServiceKey,
@@ -1523,8 +1524,13 @@ class PlaybackPipeline(
             activeSelection =
                 current.copy(
                     audio = updatedAudio ?: current.audio,
+                    audioDualMono = selection.audioDualMono,
                     audioChannelConfiguration = configuration,
                 )
+            if (decoder != null && current.audioDualMono != selection.audioDualMono) {
+                decoder.updateEitPresentation(selection.audioDualMono)
+                onAudioPresentationChanged(playbackGeneration)
+            }
             true
         }
 
