@@ -28,7 +28,7 @@ class TerrestrialEitFilterBudgetTest {
     @Test
     fun bootWithTenProgramMapsOpensOnlyTargetAndCollectsItsPf() {
         val target = ServiceKey(0x22, 0x11, 1)
-        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
             for (patFirst in listOf(true, false)) {
                 check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
                 checkNotNull(NativeTuner.current).sectionFilterCount = 16
@@ -53,7 +53,7 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun scanRecoversRequiredPmtWhenOtherDemuxHoldsSevenSlots() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCount = 16
@@ -79,8 +79,54 @@ class TerrestrialEitFilterBudgetTest {
     }
 
     @Test
+    fun setupCancellationStopsPmtAndHighEitRetriesAfterSharedCapacityDenial() {
+        for (duringClose in listOf(false, true)) {
+            verifyCancelledFilterRetry(highEit = false, duringClose = duringClose)
+            verifyCancelledFilterRetry(highEit = true, duringClose = duringClose)
+        }
+    }
+
+    private fun verifyCancelledFilterRetry(
+        highEit: Boolean,
+        duringClose: Boolean,
+    ) {
+        lateinit var sdk: NativeTuner
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, scan ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, sdt, if (highEit) SDT_MIDDLE else SDT_ALL)
+            val (requested, lower) = if (highEit) TsPid.EIT to TsPid.M_EIT else TsPid(0x101) to TsPid.L_EIT
+            check(requested !in filters)
+            val evicted = Shadow.extract<NativeFilter>(filters.getValue(lower).single())
+            val priorCount = sdk.filters.size
+            val otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size }
+            var attempts = 0
+            sdk.sectionFilterCapacityReached = {
+                if (++attempts == 1 && !duringClose) check(scan.requestCancelScan())
+                otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+            }
+            if (duringClose) evicted.onClose = { check(scan.requestCancelScan()) }
+            try {
+                if (highEit) {
+                    deliver(tuner, sdt, SDT_ALL_NEW_VERSION)
+                } else {
+                    deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_ONE)
+                }
+                check(attempts == 1 && requested !in filters && sdk.filters.size == priorCount)
+                check(evicted.closes == if (duringClose) 1 else 0)
+            } finally {
+                evicted.onClose = null
+            }
+        }
+        check(sdk.fullClosed == 1 && sdk.filters.all { Shadow.extract<NativeFilter>(it).closes == 1 })
+    }
+
+    @Test
     fun scanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCount = 16
@@ -103,7 +149,7 @@ class TerrestrialEitFilterBudgetTest {
     @Test
     fun sharedLastSlotVisitsLowAndRestoresBothLayersAfterOtherDemuxCloses() {
         val target = ServiceKey(0x22, 0x11, 1)
-        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
@@ -138,7 +184,7 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun scanKeepsNineProgramMapsAndReopensEitLayersWhenCapacityReturns() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCount = 16
@@ -268,14 +314,14 @@ class TerrestrialEitFilterBudgetTest {
 
     private fun withScanController(
         purpose: ScanPurpose,
-        block: (TunerController, AribSiEngine) -> Unit,
+        block: (TunerController, AribSiEngine, ChannelScanController) -> Unit,
     ) {
         val context = RuntimeEnvironment.getApplication()
         AribSiEngine(context).use { engine ->
             ChannelScanController(context, "filter-budget", engine, purpose).use { scan ->
                 NativeTuner.successfulTunes = true
                 try {
-                    block(ReflectionHelpers.getField(scan, "tunerController"), engine)
+                    block(ReflectionHelpers.getField(scan, "tunerController"), engine, scan)
                 } finally {
                     NativeTuner.successfulTunes = false
                 }
@@ -319,6 +365,7 @@ class TerrestrialEitFilterBudgetTest {
             "42f03e0011c100000022ff0001ff80000002ff80000003ff80000004ff800000" +
                 "05ff80000006ff80000007ff80000008ff80000009ff8000000aff800059ae4775"
         private const val SDT_ALL = "42f0110011c100000022ff0001ff8000d36a5513"
+        private const val SDT_ALL_NEW_VERSION = "42f0110011c500000022ff0001ff8000389b6c72"
         private const val SDT_HIGH_AND_LOW = "42f0110011c100000022ff0001f58000de1e6825"
         private const val SDT_MIDDLE = "42f0110011c300000022ff0001e980003dab641a"
         private const val SDT_HIGH_AND_MIDDLE = "42f0160011c100000022ff0001f180000002e980008d188f01"

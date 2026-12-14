@@ -1262,10 +1262,11 @@ class TunerController(
 
         // 他demuxが枠を返していれば既存の受信を保つ。実際に拒否された場合だけ低優先EITの枠を譲る。
         var filter = open()
-        if (filter == null && tuneAccepted && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1)) {
+        val canYield = filter == null && tuneAccepted && !isSetupCancelled()
+        if (canYield && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1) && !isSetupCancelled()) {
             filter = open()
         }
-        if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
+        if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT && !isSetupCancelled()) {
             if (filter == null) sectionPidsDeniedByTuner += pid else sectionPidsDeniedByTuner -= pid
         }
         return filter
@@ -1338,11 +1339,10 @@ class TunerController(
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
                 if (isSetupCancelled()) return handle
-                val filter =
-                    openSectionFilterObject(tunerInstance, pid, callback)
-                        ?: error("section openFilterがnullを返しました pid=$pid")
-                artifacts += SectionFilterArtifact(filter)
+                val filter = openSectionFilterObject(tunerInstance, pid, callback)
+                if (filter != null) artifacts += SectionFilterArtifact(filter)
                 if (isSetupCancelled()) return handle
+                checkNotNull(filter) { "section openFilterがnullを返しました pid=$pid" }
                 val config =
                     TsFilterConfiguration
                         .builder()

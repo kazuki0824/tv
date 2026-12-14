@@ -948,6 +948,7 @@ class TunerFrontendLeaseTransitionTest {
 
         var closes = 0
         var rejectClose = false
+        var onClose: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
         lateinit var configuration: FilterConfiguration
@@ -1011,6 +1012,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun nativeClose(): Int {
             closes++
+            onClose?.invoke()
             if (rejectClose) return Tuner.RESULT_UNKNOWN_ERROR
             pending.clear()
             return Tuner.RESULT_SUCCESS
