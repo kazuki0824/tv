@@ -69,10 +69,15 @@ open class BootEpgSyncJobService : JobService() {
                     }
 
                     DirectBootGuard.DrainDecision.SKIP_LOCKED,
+                    DirectBootGuard.DrainDecision.SKIP_USER_STATE_UNAVAILABLE,
                     DirectBootGuard.DrainDecision.SKIP_TV_PROVIDER_UNAVAILABLE,
                     -> {
-                        val locked = decision == DirectBootGuard.DrainDecision.SKIP_LOCKED
-                        val reason = if (locked) "USER_LOCKED" else "TV_PROVIDER_UNAVAILABLE"
+                        val reason =
+                            when (decision) {
+                                DirectBootGuard.DrainDecision.SKIP_LOCKED -> "USER_LOCKED"
+                                DirectBootGuard.DrainDecision.SKIP_USER_STATE_UNAVAILABLE -> "USER_STATE_UNAVAILABLE"
+                                else -> "TV_PROVIDER_UNAVAILABLE"
+                            }
                         DirectBootGuard.markSkipped(applicationContext, reason)
                         finish(run, needsReschedule = true)
                     }

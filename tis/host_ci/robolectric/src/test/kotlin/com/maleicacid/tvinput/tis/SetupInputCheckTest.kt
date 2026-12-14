@@ -211,6 +211,40 @@ class SetupInputCheckTest : SetupActivityTest() {
     }
 
     @Test
+    fun publicationDuringUnsubscribeStillTriggersFinalLookup() {
+        publish(running)
+        openSetup().use { controller ->
+            val activity = controller.get()
+            val request = startRequest(activity, running.generation)
+            val cancel = ReflectionHelpers.getField<Button>(activity, "cancelButton")
+            val targets = ReflectionHelpers.getField<DailyEpgSchedule.TargetSelection>(activity, "epgTargets").button
+            val listeners: List<ChannelScanManager.Listener> =
+                ReflectionHelpers.getField(ChannelScanManager, "listeners")
+            check(cancel.isEnabled && targets.requestFocus())
+            targets.onFocusChangeListener =
+                View.OnFocusChangeListener { _, focused ->
+                    if (!focused) {
+                        check(activity in listeners && !request.published)
+                        val published = CountDownLatch(1)
+                        ChannelScanManager.prepareEpgRefresh {
+                            val result = ChannelScanController.ScanResult(1, 1, emptyList())
+                            publish(ScanState.Completed(result, running.generation, ScanPurpose.SETUP_SCAN))
+                            published.countDown()
+                        }
+                        check(published.await(5, TimeUnit.SECONDS))
+                        check(activity in listeners && request.published)
+                    }
+                }
+            val calls = AtomicInteger()
+            lookup = { calls.incrementAndGet() != 1 }
+            cancel.performClick()
+            activity.awaitInput()
+            check(activity.isFinishing && shadowOf(activity).resultCode == Activity.RESULT_OK)
+            check(calls.get() == 2)
+        }
+    }
+
+    @Test
     fun manualRetryAfterPublicationFinishesWithOneFreshLookup() {
         publish(ScanState.Idle())
         openSetup().use { controller ->

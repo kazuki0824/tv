@@ -6,6 +6,7 @@ import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.database.MatrixCursor
 import android.media.tv.ITvInputManager
@@ -68,6 +69,42 @@ class ScanCancellationProviderTest {
             assertFalse(DirectBootGuard.isPending(service))
         } finally {
             release.countDown()
+        }
+    }
+
+    @Test
+    @Config(application = TunerScanCleanupTest.FailingUserService::class)
+    fun userUnlockLookupFailureKeepsBootWorkPendingAndFinishesTheJob() {
+        val app = RuntimeEnvironment.getApplication() as TunerScanCleanupTest.FailingUserService
+        val service = Robolectric.buildService(BootEpgSyncJobService::class.java).create().get()
+        val scheduler = checkNotNull(app.getSystemService(JobScheduler::class.java))
+        val params = Shadow.newInstanceOf(JobParameters::class.java)
+        val unlockReceiver = UserUnlockDrainReceiver("TEST_USER_UNLOCKED")
+        val unlock = Intent(Intent.ACTION_USER_UNLOCKED)
+        app.failLookup = true
+        try {
+            unlockReceiver.onReceive(app, unlock)
+            assertFalse(service.onStartJob(params))
+            assertEquals(0, app.lookups.get())
+
+            EpgBootSyncReceiver().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+            unlockReceiver.onReceive(app, unlock)
+            assertEquals(2, app.lookups.get())
+            assertEquals(null, scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+
+            assertTrue(service.onStartJob(params))
+            val drained = CountDownLatch(1)
+            ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+            assertTrue(drained.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            val shadow = Shadow.extract<ShadowJobService>(service)
+            assertTrue(shadow.getIsJobFinished())
+            assertTrue(shadow.getIsRescheduleNeeded())
+            assertEquals(3, app.lookups.get())
+            assertTrue(DirectBootGuard.isPending(app))
+            assertEquals("USER_STATE_UNAVAILABLE", DirectBootGuard.pendingState(app).lastSkippedReason)
+        } finally {
+            app.failLookup = false
         }
     }
 

@@ -21,6 +21,7 @@ object DirectBootGuard {
         START_BOOT_EPG_SYNC,
         SKIP_NO_PENDING,
         SKIP_LOCKED,
+        SKIP_USER_STATE_UNAVAILABLE,
         SKIP_TV_PROVIDER_UNAVAILABLE,
     }
 
@@ -57,9 +58,10 @@ object DirectBootGuard {
     ): DrainDecision {
         val prefs = prefs(context)
         if (!prefs.getBoolean(KEY_PENDING, false)) return DrainDecision.SKIP_NO_PENDING
-        val userManager = context.getSystemService(UserManager::class.java)
-        if (userManager == null || !userManager.isUserUnlocked) {
-            return DrainDecision.SKIP_LOCKED
+        when (readUserUnlocked(context, source)) {
+            null -> return DrainDecision.SKIP_USER_STATE_UNAVAILABLE
+            false -> return DrainDecision.SKIP_LOCKED
+            true -> Unit
         }
         if (!isTvProviderReady(context)) {
             return DrainDecision.SKIP_TV_PROVIDER_UNAVAILABLE
@@ -67,6 +69,19 @@ object DirectBootGuard {
         Log.i(LogTags.TIS, "Direct Boot pending boot EPG 同期を開始します source=$source now=$nowMillis")
         return DrainDecision.START_BOOT_EPG_SYNC
     }
+
+    // null は照会失敗またはサービス不在を表す。
+    @Suppress("TooGenericExceptionCaught")
+    internal fun readUserUnlocked(
+        context: Context,
+        source: String,
+    ): Boolean? =
+        try {
+            context.getSystemService(UserManager::class.java)?.isUserUnlocked
+        } catch (error: RuntimeException) {
+            Log.w(LogTags.TIS, "ユーザーのロック解除状態を取得できません source=$source", error)
+            null
+        }
 
     // 同じ式で apply() を呼び、pending の変更を確定する。
     @Suppress("AndroidLintCommitPrefEdits")

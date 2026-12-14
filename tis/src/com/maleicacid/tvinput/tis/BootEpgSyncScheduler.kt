@@ -4,7 +4,6 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
-import android.os.UserManager
 import android.util.Log
 import com.maleicacid.tvinput.common.LogTags
 
@@ -39,8 +38,11 @@ object BootEpgSyncScheduler {
     ): ScheduleResult {
         val appContext = context.applicationContext
         if (!DirectBootGuard.isPending(appContext)) return ScheduleResult.NO_PENDING
-        val userManager = appContext.getSystemService(UserManager::class.java)
-        if (userManager == null || !userManager.isUserUnlocked) return ScheduleResult.USER_LOCKED
+        when (DirectBootGuard.readUserUnlocked(appContext, source)) {
+            null -> return ScheduleResult.UNAVAILABLE
+            false -> return ScheduleResult.USER_LOCKED
+            true -> Unit
+        }
         val scheduler =
             appContext.getSystemService(JobScheduler::class.java)
                 ?: return ScheduleResult.UNAVAILABLE
