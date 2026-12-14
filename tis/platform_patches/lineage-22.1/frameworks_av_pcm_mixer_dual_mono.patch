@@ -478,7 +478,7 @@ index 0000000..7956392
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..9ec50ea 100644
+index c770d0c..b3be5d7 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,12 @@
@@ -611,7 +611,7 @@ index c770d0c..9ec50ea 100644
                  return [buffer = createLinearBuffer(block, 0, bufferSize)](
                          const std::unique_ptr<C2Work> &work) {
                      work->result = C2_OK;
-@@ -574,6 +600,240 @@ void C2SoftAacDec::drainRingBuffer(
+@@ -574,6 +600,257 @@ void C2SoftAacDec::drainRingBuffer(
      }
  }
 
@@ -682,19 +682,36 @@ index c770d0c..9ec50ea 100644
 +    const bool fdkLayout = pce.NumSideChannelElements == 0 && pce.NumLfeChannelElements == 0 &&
 +            ((front == 3 && back <= 1) || (front == 2 && back == 1));
 +    if (!fdkLayout) return true;
-+    // AudioFormatに後方下部の位置ビットがない。縮退できる2/1や3/1はFDKに任せる。
 +    constexpr UCHAR bottomLayer = 2;
++    const auto *frontHeights = pce.FrontElementHeightInfo;
++    const auto *frontEnd = frontHeights + pce.NumFrontChannelElements;
 +    const auto *backHeights = pce.BackElementHeightInfo;
 +    const auto *backEnd = backHeights + pce.NumBackChannelElements;
-+    if (std::find(backHeights, backEnd, bottomLayer) != backEnd) return false;
++    if (std::find(backHeights, backEnd, bottomLayer) != backEnd) {
++        // 後方下部付きの2/1・3/1でも、前方の高さが異なるとFDKは1音を失う。
++        return std::any_of(frontHeights, frontEnd,
++                [first = frontHeights[0]](UCHAR height) { return height != first; });
++    }
 +    const auto nonHorizontal = [](UCHAR height) { return height != 0; };
-+    return std::any_of(pce.FrontElementHeightInfo,
-+            pce.FrontElementHeightInfo + pce.NumFrontChannelElements, nonHorizontal) ||
++    return std::any_of(frontHeights, frontEnd, nonHorizontal) ||
 +            std::any_of(backHeights, backEnd, nonHorizontal);
 +}
 +
 +static void mixPcePcm(INT_PCM *pcm, const CStreamInfo &stream, int channels) {
-+    const auto order = getAacOutputChannelOrder(stream);
++    auto order = getAacOutputChannelOrder(stream);
++    if (order.mask == 0 && stream.numChannels == 4 && stream.pChannelType != nullptr) {
++        // 単独の後方下部は縮退のときだけ後方中央と同じ係数で左右へ配分する。
++        // StreamInfoはコピーするので、公開するネイティブマスクに仮の位置は入らない。
++        std::array<AUDIO_CHANNEL_TYPE, 4> mixTypes;
++        std::copy_n(stream.pChannelType, mixTypes.size(), mixTypes.begin());
++        if (std::count(mixTypes.begin(), mixTypes.end(), ACT_BACK_BOTTOM) == 1 &&
++                std::find(mixTypes.begin(), mixTypes.end(), ACT_BACK) == mixTypes.end()) {
++            std::replace(mixTypes.begin(), mixTypes.end(), ACT_BACK_BOTTOM, ACT_BACK);
++            CStreamInfo mixStream = stream;
++            mixStream.pChannelType = mixTypes.data();
++            order = getAacOutputChannelOrder(mixStream);
++        }
++    }
 +    if ((stream.numChannels != 3 && stream.numChannels != 4) || order.mask == 0) {
 +        // 公開できる位置がないブロックだけを、FDKの縮退失敗と同じ無音で返す。
 +        std::fill_n(pcm, stream.frameSize * channels, 0);
@@ -852,7 +869,7 @@ index c770d0c..9ec50ea 100644
  void C2SoftAacDec::process(
          const std::unique_ptr<C2Work> &work,
          const std::shared_ptr<C2BlockPool> &pool) {
-@@ -584,6 +844,7 @@ void C2SoftAacDec::process(
+@@ -584,6 +861,7 @@ void C2SoftAacDec::process(
      work->worklets.front()->output.flags = work->input.flags;
 
      if (mSignalledError) {
@@ -860,7 +877,7 @@ index c770d0c..9ec50ea 100644
          return;
      }
 
-@@ -610,22 +871,102 @@ void C2SoftAacDec::process(
+@@ -610,22 +888,102 @@ void C2SoftAacDec::process(
          codecConfig = true;
      }
  #endif
@@ -933,7 +950,7 @@ index c770d0c..9ec50ea 100644
 +                std::any_of(mBuffersInfo.begin(), mBuffersInfo.end(),
 +                            [](const Info &pending) { return pending.pcmChannels == 2; })) {
 +            decoderLimit = 2;
-+        }
+         }
 +        if (decoderLimit != mAppliedMaxChannels) {
 +            if (aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, decoderLimit) != AAC_DEC_OK) {
 +                return false;
@@ -973,12 +990,12 @@ index c770d0c..9ec50ea 100644
 +            mAcceptedCsd.assign(view.data() + offset, view.data() + offset + size);
 +            mConfiguredPceNeedsMix = needsMix;
 +            mUsesMpegOrder = useMpegOrder;
-         }
++        }
 +
          work->worklets.front()->output.flags = work->input.flags;
          work->worklets.front()->output.ordinal = work->input.ordinal;
          work->worklets.front()->output.buffers.clear();
-@@ -635,8 +976,6 @@ void C2SoftAacDec::process(
+@@ -635,8 +993,6 @@ void C2SoftAacDec::process(
      Info inInfo;
      inInfo.frameIndex = work->input.ordinal.frameIndex.peeku();
      inInfo.timestamp = work->input.ordinal.timestamp.peeku();
@@ -987,7 +1004,7 @@ index c770d0c..9ec50ea 100644
      while (size > 0u) {
          ALOGV("size = %zu", size);
          if (mIntf->isAdts()) {
-@@ -693,6 +1032,26 @@ void C2SoftAacDec::process(
+@@ -693,6 +1049,26 @@ void C2SoftAacDec::process(
              inBufferLength[0] = size;
          }
 
@@ -1014,7 +1031,7 @@ index c770d0c..9ec50ea 100644
          // Fill and decode
          bytesValid[0] = inBufferLength[0];
 
-@@ -744,11 +1103,6 @@ void C2SoftAacDec::process(
+@@ -744,11 +1120,6 @@ void C2SoftAacDec::process(
          ALOGV("AAC decoder using MPEG-D DRC album mode %d", albumMode);
          aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
 
@@ -1026,7 +1043,7 @@ index c770d0c..9ec50ea 100644
          mDrcWrap.update();
 
          UINT inBufferUsedLength = inBufferLength[0] - bytesValid[0];
-@@ -765,18 +1119,14 @@ void C2SoftAacDec::process(
+@@ -765,18 +1136,14 @@ void C2SoftAacDec::process(
                  break;
              }
 
@@ -1045,7 +1062,7 @@ index c770d0c..9ec50ea 100644
 
              if (decoderErr != AAC_DEC_OK) {
                  ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -789,39 +1139,36 @@ void C2SoftAacDec::process(
+@@ -789,39 +1156,36 @@ void C2SoftAacDec::process(
                  return;
              }
 
@@ -1112,7 +1129,7 @@ index c770d0c..9ec50ea 100644
              }
 
              /*
-@@ -838,22 +1185,22 @@ void C2SoftAacDec::process(
+@@ -838,22 +1202,22 @@ void C2SoftAacDec::process(
               * Thus, we could not say for sure whether a stream is
               * AAC+/eAAC+ until the first data frame is decoded.
               */
@@ -1141,7 +1158,7 @@ index c770d0c..9ec50ea 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -943,9 +1290,10 @@ void C2SoftAacDec::process(
+@@ -943,9 +1307,10 @@ void C2SoftAacDec::process(
          } while (decoderErr == AAC_DEC_OK);
      }
 
@@ -1154,7 +1171,7 @@ index c770d0c..9ec50ea 100644
      if (numSamplesInOutput > 0) {
          size_t actualOutputPortDelay = (outputDelay + numSamplesInOutput - 1) / numSamplesInOutput;
          if (actualOutputPortDelay > mOutputPortDelay) {
-@@ -970,7 +1318,7 @@ void C2SoftAacDec::process(
+@@ -970,7 +1335,7 @@ void C2SoftAacDec::process(
      }
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
@@ -1163,7 +1180,7 @@ index c770d0c..9ec50ea 100644
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
          int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1327,15 @@ void C2SoftAacDec::process(
+@@ -979,11 +1344,15 @@ void C2SoftAacDec::process(
          }
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
@@ -1181,7 +1198,7 @@ index c770d0c..9ec50ea 100644
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
      }
-@@ -1004,8 +1356,12 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1004,8 +1373,12 @@ c2_status_t C2SoftAacDec::drainInternal(
 
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
 
@@ -1195,7 +1212,7 @@ index c770d0c..9ec50ea 100644
 
      if (eos) {
          auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1034,93 +1390,63 @@ c2_status_t C2SoftAacDec::drain(
+@@ -1034,93 +1407,63 @@ c2_status_t C2SoftAacDec::drain(
  }
 
  c2_status_t C2SoftAacDec::onFlush_sm() {

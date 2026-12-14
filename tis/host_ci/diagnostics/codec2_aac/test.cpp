@@ -1047,19 +1047,28 @@ int main(int argc, char** argv) {
                 }
             }
             const auto higherFront = encode(2, 1, 48000, 2, 880);
-            const auto heightPce = hex("118004c8040020008003ac1043");
-            const auto height = combined(heightPce, {&front, &rear1, &backRight});
-            const auto shiftedHeight = combined(heightPce, {&front, &higherFront, &backRight});
-            for (int limit : {3, 4}) {
-                for (int ending = 0; ending < 3; ++ending) {
-                    for (const auto* stream : {&height, &shiftedHeight}) {
-                        Session s(limit);
-                        s.send(stream->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                        for (int au = 0; au < 22; ++au) s.frame(*stream, au, au == 21 && ending == 0);
-                        if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                        if (ending == 2) need(s.drain() == C2_OK, "drain PCE with front height");
-                        s.save(dir, "pce_height_" + std::to_string(limit) + "_" + std::to_string(ending) +
-                               (stream == &height ? "_740" : "_1180"));
+            for (const auto& [layout, asc] : std::vector<std::pair<std::string, Bytes>>{
+                     {"top_back", hex("118004c8040020008003ac1043")},
+                     {"top_bottom", hex("118004c8040020008003ac187b")},
+                     {"bottom_bottom", hex("118004c8040020008003ac28eb")}}) {
+                const auto height = combined(asc, {&front, &rear1, &backRight});
+                const auto shiftedHeight = combined(asc, {&front, &higherFront, &backRight});
+                for (int limit : {3, 4}) {
+                    for (int ending = 0; ending < 3; ++ending) {
+                        for (bool useAdts : {false, true}) {
+                            if (layout == "top_back" && useAdts) continue;
+                            for (const auto* stream : {&height, &shiftedHeight}) {
+                                Session s(limit, useAdts);
+                                s.send(stream->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                for (int au = 0; au < 22; ++au) s.frame(*stream, au, au == 21 && ending == 0);
+                                if (ending == 1) s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                                if (ending == 2) need(s.drain() == C2_OK, "drain PCE with front height");
+                                const std::string prefix = layout == "top_back" ? "pce_height_" :
+                                        "pce_height_" + layout + (useAdts ? "_adts_" : "_raw_");
+                                s.save(dir, prefix + std::to_string(limit) + "_" + std::to_string(ending) +
+                                       (stream == &height ? "_740" : "_1180"));
+                            }
+                        }
                     }
                 }
             }

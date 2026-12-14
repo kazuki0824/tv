@@ -681,9 +681,14 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 width = min(channels, limit)
                 fmt = (48000, width, {1: 0x4, 2: 0xC, 3: 0x1C}[width], 2048 * width)
                 metadata = rows(patched, case)
+                old_width = 4 if channels == 4 else 2
+                old_fmt = (48000, old_width, 0x41C if old_width == 4 else 0xC, 2048 * old_width)
+                work_pcm = read_works(patched, case)
+                check([tuple(row[3:7]) for row in metadata[:9]] == [old_fmt] * 9
+                      and not is_quiet(work_pcm[8]), case + ": original HE limit or the last old PCM was lost")
                 check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
                       case + ": damaged HE work retained the old channel limit")
-                restored = read_works(patched, case)[9 + damaged:-1]
+                restored = work_pcm[9 + damaged:-1]
                 for index, pcm in enumerate(restored, start=10 + damaged):
                     for channel in range(width):
                         check(not is_quiet(pcm[channel::width]),
@@ -708,6 +713,13 @@ def check_pending_pce_after_flush(baseline, patched):
                             control = pcm_energy(fixed[channel::width])
                             check(100 * level >= control and not is_quiet(pcm[channel::width]),
                                   f"{case} AU {index}: accepted PCE was lost on channel {channel}")
+                        if kind != 1 and width == 2:
+                            work = f"{case} AU {index}"
+                            check(100 * stereo_difference_energy(pcm) >= stereo_difference_energy(fixed),
+                                  work + ": resumed stereo separation was lost")
+                            swapped = [sample for pair in zip(pcm[1::2], pcm[::2], strict=True) for sample in pair]
+                            check(pcm_distance(pcm, fixed) < pcm_distance(swapped, fixed),
+                                  work + ": resumed stereo channels are reversed")
 
 
 def check_height_pce(baseline, patched):
@@ -724,34 +736,53 @@ def check_height_pce(baseline, patched):
                     check(not is_quiet(reference) and pcm == reference,
                           case + ": lower rear downmix did not preserve the fixed decoder audio")
 
-    for ending in range(3):
-        for tone, other in ((740, 1180), (1180, 740)):
-            native = f"pce_height_4_{ending}_{tone}"
-            mixed = f"pce_height_3_{ending}_{tone}"
-            for case, geometry in ((native, (48000, 4, 0x840C, 4096)),
-                                   (mixed, (48000, 2, 0xC, 2048))):
-                metadata = rows(patched, case)
-                check([tuple(row[3:7]) for row in metadata if row[6]] == [geometry] * 22,
-                      case + ": height output format or channel limit changed")
-            original = read_works(patched, native)
-            compact = read_works(patched, mixed)
-            native_tones = (300, 520, 960, tone)
-            for index in range(2, 22):
-                work = f"{mixed} AU {index + 1}"
-                source = original[index]
-                check_tone_tracks(source, source, tuple((value,) for value in native_tones),
-                                  f"{native} AU {index + 1}", separation=100)
-                for channel, (own, opposite) in enumerate(((300, 520), (520, 300))):
-                    pcm = compact[index][channel::2]
-                    for frequency in (own, 960, tone):
-                        slot = native_tones.index(frequency)
-                        reference = tone_power(source[slot::4], frequency, skip=0)
-                        check(100 * tone_power(pcm, frequency, skip=0) >= reference,
-                              f"{work}: {frequency} Hz missing on channel {channel}")
-                    check(tone_power(pcm, own, skip=0) > 100 * tone_power(pcm, opposite, skip=0),
-                          f"{work}: left and right no longer separated on channel {channel}")
-                    check(tone_power(pcm, tone, skip=0) > 10 * tone_power(pcm, other, skip=0),
-                          f"{work}: front-height signal has the wrong frequency on channel {channel}")
+    front = read_works(baseline, "front_normal")
+    rear = read_works(baseline, "rear2_normal")
+    fixed_tones = {300: (front, 0), 520: (front, 1), 740: (rear, 0), 960: (rear, 1), 1180: (rear, 0)}
+    for prefix in ("pce_height_", "pce_height_top_bottom_raw_", "pce_height_top_bottom_adts_",
+                   "pce_height_bottom_bottom_raw_", "pce_height_bottom_bottom_adts_"):
+        mixed_back = prefix != "pce_height_"
+        for ending in range(3):
+            for tone, other in ((740, 1180), (1180, 740)):
+                native = f"{prefix}4_{ending}_{tone}"
+                mixed = f"{prefix}3_{ending}_{tone}"
+                native_mask = 0 if mixed_back else 0x840C
+                for case, geometry in ((native, (48000, 4, native_mask, 4096)),
+                                       (mixed, (48000, 2, 0xC, 2048))):
+                    metadata = rows(patched, case)
+                    check([tuple(row[3:7]) for row in metadata if row[6]] == [geometry] * 22,
+                          case + ": height output format or channel limit changed")
+                original = read_works(patched, native)
+                compact = read_works(patched, mixed)
+                check(all(is_quiet(work) for work in original[:2] + compact[:2]),
+                      mixed + ": pre-roll audio leaked into the quiet first two AUs")
+                native_tones = (300, 520, tone, 960) if mixed_back else (300, 520, 960, tone)
+                for index in range(2, 22):
+                    work = f"{mixed} AU {index + 1}"
+                    source = original[index]
+                    reference = []
+                    for slot, frequency in enumerate(native_tones):
+                        independent, channel = fixed_tones[frequency]
+                        # The 1180 Hz fixture uses the same amplitude as the 740 Hz control.
+                        control_hz = 740 if frequency == 1180 else frequency
+                        expected = tone_power(independent[index][channel::2], control_hz, skip=0)
+                        signal = source[slot::4]
+                        power = tone_power(signal, frequency, skip=0)
+                        reference.append(power)
+                        rival = max(tone_power(signal, other_tone, skip=0)
+                                    for other_tone in native_tones if other_tone != frequency)
+                        check(100 * power >= expected and power > 100 * rival,
+                              f"{native} AU {index + 1}: independent {frequency} Hz level or position lost")
+                    for channel, (own, opposite) in enumerate(((300, 520), (520, 300))):
+                        pcm = compact[index][channel::2]
+                        for frequency in (own, 960, tone):
+                            slot = native_tones.index(frequency)
+                            check(100 * tone_power(pcm, frequency, skip=0) >= reference[slot],
+                                  f"{work}: {frequency} Hz missing on channel {channel}")
+                        check(tone_power(pcm, own, skip=0) > 100 * tone_power(pcm, opposite, skip=0),
+                              f"{work}: left and right no longer separated on channel {channel}")
+                        check(tone_power(pcm, tone, skip=0) > 10 * tone_power(pcm, other, skip=0),
+                              f"{work}: front-height signal has the wrong frequency on channel {channel}")
 
 
 def check_implicit_lc_boundaries(baseline, patched):
