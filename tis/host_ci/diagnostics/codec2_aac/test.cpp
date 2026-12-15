@@ -49,7 +49,8 @@ struct EldEncoding {
 };
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
                       EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt,
-                      int metadataMode = 0, int programRefDb = 0, bool drcGainProbe = false) {
+                      int metadataMode = 0, int programRefDb = 0, bool drcGainProbe = false,
+                      unsigned pulseSamples = 0) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -97,7 +98,7 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
         for (unsigned i = 0; i < info.frameLength; i++)
             for (int c = 0; c < channels; c++)
                 pcm[i * channels + c] = static_cast<INT_PCM>(
-                    amplitude * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
+                    (pulseSamples && pulseFrame && i >= pulseSamples ? 0 : amplitude) * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
                                     (frame * info.frameLength + i) / rate));
         UCHAR encoded[8192];
         void* input[] = {pcm.data(), &metadata};
@@ -574,6 +575,65 @@ static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& f
             rotating.frame(input, i, i == 21);
         }
         rotating.save(dir, name + "_rotating");
+    }
+}
+
+// 同一のAACを復号中に出力上限だけを変更する。旧workを排出する目的で
+// 復号履歴を失うと、短音が切替直後のworkから欠落する。
+static void checkOutputLimitPulse() {
+    constexpr int kBoundary = 9;
+    constexpr int kWorks = 19;
+    using Frame = std::pair<std::array<int, 3>, std::vector<INT_PCM>>;
+    for (int rate : {32000, 44100, 48000}) {
+        for (int aot : {2, 5}) {
+            for (int signaling : {0, 1, 2}) {
+                if (aot == 2 && signaling != 2) continue;
+                for (int channels : {4, 6}) {
+                    const auto input = encode(aot, channels, rate, signaling, 0, {}, 7,
+                                              0, 0, false, 192);
+                    for (bool adts : {false, true}) {
+                        for (bool resend : {false, true}) {
+                            auto capture = [&](int oldLimit, int newLimit) {
+                                Session session(oldLimit, adts);
+                                session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                std::vector<uint64_t> ids;
+                                for (int i = 0; i < kWorks; ++i) {
+                                    if (i == kBoundary) {
+                                        session.intf->maxChannels = newLimit;
+                                        if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                                    }
+                                    ids.push_back(session.frame(input, i, i == kWorks - 1));
+                                }
+                                std::vector<Frame> output;
+                                for (uint64_t id : ids) {
+                                    need(session.completedFrames.count(id) == 1, "AAC cap pulse work missing");
+                                    const auto &buffers = session.works.at(id)->worklets.front()->output.buffers;
+                                    need(buffers.size() == 1, "AAC cap pulse PCM missing");
+                                    auto view = buffers.front()->data().linearBlocks().front().map().get();
+                                    const auto *pcm = reinterpret_cast<const INT_PCM *>(view.data());
+                                    output.emplace_back(session.formats.at(id),
+                                            std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
+                                }
+                                return output;
+                            };
+                            const int low = channels == 4 ? 3 : 2;
+                            const auto capped = capture(low, low);
+                            const auto native = capture(channels, channels);
+                            for (int first : {low, channels}) {
+                                const int next = first == low ? channels : low;
+                                const auto switched = capture(first, next);
+                                const auto &old = first == low ? capped : native;
+                                const auto &now = first == low ? native : capped;
+                                for (int i = 0; i < kWorks; ++i) {
+                                    const auto &ref = i < kBoundary ? old[i] : now[i];
+                                    need(switched[i] == ref, "AAC cap change lost or displaced PCM");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1599,6 +1659,7 @@ int main(int argc, char** argv) {
         flushedDrain.flushAndResume(stereo48);
         need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
              "drain after flush completed discarded works");
+        checkOutputLimitPulse();
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

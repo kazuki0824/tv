@@ -19,7 +19,8 @@ def run(command, **kwargs):
 
 def prepare(source, destination):
     destination.mkdir(parents=True, exist_ok=True)
-    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp"]:
+    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp",
+                 "AacOutputTransition.h", "AacOutputTransition.cpp"]:
         path = source / name
         if path.exists():
             (destination / name).write_bytes(path.read_bytes())
@@ -1587,8 +1588,20 @@ def main():
         log.parent.mkdir(exist_ok=True)
         log.write_text("#pragma once\n#define ALOGV(...) ((void)0)\n")
         executable = destination / "test"
+        transition = destination / "AacOutputTransition.cpp"
+        extra = []
+        if transition.exists():
+            # 同じFDKアーカイブを使用し、製品と同じ関数境界をラップする。
+            extra = ["-I", str(fdk / "libAACdec/src"), str(transition),
+                     "-Wl,--wrap=pcmDmx_ApplyFrame",
+                     "-Wl,--wrap=_Z16pcmLimiter_ApplyP9TDLimiterPiPsS1_ij",
+                     "-Wl,--wrap=_Z26applyDrcLevelNormalizationP8CDrcInfoPiS1_S1_ijjjjj"]
+            run([compiler, "-std=c++17", "-O2", *includes,
+                 "-I", str(fdk / "libPCMutils/src"), "-fsyntax-only",
+                 str(adapter / "mixguard.cpp")])
         run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
-             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"), str(library), "-o", str(executable)])
+             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"),
+             *extra, str(library), "-o", str(executable)])
         result = destination / "results"
         command = [str(executable), str(result)]
         if name == "baseline":
