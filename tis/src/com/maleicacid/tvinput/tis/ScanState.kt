@@ -43,7 +43,7 @@ sealed class ScanState {
         val generation: Int,
         val purpose: ScanPurpose,
         val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
-        val finalizationDiagnostics: List<String> = emptyList(),
+        val failureDiagnostics: List<String> = emptyList(),
     ) : ScanState()
 
     data class Cancelled(

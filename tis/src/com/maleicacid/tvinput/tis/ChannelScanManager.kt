@@ -270,13 +270,13 @@ object ChannelScanManager {
                 "scanned=${result.scanned} diagnostics=${result.diagnostics} " +
                 "publicationFailures=${terminal.publicationFailures} rollbackFailure=$rollback",
         )
-        val finalizationDetail = terminal.commitFailureDetail ?: reason.takeIf { rollback != null }
+        val diagnostics = listOfNotNull(reason.takeIf { rollback != null }, terminal.failureDetail, rollback)
         return ScanState.Failed(
             if (rollback == null) reason else "新規登録の取り消しに失敗しました。",
             generation,
             purpose,
             terminal.publicationFailures,
-            listOfNotNull(finalizationDetail, rollback).filter(String::isNotBlank),
+            diagnostics.filter(String::isNotBlank),
         )
     }
 
@@ -602,7 +602,16 @@ object ChannelScanManager {
         failure: Throwable? = null,
     ) {
         if (activeTask.get() !== task || task.cancelRequested.get()) return
-        val terminal = failure?.let { ScanState.Failed(it.message ?: "不明な例外", task.generation, task.purpose) }
+        val terminal =
+            failure?.let {
+                val detail = it.message?.takeUnless(String::isBlank) ?: it.javaClass.name
+                ScanState.Failed(
+                    "走査の準備に失敗しました。",
+                    task.generation,
+                    task.purpose,
+                    failureDiagnostics = listOf(detail),
+                )
+            }
         setState(terminal ?: ScanState.Idle(task.generation))
     }
 

@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.media.tv.ITvInputManager
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
+import android.media.tv.tuner.Tuner
 import android.os.Looper
 import android.os.SystemClock
 import android.os.TransactionTooLargeException
@@ -639,13 +640,20 @@ class SetupInputCheckTest : SetupActivityTest() {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun visibilityCommitFailureKeepsTheReleaseWarningAboveTheLongDetails() {
-        val details = List(25) { "初期可視化の確定に失敗した行 ${it + 1}" }
-        val error = OperationApplicationException(details.joinToString("\n"))
-        val terminal = ChannelScanController.setupVisibilityCommitFailure(error)
-        val result = ChannelScanController.ScanResult(1, 3, emptyList(), terminal = terminal)
-        val failure = ChannelScanManager.setupScanState(7, result) as ScanState.Failed
-        verifyLongProviderFailure(failure, "初期可視化に失敗", details)
+    fun scanFailuresKeepTheReleaseWarningAboveTheLongDetails() {
+        val details = List(25) { "SDK error line ${it + 1}" }
+        val message = details.joinToString("\n")
+        val failures =
+            listOf(
+                ChannelScanController.setupVisibilityCommitFailure(OperationApplicationException(message)),
+                ChannelScanController.setupTuneFailure("選局に失敗しました", Tuner.RESULT_UNAVAILABLE, message),
+                ChannelScanController.setupScanInternalFailure(IllegalStateException(message)),
+            )
+        for (terminal in failures) {
+            val result = ChannelScanController.ScanResult(1, 3, emptyList(), terminal = terminal)
+            val failure = ChannelScanManager.setupScanState(7, result) as ScanState.Failed
+            verifyLongProviderFailure(failure, terminal.detail, details)
+        }
     }
 
     private fun verifyLongProviderFailure(

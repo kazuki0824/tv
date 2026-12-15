@@ -238,7 +238,7 @@ class SetupActivity :
                             val service = it.serviceKey?.let { key -> "$key " }.orEmpty()
                             "$service${it.operation}: ${it.message}"
                         }
-                    (state.finalizationDiagnostics + publication).joinToString("\n")
+                    (state.failureDiagnostics + publication).joinToString("\n")
                 }
 
                 else -> {

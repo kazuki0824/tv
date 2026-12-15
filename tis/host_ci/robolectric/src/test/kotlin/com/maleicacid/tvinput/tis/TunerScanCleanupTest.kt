@@ -245,9 +245,10 @@ class TunerScanCleanupTest {
     ) {
         val manager = ChannelScanManager
         val worker = CompletableFuture<Thread>()
+        val failureDetail = List(25) { "初期化失敗 ${it + 1}" }.joinToString("\n")
         SiEngineBoundary.onCreate = {
             worker.complete(Thread.currentThread())
-            error("初期化失敗")
+            error(failureDetail)
         }
         val finished = mutableListOf<Int>()
         val running =
@@ -269,6 +270,8 @@ class TunerScanCleanupTest {
             check(state == ScanState.Cancelled(running.generation, purpose))
         } else {
             check(state is ScanState.Failed && state.generation == running.generation && state.purpose == purpose)
+            check(state.message == "走査の準備に失敗しました。")
+            check(state.failureDiagnostics == listOf(failureDetail))
         }
     }
 

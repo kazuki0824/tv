@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.OperationApplicationException
 import android.content.pm.ProviderInfo
 import android.media.tv.TvContract
+import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
@@ -48,6 +49,8 @@ import java.util.concurrent.TimeUnit
     ],
 )
 class RealTsConsecutiveScanTest {
+    private val longTuneFailure = List(25) { "SDK error line ${it + 1}" }.joinToString("\n")
+
     @Test(timeout = 60000)
     fun consecutiveCandidatesRegisterTheSameTransport() = scanPair(false)
 
@@ -166,9 +169,9 @@ class RealTsConsecutiveScanTest {
             if (rejectRollback) {
                 val failed = ChannelScanManager.setupScanState(1, result) as ScanState.Failed
                 assertTrue(failed.message, "新規登録の取り消しに失敗" in failed.message)
-                assertTrue("局の取り消しを拒否" in failed.finalizationDiagnostics)
+                assertTrue("局の取り消しを拒否" in failed.failureDiagnostics)
                 val cause = if (cancelDuringPublication) "設定スキャン中止" else "スキャン結果の登録に失敗"
-                assertTrue(failed.finalizationDiagnostics.any { cause in it })
+                assertTrue(failed.failureDiagnostics.any { cause in it })
                 assertEquals(terminal.publicationFailures, failed.publicationFailures)
                 assertEquals(if (rejectChannel) 2 else 3, rows.size)
             } else {
@@ -331,25 +334,39 @@ class RealTsConsecutiveScanTest {
         val cause =
             when (failure) {
                 ScanTerminalOutcome.RESOURCE_LOST -> "TUNER_RESOURCE_LOST"
-                ScanTerminalOutcome.INTERNAL_FAILURE -> "初期可視化を拒否"
+                ScanTerminalOutcome.INTERNAL_FAILURE -> "初期可視化に失敗"
                 else -> "選局に失敗"
             }
+        val sdkDetail =
+            when (failure) {
+                ScanTerminalOutcome.INTERNAL_FAILURE -> {
+                    val detail = checkNotNull(terminal.failureDetail)
+                    assertTrue(detail, detail.startsWith("Expected 1 rows but actual 0"))
+                    detail
+                }
+
+                ScanTerminalOutcome.TUNE_REJECTED -> {
+                    longTuneFailure
+                }
+
+                else -> {
+                    null
+                }
+            }
+        assertEquals(sdkDetail, terminal.failureDetail)
         if (rejectRollback) {
             assertTrue("新規登録の取り消しに失敗" in state.message)
-            assertTrue("局の取り消しを拒否" in state.finalizationDiagnostics)
-            assertTrue(state.finalizationDiagnostics.any { cause in it })
-            assertTrue(state.finalizationDiagnostics.none { "進捗通知失敗" in it })
+            val primary = state.failureDiagnostics.first()
+            assertTrue(cause in primary)
+            assertEquals(listOfNotNull(primary, sdkDetail, "局の取り消しを拒否"), state.failureDiagnostics)
             assertEquals(3, rows.size)
         } else {
-            if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
-                assertTrue("初期可視化に失敗" in state.message)
-                assertTrue(cause !in state.message)
-                assertTrue(state.finalizationDiagnostics.single().startsWith(cause))
-            } else {
-                assertTrue(state.finalizationDiagnostics.isEmpty())
-                assertTrue(cause in state.message)
-            }
+            assertTrue(cause in state.message)
+            assertEquals(listOfNotNull(sdkDetail), state.failureDiagnostics)
             assertTrue(rows.isEmpty())
+        }
+        if (failure == ScanTerminalOutcome.TUNE_REJECTED) {
+            assertTrue("結果コード=${Tuner.RESULT_UNAVAILABLE}" in terminal.detail)
         }
     }
 
@@ -365,7 +382,7 @@ class RealTsConsecutiveScanTest {
         return scan.startInitialScan(plan) {
             updates += it
             if (failure == ScanTerminalOutcome.TUNE_REJECTED && it.candidate == candidates.last()) {
-                TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = false
+                TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { error(longTuneFailure) }
             }
             // 進捗を受け取った側が失敗しても、選局・公開・取り消しのいずれも中断させない。
             if (failure != null || it.candidate == null) error("進捗通知失敗")
@@ -392,6 +409,15 @@ class RealTsConsecutiveScanTest {
         rejectRollback: Boolean,
     ): TvProviderVisibilityTransactionTest.VisibilityProvider =
         object : TvProviderVisibilityTransactionTest.VisibilityProvider() {
+            private var rejectVisibility = false
+
+            override fun update(
+                uri: Uri,
+                values: ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+            ): Int = if (rejectVisibility) 0 else super.update(uri, values, selection, selectionArgs)
+
             override fun insert(
                 uri: Uri,
                 values: ContentValues?,
@@ -411,7 +437,12 @@ class RealTsConsecutiveScanTest {
             override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
                 if (failure == ScanTerminalOutcome.INTERNAL_FAILURE && operations.all { it.isUpdate }) {
                     assertEquals(2, operations.size)
-                    throw OperationApplicationException("初期可視化を拒否")
+                    rejectVisibility = true
+                    try {
+                        return super.applyBatch(operations)
+                    } finally {
+                        rejectVisibility = false
+                    }
                 }
                 if (publicationFailure?.rejectRollback == true && operations.any { it.isDelete }) {
                     throw OperationApplicationException("局の取り消しを拒否")
