@@ -14,6 +14,7 @@ import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
 import android.media.tv.tuner.frontend.FrontendInfo
 import android.media.tv.tuner.frontend.FrontendSettings
+import android.media.tv.tuner.frontend.ScanCallback
 import android.media.tv.tunerresourcemanager.ITunerResourceManager
 import android.media.tv.tunerresourcemanager.TunerResourceManager
 import android.net.Uri
@@ -23,6 +24,7 @@ import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
+import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
@@ -531,7 +533,7 @@ class TunerFrontendLeaseTransitionTest {
             check(controller.tuneForScan(satellite()).success)
             val oldSdk = checkNotNull(NativeTuner.current)
             check(oldSdk.filters.isNotEmpty())
-            val selected = controller.prepareBsCandidateSource()
+            val selected = checkNotNull(controller.prepareBsCandidateSource())
             check(selected.success)
             check(oldSdk.fullClosed == 1)
             check(oldSdk.closed == 1)
@@ -643,12 +645,51 @@ class TunerFrontendLeaseTransitionTest {
         )
     }
 
+    @Test
+    fun setupCancellationDuringOldTunerReleaseSkipsReplacementAcrossBands() {
+        val bs = JapanIsdbScanPlan.isdbsBsBands().first()
+        for (step in listOf("clearOnTuneEventListener", "closeFrontend", "close")) {
+            verifyCancelledTunerReplacement(step) { check(it.prepareBsCandidateSource() == null) }
+        }
+        verifyCancelledTunerReplacement("close") { check(!it.discoverIsdbsStreamIds(bs).success) }
+        verifyCancelledTunerReplacement("close") {
+            val outcome = it.tuneForScan(satellite())
+            check(!outcome.success && "設定スキャン中止" in outcome.message)
+        }
+    }
+
+    private fun verifyCancelledTunerReplacement(
+        releaseStep: String,
+        select: (TunerController) -> Unit,
+    ) {
+        var cancelled = false
+        NativeTuner.instances.clear()
+        NativeTuner.successfulTunes = true
+        try {
+            TunerController(RuntimeEnvironment.getApplication(), "setup", isSetupCancelled = { cancelled }).use { controller ->
+                check(controller.tuneForScan(terrestrial()).success)
+                val first = NativeTuner.instances.single()
+                first.onReleaseStep = { if (it == releaseStep) cancelled = true }
+                select(controller)
+                check(cancelled && NativeTuner.instances.single() === first)
+                check(first.closeCalls == 1 && first.fullClosed == 1 && first.trm.frontendReleases == 1)
+                check(first.applied.isEmpty() && first.scanned.isEmpty())
+                check(first.requested == listOf(FrontendSettings.TYPE_ISDBT))
+            }
+            check(NativeTuner.instances.single().closeCalls == 1)
+        } finally {
+            NativeTuner.successfulTunes = false
+        }
+    }
+
     @Implements(Tuner::class)
     class NativeTuner {
         @RealObject private lateinit var actual: Tuner
 
         val requested = mutableListOf<Int>()
         val scanned = mutableListOf<Int>()
+        var onScan: ((Executor, ScanCallback) -> Unit)? = null
+        var scanStops = 0
         var closed = 0
         var frontendCloseResult = Tuner.RESULT_SUCCESS
         private var frontendClientClosed = false
@@ -657,15 +698,20 @@ class TunerFrontendLeaseTransitionTest {
         fun frontendHandle(): Int? = ReflectionHelpers.getField(actual, "mFrontendHandle")
 
         var sectionFilterCount = 32
+        var onSectionCapacity: (() -> Unit)? = null
         var sectionFilterCapacityReached: () -> Boolean = { false }
         var fullClosed = 0
         var failNextFullClose = false
         var oneShotClosed = false
         var closeCalls = 0
         var clearTuneListenerCalls = 0
+        var onReleaseStep: ((String) -> Unit)? = null
         val filters = mutableListOf<Filter>()
         val filterCallbacks = mutableMapOf<Filter, FilterCallback>()
         val applied = mutableListOf<Int>()
+        var frontendCapabilities = mapOf(7 to intArrayOf())
+        var onFrontendList: (() -> Unit)? = null
+        var applyResult: (Int) -> Int = { Tuner.RESULT_SUCCESS }
         private var heldType: Int? = null
 
         companion object {
@@ -673,6 +719,7 @@ class TunerFrontendLeaseTransitionTest {
             val instances = mutableListOf<NativeTuner>()
             var successfulTunes = false
             var failNextConstruction = false
+            var onConstruction: ((NativeTuner) -> Unit)? = null
             var onTuneRequest: (() -> Unit)? = null
         }
 
@@ -701,18 +748,29 @@ class TunerFrontendLeaseTransitionTest {
             ReflectionHelpers.setField(actual, "mTunerResourceManager", manager)
             current = this
             instances += this
+            onConstruction?.invoke(this)
         }
 
+        private var notifyResourceLost: (() -> Unit)? = null
+
+        val hasResourceLostListener: Boolean get() = notifyResourceLost != null
+
+        fun loseResources() = checkNotNull(notifyResourceLost).invoke()
+
+        fun hasTuneListener(): Boolean = ReflectionHelpers.getField<Any?>(actual, "mOnTuneEventListener") != null
+
         @Implementation
-        @Suppress("UNUSED_PARAMETER")
         fun setResourceLostListener(
             executor: Executor,
             listener: Tuner.OnResourceLostListener,
-        ) = Unit
+        ) {
+            notifyResourceLost = { executor.execute { listener.onResourceLost(actual) } }
+        }
 
         @Implementation
         fun clearOnTuneEventListener() {
             clearTuneListenerCalls++
+            onReleaseStep?.invoke("clearOnTuneEventListener")
             // Java側のリスナ解除は元のSDK実装で行い、監視による振舞いの変更を避ける。
             Shadow.directlyOn<Void, Tuner>(actual, Tuner::class.java, "clearOnTuneEventListener")
         }
@@ -729,25 +787,25 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        // SDKの固定signatureにexecutor/callbackが必要だが、開始失敗fixtureではcallbackを発火しない。
-        // 未使用引数を理由に余計なcallback状態・fake eventを保持しない。
-        @Suppress("UNUSED_PARAMETER")
         fun scan(
             settings: FrontendSettings,
             scanType: Int,
             executor: Executor,
-            callback: android.media.tv.tuner.frontend.ScanCallback,
+            callback: ScanCallback,
         ): Int {
             check(scanType == Tuner.SCAN_TYPE_AUTO)
             check(heldType == null || heldType == settings.type) { "SDKでは異種frontendを同一Tunerで探索できません" }
             scanned += settings.type
             heldType = settings.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
-            return Tuner.RESULT_UNAVAILABLE
+            val deliver = onScan ?: return Tuner.RESULT_UNAVAILABLE
+            deliver(executor, callback)
+            return Tuner.RESULT_SUCCESS
         }
 
         @Implementation
         fun getDemuxCapabilities(): DemuxCapabilities {
+            onSectionCapacity?.invoke()
             val constructor = DemuxCapabilities::class.java.declaredConstructors.single { it.parameterCount == 14 }
             constructor.isAccessible = true
             return constructor.newInstance(
@@ -803,9 +861,10 @@ class TunerFrontendLeaseTransitionTest {
         fun getAvailableFrontendInfos(): List<FrontendInfo> {
             val constructor = FrontendInfo::class.java.declaredConstructors.single { it.parameterCount == 10 }
             constructor.isAccessible = true
-            val info =
+            onFrontendList?.invoke()
+            return frontendCapabilities.map { (id, capabilities) ->
                 constructor.newInstance(
-                    7,
+                    id,
                     FrontendSettings.TYPE_ISDBS,
                     1_000_000_000L,
                     2_000_000_000L,
@@ -813,27 +872,33 @@ class TunerFrontendLeaseTransitionTest {
                     0,
                     0L,
                     0,
-                    intArrayOf(),
+                    capabilities,
                     null,
                 ) as FrontendInfo
-            return listOf(info)
+            }
         }
 
         @Implementation
         fun applyFrontend(info: FrontendInfo): Int {
             check(fullClosed == 0 && heldType == null)
+            applied += info.type
+            val result = applyResult(info.id)
+            if (result != Tuner.RESULT_SUCCESS) return result
             heldType = info.type
             ReflectionHelpers.setField(actual, "mFrontendHandle", 17)
-            applied += info.type
             return Tuner.RESULT_SUCCESS
         }
 
         @Implementation
-        fun cancelScanning(): Int = Tuner.RESULT_SUCCESS
+        fun cancelScanning(): Int {
+            scanStops++
+            return Tuner.RESULT_SUCCESS
+        }
 
         @Implementation
         fun closeFrontend() {
             closed++
+            onReleaseStep?.invoke("closeFrontend")
             // 公開closeFrontend/releaseFrontendのnative失敗→TRM解放順は実SDKのJavaを実行する。
             Shadow.directlyOn<Void, Tuner>(actual, Tuner::class.java, "closeFrontend")
             heldType = null
@@ -851,6 +916,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun close() {
             closeCalls++
+            onReleaseStep?.invoke("close")
             if (oneShotClosed) return // Android 15: 2回目以降のcloseはno-op
             // SDK jarの版差に依存せず、対象LineageOS 22.1 close() finallyの不可逆性をモデル化する。
             oneShotClosed = true
@@ -896,6 +962,7 @@ class TunerFrontendLeaseTransitionTest {
 
         var closes = 0
         var rejectClose = false
+        var onClose: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
         lateinit var configuration: FilterConfiguration
@@ -959,6 +1026,7 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun nativeClose(): Int {
             closes++
+            onClose?.invoke()
             if (rejectClose) return Tuner.RESULT_UNKNOWN_ERROR
             pending.clear()
             return Tuner.RESULT_SUCCESS
@@ -968,9 +1036,19 @@ class TunerFrontendLeaseTransitionTest {
     // SectionIngestController本体を実行する。Native SI parserだけは既存host回帰と分離。
     @Implements(AribSiEngine::class)
     class SiEngineBoundary {
+        @RealObject private lateinit var engine: AribSiEngine
+
+        @Implementation
+        fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
+            onRegistrationSnapshot?.invoke()
+            return Shadow.directlyOn(engine, AribSiEngine::class.java, "tryServiceRegistrationSnapshot")
+        }
+
         @Implementation(methodName = "__constructor__")
         @Suppress("UNUSED_PARAMETER")
-        fun construct(context: Context) = Unit
+        fun construct(context: Context) {
+            onCreate?.invoke()
+        }
 
         @Implementation
         fun ingestSection(
@@ -995,7 +1073,15 @@ class TunerFrontendLeaseTransitionTest {
         fun pmtPidsForSectionFilters(): Set<TsPid> = emptySet()
 
         @Implementation
-        fun close() = Unit
+        fun close() {
+            onClose?.invoke()
+        }
+
+        companion object {
+            var onCreate: (() -> Unit)? = null
+            var onClose: (() -> Unit)? = null
+            var onRegistrationSnapshot: (() -> Unit)? = null
+        }
     }
 
     companion object {

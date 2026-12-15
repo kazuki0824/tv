@@ -93,14 +93,11 @@ class ScanPlanPolicyTest {
                 scanned = 1,
                 published = 0,
                 diagnostics = emptyList(),
-                terminal =
-                    ChannelScanController.ScanTerminal(
-                        ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED,
-                        "選局に失敗しました result=3 InvalidLifecycle",
-                    ),
+                terminal = ChannelScanController.setupTuneFailure("選局に失敗しました", 3, "InvalidLifecycle"),
             )
         check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.TUNE_REJECTED)
-        check(result.terminal.detail.contains("InvalidLifecycle"))
+        check(result.terminal.detail == "選局に失敗しました（結果コード=3）。")
+        check(result.terminal.failureDetail == "InvalidLifecycle")
     }
 
     @Test

@@ -2,9 +2,13 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.app.JobSchedulerImpl
+import android.app.job.JobInfo
 import android.app.job.JobParameters
+import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.database.MatrixCursor
 import android.media.tv.ITvInputManager
@@ -26,12 +30,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowJobScheduler
 import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -67,6 +75,90 @@ class ScanCancellationProviderTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    @Config(application = TunerScanCleanupTest.FailingUserService::class)
+    fun userUnlockLookupFailureKeepsBootWorkPendingAndFinishesTheJob() {
+        val app = RuntimeEnvironment.getApplication() as TunerScanCleanupTest.FailingUserService
+        val service = Robolectric.buildService(BootEpgSyncJobService::class.java).create().get()
+        val scheduler = checkNotNull(app.getSystemService(JobScheduler::class.java))
+        val params = Shadow.newInstanceOf(JobParameters::class.java)
+        val unlockReceiver = UserUnlockDrainReceiver("TEST_USER_UNLOCKED")
+        val unlock = Intent(Intent.ACTION_USER_UNLOCKED)
+        app.failLookup = true
+        try {
+            unlockReceiver.onReceive(app, unlock)
+            assertFalse(service.onStartJob(params))
+            assertEquals(0, app.lookups.get())
+
+            EpgBootSyncReceiver().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+            unlockReceiver.onReceive(app, unlock)
+            assertEquals(2, app.lookups.get())
+            assertEquals(null, scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+
+            assertTrue(service.onStartJob(params))
+            val drained = CountDownLatch(1)
+            ChannelScanManager.prepareEpgRefresh { drained.countDown() }
+            assertTrue(drained.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            val shadow = Shadow.extract<ShadowJobService>(service)
+            assertTrue(shadow.getIsJobFinished())
+            assertTrue(shadow.getIsRescheduleNeeded())
+            assertEquals(3, app.lookups.get())
+            assertTrue(DirectBootGuard.isPending(app))
+            assertEquals("USER_STATE_UNAVAILABLE", DirectBootGuard.pendingState(app).lastSkippedReason)
+        } finally {
+            app.failLookup = false
+        }
+    }
+
+    @Implements(value = JobSchedulerImpl::class, isInAndroidSdk = false)
+    class RecordingBootScheduler : ShadowJobScheduler.ShadowJobSchedulerImpl() {
+        val firstLookup = CountDownLatch(1)
+        val registrations = AtomicInteger()
+        private val emptyLookups = CountDownLatch(2)
+
+        @Implementation
+        override fun getPendingJob(jobId: Int): JobInfo? {
+            val existing = super.getPendingJob(jobId)
+            if (jobId == BootEpgSyncScheduler.JOB_ID && existing == null) {
+                firstLookup.countDown()
+                emptyLookups.countDown()
+                // 排他がなければ、両方が未登録と読んでから登録へ進む。
+                emptyLookups.await(3, TimeUnit.SECONDS)
+            }
+            return existing
+        }
+
+        @Implementation
+        override fun schedule(job: JobInfo): Int {
+            if (job.id == BootEpgSyncScheduler.JOB_ID) registrations.incrementAndGet()
+            return super.schedule(job)
+        }
+    }
+
+    @Test
+    @Config(shadows = [RecordingBootScheduler::class])
+    fun concurrentBootSchedulingKeepsTheFirstRegisteredJob() {
+        val app = RuntimeEnvironment.getApplication()
+        val scheduler = checkNotNull(app.getSystemService(JobScheduler::class.java))
+        val recorder = Shadow.extract<RecordingBootScheduler>(scheduler)
+        shadowOf(checkNotNull(app.getSystemService(UserManager::class.java))).setUserUnlocked(true)
+        DirectBootGuard.deferPending(app, "TEST_BOOT_PENDING")
+        val first = FutureTask { BootEpgSyncScheduler.scheduleIfEligible(app, "SCAN_RELEASED") }
+        val second = FutureTask { BootEpgSyncScheduler.scheduleIfEligible(app, "USER_UNLOCKED") }
+        Thread(first).start()
+        check(recorder.firstLookup.await(5, TimeUnit.SECONDS))
+        Thread(second).start()
+        assertEquals(BootEpgSyncScheduler.ScheduleResult.SCHEDULED, first.get(5, TimeUnit.SECONDS))
+        assertEquals(BootEpgSyncScheduler.ScheduleResult.ALREADY_SCHEDULED, second.get(5, TimeUnit.SECONDS))
+        assertEquals(1, recorder.registrations.get())
+        val existing = checkNotNull(scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+        val registered = BootEpgSyncScheduler.scheduleIfEligible(app, "BOOT")
+        assertEquals(BootEpgSyncScheduler.ScheduleResult.ALREADY_SCHEDULED, registered)
+        assertTrue(existing === scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+        assertEquals(1, recorder.registrations.get())
     }
 
     @Test
@@ -172,9 +264,15 @@ class ScanCancellationProviderTest {
             assertEquals(1, queries.get())
             assertEquals(before + 1, generation.get())
         } finally {
-            service.onStopJob(params)
-            app.removeSystemService(Context.TV_INPUT_SERVICE)
-            provider.database.close()
+            try {
+                service.onStopJob(params)
+                val released = CountDownLatch(1)
+                ChannelScanManager.prepareEpgRefresh { released.countDown() }
+                assertTrue(released.await(5, TimeUnit.SECONDS))
+            } finally {
+                app.removeSystemService(Context.TV_INPUT_SERVICE)
+                provider.database.close()
+            }
         }
     }
 
@@ -278,6 +376,8 @@ class ScanCancellationProviderTest {
         owner.set(run)
         check(taskOwner.compareAndSet(null, task))
         try {
+            val running = ScanState.Running(0L, task.generation, task.purpose)
+            ReflectionHelpers.setField(ChannelScanManager, "state", running)
             service.onStopJob(params(18))
             check(owner.get() === run && !task.cancelRequested.get())
             // 完了通知がメインスレッドに届く前に、同じジョブの停止が届く。
@@ -293,6 +393,7 @@ class ScanCancellationProviderTest {
             check(stopped.get() && task.cancelRequested.get() && owner.get() == null)
             val next = ChannelScanManager.ActiveScanTask(10, ScanPurpose.PERIODIC_EPG_REFRESH, service)
             taskOwner.set(next)
+            ReflectionHelpers.setField(ChannelScanManager, "state", running.copy(generation = next.generation))
             service.onStopJob(stop)
             shadowOf(Looper.getMainLooper()).idle()
             assertFalse(next.cancelRequested.get())
@@ -394,6 +495,144 @@ class ScanCancellationProviderTest {
                 controller.close()
                 engine.close()
             }
+        }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class BootEpgCompletionRaceTest {
+    @Test
+    fun releasingTheScanOnRetryRechecksPendingBootWorkForEveryPurpose() {
+        val context = RuntimeEnvironment.getApplication()
+        shadowOf(checkNotNull(context.getSystemService(UserManager::class.java))).setUserUnlocked(true)
+        val scheduler = checkNotNull(context.getSystemService(JobScheduler::class.java))
+        val manager = ChannelScanManager
+        for (purpose in ScanPurpose.entries) {
+            scheduler.cancel(BootEpgSyncScheduler.JOB_ID)
+            withBootTask(context, purpose) { task ->
+                val terminal = ScanState.Cancelled(task.generation, task.purpose)
+                ReflectionHelpers.setField(manager, "state", terminal)
+                var attempts = 0
+                task.engine = AutoCloseable { check(++attempts == 2) { "一時的な解放失敗" } }
+                val released =
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        manager,
+                        "finishScanIfCurrent",
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, task.generation),
+                    )
+                assertFalse(released)
+                assertEquals(null, scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+                assertEquals(null, manager.startIfIdle(context, "test", terminal))
+                val drained = CountDownLatch(1)
+                manager.prepareEpgRefresh { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
+                assertEquals(2, attempts)
+                assertEquals(ChannelScanManager.ReleaseStatus.NONE, manager.currentSnapshot().releaseStatus)
+                checkNotNull(scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+            }
+        }
+        scheduler.cancel(BootEpgSyncScheduler.JOB_ID)
+    }
+
+    @Test
+    fun liveStartOnlyDefersBootWorkWhenCancellationIsAccepted() {
+        val context = RuntimeEnvironment.getApplication()
+        for (completed in listOf(false, true)) {
+            withBootTask(context) { task ->
+                val manager = ChannelScanManager
+                if (completed) completeBootScan(task, noEit = false)
+                manager.beginLiveSessionCreation()
+                try {
+                    assertEquals(!completed, task.cancelRequested.get())
+                    assertEquals(!completed, DirectBootGuard.isPending(context))
+                } finally {
+                    manager.finishLiveSessionCreation(context)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun jobStopDoesNotRescheduleBootWorkCompletedWhileCancellationWaits() {
+        for (noEit in listOf(false, true)) {
+            val service = Robolectric.buildService(BootEpgSyncJobService::class.java).create().get()
+            withBootTask(service.applicationContext) { task ->
+                val params = Shadow.newInstanceOf(JobParameters::class.java)
+                bindRunningJobFixture(service, params, task)
+                val stop = FutureTask { service.onStopJob(params) }
+                val worker = Thread(stop)
+                synchronized(ChannelScanManager) {
+                    worker.start()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    while (worker.stackTrace.none { it.methodName == "cancelIfCurrent" }) {
+                        check(System.nanoTime() < deadline)
+                        Thread.yield()
+                    }
+                    completeBootScan(task, noEit)
+                }
+                assertFalse(stop.get(5, TimeUnit.SECONDS))
+                assertFalse(DirectBootGuard.isPending(service))
+                assertFalse(task.cancelRequested.get())
+            }
+        }
+    }
+
+    private fun completeBootScan(
+        task: ChannelScanManager.ActiveScanTask,
+        noEit: Boolean,
+    ) {
+        val targets = setOf(ServiceKey(1, 2, 3))
+        val result =
+            ChannelScanController.ScanResult(
+                scanned = 1,
+                published = if (noEit) 0 else 1,
+                diagnostics = emptyList(),
+                committedServiceKeys = if (noEit) emptySet() else targets,
+                servicesWithoutRequestedEit = if (noEit) targets else emptySet(),
+            )
+        check(ChannelScanManager.finishBootTargets(task.context, targets, result))
+        val completed = ScanState.Completed(result, task.generation, task.purpose)
+        ReflectionHelpers.setField(ChannelScanManager, "state", completed)
+    }
+
+    private fun bindRunningJobFixture(
+        service: BootEpgSyncJobService,
+        params: JobParameters,
+        task: ChannelScanManager.ActiveScanTask,
+    ) {
+        val cls = BootEpgSyncJobService::class.java.declaredClasses.single { it.simpleName == "RunContext" }
+        val ctor = cls.declaredConstructors.single { it.parameterCount == 5 }.apply { isAccessible = true }
+        val run =
+            ctor.newInstance(
+                params,
+                AtomicBoolean(),
+                AtomicBoolean(),
+                AtomicInteger(task.generation),
+                AtomicReference<Any?>(),
+            )
+        ReflectionHelpers.getField<AtomicReference<Any?>>(service, "activeRun").set(run)
+    }
+
+    private fun withBootTask(
+        context: Context,
+        purpose: ScanPurpose = ScanPurpose.BOOT_EPG_SYNC,
+        verify: (ChannelScanManager.ActiveScanTask) -> Unit,
+    ) {
+        val manager = ChannelScanManager
+        val owner =
+            ReflectionHelpers.getField<AtomicReference<ChannelScanManager.ActiveScanTask?>>(manager, "activeTask")
+        val previous = manager.currentState()
+        val task = ChannelScanManager.ActiveScanTask(7, purpose, context)
+        check(owner.compareAndSet(null, task))
+        try {
+            DirectBootGuard.markBootEpgSyncRequested(context, "test")
+            ReflectionHelpers.setField(manager, "state", ScanState.Running(0L, task.generation, task.purpose))
+            verify(task)
+        } finally {
+            owner.set(null)
+            ReflectionHelpers.setField(manager, "state", previous)
+            DirectBootGuard.clearPending(context)
         }
     }
 }

@@ -190,7 +190,7 @@ class TisReviewBoundaryTest {
             }.exceptionOrNull()
         check(failure is java.lang.reflect.InvocationTargetException && failure.cause is IllegalStateException)
         check(rollbackIds == setOf(1L) && store.channels.keys == rollbackIds)
-        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()).isSuccess)
+        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()) == TvProviderWriter.SetupFinalization())
         check(store.channels.isEmpty())
     }
 
@@ -296,7 +296,7 @@ class TisReviewBoundaryTest {
         check(nowMs == 56_000L && attempts == 60)
         val terminal = ChannelScanController.setupScanInternalFailure(failure)
         check(terminal.outcome == ChannelScanController.ScanTerminalOutcome.INTERNAL_FAILURE)
-        check(terminal.detail.contains("最終SI snapshot"))
+        check("最終SI snapshot" !in terminal.detail && terminal.failureDetail == failure.message)
         check(
             ChannelScanController.initialScanTerminal(
                 cancelled = false,

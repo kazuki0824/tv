@@ -55,6 +55,9 @@ class ChannelScanController(
     data class ScanTerminal(
         val outcome: ScanTerminalOutcome,
         val detail: String = "",
+        val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
+        val rollbackFailure: String? = null,
+        val failureDetail: String? = null,
     )
 
     data class ScanResult(
@@ -153,6 +156,8 @@ class ChannelScanController(
             context,
             inputId,
             tunerPriorityHintUseCase(scanPurpose),
+            isSetupCancelled = { scanPurpose == ScanPurpose.SETUP_SCAN && cancelRequested.get() },
+            isInitialTunerCancelled = cancelRequested::get,
         )
     private val ingestController = SectionIngestController(engine)
     private val tvProviderWriter = TvProviderWriter(context, inputId)
@@ -190,7 +195,15 @@ class ChannelScanController(
         "LoopWithTooManyJumpStatements",
         "MaxLineLength",
     )
-    fun startInitialScan(candidates: List<ScanCandidate> = JapanIsdbScanPlan.defaultInitialScan()): ScanResult {
+    fun startInitialScan(
+        candidates: List<ScanCandidate> = JapanIsdbScanPlan.defaultInitialScan(),
+        onProgress: (SetupScanProgress) -> Unit = {},
+    ): ScanResult {
+        fun reportProgress(progress: SetupScanProgress) {
+            runCatching { onProgress(progress) }
+                .onFailure { Log.w(LogTags.TIS, "設定スキャンの進捗通知に失敗しました", it) }
+        }
+
         terminalCancelObserved = cancelled.get()
         resetResourceLostState()
         skippedUnresolvedTransportCount = 0
@@ -198,6 +211,7 @@ class ChannelScanController(
         var published = 0
         var successfulCandidates = 0
         var scannedCandidates = 0
+        var completedChannels = 0
         var terminalFailure: ScanTerminal? = null
         val insertedChannelIds = linkedSetOf<Long>()
         val initialBrowsablePendingChannelIds = linkedSetOf<Long>()
@@ -221,10 +235,11 @@ class ChannelScanController(
                     }
                 metricsGeneration = tune.generation
                 if (!tune.success) {
+                    if (cancelled.get()) return false
                     val message = "選局に失敗しました result=${tune.resultCode} ${tune.message}"
                     diagnostics += ScanDiagnostic(candidate, message)
                     Log.w(LogTags.TIS, "scan tune rejected candidate=$candidate $message")
-                    terminalFailure = ScanTerminal(ScanTerminalOutcome.TUNE_REJECTED, message)
+                    terminalFailure = setupTuneFailure("選局に失敗しました", tune.resultCode, tune.message)
                     return false
                 }
                 val candidateLossBaseline = checkNotNull(lossBaseline) { "成功選局でSection解析境界を通過していません" }
@@ -291,18 +306,23 @@ class ChannelScanController(
         try {
             scanLoop@ for (candidate in candidates) {
                 if (cancelled.get() || terminalResourceLostObserved) break
+                // BSの探索と同一周波数の全TSを合わせて一つの物理チャンネルとして数える。
+                reportProgress(SetupScanProgress(completedChannels, candidates.size, candidate))
+                if (cancelled.get() || terminalResourceLostObserved) break
                 val executionCandidates =
                     if (
                         candidate.kind == ScanCandidateKind.ISDB_S_BS &&
                         candidate.streamSelector == com.maleicacid.tvinput.common.StreamSelector.NONE
                     ) {
                         if (bsCandidateSource == null) {
-                            val selection = tunerController.prepareBsCandidateSource()
+                            val selection = tunerController.prepareBsCandidateSource() ?: break@scanLoop
+                            if (cancelled.get() || terminalResourceLostObserved) break@scanLoop
                             if (!selection.success) {
                                 val message =
                                     "BS frontend選択に失敗しました result=${selection.resultCode} message=${selection.message}"
                                 diagnostics += ScanDiagnostic(candidate, message)
-                                terminalFailure = ScanTerminal(ScanTerminalOutcome.TUNE_REJECTED, message)
+                                terminalFailure =
+                                    setupTuneFailure("BSフロントエンドの選択に失敗しました", selection.resultCode, selection.message)
                                 break@scanLoop
                             }
                             bsCandidateSource = requireNotNull(selection.source)
@@ -310,6 +330,7 @@ class ChannelScanController(
                         when (bsCandidateSource) {
                             BsCandidateSource.DYNAMIC_STREAM_ID_LIST -> {
                                 val discovery = tunerController.discoverIsdbsStreamIds(candidate)
+                                if (cancelled.get()) break@scanLoop
                                 discovery.generation?.let { activateScanGeneration(it) }
                                 if (discovery.resourceLost || terminalResourceLostObserved) {
                                     discovery.generation?.let { scanGenerationFence.onLost(it) }
@@ -332,7 +353,8 @@ class ChannelScanController(
                                     // 同期scan失敗は通常tuneの失敗と同様にsetup全体を拒否する。
                                     // 正常scan後の空報告/timeout (SUCCESS)だけは次のRFを調べられる。
                                     if (!cancelled.get() && discovery.resultCode != Tuner.RESULT_SUCCESS) {
-                                        terminalFailure = ScanTerminal(ScanTerminalOutcome.TUNE_REJECTED, message)
+                                        terminalFailure =
+                                            setupTuneFailure("BSのTS ID探索に失敗しました", discovery.resultCode, discovery.message)
                                         break@scanLoop
                                     }
                                     emptyList()
@@ -354,10 +376,12 @@ class ChannelScanController(
                 for (executionCandidate in executionCandidates) {
                     if (!scanExecutionCandidate(executionCandidate)) break@scanLoop
                 }
+                if (terminalResourceLostObserved) break
+                completedChannels++
             }
         } catch (error: Exception) {
             val failure = setupScanInternalFailure(error)
-            currentCandidate?.let { diagnostics += ScanDiagnostic(it, failure.detail) }
+            currentCandidate?.let { diagnostics += ScanDiagnostic(it, failure.failureDetail ?: failure.detail) }
             Log.w(LogTags.TIS, failure.detail, error)
             terminalFailure = failure
         } finally {
@@ -371,20 +395,30 @@ class ChannelScanController(
                     resourceLost = terminalResourceLostObserved,
                     terminalFailure = terminalFailure,
                 )
+            // 反映・取り消しのどちらもProviderを待つ前に選局表示を終了する。受理済みの中止表示は保つ。
+            val completed = terminal.outcome == ScanTerminalOutcome.COMPLETED
+            val progress = SetupScanProgress(completedChannels, candidates.size, null, rollingBack = !completed)
+            if (terminal.outcome != ScanTerminalOutcome.CANCELLED && candidates.isNotEmpty()) {
+                reportProgress(progress)
+            }
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(
-                    completed = terminal.outcome == ScanTerminalOutcome.COMPLETED,
+                    completed = completed,
                     insertedChannelIds = insertedChannelIds,
                     initialBrowsablePendingChannelIds = initialBrowsablePendingChannelIds,
+                    onCommitFailure = { onProgress(progress.copy(rollingBack = true)) },
                 )
-            if (finalization.isFailure) {
-                val message =
-                    "setup channel可視性transactionに失敗しました: " +
-                        (finalization.exceptionOrNull()?.message ?: "不明な失敗")
-                finalization.exceptionOrNull()?.let { error ->
-                    Log.w(LogTags.TIS, message, error)
-                } ?: Log.w(LogTags.TIS, message)
-                terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
+            finalization.commitFailure?.let { failure ->
+                terminal = setupVisibilityCommitFailure(failure)
+                Log.w(LogTags.TIS, terminal.detail, failure)
+            }
+            finalization.rollbackFailure?.let { error ->
+                Log.w(LogTags.TIS, "新規登録の取り消しに失敗しました", error)
+                terminal =
+                    terminal.copy(
+                        publicationFailures = terminalFailure?.publicationFailures ?: terminal.publicationFailures,
+                        rollbackFailure = error.message?.takeUnless(String::isBlank) ?: error.javaClass.name,
+                    )
             }
             ScanResult(
                 scannedCandidates,
@@ -1308,11 +1342,30 @@ class ChannelScanController(
             )
         }
 
+        internal fun setupTuneFailure(
+            summary: String,
+            resultCode: Int,
+            sdkDetail: String,
+        ): ScanTerminal =
+            ScanTerminal(
+                ScanTerminalOutcome.TUNE_REJECTED,
+                "$summary（結果コード=$resultCode）。",
+                failureDetail = sdkDetail,
+            )
+
+        internal fun setupVisibilityCommitFailure(error: Throwable): ScanTerminal =
+            ScanTerminal(
+                ScanTerminalOutcome.INTERNAL_FAILURE,
+                "チャンネルの初期可視化に失敗しました。",
+                failureDetail = error.message?.takeUnless(String::isBlank) ?: error.javaClass.name,
+            )
+
         // setup scanのcatch経路と境界試験で同じ終端理由を共有する。
         internal fun setupScanInternalFailure(error: Exception): ScanTerminal =
             ScanTerminal(
                 ScanTerminalOutcome.INTERNAL_FAILURE,
-                "setup scan内部処理に失敗しました: ${error.message ?: error::class.java.simpleName}",
+                "設定スキャンの内部処理に失敗しました。",
+                failureDetail = error.message?.takeUnless(String::isBlank) ?: error.javaClass.name,
             )
 
         private val DEFAULT_SI_POLICY = SiCollectionPolicy()
@@ -1335,7 +1388,8 @@ class ChannelScanController(
             } else {
                 ScanTerminal(
                     ScanTerminalOutcome.INTERNAL_FAILURE,
-                    "TvProvider publishに失敗しました failures=$failures",
+                    "スキャン結果の登録に失敗しました（エラー${failures.size}件）。",
+                    failures,
                 )
             }
 

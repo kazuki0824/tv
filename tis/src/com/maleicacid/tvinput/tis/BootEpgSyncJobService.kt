@@ -4,8 +4,6 @@ import android.app.job.JobParameters
 import android.app.job.JobService
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
-import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.db.ChannelRecord
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -71,10 +69,15 @@ open class BootEpgSyncJobService : JobService() {
                     }
 
                     DirectBootGuard.DrainDecision.SKIP_LOCKED,
+                    DirectBootGuard.DrainDecision.SKIP_USER_STATE_UNAVAILABLE,
                     DirectBootGuard.DrainDecision.SKIP_TV_PROVIDER_UNAVAILABLE,
                     -> {
-                        val locked = decision == DirectBootGuard.DrainDecision.SKIP_LOCKED
-                        val reason = if (locked) "USER_LOCKED" else "TV_PROVIDER_UNAVAILABLE"
+                        val reason =
+                            when (decision) {
+                                DirectBootGuard.DrainDecision.SKIP_LOCKED -> "USER_LOCKED"
+                                DirectBootGuard.DrainDecision.SKIP_USER_STATE_UNAVAILABLE -> "USER_STATE_UNAVAILABLE"
+                                else -> "TV_PROVIDER_UNAVAILABLE"
+                            }
                         DirectBootGuard.markSkipped(applicationContext, reason)
                         finish(run, needsReschedule = true)
                     }
@@ -84,18 +87,10 @@ open class BootEpgSyncJobService : JobService() {
     }
 
     // periodic jobは次の定期枠で再試行し、Direct Bootの保留情報に触れない。
-    // TvInputManagerはBinderの例外をRuntimeExceptionで呼出元に返す。
-    @Suppress("TooGenericExceptionCaught")
     private fun startRefresh(run: RunContext) {
         ChannelScanManager.prepareEpgRefresh {
             if (activeRun.get() !== run || run.stopped.get()) return@prepareEpgRefresh
-            val inputId =
-                try {
-                    TisInputIdResolver.resolveOwnInputId(applicationContext)
-                } catch (error: RuntimeException) {
-                    Log.w(LogTags.TIS, "EPG同期のTV入力一覧を取得できません", error)
-                    null
-                }
+            val inputId = TisInputIdResolver.resolveOwnInputId(applicationContext)
             if (inputId == null) {
                 mainHandler.post {
                     if (activeRun.get() === run && !run.stopped.get()) {
@@ -164,18 +159,18 @@ open class BootEpgSyncJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         val run = activeRun.get()
-        val retry = !periodic && DirectBootGuard.isPending(applicationContext)
-        if (run == null || run.params.jobId != params.jobId) return retry
-        run.stopped.set(true)
-        val generation = run.scanGeneration.getAndSet(0)
-        if (generation != 0) {
-            val purpose = if (periodic) ScanPurpose.PERIODIC_EPG_REFRESH else ScanPurpose.BOOT_EPG_SYNC
-            ChannelScanManager.cancelIfCurrent(generation, purpose)
+        if (run != null && run.params.jobId == params.jobId) {
+            run.stopped.set(true)
+            val generation = run.scanGeneration.getAndSet(0)
+            if (generation != 0) {
+                val purpose = if (periodic) ScanPurpose.PERIODIC_EPG_REFRESH else ScanPurpose.BOOT_EPG_SYNC
+                ChannelScanManager.cancelIfCurrent(generation, purpose)
+            }
+            if (!periodic) DirectBootGuard.markSkipped(applicationContext, "BOOT_EPG_JOB_STOPPED")
+            run.completionDelivered.compareAndSet(false, true)
+            activeRun.compareAndSet(run, null)
         }
-        if (retry) deferBootWork("BOOT_EPG_JOB_STOPPED")
-        run.completionDelivered.compareAndSet(false, true)
-        activeRun.compareAndSet(run, null)
-        return retry
+        return !periodic && DirectBootGuard.isPending(applicationContext)
     }
 
     private fun deferBootWork(reason: String) {

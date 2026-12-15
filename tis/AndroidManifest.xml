@@ -46,6 +46,7 @@
         <activity
             android:name=".tis.SetupActivity"
             android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:label="@string/setup_label" />
 
         <receiver

@@ -97,7 +97,7 @@ class TvProviderWriterUpsertTest {
             }.exceptionOrNull()
         check(failure is IllegalStateException && calls == 2)
         check(rollbackIds == setOf(1L) && store.rows.keys == rollbackIds)
-        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()).isSuccess)
+        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()) == TvProviderWriter.SetupFinalization())
         check(store.rows.isEmpty())
     }
 
@@ -211,7 +211,7 @@ class TvProviderWriterUpsertTest {
                     completed = true,
                     insertedChannelIds = setOf(normalId, oneSegId),
                     initialBrowsablePendingChannelIds = result.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isSuccess,
+                ) == TvProviderWriter.SetupFinalization(),
         )
         check(store.rows.getValue(normalId).getAsInteger(TvContract.Channels.COLUMN_BROWSABLE) == 1)
         check(store.rows.getValue(oneSegId).getAsInteger(TvContract.Channels.COLUMN_BROWSABLE) == 0)
@@ -240,7 +240,7 @@ class TvProviderWriterUpsertTest {
                     completed = true,
                     insertedChannelIds = setOf(channelId),
                     initialBrowsablePendingChannelIds = first.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isSuccess,
+                ) == TvProviderWriter.SetupFinalization(),
         )
         store.rows.getValue(channelId).put(TvContract.Channels.COLUMN_BROWSABLE, 0)
 
@@ -264,7 +264,7 @@ class TvProviderWriterUpsertTest {
                     completed = true,
                     insertedChannelIds = emptySet(),
                     initialBrowsablePendingChannelIds = rescan.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isSuccess,
+                ) == TvProviderWriter.SetupFinalization(),
         )
         check(store.rows.getValue(channelId).getAsInteger(TvContract.Channels.COLUMN_BROWSABLE) == 0)
         check(store.rows.getValue(channelId).getAsString(TvContract.Channels.COLUMN_DISPLAY_NAME) == "NHK G")
@@ -287,15 +287,22 @@ class TvProviderWriterUpsertTest {
                 ),
             )
         val insertedId = requireNotNull(result.insertedChannelIds[key])
-        check(
-            writer
-                .finalizeSetupChannels(
-                    completed = true,
-                    insertedChannelIds = setOf(insertedId),
-                    initialBrowsablePendingChannelIds = result.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isFailure,
-        )
-        check(!store.rows.containsKey(insertedId))
+        val pending = result.initialBrowsablePendingChannelIds.values.toSet()
+        val notification = IllegalStateException("通知失敗")
+        val failure = writer.finalizeSetupChannels(true, setOf(insertedId), pending) { throw notification }
+        val primary = checkNotNull(failure.commitFailure)
+        check(primary.message == "browsable更新失敗" && primary.suppressed.single() === notification)
+        check(failure.rollbackFailure == null && !store.rows.containsKey(insertedId))
+
+        val failedStore = FakeChannelStore(failBrowsable = true, failDelete = true)
+        val failedWriter = TvProviderWriter("input.test", failedStore, testOnly = true)
+        val both = failedWriter.finalizeSetupChannels(true, setOf(insertedId), pending) { throw notification }
+        val error = checkNotNull(both.commitFailure)
+        check(error.message == "browsable更新失敗")
+        check(error.suppressed.single() === notification)
+        check(both.rollbackFailure?.message == "削除失敗")
+        val rollbackOnly = failedWriter.finalizeSetupChannels(false, setOf(insertedId), emptySet())
+        check(rollbackOnly.commitFailure == null && rollbackOnly.rollbackFailure?.message == "削除失敗")
     }
 
     @Test fun unfinishedSetupPendingChannelIsRecoveredByNextSuccessfulScan() {
@@ -340,7 +347,7 @@ class TvProviderWriterUpsertTest {
                     completed = true,
                     insertedChannelIds = emptySet(),
                     initialBrowsablePendingChannelIds = next.initialBrowsablePendingChannelIds.values.toSet(),
-                ).isSuccess,
+                ) == TvProviderWriter.SetupFinalization(),
         )
         check(store.rows.getValue(channelId).getAsInteger(TvContract.Channels.COLUMN_BROWSABLE) == 1)
         check(store.rows.getValue(channelId).getAsLong(TvContract.Channels.COLUMN_INTERNAL_PROVIDER_FLAG1) == 0L)
@@ -430,6 +437,7 @@ class TvProviderWriterUpsertTest {
     private class FakeChannelStore(
         private val failInsert: Boolean = false,
         private val failBrowsable: Boolean = false,
+        private val failDelete: Boolean = false,
         private val failUpdate: Boolean = false,
     ) : TvProviderWriter.ChannelStore {
         private var nextId = 1L
@@ -508,6 +516,7 @@ class TvProviderWriterUpsertTest {
         }
 
         override fun deleteChannels(channelIds: Set<Long>): Result<Int> {
+            if (failDelete) return Result.failure(IllegalStateException("削除失敗"))
             var deleted = 0
             channelIds.forEach { channelId ->
                 if (rows.remove(channelId) != null) deleted++

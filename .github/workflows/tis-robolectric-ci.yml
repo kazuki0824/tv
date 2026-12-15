@@ -117,6 +117,10 @@ jobs:
             --tests com.maleicacid.tvinput.tis.TerrestrialEitFilterBudgetTest \
             --tests com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest \
             --tests com.maleicacid.tvinput.tis.TunerScanCleanupTest \
+            --tests com.maleicacid.tvinput.tis.SetupScanProgressTest \
+            --tests com.maleicacid.tvinput.tis.SetupInputCheckTest \
+            --tests com.maleicacid.tvinput.tis.SetupInputExpiryTest \
+            --tests com.maleicacid.tvinput.tis.SetupScanInteractionTest \
             --tests com.maleicacid.tvinput.tis.TunerSectionSourceDiagnosticTest \
             --tests com.maleicacid.tvinput.tis.ProgramBatchIpcBudgetTest \
             --tests com.maleicacid.tvinput.tis.TvProviderVisibilityTransactionTest \
@@ -136,6 +140,7 @@ jobs:
             --tests com.maleicacid.tvinput.tis.CaptionInputContinuityTest \
             --tests com.maleicacid.tvinput.tis.CaptionPresentationCapacityTest \
             --tests com.maleicacid.tvinput.tis.ScanCancellationProviderTest \
+            --tests com.maleicacid.tvinput.tis.BootEpgCompletionRaceTest \
             --tests com.maleicacid.tvinput.tis.RealTsConsecutiveScanTest \
             --tests com.maleicacid.tvinput.tis.RealTsCaptionFactTest \
             --tests com.maleicacid.tvinput.tis.RealTsHalSiIntegrationTest
@@ -147,7 +152,7 @@ jobs:
           from pathlib import Path
 
           report = Path("tis/host_ci/robolectric/build/test-results/testDebugUnitTest/TEST-com.maleicacid.tvinput.tis.FrameworkTunerScanBoundaryTest.xml")
-          for name, expected in (("TerrestrialEitFilterBudgetTest", 9), ("SectionMetricsBoundaryTest", 3), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
+          for name, expected in (("TerrestrialEitFilterBudgetTest", 11), ("SectionMetricsBoundaryTest", 3), ("SetupScanProgressTest", 14), ("SetupScanInteractionTest", 18), ("SetupInputCheckTest", 20), ("SetupInputExpiryTest", 5), ("BootEpgCompletionRaceTest", 3), ("ScanCancellationProviderTest", 10), ("DailyEpgScheduleTest", 12), ("ControllerSerialExecutorReviewBoundaryTest", 11), ("FrameworkFilterCallbackLockTest", 2), ("ProgramProviderObserverTest", 1), ("PlaybackSurfaceWaitTest", 12), ("ProgramProviderOwnershipTest", 1), ("LiveProgramTuneTest", 1), ("TisReviewBoundaryTest", 11), ("PlaybackFailureCallbacksTest", 21)):
               migrated = ET.parse(report.with_name(f"TEST-com.maleicacid.tvinput.tis.{name}.xml")).getroot()
               assert migrated.get("tests") == str(expected), migrated.attrib
               assert migrated.get("failures") == "0" and migrated.get("errors") == "0", migrated.attrib
@@ -178,13 +183,13 @@ jobs:
           assert resolver.get("failures") == "0" and resolver.get("errors") == "0", resolver.attrib
           assert resolver.get("skipped", "0") == "0", resolver.attrib
           lease = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.xml")).getroot()
-          assert lease.get("tests") == "16", lease.attrib
+          assert lease.get("tests") == "17", lease.attrib
           assert lease.get("failures") == "0" and lease.get("errors") == "0", lease.attrib
           assert lease.get("skipped", "0") == "0", lease.attrib
           for case in lease.findall("testcase"):
               print(f"Android 15実SDK Frontend解放試験: {case.get('name')} success")
           scan_cleanup = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerScanCleanupTest.xml")).getroot()
-          assert scan_cleanup.get("tests") == "7", scan_cleanup.attrib
+          assert scan_cleanup.get("tests") == "15", scan_cleanup.attrib
           assert scan_cleanup.get("failures") == "0" and scan_cleanup.get("errors") == "0", scan_cleanup.attrib
           assert scan_cleanup.get("skipped", "0") == "0", scan_cleanup.attrib
           sync = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.PlaybackMediaSyncReleaseTest.xml")).getroot()
@@ -223,7 +228,14 @@ jobs:
                                                                 "initialScanRegistersTheSameCandidateAfterSdtRetransmission"}, name
               if name == "RealTsConsecutiveScanTest":
                   assert {case.get("name") for case in cases} == {"consecutiveCandidatesRegisterTheSameTransport",
-                                                                  "previousCandidateSdtCallbackResumesDuringNextCollection"}, name
+                                                                  "previousCandidateSdtCallbackResumesDuringNextCollection",
+                                                                  "rejectedSecondTuneRetiresProgressBeforeRollback",
+                                                                  "visibilityCommitFailureSignalsRollbackWithFullProgress",
+                                                                  "publicationFailureIdentifiesScanResultsForChannelsAndPrograms",
+                                                                  "rollbackFailureKeepsTheOriginalPublicationDiagnostics",
+                                                                  "cancelledPublicationRetainsRegistrationDetailsOnlyWhenRollbackFails",
+                                                                  "failedRollbackRetainsVisibilityOrTuneFailureDespiteNotificationFailure",
+                                                                  "resourceLossSurvivesFailedRollback"}, name
               print(f"{name}: {len(cases)} passed")
               if name == "RealTsCaptionFactTest":
                   caption_metrics = (suite.findtext("system-out") or "").splitlines()

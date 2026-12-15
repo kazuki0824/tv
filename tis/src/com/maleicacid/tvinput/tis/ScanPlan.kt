@@ -237,7 +237,8 @@ object JapanIsdbScanPlan {
             ScanCandidate(
                 ChannelRecord.DELIVERY_SYSTEM_ISDB_S,
                 frequency,
-                displayChannel = "CS${index + 1}",
+                // 右旋の表示はND02～ND24。保存用の物理番号は従来の13～24を使う。
+                displayChannel = "ND${((index + 1) * 2).toString().padStart(2, '0')}",
                 physicalChannel = index + 13,
                 backendHint = "jp-110cs-band",
                 satelliteBand = "110CS",
