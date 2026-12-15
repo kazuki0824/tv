@@ -7,6 +7,7 @@ import android.app.Activity
 import android.app.Application
 import android.app.job.JobParameters
 import android.content.Context
+import android.content.OperationApplicationException
 import android.graphics.Rect
 import android.media.tv.ITvInputManager
 import android.media.tv.TvInputInfo
@@ -30,6 +31,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
@@ -632,6 +634,25 @@ class SetupInputCheckTest : SetupActivityTest() {
                 ReflectionHelpers.ClassParameter.from(List::class.java, failures),
             )
         val failure = ScanState.Failed(terminal.detail, 7, running.purpose, terminal.publicationFailures)
+        verifyLongProviderFailure(failure, "登録に失敗", failures.map { "${it.operation}: ${it.message}" })
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun visibilityCommitFailureKeepsTheReleaseWarningAboveTheLongDetails() {
+        val details = List(25) { "初期可視化の確定に失敗した行 ${it + 1}" }
+        val error = OperationApplicationException(details.joinToString("\n"))
+        val terminal = ChannelScanController.setupVisibilityCommitFailure(error)
+        val result = ChannelScanController.ScanResult(1, 3, emptyList(), terminal = terminal)
+        val failure = ChannelScanManager.setupScanState(7, result) as ScanState.Failed
+        verifyLongProviderFailure(failure, "初期可視化に失敗", details)
+    }
+
+    private fun verifyLongProviderFailure(
+        failure: ScanState.Failed,
+        summary: String,
+        details: List<String>,
+    ) {
         for (releaseFails in listOf(false, true)) {
             publish(running.copy(progress = SetupScanProgress(1, 1, null, rollingBack = true)))
             val task = ActiveScanTask(7, running.purpose, context)
@@ -646,14 +667,14 @@ class SetupInputCheckTest : SetupActivityTest() {
                 val start = ReflectionHelpers.getField<Button>(activity, "scanButton")
                 val layout = start.parent as ViewGroup
                 val clock = layout.getChildAt(layout.indexOfChild(start) + 2)
-                check(clock.requestFocus())
+                check(clock.requestFocus() || clock.requestFocusFromTouch())
                 publish(failure)
                 check(finishScan(7) == !releaseFails)
                 shadowOf(Looper.getMainLooper()).idle()
-                check("設定スキャン 失敗" in status.text && "登録に失敗" in status.text)
+                check("設定スキャン 失敗" in status.text && summary in status.text)
                 check(("端末を再起動" in status.text) == releaseFails && start.isEnabled == !releaseFails)
                 check(status.fullyVisible() && clock.isFocused && clock.fullyVisible())
-                check(diagnostics.text.lines() == failures.map { "${it.operation}: ${it.message}" })
+                check(diagnostics.text.lines() == details)
             }
         }
     }

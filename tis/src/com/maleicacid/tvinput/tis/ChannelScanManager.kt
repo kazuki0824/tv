@@ -270,12 +270,13 @@ object ChannelScanManager {
                 "scanned=${result.scanned} diagnostics=${result.diagnostics} " +
                 "publicationFailures=${terminal.publicationFailures} rollbackFailure=$rollback",
         )
+        val finalizationDetail = terminal.commitFailureDetail ?: reason.takeIf { rollback != null }
         return ScanState.Failed(
             if (rollback == null) reason else "新規登録の取り消しに失敗しました。",
             generation,
             purpose,
             terminal.publicationFailures,
-            if (rollback == null) emptyList() else listOf(reason, rollback).filter(String::isNotBlank),
+            listOfNotNull(finalizationDetail, rollback).filter(String::isNotBlank),
         )
     }
 

@@ -57,6 +57,7 @@ class ChannelScanController(
         val detail: String = "",
         val publicationFailures: List<TvProviderWriter.Diagnostic> = emptyList(),
         val rollbackFailure: String? = null,
+        val commitFailureDetail: String? = null,
     )
 
     data class ScanResult(
@@ -406,13 +407,16 @@ class ChannelScanController(
                     onCommitFailure = { onProgress(progress.copy(rollingBack = true)) },
                 )
             finalization.commitFailure?.let { failure ->
-                val message = "setup channel可視性transactionに失敗しました: ${failure.message ?: "不明な失敗"}"
-                Log.w(LogTags.TIS, message, failure)
-                terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
+                terminal = setupVisibilityCommitFailure(failure)
+                Log.w(LogTags.TIS, terminal.detail, failure)
             }
             finalization.rollbackFailure?.let { error ->
                 Log.w(LogTags.TIS, "新規登録の取り消しに失敗しました", error)
-                terminal = terminal.copy(rollbackFailure = error.message ?: error::class.java.simpleName)
+                terminal =
+                    terminal.copy(
+                        publicationFailures = terminalFailure?.publicationFailures ?: terminal.publicationFailures,
+                        rollbackFailure = error.message ?: error::class.java.simpleName,
+                    )
             }
             ScanResult(
                 scannedCandidates,
@@ -1335,6 +1339,13 @@ class ChannelScanController(
                 },
             )
         }
+
+        internal fun setupVisibilityCommitFailure(error: Throwable): ScanTerminal =
+            ScanTerminal(
+                ScanTerminalOutcome.INTERNAL_FAILURE,
+                "チャンネルの初期可視化に失敗しました。",
+                commitFailureDetail = error.message ?: error::class.java.simpleName,
+            )
 
         // setup scanのcatch経路と境界試験で同じ終端理由を共有する。
         internal fun setupScanInternalFailure(error: Exception): ScanTerminal =

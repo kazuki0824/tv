@@ -2,7 +2,8 @@
 
 package com.maleicacid.tvinput.tis
 
-import android.app.Application
+import android.app.JobSchedulerImpl
+import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.content.ComponentName
@@ -29,8 +30,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowJobScheduler
 import org.robolectric.shadows.ShadowJobService
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
@@ -109,51 +113,52 @@ class ScanCancellationProviderTest {
         }
     }
 
-    class BlockingSchedulerLookup : Application() {
-        var onLookup: () -> Unit = {}
+    @Implements(value = JobSchedulerImpl::class, isInAndroidSdk = false)
+    class RecordingBootScheduler : ShadowJobScheduler.ShadowJobSchedulerImpl() {
+        val firstLookup = CountDownLatch(1)
+        val registrations = AtomicInteger()
+        private val emptyLookups = CountDownLatch(2)
 
-        override fun getSystemService(name: String): Any? {
-            if (name == JOB_SCHEDULER_SERVICE) onLookup()
-            return super.getSystemService(name)
+        @Implementation
+        override fun getPendingJob(jobId: Int): JobInfo? {
+            val existing = super.getPendingJob(jobId)
+            if (jobId == BootEpgSyncScheduler.JOB_ID && existing == null) {
+                firstLookup.countDown()
+                emptyLookups.countDown()
+                // 排他がなければ、両方が未登録と読んでから登録へ進む。
+                emptyLookups.await(3, TimeUnit.SECONDS)
+            }
+            return existing
+        }
+
+        @Implementation
+        override fun schedule(job: JobInfo): Int {
+            if (job.id == BootEpgSyncScheduler.JOB_ID) registrations.incrementAndGet()
+            return super.schedule(job)
         }
     }
 
     @Test
-    @Config(application = BlockingSchedulerLookup::class)
+    @Config(shadows = [RecordingBootScheduler::class])
     fun concurrentBootSchedulingKeepsTheFirstRegisteredJob() {
-        val app = RuntimeEnvironment.getApplication() as BlockingSchedulerLookup
+        val app = RuntimeEnvironment.getApplication()
         val scheduler = checkNotNull(app.getSystemService(JobScheduler::class.java))
+        val recorder = Shadow.extract<RecordingBootScheduler>(scheduler)
         shadowOf(checkNotNull(app.getSystemService(UserManager::class.java))).setUserUnlocked(true)
         DirectBootGuard.deferPending(app, "TEST_BOOT_PENDING")
-        val lookups = AtomicInteger()
-        val firstEntered = CountDownLatch(1)
-        val release = CountDownLatch(1)
-        app.onLookup = {
-            if (lookups.incrementAndGet() == 1) {
-                firstEntered.countDown()
-                check(release.await(5, TimeUnit.SECONDS))
-            }
-        }
         val first = FutureTask { BootEpgSyncScheduler.scheduleIfEligible(app, "SCAN_RELEASED") }
         val second = FutureTask { BootEpgSyncScheduler.scheduleIfEligible(app, "USER_UNLOCKED") }
         Thread(first).start()
-        val caller = Thread(second)
-        try {
-            check(firstEntered.await(5, TimeUnit.SECONDS))
-            caller.start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (caller.state != Thread.State.BLOCKED && lookups.get() == 1 && !second.isDone) {
-                check(System.nanoTime() < deadline)
-                Thread.yield()
-            }
-            assertEquals(1, lookups.get())
-            assertEquals(null, scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
-        } finally {
-            release.countDown()
-        }
+        check(recorder.firstLookup.await(5, TimeUnit.SECONDS))
+        Thread(second).start()
         assertEquals(BootEpgSyncScheduler.ScheduleResult.SCHEDULED, first.get(5, TimeUnit.SECONDS))
         assertEquals(BootEpgSyncScheduler.ScheduleResult.ALREADY_SCHEDULED, second.get(5, TimeUnit.SECONDS))
-        assertEquals(1, scheduler.allPendingJobs.count { it.id == BootEpgSyncScheduler.JOB_ID })
+        assertEquals(1, recorder.registrations.get())
+        val existing = checkNotNull(scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+        val registered = BootEpgSyncScheduler.scheduleIfEligible(app, "BOOT")
+        assertEquals(BootEpgSyncScheduler.ScheduleResult.ALREADY_SCHEDULED, registered)
+        assertTrue(existing === scheduler.getPendingJob(BootEpgSyncScheduler.JOB_ID))
+        assertEquals(1, recorder.registrations.get())
     }
 
     @Test

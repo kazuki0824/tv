@@ -32,6 +32,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
@@ -73,6 +74,29 @@ class RealTsConsecutiveScanTest {
     }
 
     @Test(timeout = 60000)
+    fun cancelledPublicationRetainsRegistrationDetailsOnlyWhenRollbackFails() {
+        scanPair(false, publicationFailure = PublicationFailure(rejectChannel = true, cancelDuringPublication = true))
+        scanPair(
+            false,
+            publicationFailure =
+                PublicationFailure(
+                    rejectChannel = true,
+                    rejectRollback = true,
+                    cancelDuringPublication = true,
+                ),
+        )
+        scanPair(
+            false,
+            publicationFailure =
+                PublicationFailure(
+                    rejectPrograms = true,
+                    rejectRollback = true,
+                    cancelDuringPublication = true,
+                ),
+        )
+    }
+
+    @Test(timeout = 60000)
     fun failedRollbackRetainsVisibilityOrTuneFailureDespiteNotificationFailure() {
         scanPair(false, ScanTerminalOutcome.INTERNAL_FAILURE, rejectRollback = true)
         scanPair(false, ScanTerminalOutcome.TUNE_REJECTED, rejectRollback = true)
@@ -88,13 +112,42 @@ class RealTsConsecutiveScanTest {
         val rejectChannel: Boolean = false,
         val rejectPrograms: Boolean = false,
         val rejectRollback: Boolean = false,
+        val cancelDuringPublication: Boolean = false,
     ) {
+        private var requestCancellation: (() -> Unit)? = null
+
+        fun armCancellation(
+            scan: ChannelScanController,
+            worker: ExecutorService,
+        ) {
+            if (!cancelDuringPublication) return
+            requestCancellation = {
+                val accepted = worker.submit<Boolean>(scan::requestCancelScan)
+                check(accepted.get(5, TimeUnit.SECONDS))
+            }
+        }
+
+        fun beforeFailure() {
+            val request = requestCancellation
+            requestCancellation = null
+            request?.invoke()
+        }
+
         fun verify(
             result: ChannelScanController.ScanResult,
             context: Context,
         ) {
             val terminal = result.terminal
-            assertEquals(ScanTerminalOutcome.INTERNAL_FAILURE, terminal.outcome)
+            val outcome =
+                if (cancelDuringPublication) ScanTerminalOutcome.CANCELLED else ScanTerminalOutcome.INTERNAL_FAILURE
+            assertEquals(outcome, terminal.outcome)
+            val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
+            if (cancelDuringPublication && !rejectRollback) {
+                assertTrue(terminal.publicationFailures.isEmpty())
+                assertTrue(ChannelScanManager.setupScanState(1, result) is ScanState.Cancelled)
+                assertTrue(rows.isEmpty())
+                return
+            }
             val expected =
                 buildMap {
                     if (rejectChannel) put(1432, "insert" to "局の追加を拒否")
@@ -110,12 +163,12 @@ class RealTsConsecutiveScanTest {
                     checkNotNull(it.serviceKey).serviceId to (it.operation to it.message)
                 },
             )
-            val rows = TvProviderWriter(context, "real-ts-setup").existingChannelsResult().getOrThrow()
             if (rejectRollback) {
                 val failed = ChannelScanManager.setupScanState(1, result) as ScanState.Failed
                 assertTrue(failed.message, "新規登録の取り消しに失敗" in failed.message)
                 assertTrue("局の取り消しを拒否" in failed.finalizationDiagnostics)
-                assertTrue(failed.finalizationDiagnostics.any { "スキャン結果の登録に失敗" in it })
+                val cause = if (cancelDuringPublication) "設定スキャン中止" else "スキャン結果の登録に失敗"
+                assertTrue(failed.finalizationDiagnostics.any { cause in it })
                 assertEquals(terminal.publicationFailures, failed.publicationFailures)
                 assertEquals(if (rejectChannel) 2 else 3, rows.size)
             } else {
@@ -126,7 +179,7 @@ class RealTsConsecutiveScanTest {
     }
 
     // 同一scanと旧callbackの寿命を一つのtry/finallyで管理する。
-    @Suppress("LongMethod", "NestedBlockDepth")
+    @Suppress("LongMethod", "NestedBlockDepth", "CyclomaticComplexMethod")
     private fun scanPair(
         delayLastSdt: Boolean,
         failure: ScanTerminalOutcome? = null,
@@ -154,6 +207,7 @@ class RealTsConsecutiveScanTest {
                     val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
                     val ingest = ReflectionHelpers.getField<SectionIngestController>(scan, "ingestController")
                     val updates = mutableListOf<SetupScanProgress>()
+                    publicationFailure?.armCancellation(scan, worker)
                     val job =
                         worker.submit<ChannelScanController.ScanResult> {
                             runPlan(scan, listOf(first, second), failure, updates, publicationFailure)
@@ -287,8 +341,14 @@ class RealTsConsecutiveScanTest {
             assertTrue(state.finalizationDiagnostics.none { "進捗通知失敗" in it })
             assertEquals(3, rows.size)
         } else {
-            assertTrue(state.finalizationDiagnostics.isEmpty())
-            assertTrue(cause in state.message)
+            if (failure == ScanTerminalOutcome.INTERNAL_FAILURE) {
+                assertTrue("初期可視化に失敗" in state.message)
+                assertTrue(cause !in state.message)
+                assertTrue(state.finalizationDiagnostics.single().startsWith(cause))
+            } else {
+                assertTrue(state.finalizationDiagnostics.isEmpty())
+                assertTrue(cause in state.message)
+            }
             assertTrue(rows.isEmpty())
         }
     }
@@ -338,9 +398,11 @@ class RealTsConsecutiveScanTest {
             ): Uri {
                 val serviceId = values?.getAsInteger(TvContract.Channels.COLUMN_SERVICE_ID)
                 if (publicationFailure?.rejectChannel == true && serviceId == 1432) {
+                    publicationFailure.beforeFailure()
                     error("局の追加を拒否")
                 }
                 if (publicationFailure?.rejectPrograms == true && uri == TvContract.Programs.CONTENT_URI) {
+                    publicationFailure.beforeFailure()
                     error("番組の追加を拒否")
                 }
                 return super.insert(uri, values)
