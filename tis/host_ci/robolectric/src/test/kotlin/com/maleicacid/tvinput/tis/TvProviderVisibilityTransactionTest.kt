@@ -99,8 +99,9 @@ class TvProviderVisibilityTransactionTest {
             writer.finalizeSetupChannels(true, setOf(insertedId), setOf(1L, 2L, 3L)) {
                 throw progressFailure
             }
-        check(result.commitFailure is android.content.OperationApplicationException)
-        check(result.commitFailure.suppressed.single() === progressFailure)
+        val commitFailure = result.commitFailure
+        check(commitFailure is android.content.OperationApplicationException)
+        check(commitFailure.suppressed.single() === progressFailure)
         check(result.rollbackFailure == null)
         check(rowState(1L) == (0 to 1L))
         check(rowState(missingId) == null)
