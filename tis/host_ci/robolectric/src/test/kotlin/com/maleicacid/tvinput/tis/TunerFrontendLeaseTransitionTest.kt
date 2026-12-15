@@ -24,6 +24,7 @@ import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
+import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
@@ -1035,6 +1036,14 @@ class TunerFrontendLeaseTransitionTest {
     // SectionIngestController本体を実行する。Native SI parserだけは既存host回帰と分離。
     @Implements(AribSiEngine::class)
     class SiEngineBoundary {
+        @RealObject private lateinit var engine: AribSiEngine
+
+        @Implementation
+        fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
+            onRegistrationSnapshot?.invoke()
+            return Shadow.directlyOn(engine, AribSiEngine::class.java, "tryServiceRegistrationSnapshot")
+        }
+
         @Implementation(methodName = "__constructor__")
         @Suppress("UNUSED_PARAMETER")
         fun construct(context: Context) {
@@ -1071,6 +1080,7 @@ class TunerFrontendLeaseTransitionTest {
         companion object {
             var onCreate: (() -> Unit)? = null
             var onClose: (() -> Unit)? = null
+            var onRegistrationSnapshot: (() -> Unit)? = null
         }
     }
 

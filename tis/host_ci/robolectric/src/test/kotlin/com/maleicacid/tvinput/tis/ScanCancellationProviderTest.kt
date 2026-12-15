@@ -264,9 +264,15 @@ class ScanCancellationProviderTest {
             assertEquals(1, queries.get())
             assertEquals(before + 1, generation.get())
         } finally {
-            service.onStopJob(params)
-            app.removeSystemService(Context.TV_INPUT_SERVICE)
-            provider.database.close()
+            try {
+                service.onStopJob(params)
+                val released = CountDownLatch(1)
+                ChannelScanManager.prepareEpgRefresh { released.countDown() }
+                assertTrue(released.await(5, TimeUnit.SECONDS))
+            } finally {
+                app.removeSystemService(Context.TV_INPUT_SERVICE)
+                provider.database.close()
+            }
         }
     }
 

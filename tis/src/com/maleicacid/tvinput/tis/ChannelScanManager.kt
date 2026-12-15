@@ -235,7 +235,7 @@ object ChannelScanManager {
                         }
                     }.onFailure { e ->
                         Log.w(LogTags.TIS, "チャンネル scan に失敗しました inputId=$inputId", e)
-                        endPreparation(task, e)
+                        endScanWithoutResult(task, e)
                     }
                 finishScanIfCurrent(generation)
             }
@@ -324,14 +324,14 @@ object ChannelScanManager {
         }
         val generation = task.generation
         if (!startDecision(scanRunning = false).allowed) {
-            endPreparation(task)
+            endScanWithoutResult(task)
             finishScanIfCurrent(generation)
             deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
             return null
         }
         executor.execute {
             if (!startDecision(scanRunning = false).allowed) {
-                endPreparation(task)
+                endScanWithoutResult(task)
                 finishScanIfCurrent(generation)
                 deferBootRefresh("LIVE_SESSION_STARTING_OR_ACTIVE")
                 onFinished?.invoke(generation, true)
@@ -370,7 +370,7 @@ object ChannelScanManager {
                 }.onFailure { e ->
                     if (!periodic) DirectBootGuard.markTunerUnavailable(appContext)
                     Log.w(LogTags.TIS, "EPG同期に失敗しました inputId=$inputId", e)
-                    endPreparation(task, e)
+                    endScanWithoutResult(task, e)
                 }
             if (!finishScanIfCurrent(generation)) {
                 shouldScheduleBackgroundMaintenance = false
@@ -418,14 +418,14 @@ object ChannelScanManager {
         }
         val generation = task.generation
         if (activeLiveSessions.isNotEmpty() || sessionCreationsInProgress.get() > 0 || activePlaybackPipelines.get() > 0) {
-            endPreparation(task)
+            endScanWithoutResult(task)
             finishScanIfCurrent(generation)
             markBackgroundMaintenanceSkipped("LIVE_SESSION_STARTING_OR_ACTIVE", source)
             return false
         }
         executor.execute {
             if (activeLiveSessions.isNotEmpty() || sessionCreationsInProgress.get() > 0 || activePlaybackPipelines.get() > 0) {
-                endPreparation(task)
+                endScanWithoutResult(task)
                 finishScanIfCurrent(generation)
                 markBackgroundMaintenanceSkipped("LIVE_SESSION_STARTING_OR_ACTIVE", source)
                 return@execute
@@ -455,7 +455,7 @@ object ChannelScanManager {
                     }
                 }.onFailure { e ->
                     Log.w(LogTags.TIS, "background channel maintenance に失敗しました inputId=$inputId source=$source", e)
-                    endPreparation(task, e)
+                    endScanWithoutResult(task, e)
                 }
             finishScanIfCurrent(generation)
         }
@@ -597,7 +597,7 @@ object ChannelScanManager {
 
     // 中止済みならcancelIfCurrentが確定した状態を保つ。走査結果に含まれる登録取り消し失敗は別途通知する。
     @Synchronized
-    private fun endPreparation(
+    private fun endScanWithoutResult(
         task: ActiveScanTask,
         failure: Throwable? = null,
     ) {
@@ -606,7 +606,7 @@ object ChannelScanManager {
             failure?.let {
                 val detail = it.message?.takeUnless(String::isBlank) ?: it.javaClass.name
                 ScanState.Failed(
-                    "走査の準備に失敗しました。",
+                    "走査に失敗しました。",
                     task.generation,
                     task.purpose,
                     failureDiagnostics = listOf(detail),

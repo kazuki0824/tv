@@ -29,6 +29,7 @@ import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.FrequencyHz
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.controller
@@ -270,8 +271,42 @@ class TunerScanCleanupTest {
             check(state == ScanState.Cancelled(running.generation, purpose))
         } else {
             check(state is ScanState.Failed && state.generation == running.generation && state.purpose == purpose)
-            check(state.message == "走査の準備に失敗しました。")
+            check(state.message == "走査に失敗しました。")
             check(state.failureDiagnostics == listOf(failureDetail))
+        }
+    }
+
+    @Test
+    fun epgCollectionFailureKeepsAScanSummaryAfterTuning() {
+        val manager = ChannelScanManager
+        val context = RuntimeEnvironment.getApplication()
+        val target = ChannelRecord(ServiceKey(1, 2, 3), 1, "011", "試験局", terrestrial().frequencyHz)
+        val detail = "SI収集中にスナップショットの取得に失敗"
+        val filterCounts = mutableListOf<Int>()
+        NativeTuner.successfulTunes = true
+        SiEngineBoundary.onRegistrationSnapshot = {
+            filterCounts += checkNotNull(NativeTuner.current).filters.size
+            error(detail)
+        }
+        try {
+            for (purpose in listOf(ScanPurpose.BOOT_EPG_SYNC, ScanPurpose.PERIODIC_EPG_REFRESH)) {
+                val finished = mutableListOf<Int>()
+                val periodic = purpose == ScanPurpose.PERIODIC_EPG_REFRESH
+                val generation =
+                    checkNotNull(
+                        manager.startEpgRefreshIfIdle(context, "scan-cleanup", listOf(target), periodic) { id, _ ->
+                            finished += id
+                        },
+                    )
+                awaitWorker(ScanState.Running(0L, generation, purpose), finished)
+                val state = manager.currentState() as ScanState.Failed
+                check(state.generation == generation && state.purpose == purpose)
+                check(state.message == "走査に失敗しました。" && state.failureDiagnostics == listOf(detail))
+            }
+            check(filterCounts.size == 2 && filterCounts.all { it > 0 })
+        } finally {
+            SiEngineBoundary.onRegistrationSnapshot = null
+            NativeTuner.successfulTunes = false
         }
     }
 
