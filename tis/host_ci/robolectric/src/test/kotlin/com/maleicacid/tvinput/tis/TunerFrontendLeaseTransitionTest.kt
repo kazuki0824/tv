@@ -1064,10 +1064,13 @@ class TunerFrontendLeaseTransitionTest {
         fun pmtPidsForSectionFilters(): Set<TsPid> = emptySet()
 
         @Implementation
-        fun close() = Unit
+        fun close() {
+            onClose?.invoke()
+        }
 
         companion object {
             var onCreate: (() -> Unit)? = null
+            var onClose: (() -> Unit)? = null
         }
     }
 

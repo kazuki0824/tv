@@ -54,6 +54,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -69,6 +70,8 @@ import java.util.concurrent.locks.ReentrantLock
         TunerFrontendLeaseTransitionTest.SiEngineBoundary::class,
     ],
 )
+// 同じ模擬Tuner・SIエンジンによる走査の中止と解放を一緒に検証する。
+@Suppress("LargeClass")
 class TunerScanCleanupTest {
     @Test
     fun cancellingBeforeTheWorkerStartsSkipsBothResourcesAndFinishesEpgJobs() {
@@ -81,6 +84,55 @@ class TunerScanCleanupTest {
                 check(engines.get() == 0 && NativeTuner.instances.size == tuners)
                 check(ChannelScanManager.currentSnapshot().releaseStatus != ChannelScanManager.ReleaseStatus.BLOCKED)
             }
+        } finally {
+            SiEngineBoundary.onCreate = null
+        }
+    }
+
+    @Test
+    fun cancellationAfterEngineCreationSkipsTheInitialTunerForEveryPurpose() {
+        val engineCloses = AtomicInteger()
+        SiEngineBoundary.onClose = { engineCloses.incrementAndGet() }
+        try {
+            for (purpose in ScanPurpose.entries) {
+                val before = engineCloses.get()
+                val tuners = NativeTuner.instances.size
+                verifyCancellationAfterEngineCreation(purpose)
+                check(engineCloses.get() == before + 2 && NativeTuner.instances.size == tuners)
+            }
+        } finally {
+            SiEngineBoundary.onClose = null
+        }
+    }
+
+    private fun verifyCancellationAfterEngineCreation(purpose: ScanPurpose) {
+        val manager = ChannelScanManager
+        val context = RuntimeEnvironment.getApplication()
+        val tuners = NativeTuner.instances.size
+        val cancelled = AtomicBoolean()
+        // Managerの準備判定を通過した後、Controllerの生成に入る直前の中止を再現する。
+        AribSiEngine(context).use { engine ->
+            cancelled.set(true)
+            ChannelScanController(context, "scan-cleanup", engine, purpose, cancelled).use {
+                check(NativeTuner.instances.size == tuners)
+            }
+        }
+        val release = CompletableFuture<Unit>()
+        val finished = mutableListOf<Int>()
+        SiEngineBoundary.onCreate = {
+            val scan = manager.currentState() as ScanState.Running
+            check(manager.cancelIfCurrent(scan.generation, purpose))
+        }
+        try {
+            manager.prepareEpgRefresh { release.get(5, TimeUnit.SECONDS) }
+            val running =
+                try {
+                    startWorker(purpose, finished)
+                } finally {
+                    release.complete(Unit)
+                }
+            awaitWorker(running, finished)
+            check(manager.currentState() == ScanState.Cancelled(running.generation, purpose))
         } finally {
             SiEngineBoundary.onCreate = null
         }

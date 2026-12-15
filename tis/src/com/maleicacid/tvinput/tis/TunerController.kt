@@ -56,6 +56,8 @@ internal fun shouldLogCasDiagnosticOccurrence(count: Long): Boolean = count > 0L
     // Android Tuner資源の単一ownerとして状態遷移を直列化するため、機械的な責務分割は行わない。
     "LargeClass",
     "TooManyFunctions",
+    // 初回の生成と設定走査中のSDK操作では中止の適用範囲が異なる。
+    "LongParameterList",
 )
 class TunerController(
     private val context: Context,
@@ -64,6 +66,7 @@ class TunerController(
     sessionId: String? = null,
     sessionContext: Context? = null,
     private val isSetupCancelled: () -> Boolean = { false },
+    isInitialTunerCancelled: () -> Boolean = isSetupCancelled,
 ) : AutoCloseable {
     interface SectionFilterHandle : AutoCloseable {
         val pid: TsPid
@@ -354,7 +357,7 @@ class TunerController(
 
     // Android 15 Tuner.close()は失敗時もone-shot。再closeのno-opを解放成功と見なさない。
     private var tunerCloseFailure: Throwable? = null
-    private var tuner: Tuner? = beginSetupSdkOperation { createTuner() }
+    private var tuner: Tuner? = if (isInitialTunerCancelled()) null else createTuner()
 
     // 直近のSDK frontend type要求（scan/tune実行前にも記録）。実リースの取得事実ではない。
     private var frontendLeaseType: Int? = null

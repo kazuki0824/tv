@@ -75,14 +75,15 @@ class TvProviderVisibilityTransactionTest {
                 put(TvContract.Channels.COLUMN_INTERNAL_PROVIDER_FLAG1, 0L)
             }
         RuntimeEnvironment.getApplication().contentResolver.insert(TvContract.Channels.CONTENT_URI, oneSegValues)
-        check(writer.finalizeSetupChannels(true, setOf(oneSegId), setOf(1L, 2L, 3L)).isSuccess)
+        val finalization = writer.finalizeSetupChannels(true, setOf(oneSegId), setOf(1L, 2L, 3L))
+        check(finalization == TvProviderWriter.SetupFinalization())
         check(rowState(oneSegId) == (0 to 0L))
         for (id in 1L..3L) check(rowState(id) == (1 to 0L))
     }
 
     @Test
     fun successfulBatchMakesAllPendingRowsBrowsable() {
-        check(writer.finalizeSetupChannels(true, setOf(2L), setOf(1L, 2L, 3L)).isSuccess)
+        check(writer.finalizeSetupChannels(true, setOf(2L), setOf(1L, 2L, 3L)) == TvProviderWriter.SetupFinalization())
         for (id in 1L..3L) check(rowState(id) == (1 to 0L))
     }
 
@@ -93,9 +94,14 @@ class TvProviderVisibilityTransactionTest {
         // pending照会時には全行が存在し、その後に既存行だけが削除される競合。
         for (id in 1L..3L) check(rowState(id) == (0 to 1L))
         RuntimeEnvironment.getApplication().contentResolver.delete(TvContract.buildChannelUri(missingId), null, null)
-        val result = writer.finalizeSetupChannels(true, setOf(insertedId), setOf(1L, 2L, 3L))
-        check(result.isFailure)
-        check(result.exceptionOrNull() is android.content.OperationApplicationException)
+        val progressFailure = IllegalStateException("取り消し進捗の通知失敗")
+        val result =
+            writer.finalizeSetupChannels(true, setOf(insertedId), setOf(1L, 2L, 3L)) {
+                throw progressFailure
+            }
+        check(result.commitFailure is android.content.OperationApplicationException)
+        check(result.commitFailure.suppressed.single() === progressFailure)
+        check(result.rollbackFailure == null)
         check(rowState(1L) == (0 to 1L))
         check(rowState(missingId) == null)
         check(rowState(insertedId) == null)

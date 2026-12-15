@@ -156,6 +156,7 @@ class ChannelScanController(
             inputId,
             tunerPriorityHintUseCase(scanPurpose),
             isSetupCancelled = { scanPurpose == ScanPurpose.SETUP_SCAN && cancelRequested.get() },
+            isInitialTunerCancelled = cancelRequested::get,
         )
     private val ingestController = SectionIngestController(engine)
     private val tvProviderWriter = TvProviderWriter(context, inputId)
@@ -397,25 +398,21 @@ class ChannelScanController(
             if (terminal.outcome != ScanTerminalOutcome.CANCELLED && candidates.isNotEmpty()) {
                 reportProgress(progress)
             }
-            var rollbackFailure: Throwable? = null
             val finalization =
                 tvProviderWriter.finalizeSetupChannels(
                     completed = completed,
                     insertedChannelIds = insertedChannelIds,
                     initialBrowsablePendingChannelIds = initialBrowsablePendingChannelIds,
-                    onRollbackFailure = { rollbackFailure = it },
                     onCommitFailure = { onProgress(progress.copy(rollingBack = true)) },
                 )
-            finalization.exceptionOrNull()?.let { failure ->
-                if (completed) {
-                    val message = "setup channel可視性transactionに失敗しました: ${failure.message ?: "不明な失敗"}"
-                    Log.w(LogTags.TIS, message, failure)
-                    terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
-                }
-                rollbackFailure?.let { error ->
-                    Log.w(LogTags.TIS, "新規登録の取り消しに失敗しました", error)
-                    terminal = terminal.copy(rollbackFailure = error.message ?: error::class.java.simpleName)
-                }
+            finalization.commitFailure?.let { failure ->
+                val message = "setup channel可視性transactionに失敗しました: ${failure.message ?: "不明な失敗"}"
+                Log.w(LogTags.TIS, message, failure)
+                terminal = ScanTerminal(ScanTerminalOutcome.INTERNAL_FAILURE, message)
+            }
+            finalization.rollbackFailure?.let { error ->
+                Log.w(LogTags.TIS, "新規登録の取り消しに失敗しました", error)
+                terminal = terminal.copy(rollbackFailure = error.message ?: error::class.java.simpleName)
             }
             ScanResult(
                 scannedCandidates,

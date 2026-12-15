@@ -32,6 +32,7 @@ object BootEpgSyncScheduler {
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("ReturnCount")
+    @Synchronized
     fun scheduleIfEligible(
         context: Context,
         source: String,

@@ -251,21 +251,26 @@ class TvProviderWriter private constructor(
         )
     }
 
+    data class SetupFinalization(
+        val commitFailure: Throwable? = null,
+        val rollbackFailure: Throwable? = null,
+    )
+
     // setup全体の成功/失敗と可視性commitを同じtransaction境界で早期終了させる。
     @Suppress("ReturnCount")
     fun finalizeSetupChannels(
         completed: Boolean,
         insertedChannelIds: Set<Long>,
         initialBrowsablePendingChannelIds: Set<Long>,
-        onRollbackFailure: (Throwable) -> Unit = {},
         onCommitFailure: () -> Unit = {},
-    ): Result<Unit> {
+    ): SetupFinalization {
         if (!completed) {
-            return channelStore.deleteChannels(insertedChannelIds).onFailure(onRollbackFailure).map {}
+            val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
+            return SetupFinalization(rollbackFailure = rollbackFailure)
         }
         if (initialBrowsablePendingChannelIds.isEmpty()) {
             Log.i(LogTags.TIS, "setup channel初期可視化確定 inputId=$inputId pending=0 committed=0")
-            return Result.success(Unit)
+            return SetupFinalization()
         }
         val committed = channelStore.commitInitialBrowsable(initialBrowsablePendingChannelIds)
         if (committed.isSuccess) {
@@ -274,18 +279,16 @@ class TvProviderWriter private constructor(
                 "setup channel初期可視化確定 inputId=$inputId pending=${initialBrowsablePendingChannelIds.size} " +
                     "committed=${committed.getOrThrow()}",
             )
-            return Result.success(Unit)
+            return SetupFinalization()
         }
         val primary =
             committed.exceptionOrNull()
                 ?: IllegalStateException("setup channel初期可視化に失敗しました")
-        runCatching(onCommitFailure).onFailure { primary.addSuppressed(it) }
-        val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
-        if (rollbackFailure != null) {
-            primary.addSuppressed(rollbackFailure)
-            onRollbackFailure(rollbackFailure)
+        runCatching(onCommitFailure).onFailure {
+            if (it !== primary) primary.addSuppressed(it)
         }
-        return Result.failure(primary)
+        val rollbackFailure = channelStore.deleteChannels(insertedChannelIds).exceptionOrNull()
+        return SetupFinalization(commitFailure = primary, rollbackFailure = rollbackFailure)
     }
 
     fun upsertPrograms(programs: List<ProgramRecord>): UpsertResult =

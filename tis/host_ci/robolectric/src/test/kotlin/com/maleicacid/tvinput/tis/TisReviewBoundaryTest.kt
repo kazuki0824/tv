@@ -190,7 +190,7 @@ class TisReviewBoundaryTest {
             }.exceptionOrNull()
         check(failure is java.lang.reflect.InvocationTargetException && failure.cause is IllegalStateException)
         check(rollbackIds == setOf(1L) && store.channels.keys == rollbackIds)
-        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()).isSuccess)
+        check(writer.finalizeSetupChannels(false, rollbackIds, emptySet()) == TvProviderWriter.SetupFinalization())
         check(store.channels.isEmpty())
     }
 
