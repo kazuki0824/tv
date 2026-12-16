@@ -692,11 +692,14 @@ def check_csd_boundaries(baseline, patched):
         check(observed == fixed and read_works(patched, case) == read_works(baseline, case),
               case + ": a repeated ASC after a non-EOS drain did not restore LC")
 
-    for case, prefix, new_rate, independent in (
-        ("lc_rate", "front_csd_prefix2", 44100, lc44100[2]),
-        ("pce3_to_front", "pce3_prefix2", 48000, stereo48),
-        ("front_to_pce4", "front_csd_prefix2", 48000, pce_stereo),
+    for case, prefix, old_independent, new_rate, independent in (
+        ("lc_rate", "front_csd_prefix2", stereo48, 44100, lc44100[2]),
+        ("pce3_to_front", "pce3_prefix2", pce3_steady, 48000, stereo48),
+        ("front_to_pce4", "front_csd_prefix2", stereo48, 48000, pce_stereo),
     ):
+        check(read_works(patched, prefix) == old_independent[:9] and
+              audio_rows(prefix) == [lc_format(48000, 2)] * 9,
+              prefix + ": old PCM or format differs from standalone decode")
         for ending in ("eos", "drain"):
             name = f"{case}_csd_{ending}"
             check(audio_rows(name) == [lc_format(48000, 2)] * 9
@@ -1431,10 +1434,18 @@ def validate(baseline, patched):
                                           read_works(baseline, continuation)[9:], fixed_switch)
                     check_transition_prefix_metadata(metadata, rows(baseline, prefix), legacy, case)
                 else:
-                    prefix = read_pcm(patched, f"{name}_prefix{old}")
-                    check(result[:len(prefix)] == prefix, name + ": old output changed at channel-limit boundary")
-                    expected_rows = rows(patched, f"{name}_prefix{old}")
-                    check(metadata[:9] == expected_rows, name + ": old work size/PTS/format changed")
+                    prefix_name = f"{name}_prefix{old}"
+                    prefix = read_pcm(patched, prefix_name)
+                    expected_rows = rows(patched, prefix_name)
+                    old_format = formats[name] if old == 8 else (48000, old, {1: 0x4, 2: 0xC}[old], 1024 * old)
+                    old_reference = (pce4_mix[old] if name == "pce4" and old < 8 else
+                                     read_pcm(baseline, name + ("_normal" if old == 8 else f"_steady{old}")))
+                    check([tuple(row[3:7]) for row in expected_rows] == [old_format] * 9,
+                          prefix_name + ": old work format differs from configured output")
+                    check(prefix == old_reference[:9 * old_format[3]],
+                          prefix_name + ": old PCM differs from independent decode")
+                    check(result[:len(prefix)] == prefix, case + ": old output changed at channel-limit boundary")
+                    check(metadata[:9] == expected_rows, case + ": old work size/PTS/format changed")
                     actual_works = read_works(patched, case)
                     if name == "pce4" and new < 8:
                         # 2/2の固定版は中間workが無音になるため、独立した前後音源の縮退結果と照合する。
@@ -1448,13 +1459,6 @@ def validate(baseline, patched):
                                     check_ordered_tones(actual, reference, reference, work, tones=tones)
                         continue
                     fixed_works = read_works(baseline, case)
-                    if name == "pce3" and old < 8:
-                        check_agreeing_works(actual_works[:9], fixed_works[:9],
-                                             read_works(baseline, f"{name}_steady{old}")[:9], case)
-                    if name == "pce4" and old < 8:
-                        prefix_samples = 9 * 1024 * old
-                        check(result[:prefix_samples] == pce4_mix[old][:prefix_samples],
-                              case + ": old 2/2 output differs from independent front/rear PCM")
                     steady = name + (f"_steady{new}" if new < 8 else "_normal")
                     audio_tones = (300, 520, 740, 960)[:native_channels]
                     tracks = (audio_tones,) * channels
