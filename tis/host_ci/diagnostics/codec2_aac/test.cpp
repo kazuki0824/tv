@@ -130,7 +130,8 @@ static Bytes hex(const char* s) {
     return b;
 }
 static Bytes adts(const Bytes& raw, int channels, int rate) {
-    int index = rate == 24000 ? 6 : 3;
+    int index = getSamplingRateIndex(rate, 4);
+    need(index < 13, "ADTS sampling frequency");
     unsigned n = raw.size() + 7;
     Bytes b{0xff,
             0xf1,
@@ -648,6 +649,76 @@ static void checkOutputLimitPulse() {
     const auto sub = encode(2, 1, 48000, 2, 800, {}, 7, 0, 0, false, 192);
     checkInput(stereo, 1);
     checkInput(combined(hex("118004c80000001000"), {&main, &sub}), 1);
+}
+
+// 開始時の遅延補償、終端排出、破損AUでも、上限変更が旧workのPCMを変えない。
+static void checkOutputLimitBoundaries() {
+    using Frame = std::pair<std::array<int, 3>, std::vector<INT_PCM>>;
+    enum class Ending { AudioEos, EmptyEos, Drain };
+    auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
+                      int count, bool useAdts, bool resend, Ending ending, int damaged = -1) {
+        Session session(oldLimit, useAdts);
+        session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < count; ++i) {
+            if (i == boundary) {
+                session.intf->maxChannels = newLimit;
+                if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+            }
+            const bool eos = ending == Ending::AudioEos && i == count - 1;
+            if (i == damaged) {
+                auto raw = input.frames.at(i);
+                raw.resize(raw.size() / 2);
+                ids.push_back(session.send(raw, eos ? C2FrameData::FLAG_END_OF_STREAM : 0));
+            } else {
+                ids.push_back(session.frame(input, i, eos));
+            }
+        }
+        if (ending == Ending::EmptyEos) session.send({}, C2FrameData::FLAG_END_OF_STREAM);
+        if (ending == Ending::Drain) need(session.drain() == C2_OK, "AAC cap drain");
+        std::vector<Frame> output;
+        for (uint64_t id : ids) {
+            need(session.completedFrames.count(id) == 1, "AAC cap boundary work missing");
+            const auto& buffers = session.works.at(id)->worklets.front()->output.buffers;
+            if (buffers.empty()) {
+                output.emplace_back(session.formats.at(id), std::vector<INT_PCM>{});
+                continue;
+            }
+            auto view = buffers.front()->data().linearBlocks().front().map().get();
+            const auto* pcm = reinterpret_cast<const INT_PCM*>(view.data());
+            output.emplace_back(session.formats.at(id),
+                    std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
+        }
+        return output;
+    };
+    const auto fixed = encode(2, 4, 48000);
+    const auto front = encode(2, 2, 48000);
+    const auto rear = encode(2, 2, 48000, 2, 440);
+    const auto pce = combined(hex("118004c40400211000"), {&front, &rear});
+    for (bool useAdts : {false, true}) {
+        for (bool resend : {false, true}) {
+            const auto narrow = capture(fixed, 3, 3, 1, 22, useAdts, resend, Ending::AudioEos);
+            const auto native = capture(fixed, 4, 4, 1, 22, useAdts, resend, Ending::AudioEos);
+            const auto switched = capture(fixed, 3, 4, 1, 22, useAdts, resend, Ending::AudioEos);
+            for (int i = 0; i < 22; ++i) {
+                need(switched[i] == (i == 0 ? narrow[i] : native[i]),
+                     "AAC cap startup displaced PCM");
+            }
+            for (auto ending : {Ending::AudioEos, Ending::EmptyEos, Ending::Drain}) {
+                const auto unchanged = capture(pce, 4, 4, 9, 10, useAdts, resend, ending);
+                const auto changed = capture(pce, 4, 3, 9, 10, useAdts, resend, ending);
+                for (int i = 0; i < 9; ++i) {
+                    need(changed[i] == unchanged[i], "AAC cap terminal changed old PCE PCM");
+                }
+            }
+        }
+    }
+    for (int damaged : {9, 10}) {
+        const auto steady = capture(pce, 3, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        need(!steady[19].second.empty() && switched[19] == steady[19],
+             "AAC cap damaged AU displaced later PCE PCM");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1673,6 +1744,7 @@ int main(int argc, char** argv) {
         need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
              "drain after flush completed discarded works");
         checkOutputLimitPulse();
+        checkOutputLimitBoundaries();
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
