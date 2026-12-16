@@ -727,7 +727,12 @@ static void checkOutputLimitBoundaries() {
                             const auto changed = capture(*input, oldLimit, newLimit, boundary, 14,
                                     useAdts, resend, Ending::AudioEos, damaged);
                             for (int i = 0; i < 14; ++i) {
-                                if (i == damaged) continue;
+                                if (i == damaged) {
+                                    need(!steady[i].second.empty() && changed[i].first == steady[i].first &&
+                                         changed[i].second.size() == steady[i].second.size(),
+                                         "AAC cap damaged fixed AU changed format or PCM length");
+                                    continue;
+                                }
                                 const auto& expected = i < boundary ? previous[i] : steady[i];
                                 need(!expected.second.empty() && changed[i] == expected,
                                      "AAC cap damaged AU displaced normal fixed PCM");
@@ -754,7 +759,12 @@ static void checkOutputLimitBoundaries() {
         const auto previous = capture(pce, 4, 4, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
         for (int i = 0; i < 22; ++i) {
-            if (i == damaged) continue;
+            if (i == damaged) {
+                need(!steady[i].second.empty() && switched[i].first == steady[i].first &&
+                     switched[i].second.size() == steady[i].second.size(),
+                     "AAC cap damaged PCE AU changed format or PCM length");
+                continue;
+            }
             const auto& expected = i < 9 ? previous[i] : steady[i];
             need(!expected.second.empty() && switched[i] == expected,
                  "AAC cap damaged AU displaced normal PCE PCM");
