@@ -618,6 +618,14 @@ static void checkOutputLimitPulse() {
                 };
                 const auto capped = capture(low, low);
                 const auto native = capture(input.channels, input.channels);
+                const auto hasPulse = [](const std::vector<Frame>& output) {
+                    return std::any_of(output.begin(), output.end(), [](const Frame& work) {
+                        return std::any_of(work.second.begin(), work.second.end(), [](INT_PCM sample) {
+                            return sample > 128 || sample < -128;
+                        });
+                    });
+                };
+                need(hasPulse(capped) && hasPulse(native), "AAC cap pulse missing from standalone decode");
                 for (int first : {low, input.channels}) {
                     const int next = first == low ? input.channels : low;
                     const auto switched = capture(first, next);
@@ -714,11 +722,15 @@ static void checkOutputLimitBoundaries() {
                         for (int damaged : {boundary, boundary + 1}) {
                             const auto steady = capture(*input, newLimit, newLimit, boundary, 14,
                                     useAdts, resend, Ending::AudioEos, damaged);
+                            const auto previous = capture(*input, oldLimit, oldLimit, boundary, 14,
+                                    useAdts, resend, Ending::AudioEos, damaged);
                             const auto changed = capture(*input, oldLimit, newLimit, boundary, 14,
                                     useAdts, resend, Ending::AudioEos, damaged);
-                            for (int i = damaged + 1; i < 14; ++i) {
-                                need(!steady[i].second.empty() && changed[i] == steady[i],
-                                     "AAC cap damaged AU displaced later fixed PCM");
+                            for (int i = 0; i < 14; ++i) {
+                                if (i == damaged) continue;
+                                const auto& expected = i < boundary ? previous[i] : steady[i];
+                                need(!expected.second.empty() && changed[i] == expected,
+                                     "AAC cap damaged AU displaced normal fixed PCM");
                             }
                         }
                     }
@@ -726,18 +738,27 @@ static void checkOutputLimitBoundaries() {
             }
             for (auto ending : {Ending::AudioEos, Ending::EmptyEos, Ending::Drain}) {
                 const auto unchanged = capture(pce, 4, 4, 9, 10, useAdts, resend, ending);
+                const auto narrow = capture(pce, 3, 3, 9, 10, useAdts, resend, ending);
                 const auto changed = capture(pce, 4, 3, 9, 10, useAdts, resend, ending);
                 for (int i = 0; i < 9; ++i) {
                     need(changed[i] == unchanged[i], "AAC cap terminal changed old PCE PCM");
                 }
+                need(std::any_of(narrow[9].second.begin(), narrow[9].second.end(),
+                                 [](INT_PCM sample) { return sample != 0; }) &&
+                     changed[9] == narrow[9], "AAC cap terminal lost new PCE PCM");
             }
         }
     }
     for (int damaged : {9, 10}) {
         const auto steady = capture(pce, 3, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        const auto previous = capture(pce, 4, 4, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
-        need(!steady[19].second.empty() && switched[19] == steady[19],
-             "AAC cap damaged AU displaced later PCE PCM");
+        for (int i = 0; i < 22; ++i) {
+            if (i == damaged) continue;
+            const auto& expected = i < 9 ? previous[i] : steady[i];
+            need(!expected.second.empty() && switched[i] == expected,
+                 "AAC cap damaged AU displaced normal PCE PCM");
+        }
     }
 }
 
