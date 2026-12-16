@@ -746,7 +746,7 @@ mod tests {
         let mut raised = first.to_vec();
         raised.splice(13..14, [3, 0xac, 0x40, 0xf4]);
         raised[4] = 3;
-        raised[5] = 0x3f; // 25 bytes
+        raised[5] = 0x3f; // 高さ情報を追加した後のADTSフレーム長は25バイト
         let raised = frame_presentation_dto(&raised);
         assert!(raised.has_program_config);
         assert_eq!(raised.dual_mono, Some(false));

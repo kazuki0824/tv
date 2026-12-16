@@ -4,6 +4,7 @@
 import array
 import concurrent.futures
 import csv
+from functools import lru_cache
 import math
 import os
 from pathlib import Path
@@ -51,16 +52,22 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def tone_power(channel, frequency, rate=48000, skip=4096):
-    # AAC-LDの512サンプルも、区間全体にHann窓を掛けて音源周波数を照合する。
-    size = min(1024, len(channel) - skip)
-    if size < 2:
-        return 0.0
+@lru_cache
+def tone_weights(size, frequency, rate):
     weights = []
     for index in range(size):
         window = 0.5 - 0.5 * math.cos(2 * math.pi * index / (size - 1))
         phase = 2 * math.pi * frequency * index / rate
         weights.append(window * complex(math.cos(phase), math.sin(phase)))
+    return tuple(weights)
+
+
+def tone_power(channel, frequency, rate=48000, skip=4096):
+    # AAC-LDの512サンプルも、区間全体にHann窓を掛けて音源周波数を照合する。
+    size = min(1024, len(channel) - skip)
+    if size < 2:
+        return 0.0
+    weights = tone_weights(size, frequency, rate)
     power = 0.0
     for start in range(skip, len(channel), size):
         amplitude = sum(sample * weight for sample, weight in zip(channel[start:start + size], weights))
@@ -222,18 +229,22 @@ def read_works(directory, case):
     return list(pcm_works(read_pcm(directory, case), rows(directory, case)))
 
 
-def pce4_downmix_reference(native, channels, front=32768):
-    rear = 23170
-    gain = front + rear
+def downmix_reference(native, channels, gains):
+    divisor = max(map(sum, zip(*gains)))
+    width = len(gains)
     mixed = []
-    for left, right, back_left, back_right in zip(native[::4], native[1::4], native[2::4], native[3::4], strict=True):
-        mixed_left = left * front + back_left * rear
-        mixed_right = right * front + back_right * rear
+    for samples in zip(*(native[slot::width] for slot in range(width)), strict=True):
+        left = sum(value * gain[0] for value, gain in zip(samples, gains, strict=True))
+        right = sum(value * gain[1] for value, gain in zip(samples, gains, strict=True))
         if channels == 1:
-            mixed.append(int((mixed_left + mixed_right) / (2 * gain)))
+            mixed.append(int((left + right) / (2 * divisor)))
         else:
-            mixed.extend((int(mixed_left / gain), int(mixed_right / gain)))
+            mixed.extend((int(left / divisor), int(right / divisor)))
     return mixed
+
+
+def pce4_downmix_reference(native, channels):
+    return downmix_reference(native, channels, ((32768, 0), (0, 32768), (23170, 0), (0, 23170)))
 
 
 def check_source_tones(observed, switched, expected, tracks, work):
@@ -442,10 +453,23 @@ def check_low_delay_csd_changes(baseline, patched):
               for old, new in ((8, 8), (2, 1), (1, 2))]
     eld = [f"eld_single_rate_to_{target}_{limit}" for target in ("eld", "ld") for limit in (1, 2, 8)]
     for label in eld_v2 + eld:
-        prefix = read_works(baseline, label + "_prefix")
-        prefix_meta = rows(baseline, label + "_prefix")
-        steady = read_works(baseline, label + "_fresh")
-        steady_meta = rows(baseline, label + "_fresh")
+        if label in eld_v2:
+            change, old, new = label.removeprefix("eld_v2_switch_").rsplit("_", 2)
+            source, target = {
+                "remove_sbr": ("eld_v2_sbr", "eld_v2"),
+                "add_sbr": ("eld_v2", "eld_v2_sbr"),
+                "rate": ("eld_v2_sbr44", "eld_v2_sbr"),
+                "length": ("eld_v2_sbr", "eld_v2_sbr480"),
+            }[change]
+        else:
+            _, _, _, _, target, old = label.split("_")
+            source, target, new = "eld_single_rate", f"eld_single_rate_to_{target}", old
+        prefix_name = f"{source}_prefix{old}"
+        fresh_name = f"{target}_fresh{new}"
+        prefix = read_works(baseline, prefix_name)
+        prefix_meta = rows(baseline, prefix_name)
+        steady = read_works(baseline, fresh_name)
+        steady_meta = rows(baseline, fresh_name)
         for end in ("eos", "drain", "flush"):
             case = label + "_" + end
             actual = read_works(patched, case)
@@ -469,10 +493,11 @@ def check_eld_v2_return(baseline, patched):
     for format_name in ("plain", "sbr"):
         for limit in (1, 2, 8):
             label = f"eld_v2_return_{format_name}_{limit}"
-            prefix = read_works(baseline, label + "_prefix")
-            prefix_meta = rows(baseline, label + "_prefix")
-            steady = read_works(baseline, label + "_fresh")
-            steady_meta = [row[3:] for row in rows(baseline, label + "_fresh")]
+            control = "eld_v2" if format_name == "plain" else "eld_v2_sbr"
+            prefix = read_works(baseline, f"{control}_prefix{limit}")
+            prefix_meta = rows(baseline, f"{control}_prefix{limit}")
+            steady = read_works(baseline, f"{control}_fresh{limit}")
+            steady_meta = [row[3:] for row in rows(baseline, f"{control}_fresh{limit}")]
             lc_control = "front_mono" if limit == 1 else "front_normal"
             lc = read_works(baseline, lc_control)
             lc_meta = [row[3:] for row in rows(baseline, lc_control)]
@@ -645,13 +670,9 @@ def check_csd_boundaries(baseline, patched):
     for expected in drain_cases:
         case = expected.stem
         # 固定版の3/4chマスクは、復号結果と一致する既存のCDD向けマスクで照合する。
-        masks = {3: 0x1C, 4: 0x41C}
-        fixed = rows(baseline, case)
+        fixed = fixed_he_rows(baseline, case)
         observed = rows(patched, case)
-        check(len(observed) == len(fixed) and all(
-            a[:5] == f[:5] and a[6:] == f[6:] and a[5] == masks.get(a[4], f[5])
-            for a, f in zip(observed, fixed)
-        ) and read_works(patched, case) == read_works(baseline, case),
+        check(observed == fixed and read_works(patched, case) == read_works(baseline, case),
               case + ": a repeated ASC after a non-EOS drain did not restore LC")
 
     for case, prefix, new_rate, independent in (
@@ -695,7 +716,7 @@ def check_pce_recovery_and_mixing(baseline, patched):
             check(len(output) == 23 and not output[0] and not output[-1], case + ": first AU or EOS produced PCM")
             check(all(tuple(row[3:7]) == (48000, width, 0x4 if width == 1 else 0xC, 1024 * width)
                       for row in metadata[1:-1]), case + ": did not recover output format")
-            for index in range(2, 22):
+            for index in range(1, 22):
                 check(output[index] == pce4_downmix_reference(reference[index], width),
                       f"{case}: AU {index + 1} did not recover the known PCM")
 
@@ -746,10 +767,13 @@ def check_pce_recovery_and_mixing(baseline, patched):
                         check(condition, f"{case} AU {index + 1}: {tone} Hz mapped incorrectly to channel {channel}")
 
 
-def fixed_he_work_format(directory, case):
+def fixed_he_rows(directory, case):
     masks = {3: 0x1C, 4: 0x41C}
-    return [(rate, ch, masks.get(ch, mask), samples, completed)
-            for _, _, _, rate, ch, mask, samples, completed in rows(directory, case)]
+    return [row[:5] + [masks.get(row[4], row[5])] + row[6:] for row in rows(directory, case)]
+
+
+def fixed_he_work_format(directory, case):
+    return [tuple(row[3:]) for row in fixed_he_rows(directory, case)]
 
 
 def work_format(directory, case):
@@ -804,8 +828,9 @@ def check_implicit_he_reconfiguration(baseline, patched):
         for limit in (1, 2, 8):
             for ending in range(3):
                 stem = f"implicit_he_equivalent_{kind}_{limit}_{ending}_"
-                control = read_pcm(baseline, stem + "ref")
-                expected = fixed_he_work_format(baseline, stem + "ref")
+                reference = stem + "ref" if kind == 0 else f"implicit_he_c{kind}_l{limit}_e{ending}_r0"
+                control = read_pcm(baseline, reference)
+                expected = fixed_he_work_format(baseline, reference)
                 for variant in range(9 if kind <= 2 else 3):
                     case = stem + str(variant)
                     check(read_pcm(patched, case) == control, case + ": equivalent ASC interrupted HE")
@@ -952,7 +977,6 @@ def check_lower_pce(baseline, patched):
 
     for layout, tones, gains, limits in layouts:
         channels = len(tones)
-        divisor = max(map(sum, zip(*gains)))
         for transport in ("raw", "adts"):
             for ending in range(3):
                 native = f"pce_lower_{layout}_{channels}_{transport}_{ending}"
@@ -981,14 +1005,7 @@ def check_lower_pce(baseline, patched):
                     output = read_works(patched, mixed)[:22]
                     check(all(is_quiet(work) for work in output[:2]), mixed + ": lower PCE pre-roll contains audio")
                     for n, (pcm, compact) in enumerate(zip(original, output, strict=True), start=1):
-                        expected = []
-                        for samples in zip(*(pcm[slot::channels] for slot in range(channels)), strict=True):
-                            left_sum = sum(value * gain[0] for value, gain in zip(samples, gains, strict=True))
-                            right_sum = sum(value * gain[1] for value, gain in zip(samples, gains, strict=True))
-                            if width == 1:
-                                expected.append(int((left_sum + right_sum) / (2 * divisor)))
-                            else:
-                                expected.extend((int(left_sum / divisor), int(right_sum / divisor)))
+                        expected = downmix_reference(pcm, width, gains)
                         check(compact == expected, f"{mixed} AU {n}: lower PCE fold lost or moved a source")
 
 
@@ -1003,9 +1020,9 @@ def check_implicit_lc_boundaries(baseline, patched):
                 check(len(old) == 9 and 0 < 16 * level[-1] < max(level),
                       name + ": fixed reference did not have a quiet tail after the pulse")
                 for ending in range(3):
-                    stem = f"{name}_lc_{ending}"
-                    resumed = read_works(baseline, stem)
-                    resumed_format = [row[3:] for row in rows(baseline, stem)]
+                    reference = f"implicit_lc_raise_he{pce}{adts}_lc_{ending}"
+                    resumed = read_works(baseline, reference)
+                    resumed_format = [row[3:] for row in rows(baseline, reference)]
                     for limit in range(2, 9):
                         case = f"{name}_{limit}_{ending}"
                         pcm = read_works(patched, case)
@@ -1021,14 +1038,9 @@ def check_implicit_lc_boundaries(baseline, patched):
                 for limit in (1, 2, 8):
                     for ending in range(3):
                         name = f"implicit_lc_flush_{kind}{pce}{adts}_{limit}_{ending}"
-                        reference = rows(baseline, name)
+                        reference = fixed_he_rows(baseline, name)
                         observed = rows(patched, name)
-                        masks = {3: 0x1C, 4: 0x41C}
-                        check(len(observed) == len(reference) and all(
-                            actual[:5] == control[:5] and actual[6:] == control[6:]
-                            and actual[5] == masks.get(actual[4], control[5])
-                            for actual, control in zip(observed, reference)
-                        ), name + ": first LC work or later format changed after flush")
+                        check(observed == reference, name + ": first LC work or later format changed after flush")
                         check(read_pcm(patched, name) == read_pcm(baseline, name),
                               name + ": LC PCM changed after flush")
 

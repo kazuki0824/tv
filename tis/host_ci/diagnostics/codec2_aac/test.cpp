@@ -320,16 +320,6 @@ static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool compar
                                    const Encoded& eldV2, const Encoded& eldV2Sbr) {
     const auto saveTransition = [&](const std::string& label, const Encoded& from, const Encoded& to,
                                     int oldLimit, int newLimit, bool audioAfterChange) {
-        if (comparisonOnly) {
-            for (bool prefix : {true, false}) {
-                Session control(prefix ? oldLimit : newLimit);
-                const auto& stream = prefix ? from : to;
-                const int end = prefix ? 9 : 22;
-                control.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                for (int i = prefix ? 0 : 9; i < end; ++i) control.frame(stream, i, i == end - 1);
-                control.save(dir, label + (prefix ? "_prefix" : "_fresh"));
-            }
-        }
         for (const std::string_view end : {"eos", "drain", "flush"}) {
             // 固定版の切替対照は、新旧とも取得できるSBR解除の条件に絞る。
             if (comparisonOnly && (label != "eld_v2_switch_remove_sbr_8_8" || end != "eos")) continue;
@@ -349,6 +339,29 @@ static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool compar
     };
     const auto eldV2Sbr44 = encode(AOT_ER_AAC_ELD, 2, 44100, 2, 0, {2});
     const auto eldV2Sbr480 = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {2, 480});
+    const auto eldSbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {1, 512, false});
+    const auto eld = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {0, 512, false});
+    const auto ld = encode(AOT_ER_AAC_LD, 2, 48000);
+    if (comparisonOnly) {
+        const auto saveControl = [&](const std::string& name, const Encoded& input, bool prefix) {
+            for (int limit : {1, 2, 8}) {
+                Session fixed(limit);
+                fixed.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                const int stop = prefix ? 9 : 22;
+                for (int i = prefix ? 0 : 9; i < stop; ++i) fixed.frame(input, i, i == stop - 1);
+                fixed.save(dir, name + (prefix ? "_prefix" : "_fresh") + std::to_string(limit));
+            }
+        };
+        saveControl("eld_v2", eldV2, true);
+        saveControl("eld_v2", eldV2, false);
+        saveControl("eld_v2_sbr", eldV2Sbr, true);
+        saveControl("eld_v2_sbr", eldV2Sbr, false);
+        saveControl("eld_v2_sbr44", eldV2Sbr44, true);
+        saveControl("eld_v2_sbr480", eldV2Sbr480, false);
+        saveControl("eld_single_rate", eldSbr, true);
+        saveControl("eld_single_rate_to_eld", eld, false);
+        saveControl("eld_single_rate_to_ld", ld, false);
+    }
     for (const auto& [change, from, to] : std::vector<std::tuple<std::string, const Encoded*, const Encoded*>>{
              {"remove_sbr", &eldV2Sbr, &eldV2}, {"add_sbr", &eldV2, &eldV2Sbr},
              {"rate", &eldV2Sbr44, &eldV2Sbr}, {"length", &eldV2Sbr, &eldV2Sbr480}}) {
@@ -358,9 +371,6 @@ static void saveLowDelayCsdChanges(const std::filesystem::path& dir, bool compar
             saveTransition(label, *from, *to, oldLimit, newLimit, true);
         }
     }
-    const auto eldSbr = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {1, 512, false});
-    const auto eld = encode(AOT_ER_AAC_ELD, 2, 48000, 2, 0, {0, 512, false});
-    const auto ld = encode(AOT_ER_AAC_LD, 2, 48000);
     for (const auto& [format, to] : {std::pair{"eld", &eld}, std::pair{"ld", &ld}}) {
         for (int limit : {1, 2, 8}) {
             const std::string label = std::string("eld_single_rate_to_") + format + "_" + std::to_string(limit);
@@ -374,15 +384,6 @@ static void saveEldV2Return(const std::filesystem::path& dir, bool comparisonOnl
     for (const auto& [format, eld] : {std::pair{"plain", &eldV2}, std::pair{"sbr", &eldV2Sbr}}) {
         for (int limit : {1, 2, 8}) {
             const auto label = "eld_v2_return_" + std::string(format) + "_" + std::to_string(limit);
-            if (comparisonOnly) {
-                for (bool prefix : {true, false}) {
-                    Session fixed(limit);
-                    fixed.send(eld->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                    const int stop = prefix ? 9 : 22;
-                    for (int i = prefix ? 0 : 9; i < stop; ++i) fixed.frame(*eld, i, i == stop - 1);
-                    fixed.save(dir, label + (prefix ? "_prefix" : "_fresh"));
-                }
-            }
             for (int between : {0, 1, 9}) {
                 for (const std::string_view end : {"audio_eos", "empty_eos", "drain"}) {
                     // 無修正基準で復帰できた実例は、独立復号とは別に比較する。
@@ -642,6 +643,8 @@ int main(int argc, char** argv) {
                         for (int au = 0; au < 9; ++au) old.frame(previous, au);
                         need(old.drain() == C2_OK, "drain old AAC pulse independently");
                         old.save(dir, name + "_before");
+                        // HEとPSはこの独立LC区間でASC・入力・操作が同じ。
+                        if (source != &hePulse) continue;
                         for (int ending = 0; ending < 3; ++ending) {
                             Session resumed(1, useAdts);
                             resumed.send(asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -767,7 +770,7 @@ int main(int argc, char** argv) {
                 for (int limit : {1, 2, 8}) {
                     for (int ending = 0; ending < 3; ++ending) {
                         for (size_t index = 0; index < equivalents.size(); ++index) {
-                            if (comparisonOnly && index != 0) continue;
+                            if (comparisonOnly && (kind != 0 || index != 0)) continue;
                             const auto& [first, next] = equivalents[index];
                             Session s(limit);
                             s.send(first, C2FrameData::FLAG_CODEC_CONFIG);
@@ -1189,8 +1192,6 @@ int main(int argc, char** argv) {
             endsBeforeLimit.send({}, C2FrameData::FLAG_END_OF_STREAM);
             endsBeforeLimit.save(dir, name + "_limit_pending_eos");
             if (comparisonOnly) {
-                savePrefix(name, *encoded, 1);
-                savePrefix(name, *encoded, 2);
                 saveFixedLimit(name + "_mono", *encoded, 1, 0, 22);
             }
         }
