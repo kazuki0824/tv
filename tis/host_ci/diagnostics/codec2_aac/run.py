@@ -104,7 +104,7 @@ def check_transition_prefix_metadata(observed, standalone, baseline, case):
     check(all(
         row[:6] == expected[:6] and row[7:] == expected[7:]
         and row[6] in (expected[6], legacy[6])
-        for row, expected, legacy in zip(observed[:9], standalone, baseline[:9], strict=True)
+        for row, expected, legacy in zip(observed[:9], standalone[:9], baseline[:9], strict=True)
     ), case + ": old work size/PTS/format regressed")
 
 
@@ -165,9 +165,9 @@ def check_work_timing(actual, switched, steady, metadata, case):
 
 def check_transition_pcm(baseline, patched, case, prefix, *, continuation=None, steady=None):
     reference = read_pcm(baseline, case)
-    stable = read_pcm(baseline, prefix)
+    stable = read_pcm(baseline, prefix)[:sum(row[6] for row in rows(baseline, prefix)[:9])]
     pcm = read_pcm(patched, case)
-    # 単独でEOSまで処理した旧設定のPCMと一致する範囲を保護する。
+    # 旧設定の先頭9 workのPCMと一致する範囲を保護する。
     # 無修正版の切替境界にある波形差まで必須にしない。
     end = matching_pcm_prefix(reference, stable)
     check(end >= rows(baseline, prefix)[0][6] and pcm[:end] == stable[:end],
@@ -601,6 +601,8 @@ def check_csd_boundaries(baseline, patched):
             name = f"{case} AU {index}"
             check(len(work) == len(control), name + ": PCM length differs from standalone decode")
             if is_quiet(control):
+                if rate == 44100:
+                    check(is_quiet(work), name + ": audio leaked into the quiet PCM interval")
                 continue
             check(100 * pcm_energy(work) >= pcm_energy(control), name + ": new PCM lost")
             if stereo:
@@ -612,7 +614,7 @@ def check_csd_boundaries(baseline, patched):
     pce3_steady = read_works(baseline, "pce3_steady2")
     pce_reference = read_works(baseline, "pce4_normal")
     pce_stereo = [pce4_downmix_reference(work, 2) for work in pce_reference]
-    implicit_ps = {1: read_works(baseline, "implicit_ps_mono"),
+    implicit_ps = {1: read_works(baseline, "implicit_ps_empty_limit2_2"),
                    2: read_works(baseline, "implicit_ps_normal")}
 
     def check_ps_audio_resume(case, independent, previous):
@@ -887,9 +889,11 @@ def check_pending_pce_after_flush(baseline, patched):
             for transport in ("raw", "adts"):
                 for drain in ("", "_drain"):
                     case = f"pce_accepted_before_flush_{kind}_{limit}_{transport}{drain}"
+                    control = (f"pce_accepted_before_flush_{kind}_{min(limit, 2)}_raw"
+                               if limit == 1 or kind == 1 else case)
                     actual = read_works(patched, case)
-                    reference = read_works(baseline, case)
-                    check(work_format(patched, case) == work_format(baseline, case),
+                    reference = read_works(baseline, control)
+                    check(work_format(patched, case) == work_format(baseline, control),
                           case + ": restoring PCE after flush changed format or work length")
                     check(len(actual) == 14 and not actual[-1], case + ": resumed HE or EOS work missing")
                     for index, (pcm, fixed) in enumerate(zip(actual[:-1], reference[:-1], strict=True), start=1):
@@ -913,7 +917,9 @@ def check_height_pce(baseline, patched):
             for transport in ("raw", "adts"):
                 for ending in range(3):
                     case = f"pce_bottom_back_{layout}_{limit}_{transport}_{ending}"
-                    control = f"pce_bottom_back_{layout}_{min(limit, 2)}_{transport}_{ending}"
+                    control = (f"pce_bottom_back_{layout}_{limit}_raw_{int(ending == 1)}"
+                               if layout == "3_split_front" else
+                               f"pce_bottom_back_{layout}_{min(limit, 2)}_{transport}_{ending}")
                     check(work_format(patched, case) == work_format(baseline, control),
                           case + ": lower rear downmix changed format or work length")
                     if layout == "3_split_front":
@@ -1319,7 +1325,7 @@ def validate(baseline, patched):
         source = "fixed4_44100" if direction == "up" else "fixed4"
         steady = ("fixed4" if direction == "up" else "fixed4_44100") + "_normal"
         tail, reference_tail, following = check_transition_pcm(
-            baseline, patched, case, source + "_prefix8", steady=steady
+            baseline, patched, case, source + "_normal", steady=steady
         )
         tones = (300, 520, 740, 960)
         if direction == "up":
@@ -1332,7 +1338,7 @@ def validate(baseline, patched):
                                         tones=tones, rate=rates[0])
         check_work_channel_order(tail, reference_tail, following, tones, case, rates[1],
                                  steady=read_works(baseline, steady)[9:])
-    for case, prefix, channels, mask in [("fixed3_to_fixed4_limit2", "fixed3_prefix2", 2, 0xC),
+    for case, prefix, channels, mask in [("fixed3_to_fixed4_limit2", "fixed3_steady2", 2, 0xC),
                                          ("fixed6_to_fixed3_limit1", "fixed6_prefix1", 1, 0x4)]:
         metadata = rows(patched, case)
         check(len(metadata) == 22 and all(tuple(row[3:7]) == (48000, channels, mask, 1024 * channels)
@@ -1349,14 +1355,14 @@ def validate(baseline, patched):
         case = "fixed3_to_" + codec
         metadata = rows(patched, case)
         legacy = rows(baseline, case)
-        check_transition_prefix_metadata(metadata, rows(baseline, "fixed3_prefix2"), legacy, case)
+        check_transition_prefix_metadata(metadata, rows(baseline, "fixed3_steady2"), legacy, case)
         check(len(metadata) == 22 and all(
             row[:3] == expected[:3] and tuple(row[3:7]) == (48000, 1, 0x4, length)
             for row, expected in zip(metadata[9:], legacy[9:])
         ), case + ": low-delay transition output format/PCM length/PTS")
         continuation = codec + "_continuation"
         tail, _, following = check_transition_pcm(
-            baseline, patched, case, "fixed3_prefix2", continuation=continuation
+            baseline, patched, case, "fixed3_steady2", continuation=continuation
         )
         # 同じ300 Hz入力の既知の波形は、固定版の切替と独立復号のいずれも受理する。
         for index, (actual, switched, independent) in enumerate(zip(
@@ -1415,7 +1421,7 @@ def validate(baseline, patched):
                 check(metadata == rows(patched, "ps_normal"), case + ": PCM moved between work timestamps")
             else:
                 if name == "ps":
-                    continuation = "ps_mono" if new == 1 else "ps_normal"
+                    continuation = "ps_empty_limit2_2" if new == 1 else "ps_normal"
                     prefix = f"ps_prefix{old}"
                     tail, reference_tail, following = check_transition_pcm(
                         baseline, patched, case, prefix, continuation=continuation
@@ -1430,6 +1436,17 @@ def validate(baseline, patched):
                     expected_rows = rows(patched, f"{name}_prefix{old}")
                     check(metadata[:9] == expected_rows, name + ": old work size/PTS/format changed")
                     actual_works = read_works(patched, case)
+                    if name == "pce4" and new < 8:
+                        # 2/2の固定版は中間workが無音になるため、独立した前後音源の縮退結果と照合する。
+                        for i, actual in enumerate(actual_works[9:], start=10):
+                            work = f"{case} work {i}"
+                            reference = pce4_mix[new][(i - 1) * samples:i * samples]
+                            tracks = ((300, 740), (520, 960)) if channels == 2 else ((300, 520, 740, 960),)
+                            check_source_tones(actual, reference, reference, tracks, work)
+                            if channels == 2:
+                                for tones in ((300, 520), (740, 960)):
+                                    check_ordered_tones(actual, reference, reference, work, tones=tones)
+                        continue
                     fixed_works = read_works(baseline, case)
                     if name == "pce3" and old < 8:
                         check_agreeing_works(actual_works[:9], fixed_works[:9],
@@ -1451,15 +1468,6 @@ def validate(baseline, patched):
                             # 独立復号が位置を示す。基準版が空でも、実際に返したネイティブPCMを検査する。
                             check_ordered_tones(actual, expected, expected, work, tones=audio_tones, separation=100,
                                                 require_level=any(switched))
-                        if name == "pce4" and new < 8:
-                            # 2/2の固定版は中間workが無音になるため、独立した前後音源の縮退結果と照合する。
-                            reference = pce4_mix[new][(i - 1) * samples:i * samples]
-                            tracks = ((300, 740), (520, 960)) if channels == 2 else (audio_tones,)
-                            check_source_tones(actual, reference, reference, tracks, work)
-                            if channels == 2:
-                                for tones in ((300, 520), (740, 960)):
-                                    check_ordered_tones(actual, reference, reference, work, tones=tones)
-                            continue
                         if fixed_row[4] == channels and any(switched):
                             if channels == 2:
                                 check_stereo_energy(actual, switched, work, independent=expected)

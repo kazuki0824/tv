@@ -835,6 +835,9 @@ int main(int argc, char** argv) {
             for (bool useAdts : {false, true}) {
                 for (int limit : {1, 2, 8}) {
                     for (bool drainBeforeFlush : {false, true}) {
+                        // 固定版でCSV/PCMが一致する対照はraw・drainなしを共用する。
+                        if (comparisonOnly && (limit == 1 || kind == 1) &&
+                            (useAdts || drainBeforeFlush || (kind == 1 && limit == 8))) continue;
                         Session s(limit, useAdts);
                         s.send(oldCsd, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int au = 0; au < 9; ++au) s.frame(stream, au);
@@ -867,6 +870,9 @@ int main(int argc, char** argv) {
                 for (int limit : {1, 2, 3}) {
                     if (limit == 3 && (comparisonOnly || source->channels != 4)) continue;
                     for (int ending = 0; ending < 3; ++ending) {
+                        // split frontの固定版では搬送と音声EOS/drainで出力が一致する。
+                        if (comparisonOnly && std::string_view(layout) == "3_split_front" &&
+                            (useAdts || ending == 2)) continue;
                         Session s(limit, useAdts);
                         s.send(source->asc, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int au = 0; au < 22; ++au) s.frame(*source, au, au == 21 && ending == 0);
@@ -1177,7 +1183,6 @@ int main(int argc, char** argv) {
                 const auto suffix = std::to_string(limit);
                 saveFixedLimit("front44100_steady" + suffix, front44100, limit, 0, 22);
             }
-            saveFixedLimit("implicit_ps_mono", implicitPs, 1, 0, 22);
         }
         auto savePrefix = [&](const std::string& name, const Encoded& encoded, int limit) {
             saveFixedLimit(name + "_prefix" + std::to_string(limit), encoded, limit, 0, 9);
@@ -1413,12 +1418,16 @@ int main(int argc, char** argv) {
                  {std::pair{8, 2}, std::pair{2, 8}, std::pair{8, 1}, std::pair{1, 8}}) {
                 // PSの同幅切替は、パッチ版の通常復号を対照にする。
                 if (comparisonOnly && name == "ps" && limits.first != 1 && limits.second != 1) continue;
+                // 2/2 PCEの縮退PCMは独立した前後音源との比較で検査する。
+                if (comparisonOnly && name == "pce4" && limits.second < 8) continue;
                 saveLimitChange(name, *e, limits.first, limits.second);
             }
             if (name != "ps") {
                 if (comparisonOnly) {
-                    for (int limit : {1, 2}) {
-                        saveFixedLimit(name + "_steady" + std::to_string(limit), *e, limit, 0, 22);
+                    if (name == "pce3") {
+                        for (int limit : {1, 2}) {
+                            saveFixedLimit(name + "_steady" + std::to_string(limit), *e, limit, 0, 22);
+                        }
                     }
                 } else {
                     for (int limit : {1, 2, 8}) savePrefix(name, *e, limit);
@@ -1431,11 +1440,7 @@ int main(int argc, char** argv) {
             savePrefix("ps", ps, 8);
             savePrefix("he", he, 8);
             savePrefix("mono_he", monoHe, 8);
-            savePrefix("fixed4", fixed4, 8);
-            savePrefix("fixed4_44100", fixed4_44100, 8);
-            savePrefix("fixed3", fixed3, 2);
             savePrefix("fixed6", fixed6, 1);
-            saveFixedLimit("ps_mono", ps, 1, 0, 22);
             saveFixedLimit("mono_he_normal", monoHe, 8, 0, 22);
             saveFixedLimit("fixed4_44100_normal", fixed4_44100, 8, 0, 22);
             saveFixedLimit("fixed3_steady1", fixed3, 1, 0, 22);
