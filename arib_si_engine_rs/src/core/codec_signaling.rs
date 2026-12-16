@@ -1848,16 +1848,22 @@ mod tests {
             probe_adts_configuration(&two_blocks, Some(&asc), false),
             AacConfigurationProbe::Invalid { .. }
         ));
+        let fixed = [
+            0xff, 0xf1, 0x54, 0x80, 1, 0xdf, 0xfc, 0x20, 0x64, 0, 1, 0x90, 0, 0x0e,
+        ];
         assert!(matches!(
-            probe_adts_configuration(&two_blocks, Some(&different_rate), false),
-            AacConfigurationProbe::Invalid { .. }
+            probe_adts_configuration(&fixed, Some(&[0x12, 0x90]), false),
+            AacConfigurationProbe::Ready { .. }
         ));
-        for profile in [0x0c, 0x8c] {
-            let mut non_lc = two_blocks;
+        // 単一ブロックで、ASC不一致に先に拒否されないobject typeの対照を取る。
+        for profile in [0x14, 0x94] {
+            let mut non_lc = fixed;
             non_lc[2] = profile;
             assert!(matches!(
-                probe_adts_configuration(&non_lc, Some(&asc), false),
-                AacConfigurationProbe::Invalid { .. }
+                probe_adts_configuration(&non_lc, None, false),
+                AacConfigurationProbe::Invalid {
+                    reason: "ADTSのobject typeが未対応です"
+                }
             ));
         }
     }

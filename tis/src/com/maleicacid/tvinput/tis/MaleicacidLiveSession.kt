@@ -986,7 +986,7 @@ class MaleicacidLiveSession(
                             request,
                             switched.generation,
                             switched.firstFramePending,
-                            switched.switchedAudio,
+                            switched.firstFramePending || switched.switchedAudio,
                         )
                     commitPlaybackStartResult(next, ::updatePlaybackStartState) { notifyVideoUnavailable(it) }
                 }

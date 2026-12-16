@@ -4101,7 +4101,7 @@ class PlaybackPipeline(
             signalingChanged: Boolean,
         ) {
             val eitChanged = eitDualMono != eit
-            if (eitChanged) updateEitPresentation(eit)
+            if (eitChanged || (signalingChanged && !pendingAacWithdrawal)) updateEitPresentation(eit)
             // 構成を照合できず解除した選択も、同じ再生世代で再評価する。
             if (!pendingAacWithdrawal && (signalingChanged || eitChanged)) {
                 onAudioPresentationChanged(generation)
