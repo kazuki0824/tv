@@ -669,7 +669,8 @@ static void checkOutputLimitBoundaries() {
             if (i == damaged) {
                 auto raw = input.frames.at(i);
                 raw.resize(raw.size() / 2);
-                ids.push_back(session.send(raw, eos ? C2FrameData::FLAG_END_OF_STREAM : 0));
+                ids.push_back(session.send(useAdts ? adts(raw, input.adtsChannels, input.adtsRate) : raw,
+                        eos ? C2FrameData::FLAG_END_OF_STREAM : 0));
             } else {
                 ids.push_back(session.frame(input, i, eos));
             }
@@ -692,6 +693,7 @@ static void checkOutputLimitBoundaries() {
         return output;
     };
     const auto fixed = encode(2, 4, 48000);
+    const auto fixed6 = encode(2, 6, 48000);
     const auto front = encode(2, 2, 48000);
     const auto rear = encode(2, 2, 48000, 2, 440);
     const auto pce = combined(hex("118004c40400211000"), {&front, &rear});
@@ -703,6 +705,24 @@ static void checkOutputLimitBoundaries() {
             for (int i = 0; i < 22; ++i) {
                 need(switched[i] == (i == 0 ? narrow[i] : native[i]),
                      "AAC cap startup displaced PCM");
+            }
+            // 代替無音のAUでも旧FDK幅の残りを消費し、後続の正常workをずらさない。
+            for (const auto& [input, low] : std::array{std::pair{&fixed, 3}, std::pair{&fixed6, 2}}) {
+                for (int boundary : {1, 2, 9}) {
+                    for (int oldLimit : {low, input->channels}) {
+                        const int newLimit = oldLimit == low ? input->channels : low;
+                        for (int damaged : {boundary, boundary + 1}) {
+                            const auto steady = capture(*input, newLimit, newLimit, boundary, 14,
+                                    useAdts, resend, Ending::AudioEos, damaged);
+                            const auto changed = capture(*input, oldLimit, newLimit, boundary, 14,
+                                    useAdts, resend, Ending::AudioEos, damaged);
+                            for (int i = damaged + 1; i < 14; ++i) {
+                                need(!steady[i].second.empty() && changed[i] == steady[i],
+                                     "AAC cap damaged AU displaced later fixed PCM");
+                            }
+                        }
+                    }
+                }
             }
             for (auto ending : {Ending::AudioEos, Ending::EmptyEos, Ending::Drain}) {
                 const auto unchanged = capture(pce, 4, 4, 9, 10, useAdts, resend, ending);

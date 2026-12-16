@@ -496,10 +496,10 @@ index 0000000..2a294e2
 +} // namespace android
 diff --git a/media/codec2/components/aac/AacOutputTransition.cpp b/media/codec2/components/aac/AacOutputTransition.cpp
 new file mode 100644
-index 0000000..9071db2
+index 0000000..a58470b
 --- /dev/null
 +++ b/media/codec2/components/aac/AacOutputTransition.cpp
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,248 @@
 +/*
 + * Copyright (C) 2017 The Android Open Source Project
 + *
@@ -632,14 +632,21 @@ index 0000000..9071db2
 +    return true;
 +}
 +
-+int AacOutputTransition::readPrevious(int frameSize, INT_PCM *pcm, int *width, int start) {
++int AacOutputTransition::readPrevious(int frameSize, INT_PCM *pcm, int *width, int start,
++                                      bool decoded) {
 +    if (!hasPending()) return 0;
 +    auto &lane = *mState->lanes.front();
-+    int take = std::min(lane.frames, frameSize - start);
-+    if (take <= 0 || lane.channels <= 0 ||
-+            lane.pcm.size() < static_cast<size_t>(take + start) * lane.channels) return -1;
-+    *width = lane.channels;
-+    std::copy_n(lane.pcm.data() + start * lane.channels, take * lane.channels, pcm);
++    const int take = std::min(lane.frames, frameSize - start);
++    // 復号エラー時はラッパーが呼ばれない場合もある。旧リミッターの幅で無音を返す。
++    const int channels = decoded ? lane.channels : lane.limiter->channels;
++    if (take <= 0 || channels <= 0 || channels > 8) return -1;
++    *width = channels;
++    if (decoded) {
++        if (lane.pcm.size() < static_cast<size_t>(take + start) * channels) return -1;
++        std::copy_n(lane.pcm.data() + start * channels, take * channels, pcm);
++    } else {
++        std::fill_n(pcm, take * channels, 0);
++    }
 +    lane.frames -= take;
 +    if (!lane.frames) mState->lanes.pop_front();
 +    return take;
@@ -743,7 +750,7 @@ index 0000000..9071db2
 +}
 diff --git a/media/codec2/components/aac/AacOutputTransition.h b/media/codec2/components/aac/AacOutputTransition.h
 new file mode 100644
-index 0000000..4577575
+index 0000000..4632476
 --- /dev/null
 +++ b/media/codec2/components/aac/AacOutputTransition.h
 @@ -0,0 +1,56 @@
@@ -793,7 +800,7 @@ index 0000000..4577575
 +    bool begin(int cap, int frames);
 +    bool hasPending() const;
 +    bool failed() const;
-+    int readPrevious(int frameSize, INT_PCM *pcm, int *width, int start);
++    int readPrevious(int frameSize, INT_PCM *pcm, int *width, int start, bool decoded);
 +    void clearPending();
 +    void reset();
 +
@@ -835,7 +842,7 @@ index c547e85..d1ad663 100644
  
      static_libs: [
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..061ddc0 100644
+index c770d0c..7118bbd 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,13 @@
@@ -1325,11 +1332,11 @@ index c770d0c..061ddc0 100644
 +    };
 +
 +    int used = 0;
-+    if (decoded && mOutputTransition.hasPending()) {
++    if (mOutputTransition.hasPending()) {
 +        INT_PCM previous[2048 * MAX_CHANNEL_COUNT];
 +        while (used < frames) {
 +            int width = 0;
-+            const int count = mOutputTransition.readPrevious(frames, previous, &width, used);
++            const int count = mOutputTransition.readPrevious(frames, previous, &width, used, decoded);
 +            if (!count) break;
 +            if (count < 0 || !append(previous, count, width, true)) return false;
 +            used += count;
