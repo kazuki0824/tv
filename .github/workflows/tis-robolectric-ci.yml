@@ -176,7 +176,7 @@ jobs:
           assert playback.get("failures") == "0" and playback.get("errors") == "0", playback.attrib
           assert playback.get("skipped", "0") == "0", playback.attrib
           playback_cases = playback.findall("testcase")
-          assert int(playback.get("tests", "0")) == len(playback_cases) > 0, playback.attrib
+          assert int(playback.get("tests", "0")) == len(playback_cases) >= 134, playback.attrib
           required_playback_cases = {
               "completeAacEventsReachCodecAsWholeAccessUnits",
               "startupRejectsPceIncompatibleWithSignaledStereo",

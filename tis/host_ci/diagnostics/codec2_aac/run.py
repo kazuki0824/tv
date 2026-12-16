@@ -527,6 +527,8 @@ def check_eld_v2_return(baseline, patched):
 
 
 def check_drc_after_eld_change(baseline, patched):
+    old_pcm = (read_works(baseline, "eld_v2_sbr_prefix8") +
+               read_works(baseline, "eld_v2_prefix8"))
     for level in (17, 23, 29):
         for mode in (1, 2):
             label = f"eld_drc_{level}_{mode}"
@@ -544,8 +546,12 @@ def check_drc_after_eld_change(baseline, patched):
                       [tuple(row[3:7]) for row in prefix] == [(48000, 2, 0xC, 2048)] * 9 +
                       [(48000, 2, 0xC, 1024)] * plain_count,
                       case + ": ELDv2 PCM was not decoded before reopening")
+                actual = read_works(patched, case)
+                before = read_works(patched, label + "_before_flush") if boundary == "flush" else actual[:18]
+                check(before == old_pcm[:len(prefix)],
+                      case + ": returned ELDv2 PCM differs from standalone decode")
                 check([row[3:] for row in metadata[-27:]] == fixed_format and
-                      read_works(patched, case)[-27:] == fresh,
+                      actual[-27:] == fresh,
                       case + ": AAC-LC DRC or PCM changed after reopening ELDv2")
 
 
@@ -639,25 +645,34 @@ def check_csd_boundaries(baseline, patched):
             check(read_works(patched, case)[:9] == pce3_steady[:9], case + ": old PCE PCM changed at the CSD boundary")
             check_continuation(case, stereo48, stereo=True)
 
-    for layout in range(9):
-        for transport in ("raw", "adts"):
+    def pce_control(case, count):
+        check([tuple(row[3:7]) for row in rows(patched, case)] == [lc_format(48000, 2)] * count,
+              case + ": standalone PCE downmix changed the output geometry")
+        return read_works(patched, case)
+
+    for transport in ("raw", "adts"):
+        controls = [pce_control(f"pce_mix_change_{layout}_{transport}_steady", 22) for layout in range(9)]
+        for layout, steady in enumerate(controls):
             label = f"pce_mix_change_{layout}_{transport}"
-            prefix = read_works(patched, label + "_prefix")
-            for next_layout in range(9):
+            prefix = pce_control(label + "_prefix", 9)
+            check(prefix == steady[:9] and any(steady[8]),
+                  label + ": old PCE PCM or boundary signal lost")
+            check(not is_quiet(steady[9]), label + ": steady decode has no boundary signal")
+            for next_layout, reference in enumerate(controls):
                 case = f"{label}_to_{next_layout}"
-                reference = read_works(patched, f"pce_mix_change_{next_layout}_{transport}_steady")
-                check(not is_quiet(reference[9]), case + ": steady decode has no boundary signal")
                 check(audio_rows(case) == [lc_format(48000, 2)] * 22,
                       case + ": PCE downmix changed the output geometry")
                 actual = read_works(patched, case)
-                check(actual[:9] == prefix,
+                check(actual[:9] == steady[:9],
                       case + ": old PCM was mixed with the new PCE layout")
                 check(actual[9:] == reference[9:],
                       case + ": new PCM differs from the independent layout")
 
     for transport in ("raw", "adts"):
         case = f"pce_mix_{transport}_rotating"
-        references = [read_works(patched, f"pce_mix_{transport}_tone_{layout}") for layout in range(3)]
+        names = (["pce_mix_raw_tone_0", "custom_pce_side_3", "custom_pce_all_front_3"]
+                 if transport == "raw" else [f"pce_mix_adts_tone_{layout}" for layout in range(3)])
+        references = [pce_control(name, 22) for name in names]
         expected = [references[0 if index < 9 else (index - 8) % len(references)][index]
                     for index in range(22)]
         check(audio_rows(case) == [lc_format(48000, 2)] * 22,
@@ -690,11 +705,18 @@ def check_csd_boundaries(baseline, patched):
         check_continuation(name, independent, skip_old=0, rate=new_rate, stereo=True)
 
     for limit in range(2, 9):
+        prefix_name = f"implicit_extension_prefix_0_{limit}"
+        fixed_prefix = read_works(baseline, prefix_name)
         for new in (1, limit):
             for ending in ("audio", "eos", "drain"):
-                reference = f"implicit_ps_resend{limit}-{new}_{ending}"
-                case = reference + "_csd"
+                label = f"implicit_ps_resend{limit}-{new}_{ending}"
+                reference = prefix_name if new == limit and ending == "drain" else label
+                case = label + "_csd"
                 check(audio_rows(case) == audio_rows(reference), case + ": same ASC changed the work format")
+                old_count = 8 if ending == "audio" else 9
+                for name in (case, reference):
+                    check(read_works(patched, name)[:old_count] == fixed_prefix[:old_count],
+                          name + ": old PS PCM differs from standalone decode")
                 check(any(read_works(patched, case)[8]), case + ": same ASC silenced the last old work")
                 if ending == "audio" and new == limit:
                     check_ps_audio_resume(case, implicit_ps[2], read_works(patched, reference))

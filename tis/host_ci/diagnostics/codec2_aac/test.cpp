@@ -506,6 +506,8 @@ static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& f
     for (bool useAdts : {false, true}) {
         const std::string name = useAdts ? "pce_mix_adts" : "pce_mix_raw";
         for (size_t layout = 0; layout < continuous.size(); ++layout) {
+            // rawのside/all_frontはcustom_pce_*_3と同じ入力・終端条件を使う。
+            if (!useAdts && layout != 0) continue;
             const auto& input = continuous[layout];
             Session steady(3, useAdts);
             steady.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -1126,6 +1128,8 @@ int main(int argc, char** argv) {
                 for (int nextLimit : {1, limit}) {
                     for (const std::string_view ending : {"audio", "eos", "drain"}) {
                         for (bool resend : {false, true}) {
+                            // 上限維持・再送なしのdrainは単独PSのprefixと同じ。
+                            if (!resend && nextLimit == limit && ending == "drain") continue;
                             Session s(limit);
                             s.send(implicitPs.asc, C2FrameData::FLAG_CODEC_CONFIG);
                             for (int i = 0; i < 9; ++i) s.frame(implicitPs, i);

@@ -36,10 +36,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: 診断スクリプトの終了と失敗分類を検証
         run: python3 -m unittest discover -s tis/host_ci/diagnostics -v
       - name: Validate platform patch and real AAC decoding
-        run: bash tis/host_ci/diagnostics/check_platform_patch.sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # PRでは検証対象のmerge treeとbaseを比較する。比較不能なら実復号も実行する。
+          args=()
+          if [[ -n "$BASE_SHA" ]] && git merge-base --is-ancestor "$BASE_SHA" "$GITHUB_SHA" &&
+              git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- \
+                tis/platform_patches/ tis/host_ci/diagnostics/codec2_aac/ \
+                tis/host_ci/diagnostics/check_platform_patch.sh .github/workflows/tis-host-ci.yml; then
+            args+=(--skip-aac-decode)
+          fi
+          bash tis/host_ci/diagnostics/check_platform_patch.sh "${args[@]}"
 
   caption-check:
     runs-on: ubuntu-latest

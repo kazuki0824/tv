@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # 固定したplatform sourceへのpatch適用、Mixerの二重音声、AACのPCM順をホストで検証する。
 set -euo pipefail
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != "--skip-aac-decode" ]]; then
+    echo "usage: $0 [--skip-aac-decode]" >&2
+    exit 2
+fi
 repo=$(pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -72,4 +76,8 @@ tar -xzf "$work/fdk.tar.gz" -C "$work/fdk" --strip-components=1
     "$repo/tis/host_ci/diagnostics/test_aac_output_channel_order.cpp" -o "$work/test_aac_output_channel_order"
 "$work/test_aac_output_channel_order"
 
-python3 "$repo/tis/host_ci/diagnostics/codec2_aac/run.py" "$work" "$work/fdk" "$work"
+if [[ "${1:-}" == "--skip-aac-decode" ]]; then
+    echo "AAC実復号の入力に変更なし: 実復号のみ省略"
+else
+    python3 "$repo/tis/host_ci/diagnostics/codec2_aac/run.py" "$work" "$work/fdk" "$work"
+fi

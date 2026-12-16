@@ -253,7 +253,7 @@ git -C frameworks/av apply \
 
 同梱patchは`C2SoftAacDec`も修正し、FDKの3ch・4chの水平・高さ位置と同種内indexから`KEY_CHANNEL_MASK`を設定し、PCMの並びも同じ位置順に揃える。適用後は`libcodec2_soft_aacdec`、`libaudioflinger`、`MaleicacidTvInput`を再buildする。2/1・2/2ではマスクと通常の物理音声出力を、通常ステレオPCM16/floatのMixer経路では主・副・主副の実出力と選択通知を確認する。Fast、direct、offloadの経路をこの通常Mixer経路の確認結果で代用しない。patch適用可否だけではnative buildと実出力を証明しない。
 
-リポジトリのルートで `bash tis/host_ci/diagnostics/check_platform_patch.sh` を実行すると、固定版への適用、実Mixer provider、実helperの上方前3chの配置、固定C2/FDKの実復号をホストで検証する。C++17 compiler、Python 3、git、curl、tar、arと固定ソース取得先への接続を必要とする。
+リポジトリのルートで `bash tis/host_ci/diagnostics/check_platform_patch.sh` を実行すると、固定版への適用、実Mixer provider、実helperの上方前3chの配置、固定C2/FDKの実復号をホストで検証する。C++17 compiler、Python 3、git、curl、tar、arと固定ソース取得先への接続を必要とする。 TISホストCIではPRの検証対象とbase（main pushでは変更前）を比較し、platform patch・実復号検証コード・適用スクリプト・当該workflowに変更がなく比較が成立した場合に限り、実復号を省く。診断・patch適用・Mixer・配置検査は維持する。手動実行は既定で全検査を行う。
 
 - Mixerは実 `DualMonoBufferProvider` と `Track` の取得・返却・破棄処理を使い、PCM16/floatのOFF/LL/RR/LR、入力非破壊、flush後に新しい入力の先頭を進めないこと、Trackのメンバー破棄前に借用中のPCMを返すことを検査する。
 - AACはAndroidのバッファ・パラメーター格納・work完了境界をホスト用に置き換え、実C2のprocess・リング・drain・flushと実FDKを使う。主440 Hz・副1100 Hzの前方2 SCEは、TIS合成ASCとADTS指定で入力し、無修正版とのPCM一致、左右の分離、実通知の2ch/0xC、22個の音声workの長さ・PTS・一度だけの完了と最終EOSを検査する。2/1・2/2は独立した前方・後方入力のPCMと照合する。固定構成3/4ではraw AACとADTSの3/0・3/1を使い、PCMの位置順と実通知のマスクも照合する。旧workの長さ・順序・PTS、通常LC/HE/HEv2、同一CSD再送、出力上限変更、EOS・drain・flushを検査する。AAC-ELD v2はSBR有無の両方で、上限1↔2を繰り返してもworkのPCMを保持し、同一CSD再送と上限変更が重なっても切替直後の音声を保つことを確認する。次のAUがない空EOS、別形式のCSDと上限を同時に変更する場合も確認する。
