@@ -804,7 +804,7 @@ index 0000000..4577575
 +} // namespace android
 +#endif
 diff --git a/media/codec2/components/aac/Android.bp b/media/codec2/components/aac/Android.bp
-index c547e85..219d9b2 100644
+index c547e85..d1ad663 100644
 --- a/media/codec2/components/aac/Android.bp
 +++ b/media/codec2/components/aac/Android.bp
 @@ -27,6 +27,25 @@ cc_library {
@@ -830,7 +830,8 @@ index c547e85..219d9b2 100644
 +                "-Wl,--wrap=_Z26applyDrcLevelNormalizationP8CDrcInfoPlS1_S1_ijjjjj",
 +            ],
 +        },
-     ],
+-    ],
++    },
  
      static_libs: [
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp

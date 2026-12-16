@@ -584,6 +584,52 @@ static void checkOutputLimitPulse() {
     constexpr int kBoundary = 9;
     constexpr int kWorks = 19;
     using Frame = std::pair<std::array<int, 3>, std::vector<INT_PCM>>;
+    const auto checkInput = [&](const Encoded& input, int low) {
+        for (bool adts : {false, true}) {
+            for (bool resend : {false, true}) {
+                auto capture = [&](int oldLimit, int newLimit) {
+                    Session session(oldLimit, adts);
+                    session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    std::vector<uint64_t> ids;
+                    for (int i = 0; i < kWorks; ++i) {
+                        if (i == kBoundary) {
+                            session.intf->maxChannels = newLimit;
+                            if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        }
+                        ids.push_back(session.frame(input, i, i == kWorks - 1));
+                    }
+                    std::vector<Frame> output;
+                    for (uint64_t id : ids) {
+                        need(session.completedFrames.count(id) == 1, "AAC cap pulse work missing");
+                        const auto &work = session.works.at(id);
+                        const auto &result = work->worklets.front()->output;
+                        need(work->workletsProcessed == 1 &&
+                             work->input.ordinal.timestamp.peeku() == result.ordinal.timestamp.peeku(),
+                             "AAC cap pulse work timing changed");
+                        const auto &buffers = result.buffers;
+                        need(buffers.size() == 1, "AAC cap pulse PCM missing");
+                        auto view = buffers.front()->data().linearBlocks().front().map().get();
+                        const auto *pcm = reinterpret_cast<const INT_PCM *>(view.data());
+                        output.emplace_back(session.formats.at(id),
+                                std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
+                    }
+                    return output;
+                };
+                const auto capped = capture(low, low);
+                const auto native = capture(input.channels, input.channels);
+                for (int first : {low, input.channels}) {
+                    const int next = first == low ? input.channels : low;
+                    const auto switched = capture(first, next);
+                    const auto &old = first == low ? capped : native;
+                    const auto &now = first == low ? native : capped;
+                    for (int i = 0; i < kWorks; ++i) {
+                        const auto &ref = i < kBoundary ? old[i] : now[i];
+                        need(switched[i] == ref, "AAC cap change lost or displaced PCM");
+                    }
+                }
+            }
+        }
+    };
     for (int rate : {32000, 44100, 48000}) {
         for (int aot : {2, 5}) {
             for (int signaling : {0, 1, 2}) {
@@ -591,50 +637,17 @@ static void checkOutputLimitPulse() {
                 for (int channels : {4, 6}) {
                     const auto input = encode(aot, channels, rate, signaling, 0, {}, 7,
                                               0, 0, false, 192);
-                    for (bool adts : {false, true}) {
-                        for (bool resend : {false, true}) {
-                            auto capture = [&](int oldLimit, int newLimit) {
-                                Session session(oldLimit, adts);
-                                session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                                std::vector<uint64_t> ids;
-                                for (int i = 0; i < kWorks; ++i) {
-                                    if (i == kBoundary) {
-                                        session.intf->maxChannels = newLimit;
-                                        if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                                    }
-                                    ids.push_back(session.frame(input, i, i == kWorks - 1));
-                                }
-                                std::vector<Frame> output;
-                                for (uint64_t id : ids) {
-                                    need(session.completedFrames.count(id) == 1, "AAC cap pulse work missing");
-                                    const auto &buffers = session.works.at(id)->worklets.front()->output.buffers;
-                                    need(buffers.size() == 1, "AAC cap pulse PCM missing");
-                                    auto view = buffers.front()->data().linearBlocks().front().map().get();
-                                    const auto *pcm = reinterpret_cast<const INT_PCM *>(view.data());
-                                    output.emplace_back(session.formats.at(id),
-                                            std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
-                                }
-                                return output;
-                            };
-                            const int low = channels == 4 ? 3 : 2;
-                            const auto capped = capture(low, low);
-                            const auto native = capture(channels, channels);
-                            for (int first : {low, channels}) {
-                                const int next = first == low ? channels : low;
-                                const auto switched = capture(first, next);
-                                const auto &old = first == low ? capped : native;
-                                const auto &now = first == low ? native : capped;
-                                for (int i = 0; i < kWorks; ++i) {
-                                    const auto &ref = i < kBoundary ? old[i] : now[i];
-                                    need(switched[i] == ref, "AAC cap change lost or displaced PCM");
-                                }
-                            }
-                        }
-                    }
+                    checkInput(input, channels == 4 ? 3 : 2);
                 }
             }
         }
     }
+    // 通常ステレオと前方2 SCEの上限変更にも同じwork単位の対照を使う。
+    const auto stereo = encode(2, 2, 48000, 2, 0, {}, 7, 0, 0, false, 192);
+    const auto main = encode(2, 1, 48000, 2, 140, {}, 7, 0, 0, false, 192);
+    const auto sub = encode(2, 1, 48000, 2, 800, {}, 7, 0, 0, false, 192);
+    checkInput(stereo, 1);
+    checkInput(combined(hex("118004c80000001000"), {&main, &sub}), 1);
 }
 
 int main(int argc, char** argv) {

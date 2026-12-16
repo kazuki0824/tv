@@ -11,7 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 revision=c2d9d7b479e84a27c09468a41e39d7c6c58ae748
 aac=media/codec2/components/aac
 for path in media/libstagefright/MediaSync.cpp media/libstagefright/include/media/stagefright/MediaSync.h \
-            "$aac/C2SoftAacDec.cpp" "$aac/C2SoftAacDec.h" \
+            "$aac/Android.bp" "$aac/C2SoftAacDec.cpp" "$aac/C2SoftAacDec.h" \
             "$aac/DrcPresModeWrap.cpp" "$aac/DrcPresModeWrap.h" \
             include/private/media/AudioTrackShared.h media/libaudioclient/AudioTrackShared.cpp \
             media/libaudioprocessing/include/media/BufferProviders.h \
