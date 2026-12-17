@@ -148,6 +148,9 @@ object ChannelScanManager {
         activeLiveSessions += session
     }
 
+    internal fun otherLiveSessions(session: MaleicacidLiveSession): List<MaleicacidLiveSession> =
+        activeLiveSessions.filterNot { it === session }
+
     fun unregisterLiveSession(
         context: Context,
         session: MaleicacidLiveSession,

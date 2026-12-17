@@ -24,6 +24,8 @@ import com.maleicacid.tvinput.aribsi.SiParseStatus
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -52,6 +54,8 @@ class MaleicacidLiveSession(
     private var releaseScheduled = false
     private var releaseRetryRequested = false
     private val controlStalled = AtomicBoolean(false)
+    private val resourcesReturned = CompletableFuture<Unit>()
+    private var filterRetry: CompletableFuture<*>? = null
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
 
@@ -556,7 +560,52 @@ class MaleicacidLiveSession(
     @Suppress("ReturnCount")
     private fun onTuneOnSessionExecutor(channelUri: Uri?): Boolean {
         if (channelUri == null) return false
+        cancelFilterRetry()
         prepareSessionForTune(channelUri)
+        // 取得中に解放が完了して管理対象から外れた場合も、同じ返却通知を参照できるようにする。
+        val peers = ChannelScanManager.otherLiveSessions(this)
+        return try {
+            tuneLiveChannel(channelUri)
+        } catch (denied: TunerController.SectionOpenDenied) {
+            val returning = peers.filter { it.releaseOnce.get() }.map { it.resourcesReturned }
+            if (returning.isEmpty() || denied.suppressed.isNotEmpty()) throw denied
+            retryAfterReturn(channelUri, returning, denied)
+            true
+        }
+    }
+
+    private fun cancelFilterRetry() {
+        val previous = filterRetry
+        filterRetry = null
+        previous?.cancel(false)
+    }
+
+    // 返却待ちが発生したときだけ、可変長引数のいずれかの完了を待つ。
+    @Suppress("SpreadOperator")
+    private fun retryAfterReturn(
+        uri: Uri,
+        returning: List<CompletableFuture<Unit>>,
+        denied: TunerController.SectionOpenDenied,
+    ) {
+        val wait = CompletableFuture.anyOf(*returning.toTypedArray())
+        filterRetry = wait
+        wait.orTimeout(SESSION_CONTROL_WAIT_MS, TimeUnit.MILLISECONDS).whenComplete { _, failure ->
+            enqueueSessionAction(control = true) {
+                if (filterRetry !== wait) return@enqueueSessionAction
+                filterRetry = null
+                if (synchronized(tuneRequestLock) { pendingTuneUri != null }) return@enqueueSessionAction
+                if (failure != null) {
+                    denied.addSuppressed(failure)
+                    handleAcceptedTuneFailure(uri, denied)
+                } else {
+                    // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
+                    runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it) }
+                }
+            }
+        }
+    }
+
+    private fun tuneLiveChannel(channelUri: Uri): Boolean {
         val outcome =
             tunerController.tuneForLive(channelUri) {
                 aribSiEngine.reset()
@@ -2043,6 +2092,7 @@ class MaleicacidLiveSession(
     }
 
     private fun releaseOnSessionExecutor() {
+        cancelFilterRetry()
         programPublisher.reset()
         surface = null
         currentChannelUri = null
@@ -2071,6 +2121,7 @@ class MaleicacidLiveSession(
             cleanup.retry()
         }
         cleanup.requireComplete()
+        resourcesReturned.complete(Unit)
         ChannelScanManager.unregisterLiveSession(appContext, this)
     }
 
