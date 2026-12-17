@@ -1,0 +1,140 @@
+package com.maleicacid.tvinput.tis
+
+import android.content.Context
+import android.util.Log
+import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.EventModelMapper
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
+import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
+import com.maleicacid.tvinput.aribsi.ServicePolicyState
+import com.maleicacid.tvinput.common.LogTags
+import com.maleicacid.tvinput.common.ServiceKey
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 視聴中の全セッションで公開を直列化する。待機中はセッションごとに最新の一件だけを残す。 */
+internal class LiveProgramPublisher(
+    context: Context,
+    inputId: String,
+    private val released: AtomicBoolean,
+    private val providerDirty: AtomicBoolean,
+) : Runnable {
+    data class Input(
+        val snapshot: ProgramPublishSnapshot,
+        val service: ServiceKey,
+        val profile: AribRatingMapper.BroadcastProfile,
+        val decision: ServicePolicyDecision,
+        val video: Map<String, PlaybackPipeline.VideoFormatInfo>,
+        val videoAt: Long? = null,
+    )
+
+    @Volatile private var generation = Any()
+    private var pending: Input? = null
+
+    // 以下は公開スレッドだけが参照・更新する。
+    private var active: Any? = null
+    private val mapper = EventModelMapper()
+    private val coordinator = ProgramPublishCoordinator(TvProviderWriter(context, inputId, ::canWrite))
+
+    private fun canWrite(): Boolean = !released.get() && active === generation
+
+    @Synchronized
+    fun reset() {
+        generation = Any()
+        pending = null
+        worker.remove(this)
+    }
+
+    @Synchronized
+    fun submit(input: Input) {
+        if (released.get() || (input.videoAt != null && !input.decision.registrationReady)) return
+        val previous = pending
+        // 映像属性も同じ選局の最新の全体像を渡す。全体の再評価が必要なら対象を狭めない。
+        pending = if (previous != null && previous.videoAt == null) input.copy(videoAt = null) else input
+        if (previous == null) worker.execute(this)
+    }
+
+    override fun run() {
+        val input =
+            synchronized(this) {
+                val next = pending ?: return
+                pending = null
+                if (active !== generation) {
+                    coordinator.reset()
+                    active = generation
+                }
+                next
+            }
+        if (!canWrite()) return
+        runCatching {
+            if (providerDirty.getAndSet(false)) coordinator.invalidateProviderState()
+            publish(input)
+        }.onFailure {
+            coordinator.invalidateProviderState()
+            Log.w(LogTags.TIS, "ライブ番組表を更新できません", it)
+        }
+    }
+
+    private fun publish(input: Input) {
+        val snapshot = input.snapshot
+        val key = input.service
+        val events =
+            input.videoAt?.let { now ->
+                snapshot.events.filter { ProgramVideoMetadataPolicy.eventContainsTime(it, key, now) }
+            } ?: snapshot.events
+        val profiles =
+            events
+                .map { it.serviceKey }
+                .filter {
+                    it.originalNetworkId == key.originalNetworkId && it.transportStreamId == key.transportStreamId
+                }.associateWith { input.profile }
+        val records =
+            mapper.toProgramRecords(
+                profile = snapshot.discoveryProfile,
+                events = events,
+                semanticFactsByServiceKey = snapshot.semanticFactsByServiceKey,
+                malformedCaDescriptorCountByServiceKey = snapshot.malformedCaDescriptorCountByServiceKey,
+                ratingProfileByServiceKey = profiles,
+            )
+        if (!canWrite() || (input.videoAt != null && records.isEmpty())) return
+        val state = input.decision.state
+        val allowed =
+            when {
+                input.videoAt != null -> {
+                    setOf(key)
+                }
+
+                state == ServicePolicyState.UNSUPPORTED || state == ServicePolicyState.INVALID -> {
+                    (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey }).toSet() - key
+                }
+
+                else -> {
+                    null
+                }
+            }
+        val result =
+            coordinator.publishWithUpdates(
+                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                allPrograms = ProgramVideoMetadataPolicy.merge(records, input.video),
+                updateWindows =
+                    if (input.videoAt == null) {
+                        snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow)
+                    } else {
+                        emptyList()
+                    },
+                allowedServiceKeys = allowed,
+                pfNotBroadcast =
+                    snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
+            )
+        if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "live Programs 更新失敗=${result.failures}")
+    }
+
+    private companion object {
+        val worker =
+            ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue()) { task ->
+                Thread(task, "maleicacid-live-programs")
+            }
+    }
+}

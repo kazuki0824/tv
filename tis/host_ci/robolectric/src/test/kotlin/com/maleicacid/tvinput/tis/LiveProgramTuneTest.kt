@@ -40,6 +40,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -88,6 +89,7 @@ class LiveProgramTuneTest {
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
                 // 選局中の局と登録済みの別TSを通常のライブ公開入口へ渡す。
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                awaitLivePublication()
             }
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
             check(provider.writtenChannelIds.size == 2 && provider.writtenChannelIds.toSet() == setOf(1L, 2L))
@@ -187,6 +189,49 @@ class LiveProgramTuneTest {
         controller.onSection(TsPid.PAT, bytes, generation)
     }
 
+    @Test(timeout = 60_000)
+    fun blockedProgramQueryAndBatchAllowRetuneWithoutLaterOldWrites() {
+        for (blockInsert in listOf(false, true)) {
+            val context = RuntimeEnvironment.getApplication()
+            val provider = ChannelOnlyProvider("blocked")
+            provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+            ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+            val session = MaleicacidLiveSession(context, context, "blocked", "blocked")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            val blocked = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val hold = {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            if (blockInsert) provider.beforeInsert = hold else provider.beforeProgramQuery = hold
+            TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+            try {
+                check(session.onTune(TvContract.buildChannelUri(2L)))
+                executor.executeControl {
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
+                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                }
+                check(blocked.await(5, TimeUnit.SECONDS))
+                check(session.onSetSurface(null))
+                executor.callControl(5_000L) {
+                    repeat(128) { ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot") }
+                }
+                check(session.onTune(TvContract.buildChannelUri(1L)))
+                executor.callControl(5_000L) {
+                    check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                }
+                resume.countDown()
+                awaitLivePublication()
+                check(provider.writtenChannelIds.size == if (blockInsert) 1 else 0)
+            } finally {
+                resume.countDown()
+                session.onRelease()
+                check(executor.awaitTermination(5, TimeUnit.SECONDS))
+            }
+        }
+    }
+
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
@@ -207,6 +252,7 @@ class LiveProgramTuneTest {
             )
             provider.writtenChannelIds.clear()
             ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            awaitLivePublication()
             check(provider.writtenChannelIds == listOf(1L))
         }
     }
@@ -240,6 +286,7 @@ class LiveProgramTuneTest {
         val programs = snapshot.programs.copy(events = listOf(present, schedule), updateWindows = listOf(window))
         ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = programs))
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+        awaitLivePublication()
         check(provider.obsoleteQueries > 0)
         val queriesBeforeVideo = provider.obsoleteQueries
         val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
@@ -251,6 +298,7 @@ class LiveProgramTuneTest {
             ClassParameter.from(Long::class.javaPrimitiveType, 7L),
             ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
         )
+        awaitLivePublication()
         check(provider.lastVideoWidth == 1920)
         check(provider.obsoleteQueries == queriesBeforeVideo)
     }
@@ -331,6 +379,8 @@ class LiveProgramTuneTest {
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
+        var beforeProgramQuery: () -> Unit = {}
+        var beforeInsert: () -> Unit = {}
         var obsoleteQueries = 0
         var lastVideoWidth: Int? = null
 
@@ -345,6 +395,7 @@ class LiveProgramTuneTest {
             sortOrder: String?,
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
+                beforeProgramQuery()
                 if (projection?.toList() ==
                     listOf(
                         TvContract.Programs._ID,
@@ -395,6 +446,7 @@ class LiveProgramTuneTest {
             uri: Uri,
             values: ContentValues?,
         ): Uri? {
+            beforeInsert()
             val program = checkNotNull(values)
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
@@ -418,4 +470,10 @@ class LiveProgramTuneTest {
             error("現在局の新規Programだけを書き込むはずです")
         }
     }
+}
+
+internal fun awaitLivePublication() {
+    val worker =
+        ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+    worker.submit {}.get(10, TimeUnit.SECONDS)
 }
