@@ -439,8 +439,8 @@ class TvProviderWriter private constructor(
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
         val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
         val storedActualScheduleServiceKeys = linkedSetOf<ServiceKey>()
-        for (service in publication.services) {
-            if (!programWriteAllowed()) break
+        publication.services.forEach { service ->
+            if (!programWriteAllowed()) return@forEach
             val serviceStartedAtNs = System.nanoTime()
             val serviceKey = service.serviceKey
             val channelId = service.channelId
@@ -686,8 +686,8 @@ class TvProviderWriter private constructor(
                 }
             }
             if (!preparationFailed && failures.size == failureCountBeforeService) {
-                for (window in serviceWindows.filter { it.deletionAuthoritative }) {
-                    if (!programWriteAllowed()) break
+                serviceWindows.filter { it.deletionAuthoritative }.forEach windowLoop@{ window ->
+                    if (!programWriteAllowed()) return@windowLoop
                     val deleteResult =
                         channelStore.deleteObsoletePrograms(
                             channelId,
