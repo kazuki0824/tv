@@ -87,7 +87,7 @@ def _rust_bool(value: bool) -> str:
 def _program(
     profile: dict[str, Any],
     capability_source: Path,
-    pes_max: int,
+    pes_max: int | None,
     filter_config_source: Path = DEFAULT_FILTER_CONFIG_SOURCE,
     playback_source: Path = DEFAULT_PLAYBACK_SOURCE,
     common_source: Path = DEFAULT_COMMON_SOURCE,
@@ -165,16 +165,21 @@ def _program(
     demux_demand = 1 if record or live or playback else 0
     operations = "\n    ".join(flow_blocks)
     capability = str(capability_source.resolve()).replace("\\", "\\\\")
-    filter_config_text = _read_filter_config_source(filter_config_source)
-    playback_contract = _playback_processing_contract(playback_source)
-    ts_packet_size = _ts_packet_size(common_source)
-    return f'''extern crate self as maleicacid_tuner_hal2_demux;
+    if pes_max is None:
+        # 標準入力では製品crateの型・定数とモジュールを直接使用する。
+        demux_and_playback = f'''extern crate profile_demux as maleicacid_tuner_hal2_demux;
+use maleicacid_tuner_hal2_demux::{{DvrKind, FilterOpenType}};
 
-use maleicacid_tuner_hal2_common::HalError;
+#[path = {json.dumps(str(playback_source.resolve()), ensure_ascii=False)}]
+mod playback_consume_txn;
+'''
+    else:
+        # ソース差替え時は指定された入力を従来どおり検証する。
+        filter_config_text = _read_filter_config_source(filter_config_source)
+        playback_contract = _playback_processing_contract(playback_source)
+        ts_packet_size = _ts_packet_size(common_source)
+        demux_and_playback = f'''extern crate self as maleicacid_tuner_hal2_demux;
 pub use profile_demux::*;
-
-#[path = {json.dumps(str(_CAPABILITY_SELECTION_SOURCE), ensure_ascii=False)}]
-mod capability_selection;
 
 pub const TS_PACKET_SIZE: usize = {ts_packet_size};
 
@@ -199,7 +204,13 @@ mod playback_consume_txn {{
     use crate::TS_PACKET_SIZE;
 {playback_contract}
 }}
+'''
+    return f'''use maleicacid_tuner_hal2_common::HalError;
 
+#[path = {json.dumps(str(_CAPABILITY_SELECTION_SOURCE), ensure_ascii=False)}]
+mod capability_selection;
+
+{demux_and_playback}
 mod production {{ include!(r#"{capability}"#); }}
 use production::{{CapacityLedger, CapabilitySnapshot}};
 
@@ -253,7 +264,17 @@ def validate_resource_closure(
     ):
         if not source.is_file():
             raise ProfileError(f"{label} source is missing: {source}")
-    pes_max = _pes_max_bytes(pes_source)
+    standard_sources = all(
+        source.resolve() == default.resolve()
+        for source, default in (
+            (capability_source, DEFAULT_CAPABILITY_SOURCE),
+            (filter_config_source, DEFAULT_FILTER_CONFIG_SOURCE),
+            (pes_source, DEFAULT_PES_SOURCE),
+            (playback_source, DEFAULT_PLAYBACK_SOURCE),
+            (common_source, DEFAULT_COMMON_SOURCE),
+        )
+    )
+    pes_max = None if standard_sources else _pes_max_bytes(pes_source)
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-vts-closure-") as directory:
         directory_path = Path(directory)
         source = directory_path / "main.rs"
