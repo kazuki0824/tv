@@ -212,6 +212,10 @@ class TunerController(
             "TunerSectionFilterHandle(pid=$pid, generation=$generation, filters=${artifacts.size}, closing=$closing)"
     }
 
+    internal class SectionOpenDenied(
+        pid: TsPid,
+    ) : IllegalStateException("section openFilterがnullを返しました pid=$pid")
+
     private class UnavailableSectionFilterHandle(
         override val pid: TsPid,
         private val reason: String,
@@ -1368,7 +1372,7 @@ class TunerController(
                 val filter = openSectionFilterObject(tunerInstance, pid, callback)
                 if (filter != null) artifacts += SectionFilterArtifact(filter)
                 if (isSetupCancelled()) return handle
-                checkNotNull(filter) { "section openFilterがnullを返しました pid=$pid" }
+                if (filter == null) throw SectionOpenDenied(pid)
                 val config =
                     TsFilterConfiguration
                         .builder()
@@ -1390,7 +1394,7 @@ class TunerController(
             if (!handle.isClosed) throw error
             sectionFilterHandles.remove(pid)
             Log.w(LogTags.TIS, "section filter群の準備に失敗しました inputId=$inputId pid=$pid", error)
-            return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
+            return unavailableSectionFilter(pid, error)
         }
     }
 
@@ -1403,6 +1407,15 @@ class TunerController(
             check(started == Tuner.RESULT_SUCCESS) { "section startに失敗しました pid=$pid result=$started" }
             artifact.started = true
         }
+    }
+
+    private fun unavailableSectionFilter(
+        pid: TsPid,
+        error: RuntimeException,
+    ): SectionFilterHandle {
+        // 必須の初期取得だけは拒否理由を選局側へ伝える。動的な取得とEITの優先制御は別に扱う。
+        if (error is SectionOpenDenied && !tuneAccepted && pid !in eitLayerPids) throw error
+        return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
     }
 
     private fun handleSectionFilterEvent(

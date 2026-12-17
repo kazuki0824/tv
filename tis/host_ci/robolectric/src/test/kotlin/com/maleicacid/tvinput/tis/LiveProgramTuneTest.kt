@@ -41,6 +41,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -1178,6 +1179,97 @@ class LiveProgramTuneTest {
             previousSurface.release()
             newSurface.release()
             texture.release()
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun initialSectionDenialRollsBackAndOnlyCurrentTuneRetriesOnce() {
+        for (action in AfterDenial.entries) verifyInitialDenial(action)
+    }
+
+    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT }
+
+    @Suppress("LongMethod")
+    private fun verifyInitialDenial(action: AfterDenial) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("overlap")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val old = MaleicacidLiveSession(context, context, "overlap", "old")
+        val session = MaleicacidLiveSession(context, context, "overlap", "new")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        try {
+            check(old.onTune(TvContract.buildChannelUri(1L)))
+            oldOwner.executeControl {
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            if (action != AfterDenial.INDEPENDENT) old.onRelease()
+            TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
+                val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+                val attempt = attempts.incrementAndGet()
+                var opens = 0
+                // TDT/TOTの二つ目で拒否し、それまでに取得した全ての返却を調べる。
+                sdk.sectionFilterCapacityReached = {
+                    opens += 1
+                    opens == 7 && (attempt == 1 || action == AfterDenial.DENY_AGAIN)
+                }
+            }
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            if (action == AfterDenial.INDEPENDENT) {
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(attempts.get() == 1)
+                return
+            }
+            owner.callControl(5_000L) {
+                check(attempts.get() == 1)
+                val filters = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current).filters
+                check(filters.size == 6)
+                check(filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
+                check(ReflectionHelpers.getField<ServiceKey?>(session, "currentService") == null)
+            }
+            if (action == AfterDenial.REPLACE) {
+                check(session.onTune(TvContract.buildChannelUri(1L)))
+                owner.callControl(5_000L) { check(attempts.get() == 2) }
+            }
+            if (action == AfterDenial.RELEASE) session.releaseAndAwait()
+            if (action == AfterDenial.TIMEOUT) {
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(attempts.get() == 1)
+                return
+            }
+            resume.countDown()
+            check(oldOwner.awaitTermination(5, TimeUnit.SECONDS))
+            verifyRetryOutcome(session, action, attempts, owner)
+        } finally {
+            resume.countDown()
+            TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
+            old.releaseAndAwait()
+            session.releaseAndAwait()
+        }
+    }
+
+    private fun verifyRetryOutcome(
+        session: MaleicacidLiveSession,
+        action: AfterDenial,
+        attempts: AtomicInteger,
+        owner: LifecycleSerialExecutor,
+    ) {
+        if (action == AfterDenial.RELEASE || action == AfterDenial.DENY_AGAIN) {
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+            check(attempts.get() == if (action == AfterDenial.RELEASE) 1 else 2)
+        } else {
+            owner.callControl(5_000L) {
+                check(attempts.get() == 2)
+                val key = if (action == AfterDenial.RETRY) ServiceKey(4, 1, 2) else ServiceKey(4, 2, 1)
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == key)
+            }
         }
     }
 
