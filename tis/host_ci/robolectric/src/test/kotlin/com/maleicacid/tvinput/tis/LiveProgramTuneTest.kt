@@ -16,6 +16,7 @@ import android.media.tv.ITvInputManager
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
+import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
@@ -1214,11 +1215,11 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
                 val attempt = attempts.incrementAndGet()
-                var opens = 0
-                // TDT/TOTの二つ目で拒否し、それまでに取得した全ての返却を調べる。
+                val before = sdk.filters.size
+                // EITと時刻の取得順に依存せず、同じPIDの二つ目の取得で拒否する。
                 sdk.sectionFilterCapacityReached = {
-                    opens += 1
-                    opens == 7 && (attempt == 1 || action == AfterDenial.DENY_AGAIN)
+                    (attempt == 1 || action == AfterDenial.DENY_AGAIN) &&
+                        sdk.filters.size > before && lastFilterIsTime(sdk)
                 }
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
@@ -1229,8 +1230,9 @@ class LiveProgramTuneTest {
             }
             owner.callControl(5_000L) {
                 check(attempts.get() == 1)
-                val filters = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current).filters
-                check(filters.size == 6)
+                val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+                val filters = sdk.filters
+                check(filters.isNotEmpty() && lastFilterIsTime(sdk))
                 check(filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
                 check(ReflectionHelpers.getField<ServiceKey?>(session, "currentService") == null)
             }
@@ -1253,6 +1255,11 @@ class LiveProgramTuneTest {
             old.releaseAndAwait()
             session.releaseAndAwait()
         }
+    }
+
+    private fun lastFilterIsTime(sdk: TunerFrontendLeaseTransitionTest.NativeTuner): Boolean {
+        val last = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(sdk.filters.last())
+        return (last.configuration as TsFilterConfiguration).tpid == TsPid.TDT.value
     }
 
     private fun verifyRetryOutcome(
