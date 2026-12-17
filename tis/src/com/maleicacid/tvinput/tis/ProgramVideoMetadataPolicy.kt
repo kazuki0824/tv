@@ -27,16 +27,20 @@ object ProgramVideoMetadataPolicy {
         return merge(records, records.associate { key(it) to info })
     }
 
-    fun key(record: ProgramRecord): String {
-        val serviceKey = record.serviceKey
-        return listOf(
+    fun key(record: ProgramRecord): String = key(record.serviceKey, record.eventId, record.stableIdentity)
+
+    fun key(
+        serviceKey: ServiceKey,
+        eventId: Int,
+        stableIdentity: String,
+    ): String =
+        listOf(
             serviceKey.originalNetworkId,
             serviceKey.transportStreamId,
             serviceKey.serviceId,
-            record.eventId,
-            record.stableIdentity,
+            eventId,
+            stableIdentity,
         ).joinToString(":")
-    }
 
     fun merge(
         records: List<ProgramRecord>,
