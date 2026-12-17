@@ -280,6 +280,7 @@ class RealTsHalSiIntegrationTest {
                 assertTrue(ServicePolicyEvaluator.evaluateLive(ready, key).registrationReady)
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", ready)
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                awaitLivePublication()
             }
             val present =
                 objects(expected.getJSONArray("selected_service_pf_events"))
@@ -315,6 +316,7 @@ class RealTsHalSiIntegrationTest {
                 }
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                awaitLivePublication()
             }
             // 同一session・同一選局のまま照会時刻を進める。この間の再受信・再公開はない。
             assertEquals(101 to "別局の現在番組", queryCurrentProgram(context, start + 1))
@@ -426,6 +428,7 @@ class RealTsHalSiIntegrationTest {
         val duration = tomorrow.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) - tomorrowStart
         ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+        awaitLivePublication()
         for (channel in listOf(7L, 9L)) {
             val row =
                 rows.single {
@@ -518,6 +521,7 @@ class RealTsHalSiIntegrationTest {
             }
         assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), selected).registrationReady)
         ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshDynamicSiAndCasFilters")
+        awaitLivePublication()
         val channel = TvContract.Programs.COLUMN_CHANNEL_ID
         val event = TvContract.Programs.COLUMN_EVENT_ID
         assertEquals(setOf(0xbdac, 0xbdb1), provider.rows.map { it.getAsInteger(event).toInt() }.toSet())
