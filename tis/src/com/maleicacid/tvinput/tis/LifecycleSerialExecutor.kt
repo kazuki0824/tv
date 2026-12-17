@@ -8,6 +8,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
+/** 待機終了時に開始前の取消しを確定できた操作。 */
+internal class ControlNotStartedException(
+    message: String,
+    cause: Exception,
+) : IllegalStateException(message, cause)
+
 /** 開始済み操作の結果は未確定であり、同じownerによる後片付けが必要。 */
 internal class ControlResultUnknownException(
     threadName: String,
@@ -266,13 +272,13 @@ internal class LifecycleSerialExecutor(
             val cancelledBeforeStart = task.cancelBeforeStart()
             recordOwnerStack(error)
             if (cancelledBeforeStart) {
-                throw IllegalStateException("$threadName control待機が${timeoutMs}msを超過しました", error)
+                throw ControlNotStartedException("$threadName control待機が${timeoutMs}msを超過しました", error)
             }
             throw ControlResultUnknownException(threadName, error)
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
             if (!task.cancelBeforeStart()) throw ControlResultUnknownException(threadName, error)
-            throw IllegalStateException("$threadName control待機が割り込まれました", error)
+            throw ControlNotStartedException("$threadName control待機が割り込まれました", error)
         } catch (error: ExecutionException) {
             propagateExecutionFailure(error)
         }

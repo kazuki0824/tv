@@ -859,13 +859,12 @@ class PlaybackFilterAdmissionTest {
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(301L))
             session.onRelease()
             check(released.get())
-            val cleanup = ReflectionHelpers.getField<ResourceCleanup?>(session, "releaseCleanup")
-            if (!executor.isShutdown) {
+            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                val cleanup = ReflectionHelpers.getField<ResourceCleanup?>(session, "releaseCleanup")
                 val error = runCatching { checkNotNull(cleanup).requireComplete() }.exceptionOrNull()
                 val causes = error?.suppressed?.joinToString { "${it.javaClass.simpleName}: ${it.message}" }
                 throw IllegalStateException("正規生成Sessionの解放が未完了です: $causes", error)
             }
-            check(executor.awaitTermination(5, TimeUnit.SECONDS))
             surface.release()
             texture.release()
         }
@@ -4976,7 +4975,7 @@ class PlaybackFilterAdmissionTest {
                 .invoke(pipeline, *arguments)
 
         override fun close() {
-            audioSessions.forEach { it.onRelease() }
+            audioSessions.forEach { it.releaseAndAwait() }
             // pipelineから切り離したMediaSyncはfixtureが解放する。
             if (availabilitySync != null) ReflectionHelpers.setField(pipeline, "mediaSync", null)
             try {

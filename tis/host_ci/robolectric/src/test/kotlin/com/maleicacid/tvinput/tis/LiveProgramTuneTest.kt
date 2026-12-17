@@ -113,7 +113,7 @@ class LiveProgramTuneTest {
             }
         } finally {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
-            session.onRelease()
+            session.releaseAndAwait()
         }
     }
 
@@ -1359,6 +1359,42 @@ class LiveProgramTuneTest {
         check(saved == null) { "版Aの次番組 103 が残る" }
     }
 
+    @Test(timeout = 30_000)
+    fun blockedOwnerDoesNotDelayReleaseOrNeedAnotherRequest() {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "terminal", "terminal")
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        executor.executeControl {
+            entered.countDown()
+            check(resume.await(15, TimeUnit.SECONDS))
+        }
+        try {
+            check(entered.await(5, TimeUnit.SECONDS))
+            val type = android.media.tv.TvTrackInfo.TYPE_AUDIO
+            check(!session.onSelectTrack(type, "first"))
+            val returned = CountDownLatch(1)
+            val caller =
+                java.util.concurrent.FutureTask {
+                    check(!session.onSelectTrack(type, "second"))
+                    check(!session.onSetSurface(null))
+                    repeat(2) { session.onRelease() }
+                    returned.countDown()
+                }
+            Thread(caller).start()
+            check(returned.await(1, TimeUnit.SECONDS))
+            caller.get(1, TimeUnit.SECONDS)
+            check(!session.onTune(TvContract.buildChannelUri(1L)))
+            check(!executor.isShutdown)
+        } finally {
+            resume.countDown()
+        }
+        check(executor.awaitTermination(5, TimeUnit.SECONDS))
+        val cleanup = ReflectionHelpers.getField<ResourceCleanup>(session, "releaseCleanup")
+        cleanup.requireComplete()
+    }
+
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
@@ -1739,4 +1775,10 @@ internal fun awaitLivePublication() {
     val worker =
         ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
     worker.submit {}.get(10, TimeUnit.SECONDS)
+}
+
+internal fun MaleicacidLiveSession.releaseAndAwait() {
+    val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(this, "sessionExecutor")
+    onRelease()
+    check(executor.awaitTermination(5, TimeUnit.SECONDS))
 }
