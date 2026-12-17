@@ -49,7 +49,7 @@ class TisReviewBoundaryTest {
     private fun session(): MaleicacidLiveSession {
         val context = RuntimeEnvironment.getApplication()
         return MaleicacidLiveSession(context, context, "review-test", "review-test").also {
-            resources += AutoCloseable { it.onRelease() }
+            resources += AutoCloseable { it.releaseAndAwait() }
         }
     }
 

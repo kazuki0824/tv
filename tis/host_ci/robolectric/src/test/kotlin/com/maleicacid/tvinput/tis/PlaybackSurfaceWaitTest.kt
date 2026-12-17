@@ -1739,7 +1739,7 @@ class PlaybackSurfaceWaitTest {
             }
             block(session, service)
         } finally {
-            session.onRelease()
+            session.releaseAndAwait()
         }
     }
 }
