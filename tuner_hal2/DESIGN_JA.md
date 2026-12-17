@@ -501,3 +501,23 @@ queue_cleanup_use_caseはpipeline、FMQ、未配送event、payload状態、PCR a
 ### AV組立領域の割当入口
 
 AVのPES組立は既存`PesAssembler::push_av`、汎用PES filterは`PesAssembler::push`を使用する。PacketPipelineが配送対象の用途から同じassemblerの入口を選び、別のparser ownerを作らない。AVCの開始コード・NAL・AUD境界は`avc_timing.rs`の共有iteratorで走査し、境界配列を割り当てない。`VideoTimestampAssociation`内の走査位置・未完AUD位置でPES追記分と未確定prefixだけを調べ、drainで位置を補正し、既存AV resetで失効させる。`AvcTiming`は未使用NALのRBSP変換を省き、SEIをactive SPS確定後に順次処理する。共有`nal_to_rbsp`とSPS/PPS保持の予約失敗は既存`VideoTimestampFailure::AllocationFailed`へ渡す。AVCの保持・完成payloadコピーは既存`VideoTimestampAssociation`、配送領域は`AvSharedBacking`が所有する。割当失敗は`PesDropReason::AllocationFailed`または`VideoTimestampFailure::AllocationFailed`から既存reportの`OVERFLOW`へ接続する。受付・破棄・資源予約の意味は`../TUNER_HAL_DESIGN_JA.md`のAV割り当てを正とする。
+
+## MMTP/TLV 実装責務マッピング
+
+公開契約・上限・受入条件は ../TUNER_HAL_DESIGN_JA.md を正とする。既存typed ingress、demux、FilterRuntime、source relation、queue/配送ownerの寿命を維持する。論理責務の追加は状態の必要性から決め、全項目を独立type/ownerとして先行作成しない。
+
+| 論理責務 | 実装接続先 | 所有する状態 |
+|---|---|---|
+| TS/TLV入口・TLV framing/分配 | 既存demux ingress、TLV parser処理 | source世代に所属する未完成TLVのみ |
+| IP header/UDP検証・選別 | 既存demuxのparserとsource relation経路 | 完成datagramの検証はstateless、検証済みflowを既存関係に結び付ける |
+| 圧縮IPとIP再組立て | demux内の圧縮context状態、IP fragment集合（必要になった範囲だけ） | context/sequence/未完成fragment、既存世代・容量・失効 |
+| MMTP packet検証と配送分配 | 既存demux parser、source relation経路 | packet header検証はstateless、連続性は検証済みflow/pidの既存入力状態 |
+| signaling再組立て | demuxのMMTP入力状態 | flow/pid別の有限message fragment状態、既存購読identity/世代との開始時対応付け、完成messageを有効なSECTIONへ分配。共有状態と個別購読の失効条件は公開正本に従う |
+| MPU/MFU/AU・伝送情報関連 | 既存AV配送とFilterRuntime | 対象assetの未完組立て・確定MPT伝送情報（時刻とLATM変換用ASC）、必要なpayload形式変換。情報の関連付け・失効と時刻算出条件は公開正本に従う |
+| 共通MMT時計 | demux/source世代の時計状態 | 有効NTP anchor。TS PCRとは異なる時計入力。asset別に複製しない |
+| link・切替・資源 | 既存SourceBoundaryTxn / StreamBoundaryTxn、CapabilitySnapshot / CapacityLedger | 同じ関係・世代・予約・cleanup、独立台帳なし |
+| FMQ/MediaEvent | 既存queue/callback/AV owner | 完成単位の配送。SI意味解析を行わない |
+
+独立状態が必要なのは継続する組立て、圧縮context、時計等の寿命に限る。実際の既存owner内に収容可能な状態を別ownerへ分離しない。ファイル配置・type名は実装時にこの責務境界と実依存方向から決める。公開契約に別のassembler名を置かず、IP fragment再構成は上表の単一責務で行う。新しい汎用TransportUnit、連結文字列key、全体registry、別callback executorを必須にしない。既存PacketPipelineのTS処理、PES/section/PCR寿命を変更しない。
+
+既知部分だけの段階的開始と、稼働sourceへのsink追加、更新差分rollbackは既存関係/lifecycle ownerから実行する。sourceの同一性に従って共有し、検証済みflow/pid状態を別source・世代へ移さない。新規予約とcleanupの既存台帳を経由し、広告されたUNDEFINED接続も試験専用bypassにしない。
