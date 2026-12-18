@@ -860,7 +860,7 @@ index c547e85..0e322d9 100644
          "libFraunhoferAAC",
      ],
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..911bed8 100644
+index c770d0c..76c08b0 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,13 @@
@@ -1468,9 +1468,9 @@ index c770d0c..911bed8 100644
 +    const bool repeatConfig = hasCsd && mAcceptedCsd.size() == size &&
 +            std::equal(mAcceptedCsd.begin(),mAcceptedCsd.end(),view.data() + offset);
 +    const bool drainBeforeCsd = hasCsd && !repeatConfig && !waitForAudio && (implicitSbr || leavesEldSbr ||
-+            (channels > 0 && changesAacOutputGeometry(asc, channels, oldFormat, requestedLimit)) ||
++            (channels > 0 && changesAacOutputGeometry(asc, channels, oldFormat, oldLimit)) ||
 +            (needsMpegOrder(oldChannels) && useMpegOrder != mUsesMpegOrder) ||
-+            mixChannels != mPceMixChannels);
++            (needsMix && oldLimit <= 2 ? oldLimit : 0) != mPceMixChannels);
 +
 +    const bool continuousLimitChange = limitChangesWidth && oldChannels > 0 && !eldV2 &&
 +            oldFormat.aot == AOT_AAC_LC && sourceChannels >= 2 && !mBuffersInfo.empty();
@@ -1541,12 +1541,12 @@ index c770d0c..911bed8 100644
 +        } else {
 +            mPendingCsd.clear();
 +            // 同じ寸法の連続復号ではFDKの履歴を維持し、旧workの残りに旧配置を使う。
-+            if (!drainBeforeCsd && !repeatConfig && mixChannels && !mBuffersInfo.empty()) {
++            if (!drainBeforeCsd && !repeatConfig && mPceMixChannels && !mBuffersInfo.empty()) {
 +                int pending = 0;
 +                for (const Info &info : mBuffersInfo) pending += info.pcmSamples;
-+                const int padding = std::max(0, static_cast<int>(mStreamInfo->outputDelay) * mixChannels -
++                const int padding = std::max(0, static_cast<int>(mStreamInfo->outputDelay) * mPceMixChannels -
 +                                                   mOutputDelayCompensated);
-+                int unassigned = (pending + padding - outputDelayRingBufferSamplesAvailable()) / mixChannels;
++                int unassigned = (pending + padding - outputDelayRingBufferSamplesAvailable()) / mPceMixChannels;
 +                for (const auto &range : mPceMixTail) unassigned -= range.frames;
 +                if (unassigned > 0) {
 +                    mPceMixTail.push_back({getAacChannelPositions(*mStreamInfo, /* downmix */ true), unassigned});

@@ -597,16 +597,21 @@ static void checkOutputLimitPulse() {
     constexpr int kBoundary = 9;
     constexpr int kWorks = 19;
     using Frame = CapFrame;
-    const auto checkInput = [&](const Encoded& input, int low) {
+    const auto checkInput = [&](const Encoded& input, int low, bool returnAfterOne = false,
+                                const Bytes& equivalentAsc = {}) {
         for (bool adts : {false, true}) {
             for (bool resend : {false, true}) {
-                auto capture = [&](int oldLimit, int newLimit) {
+                auto capture = [&](int oldLimit, int newLimit, bool returnLimit = false, bool equivalent = false) {
                     Session session(oldLimit, adts);
                     session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
                     std::vector<uint64_t> ids;
                     for (int i = 0; i < kWorks; ++i) {
                         if (i == kBoundary) {
                             session.intf->maxChannels = newLimit;
+                            if (equivalent) session.send(equivalentAsc, C2FrameData::FLAG_CODEC_CONFIG);
+                            else if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        } else if (returnLimit && i == kBoundary + 1) {
+                            session.intf->maxChannels = oldLimit;
                             if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
                         }
                         ids.push_back(session.frame(input, i, i == kWorks - 1));
@@ -650,6 +655,16 @@ static void checkOutputLimitPulse() {
                         const auto &ref = i < kBoundary ? old[i] : now[i];
                         need(switched[i] == ref, "AAC cap change lost or displaced PCM");
                     }
+                    if (returnAfterOne) {
+                        const auto returned = capture(first, next, true);
+                        for (int i = 0; i < kWorks; ++i) {
+                            need(returned[i] == (i == kBoundary ? now[i] : old[i]), "AAC cap return displaced PCM");
+                        }
+                    }
+                    if (!equivalentAsc.empty()) {
+                        const auto changed = capture(first, next, false, true);
+                        need(changed == switched, "equivalent ASC interrupted cap transition");
+                    }
                 }
             }
         }
@@ -670,6 +685,8 @@ static void checkOutputLimitPulse() {
     const auto stereo = encode(2, 2, 48000, 2, 0, {}, 7, 0, 0, false, 192);
     const auto main = encode(2, 1, 48000, 2, 140, {}, 7, 0, 0, false, 192);
     const auto sub = encode(2, 1, 48000, 2, 800, {}, 7, 0, 0, false, 192);
+    checkInput(encode(2, 4, 48000, 2, 0, {}, 7, 1, -31, false, 192), 3, true);
+    checkInput(encode(2, 6, 48000, 2, 0, {}, 7, 0, 0, false, 192), 2, false, hex("17805dc030"));
     checkInput(stereo, 1);
     checkInput(combined(hex("118004c80000001000"), {&main, &sub}), 1);
 }
