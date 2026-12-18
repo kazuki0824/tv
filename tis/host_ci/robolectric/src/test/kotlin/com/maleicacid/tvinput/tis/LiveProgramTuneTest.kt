@@ -1533,12 +1533,16 @@ class LiveProgramTuneTest {
         verifyRelevantReturn(eit = true, unrelated = false)
         verifyRelevantReturn(eit = false, unrelated = true)
         verifyRelevantReturn(eit = false, unrelated = false, receiverFailure = true)
+        verifyRelevantReturn(eit = false, unrelated = false, lateAcquire = true)
+        verifyRelevantReturn(eit = false, unrelated = true, resetPeer = true)
     }
 
     private fun verifyRelevantReturn(
         eit: Boolean,
         unrelated: Boolean,
         receiverFailure: Boolean = false,
+        lateAcquire: Boolean = false,
+        resetPeer: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("probe")
@@ -1567,6 +1571,10 @@ class LiveProgramTuneTest {
         val resume = CountDownLatch(1)
         val resumeEmpty = CountDownLatch(1)
         val attempts = AtomicInteger()
+        val oldTuneEntered = CountDownLatch(1)
+        val resumeOldTune = CountDownLatch(1)
+        val newTuneEntered = CountDownLatch(1)
+        val resumeNewTune = CountDownLatch(1)
         val earlyRetry = AtomicBoolean()
         val seen = java.util.concurrent.CopyOnWriteArrayList<List<Int>>()
 
@@ -1583,13 +1591,34 @@ class LiveProgramTuneTest {
             s.onRelease()
         }
         try {
+            if (lateAcquire) {
+                TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
+                    oldTuneEntered.countDown()
+                    check(resumeOldTune.await(10, TimeUnit.SECONDS))
+                }
+            }
             check(old.onTune(TvContract.buildChannelUri(1L)))
-            pause(old, resume)
-            check(oldSdk.filters.size == 7) { "旧所有者が保持した数=${oldSdk.filters.size}" }
-            if (empty != null) pause(empty, resumeEmpty)
+            if (lateAcquire) {
+                check(oldTuneEntered.await(5, TimeUnit.SECONDS))
+            } else {
+                pause(old, resume)
+                check(oldSdk.filters.size == 7) { "旧所有者が保持した数=${oldSdk.filters.size}" }
+            }
+            if (empty != null) {
+                if (resetPeer) {
+                    check(empty.onTune(TvContract.buildChannelUri(1L)))
+                    ownerOf(empty).callControl(5_000L) { Unit }
+                } else {
+                    pause(empty, resumeEmpty)
+                }
+            }
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val n = attempts.incrementAndGet()
                 val before = sdk.filters.size
+                if (n == 1 && (lateAcquire || resetPeer)) {
+                    newTuneEntered.countDown()
+                    check(resumeNewTune.await(10, TimeUnit.SECONDS))
+                }
                 if (n > 1 && oldSdk.fullClosed == 0) earlyRetry.set(true)
                 sdk.sectionFilterCapacityReached = {
                     val denied = oldSdk.fullClosed == 0 && sdk.filters.size - before == (if (eit) 4 else 6)
@@ -1608,6 +1637,21 @@ class LiveProgramTuneTest {
                 }
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
+            if (lateAcquire || resetPeer) {
+                check(newTuneEntered.await(5, TimeUnit.SECONDS))
+                if (lateAcquire) {
+                    resumeOldTune.countDown()
+                    pause(old, resume)
+                    check(oldSdk.filters.size == 7)
+                }
+                if (resetPeer) {
+                    val peer = checkNotNull(empty)
+                    check(peer.onTune(TvContract.buildChannelUri(999L)))
+                    pause(peer, resumeEmpty)
+                    check(!ReflectionHelpers.getField<TunerController>(peer, "tunerController").hasSectionFilterLease)
+                }
+                resumeNewTune.countDown()
+            }
             owner.callControl(5_000L) { check(attempts.get() == 1 && seen.size == 1) }
             if (empty != null) {
                 resumeEmpty.countDown()
@@ -1626,6 +1670,8 @@ class LiveProgramTuneTest {
                 "選局失敗 eit=$eit unrelated=$unrelated deniedAfter=$seen attempts=${attempts.get()} earlyRetry=${earlyRetry.get()} shutdown=${owner.isShutdown} current=$current"
             }
         } finally {
+            resumeOldTune.countDown()
+            resumeNewTune.countDown()
             resumeEmpty.countDown()
             resume.countDown()
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
@@ -1635,7 +1681,7 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT, REPLACE_DURING_RETRY }
+    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT, REPLACE_DURING_RETRY, ROLLBACK_FAILURE }
 
     @Suppress("LongMethod")
     private fun verifyInitialDenial(action: AfterDenial) {
@@ -1675,10 +1721,29 @@ class LiveProgramTuneTest {
                         attempt == 1 || action == AfterDenial.DENY_AGAIN ||
                             (attempt == 2 && action == AfterDenial.REPLACE_DURING_RETRY)
                     ) &&
-                        sdk.filters.size > before && lastFilterIsTime(sdk)
+                        sdk.filters.size > before &&
+                        lastFilterIsTime(sdk).also { denied ->
+                            if (denied && action == AfterDenial.ROLLBACK_FAILURE) {
+                                Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(sdk.filters.first()).rejectClose = true
+                            }
+                        }
                 }
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
+            if (action == AfterDenial.ROLLBACK_FAILURE) {
+                val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+                owner.callControl(5_000L) {
+                    check(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+                    check(ReflectionHelpers.getField<Any?>(session, "filterRetry") == null)
+                    sdk.filters.forEach { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).rejectClose = false }
+                }
+                resume.countDown()
+                old.releaseAndAwait()
+                session.retryReleaseIfPending()
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(attempts.get() == 1)
+                return
+            }
             if (action == AfterDenial.INDEPENDENT) {
                 check(owner.awaitTermination(5, TimeUnit.SECONDS))
                 check(attempts.get() == 1)
@@ -2002,7 +2067,7 @@ class LiveProgramTuneTest {
             }
             channelReads.incrementAndGet()
             return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
-                val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it) } ?: listOf(1L, 2L)
+                val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it).filter { id -> id in 1L..2L } } ?: listOf(1L, 2L)
                 ids.forEach { id ->
                     val key = if (id == 1L) ServiceKey(4, 2, 1) else ServiceKey(4, 1, 2)
                     val channel =
