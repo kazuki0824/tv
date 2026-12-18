@@ -1061,17 +1061,19 @@ class LiveProgramTuneTest {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val attempts = AtomicInteger()
-        val wrapper = object : android.content.ContextWrapper(context) {
-            override fun getApplicationContext(): android.content.Context = this
-            override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
-                if (attempts.incrementAndGet() == 1) {
-                    entered.countDown()
-                    check(resume.await(8, TimeUnit.SECONDS))
-                    error("一度だけ登録解除に失敗")
+        val wrapper =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): android.content.Context = this
+
+                override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
+                    if (attempts.incrementAndGet() == 1) {
+                        entered.countDown()
+                        check(resume.await(8, TimeUnit.SECONDS))
+                        error("一度だけ登録解除に失敗")
+                    }
+                    super.unregisterReceiver(receiver)
                 }
-                super.unregisterReceiver(receiver)
             }
-        }
         val session = MaleicacidLiveSession(wrapper, context, "probe", "probe")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         try {
@@ -1117,7 +1119,9 @@ class LiveProgramTuneTest {
             resume.countDown()
             owner.callControl(5_000L) {
                 val current = ReflectionHelpers.getField<android.view.Surface?>(session, "surface")
-                check(current === newSurface) { "新しいSurfaceが消失 detached=$detached attached=$attached valid=${newSurface.isValid} current=$current" }
+                check(
+                    current === newSurface,
+                ) { "新しいSurfaceが消失 detached=$detached attached=$attached valid=${newSurface.isValid} current=$current" }
             }
         } finally {
             resume.countDown()
@@ -1126,7 +1130,6 @@ class LiveProgramTuneTest {
             texture.release()
         }
     }
-
 
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
