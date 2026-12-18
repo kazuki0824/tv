@@ -1537,6 +1537,8 @@ class LiveProgramTuneTest {
         verifyRelevantReturn(eit = false, unrelated = true, resetPeer = true)
     }
 
+    // 取得・返却・入替えの一連の所有権順序を同一fixtureで検査する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
     private fun verifyRelevantReturn(
         eit: Boolean,
         unrelated: Boolean,
@@ -1565,7 +1567,11 @@ class LiveProgramTuneTest {
         val session = MaleicacidLiveSession(context, context, "probe", "C")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
 
-        fun ownerOf(s: MaleicacidLiveSession) = ReflectionHelpers.getField<LifecycleSerialExecutor>(s, "sessionExecutor")
+        fun ownerOf(s: MaleicacidLiveSession): LifecycleSerialExecutor =
+            ReflectionHelpers.getField(
+                s,
+                "sessionExecutor",
+            )
         val owner = ownerOf(session)
         val oldOwner = ownerOf(old)
         val resume = CountDownLatch(1)
@@ -1667,7 +1673,8 @@ class LiveProgramTuneTest {
             if (!owner.isShutdown) owner.callControl(5_000L) { Unit }
             val current = ReflectionHelpers.getField<ServiceKey?>(session, "currentService")
             check(!earlyRetry.get() && attempts.get() == 2 && current == ServiceKey(4, 1, 2)) {
-                "選局失敗 eit=$eit unrelated=$unrelated deniedAfter=$seen attempts=${attempts.get()} earlyRetry=${earlyRetry.get()} shutdown=${owner.isShutdown} current=$current"
+                "選局失敗 eit=$eit unrelated=$unrelated deniedAfter=$seen attempts=${attempts.get()} " +
+                    "earlyRetry=${earlyRetry.get()} shutdown=${owner.isShutdown} current=$current"
             }
         } finally {
             resumeOldTune.countDown()
@@ -1681,9 +1688,19 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT, REPLACE_DURING_RETRY, ROLLBACK_FAILURE }
+    private enum class AfterDenial {
+        RETRY,
+        REPLACE,
+        RELEASE,
+        DENY_AGAIN,
+        TIMEOUT,
+        INDEPENDENT,
+        REPLACE_DURING_RETRY,
+        ROLLBACK_FAILURE,
+    }
 
-    @Suppress("LongMethod")
+    // 拒否後の再試行と終了の各条件を同じ選局fixtureで比較する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "ReturnCount")
     private fun verifyInitialDenial(action: AfterDenial) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("overlap")
@@ -1724,7 +1741,10 @@ class LiveProgramTuneTest {
                         sdk.filters.size > before &&
                         lastFilterIsTime(sdk).also { denied ->
                             if (denied && action == AfterDenial.ROLLBACK_FAILURE) {
-                                Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(sdk.filters.first()).rejectClose = true
+                                Shadow
+                                    .extract<TunerFrontendLeaseTransitionTest.NativeFilter>(
+                                        sdk.filters.first(),
+                                    ).rejectClose = true
                             }
                         }
                 }
@@ -1735,7 +1755,9 @@ class LiveProgramTuneTest {
                 owner.callControl(5_000L) {
                     check(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
                     check(ReflectionHelpers.getField<Any?>(session, "filterRetry") == null)
-                    sdk.filters.forEach { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).rejectClose = false }
+                    sdk.filters.forEach {
+                        Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).rejectClose = false
+                    }
                 }
                 resume.countDown()
                 old.releaseAndAwait()
@@ -2067,7 +2089,10 @@ class LiveProgramTuneTest {
             }
             channelReads.incrementAndGet()
             return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
-                val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it).filter { id -> id in 1L..2L } } ?: listOf(1L, 2L)
+                val ids =
+                    uri.lastPathSegment?.toLongOrNull()?.let {
+                        listOf(it).filter { id -> id in 1L..2L }
+                    } ?: listOf(1L, 2L)
                 ids.forEach { id ->
                     val key = if (id == 1L) ServiceKey(4, 2, 1) else ServiceKey(4, 1, 2)
                     val channel =
