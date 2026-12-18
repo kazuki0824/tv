@@ -274,6 +274,8 @@ class MaleicacidLiveSession(
         }
     }
 
+    // 未開始・解放済みの同期要求は待たずに拒否する。
+    @Suppress("ReturnCount")
     private fun runSessionControl(
         onNotStarted: (() -> Unit)? = null,
         action: () -> Boolean,
