@@ -60,6 +60,8 @@ import java.util.concurrent.atomic.AtomicInteger
         TunerFrontendLeaseTransitionTest.NativeTrm::class,
     ],
 )
+// 選局・番組公開の同一fixtureと時系列対照を保持する。
+@Suppress("LargeClass")
 class LiveProgramTuneTest {
     @Suppress("LongMethod")
     @Test(timeout = 60_000)
@@ -141,7 +143,8 @@ class LiveProgramTuneTest {
                     repeat(128) { ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot") }
                 }
                 val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
-                val worker = ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
+                val worker =
+                    ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
                 check(worker.queue.count { it === publisher } == 1)
                 check(session.onTune(TvContract.buildChannelUri(1L)))
                 executor.callControl(5_000L) {
@@ -186,7 +189,11 @@ class LiveProgramTuneTest {
                 val key = ServiceKey(4, 1, 2)
                 val now = System.currentTimeMillis()
                 val events = snapshot.programs.events.map { it.copy(startTimeMillis = now - 1000L) }
-                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = snapshot.programs.copy(events = events)))
+                ReflectionHelpers.setField(
+                    session,
+                    "latestLiveSnapshot",
+                    snapshot.copy(programs = snapshot.programs.copy(events = events)),
+                )
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
                 val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
                 ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
@@ -211,6 +218,8 @@ class LiveProgramTuneTest {
         }
     }
 
+    // 公開前後の同じ選局と通知順序を一つの試験として維持する。
+    @Suppress("LongMethod")
     @Test(timeout = 30_000)
     fun publicationCompletionReevaluatesBlockedUnratedProgram() {
         val application = RuntimeEnvironment.getApplication()
@@ -236,7 +245,11 @@ class LiveProgramTuneTest {
                 override fun getApplicationContext(): Context = this
 
                 override fun getSystemServiceName(serviceClass: Class<*>): String? =
-                    if (serviceClass == TvInputManager::class.java) Context.TV_INPUT_SERVICE else super.getSystemServiceName(serviceClass)
+                    if (serviceClass == TvInputManager::class.java) {
+                        Context.TV_INPUT_SERVICE
+                    } else {
+                        super.getSystemServiceName(serviceClass)
+                    }
 
                 override fun getSystemService(name: String): Any? =
                     if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
@@ -261,7 +274,10 @@ class LiveProgramTuneTest {
                     )
                 val facts =
                     full.semanticFactsByServiceKey.getValue(key).let {
-                        it.copy(eitPresentFollowing = true, smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+                        it.copy(
+                            eitPresentFollowing = true,
+                            smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS),
+                        )
                     }
                 val programs =
                     full.programs.copy(
@@ -295,7 +311,9 @@ class LiveProgramTuneTest {
             resume.countDown()
             awaitLivePublication()
             owner.callControl(5_000L) {
-                check(provider.ratingRow?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)?.contains("ISDB_12") == true)
+                check(
+                    provider.ratingRow?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)?.contains("ISDB_12") == true,
+                )
                 check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
             }
         } finally {
@@ -436,7 +454,9 @@ class LiveProgramTuneTest {
             }
             check(blocked.await(5, TimeUnit.SECONDS))
             publisher.submit(initial)
-            publisher.submit(initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)))
+            publisher.submit(
+                initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)),
+            )
             resume.countDown()
             awaitLivePublication()
             check(provider.videoWidthsByEvent == mapOf(102 to 1920, 103 to 1280))
@@ -455,6 +475,8 @@ class LiveProgramTuneTest {
         verifyBounds(true, partial = true, publishPartial = true)
     }
 
+    // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
+    @Suppress("CyclomaticComplexMethod")
     private fun verifyBounds(
         coalesce: Boolean,
         partial: Boolean = false,
@@ -471,7 +493,8 @@ class LiveProgramTuneTest {
                 .EpgPublicationPolicy()
         val full = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
-        val facts = mapOf(key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true))
+        val facts =
+            mapOf(key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true))
         val start = 1_700_000_000_000L
         val ends = mutableListOf<Long>()
 
@@ -748,7 +771,8 @@ class LiveProgramTuneTest {
 
         override fun onCreate() = true
 
-        @Suppress("LongMethod")
+        // Providerのクエリ種類ごとの応答を同一の試験記録で照合する。
+        @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
         override fun query(
             uri: Uri,
             projection: Array<out String>?,
@@ -761,7 +785,9 @@ class LiveProgramTuneTest {
                 if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
                         ratingRow?.let { row ->
-                            addRow(projection.map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }.toTypedArray())
+                            addRow(
+                                projection.map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }.toTypedArray(),
+                            )
                         }
                     }
                 }
@@ -785,7 +811,9 @@ class LiveProgramTuneTest {
                         ranges += (end - 1_700_000_000_000L) / 60_000L
                         return MatrixCursor(projection.toList().toTypedArray()).apply {
                             val program = saved
-                            if (program != null && program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end) {
+                            if (program != null &&
+                                program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end
+                            ) {
                                 addRow(
                                     arrayOf<Any?>(
                                         1002L,
@@ -848,7 +876,9 @@ class LiveProgramTuneTest {
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
             val id = 1000L + writtenChannelIds.size
-            if (trackBatchRows) batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
+            if (trackBatchRows) {
+                batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
+            }
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id)
         }
 

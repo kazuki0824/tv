@@ -59,7 +59,8 @@ class MaleicacidLiveSession(
                 if (input.tuneGeneration == currentGeneration && currentService == input.service &&
                     tvInputManager?.isParentalControlsEnabled == true
                 ) {
-                    val authority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService)
+                    val authority =
+                        currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService)
                     if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
                         authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
                     ) {
