@@ -20,6 +20,7 @@ internal class LiveProgramPublisher(
     inputId: String,
     private val released: AtomicBoolean,
     private val providerDirty: AtomicBoolean,
+    private val onPublished: (Input) -> Unit = {},
 ) : Runnable {
     data class Input(
         val snapshot: ProgramPublishSnapshot,
@@ -27,7 +28,8 @@ internal class LiveProgramPublisher(
         val profile: AribRatingMapper.BroadcastProfile,
         val decision: ServicePolicyDecision,
         val video: Map<String, PlaybackPipeline.VideoFormatInfo>,
-        val videoAt: Long? = null,
+        val videoKeys: Set<String>? = null,
+        val tuneGeneration: Long = 0,
     )
 
     @Volatile private var generation = Any()
@@ -49,14 +51,22 @@ internal class LiveProgramPublisher(
 
     @Synchronized
     fun submit(input: Input) {
-        if (released.get() || (input.videoAt != null && !input.decision.registrationReady)) return
+        if (released.get() || (input.videoKeys != null && !input.decision.registrationReady)) return
         val previous = pending
         // 映像属性も同じ選局の最新の全体像を渡す。全体の再評価が必要なら対象を狭めない。
         pending =
-            if (previous != null && previous.videoAt == null) {
-                input.copy(snapshot = retainDeletionWindows(previous.snapshot, input.snapshot), videoAt = null)
-            } else {
-                input
+            when {
+                previous != null && previous.videoKeys == null -> {
+                    input.copy(snapshot = retainDeletionWindows(previous.snapshot, input.snapshot), videoKeys = null)
+                }
+
+                previous?.videoKeys != null && input.videoKeys != null -> {
+                    input.copy(videoKeys = previous.videoKeys + input.videoKeys)
+                }
+
+                else -> {
+                    input
+                }
             }
         if (previous == null) worker.execute(this)
     }
@@ -120,8 +130,8 @@ internal class LiveProgramPublisher(
         val snapshot = input.snapshot
         val key = input.service
         val events =
-            input.videoAt?.let { now ->
-                snapshot.events.filter { ProgramVideoMetadataPolicy.eventContainsTime(it, key, now) }
+            input.videoKeys?.let { keys ->
+                snapshot.events.filter { it.serviceKey == key && it.stableIdentity in keys }
             } ?: snapshot.events
         val profiles =
             events
@@ -137,11 +147,11 @@ internal class LiveProgramPublisher(
                 malformedCaDescriptorCountByServiceKey = snapshot.malformedCaDescriptorCountByServiceKey,
                 ratingProfileByServiceKey = profiles,
             )
-        if (!canWrite() || (input.videoAt != null && records.isEmpty())) return
+        if (!canWrite() || (input.videoKeys != null && records.isEmpty())) return
         val state = input.decision.state
         val allowed =
             when {
-                input.videoAt != null -> {
+                input.videoKeys != null -> {
                     setOf(key)
                 }
 
@@ -158,7 +168,7 @@ internal class LiveProgramPublisher(
                 mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
                 allPrograms = ProgramVideoMetadataPolicy.merge(records, input.video),
                 updateWindows =
-                    if (input.videoAt == null) {
+                    if (input.videoKeys == null) {
                         snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow)
                     } else {
                         emptyList()
@@ -168,6 +178,7 @@ internal class LiveProgramPublisher(
                     snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
             )
         if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "live Programs 更新失敗=${result.failures}")
+        if (input.videoKeys == null && result.changed > 0 && canWrite()) onPublished(input)
     }
 
     private companion object {

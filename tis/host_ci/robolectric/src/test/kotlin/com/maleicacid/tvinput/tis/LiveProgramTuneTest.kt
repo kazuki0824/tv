@@ -198,6 +198,58 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 30_000)
+    fun coalescedVideoUpdatesRetainBothProgramKeys() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("video-keys")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "video-keys", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val first = full.programs.events.single { it.serviceKey == key }
+        val second =
+            first.copy(
+                eventId = 103,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 103),
+                startTimeMillis = first.startTimeMillis + first.durationMillis,
+                source = first.source.copy(tableId = 0x50),
+            )
+        val snapshot = full.programs.copy(events = listOf(first, second))
+        val firstKey = checkNotNull(first.stableIdentity)
+        val secondKey = checkNotNull(second.stableIdentity)
+        val firstFormat = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+        val secondFormat = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
+        val initial =
+            LiveProgramPublisher.Input(
+                snapshot,
+                key,
+                com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                mapOf(firstKey to firstFormat),
+                videoKeys = setOf(firstKey),
+            )
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        val blocked = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        try {
+            worker.execute {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(blocked.await(5, TimeUnit.SECONDS))
+            publisher.submit(initial)
+            publisher.submit(initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)))
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.videoWidthsByEvent == mapOf(102 to 1920, 103 to 1280))
+        } finally {
+            resume.countDown()
+            publisher.reset()
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun coalescedVersionRetainsUnpublishedDeletionWindow() {
         verifyBounds(false)
         verifyBounds(true)
@@ -459,6 +511,7 @@ class LiveProgramTuneTest {
         var beforeInsert: () -> Unit = {}
         var obsoleteQueries = 0
         var lastVideoWidth: Int? = null
+        val videoWidthsByEvent = mutableMapOf<Int, Int?>()
 
         override fun onCreate() = true
 
@@ -545,6 +598,7 @@ class LiveProgramTuneTest {
             }
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
+            videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
             return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
         }
 
