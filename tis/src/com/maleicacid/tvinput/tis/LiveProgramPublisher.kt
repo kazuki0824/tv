@@ -67,9 +67,13 @@ internal class LiveProgramPublisher(
         latest: ProgramPublishSnapshot,
     ): ProgramPublishSnapshot {
         if (previous.discoveryProfile != latest.discoveryProfile) return latest
-        fun acquisitions(snapshot: ProgramPublishSnapshot, key: ServiceKey) =
-            snapshot.eitInstances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
-                .associate { it.pid to it.acquisitionSequence }
+
+        fun acquisitions(
+            snapshot: ProgramPublishSnapshot,
+            key: ServiceKey,
+        ) = snapshot.eitInstances
+            .filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
+            .associate { it.pid to it.acquisitionSequence }
 
         val windows =
             latest.updateWindows.map { window ->
@@ -79,9 +83,10 @@ internal class LiveProgramPublisher(
                 ) {
                     return@map window
                 }
-                val prior = previous.updateWindows.firstOrNull {
-                    it.deletionAuthoritative && it.serviceKey == window.serviceKey && it.sectionNumber == window.sectionNumber
-                } ?: return@map window
+                val prior =
+                    previous.updateWindows.firstOrNull {
+                        it.deletionAuthoritative && it.serviceKey == window.serviceKey && it.sectionNumber == window.sectionNumber
+                    } ?: return@map window
                 window.copy(
                     windowStartMillis = minOf(prior.windowStartMillis, window.windowStartMillis),
                     windowEndMillis = maxOf(prior.windowEndMillis, window.windowEndMillis),
