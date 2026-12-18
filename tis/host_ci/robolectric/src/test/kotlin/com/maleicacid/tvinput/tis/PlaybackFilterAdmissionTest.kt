@@ -3362,6 +3362,30 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun confirmedSignaledDualMonoDoesNotRepeatHeaderMatch() {
+        registerAacDecoder()
+        val asc = "118004c80000001000"
+        val dual = aacBytes("fff84c000220045e5700c8000016400038")
+        withAacStartup(asc) { fixture, generation ->
+            fixture.feedAac(dual)
+            assertContentEquals(aacBytes(asc), fixture.configuredAacAsc())
+            AacProbeBoundary.inheritedMatchTarget = dual
+            AacProbeBoundary.inheritedMatchTargetCalls.set(0)
+            val observedBefore = AacProbeBoundary.observedMatches.get()
+            try {
+                repeat(8) { assertEquals(0, fixture.feedAac(dual).releases) }
+                assertEquals(8, AacProbeBoundary.observedMatches.get() - observedBefore)
+                assertEquals(0, AacProbeBoundary.inheritedMatchTargetCalls.get())
+                assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
+            } finally {
+                AacProbeBoundary.inheritedMatchTarget = null
+                AacProbeBoundary.inheritedMatchTargetCalls.set(0)
+            }
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun configuredPmtRejectsLaterIncompatiblePce() {
         registerAacDecoder()
         val pce21 = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
