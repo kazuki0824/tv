@@ -870,7 +870,9 @@ class MaleicacidLiveSession(
             val service = latestService ?: return@enqueueSessionAction
             val currentEvent = currentProgramEvent(service.serviceKey)
             val audioComponents = audioComponentsByTag(currentEvent)
-            tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag -> tag?.let(audioComponents::get) }
+            tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag ->
+                tag?.let(audioComponents::get)
+            }
             val applied = tunerController.setDualMonoPresentation(presentation)
             if (applied == true) {
                 dualMonoPresentation = presentation
@@ -906,7 +908,9 @@ class MaleicacidLiveSession(
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
         val output =
             if (type == TvTrackInfo.TYPE_AUDIO) {
-                tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag -> tag?.let(audioComponents::get) }
+                tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag ->
+                tag?.let(audioComponents::get)
+            }
             } else {
                 currentAudioOutput(service, audioComponents)
             }

@@ -110,7 +110,11 @@ pub(super) fn inspect_lc_frame<'a>(
         &mut structural_disproof,
     );
     // 完全AU内の必須読取りの枯渇と、未対応構文による未判定を区別する。
-    (parsed, program_mismatch, structural_disproof || bits.exhausted)
+    (
+        parsed,
+        program_mismatch,
+        structural_disproof || bits.exhausted,
+    )
 }
 
 fn scan_lc_frame<'a>(
@@ -205,8 +209,7 @@ fn scan_lc_frame<'a>(
                     return None;
                 }
                 let mut duplicate_tag = false;
-                let parsed =
-                    super::read_program_config(bits, false, false, &mut duplicate_tag);
+                let parsed = super::read_program_config(bits, false, false, &mut duplicate_tag);
                 *structural_disproof |= duplicate_tag;
                 let parsed = parsed?;
                 if parsed.object_type != 2
@@ -752,12 +755,18 @@ mod tests {
         use crate::codec_signaling::{check_inherited_aac_configuration, AacConfigurationMatchDto};
         let incomplete = test_frame("fff84c800180040000210c08");
         let unsupported = test_frame("fff84c800180040000210c18");
-        assert_eq!(frame_presentation_dto(&incomplete).status, AacProbeStatusDto::Invalid);
+        assert_eq!(
+            frame_presentation_dto(&incomplete).status,
+            AacProbeStatusDto::Invalid
+        );
         assert_eq!(
             check_inherited_aac_configuration(&incomplete, &[0x11, 0x90]),
             AacConfigurationMatchDto::Corrupt
         );
-        assert_eq!(frame_presentation_dto(&unsupported).status, AacProbeStatusDto::Ready);
+        assert_eq!(
+            frame_presentation_dto(&unsupported).status,
+            AacProbeStatusDto::Ready
+        );
         assert_eq!(
             check_inherited_aac_configuration(&unsupported, &[0x11, 0x90]),
             AacConfigurationMatchDto::Unknown

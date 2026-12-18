@@ -1305,9 +1305,10 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     let in_band_configuration = if header.raw_data_blocks == 0 && configuration.profile == 1 {
         let prefix = adts_asc_prefix(&header.configuration);
         let channel_configuration = configuration.channel_configuration as u8;
-        let confirmed_pce = (channel_configuration == 0 && header.starts_with_program_config(frame))
-            .then(|| parsed.as_ref()?.program_config.as_ref())
-            .flatten();
+        let confirmed_pce = (channel_configuration == 0
+            && header.starts_with_program_config(frame))
+        .then(|| parsed.as_ref()?.program_config.as_ref())
+        .flatten();
         let asc = if fixed && parsed.is_some() {
             channel_count_for_configuration(channel_configuration)
                 .map(|count| (count, hex(&prefix)))
