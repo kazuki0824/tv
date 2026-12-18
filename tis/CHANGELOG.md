@@ -2,7 +2,7 @@
 
 - 初期必須Section Filterのopen拒否を型付きで伝え、巻き戻し成功後にのみ解放中のFilter保有Tunerの返却を1,500 msまで待ち、一度再試行する。任意EIT取得や解放失敗は再試行対象としない。
 - ManagerのSession一覧からFilter保有者に限って返却を待ち、Session全体の解放完了とは独立してTuner返却を通知する。選局置換・終端解放・再拒否の扱いをDESIGN_JA.mdへ反映。
-- SDK 35で初期拒否、置換・期限・再拒否、初期EIT拒否、未選局Sessionの除外、receiver失敗中のTuner返却を検査する。LiveProgramTuneTestの本PR追加分は2件（親PR7件から9件へ）。
+- SDK 35で初期拒否、置換・期限・再拒否、初期EIT拒否、未選局Sessionの除外、receiver失敗中のTuner返却を検査する。LiveProgramTuneTestの本PR追加分は2件（親PR10件から12件へ）。
 - Android製品ビルド・実機確認は未実施。
 
 # 2026-12-18 ライブ制御の開始前取消しと終端解放

@@ -54,6 +54,8 @@ class MaleicacidLiveSession(
     private var releaseRetryRequested = false
     private val controlStalled = AtomicBoolean(false)
     private val resourcesReturned = CompletableFuture<Unit>()
+
+    @Volatile private var returningSectionLease = false
     private var filterRetry: CompletableFuture<*>? = null
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
@@ -510,11 +512,15 @@ class MaleicacidLiveSession(
         cancelFilterRetry()
         prepareSessionForTune(channelUri)
         // 取得中に解放が完了して管理対象から外れた場合も、同じ返却通知を参照できるようにする。
-        val peers = ChannelScanManager.otherLiveSessions(this).filter { it.tunerController.hasSectionFilterLease }
+        val peers = ChannelScanManager.otherLiveSessions(this).filterNot { it.resourcesReturned.isDone }
         return try {
             tuneLiveChannel(channelUri)
         } catch (denied: TunerController.SectionOpenDenied) {
-            val returning = peers.filter { it.releaseOnce.get() }.map { it.resourcesReturned }
+            val returning =
+                (peers + ChannelScanManager.otherLiveSessions(this).filterNot { it.resourcesReturned.isDone })
+                    .distinct()
+                    .filter { it.releaseOnce.get() && (it.tunerController.hasSectionFilterLease || it.returningSectionLease) }
+                    .map { it.resourcesReturned }
             if (returning.isEmpty() || denied.suppressed.isNotEmpty()) throw denied
             retryAfterReturn(channelUri, returning, denied)
             true
@@ -1925,6 +1931,7 @@ class MaleicacidLiveSession(
             }
             // TunerControllerがCASも閉じ、内部の失敗資源だけを保持する。
             cleanup.release("tuner/CAS") {
+                returningSectionLease = returningSectionLease || tunerController.hasSectionFilterLease
                 tunerController.release()
                 resourcesReturned.complete(Unit)
             }
