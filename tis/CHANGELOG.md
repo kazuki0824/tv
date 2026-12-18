@@ -162,6 +162,13 @@
 - SDK 35で停止中の制御・終端解放、Surface復帰と解放済みSurfaceの除外、解放失敗と重複要求を検査する。LiveProgramTuneTestの本PR追加分は3件（親PR44件から47件へ）。既存試験とmainのSI待ち計測試験は解放完了を待つ。
 - Overlay監視の実環境確認とAndroid製品ビルドは未実施。
 
+# 2026-12-18 ライブ初期Filter取得の返却待ち
+
+- 初期必須Section Filterのopen拒否を型付きで伝え、巻き戻し成功後にのみ解放中のFilter保有Tunerの返却を1,500 msまで待ち、一度再試行する。任意EIT取得や解放失敗は再試行対象としない。
+- ManagerのSession一覧からFilter保有者に限って返却を待ち、Session全体の解放完了とは独立してTuner返却を通知する。選局置換・終端解放・再拒否の扱いをDESIGN_JA.mdへ反映。
+- SDK 35で初期拒否、置換・期限・再拒否、初期EIT拒否、未選局Sessionの除外、receiver失敗中のTuner返却を検査する。LiveProgramTuneTestの本PR追加分は2件（親PR7件から9件へ）。
+- Android製品ビルド・実機確認は未実施。
+
 # 2026-12-17 ライブ番組表の公開を視聴制御から分離
 
 - H/M/Lの各送出元ごとに版変化を照合し、改版していない送出元の旧区間を再提出しない。CRC付きp/fと実公開で片方だけの改版を対照する。
