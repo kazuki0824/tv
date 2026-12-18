@@ -402,7 +402,9 @@ class LiveProgramTuneTest {
             awaitLivePublication()
             owner.callControl(5_000L) {
                 check(
-                    provider.ratingRow?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)?.contains("ISDB_12") == true,
+                    provider.ratingRow
+                        ?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)
+                        ?.contains("ISDB_12") == true,
                 )
                 check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
             }
@@ -584,7 +586,9 @@ class LiveProgramTuneTest {
         val full = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
         val facts =
-            mapOf(key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true))
+            mapOf(
+                key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true),
+            )
         val start = 1_700_000_000_000L
         val ends = mutableListOf<Long>()
 
@@ -876,7 +880,8 @@ class LiveProgramTuneTest {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
                         ratingRow?.let { row ->
                             addRow(
-                                projection.map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }.toTypedArray(),
+                                projection
+                                    .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }.toTypedArray(),
                             )
                         }
                     }
