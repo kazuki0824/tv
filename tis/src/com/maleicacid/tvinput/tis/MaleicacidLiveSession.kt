@@ -563,7 +563,7 @@ class MaleicacidLiveSession(
         cancelFilterRetry()
         prepareSessionForTune(channelUri)
         // 取得中に解放が完了して管理対象から外れた場合も、同じ返却通知を参照できるようにする。
-        val peers = ChannelScanManager.otherLiveSessions(this)
+        val peers = ChannelScanManager.otherLiveSessions(this).filter { it.tunerController.hasSectionFilterLease }
         return try {
             tuneLiveChannel(channelUri)
         } catch (denied: TunerController.SectionOpenDenied) {
@@ -2115,13 +2115,15 @@ class MaleicacidLiveSession(
                 }
             }
             // TunerControllerがCASも閉じ、内部の失敗資源だけを保持する。
-            cleanup.release("tuner/CAS") { tunerController.release() }
+            cleanup.release("tuner/CAS") {
+                tunerController.release()
+                resourcesReturned.complete(Unit)
+            }
             cleanup.release("SI engine") { aribSiEngine.close() }
         } else {
             cleanup.retry()
         }
         cleanup.requireComplete()
-        resourcesReturned.complete(Unit)
         ChannelScanManager.unregisterLiveSession(appContext, this)
     }
 
