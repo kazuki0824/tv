@@ -1365,7 +1365,8 @@ class TunerController(
         return filter
     }
 
-    @Suppress("ReturnCount", "TooGenericExceptionCaught", "MaxLineLength")
+    // Filter取得・登録・失敗時の返却を同一の所有権境界として扱う。
+    @Suppress("ReturnCount", "TooGenericExceptionCaught", "MaxLineLength", "CyclomaticComplexMethod")
     private fun createSectionFilter(
         pid: TsPid,
         generation: Long,

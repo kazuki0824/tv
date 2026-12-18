@@ -1013,9 +1013,10 @@ class PlaybackFailureCallbacksTest {
                         "handleAcceptedTuneFailure",
                         android.net.Uri::class.java,
                         Throwable::class.java,
+                        Boolean::class.javaPrimitiveType,
                     ).apply { isAccessible = true }
             sessionExecutor.callControl(5_000L) {
-                handler.invoke(session, android.net.Uri.parse("content://android.media.tv/channel/2"), primary)
+                handler.invoke(session, android.net.Uri.parse("content://android.media.tv/channel/2"), primary, false)
             }
             check(released.get())
             check(
