@@ -350,6 +350,7 @@ class TunerController(
     }
 
     private val sectionFilterHandles = LinkedHashMap<TsPid, SectionFilterHandle>()
+
     @Volatile internal var hasSectionFilterLease = false
         private set
 
