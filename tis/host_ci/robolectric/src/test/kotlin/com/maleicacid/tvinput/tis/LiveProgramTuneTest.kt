@@ -3,6 +3,8 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentProvider
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.pm.ProviderInfo
@@ -194,6 +196,95 @@ class LiveProgramTuneTest {
             resume.countDown()
             session.onRelease()
             check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun cancellationStopsLaterBatchesWithinOneService() {
+        for (deleting in listOf(false, true)) {
+            for (cancel in listOf(false, true)) {
+                verifyBatchCancellation(deleting, cancel)
+            }
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyBatchCancellation(
+        deleting: Boolean,
+        cancel: Boolean,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("batch").apply { trackBatchRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "batch", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val sample = full.programs.events.single { it.serviceKey == key }
+        val count = 70
+        val events =
+            List(count) { index ->
+                sample.copy(
+                    eventId = 200 + index,
+                    stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
+                    startTimeMillis = sample.startTimeMillis + index * sample.durationMillis,
+                    source = sample.source.copy(tableId = 0x50),
+                )
+            }
+        val initial =
+            LiveProgramPublisher.Input(
+                full.programs.copy(events = events),
+                key,
+                com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        var firstSize = 0
+        val batches = AtomicInteger()
+        try {
+            if (deleting) {
+                publisher.submit(initial)
+                awaitLivePublication()
+                check(provider.batchRows.size == count)
+            }
+            provider.beforeBatch = { size ->
+                if (batches.incrementAndGet() == 1) {
+                    firstSize = size
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+            }
+            val input =
+                if (deleting) {
+                    val window =
+                        AribEpgUpdateWindow(
+                            serviceKey = key,
+                            windowStartMillis = sample.startTimeMillis,
+                            windowEndMillis = sample.startTimeMillis + count * sample.durationMillis,
+                            validProgramStableIdentities = emptyList(),
+                            deletionAuthoritative = true,
+                        )
+                    initial.copy(snapshot = initial.snapshot.copy(events = emptyList(), updateWindows = listOf(window)))
+                } else {
+                    initial
+                }
+            publisher.submit(input)
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(firstSize in 1 until count)
+            if (cancel) publisher.reset()
+            resume.countDown()
+            awaitLivePublication()
+            val completed = if (deleting) count - provider.batchRows.size else provider.batchRows.size
+            check(
+                completed == if (cancel) firstSize else count,
+            ) { "deleting=$deleting cancel=$cancel completed=$completed first=$firstSize" }
+            check((batches.get() == 1) == cancel)
+        } finally {
+            resume.countDown()
+            publisher.reset()
         }
     }
 
@@ -505,6 +596,15 @@ class LiveProgramTuneTest {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
         var retainOldProgram = false
+        var trackBatchRows = false
+        val batchRows = mutableMapOf<Long, ByteArray>()
+        var beforeBatch: (Int) -> Unit = {}
+
+        override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+            beforeBatch(operations.size)
+            return super.applyBatch(operations)
+        }
+
         var saved: ContentValues? = null
         val ranges = mutableListOf<Long>()
         var beforeProgramQuery: () -> Unit = {}
@@ -533,6 +633,13 @@ class LiveProgramTuneTest {
                     )
                 ) {
                     obsoleteQueries++
+                    if (trackBatchRows) {
+                        return MatrixCursor(projection.toList().toTypedArray()).apply {
+                            batchRows.forEach { (id, bytes) ->
+                                addRow(arrayOf<Any?>(id, RuntimeEnvironment.getApplication().packageName, bytes))
+                            }
+                        }
+                    }
                     if (retainOldProgram) {
                         val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
                         ranges += (end - 1_700_000_000_000L) / 60_000L
@@ -599,7 +706,9 @@ class LiveProgramTuneTest {
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
-            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
+            val id = 1000L + writtenChannelIds.size
+            if (trackBatchRows) batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
+            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id)
         }
 
         override fun update(
@@ -616,6 +725,7 @@ class LiveProgramTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
+            if (trackBatchRows) return if (batchRows.remove(ContentUris.parseId(uri)) != null) 1 else 0
             check(retainOldProgram && uri.lastPathSegment == "1002")
             saved = null
             return 1
