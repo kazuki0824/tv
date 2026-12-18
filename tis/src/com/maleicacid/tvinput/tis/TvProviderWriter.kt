@@ -667,7 +667,7 @@ class TvProviderWriter private constructor(
                                     genreTargets[programId] = write.values
                                 }
                             }
-                            if (genreTargets.isNotEmpty()) {
+                            if (genreTargets.isNotEmpty() && programWriteAllowed()) {
                                 val readback = channelStore.readCanonicalGenres(channelId, genreTargets.keys)
                                 genreTargets.forEach { (programId, values) ->
                                     val directlySet = values.getAsString(TvContract.Programs.COLUMN_CANONICAL_GENRE)

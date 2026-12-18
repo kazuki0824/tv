@@ -2022,7 +2022,7 @@ class TvProviderWriterProgramsTest {
                         .testCasFacts(false),
             )
         val info = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
-        val metadata = mapOf(ProgramVideoMetadataPolicy.key(p) to info)
+        val metadata = mapOf(p.stableIdentity to info)
 
         writer.upsertChannels(
             listOf(

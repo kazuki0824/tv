@@ -52,8 +52,42 @@ internal class LiveProgramPublisher(
         if (released.get() || (input.videoAt != null && !input.decision.registrationReady)) return
         val previous = pending
         // 映像属性も同じ選局の最新の全体像を渡す。全体の再評価が必要なら対象を狭めない。
-        pending = if (previous != null && previous.videoAt == null) input.copy(videoAt = null) else input
+        pending =
+            if (previous != null && previous.videoAt == null) {
+                input.copy(snapshot = retainDeletionWindows(previous.snapshot, input.snapshot), videoAt = null)
+            } else {
+                input
+            }
         if (previous == null) worker.execute(this)
+    }
+
+    // 同じ取得世代の完全なactual p/fだけで、未公開の旧版の削除範囲を維持する。
+    private fun retainDeletionWindows(
+        previous: ProgramPublishSnapshot,
+        latest: ProgramPublishSnapshot,
+    ): ProgramPublishSnapshot {
+        if (previous.discoveryProfile != latest.discoveryProfile) return latest
+        fun acquisitions(snapshot: ProgramPublishSnapshot, key: ServiceKey) =
+            snapshot.eitInstances.filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
+                .associate { it.pid to it.acquisitionSequence }
+
+        val windows =
+            latest.updateWindows.map { window ->
+                val sources = acquisitions(latest, window.serviceKey)
+                if (!window.deletionAuthoritative || sources.isEmpty() ||
+                    sources != acquisitions(previous, window.serviceKey)
+                ) {
+                    return@map window
+                }
+                val prior = previous.updateWindows.firstOrNull {
+                    it.deletionAuthoritative && it.serviceKey == window.serviceKey && it.sectionNumber == window.sectionNumber
+                } ?: return@map window
+                window.copy(
+                    windowStartMillis = minOf(prior.windowStartMillis, window.windowStartMillis),
+                    windowEndMillis = maxOf(prior.windowEndMillis, window.windowEndMillis),
+                )
+            }
+        return latest.copy(updateWindows = windows)
     }
 
     override fun run() {
