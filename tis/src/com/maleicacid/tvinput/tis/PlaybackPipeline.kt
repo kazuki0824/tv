@@ -565,12 +565,12 @@ class PlaybackPipeline(
             val stream =
                 matchingAudioStream(selection, audio, streams, componentFor)
                     ?: return@runOnPlaybackExecutorBlocking null
-            val tag = stream.componentTag
-            val eit = componentFor(tag)?.dualMono
-            if (audio.componentTag != tag || selection.audioDualMono != eit) {
-                activeSelection = selection.copy(audio = audio.copy(componentTag = tag), audioDualMono = eit)
-            }
-            audioDecoder?.updateEitPresentation(eit)
+            val component = componentFor(stream.componentTag)
+            val eit = component?.dualMono
+            val signalingChanged = audio.codecFacts.audioConfigHex != stream.codecFacts.audioConfigHex
+            if (signalingChanged) audioDecoder?.updateAacSignaling(stream, sameInput = true)
+            activeSelection = selection.copy(audio = stream, audioDualMono = eit)
+            audioDecoder?.publishRefreshedAudioPresentation(eit, signalingChanged)
             audioDecoder?.presentationOutput(audio.elementaryPid)
         }
 
@@ -1978,10 +1978,10 @@ class PlaybackPipeline(
         track.addOnRoutingChangedListener(listener, codecCallbackHandler)
     }
 
-    private fun restartCurrentPlaybackGeneration(originGeneration: Long): Boolean {
+    private fun restartCurrentPlaybackGeneration(originGeneration: Long) {
         val decoder = audioDecoder
         val startup = decoder?.aacConfigurationForRestart()
-        return restartPlaybackWithAacConfiguration(originGeneration, startup, decoder?.submittedAscForRestart(startup))
+        restartPlaybackWithAacConfiguration(originGeneration, startup, decoder?.submittedAscForRestart(startup))
     }
 
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
@@ -4027,12 +4027,23 @@ class PlaybackPipeline(
 
         private fun recordUnsignaledAacMatch(matches: Boolean?) {
             if (matches != null) configuredAacMatchesInput = matches
-            if (matches == true && verifiedAacInputConfiguration == null) completeAacWithdrawal()
+            if (matches == true) {
+                val contradicted = signaledAacContradicted
+                signaledAacContradicted = false
+                if (verifiedAacInputConfiguration == null && pendingAacWithdrawal) {
+                    completeAacWithdrawal()
+                } else if (contradicted) {
+                    reconcilePresentation()
+                    onAudioPresentationChanged(generation)
+                }
+            }
         }
 
         private fun completeAacWithdrawal() {
             if (!pendingAacWithdrawal) return
             pendingAacWithdrawal = false
+            signaledAacContradicted = false
+            reconcilePresentation()
             onAudioPresentationChanged(generation)
         }
 
@@ -4043,7 +4054,9 @@ class PlaybackPipeline(
             val asc = format.audioSpecificConfig
             val changed = !sameInBandAacConfiguration(configured, asc)
             configuredAacMatchesInput = !changed
-            if (!changed) completeAacWithdrawal()
+            if (!changed) {
+                if (pendingAacWithdrawal) completeAacWithdrawal() else recordUnsignaledAacMatch(true)
+            }
             return changed && restartPlaybackWithAacConfiguration(generation, format)
         }
 
@@ -4208,7 +4221,10 @@ class PlaybackPipeline(
             val inherited = inheritedAacWithSubmittedMixdown(candidate) ?: return null
             if (detected != null) return reuseSignedAacMixdown(detected, inherited)?.also { setStartupAac(null, null) }
 
-            val matches = matchesInheritedAacConfiguration(bytes, inherited.audioSpecificConfig) ?: return null
+            val matches =
+                sample.startupAacLayout?.let { observedAacMismatch(it, inherited.audioSpecificConfig)?.not() }
+                    ?: matchesInheritedAacConfiguration(bytes, inherited.audioSpecificConfig)
+                    ?: return null
             setStartupAac(null, null)
             return if (matches) {
                 inherited.also { verifiedAacInputConfiguration = it }

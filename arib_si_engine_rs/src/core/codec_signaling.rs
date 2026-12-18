@@ -509,7 +509,7 @@ pub fn probe_complete_adts_configuration(
         || (starts_with_pce && parsed.is_none() && disproves_leading_program_config(bytes, &header))
     {
         return AacConfigurationProbe::Disproved {
-            reason: "PCEの宣言またはADTSの宣言長と実際の音声要素が矛盾します",
+            reason: "AACの構文または音声要素の配置が不正です",
         };
     }
     if require_verified_pce && header.configuration.channel_configuration == 0 && !starts_with_pce {
@@ -1334,7 +1334,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
             && header.starts_with_program_config(frame))
         .then(|| parsed.as_ref()?.program_config.as_ref())
         .flatten();
-        let asc = if fixed_adts_configuration {
+        let asc = if fixed && parsed.is_some() {
             channel_count_for_configuration(channel_configuration)
                 .map(|count| (count, hex(&prefix)))
         } else {

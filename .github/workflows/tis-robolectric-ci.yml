@@ -178,6 +178,9 @@ jobs:
           playback_cases = playback.findall("testcase")
           assert int(playback.get("tests", "0")) == len(playback_cases) >= 134, playback.attrib
           required_playback_cases = {
+              "pendingWithdrawalWithoutConfirmedLayoutReconcilesOnCodecInput",
+              "withdrawnAscNeverProvesDualMonoForReplacementTag",
+              "confirmedInputClearsContradictionOfWithdrawnAsc",
               "completeAacEventsReachCodecAsWholeAccessUnits",
               "startupRejectsPceIncompatibleWithSignaledStereo",
               "publishedAudioModesCanBeSelectedBeforeFirstVideoOutput",

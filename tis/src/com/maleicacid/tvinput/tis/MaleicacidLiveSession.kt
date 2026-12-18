@@ -717,6 +717,7 @@ class MaleicacidLiveSession(
                 }
             }
         }
+        val currentEvent = currentProgramEvent(service.serviceKey)
         val initialSelection =
             tunerController.selectAvStreams(
                 service.serviceKey,
@@ -726,11 +727,11 @@ class MaleicacidLiveSession(
                 selectedSubtitleIntent,
                 audioExplicitlyDisabled = audioFallbackDisabled,
                 subtitleExplicitlyDisabled = subtitleExplicitlyDisabled,
-                defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey),
+                defaultComponentGroupTags = defaultComponentGroupTags(currentEvent),
                 dualMonoPresentation = dualMonoPresentation,
             )
         val currentAudioComponent =
-            currentAudioComponent(service.serviceKey, initialSelection.audio?.componentTag)
+            audioComponentsByTag(currentEvent)[initialSelection.audio?.componentTag]
         val selection =
             initialSelection.copy(
                 audioChannelConfiguration = currentAudioComponent?.channelConfiguration,
@@ -1054,20 +1055,6 @@ class MaleicacidLiveSession(
         serviceKey: ServiceKey,
         nowMillis: Long = System.currentTimeMillis(),
     ) = currentProgramRatingResolver.currentEvent(latestLiveSnapshot?.programs, serviceKey, nowMillis)
-
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MaxLineLength", "ReturnCount")
-    private fun currentAudioComponent(
-        serviceKey: ServiceKey,
-        componentTag: Int?,
-        nowMillis: Long = System.currentTimeMillis(),
-    ): AribComponentEntry? {
-        componentTag ?: return null
-        val currentEvent = currentProgramEvent(serviceKey, nowMillis) ?: return null
-        return currentEvent.descriptors.components.audio
-            .firstOrNull { component -> component.parseStatus == SiParseStatus.OK && component.componentTag == componentTag }
-    }
 
     private fun audioComponentsByTag(event: AribEvent?): Map<Int, AribComponentEntry> =
         buildMap {
