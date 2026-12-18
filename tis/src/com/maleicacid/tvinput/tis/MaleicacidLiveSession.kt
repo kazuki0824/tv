@@ -1634,7 +1634,7 @@ class MaleicacidLiveSession(
         transaction.events.forEach { event ->
             val identity = event.stableIdentity ?: return@forEach
             if (ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) {
-                latestVideoMetadataByProgramKey[ProgramVideoMetadataPolicy.key(key, event.eventId, identity)] = info
+                latestVideoMetadataByProgramKey[identity] = info
             }
         }
         requestProgramPublication(now)
