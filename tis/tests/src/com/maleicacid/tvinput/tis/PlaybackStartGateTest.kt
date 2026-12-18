@@ -298,14 +298,18 @@ class PlaybackStartGateTest {
         val newInput = request(videoPid = TsPid(0x0101), audioPid = TsPid(0x0202))
         val oldState = PlaybackStartState.Started(oldInput, pipelineGeneration = 7L)
 
-        check(
+        val failed =
             PlaybackStartTransitions.afterRestartResult(
                 oldState,
                 newInput,
                 pipelineGeneration = 9L,
                 firstOutputPending = true,
                 started = false,
-            ) == PlaybackStartState.Failed(newInput, pipelineGeneration = 9L),
+            )
+        check(failed is PlaybackStartState.Failed && failed.pipelineGeneration == 9L)
+        check(
+            failed.request.selection.audio
+                ?.elementaryPid == TsPid(0x0202),
         )
         check(
             PlaybackStartTransitions.afterRestartResult(
@@ -318,6 +322,10 @@ class PlaybackStartGateTest {
         ) {
             "restart前の入力拒否ではcurrent playback stateを変更してはなりません"
         }
+        check(
+            oldState.request.selection.audio
+                ?.elementaryPid == TsPid(0x0102),
+        )
     }
 
     @Test fun everyFailureAfterRestartCarriesTheIssuedGeneration() {

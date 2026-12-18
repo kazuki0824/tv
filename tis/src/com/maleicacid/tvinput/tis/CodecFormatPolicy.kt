@@ -156,10 +156,8 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, level)
     }
 
-    // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
-    @Suppress("MagicNumber", "MaxLineLength", "ThrowsCount")
+    @Suppress("ThrowsCount")
     fun adtsAudioConfiguration(
         bytes: ByteArray,
         facts: AribCodecFacts,

@@ -879,10 +879,18 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
                       case + ": damaged HE work retained the old channel limit")
                 restored = work_pcm[9 + damaged:-1]
+                fixed = read_works(patched, f"implicit_he_c{channels}_l{limit}_e1_r0")
+                tracks = {
+                    (2, 1): ((300, 520),),
+                    (3, 8): ((300,), (520,), (740,)),
+                    (4, 1): ((300, 520, 740, 960),),
+                    (4, 2): ((300, 740, 960), (520, 740, 960)),
+                }[channels, limit]
                 for index, pcm in enumerate(restored, start=10 + damaged):
                     for channel in range(width):
                         check(not is_quiet(pcm[channel::width]),
                               f"{case} AU {index}: HE did not recover on channel {channel}")
+                    check_tone_tracks(pcm, fixed[index - 1], tracks, f"{case} AU {index}")
 
 
 def check_pending_pce_after_flush(baseline, patched):

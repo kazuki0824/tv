@@ -215,6 +215,7 @@ void checkFlush() {
     std::array<int16_t, 4> before = {1, 2, 3, 4};
     std::array<int16_t, 4> after = {5, 6, 7, 8};
     track.proxy.samples = before.data();
+    track.cblk.u.mStreaming.mFlush = track.proxy.generation = 1;
     assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_LL) == NO_ERROR);
     auto* provider = track.dualMonoBufferProvider_l();
     AudioBufferProvider::Buffer buffer{nullptr, 2};
@@ -223,9 +224,14 @@ void checkFlush() {
     provider->releaseBuffer(&buffer);
 
     // 同一世代は借用を維持し、flush後の古い借用だけが新しい先頭位置を進めず失効する。
+    track.mDualMonoFlushPending = true;
     track.resetDualMonoBufferProvider_l();
+    assert(!track.isDualMonoFlushPending_l());
+    assert(track.releasedFrames == 0);
     buffer = {nullptr, 1};
     assert(provider->getNextBuffer(&buffer) == OK && static_cast<int16_t*>(buffer.raw)[0] == 3);
+    buffer.frameCount = 0;
+    provider->releaseBuffer(&buffer);
     track.cblk.u.mStreaming.mFlush = ++track.proxy.generation;
     track.proxy.samples = after.data();
     track.mDualMonoFlushPending = true;

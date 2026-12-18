@@ -592,8 +592,10 @@ int main(int argc, char** argv) {
             dual.send(dualSce, i == 21 ? C2FrameData::FLAG_END_OF_STREAM : 0);
         dual.save(dir, "dual_sce");
 
+        std::array<Encoded, 6> implicitHeInputs;
         for (int channels = 1; channels <= 6; ++channels) {
-            const auto implicitHe = encode(5, channels, 48000, 0);
+            implicitHeInputs[channels - 1] = encode(5, channels, 48000, 0);
+            const auto& implicitHe = implicitHeInputs[channels - 1];
             const auto pce = channels == 2 ? hex("1300058400002000") : hex("1300058400000000");
             for (bool usePce : {false, true}) {
                 if (usePce && channels > 2) continue;
@@ -673,7 +675,7 @@ int main(int argc, char** argv) {
         for (int kind = 0; kind <= 6; ++kind) {
             const bool psSource = kind == 0;
             const int channels = psSource ? 1 : kind;
-            const auto implicit = psSource ? implicitPs : encode(5, channels, 48000, 0);
+            const auto& implicit = psSource ? implicitPs : implicitHeInputs[channels - 1];
             auto lc = encode(2, channels, 24000);
             lc.frames.front().resize(lc.frames.front().size() / 2);
             for (bool usePce : {false, true}) {
@@ -722,7 +724,7 @@ int main(int argc, char** argv) {
         };
         for (int kind = 0; kind <= 6; ++kind) {
             const int channels = std::max(kind, 1);
-            const auto implicit = kind == 0 ? implicitPs : encode(5, channels, 48000, 0);
+            const auto& implicit = kind == 0 ? implicitPs : implicitHeInputs[channels - 1];
             const auto& pce = sameLayoutPce[channels - 1];
             for (bool usePce : {false, true}) {
                 if (usePce && channels > 2) continue;
@@ -792,9 +794,9 @@ int main(int argc, char** argv) {
         }
 
         if (!comparisonOnly) {
-            const auto he2 = encode(5, 2, 48000, 0);
-            const auto he3 = encode(5, 3, 48000, 0);
-            const auto he4 = encode(5, 4, 48000, 0);
+            const auto& he2 = implicitHeInputs[1];
+            const auto& he3 = implicitHeInputs[2];
+            const auto& he4 = implicitHeInputs[3];
             for (const auto& [source, pce, oldLimit, newLimit] :
                  std::vector<std::tuple<const Encoded*, bool, int, int>>{
                      {&he2, true, 8, 1}, {&he3, false, 2, 8}, {&he4, false, 8, 1}, {&he4, false, 8, 2}}) {
@@ -822,8 +824,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        const auto implicitHeMono = encode(5, 1, 48000, 0);
-        const auto implicitHeStereo = encode(5, 2, 48000, 0);
+        const auto& implicitHeMono = implicitHeInputs[0];
+        const auto& implicitHeStereo = implicitHeInputs[1];
         const std::array<const Encoded*, 3> implicitStreams{&implicitPs, &implicitHeMono, &implicitHeStereo};
         const std::array<const Encoded*, 3> explicitStreams{&ps, &monoHe, &he};
         for (size_t kind = 0; kind < implicitStreams.size(); ++kind) {
@@ -842,7 +844,10 @@ int main(int argc, char** argv) {
                         s.send(oldCsd, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int au = 0; au < 9; ++au) s.frame(stream, au);
                         s.send(newCsd, C2FrameData::FLAG_CODEC_CONFIG);
-                        if (drainBeforeFlush) need(s.drain() == C2_OK, "drain after PCE before flush");
+                        if (drainBeforeFlush) {
+                            need(s.drain() == C2_OK, "drain after PCE before flush");
+                            need(s.expectedResults.empty(), "unreturned work after PCE drain before flush");
+                        }
                         s.flushAndResume(s.deliveredFormat);
                         for (int au = 9; au < 22; ++au) {
                             auto payload = stream.frames.at(au);
@@ -1402,6 +1407,8 @@ int main(int argc, char** argv) {
                         s.send(encoded->asc, C2FrameData::FLAG_CODEC_CONFIG);
                         for (int i = 0; i < 10; ++i) s.frame(*encoded, i, i == 9);
                         need(s.expectedResults.empty(), "unreturned audio work before stop after EOS");
+                        need(s.formats.at(10)[1] == (previous == 2 ? 2 : encoded->channels),
+                             "old output cap before stop");
                         need(s.decoder.onStop() == C2_OK, "stop before output limit change");
                         s.clearOutputs();
                         s.intf->maxChannels = limit;

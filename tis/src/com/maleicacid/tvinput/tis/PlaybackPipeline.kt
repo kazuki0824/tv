@@ -3497,13 +3497,6 @@ class PlaybackPipeline(
             val mapped = mapAacSample(sample) ?: return true
             if (canKeepAacConfiguration(mapped, sample, current)) return true
             val bytes = copyAacSample(mapped) ?: return true
-            val signaledAsc =
-                configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
-            if (hasAacHeaderMismatch(bytes, signaledAsc)) {
-                observeAac(sample, bytes, current)
-                updateSignaledAacCompatibility(mismatch = true)
-                return false
-            }
             val starting = !hasConfiguredCodec()
             return observeAac(sample, bytes, current).also { accepted ->
                 if (accepted && sample.verifiedAacConfiguration != null) sample.verifiedAacInputCurrent = current
@@ -3539,11 +3532,13 @@ class PlaybackPipeline(
                         }
 
                         value.status == AacProbeStatusDto.Invalid && value.configuration != null -> {
-                            admitDisprovedAac(sample, bytes)
+                            val accepted = admitDisprovedAac(sample, bytes)
+                            val mismatch = rejectSignaledHeaderMismatch(bytes)
+                            accepted && !mismatch
                         }
 
                         else -> {
-                            true
+                            !rejectSignaledHeaderMismatch(bytes)
                         }
                     }
                 } else {
@@ -3552,7 +3547,8 @@ class PlaybackPipeline(
             } catch (error: NativeSiException) {
                 if (current()) {
                     reportAacPresentationFailure(error)
-                    recoverAacConfiguration(sample, bytes, current)
+                    val accepted = recoverAacConfiguration(sample, bytes, current)
+                    accepted && !rejectSignaledHeaderMismatch(bytes)
                 } else {
                     true
                 }
@@ -3786,6 +3782,13 @@ class PlaybackPipeline(
             if (hasAacHeaderMismatch(bytes, configured)) {
                 restartAfterUnsignaledAacMismatch(null)
             }
+        }
+
+        private fun rejectSignaledHeaderMismatch(frame: ByteArray): Boolean {
+            val signaled = configuredAacAsc.takeIf { hasConfiguredCodec() && stream.codecFacts.audioConfigHex != null }
+            val mismatch = hasAacHeaderMismatch(frame, signaled)
+            if (mismatch) updateSignaledAacCompatibility(mismatch = true)
+            return mismatch
         }
 
         private fun hasAacHeaderMismatch(

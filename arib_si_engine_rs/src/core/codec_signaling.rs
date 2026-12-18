@@ -217,11 +217,7 @@ fn parse_audio_extension(body: &[u8]) -> Option<Mpeg4AudioExtension> {
 }
 
 fn parse_asc_header(bytes: &[u8]) -> Option<AudioSpecificConfigHeader> {
-    let mut bits = AudioConfigBits {
-        bytes,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(bytes, 0);
     let mut header = read_asc_header(&mut bits)?;
     let core_type = header
         .core_audio_object_type
@@ -531,7 +527,7 @@ pub fn probe_complete_adts_configuration(
     if let Some(configuration) = supplied_config {
         return AacConfigurationProbe::Ready { configuration };
     }
-    let prefix = adts_asc_prefix(&header);
+    let prefix = adts_asc_prefix(&header.configuration);
     let (channel_count, config_bytes) =
         if let Some(count) = channel_count_for_configuration(configuration) {
             (count, prefix.to_vec())
@@ -554,13 +550,7 @@ pub fn probe_complete_adts_configuration(
             let pce = parsed
                 .as_mut()
                 .and_then(|frame| frame.program_config.take())
-                .or_else(|| {
-                    parse_program_config(&mut AudioConfigBits {
-                        bytes: payload,
-                        offset: 3,
-                        exhausted: false,
-                    })
-                });
+                .or_else(|| parse_program_config(&mut AudioConfigBits::new(payload, 3)));
             let Some(pce) = pce else {
                 return AacConfigurationProbe::Invalid {
                     reason: "ADTSのPCEが不正です",
@@ -650,7 +640,7 @@ pub fn configuration_from_adts_observation(
     let Some(frequency) = audio_frequency(frequency_index) else {
         return AacConfigurationProbe::Pending;
     };
-    let prefix = [0x10 | (frequency_index >> 1), (frequency_index & 1) << 7];
+    let prefix = adts_asc_prefix(&header);
     let (channel_count, asc) = encode_inferred_asc(prefix, frequency_index, elements);
     AacConfigurationProbe::Ready {
         configuration: AacAdtsConfiguration {
@@ -705,10 +695,10 @@ fn encode_inferred_asc(
     (channel_count, config)
 }
 
-fn adts_asc_prefix(header: &aac_elements::AdtsHeader) -> [u8; 2] {
-    let object_type = header.configuration.profile as u8 + 1;
-    let frequency_index = header.configuration.sampling_frequency_index as u8;
-    let configuration = header.configuration.channel_configuration as u8;
+fn adts_asc_prefix(header: &AdtsConfigurationDto) -> [u8; 2] {
+    let object_type = header.profile as u8 + 1;
+    let frequency_index = header.sampling_frequency_index as u8;
+    let configuration = header.channel_configuration as u8;
     [
         (object_type << 3) | (frequency_index >> 1),
         ((frequency_index & 1) << 7) | (configuration << 3),
@@ -732,11 +722,7 @@ fn encode_pce_asc(prefix: [u8; 2], payload: &[u8], pce: &ProgramConfig<'_>) -> V
 // 全体観測が未判定でも、採用しないPCEを含めて確定できる破損だけを補足する。
 fn disproves_leading_program_config(bytes: &[u8], header: &aac_elements::AdtsHeader) -> bool {
     let payload = &bytes[header.payload..];
-    let mut bits = AudioConfigBits {
-        bytes: payload,
-        offset: 7,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(payload, 7);
     let object_type = bits.read(2).map(|value| value as i32);
     let frequency_index = bits.read(4).map(|value| value as i32);
     if object_type.is_some_and(|value| value != header.configuration.profile)
@@ -749,6 +735,7 @@ fn disproves_leading_program_config(bytes: &[u8], header: &aac_elements::AdtsHea
     let mut duplicate_tag = false;
     let pce = read_program_config(&mut bits, true, true, &mut duplicate_tag);
     duplicate_tag
+        || bits.exhausted
         || pce.is_some_and(|pce| {
             let end = pce.comment_range.end;
             end >= payload.len()
@@ -831,11 +818,7 @@ fn read_asc_program_config<'a>(
 }
 
 fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
-    let mut bits = AudioConfigBits {
-        bytes: asc,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(asc, 0);
     let header = read_asc_header(&mut bits)?;
     if header.audio_object_type != 2 {
         return None;
@@ -852,11 +835,7 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
 }
 
 fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
-    let mut bits = AudioConfigBits {
-        bytes: asc,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(asc, 0);
     let header = read_asc_header(&mut bits)?;
     read_asc_program_config(&mut bits, &header)
 }
@@ -889,16 +868,8 @@ fn equal_config_bits(
     if a.len() != b.len() {
         return false;
     }
-    let mut left = AudioConfigBits {
-        bytes: first,
-        offset: a.start,
-        exhausted: false,
-    };
-    let mut right = AudioConfigBits {
-        bytes: second,
-        offset: b.start,
-        exhausted: false,
-    };
+    let mut left = AudioConfigBits::new(first, a.start);
+    let mut right = AudioConfigBits::new(second, b.start);
     a.into_iter().all(|_| left.read(1) == right.read(1))
 }
 
@@ -996,11 +967,7 @@ fn matches_aac_layout(
     elements: Option<[(u8, u8); 2]>,
     asc: &[u8],
 ) -> Option<bool> {
-    let mut bits = AudioConfigBits {
-        bytes: asc,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(asc, 0);
     let header = read_asc_header(&mut bits)?;
     if header
         .core_audio_object_type
@@ -1096,11 +1063,7 @@ type AacComparison<'a> = (
 );
 
 fn comparison_asc(bytes: &[u8]) -> Option<AacComparison<'_>> {
-    let mut bits = AudioConfigBits {
-        bytes,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(bytes, 0);
     let header = read_asc_header(&mut bits)?;
     if !matches!(header.audio_object_type, 2 | 5) {
         return None;
@@ -1130,11 +1093,7 @@ enum AacSyncExtension {
 
 // 既知のSBR/PS同期拡張とバイト境界のゼロ埋めだけを正規化する。
 fn semantic_asc_tail(bytes: &[u8], offset: usize) -> Option<AacSyncExtension> {
-    let mut bits = AudioConfigBits {
-        bytes,
-        offset,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(bytes, offset);
     let remaining = |bits: &AudioConfigBits<'_>| bits.bytes.len() * 8 - bits.offset;
     let padding = |bits: &mut AudioConfigBits<'_>| {
         remaining(bits) < 8 && bits.read(remaining(bits)) == Some(0)
@@ -1241,11 +1200,7 @@ fn append_config_bits(
 /// ADTSで確認できるLCコアだけを比較し、PMTが指定したSBR/出力周波数は保持する。
 pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> {
     fn core(bytes: &[u8]) -> Option<(AudioSpecificConfigHeader, Option<ProgramConfig<'_>>)> {
-        let mut bits = AudioConfigBits {
-            bytes,
-            offset: 0,
-            exhausted: false,
-        };
+        let mut bits = AudioConfigBits::new(bytes, 0);
         let header = read_asc_header(&mut bits)?;
         if header
             .core_audio_object_type
@@ -1348,7 +1303,7 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
             .as_ref()
             .is_some_and(|parsed| parsed.program_config.is_none());
     let in_band_configuration = if header.raw_data_blocks == 0 && configuration.profile == 1 {
-        let prefix = adts_asc_prefix(&header);
+        let prefix = adts_asc_prefix(&header.configuration);
         let channel_configuration = configuration.channel_configuration as u8;
         let confirmed_pce = (channel_configuration == 0 && header.starts_with_program_config(frame))
             .then(|| parsed.as_ref()?.program_config.as_ref())
@@ -1420,7 +1375,15 @@ struct AudioConfigBits<'a> {
     offset: usize,
     exhausted: bool,
 }
-impl AudioConfigBits<'_> {
+impl<'a> AudioConfigBits<'a> {
+    fn new(bytes: &'a [u8], offset: usize) -> Self {
+        Self {
+            bytes,
+            offset,
+            exhausted: false,
+        }
+    }
+
     fn read(&mut self, count: usize) -> Option<u32> {
         let mut value = 0;
         for _ in 0..count {
@@ -2420,6 +2383,18 @@ mod tests {
     }
 
     #[test]
+    fn leading_pce_with_mixdown_requires_comment_length() {
+        let incomplete = [
+            0xff, 0xf8, 0x4c, 0, 2, 0, 4, 0x7c, 0xa9, 0xa0, 0x99, 0, 0, 0x20, 0, 0x20,
+        ];
+        let asc = [0x11, 0x80, 4, 0xc8, 0, 0, 0, 0x10, 0];
+        assert!(matches!(
+            probe_adts_configuration(&incomplete, Some(&asc), false),
+            AacConfigurationProbe::Disproved { .. }
+        ));
+    }
+
+    #[test]
     fn conflicting_or_truncated_complete_pce_is_rejected() {
         let mut malformed = DUAL_MONO_ADTS.to_vec();
         malformed[8] ^= 0x08;
@@ -2438,7 +2413,7 @@ mod tests {
         truncated[5] = 0xbf;
         assert!(matches!(
             probe_adts_configuration(&truncated, None, false),
-            AacConfigurationProbe::Invalid { .. }
+            AacConfigurationProbe::Disproved { .. }
         ));
     }
 

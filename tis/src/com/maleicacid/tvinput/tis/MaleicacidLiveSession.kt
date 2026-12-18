@@ -916,7 +916,10 @@ class MaleicacidLiveSession(
                 val requested =
                     trackId?.let { wanted ->
                         tracks.firstOrNull { it.type == TvTrackInfo.TYPE_AUDIO && it.id == wanted }
-                    } ?: return false
+                    } ?: run {
+                        updateTracks(service, currentEvent, audioComponents, output)
+                        return false
+                    }
                 val physicalTrackId = TunerSelectionPolicy.physicalAudioTrackId(requested)
                 val presentation = requested.audioPresentation ?: PlaybackPipeline.DualMonoPresentation.MAIN
                 // 再生準備前は既存Sessionの選択意図だけを更新する。
@@ -931,7 +934,10 @@ class MaleicacidLiveSession(
                     return requested.audioPresentation == null
                 }
                 val waitingForVideo = playbackState is PlaybackStartState.WaitingFirstOutput
-                if (playbackState !is PlaybackStartState.Started && !waitingForVideo) return false
+                if (playbackState !is PlaybackStartState.Started && !waitingForVideo) {
+                    updateTracks(service, currentEvent, audioComponents, output)
+                    return false
+                }
                 val currentAudioTrack =
                     if (waitingForVideo) {
                         output?.selectable == true && output.pid == requested.pid &&
@@ -951,7 +957,10 @@ class MaleicacidLiveSession(
                         return applied && notifiedAudioTrackId == requested.id
                     }
                 }
-                if (waitingForVideo) return false
+                if (waitingForVideo) {
+                    updateTracks(service, currentEvent, audioComponents)
+                    return false
+                }
                 val previousAudioTrackId = preferredAudioTrackId
                 val previousAudioFallbackDisabled = audioFallbackDisabled
                 val previousDualMonoPresentation = dualMonoPresentation
@@ -980,6 +989,7 @@ class MaleicacidLiveSession(
                     preferredAudioTrackId = previousAudioTrackId
                     audioFallbackDisabled = previousAudioFallbackDisabled
                     dualMonoPresentation = previousDualMonoPresentation
+                    updateTracks(service, currentEvent, audioComponents)
                     return false
                 }
                 val requiresCas = currentServicePolicy().requiresCas
@@ -1017,6 +1027,7 @@ class MaleicacidLiveSession(
                         preferredAudioTrackId = previousAudioTrackId
                         audioFallbackDisabled = previousAudioFallbackDisabled
                         dualMonoPresentation = previousDualMonoPresentation
+                        updateTracks(service, currentEvent, audioComponents)
                     }
                     false
                 }
@@ -1088,9 +1099,6 @@ class MaleicacidLiveSession(
             ?.toSet()
             ?.takeIf { it.isNotEmpty() }
 
-    // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
-    // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     private fun publishAudioSelection(id: String?) {
         if (notifiedAudioTrackId == id) return
         notifiedAudioTrackId = id
@@ -1129,6 +1137,9 @@ class MaleicacidLiveSession(
         updateTracks(service, currentEvent, audioComponentsByTag(currentEvent))
     }
 
+    // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
+    // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
+    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
     private fun updateTracks(
         service: AribService,

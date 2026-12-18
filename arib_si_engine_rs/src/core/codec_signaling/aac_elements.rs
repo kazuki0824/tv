@@ -99,11 +99,7 @@ pub(super) fn inspect_lc_frame<'a>(
     let Some(payload) = frame.get(header.payload..) else {
         return (None, false, false);
     };
-    let mut bits = AudioConfigBits {
-        bytes: payload,
-        offset: 0,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(payload, 0);
     let mut program_mismatch = false;
     let mut structural_disproof = false;
     let parsed = scan_lc_frame(
@@ -315,11 +311,7 @@ pub(super) fn disproves_tail_after_pce(
 ) -> bool {
     let payload = &frame[header.payload..];
     let declared_bits = payload.len() * 8;
-    let mut bits = AudioConfigBits {
-        bytes: payload,
-        offset: comment_end * 8,
-        exhausted: false,
-    };
+    let mut bits = AudioConfigBits::new(payload, comment_end * 8);
     loop {
         match bits.read(3) {
             Some(element @ (4 | 6)) => {
@@ -482,6 +474,9 @@ fn channel(
         }
         let count = bits.read(2)? + 1;
         let start = bits.read(6)? as usize;
+        if start >= window.bands {
+            return None;
+        }
         let mut pos = *window.offsets.get(start)?;
         for _ in 0..count {
             pos += bits.read(5)? as usize;
@@ -725,6 +720,51 @@ mod tests {
     }
 
     #[test]
+    fn pulse_start_must_belong_to_transmitted_band() {
+        use crate::codec_signaling::{check_inherited_aac_configuration, AacConfigurationMatchDto};
+        let asc = test_frame("118004c80000001000");
+        // 同じ2 SCE・max_sfb=1の開始帯域だけを変えた境界対照。
+        let valid = test_frame("fff84c00028004ad6f00c800803000880590000e");
+        let outside = test_frame("fff84c00028004eeed00c800803010880590000e");
+        assert_eq!(frame_presentation_dto(&valid).dual_mono, Some(true));
+        assert_eq!(frame_presentation_dto(&outside).dual_mono, None);
+        assert_eq!(
+            check_inherited_aac_configuration(&valid, &asc),
+            AacConfigurationMatchDto::Match
+        );
+        assert_eq!(
+            check_inherited_aac_configuration(&outside, &asc),
+            AacConfigurationMatchDto::Unknown
+        );
+    }
+
+    #[test]
+    fn skipped_required_bits_record_exhaustion() {
+        let mut bits = AudioConfigBits::new(&[0], 0);
+        assert_eq!(bits.skip(8), Some(()));
+        assert!(!bits.exhausted);
+        assert_eq!(bits.skip(1), None);
+        assert!(bits.exhausted);
+    }
+
+    #[test]
+    fn skipped_mask_and_unsupported_mask_are_distinguished() {
+        use crate::codec_signaling::{check_inherited_aac_configuration, AacConfigurationMatchDto};
+        let incomplete = test_frame("fff84c800180040000210c08");
+        let unsupported = test_frame("fff84c800180040000210c18");
+        assert_eq!(frame_presentation_dto(&incomplete).status, AacProbeStatusDto::Invalid);
+        assert_eq!(
+            check_inherited_aac_configuration(&incomplete, &[0x11, 0x90]),
+            AacConfigurationMatchDto::Corrupt
+        );
+        assert_eq!(frame_presentation_dto(&unsupported).status, AacProbeStatusDto::Ready);
+        assert_eq!(
+            check_inherited_aac_configuration(&unsupported, &[0x11, 0x90]),
+            AacConfigurationMatchDto::Unknown
+        );
+    }
+
+    #[test]
     fn ancillary_length_requires_a_complete_field_payload_and_end() {
         for (element, body, offset, fits) in [
             (4, &[0x00, 0x08, 0x00][..], 0, true),
@@ -734,11 +774,7 @@ mod tests {
             (6, &[0x10][..], 0, false),
             (6, &[0xf0][..], 0, false),
         ] {
-            let mut bits = AudioConfigBits {
-                bytes: body,
-                offset,
-                exhausted: false,
-            };
+            let mut bits = AudioConfigBits::new(body, offset);
             assert_eq!(skip_ancillary(&mut bits, element).is_some(), fits);
         }
     }
@@ -933,6 +969,17 @@ mod tests {
                 AacConfigurationProbe::Pending
             ));
             assert_eq!(adts_presentation(pair), Some(AacPresentation::Other));
+        }
+        // 左チャンネルの共有窓と右チャンネルの非共有窓を独立に拒否する。
+        for case in [
+            "fff84c80024004325c210043270419002380",
+            "fff84c80026004fa962064004010c800b821c0",
+        ] {
+            let frame = test_frame(case);
+            assert_eq!(
+                crate::codec_signaling::check_inherited_aac_configuration(&frame, &[0x11, 0x90]),
+                crate::codec_signaling::AacConfigurationMatchDto::Unknown
+            );
         }
         // channel_configuration=0のCPEから2 SCEのASCを合成しない。
         let mut other = [
