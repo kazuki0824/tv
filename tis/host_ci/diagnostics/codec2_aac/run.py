@@ -876,7 +876,8 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 old_fmt = (48000, old_width, 0x41C if old_width == 4 else 0xC, 2048 * old_width)
                 work_pcm = read_works(patched, case)
                 check([tuple(row[3:7]) for row in metadata[:9]] == [old_fmt] * 9
-                      and not is_quiet(work_pcm[8]), case + ": original HE limit or the last old PCM was lost")
+                      and work_pcm[:9] == read_works(patched, case + "_fixed")[:9],
+                      case + ": original HE limit or old PCM changed against fixed-cap control")
                 check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
                       case + ": damaged HE work retained the old channel limit")
                 restored = work_pcm[9 + damaged:-1]
