@@ -164,12 +164,14 @@ impl<T> WorkerCleanupAuthority<T> {
         &self,
         execute: impl FnOnce(&mut T) -> (R, WorkerCleanupDisposition),
     ) -> Result<R, maleicacid_tuner_hal2_common::HalError> {
+        let lock_state = || {
+            self.state
+                .lock()
+                .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))
+        };
         let mut value = {
             // 保留照会との一時的な競合を実行中と誤認せず、取得後の状態で判定する。
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))?;
+            let mut state = lock_state()?;
             if state.attempt != self.attempt {
                 return Err(cleanup_authority_error(
                     WorkerCleanupFailureKind::Superseded,
@@ -187,10 +189,7 @@ impl<T> WorkerCleanupAuthority<T> {
         // 実行中の義務と試行番号は正本に残す。外部処理・待機中はロックを保持しない。
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&mut value)));
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))?;
+        let mut state = lock_state()?;
         if state.attempt != self.attempt || !matches!(state.phase, WorkerCleanupPhase::Executing) {
             return Err(cleanup_authority_error(
                 WorkerCleanupFailureKind::Superseded,
