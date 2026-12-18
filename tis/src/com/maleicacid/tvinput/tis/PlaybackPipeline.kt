@@ -570,7 +570,11 @@ class PlaybackPipeline(
             val signalingChanged = audio.codecFacts.audioConfigHex != stream.codecFacts.audioConfigHex
             if (signalingChanged) audioDecoder?.updateAacSignaling(stream, sameInput = true)
             activeSelection = selection.copy(audio = stream, audioDualMono = eit)
-            audioDecoder?.publishRefreshedAudioPresentation(eit, signalingChanged)
+            if (signalingChanged) {
+                audioDecoder?.publishRefreshedAudioPresentation(eit, true)
+            } else {
+                audioDecoder?.updateEitPresentation(eit)
+            }
             audioDecoder?.presentationOutput(audio.elementaryPid)
         }
 

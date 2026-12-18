@@ -867,12 +867,16 @@ class MaleicacidLiveSession(
                     DUAL_MONO_MAIN_SUB -> PlaybackPipeline.DualMonoPresentation.MAIN_SUB
                     else -> return@enqueueSessionAction
                 }
+            val service = latestService ?: return@enqueueSessionAction
+            val currentEvent = currentProgramEvent(service.serviceKey)
+            val audioComponents = audioComponentsByTag(currentEvent)
+            tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag -> tag?.let(audioComponents::get) }
             val applied = tunerController.setDualMonoPresentation(presentation)
             if (applied == true) {
                 dualMonoPresentation = presentation
             }
             // 要求が拒否されても、再照合中に主音声へ回復した場合は実出力を公開する。
-            if (applied != null) latestService?.let(::updateTracks)
+            if (applied != null) updateTracks(service, currentEvent, audioComponents)
         }
     }
 
@@ -900,7 +904,12 @@ class MaleicacidLiveSession(
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
-        val output = currentAudioOutput(service, audioComponents)
+        val output =
+            if (type == TvTrackInfo.TYPE_AUDIO) {
+                tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag -> tag?.let(audioComponents::get) }
+            } else {
+                currentAudioOutput(service, audioComponents)
+            }
         val tracks = displayTracksFor(service, defaultComponentGroupTags, output)
         return when (type) {
             TvTrackInfo.TYPE_AUDIO -> {
@@ -1256,7 +1265,7 @@ class MaleicacidLiveSession(
         val generationChanged = previousGeneration != PlaybackStartTransitions.pipelineGeneration(next)
         if (generationChanged || next is PlaybackStartState.Failed) {
             // 新世代の通知が遷移より先に処理された場合も、現行出力を一度反映する。
-            latestService?.let(::updateTracks) ?: publishAudioSelection(null)
+            refreshPublishedAudioSelection()
         }
         if (next is PlaybackStartState.Failed) {
             beginCaptionPresentationGeneration(-1L, false)
@@ -1277,8 +1286,15 @@ class MaleicacidLiveSession(
     }
 
     private fun refreshPublishedAudioSelection() {
-        if (notifiedAudioTrackId != null) {
-            latestService?.let(::updateTracks) ?: publishAudioSelection(null)
+        val service = latestService
+        if (service != null && currentServicePolicy().registrationReady) {
+            updateTracks(service)
+        } else {
+            if (publishedTracks.isNotEmpty()) {
+                publishedTracks = emptySet()
+                notifyTracksChanged(emptyList())
+            }
+            publishAudioSelection(null)
         }
     }
 

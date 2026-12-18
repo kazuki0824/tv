@@ -1673,7 +1673,7 @@ class PlaybackFilterAdmissionTest {
                     bytes[16] = 0x38
                     bytes[17] = 0x30
                 }
-                val event = mediaEvent(bytes.size.toLong(), offset = 2)
+                val event = mediaEvent(bytes.size.toLong())
                 val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
                 Shadow.extract<NativeLinearBlock>(block).data = bytes
                 val sample = constructor.newInstance(event, block, 0, bytes.size, 0L, false)
@@ -5476,6 +5476,29 @@ class PlaybackFilterAdmissionTest {
                 listOf(physical, otherPhysical),
                 published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id },
             )
+            val registered = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val noVideo = otherService.copy(streams = otherService.streams.filter { it.streamType != 0x1b })
+            val invalidFacts = mapOf(noVideo.serviceKey to registrationFacts(noVideo))
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                registered.copy(services = listOf(noVideo), semanticFactsByServiceKey = invalidFacts),
+            )
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "stopPlaybackAndRefreshTracks")
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(published.last().isEmpty())
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", registered)
+            refresh(otherService)
+            assertTrue(published.last().isNotEmpty())
+            ReflectionHelpers.setField(
+                session,
+                "latestLiveSnapshot",
+                registered.copy(services = emptyList(), semanticFactsByServiceKey = emptyMap()),
+            )
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "stopPlaybackAndRefreshTracks")
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(published.last().isEmpty())
+            assertNull(selected.last())
         }
     }
 
@@ -5603,6 +5626,23 @@ class PlaybackFilterAdmissionTest {
             .apply { isAccessible = true }
             .invoke(session, service) as Boolean
 
+    private fun registrationFacts(service: AribService) =
+        ServiceSemanticFacts(
+            serviceKey = service.serviceKey,
+            serviceType = service.serviceType,
+            pmtPidResolved = true,
+            pmtParsed = true,
+            pcrPidResolved = true,
+            elementaryStreams = service.streams,
+            requiresCas = false,
+            caDescriptorsResolved = true,
+            freeCaMode = false,
+            smd = SmdSemanticFacts(true, true, 0x0300, 0, 3, BroadcastSystem.ISDB_T, 0, "", SmdSemanticState.SUPPORTED_BROADCAST, null),
+            missingComponents = emptyList(),
+            semanticDiagnostics = emptyList(),
+            casFactsCanonicalJson = testCasFacts(),
+        )
+
     private fun installAudioLayoutEvent(
         session: MaleicacidLiveSession,
         audio: AribElementaryStream,
@@ -5613,22 +5653,7 @@ class PlaybackFilterAdmissionTest {
         val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
         val service = snapshot.services.single().copy(streams = listOfNotNull(video, audio), freeCaMode = false)
         val key = service.serviceKey
-        val facts =
-            ServiceSemanticFacts(
-                serviceKey = key,
-                serviceType = service.serviceType,
-                pmtPidResolved = true,
-                pmtParsed = true,
-                pcrPidResolved = true,
-                elementaryStreams = service.streams,
-                requiresCas = false,
-                caDescriptorsResolved = true,
-                freeCaMode = false,
-                smd = SmdSemanticFacts(true, true, 0x0300, 0, 3, BroadcastSystem.ISDB_T, 0, "", SmdSemanticState.SUPPORTED_BROADCAST, null),
-                missingComponents = emptyList(),
-                semanticDiagnostics = emptyList(),
-                casFactsCanonicalJson = testCasFacts(),
-            )
+        val facts = registrationFacts(service)
         val component =
             AribComponentEntry(
                 audio.elementaryPid,
@@ -5808,7 +5833,7 @@ class PlaybackFilterAdmissionTest {
                 drainRouteAudioNotifications(session)
                 val nextMode = if (nextAsc == null) AudioTrack.DUAL_MONO_MODE_OFF else AudioTrack.DUAL_MONO_MODE_RR
                 assertEquals(nextMode, native.modes.last())
-                assertEquals("選択:${if (nextAsc == null) physical else sub}", published.last())
+                assertPublishedAudioSelection(published, if (nextAsc == null) physical else sub)
                 assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
                 assertSame(track, ReflectionHelpers.getField<AudioTrack>(fixture.pipeline, "audioTrack"))
             }
@@ -6065,7 +6090,7 @@ class PlaybackFilterAdmissionTest {
                 }
                 val mode = if (dualMono) AudioTrack.DUAL_MONO_MODE_RR else AudioTrack.DUAL_MONO_MODE_OFF
                 assertEquals(mode, native.modes.last())
-                assertEquals("選択:${if (dualMono) sub else physical}", published.last())
+                assertPublishedAudioSelection(published, if (dualMono) sub else physical)
                 assertEquals(start.generation, fixture.pipeline.currentPlaybackGenerationForTest())
             } finally {
                 AacProbeBoundary.failMixdownComparisons.set(0)
@@ -6152,7 +6177,7 @@ class PlaybackFilterAdmissionTest {
             }
             drainRouteAudioNotifications(session)
             assertFalse(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
-            assertFalse(published.last().contains(":main"))
+            assertPublishedAudioSelection(published, TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio)))
             fixture.feedAac(dual)
             drainRouteAudioNotifications(session)
             assertTrue(fixture.selectAudio(session, sub))
@@ -6402,6 +6427,17 @@ class PlaybackFilterAdmissionTest {
         owner.executeData { drained.countDown() }
         assertTrue(drained.await(5, TimeUnit.SECONDS))
         Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun assertPublishedAudioSelection(
+        events: List<String>,
+        selected: String,
+    ) {
+        val listIndex = events.indexOfLast { it.startsWith("一覧:") }
+        val selectionIndex = events.indexOfLast { it.startsWith("選択:") }
+        assertTrue(listIndex >= 0 && selectionIndex > listIndex, events.toString())
+        assertTrue(selected in events[listIndex].removePrefix("一覧:").split(","), events.toString())
+        assertEquals("選択:$selected", events[selectionIndex])
     }
 
     private fun observeRouteAudioNotifications(
@@ -8379,16 +8415,6 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(session, "latestVideoMetadataByProgramKey", linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>())
             ReflectionHelpers.setField(session, "dualMonoPresentation", PlaybackPipeline.DualMonoPresentation.MAIN)
             ReflectionHelpers.setField(session, "preferredAudioTrackId", TunerSelectionPolicy.trackIdForAudio(selection.audio!!))
-            val programs =
-                com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot(
-                    discoveryProfile = 0,
-                    ingestSequence = 0L,
-                    events = emptyList(),
-                    updateWindows = emptyList(),
-                    semanticFactsByServiceKey = emptyMap(),
-                    descriptorDiagnostics = emptyList(),
-                    parserDiagnostics = emptyList(),
-                )
             val service =
                 com.maleicacid.tvinput.aribsi.AribService(
                     selection.serviceKey,
@@ -8396,6 +8422,17 @@ class PlaybackFilterAdmissionTest {
                     serviceType = serviceType,
                     pcrPid = selection.pcrPid,
                     streams = listOfNotNull(selection.video, selection.audio, next.audio),
+                )
+            val facts = mapOf(service.serviceKey to registrationFacts(service))
+            val programs =
+                com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot(
+                    discoveryProfile = 0,
+                    ingestSequence = 0L,
+                    events = emptyList(),
+                    updateWindows = emptyList(),
+                    semanticFactsByServiceKey = facts,
+                    descriptorDiagnostics = emptyList(),
+                    parserDiagnostics = emptyList(),
                 )
             ReflectionHelpers.setField(
                 session,
@@ -8407,7 +8444,7 @@ class PlaybackFilterAdmissionTest {
                     emptyList(),
                     emptyMap(),
                     emptyList(),
-                    emptyMap(),
+                    facts,
                     emptyList(),
                     emptyList(),
                 ),

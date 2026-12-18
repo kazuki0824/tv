@@ -175,7 +175,7 @@ void checkModes(audio_format_t format,
 
 void checkModeChangesDuringBorrow() {
     Track track(AUDIO_FORMAT_PCM_16_BIT);
-    std::array<int16_t, 4> samples = {1, 2, 3, 4};
+    std::array<int16_t, 6> samples = {1, 2, 3, 4, 5, 6};
     track.proxy.samples = samples.data();
     auto* provider = track.dualMonoBufferProvider_l();
     AudioBufferProvider::Buffer buffer{nullptr, 2};
@@ -186,9 +186,10 @@ void checkModeChangesDuringBorrow() {
     buffer.frameCount = 1;
     provider->releaseBuffer(&buffer);
     assert(track.releasedFrames == 1);
+    track.proxy.samples = samples.data() + 2;
 
     buffer = {nullptr, 2};
-    assert(provider->getNextBuffer(&buffer) == OK && buffer.raw != samples.data());
+    assert(provider->getNextBuffer(&buffer) == OK && static_cast<int16_t*>(buffer.raw)[0] == 3);
     buffer.frameCount = 1;
     provider->releaseBuffer(&buffer);
     assert(track.releasedFrames == 1);
@@ -196,7 +197,7 @@ void checkModeChangesDuringBorrow() {
     assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_RR) == NO_ERROR);
     assert(provider == track.dualMonoBufferProvider_l());
     buffer = {nullptr, 1};
-    assert(provider->getNextBuffer(&buffer) == OK && static_cast<int16_t*>(buffer.raw)[0] == 4);
+    assert(provider->getNextBuffer(&buffer) == OK && static_cast<int16_t*>(buffer.raw)[0] == 6);
     assert(track.setDualMonoMode(AUDIO_DUAL_MONO_MODE_OFF) == NO_ERROR);
     assert(provider == track.dualMonoBufferProvider_l());
     buffer.frameCount = 0;
@@ -204,7 +205,7 @@ void checkModeChangesDuringBorrow() {
     assert(track.releasedFrames == 1);
 
     buffer = {nullptr, 1};
-    assert(provider->getNextBuffer(&buffer) == OK && buffer.raw == samples.data() + 2);
+    assert(provider->getNextBuffer(&buffer) == OK && buffer.raw == samples.data() + 4);
     provider->releaseBuffer(&buffer);
     assert(track.releasedFrames == 3);
 }

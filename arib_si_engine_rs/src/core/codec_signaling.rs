@@ -217,7 +217,11 @@ fn parse_audio_extension(body: &[u8]) -> Option<Mpeg4AudioExtension> {
 }
 
 fn parse_asc_header(bytes: &[u8]) -> Option<AudioSpecificConfigHeader> {
-    let mut bits = AudioConfigBits { bytes, offset: 0 };
+    let mut bits = AudioConfigBits {
+        bytes,
+        offset: 0,
+        exhausted: false,
+    };
     let mut header = read_asc_header(&mut bits)?;
     let core_type = header
         .core_audio_object_type
@@ -554,6 +558,7 @@ pub fn probe_complete_adts_configuration(
                     parse_program_config(&mut AudioConfigBits {
                         bytes: payload,
                         offset: 3,
+                        exhausted: false,
                     })
                 });
             let Some(pce) = pce else {
@@ -730,6 +735,7 @@ fn disproves_leading_program_config(bytes: &[u8], header: &aac_elements::AdtsHea
     let mut bits = AudioConfigBits {
         bytes: payload,
         offset: 7,
+        exhausted: false,
     };
     let object_type = bits.read(2).map(|value| value as i32);
     let frequency_index = bits.read(4).map(|value| value as i32);
@@ -828,6 +834,7 @@ fn lc_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
     let mut bits = AudioConfigBits {
         bytes: asc,
         offset: 0,
+        exhausted: false,
     };
     let header = read_asc_header(&mut bits)?;
     if header.audio_object_type != 2 {
@@ -848,6 +855,7 @@ fn core_asc_program_config(asc: &[u8]) -> Option<ProgramConfig<'_>> {
     let mut bits = AudioConfigBits {
         bytes: asc,
         offset: 0,
+        exhausted: false,
     };
     let header = read_asc_header(&mut bits)?;
     read_asc_program_config(&mut bits, &header)
@@ -884,10 +892,12 @@ fn equal_config_bits(
     let mut left = AudioConfigBits {
         bytes: first,
         offset: a.start,
+        exhausted: false,
     };
     let mut right = AudioConfigBits {
         bytes: second,
         offset: b.start,
+        exhausted: false,
     };
     a.into_iter().all(|_| left.read(1) == right.read(1))
 }
@@ -989,6 +999,7 @@ fn matches_aac_layout(
     let mut bits = AudioConfigBits {
         bytes: asc,
         offset: 0,
+        exhausted: false,
     };
     let header = read_asc_header(&mut bits)?;
     if header
@@ -1002,6 +1013,9 @@ fn matches_aac_layout(
         || audio_frequency(frequency_index)? != header.sampling_frequency
     {
         return Some(false);
+    }
+    if channel_configuration == 0 && elements.is_none() {
+        return None;
     }
     let (settings, program) = read_aac_ga_config(&mut bits, &header)?;
     let Some(config) = program else {
@@ -1082,7 +1096,11 @@ type AacComparison<'a> = (
 );
 
 fn comparison_asc(bytes: &[u8]) -> Option<AacComparison<'_>> {
-    let mut bits = AudioConfigBits { bytes, offset: 0 };
+    let mut bits = AudioConfigBits {
+        bytes,
+        offset: 0,
+        exhausted: false,
+    };
     let header = read_asc_header(&mut bits)?;
     if !matches!(header.audio_object_type, 2 | 5) {
         return None;
@@ -1112,7 +1130,11 @@ enum AacSyncExtension {
 
 // 既知のSBR/PS同期拡張とバイト境界のゼロ埋めだけを正規化する。
 fn semantic_asc_tail(bytes: &[u8], offset: usize) -> Option<AacSyncExtension> {
-    let mut bits = AudioConfigBits { bytes, offset };
+    let mut bits = AudioConfigBits {
+        bytes,
+        offset,
+        exhausted: false,
+    };
     let remaining = |bits: &AudioConfigBits<'_>| bits.bytes.len() * 8 - bits.offset;
     let padding = |bits: &mut AudioConfigBits<'_>| {
         remaining(bits) < 8 && bits.read(remaining(bits)) == Some(0)
@@ -1219,7 +1241,11 @@ fn append_config_bits(
 /// ADTSで確認できるLCコアだけを比較し、PMTが指定したSBR/出力周波数は保持する。
 pub fn same_aac_core_configuration(first: &[u8], second: &[u8]) -> Option<bool> {
     fn core(bytes: &[u8]) -> Option<(AudioSpecificConfigHeader, Option<ProgramConfig<'_>>)> {
-        let mut bits = AudioConfigBits { bytes, offset: 0 };
+        let mut bits = AudioConfigBits {
+            bytes,
+            offset: 0,
+            exhausted: false,
+        };
         let header = read_asc_header(&mut bits)?;
         if header
             .core_audio_object_type
@@ -1315,11 +1341,6 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
             ..AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid)
         };
     }
-    let verified_program_config = parsed.as_ref().is_some_and(|parsed| {
-        parsed.program_config_matches
-            && parsed.program_config.is_some()
-            && parsed.supported_arib_layout
-    });
     let parsed = parsed
         .filter(|parsed| parsed.program_config_matches && (fixed || parsed.supported_arib_layout));
     let fixed_adts_configuration = fixed
@@ -1329,11 +1350,9 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
     let in_band_configuration = if header.raw_data_blocks == 0 && configuration.profile == 1 {
         let prefix = adts_asc_prefix(&header);
         let channel_configuration = configuration.channel_configuration as u8;
-        let confirmed_pce = (channel_configuration == 0
-            && verified_program_config
-            && header.starts_with_program_config(frame))
-        .then(|| parsed.as_ref()?.program_config.as_ref())
-        .flatten();
+        let confirmed_pce = (channel_configuration == 0 && header.starts_with_program_config(frame))
+            .then(|| parsed.as_ref()?.program_config.as_ref())
+            .flatten();
         let asc = if fixed && parsed.is_some() {
             channel_count_for_configuration(channel_configuration)
                 .map(|count| (count, hex(&prefix)))
@@ -1399,13 +1418,17 @@ pub fn frame_presentation_dto(frame: &[u8]) -> AacFramePresentationDto {
 struct AudioConfigBits<'a> {
     bytes: &'a [u8],
     offset: usize,
+    exhausted: bool,
 }
 impl AudioConfigBits<'_> {
     fn read(&mut self, count: usize) -> Option<u32> {
         let mut value = 0;
         for _ in 0..count {
-            value = (value << 1)
-                | u32::from((self.bytes.get(self.offset / 8)? >> (7 - self.offset % 8)) & 1);
+            let Some(byte) = self.bytes.get(self.offset / 8) else {
+                self.exhausted = true;
+                return None;
+            };
+            value = (value << 1) | u32::from((byte >> (7 - self.offset % 8)) & 1);
             self.offset += 1;
         }
         Some(value)

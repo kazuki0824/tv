@@ -96,20 +96,31 @@ pub(super) fn inspect_lc_frame<'a>(
     frame: &'a [u8],
     header: &AdtsHeader,
 ) -> (Option<ParsedAacFrame<'a>>, bool, bool) {
+    let Some(payload) = frame.get(header.payload..) else {
+        return (None, false, false);
+    };
+    let mut bits = AudioConfigBits {
+        bytes: payload,
+        offset: 0,
+        exhausted: false,
+    };
     let mut program_mismatch = false;
     let mut structural_disproof = false;
     let parsed = scan_lc_frame(
         frame,
         header,
+        &mut bits,
         &mut program_mismatch,
         &mut structural_disproof,
     );
-    (parsed, program_mismatch, structural_disproof)
+    // 完全AU内の必須読取りの枯渇と、未対応構文による未判定を区別する。
+    (parsed, program_mismatch, structural_disproof || bits.exhausted)
 }
 
 fn scan_lc_frame<'a>(
     frame: &'a [u8],
     header: &AdtsHeader,
+    bits: &mut AudioConfigBits<'a>,
     program_mismatch: &mut bool,
     structural_disproof: &mut bool,
 ) -> Option<ParsedAacFrame<'a>> {
@@ -125,10 +136,6 @@ fn scan_lc_frame<'a>(
     {
         return None;
     }
-    let mut bits = AudioConfigBits {
-        bytes: frame.get(header.payload..)?,
-        offset: 0,
-    };
     let declared_bits = (header.length - header.payload) * 8;
     let mut tags = [0u16; 4];
     let mut first_elements = [(0, 0); 2];
@@ -169,7 +176,7 @@ fn scan_lc_frame<'a>(
                     *slot = element_ref;
                 }
                 let shared = if element == 1 && bits.read(1)? != 0 {
-                    let window = Window::read(&mut bits, frequency, None)?;
+                    let window = Window::read(bits, frequency, None)?;
                     match bits.read(2)? {
                         1 => bits.skip(window.groups.len() * window.bands)?,
                         3 => return None,
@@ -181,7 +188,7 @@ fn scan_lc_frame<'a>(
                 };
                 for index in 0..if element == 1 { 2 } else { 1 } {
                     channel(
-                        &mut bits,
+                        bits,
                         frequency,
                         shared.as_ref(),
                         index == 1 && shared.is_some(),
@@ -191,7 +198,7 @@ fn scan_lc_frame<'a>(
                 }
             }
             4 | 6 => {
-                if skip_ancillary(&mut bits, element as u32).is_none() {
+                if skip_ancillary(bits, element as u32).is_none() {
                     *structural_disproof = true;
                     return None;
                 }
@@ -203,7 +210,7 @@ fn scan_lc_frame<'a>(
                 }
                 let mut duplicate_tag = false;
                 let parsed =
-                    super::read_program_config(&mut bits, false, false, &mut duplicate_tag);
+                    super::read_program_config(bits, false, false, &mut duplicate_tag);
                 *structural_disproof |= duplicate_tag;
                 let parsed = parsed?;
                 if parsed.object_type != 2
@@ -311,6 +318,7 @@ pub(super) fn disproves_tail_after_pce(
     let mut bits = AudioConfigBits {
         bytes: payload,
         offset: comment_end * 8,
+        exhausted: false,
     };
     loop {
         match bits.read(3) {
@@ -330,6 +338,7 @@ impl AudioConfigBits<'_> {
     fn skip(&mut self, count: usize) -> Option<()> {
         let end = self.offset.checked_add(count)?;
         if end > self.bytes.len() * 8 {
+            self.exhausted = true;
             return None;
         }
         self.offset = end;
@@ -580,6 +589,7 @@ mod tests {
     };
 
     fn test_frame(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
         hex.as_bytes()
             .chunks_exact(2)
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
@@ -727,6 +737,7 @@ mod tests {
             let mut bits = AudioConfigBits {
                 bytes: body,
                 offset,
+                exhausted: false,
             };
             assert_eq!(skip_ancillary(&mut bits, element).is_some(), fits);
         }
@@ -860,12 +871,7 @@ mod tests {
             panic!("2 SCEの構成が必要");
         };
         assert_eq!(configuration.channel_count, 2);
-        let asc: Vec<_> = configuration
-            .audio_specific_config_hex
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
+        let asc = test_frame(&configuration.audio_specific_config_hex);
         assert_eq!(
             crate::codec_signaling::configured_front_pair(&asc),
             crate::codec_signaling::frame_presentation_dto(dual).front_pair
@@ -950,11 +956,7 @@ mod tests {
             "1e78def5cc5e638e6eaa4b1487a21d612f4ebd695d72534a7354d78f5d208a0320b2d140",
             "4c69125222600924104c50009a62404000480b8b01c0"
         );
-        let frame: Vec<_> = text
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
+        let frame = test_frame(text);
         assert_eq!(adts_presentation(&frame), Some(AacPresentation::DualMono));
         let mut with_pce = vec![255, 249, 76, 0, 21, 191, 252, 160, 153, 0, 0, 0, 2, 0];
         with_pce.extend_from_slice(&frame[7..]);
