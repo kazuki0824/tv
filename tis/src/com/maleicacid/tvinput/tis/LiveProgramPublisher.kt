@@ -2,6 +2,7 @@ package com.maleicacid.tvinput.tis
 
 import android.content.Context
 import android.util.Log
+import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
@@ -9,6 +10,7 @@ import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
 import com.maleicacid.tvinput.aribsi.ServicePolicyState
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.TsPid
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -35,6 +37,15 @@ internal class LiveProgramPublisher(
     @Volatile private var generation = Any()
     private var pending: Input? = null
 
+    private data class DeletionCoverage(
+        val profile: Int,
+        val acquisitions: Map<TsPid, Long>,
+        val window: AribEpgUpdateWindow,
+    )
+
+    // 未着手または不完全版で公開できなかった範囲。正本キーは次の完成版から取得する。
+    private val deletionCoverage = mutableMapOf<ServiceKey, DeletionCoverage>()
+
     // 以下は公開スレッドだけが参照・更新する。
     private var active: Any? = null
     private val mapper = EventModelMapper()
@@ -46,6 +57,7 @@ internal class LiveProgramPublisher(
     fun reset() {
         generation = Any()
         pending = null
+        deletionCoverage.clear()
         worker.remove(this)
     }
 
@@ -57,7 +69,7 @@ internal class LiveProgramPublisher(
         pending =
             when {
                 previous != null && previous.videoKeys == null -> {
-                    input.copy(snapshot = retainDeletionWindows(previous.snapshot, input.snapshot), videoKeys = null)
+                    input.copy(videoKeys = null)
                 }
 
                 previous?.videoKeys != null && input.videoKeys != null -> {
@@ -68,41 +80,44 @@ internal class LiveProgramPublisher(
                     input
                 }
             }
+        pending =
+            pending?.let {
+                if (it.videoKeys == null) it.copy(snapshot = retainDeletionWindows(it.snapshot)) else it
+            }
         if (previous == null) worker.execute(this)
     }
 
-    // 同じ取得世代の完全なactual p/fだけで、未公開の旧版の削除範囲を維持する。
-    private fun retainDeletionWindows(
-        previous: ProgramPublishSnapshot,
-        latest: ProgramPublishSnapshot,
-    ): ProgramPublishSnapshot {
-        if (previous.discoveryProfile != latest.discoveryProfile) return latest
-
-        fun acquisitions(
-            snapshot: ProgramPublishSnapshot,
-            key: ServiceKey,
-        ) = snapshot.eitInstances
-            .filter { it.serviceKey == key && it.tableId == 0x4e && it.currentNextIndicator }
-            .associate { it.pid to it.acquisitionSequence }
-
-        val windows =
-            latest.updateWindows.map { window ->
-                val sources = acquisitions(latest, window.serviceKey)
-                if (!window.deletionAuthoritative || sources.isEmpty() ||
-                    sources != acquisitions(previous, window.serviceKey)
-                ) {
-                    return@map window
+    // 完成したactual p/fだけを削除根拠とする。不完全版は範囲を保持するだけとする。
+    private fun retainDeletionWindows(latest: ProgramPublishSnapshot): ProgramPublishSnapshot {
+        val acquisitions =
+            latest.eitInstances
+                .filter { it.tableId == 0x4e && it.currentNextIndicator && !it.inconsistent }
+                .groupBy { it.serviceKey }
+                .mapValues { (_, instances) -> instances.associate { it.pid to it.acquisitionSequence } }
+        deletionCoverage.entries.removeAll { (key, prior) ->
+            prior.profile != latest.discoveryProfile || prior.acquisitions != acquisitions[key]
+        }
+        latest.updateWindows.filter { it.deletionAuthoritative }.forEach { window ->
+            val sources = acquisitions[window.serviceKey] ?: return@forEach
+            val prior = deletionCoverage[window.serviceKey]?.window
+            val combined =
+                if (prior == null) {
+                    window
+                } else {
+                    window.copy(
+                        windowStartMillis = minOf(prior.windowStartMillis, window.windowStartMillis),
+                        windowEndMillis = maxOf(prior.windowEndMillis, window.windowEndMillis),
+                    )
                 }
-                val prior =
-                    previous.updateWindows.firstOrNull {
-                        it.deletionAuthoritative && it.serviceKey == window.serviceKey && it.sectionNumber == window.sectionNumber
-                    } ?: return@map window
-                window.copy(
-                    windowStartMillis = minOf(prior.windowStartMillis, window.windowStartMillis),
-                    windowEndMillis = maxOf(prior.windowEndMillis, window.windowEndMillis),
-                )
+            deletionCoverage[window.serviceKey] = DeletionCoverage(latest.discoveryProfile, sources, combined)
+        }
+        val windows =
+            latest.authoritativeProgramKeysByService.mapNotNull { (key, keys) ->
+                deletionCoverage[key]?.window?.copy(validProgramStableIdentities = keys.sorted())
             }
-        return latest.copy(updateWindows = windows)
+        // acquisitionを持たない従来の入力の範囲もそのまま公開する。
+        val retained = windows.mapTo(hashSetOf()) { it.serviceKey }
+        return latest.copy(updateWindows = latest.updateWindows.filterNot { it.serviceKey in retained } + windows)
     }
 
     override fun run() {
@@ -110,6 +125,11 @@ internal class LiveProgramPublisher(
             synchronized(this) {
                 val next = pending ?: return
                 pending = null
+                if (next.videoKeys == null) {
+                    next.snapshot.updateWindows.filter { it.deletionAuthoritative }.forEach {
+                        deletionCoverage.remove(it.serviceKey)
+                    }
+                }
                 if (active !== generation) {
                     coordinator.reset()
                     active = generation
