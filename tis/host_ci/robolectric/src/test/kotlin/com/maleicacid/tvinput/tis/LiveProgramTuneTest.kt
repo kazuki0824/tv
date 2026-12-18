@@ -1095,6 +1095,10 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun stalledSurfaceReattachKeepsLatestValidSurface() {
+        for (replace in listOf(false, true)) verifyStalledSurfaceReattach(replace)
+    }
+
+    private fun verifyStalledSurfaceReattach(replace: Boolean) {
         val context = RuntimeEnvironment.getApplication()
         val session = MaleicacidLiveSession(context, context, "probe", "probe")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
@@ -1114,14 +1118,13 @@ class LiveProgramTuneTest {
             val invalidSurface = android.view.Surface(texture)
             check(!session.onSetSurface(invalidSurface))
             invalidSurface.release()
-            val attached = session.onSetSurface(newSurface)
-            check(!attached)
+            if (replace) check(!session.onSetSurface(newSurface))
             resume.countDown()
             owner.callControl(5_000L) {
                 val current = ReflectionHelpers.getField<android.view.Surface?>(session, "surface")
                 check(
-                    current === newSurface,
-                ) { "新しいSurfaceが消失 detached=$detached attached=$attached valid=${newSurface.isValid} current=$current" }
+                    current === (if (replace) newSurface else null),
+                ) { "新しいSurfaceが消失 detached=$detached replace=$replace valid=${newSurface.isValid} current=$current" }
             }
         } finally {
             resume.countDown()

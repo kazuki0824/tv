@@ -2,7 +2,7 @@
 
 - LifecycleSerialExecutorで開始前取消しと開始済み結果不明を区別する。停止中に同期要求を待ち直さず、未開始のSurface変更は解除と同じ順序で有効性を再確認して適用する。
 - onReleaseは受付後に復帰し、owner上のResourceCleanup完了をもって実資源を退役する。明示的な解放再試行が処理中に届いた場合は一件保持し、先行失敗時だけ残る義務を再試行する。DESIGN_JA.mdを更新。
-- SDK 35で停止中の制御・終端解放、Surface復帰、解放失敗と重複要求を検査する。LiveProgramTuneTestの本PR追加分は3件（親PR4件から7件へ）。既存試験は解放完了を待つ。
+- SDK 35で停止中の制御・終端解放、Surface復帰と解放済みSurfaceの除外、解放失敗と重複要求を検査する。LiveProgramTuneTestの本PR追加分は3件（親PR7件から10件へ）。既存試験は解放完了を待つ。
 - Overlay監視の実環境確認とAndroid製品ビルドは未実施。
 
 # 2026-12-17 ライブ番組表の公開を視聴制御から分離
