@@ -1195,25 +1195,32 @@ class LiveProgramTuneTest {
         verifyRelevantReturn(eit = false, unrelated = false, receiverFailure = true)
     }
 
-    private fun verifyRelevantReturn(eit: Boolean, unrelated: Boolean, receiverFailure: Boolean = false) {
+    private fun verifyRelevantReturn(
+        eit: Boolean,
+        unrelated: Boolean,
+        receiverFailure: Boolean = false,
+    ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("probe")
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
         val failed = AtomicBoolean()
-        val wrapper = object : android.content.ContextWrapper(context) {
-            override fun getApplicationContext(): android.content.Context = this
-            override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
-                if (failed.compareAndSet(false, true)) error("一度だけ登録解除に失敗")
-                super.unregisterReceiver(receiver)
+        val wrapper =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): android.content.Context = this
+
+                override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
+                    if (failed.compareAndSet(false, true)) error("一度だけ登録解除に失敗")
+                    super.unregisterReceiver(receiver)
+                }
             }
-        }
         val old = MaleicacidLiveSession(if (receiverFailure) wrapper else context, context, "probe", "A")
         val oldSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
         val empty = if (unrelated) MaleicacidLiveSession(context, context, "probe", "B") else null
         val session = MaleicacidLiveSession(context, context, "probe", "C")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+
         fun ownerOf(s: MaleicacidLiveSession) = ReflectionHelpers.getField<LifecycleSerialExecutor>(s, "sessionExecutor")
         val owner = ownerOf(session)
         val oldOwner = ownerOf(old)
@@ -1222,7 +1229,11 @@ class LiveProgramTuneTest {
         val attempts = AtomicInteger()
         val earlyRetry = AtomicBoolean()
         val seen = java.util.concurrent.CopyOnWriteArrayList<List<Int>>()
-        fun pause(s: MaleicacidLiveSession, latch: CountDownLatch) {
+
+        fun pause(
+            s: MaleicacidLiveSession,
+            latch: CountDownLatch,
+        ) {
             val entered = CountDownLatch(1)
             ownerOf(s).executeControl {
                 entered.countDown()
@@ -1243,9 +1254,15 @@ class LiveProgramTuneTest {
                 sdk.sectionFilterCapacityReached = {
                     val denied = oldSdk.fullClosed == 0 && sdk.filters.size - before == (if (eit) 4 else 6)
                     if (denied) {
-                        seen += sdk.filters.drop(before).map { filter ->
-                            (Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).configuration as TsFilterConfiguration).tpid
-                        }
+                        seen +=
+                            sdk.filters.drop(before).map { filter ->
+                                (
+                                    Shadow
+                                        .extract<TunerFrontendLeaseTransitionTest.NativeFilter>(
+                                            filter,
+                                        ).configuration as TsFilterConfiguration
+                                ).tpid
+                            }
                     }
                     denied
                 }
