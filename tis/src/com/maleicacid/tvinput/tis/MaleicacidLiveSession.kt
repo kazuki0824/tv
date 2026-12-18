@@ -54,7 +54,21 @@ class MaleicacidLiveSession(
     // 完全登録の印ではなく、部分成功も含めたunregister義務。登録失敗はaccepted tune失敗で回収する。
     private var programObserverRegistered = false
     private val programProviderDirty = AtomicBoolean(false)
-    private val programPublisher = LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty)
+    private val programPublisher =
+        LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
+            enqueueSessionAction {
+                if (input.tuneGeneration == currentGeneration && currentService == input.service &&
+                    tvInputManager?.isParentalControlsEnabled == true
+                ) {
+                    val authority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService)
+                    if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
+                        authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
+                    ) {
+                        reevaluateParentalControls()
+                    }
+                }
+            }
+        }
     private val programProviderObserver =
         object : android.database.ContentObserver(null) {
             override fun onChange(selfChange: Boolean) {
@@ -1722,13 +1736,15 @@ class MaleicacidLiveSession(
         val key = currentService ?: return
         val now = System.currentTimeMillis()
         val transaction = latestLiveSnapshot?.programs ?: return
-        transaction.events.forEach { event ->
-            val identity = event.stableIdentity ?: return@forEach
-            if (ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) {
-                latestVideoMetadataByProgramKey[identity] = info
-            }
-        }
-        requestProgramPublication(now)
+        val updatedKeys =
+            transaction.events
+                .mapNotNull { event ->
+                    val identity = event.stableIdentity ?: return@mapNotNull null
+                    if (!ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) return@mapNotNull null
+                    latestVideoMetadataByProgramKey[identity] = info
+                    identity
+                }.toSet()
+        if (updatedKeys.isNotEmpty()) requestProgramPublication(updatedKeys)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1760,7 +1776,7 @@ class MaleicacidLiveSession(
 
     private fun publishLiveProgramSnapshot() = requestProgramPublication(null)
 
-    private fun requestProgramPublication(videoAt: Long?) {
+    private fun requestProgramPublication(videoKeys: Set<String>?) {
         programPublisher.submit(
             LiveProgramPublisher.Input(
                 snapshot = latestLiveSnapshot?.programs ?: return,
@@ -1768,7 +1784,8 @@ class MaleicacidLiveSession(
                 profile = currentRatingProfile,
                 decision = currentServicePolicy(),
                 video = latestVideoMetadataByProgramKey.toMap(),
-                videoAt = videoAt,
+                videoKeys = videoKeys,
+                tuneGeneration = currentGeneration,
             ),
         )
     }
