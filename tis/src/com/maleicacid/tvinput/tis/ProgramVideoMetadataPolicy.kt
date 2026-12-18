@@ -24,30 +24,15 @@ object ProgramVideoMetadataPolicy {
                 profile = profile,
                 semanticFactsByServiceKey = semanticFactsByServiceKey,
             )
-        return merge(records, records.associate { key(it) to info })
+        return merge(records, records.associate { it.stableIdentity to info })
     }
-
-    fun key(record: ProgramRecord): String = key(record.serviceKey, record.eventId, record.stableIdentity)
-
-    fun key(
-        serviceKey: ServiceKey,
-        eventId: Int,
-        stableIdentity: String,
-    ): String =
-        listOf(
-            serviceKey.originalNetworkId,
-            serviceKey.transportStreamId,
-            serviceKey.serviceId,
-            eventId,
-            stableIdentity,
-        ).joinToString(":")
 
     fun merge(
         records: List<ProgramRecord>,
         latestByProgramKey: Map<String, PlaybackPipeline.VideoFormatInfo>,
     ): List<ProgramRecord> =
         records.map { record ->
-            val info = latestByProgramKey[key(record)] ?: return@map record
+            val info = latestByProgramKey[record.stableIdentity] ?: return@map record
             if (record.videoWidth != null || record.videoHeight != null || record.videoFormat != null) {
                 record
             } else {
