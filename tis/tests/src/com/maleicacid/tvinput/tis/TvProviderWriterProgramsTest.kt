@@ -2002,7 +2002,8 @@ class TvProviderWriterProgramsTest {
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
+    // 同一の公開前後で形式と保存値の連続性を検査する。
+    @Suppress("MaxLineLength", "LongMethod")
     @Test
     fun liveVideoMetadataSurvivesLaterEitProgramPublish() {
         val store = FakeStore()

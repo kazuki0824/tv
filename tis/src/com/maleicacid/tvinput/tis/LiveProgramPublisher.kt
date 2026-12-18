@@ -88,6 +88,8 @@ internal class LiveProgramPublisher(
     }
 
     // 完成したactual p/fだけを削除根拠とする。不完全版は範囲を保持するだけとする。
+    // actual p/fの表IDは規格値として直接照合する。
+    @Suppress("MagicNumber")
     private fun retainDeletionWindows(latest: ProgramPublishSnapshot): ProgramPublishSnapshot {
         val acquisitions =
             latest.eitInstances
@@ -146,6 +148,8 @@ internal class LiveProgramPublisher(
         }
     }
 
+    // 同一snapshotの書込範囲と結果通知を一続きの公開処理として保つ。
+    @Suppress("CyclomaticComplexMethod")
     private fun publish(input: Input) {
         val snapshot = input.snapshot
         val key = input.service
