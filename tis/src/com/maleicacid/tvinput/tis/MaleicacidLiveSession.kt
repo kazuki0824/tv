@@ -467,8 +467,16 @@ class MaleicacidLiveSession(
     private fun handleAcceptedTuneFailure(
         channelUri: Uri,
         failure: Throwable,
+        allowSupersededDenial: Boolean = false,
     ) {
-        releaseOnce.set(true)
+        synchronized(tuneRequestLock) {
+            if (allowSupersededDenial && failure is TunerController.SectionOpenDenied &&
+                failure.suppressed.isEmpty() && pendingTuneUri != null && !releaseOnce.get()
+            ) {
+                return
+            }
+            releaseOnce.set(true)
+        }
         runCatching {
             releaseOnSessionExecutor()
             sessionExecutor.shutdown()
@@ -538,7 +546,7 @@ class MaleicacidLiveSession(
                     handleAcceptedTuneFailure(uri, denied)
                 } else {
                     // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-                    runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it) }
+                    runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it, allowSupersededDenial = true) }
                 }
             }
         }

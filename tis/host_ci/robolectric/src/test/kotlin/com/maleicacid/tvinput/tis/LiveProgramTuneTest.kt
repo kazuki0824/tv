@@ -1295,7 +1295,7 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT }
+    private enum class AfterDenial { RETRY, REPLACE, RELEASE, DENY_AGAIN, TIMEOUT, INDEPENDENT, REPLACE_DURING_RETRY }
 
     @Suppress("LongMethod")
     private fun verifyInitialDenial(action: AfterDenial) {
@@ -1310,6 +1310,8 @@ class LiveProgramTuneTest {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val attempts = AtomicInteger()
+        val retryEntered = CountDownLatch(1)
+        val retryResume = CountDownLatch(1)
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
         try {
             check(old.onTune(TvContract.buildChannelUri(1L)))
@@ -1322,10 +1324,17 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
                 val attempt = attempts.incrementAndGet()
+                if (attempt == 2 && action == AfterDenial.REPLACE_DURING_RETRY) {
+                    retryEntered.countDown()
+                    check(retryResume.await(10, TimeUnit.SECONDS))
+                }
                 val before = sdk.filters.size
                 // EITと時刻の取得順に依存せず、同じPIDの二つ目の取得で拒否する。
                 sdk.sectionFilterCapacityReached = {
-                    (attempt == 1 || action == AfterDenial.DENY_AGAIN) &&
+                    (
+                        attempt == 1 || action == AfterDenial.DENY_AGAIN ||
+                            (attempt == 2 && action == AfterDenial.REPLACE_DURING_RETRY)
+                    ) &&
                         sdk.filters.size > before && lastFilterIsTime(sdk)
                 }
             }
@@ -1355,8 +1364,19 @@ class LiveProgramTuneTest {
             }
             resume.countDown()
             check(oldOwner.awaitTermination(5, TimeUnit.SECONDS))
-            verifyRetryOutcome(session, action, attempts, owner)
+            if (action == AfterDenial.REPLACE_DURING_RETRY) {
+                check(retryEntered.await(5, TimeUnit.SECONDS))
+                check(session.onTune(TvContract.buildChannelUri(1L)))
+                retryResume.countDown()
+                owner.callControl(5_000L) {
+                    check(attempts.get() == 3)
+                    check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                }
+            } else {
+                verifyRetryOutcome(session, action, attempts, owner)
+            }
         } finally {
+            retryResume.countDown()
             resume.countDown()
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             old.releaseAndAwait()
