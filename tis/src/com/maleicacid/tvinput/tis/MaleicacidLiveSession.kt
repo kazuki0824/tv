@@ -472,9 +472,9 @@ class MaleicacidLiveSession(
         allowSupersededDenial: Boolean = false,
     ) {
         synchronized(tuneRequestLock) {
-            if (allowSupersededDenial && failure is TunerController.SectionOpenDenied &&
-                failure.suppressed.isEmpty() && pendingTuneUri != null && !releaseOnce.get()
-            ) {
+            val supersededDenial =
+                allowSupersededDenial && failure is TunerController.SectionOpenDenied && failure.suppressed.isEmpty()
+            if (supersededDenial && pendingTuneUri != null && !releaseOnce.get()) {
                 return
             }
             releaseOnce.set(true)
@@ -519,8 +519,9 @@ class MaleicacidLiveSession(
             val returning =
                 (peers + ChannelScanManager.otherLiveSessions(this).filterNot { it.resourcesReturned.isDone })
                     .distinct()
-                    .filter { it.releaseOnce.get() && (it.tunerController.hasSectionFilterLease || it.returningSectionLease) }
-                    .map { it.resourcesReturned }
+                    .filter {
+                        it.releaseOnce.get() && (it.tunerController.hasSectionFilterLease || it.returningSectionLease)
+                    }.map { it.resourcesReturned }
             if (returning.isEmpty() || denied.suppressed.isNotEmpty()) throw denied
             retryAfterReturn(channelUri, returning, denied)
             true
@@ -552,7 +553,9 @@ class MaleicacidLiveSession(
                     handleAcceptedTuneFailure(uri, denied)
                 } else {
                     // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-                    runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it, allowSupersededDenial = true) }
+                    runCatching { tuneLiveChannel(uri) }.onFailure {
+                        handleAcceptedTuneFailure(uri, it, allowSupersededDenial = true)
+                    }
                 }
             }
         }
