@@ -1055,6 +1055,79 @@ class LiveProgramTuneTest {
         cleanup.requireComplete()
     }
 
+    @Test(timeout = 30_000)
+    fun overlappingReleaseRetrySurvivesFirstFailure() {
+        val context = RuntimeEnvironment.getApplication()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val wrapper = object : android.content.ContextWrapper(context) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
+                if (attempts.incrementAndGet() == 1) {
+                    entered.countDown()
+                    check(resume.await(8, TimeUnit.SECONDS))
+                    error("一度だけ登録解除に失敗")
+                }
+                super.unregisterReceiver(receiver)
+            }
+        }
+        val session = MaleicacidLiveSession(wrapper, context, "probe", "probe")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        try {
+            val first = Thread { session.onRelease() }
+            first.start()
+            check(entered.await(5, TimeUnit.SECONDS))
+            session.retryReleaseIfPending()
+            resume.countDown()
+            first.join()
+            val terminated = owner.awaitTermination(2, TimeUnit.SECONDS)
+            check(terminated && attempts.get() == 2) {
+                "解放中に届いた再試行が消失 attempts=${attempts.get()} terminated=$terminated"
+            }
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun stalledSurfaceReattachKeepsLatestValidSurface() {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "probe", "probe")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val texture = android.graphics.SurfaceTexture(0)
+        val newSurface = android.view.Surface(texture)
+        try {
+            check(newSurface.isValid) { "試験用Surfaceが無効" }
+            owner.executeControl {
+                entered.countDown()
+                check(resume.await(8, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(!session.onSelectTrack(android.media.tv.TvTrackInfo.TYPE_AUDIO, "first"))
+            val detached = session.onSetSurface(null)
+            val invalidSurface = android.view.Surface(texture)
+            check(!session.onSetSurface(invalidSurface))
+            invalidSurface.release()
+            val attached = session.onSetSurface(newSurface)
+            check(!attached)
+            resume.countDown()
+            owner.callControl(5_000L) {
+                val current = ReflectionHelpers.getField<android.view.Surface?>(session, "surface")
+                check(current === newSurface) { "新しいSurfaceが消失 detached=$detached attached=$attached valid=${newSurface.isValid} current=$current" }
+            }
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+            newSurface.release()
+            texture.release()
+        }
+    }
+
+
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
