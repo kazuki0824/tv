@@ -2041,6 +2041,16 @@ class TvProviderWriterProgramsTest {
         val withVideoMetadata = ProgramVideoMetadataPolicy.merge(listOf(p), metadata)
         val first = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, withVideoMetadata, allowedServiceKeys = null)
         check(first.inserted == 1)
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == 1280,
+        )
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == 720,
+        )
         var providerData =
             store.programs.values
                 .single()
@@ -2052,6 +2062,16 @@ class TvProviderWriterProgramsTest {
         val mergedLaterEit = ProgramVideoMetadataPolicy.merge(listOf(laterEitRecord), metadata)
         val updated = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, mergedLaterEit, allowedServiceKeys = null)
         check(updated.updated == 1)
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == 1280,
+        )
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == 720,
+        )
         providerData =
             store.programs.values
                 .single()
