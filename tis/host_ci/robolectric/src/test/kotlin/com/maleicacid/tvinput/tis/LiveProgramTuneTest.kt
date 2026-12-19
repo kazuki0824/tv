@@ -1057,6 +1057,11 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun overlappingReleaseRetrySurvivesFirstFailure() {
+        verifyOverlappingReleaseRetry(tifRelease = false)
+        verifyOverlappingReleaseRetry(tifRelease = true)
+    }
+
+    private fun verifyOverlappingReleaseRetry(tifRelease: Boolean) {
         val context = RuntimeEnvironment.getApplication()
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -1080,7 +1085,7 @@ class LiveProgramTuneTest {
             val first = Thread { session.onRelease() }
             first.start()
             check(entered.await(5, TimeUnit.SECONDS))
-            session.retryReleaseIfPending()
+            if (tifRelease) session.onRelease() else session.retryReleaseIfPending()
             resume.countDown()
             first.join()
             val terminated = owner.awaitTermination(2, TimeUnit.SECONDS)
