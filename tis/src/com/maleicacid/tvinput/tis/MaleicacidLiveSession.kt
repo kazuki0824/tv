@@ -531,11 +531,21 @@ class MaleicacidLiveSession(
     private fun handleAcceptedTuneFailure(
         channelUri: Uri,
         failure: Throwable,
+    ) = handleAcceptedTuneFailure(channelUri, failure, retry = false)
+
+    private fun handleAcceptedTuneFailure(
+        channelUri: Uri,
+        failure: Throwable,
+        retry: Boolean,
     ) {
         synchronized(tuneRequestLock) {
             val canPreserveReplacement =
-                failure is RetriedTuneRejected ||
-                    (failure is TunerController.SectionOpenDenied && failure.suppressed.isEmpty())
+                when (failure) {
+                    is RetriedTuneRejected -> true
+                    is TunerController.SectionOpenDenied -> failure.suppressed.isEmpty()
+                    is TunerController.InitialSectionSetupFailed -> retry && failure.suppressed.isEmpty()
+                    else -> false
+                }
             if (canPreserveReplacement && pendingTuneUri != null && !releaseOnce.get()) {
                 return
             }
@@ -651,7 +661,7 @@ class MaleicacidLiveSession(
         }
         if (returned) {
             // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-            runCatching { tuneLiveChannel(uri, retry = true) }.onFailure { handleAcceptedTuneFailure(uri, it) }
+            runCatching { tuneLiveChannel(uri, retry = true) }.onFailure { handleAcceptedTuneFailure(uri, it, retry = true) }
         } else {
             if (failure != null) denied.addSuppressed(failure)
             handleAcceptedTuneFailure(uri, denied)
