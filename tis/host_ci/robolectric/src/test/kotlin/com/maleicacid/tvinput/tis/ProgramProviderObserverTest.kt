@@ -3,7 +3,9 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentValues
+import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
+import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
 import com.maleicacid.tvinput.common.ServiceKey
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,7 +64,8 @@ class ProgramProviderObserverTest {
                 ): Result<Int> = error("予期しないチャンネル更新")
             }
         val coordinator = ProgramPublishCoordinator(TvProviderWriter("provider-burst-test", store, testOnly = true))
-        ReflectionHelpers.setField(session, "programPublishCoordinator", coordinator)
+        val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
+        ReflectionHelpers.setField(publisher, "coordinator", coordinator)
         val snapshot =
             ProgramPublishSnapshot(
                 discoveryProfile = 0,
@@ -84,14 +87,18 @@ class ProgramProviderObserverTest {
             )
 
         fun consumeProviderNotification() {
-            ReflectionHelpers.callInstanceMethod<Unit>(
-                session,
-                "publishLivePrograms",
-                ReflectionHelpers.ClassParameter.from(List::class.java, emptyList<Any>()),
-                ReflectionHelpers.ClassParameter.from(ProgramPublishSnapshot::class.java, snapshot),
-                ReflectionHelpers.ClassParameter.from(ServiceKey::class.java, null),
+            publisher.submit(
+                LiveProgramPublisher.Input(
+                    snapshot,
+                    service,
+                    AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                    ServicePolicyEvaluator.evaluateLive(null, service),
+                    emptyMap(),
+                ),
             )
+            awaitLivePublication()
         }
+        consumeProviderNotification()
 
         val observer = ReflectionHelpers.getField<android.database.ContentObserver>(session, "programProviderObserver")
         val entered = CountDownLatch(1)
@@ -106,7 +113,9 @@ class ProgramProviderObserverTest {
                 check(unblock.await(5, TimeUnit.SECONDS))
             }
             check(entered.await(5, TimeUnit.SECONDS))
+            val before = executor.queue.size
             repeat(128) { observer.onChange(false) }
+            check(executor.queue.size == before + 1)
             check(!released.get() && dirty.get() && reads.get() == 1)
             unblock.countDown()
             executor.callControl(5_000L) {

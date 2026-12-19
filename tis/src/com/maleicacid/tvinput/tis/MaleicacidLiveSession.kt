@@ -24,7 +24,6 @@ import com.maleicacid.tvinput.aribsi.SiParseStatus
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
-import com.maleicacid.tvinput.db.ProgramRecord
 import java.util.concurrent.atomic.AtomicBoolean
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
@@ -46,12 +45,7 @@ class MaleicacidLiveSession(
     private val tunerController = TunerController(serviceContext, inputId, sessionId = sessionId, sessionContext = sessionContext)
     private val casController =
         CasController(mediaCasFactory = FrameworkMediaCasBridgeFactory(serviceContext, sessionId))
-    private val eventModelMapper =
-        com.maleicacid.tvinput.aribsi
-            .EventModelMapper()
-    private val tvProviderWriter = TvProviderWriter(serviceContext, inputId)
     private val currentProgramRatingResolver = CurrentProgramRatingResolver(appContext)
-    private val programPublishCoordinator = ProgramPublishCoordinator(tvProviderWriter)
     private val releaseOnce = AtomicBoolean(false)
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
@@ -59,10 +53,24 @@ class MaleicacidLiveSession(
     // 完全登録の印ではなく、部分成功も含めたunregister義務。登録失敗はaccepted tune失敗で回収する。
     private var programObserverRegistered = false
     private val programProviderDirty = AtomicBoolean(false)
+    private val programRatingRefreshQueued = AtomicBoolean(false)
+    private val programPublisher =
+        LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
+            enqueueSessionAction(control = true) {
+                if (input.tuneGeneration == currentGeneration && currentService == input.service) {
+                    reevaluateProviderRating()
+                }
+            }
+        }
     private val programProviderObserver =
         object : android.database.ContentObserver(null) {
             override fun onChange(selfChange: Boolean) {
                 programProviderDirty.set(true)
+                if (releaseOnce.get() || !programRatingRefreshQueued.compareAndSet(false, true)) return
+                sessionExecutor.executeOrderedCallback(releaseOnce::get, ::handleSubmissionFailure) {
+                    programRatingRefreshQueued.set(false)
+                    reevaluateProviderRating()
+                }
             }
         }
 
@@ -500,6 +508,7 @@ class MaleicacidLiveSession(
     }
 
     private fun prepareSessionForTune(channelUri: Uri) {
+        programPublisher.reset()
         lastPlaybackGateDiagnostic = null
         notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_TUNING)
         playbackState = PlaybackStartState.Idle
@@ -515,7 +524,6 @@ class MaleicacidLiveSession(
         clearTemporaryUnblocks()
         lastParentalAccessState = ParentalAccessState.UNKNOWN
         lastBlockedRating = null
-        programPublishCoordinator.reset()
         registerProgramProviderObserver()
         preferredAudioTrackId = null
         audioFallbackDisabled = false
@@ -1569,26 +1577,50 @@ class MaleicacidLiveSession(
         return false
     }
 
-    private fun reevaluateParentalControls(unblockResponse: Boolean = false) {
+    private fun reevaluateProviderRating() {
+        val service = currentService ?: return
+        if (tvInputManager?.isParentalControlsEnabled != true) return
+        val authority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, service)
+        if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
+            authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
+        ) {
+            reevaluateParentalControls(skipUnchanged = true)
+        }
+    }
+
+    private fun reevaluateParentalControls(
+        unblockResponse: Boolean = false,
+        skipUnchanged: Boolean = false,
+    ) {
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
+                if (skipUnchanged && isAlreadyStoppedForRating(decision.rating)) return
                 rememberBlockedContent(decision.rating)
                 stopPlaybackForBlockedContent(decision.rating)
             }
 
             ContentAccessDecision.Allow -> {
+                val retry = !skipUnchanged || lastParentalAccessState != ParentalAccessState.ALLOWED
                 notifyAllowedContent(unblockResponse)
-                latestService?.let { service ->
-                    playbackState = PlaybackStartTransitions.allowRetry(playbackState)
-                    maybeStartPlayback(service)
+                if (retry) {
+                    latestService?.let { service ->
+                        playbackState = PlaybackStartTransitions.allowRetry(playbackState)
+                        maybeStartPlayback(service)
+                    }
                 }
             }
 
             is ContentAccessDecision.HoldPrevious -> {
-                holdPreviousParentalAccessState(decision.reason)
+                if (!skipUnchanged || !isAlreadyStoppedForRating(lastBlockedRating)) {
+                    holdPreviousParentalAccessState(decision.reason)
+                }
             }
         }
     }
+
+    private fun isAlreadyStoppedForRating(rating: TvContentRating?): Boolean =
+        rating != null && lastParentalAccessState == ParentalAccessState.BLOCKED &&
+            lastBlockedRating == rating && playbackState == PlaybackStartState.Stopped
 
     private fun exactVideoFormatForTrack(
         service: AribService,
@@ -1636,20 +1668,15 @@ class MaleicacidLiveSession(
         val key = currentService ?: return
         val now = System.currentTimeMillis()
         val transaction = latestLiveSnapshot?.programs ?: return
-        val records =
-            eventModelMapper.toProgramRecords(
-                profile = transaction.discoveryProfile,
-                events =
-                    transaction.events.filter { event ->
-                        ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)
-                    },
-                semanticFactsByServiceKey = transaction.semanticFactsByServiceKey,
-                malformedCaDescriptorCountByServiceKey = transaction.malformedCaDescriptorCountByServiceKey,
-                ratingProfileByServiceKey = mapOf(key to currentRatingProfile),
-            )
-        if (records.isEmpty()) return
-        rememberVideoMetadata(records, info)
-        publishLivePrograms(applyLatestVideoMetadata(records), transaction, onlyService = key)
+        val updatedKeys =
+            transaction.events
+                .mapNotNull { event ->
+                    val identity = event.stableIdentity ?: return@mapNotNull null
+                    if (!ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) return@mapNotNull null
+                    latestVideoMetadataByProgramKey[identity] = info
+                    identity
+                }.toSet()
+        if (updatedKeys.isNotEmpty()) requestProgramPublication(updatedKeys)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1678,75 +1705,20 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun publishLiveProgramSnapshot() {
-        val key = currentService ?: return
-        val transaction = latestLiveSnapshot?.programs ?: return
-        val ratingProfiles =
-            transaction.events
-                .map { it.serviceKey }
-                .filter {
-                    it.originalNetworkId == key.originalNetworkId && it.transportStreamId == key.transportStreamId
-                }.associateWith { currentRatingProfile }
-        val records =
-            eventModelMapper.toProgramRecords(
-                profile = transaction.discoveryProfile,
-                events = transaction.events,
-                semanticFactsByServiceKey = transaction.semanticFactsByServiceKey,
-                malformedCaDescriptorCountByServiceKey = transaction.malformedCaDescriptorCountByServiceKey,
-                ratingProfileByServiceKey = ratingProfiles,
-            )
-        publishLivePrograms(applyLatestVideoMetadata(records), transaction)
-    }
+    private fun publishLiveProgramSnapshot() = requestProgramPublication(null)
 
-    private fun rememberVideoMetadata(
-        records: List<ProgramRecord>,
-        info: PlaybackPipeline.VideoFormatInfo,
-    ) {
-        records.forEach { record ->
-            latestVideoMetadataByProgramKey[ProgramVideoMetadataPolicy.key(record)] = info
-        }
-    }
-
-    private fun applyLatestVideoMetadata(records: List<ProgramRecord>): List<ProgramRecord> =
-        ProgramVideoMetadataPolicy.merge(records, latestVideoMetadataByProgramKey)
-
-    @Suppress("ReturnCount")
-    private fun publishLivePrograms(
-        records: List<ProgramRecord>,
-        snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot,
-        onlyService: ServiceKey? = null,
-    ) {
-        if (programProviderDirty.getAndSet(false)) programPublishCoordinator.invalidateProviderState()
-        val decision = currentServicePolicy()
-        if (onlyService != null && !decision.registrationReady) return
-        val excluded =
-            currentService.takeIf {
-                decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.UNSUPPORTED ||
-                    decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.INVALID
-            }
-        val allowed =
-            onlyService?.let { setOf(it) } ?: excluded?.let { key ->
-                (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey })
-                    .filterNot { it == key }
-                    .toSet()
-            }
-        val pfNotBroadcast = snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys
-        val result =
-            programPublishCoordinator.publishWithUpdates(
-                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
-                allPrograms = records,
-                updateWindows =
-                    if (onlyService == null) {
-                        snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow)
-                    } else {
-                        emptyList()
-                    },
-                allowedServiceKeys = allowed,
-                pfNotBroadcast = pfNotBroadcast,
-            )
-        if (result.failures.isNotEmpty()) {
-            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "live Programs 更新失敗=${result.failures}")
-        }
+    private fun requestProgramPublication(videoKeys: Set<String>?) {
+        programPublisher.submit(
+            LiveProgramPublisher.Input(
+                snapshot = latestLiveSnapshot?.programs ?: return,
+                service = currentService ?: return,
+                profile = currentRatingProfile,
+                decision = currentServicePolicy(),
+                video = latestVideoMetadataByProgramKey.toMap(),
+                videoKeys = videoKeys,
+                tuneGeneration = currentGeneration,
+            ),
+        )
     }
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
@@ -1838,6 +1810,7 @@ class MaleicacidLiveSession(
     }
 
     private fun releaseOnSessionExecutor() {
+        programPublisher.reset()
         surface = null
         currentChannelUri = null
         synchronized(tuneRequestLock) { pendingTuneUri = null }
