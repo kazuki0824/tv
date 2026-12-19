@@ -23,7 +23,7 @@ internal class LiveProgramPublisher(
     private val released: AtomicBoolean,
     private val providerDirty: AtomicBoolean,
     private val onPublished: (Input) -> Unit = {},
-) : Runnable {
+) {
     data class Input(
         val snapshot: ProgramPublishSnapshot,
         val service: ServiceKey,
@@ -36,6 +36,7 @@ internal class LiveProgramPublisher(
 
     @Volatile private var generation = Any()
     private var pending: Input? = null
+    private var queued: Runnable? = null
 
     private data class DeletionCoverage(
         val profile: Int,
@@ -58,7 +59,8 @@ internal class LiveProgramPublisher(
         generation = Any()
         pending = null
         deletionCoverage.clear()
-        worker.remove(this)
+        queued?.let(worker::remove)
+        queued = null
     }
 
     @Synchronized
@@ -84,7 +86,14 @@ internal class LiveProgramPublisher(
             pending?.let {
                 if (it.videoKeys == null) it.copy(snapshot = retainDeletionWindows(it.snapshot)) else it
             }
-        if (previous == null) worker.execute(this)
+        // 置換後の入力は提出し直した順序に置き、先に並んだ他Sessionの入力を追い越さない。
+        queued?.let(worker::remove)
+        val task =
+            object : Runnable {
+                override fun run() = publishPending(this)
+            }
+        queued = task
+        worker.execute(task)
     }
 
     // 完成したactual p/fだけを削除根拠とする。不完全版は範囲を保持するだけとする。
@@ -124,10 +133,13 @@ internal class LiveProgramPublisher(
         return latest.copy(updateWindows = latest.updateWindows.filterNot { it.serviceKey in retained } + windows)
     }
 
-    override fun run() {
+    private fun publishPending(task: Runnable) {
         val input =
             synchronized(this) {
-                val next = pending ?: return
+                // queueから取得済みでも、未着手のうちに置換されたtaskなら何もしない。
+                if (queued !== task) return
+                val next = checkNotNull(pending)
+                queued = null
                 pending = null
                 if (next.videoKeys == null) {
                     next.snapshot.updateWindows.filter { it.deletionAuthoritative }.forEach {
