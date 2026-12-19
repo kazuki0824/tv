@@ -310,33 +310,35 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 60_000)
     fun publicationCompletionReevaluatesBlockedUnratedProgram() {
-        verifyPublicationRating(partialFailure = false)
-        verifyPublicationRating(partialFailure = true)
-        verifyPublicationRating(partialFailure = false, fromUnknown = true)
-        verifyPublicationRating(partialFailure = false, videoUpdate = true)
+        for (publication in RatingPublication.entries) verifyPublicationRating(publication)
+        verifyUnrelatedProviderNotificationWithParentalControlsDisabled()
         for (replacement in RatingReplacement.entries) {
             for (blockRated in listOf(false, true)) {
-                verifyPublicationRating(partialFailure = false, replacement = replacement, blockRated = blockRated)
+                verifyPublicationRating(RatingPublication.COMPLETE, replacement, blockRated)
             }
         }
     }
+
+    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE }
 
     private enum class RatingReplacement { RETUNE, NEW_SESSION }
 
     // 公開前後の同じ選局と通知順序を一つの試験として維持する。
     @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
     private fun verifyPublicationRating(
-        partialFailure: Boolean,
-        fromUnknown: Boolean = false,
-        videoUpdate: Boolean = false,
+        publication: RatingPublication,
         replacement: RatingReplacement? = null,
-        blockRated: Boolean = videoUpdate,
+        blockRated: Boolean = publication == RatingPublication.VIDEO,
     ) {
+        val partialFailure = publication == RatingPublication.PARTIAL
+        val fromUnknown = publication == RatingPublication.UNKNOWN
+        val videoUpdate = publication == RatingPublication.VIDEO
+        val fillDataQueue = publication == RatingPublication.FULL_QUEUE
         val application = RuntimeEnvironment.getApplication()
         val provider =
             ChannelOnlyProvider("rating").apply {
                 retainCurrentRating = true
-                notifyProgramWrites = replacement != null
+                notifyProgramWrites = replacement != null || fillDataQueue
             }
         val batches = AtomicInteger()
         if (partialFailure) {
@@ -457,7 +459,7 @@ class LiveProgramTuneTest {
                         session,
                         "reevaluateParentalControls",
                         ClassParameter.from(Boolean::class.javaPrimitiveType, false),
-                        ClassParameter.from(Boolean::class.javaPrimitiveType, !videoUpdate),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
                     check(access == if (blockRated) "ALLOWED" else "BLOCKED")
@@ -512,14 +514,22 @@ class LiveProgramTuneTest {
                             active,
                             "reevaluateParentalControls",
                             ClassParameter.from(Boolean::class.javaPrimitiveType, false),
-                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
                         )
                         val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
                         check(access == if (blockRated) "ALLOWED" else "BLOCKED")
                     }
                     activeOwner
                 }
-            resume.countDown()
+            if (fillDataQueue) {
+                withFullDataQueue(active, currentOwner) {
+                    resume.countDown()
+                    awaitLivePublication()
+                    check(!ReflectionHelpers.getField<AtomicBoolean>(active, "releaseOnce").get())
+                }
+            } else {
+                resume.countDown()
+            }
             awaitPublicationNotification(currentOwner)
             currentOwner.callControl(5_000L) {
                 if (partialFailure) check(batches.get() > 1 && provider.writtenChannelIds.size in 1 until 65)
@@ -541,6 +551,7 @@ class LiveProgramTuneTest {
                     check("START_RESULT" in diagnostic) { diagnostic }
                 }
             }
+            if (blockRated) verifyRepeatedProviderNotificationsDoNotStopAgain(active, currentOwner)
         } finally {
             resume.countDown()
             active.onRelease()
@@ -548,6 +559,71 @@ class LiveProgramTuneTest {
             check(activeOwner.awaitTermination(5, TimeUnit.SECONDS))
             surface.release()
             texture.release()
+        }
+    }
+
+    private fun verifyUnrelatedProviderNotificationWithParentalControlsDisabled() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("provider-queue")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val session = MaleicacidLiveSession(context, context, "provider-queue", "provider-queue")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) { Unit }
+            withFullDataQueue(session, owner) {
+                context.contentResolver.notifyChange(TvContract.buildChannelUri(1L), null)
+                check(!ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+            }
+            awaitPublicationNotification(owner)
+            check(session.onTune(TvContract.buildChannelUri(1L)))
+        } finally {
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun withFullDataQueue(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        whileBlocked: () -> Unit,
+    ) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        owner.executeControl {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        val drained = CountDownLatch(1)
+        try {
+            check(entered.await(5, TimeUnit.SECONDS))
+            repeat(63) { session.onAppPrivateCommand("fill-data-queue", null) }
+            owner.execute { drained.countDown() }
+            whileBlocked()
+        } finally {
+            resume.countDown()
+        }
+        check(drained.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun verifyRepeatedProviderNotificationsDoNotStopAgain(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+    ) {
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val generation = pipeline.currentPlaybackGenerationForTest()
+        val resolver = RuntimeEnvironment.getApplication().contentResolver
+        repeat(2) {
+            resolver.notifyChange(TvContract.buildChannelUri(1), null)
+            resolver.notifyChange(TvContract.buildProgramUri(3001), null)
+            owner.callControl(5_000L) {
+                check(pipeline.currentPlaybackGenerationForTest() == generation)
+                val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                check(state == PlaybackStartState.Stopped)
+            }
         }
     }
 
