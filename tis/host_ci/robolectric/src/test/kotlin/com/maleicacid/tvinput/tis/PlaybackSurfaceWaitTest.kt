@@ -414,6 +414,26 @@ class PlaybackSurfaceWaitTest {
             check(published.last().isEmpty() && selected.last() == null && selectedVideo.last() == null)
             check(subtitleIntentId(session) == subtitleId && input.isCurrent)
             val count = published.size
+            val selectionCount = selected.size
+            session.onSetCaptionEnabled(false)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
+            check(selected.size == selectionCount && published.size == count)
+            check(!session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, subtitleId))
+            val missingPcr =
+                eligible.semanticFactsByServiceKey
+                    .getValue(service.serviceKey)
+                    .copy(pcrPidResolved = false)
+            set(
+                session,
+                "latestLiveSnapshot",
+                eligible.copy(semanticFactsByServiceKey = mapOf(service.serviceKey to missingPcr)),
+            )
+            check(!session.onSelectTrack(TvTrackInfo.TYPE_VIDEO, videoId))
+            awaitSession(session)
+            check(published.size == count && selected.last() == null && selectedVideo.last() == null)
+            check(subtitleIntentId(session) == subtitleId)
+            set(session, "latestLiveSnapshot", ineligible)
             deliver(session, sourceId, management, generation = generation)
             val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
             ShadowSystemClock.advanceBy(Duration.ofMillis(due.triggerAtMs - SystemClock.elapsedRealtime()))
@@ -423,6 +443,13 @@ class PlaybackSurfaceWaitTest {
             deliver(session, sourceId, management, generation = generation)
             check(selectedVideo.takeLast(3) == listOf(videoId, null, videoId))
             check(selected.takeLast(3) == listOf(subtitleId, null, subtitleId))
+            set(session, "latestLiveSnapshot", ineligible)
+            check(session.onSetSurface(null))
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
+            check(subtitleIntent(session) == null)
+            set(session, "latestLiveSnapshot", eligible)
+            deliver(session, sourceId, management, generation = generation)
+            check(published.last().any { it.type == TvTrackInfo.TYPE_SUBTITLE } && selected.last() == null)
         }
     }
 

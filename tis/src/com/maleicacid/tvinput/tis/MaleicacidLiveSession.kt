@@ -375,11 +375,14 @@ class MaleicacidLiveSession(
         enqueueSessionAction(control = true) {
             captionEnabled = enabled
             captionController.setEnabled(enabled)
-            latestService?.let {
+            val service = latestService
+            if (service != null && currentServicePolicy().registrationReady) {
                 updateSubtitleSelection(
-                    tunerController.tracksFor(it.streams, currentDefaultComponentGroupTags(it.serviceKey)),
-                    it.streams,
+                    tunerController.tracksFor(service.streams, currentDefaultComponentGroupTags(service.serviceKey)),
+                    service.streams,
                 )
+            } else {
+                refreshPublishedTracks()
             }
         }
     }
@@ -903,7 +906,7 @@ class MaleicacidLiveSession(
         trackId: String?,
     ): Boolean {
         val service = latestService ?: return false
-        if (type == TvTrackInfo.TYPE_AUDIO && !currentServicePolicy().registrationReady) {
+        if ((type == TvTrackInfo.TYPE_AUDIO || trackId != null) && !currentServicePolicy().registrationReady) {
             refreshPublishedTracks()
             return false
         }
