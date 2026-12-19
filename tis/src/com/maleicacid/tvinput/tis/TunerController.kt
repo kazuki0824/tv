@@ -631,14 +631,12 @@ class TunerController(
 
     fun tuneForLive(
         channelUri: Uri,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
     ): TuneOutcome =
         callOnController {
             tuneForLiveOnController(
                 channelUri,
                 afterOldSectionFiltersClosed,
-                onInitialSectionOpenAttempt,
             )
         }
 
@@ -646,7 +644,6 @@ class TunerController(
     private fun tuneForLiveOnController(
         channelUri: Uri,
         afterOldSectionFiltersClosed: (() -> Unit)?,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(
@@ -667,7 +664,6 @@ class TunerController(
             resolved,
             eitPfActualOnly = false,
             afterOldSectionFiltersClosed = afterOldSectionFiltersClosed,
-            onInitialSectionOpenAttempt = onInitialSectionOpenAttempt,
         )
     }
 
@@ -1150,7 +1146,6 @@ class TunerController(
         channel: ResolvedChannel,
         eitPfActualOnly: Boolean,
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(false, Tuner.RESULT_UNKNOWN_ERROR, channel, tuneGeneration, "Tuner.close失敗後は資源解放未確定のため再選局不可")
@@ -1199,7 +1194,7 @@ class TunerController(
                 return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, e.message.orEmpty())
             } ?: return cancelledSetupTune()
         return if (result == Tuner.RESULT_SUCCESS) {
-            initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly, onInitialSectionOpenAttempt)
+            initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly)
             if (tuneAccepted) {
                 TuneOutcome(true, result, channel, tuneGeneration)
             } else {
@@ -1263,18 +1258,12 @@ class TunerController(
         channel: ResolvedChannel?,
         generation: Long,
         eitPfActualOnly: Boolean,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
         tuneGeneration = generation
         completeTuneInitialization(
             prepare = {
-                prepareInitialSectionFiltersOnController(
-                    generation,
-                    eitPfActualOnly,
-                    forLive = channel?.uri != null,
-                    onInitialSectionOpenAttempt = onInitialSectionOpenAttempt,
-                )
+                prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null)
             },
             commit = {
                 if (isSetupCancelled()) return@completeTuneInitialization
@@ -1293,7 +1282,6 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean,
         forLive: Boolean,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ) {
         initialSectionPids.forEach { pid ->
             if (isSetupCancelled()) return
@@ -1305,7 +1293,6 @@ class TunerController(
                         generation,
                         eitPfActualOnly,
                         requiredAtTune = !optionalEit,
-                        onInitialSectionOpenAttempt = onInitialSectionOpenAttempt.takeUnless { optionalEit },
                     )
                 }
             if (isSetupCancelled()) return
@@ -1400,7 +1387,6 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
         requiredAtTune: Boolean = false,
-        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
     ): SectionFilterHandle {
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
@@ -1452,10 +1438,8 @@ class TunerController(
         try {
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
-                onInitialSectionOpenAttempt?.invoke(false)
                 val attemptStartedAt = if (requiredAtTune) System.nanoTime() else 0L
                 val filter = openSectionFilterObject(tunerInstance, pid, callback)
-                if (filter == null) onInitialSectionOpenAttempt?.invoke(true)
                 if (filter != null) {
                     artifacts += SectionFilterArtifact(filter)
                     hasSectionFilterLease = true
@@ -1748,9 +1732,12 @@ class TunerController(
         dynamicPmtPids.retainAll(sectionFilterHandles.keys)
         dynamicEcmPids.retainAll(sectionFilterHandles.keys)
         dynamicEmmPids.retainAll(sectionFilterHandles.keys)
+        if (sectionFilterHandles.values.none { it.filterObjectCount > 0 }) {
+            // stopに失敗してもclose済みなら枠は返却済み。失敗自体は呼出元に返す。
+            if (terminal && hasSectionFilterLease) terminalSectionFiltersReturnedAtNanos = System.nanoTime()
+            hasSectionFilterLease = false
+        }
         failure?.let { throw it }
-        if (terminal && hasSectionFilterLease) terminalSectionFiltersReturnedAtNanos = System.nanoTime()
-        hasSectionFilterLease = false
     }
 
     private fun updateDynamicSectionFiltersOnController(
