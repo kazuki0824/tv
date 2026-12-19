@@ -53,19 +53,12 @@ class MaleicacidLiveSession(
     // 完全登録の印ではなく、部分成功も含めたunregister義務。登録失敗はaccepted tune失敗で回収する。
     private var programObserverRegistered = false
     private val programProviderDirty = AtomicBoolean(false)
+    private val programRatingRefreshQueued = AtomicBoolean(false)
     private val programPublisher =
         LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
             enqueueSessionAction {
-                if (input.tuneGeneration == currentGeneration && currentService == input.service &&
-                    tvInputManager?.isParentalControlsEnabled == true
-                ) {
-                    val authority =
-                        currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService)
-                    if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
-                        authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
-                    ) {
-                        reevaluateParentalControls(retryUnchangedAllowed = false)
-                    }
+                if (input.tuneGeneration == currentGeneration && currentService == input.service) {
+                    reevaluateProviderRating()
                 }
             }
         }
@@ -73,6 +66,11 @@ class MaleicacidLiveSession(
         object : android.database.ContentObserver(null) {
             override fun onChange(selfChange: Boolean) {
                 programProviderDirty.set(true)
+                if (releaseOnce.get() || !programRatingRefreshQueued.compareAndSet(false, true)) return
+                enqueueSessionAction {
+                    programRatingRefreshQueued.set(false)
+                    reevaluateProviderRating()
+                }
             }
         }
 
@@ -1577,6 +1575,17 @@ class MaleicacidLiveSession(
         clearTemporaryUnblocks()
         android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "一時解除の失効通知を予約できないため解除を取り消します")
         return false
+    }
+
+    private fun reevaluateProviderRating() {
+        val service = currentService ?: return
+        if (tvInputManager?.isParentalControlsEnabled != true) return
+        val authority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, service)
+        if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
+            authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
+        ) {
+            reevaluateParentalControls(retryUnchangedAllowed = false)
+        }
     }
 
     private fun reevaluateParentalControls(
