@@ -40,7 +40,7 @@ internal class LiveProgramPublisher(
     private data class DeletionCoverage(
         val profile: Int,
         val acquisitions: Map<TsPid, Long>,
-        val window: AribEpgUpdateWindow,
+        val windows: List<AribEpgUpdateWindow>,
     )
 
     // 未着手または不完全版で公開できなかった範囲。正本キーは次の完成版から取得する。
@@ -101,21 +101,22 @@ internal class LiveProgramPublisher(
         }
         latest.updateWindows.filter { it.deletionAuthoritative }.forEach { window ->
             val sources = acquisitions[window.serviceKey] ?: return@forEach
-            val prior = deletionCoverage[window.serviceKey]?.window
-            val combined =
-                if (prior == null) {
-                    window
+            val prior = deletionCoverage[window.serviceKey]?.windows.orEmpty()
+            val combined = mutableListOf<AribEpgUpdateWindow>()
+            (prior + window).sortedBy { it.windowStartMillis }.forEach { next ->
+                val last = combined.lastOrNull()
+                if (last != null && next.windowStartMillis <= last.windowEndMillis) {
+                    combined[combined.lastIndex] = last.copy(windowEndMillis = maxOf(last.windowEndMillis, next.windowEndMillis))
                 } else {
-                    window.copy(
-                        windowStartMillis = minOf(prior.windowStartMillis, window.windowStartMillis),
-                        windowEndMillis = maxOf(prior.windowEndMillis, window.windowEndMillis),
-                    )
+                    combined += next
                 }
+            }
             deletionCoverage[window.serviceKey] = DeletionCoverage(latest.discoveryProfile, sources, combined)
         }
         val windows =
-            latest.authoritativeProgramKeysByService.mapNotNull { (key, keys) ->
-                deletionCoverage[key]?.window?.copy(validProgramStableIdentities = keys.sorted())
+            latest.authoritativeProgramKeysByService.flatMap { (key, keys) ->
+                val validKeys = keys.sorted()
+                deletionCoverage[key]?.windows.orEmpty().map { it.copy(validProgramStableIdentities = validKeys) }
             }
         // acquisitionを持たない従来の入力の範囲もそのまま公開する。
         val retained = windows.mapTo(hashSetOf()) { it.serviceKey }
@@ -202,7 +203,12 @@ internal class LiveProgramPublisher(
                     snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
             )
         if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "live Programs 更新失敗=${result.failures}")
-        if (input.videoKeys == null && result.changed > 0 && canWrite()) onPublished(input)
+        // 後続バッチが失敗しても、視聴中の局には先行バッチが反映済みの場合がある。
+        val possiblyPartial =
+            result.failures.any {
+                it.serviceKey == key && it.operation in setOf("program-insert", "program-update", "program-batch")
+            }
+        if (input.videoKeys == null && (result.changed > 0 || possiblyPartial) && canWrite()) onPublished(input)
     }
 
     private companion object {
