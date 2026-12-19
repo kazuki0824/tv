@@ -146,7 +146,7 @@ class LiveProgramTuneTest {
                 val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
                 val worker =
                     ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
-                check(worker.queue.count { it === publisher } == 1)
+                check(worker.queue.single() === ReflectionHelpers.getField<Runnable>(publisher, "queued"))
                 check(session.onTune(TvContract.buildChannelUri(1L)))
                 executor.callControl(5_000L) {
                     check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
@@ -726,6 +726,55 @@ class LiveProgramTuneTest {
             resume.countDown()
             publisher.reset()
         }
+        verifyPublicationOrderAcrossSessions()
+    }
+
+    private fun verifyPublicationOrderAcrossSessions() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("fifo").apply { recordIntervals = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val a = LiveProgramPublisher(context, "fifo", AtomicBoolean(), AtomicBoolean())
+        val b = LiveProgramPublisher(context, "fifo", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val sample = full.programs.events.single { it.serviceKey == key }
+        val initial =
+            LiveProgramPublisher.Input(
+                full.programs,
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+
+        fun version(minutes: Long): LiveProgramPublisher.Input {
+            val event = sample.copy(durationMillis = minutes * 60_000L)
+            return initial.copy(snapshot = full.programs.copy(events = listOf(event)))
+        }
+
+        val worker = ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
+        val blocked = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        try {
+            worker.execute {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(blocked.await(5, TimeUnit.SECONDS))
+            a.submit(version(1))
+            b.submit(version(2))
+            a.submit(version(3))
+            check(worker.queue.size == 2)
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.intervals == listOf(120_000L, 180_000L)) { "公開順=${provider.intervals}" }
+        } finally {
+            resume.countDown()
+            a.reset()
+            b.reset()
+        }
     }
 
     @Test(timeout = 30_000)
@@ -1098,6 +1147,8 @@ class LiveProgramTuneTest {
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
+        val intervals = mutableListOf<Long>()
+        var recordIntervals = false
         var retainOldProgram = false
         var trackBatchRows = false
         val batchRows = mutableMapOf<Long, ByteArray>()
@@ -1227,6 +1278,11 @@ class LiveProgramTuneTest {
             }
             if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+            if (recordIntervals) {
+                intervals +=
+                    program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
+                    program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+            }
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
             val id = 1000L + writtenChannelIds.size
