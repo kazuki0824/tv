@@ -108,7 +108,7 @@ class LiveProgramTuneTest {
             }
         } finally {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
-            session.onRelease()
+            session.releaseAndAwait()
         }
     }
 
@@ -1019,6 +1019,168 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun blockedOwnerDoesNotDelayReleaseOrNeedAnotherRequest() {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "terminal", "terminal")
+        val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        executor.executeControl {
+            entered.countDown()
+            check(resume.await(15, TimeUnit.SECONDS))
+        }
+        try {
+            check(entered.await(5, TimeUnit.SECONDS))
+            val type = android.media.tv.TvTrackInfo.TYPE_AUDIO
+            check(!session.onSelectTrack(type, "first"))
+            val returned = CountDownLatch(1)
+            val caller =
+                java.util.concurrent.FutureTask {
+                    check(!session.onSelectTrack(type, "second"))
+                    check(!session.onSetSurface(null))
+                    repeat(2) { session.onRelease() }
+                    returned.countDown()
+                }
+            Thread(caller).start()
+            check(returned.await(1, TimeUnit.SECONDS))
+            caller.get(1, TimeUnit.SECONDS)
+            check(!session.onTune(TvContract.buildChannelUri(1L)))
+            check(!executor.isShutdown)
+        } finally {
+            resume.countDown()
+        }
+        check(executor.awaitTermination(5, TimeUnit.SECONDS))
+        val cleanup = ReflectionHelpers.getField<ResourceCleanup>(session, "releaseCleanup")
+        cleanup.requireComplete()
+    }
+
+    @Test(timeout = 30_000)
+    fun overlappingReleaseRetrySurvivesFirstFailure() {
+        verifyOverlappingReleaseRetry(tifRelease = false)
+        verifyOverlappingReleaseRetry(tifRelease = true)
+    }
+
+    private fun verifyOverlappingReleaseRetry(tifRelease: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val wrapper =
+            object : android.content.ContextWrapper(context) {
+                override fun getApplicationContext(): android.content.Context = this
+
+                override fun unregisterReceiver(receiver: android.content.BroadcastReceiver) {
+                    if (attempts.incrementAndGet() == 1) {
+                        entered.countDown()
+                        check(resume.await(8, TimeUnit.SECONDS))
+                        error("一度だけ登録解除に失敗")
+                    }
+                    super.unregisterReceiver(receiver)
+                }
+            }
+        val session = MaleicacidLiveSession(wrapper, context, "probe", "probe")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        try {
+            val first = Thread { session.onRelease() }
+            first.start()
+            check(entered.await(5, TimeUnit.SECONDS))
+            if (tifRelease) session.onRelease() else session.retryReleaseIfPending()
+            resume.countDown()
+            first.join()
+            val terminated = owner.awaitTermination(2, TimeUnit.SECONDS)
+            check(terminated && attempts.get() == 2) {
+                "解放中に届いた再試行が消失 attempts=${attempts.get()} terminated=$terminated"
+            }
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun stalledSurfaceReattachKeepsLatestValidSurface() {
+        for (replace in listOf(false, true)) {
+            verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = false)
+            verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = true)
+        }
+        verifyStartedSurfaceRequestTimesOut()
+    }
+
+    private fun verifyStartedSurfaceRequestTimesOut() {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "probe", "probe")
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val playback = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val texture = android.graphics.SurfaceTexture(0)
+        val surface = android.view.Surface(texture)
+        try {
+            check(surface.isValid && session.onSetSurface(surface))
+            playback.executeControl {
+                entered.countDown()
+                check(resume.await(8, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(!session.onSetSurface(null))
+            check(ReflectionHelpers.getField<android.view.Surface?>(session, "surface") == null)
+            check(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+            resume.countDown()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+            surface.release()
+            texture.release()
+        }
+    }
+
+    private fun verifyStalledSurfaceReattach(
+        replace: Boolean,
+        surfaceTimesOutFirst: Boolean,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "probe", "probe")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val texture = android.graphics.SurfaceTexture(0)
+        val newSurface = android.view.Surface(texture)
+        val previousSurface = android.view.Surface(texture)
+        try {
+            check(newSurface.isValid && previousSurface.isValid) { "試験用Surfaceが無効" }
+            check(session.onSetSurface(previousSurface))
+            owner.executeControl {
+                entered.countDown()
+                check(resume.await(8, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            if (!surfaceTimesOutFirst) check(!session.onSelectTrack(android.media.tv.TvTrackInfo.TYPE_AUDIO, "first"))
+            check(!session.onSetSurface(null))
+            val invalidSurface = android.view.Surface(texture)
+            check(!session.onSetSurface(invalidSurface))
+            invalidSurface.release()
+            if (replace) check(!session.onSetSurface(newSurface))
+            resume.countDown()
+            owner.callControl(5_000L) {
+                val current = ReflectionHelpers.getField<android.view.Surface?>(session, "surface")
+                check(
+                    current === (if (replace) newSurface else null),
+                ) { "Surface再適用失敗 surfaceTimesOutFirst=$surfaceTimesOutFirst replace=$replace current=$current" }
+            }
+            check(session.onSetSurface(newSurface))
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+            previousSurface.release()
+            newSurface.release()
+            texture.release()
+        }
+    }
+
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
@@ -1340,4 +1502,10 @@ internal fun awaitLivePublication() {
     val worker =
         ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
     worker.submit {}.get(10, TimeUnit.SECONDS)
+}
+
+internal fun MaleicacidLiveSession.releaseAndAwait() {
+    val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(this, "sessionExecutor")
+    onRelease()
+    check(executor.awaitTermination(5, TimeUnit.SECONDS))
 }

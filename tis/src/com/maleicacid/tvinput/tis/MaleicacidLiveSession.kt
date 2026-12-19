@@ -47,6 +47,10 @@ class MaleicacidLiveSession(
         CasController(mediaCasFactory = FrameworkMediaCasBridgeFactory(serviceContext, sessionId))
     private val currentProgramRatingResolver = CurrentProgramRatingResolver(appContext)
     private val releaseOnce = AtomicBoolean(false)
+    private val releaseScheduleLock = Any()
+    private var releaseScheduled = false
+    private var releaseRetryRequested = false
+    private val controlStalled = AtomicBoolean(false)
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
 
@@ -249,21 +253,40 @@ class MaleicacidLiveSession(
         }
     }
 
-    @Suppress("MaxLineLength")
-    private fun <T> runOnSessionExecutorBlocking(
-        cleanup: Boolean = false,
-        action: () -> T,
-    ): T =
-        try {
-            sessionExecutor.callControl(SESSION_CONTROL_WAIT_MS, cleanup = cleanup) {
-                check(cleanup || !releaseOnce.get()) { "解放中のownerへ通常controlを実行できません" }
-                action()
-            }
-        } catch (error: ControlResultUnknownException) {
-            releaseOnce.set(true)
-            sessionExecutor.executeCleanupControl { onRelease() }
-            throw error
+    // 未開始・解放済みの同期要求は待たずに拒否する。
+    @Suppress("ReturnCount")
+    private fun runSessionControl(
+        onNotStarted: (() -> Unit)? = null,
+        action: () -> Boolean,
+    ): Boolean {
+        if (releaseOnce.get()) return false
+        if (controlStalled.get() && !sessionExecutor.isOwnerThread()) {
+            if (onNotStarted != null) enqueueSessionAction(control = true, action = onNotStarted)
+            return false
         }
+        return runCatching {
+            sessionExecutor.callControl(SESSION_CONTROL_WAIT_MS) { !releaseOnce.get() && action() }
+        }.onFailure { error ->
+            when (error) {
+                is ControlResultUnknownException -> {
+                    onRelease()
+                }
+
+                is ControlNotStartedException -> {
+                    // 未開始の表示先変更は順序を保って復帰後に適用する。
+                    // それ以外の同期要求で同じ待ちを繰り返さない。
+                    controlStalled.set(true)
+                    enqueueSessionAction(control = true) {
+                        try {
+                            onNotStarted?.invoke()
+                        } finally {
+                            controlStalled.set(false)
+                        }
+                    }
+                }
+            }
+        }.getOrDefault(false)
+    }
 
     private fun enqueueSessionAction(
         control: Boolean = false,
@@ -313,12 +336,9 @@ class MaleicacidLiveSession(
     }
 
     override fun onSetSurface(surface: Surface?): Boolean =
-        !releaseOnce.get() &&
-            runCatching {
-                runOnSessionExecutorBlocking {
-                    !releaseOnce.get() && onSetSurfaceOnSessionExecutor(surface)
-                }
-            }.getOrDefault(false)
+        runSessionControl(onNotStarted = {
+            if (surface == null || surface.isValid) onSetSurfaceOnSessionExecutor(surface)
+        }) { onSetSurfaceOnSessionExecutor(surface) }
 
     private fun onSetSurfaceOnSessionExecutor(surface: Surface?): Boolean {
         this.surface = surface
@@ -874,13 +894,7 @@ class MaleicacidLiveSession(
     override fun onSelectTrack(
         type: Int,
         trackId: String?,
-    ): Boolean =
-        !releaseOnce.get() &&
-            runCatching {
-                runOnSessionExecutorBlocking {
-                    !releaseOnce.get() && onSelectTrackOnSessionExecutor(type, trackId)
-                }
-            }.getOrDefault(false)
+    ): Boolean = runSessionControl { onSelectTrackOnSessionExecutor(type, trackId) }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
@@ -1792,21 +1806,41 @@ class MaleicacidLiveSession(
         reevaluateParentalControls(unblockResponse = true)
     }
 
-    @Synchronized
     override fun onRelease() {
-        if (sessionExecutor.isShutdown) return
         releaseOnce.set(true)
-        runCatching {
-            runOnSessionExecutorBlocking(cleanup = true) { releaseOnSessionExecutor() }
-            sessionExecutor.shutdown()
-        }.onFailure { error ->
-            // Managerのlive集合とexecutorを保持し、次の既存受付契機でも再試行する。
-            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "live session解放を再試行まで保持します", error)
+        scheduleRelease(retry = true)
+    }
+
+    private fun scheduleRelease(retry: Boolean) {
+        synchronized(releaseScheduleLock) {
+            if (sessionExecutor.isShutdown) return
+            if (releaseScheduled) {
+                if (retry) releaseRetryRequested = true
+                return
+            }
+            releaseScheduled = true
+        }
+        sessionExecutor.executeTerminalCleanup {
+            val result =
+                runCatching {
+                    if (!sessionExecutor.isShutdown) {
+                        releaseOnSessionExecutor()
+                        sessionExecutor.shutdown()
+                    }
+                }.onFailure { error ->
+                    android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "live session解放を再試行まで保持します", error)
+                }
+            val retryPending =
+                synchronized(releaseScheduleLock) {
+                    releaseScheduled = false
+                    (result.isFailure && releaseRetryRequested).also { releaseRetryRequested = false }
+                }
+            if (retryPending) scheduleRelease(retry = false)
         }
     }
 
     internal fun retryReleaseIfPending() {
-        if (releaseOnce.get()) onRelease()
+        if (releaseOnce.get()) scheduleRelease(retry = true)
     }
 
     private fun releaseOnSessionExecutor() {
