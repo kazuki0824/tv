@@ -710,11 +710,36 @@ static void checkEmptyCapEos(Session& session) {
          "AAC cap empty EOS not completed or returned PCM");
 }
 
+static bool allPcmChannelsAudible(const CapFrame& frame) {
+    const int channels = frame.first[1];
+    if (channels <= 0) return false;
+    for (int ch = 0; ch < channels; ++ch) {
+        bool audible = false;
+        for (size_t i = ch; i < frame.second.size(); i += channels) {
+            const auto sample = frame.second[i];
+            if (sample > 128 || sample < -128) {
+                audible = true;
+                break;
+            }
+        }
+        if (!audible) return false;
+    }
+    return true;
+}
+
 // 開始時の遅延補償、終端排出、破損AUでも、上限変更が旧workのPCMを変えない。
 static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixed6,
                                        const Encoded& implicit4, const Encoded& implicit6,
                                        const Encoded& front, const Encoded& rear, const Encoded& pce) {
     enum class Ending { AudioEos, EmptyEos, Drain };
+    const auto checkPceControls = [](const std::vector<CapFrame>& narrow, const std::vector<CapFrame>& wide) {
+        for (size_t i = 0; i < narrow.size(); ++i) {
+            need(narrow[i].first == stereo48 && narrow[i].second.size() == 2048,
+                 "AAC cap fixed narrow PCE geometry");
+            need(wide[i].first == std::array<int, 3>{48000, 4, 0xCC} && wide[i].second.size() == 4096,
+                 "AAC cap fixed wide PCE geometry");
+        }
+    };
     auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
                       int count, bool useAdts, bool resend, Ending ending, int damaged = -1,
                       const Bytes& equivalent = {}) {
@@ -802,6 +827,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                 const auto unchanged = capture(pce, 4, 4, 9, 10, useAdts, resend, ending);
                 const auto narrow = capture(pce, 3, 3, 9, 10, useAdts, resend, ending);
                 const auto changed = capture(pce, 4, 3, 9, 10, useAdts, resend, ending);
+                checkPceControls(narrow, unchanged);
                 for (int i = 0; i < 9; ++i) {
                     need(changed[i] == unchanged[i], "AAC cap terminal changed old PCE PCM");
                 }
@@ -832,14 +858,18 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                 return collectCapFrames(session, ids);
             };
             const int initialMask = first == &pce ? 0xCC : 0x30C;
+            const int switchedMask = first == &pce ? 0x30C : 0xCC;
             const auto checkLayoutControls = [&](const std::vector<CapFrame>& narrow,
                                                  const std::vector<CapFrame>& wide, int layoutAt, int nextMask) {
                 for (int i = 0; i < 22; ++i) {
-                    need(narrow[i].first[1] == 2 && narrow[i].second.size() == 2048,
+                    need(narrow[i].first == stereo48 && narrow[i].second.size() == 2048,
                          "AAC cap layout fixed narrow geometry");
-                    need(wide[i].first[1] == 4 && wide[i].second.size() == 4096 &&
-                         wide[i].first[2] == (i < layoutAt ? initialMask : nextMask),
-                         "AAC cap layout fixed wide geometry or channel mask");
+                    need(wide[i].first == std::array<int, 3>{48000, 4, i < layoutAt ? initialMask : nextMask} &&
+                         wide[i].second.size() == 4096, "AAC cap layout fixed wide geometry or channel mask");
+                    if (i >= layoutAt) {
+                        need(allPcmChannelsAudible(narrow[i]) && allPcmChannelsAudible(wide[i]),
+                             "AAC cap layout fixed control lost a channel");
+                    }
                 }
             };
             std::array<std::vector<CapFrame>, 2> fixed3, fixed4;
@@ -851,7 +881,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                     if (resend || narrow.empty()) {
                         narrow = captureLayout(*next, 3, 3, layoutAt, capAt, 15, resend);
                         wide = captureLayout(*next, 4, 4, layoutAt, capAt, 15, resend);
-                        checkLayoutControls(narrow, wide, layoutAt, next == &pce ? 0xCC : 0x30C);
+                        checkLayoutControls(narrow, wide, layoutAt, switchedMask);
                     }
                     for (int initial : {3, 4}) {
                         const auto changed = captureLayout(*next, initial, 7 - initial, layoutAt, capAt, 15, resend);
@@ -875,9 +905,8 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                         // 固定3対照はASC変更時に排出するため、切替最初の補間波形だけは同一としない。
                         need(changed[i].first == expected.first && changed[i].second.size() == expected.second.size(),
                              "AAC cap PCE to fixed layout changed first new work geometry");
-                        need(std::any_of(changed[i].second.begin(), changed[i].second.end(),
-                                         [](INT_PCM sample) { return sample > 128 || sample < -128; }),
-                             "AAC cap PCE to fixed layout first new work is silent");
+                        need(allPcmChannelsAudible(changed[i]),
+                             "AAC cap PCE to fixed layout first new work lost a channel");
                     } else {
                         need(changed[i] == expected, "AAC cap PCE to fixed layout displaced PCM");
                     }
@@ -889,6 +918,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
         const auto steady = capture(pce, 3, 3, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto previous = capture(pce, 4, 4, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        checkPceControls(steady, previous);
         for (int i = 0; i < 22; ++i) {
             if (i == damaged) {
                 need(!steady[i].second.empty() && switched[i].first == steady[i].first &&
