@@ -1439,6 +1439,38 @@ class LiveProgramTuneTest {
             verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = false)
             verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = true)
         }
+        verifyStartedSurfaceRequestTimesOut()
+    }
+
+    private fun verifyStartedSurfaceRequestTimesOut() {
+        val context = RuntimeEnvironment.getApplication()
+        val session = MaleicacidLiveSession(context, context, "probe", "probe")
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val playback = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val texture = android.graphics.SurfaceTexture(0)
+        val surface = android.view.Surface(texture)
+        try {
+            check(surface.isValid && session.onSetSurface(surface))
+            playback.executeControl {
+                entered.countDown()
+                check(resume.await(8, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(!session.onSetSurface(null))
+            check(ReflectionHelpers.getField<android.view.Surface?>(session, "surface") == null)
+            check(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+            resume.countDown()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+            surface.release()
+            texture.release()
+        }
     }
 
     private fun verifyStalledSurfaceReattach(
@@ -1474,6 +1506,7 @@ class LiveProgramTuneTest {
                     current === (if (replace) newSurface else null),
                 ) { "Surface再適用失敗 surfaceTimesOutFirst=$surfaceTimesOutFirst replace=$replace current=$current" }
             }
+            check(session.onSetSurface(newSurface))
         } finally {
             resume.countDown()
             session.releaseAndAwait()
