@@ -876,6 +876,7 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 old_fmt = (48000, old_width, 0x41C if old_width == 4 else 0xC, 2048 * old_width)
                 work_pcm = read_works(patched, case)
                 check([tuple(row[3:7]) for row in metadata[:9]] == [old_fmt] * 9
+                      and not is_quiet(work_pcm[8])
                       and work_pcm[:9] == read_works(
                           patched, f"implicit_bad_new_limit_{channels}_{1 if channels == 4 else limit}_{damaged}{suffix}_fixed"
                       )[:9],

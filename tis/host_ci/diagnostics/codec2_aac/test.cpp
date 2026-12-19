@@ -703,9 +703,17 @@ static void checkOutputLimitPulse() {
     checkInput(combined(hex("118004c80000001000"), {&main, &sub}), 1);
 }
 
+static void checkEmptyCapEos(Session& session) {
+    const auto eos = session.send({}, C2FrameData::FLAG_END_OF_STREAM);
+    need(session.completedFrames.count(eos) == 1 &&
+         session.works.at(eos)->worklets.front()->output.buffers.empty(),
+         "AAC cap empty EOS not completed or returned PCM");
+}
+
 // 開始時の遅延補償、終端排出、破損AUでも、上限変更が旧workのPCMを変えない。
-static void checkOutputLimitBoundaries() {
-    using Frame = CapFrame;
+static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixed6,
+                                       const Encoded& implicit4, const Encoded& implicit6,
+                                       const Encoded& front, const Encoded& rear, const Encoded& pce) {
     enum class Ending { AudioEos, EmptyEos, Drain };
     auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
                       int count, bool useAdts, bool resend, Ending ending, int damaged = -1,
@@ -728,22 +736,10 @@ static void checkOutputLimitBoundaries() {
                 ids.push_back(session.frame(input, i, eos));
             }
         }
-        if (ending == Ending::EmptyEos) {
-            const auto eos = session.send({}, C2FrameData::FLAG_END_OF_STREAM);
-            need(session.completedFrames.count(eos) == 1 &&
-                 session.works.at(eos)->worklets.front()->output.buffers.empty(),
-                 "AAC cap empty EOS not completed or returned PCM");
-        }
+        if (ending == Ending::EmptyEos) checkEmptyCapEos(session);
         if (ending == Ending::Drain) need(session.drain() == C2_OK, "AAC cap drain");
         return collectCapFrames(session, ids);
     };
-    const auto fixed = encode(2, 4, 48000);
-    const auto fixed6 = encode(2, 6, 48000);
-    const auto implicit4 = encode(5, 4, 48000, 0);
-    const auto implicit6 = encode(5, 6, 48000, 0);
-    const auto front = encode(2, 2, 48000);
-    const auto rear = encode(2, 2, 48000, 2, 440);
-    const auto pce = combined(hex("118004c40400211000"), {&front, &rear});
     for (bool useAdts : {false, true}) {
         for (bool resend : {false, true}) {
             const auto narrow = capture(fixed, 3, 3, 1, 22, useAdts, resend, Ending::AudioEos);
@@ -789,10 +785,9 @@ static void checkOutputLimitBoundaries() {
                             }
                             for (int i = 0; i < 14; ++i) {
                                 if (i == damaged) {
-                                    if (input->adtsRate != input->rate) continue;
                                     need(!steady[i].second.empty() && changed[i].first == steady[i].first &&
                                          changed[i].second.size() == steady[i].second.size(),
-                                         "AAC cap damaged fixed AU changed format or PCM length");
+                                         "AAC cap damaged AU changed format or PCM length");
                                     continue;
                                 }
                                 const auto& expected = i < boundary ? previous[i] : steady[i];
@@ -820,37 +815,61 @@ static void checkOutputLimitBoundaries() {
     for (bool useAdts : {false, true}) {
         for (const auto* first : {&pce, &pceOther}) {
             const auto* next = first == &pce ? &pceOther : &pce;
-            for (int delay : {0, 1}) {
+            const auto captureLayout = [&](const Encoded& next, int initial, int middle, int layoutAt,
+                                            int capAt, int returnAt, bool resend) {
+                Session session(initial, useAdts);
+                session.send(first->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                std::vector<uint64_t> ids;
+                for (int i = 0; i < 22; ++i) {
+                    if (i == layoutAt) session.send(next.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    if (i == capAt) {
+                        session.intf->maxChannels = middle;
+                        if (resend) session.send(i < layoutAt ? first->asc : next.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    }
+                    if (i == returnAt) session.intf->maxChannels = initial;
+                    ids.push_back(session.frame(i < layoutAt ? *first : next, i, i == 21));
+                }
+                return collectCapFrames(session, ids);
+            };
+            std::array<std::vector<CapFrame>, 2> fixed3, fixed4;
+            for (const auto& [layoutAt, capAt] : std::array{std::pair{9, 9}, std::pair{9, 10}, std::pair{10, 9}}) {
                 for (bool resend : {false, true}) {
-                    const auto capturePce = [&](int initial, int middle, int layoutAt, int capAt, int returnAt) {
-                        Session session(initial, useAdts);
-                        session.send(first->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                        std::vector<uint64_t> ids;
+                    std::vector<CapFrame> resend3, resend4;
+                    auto& narrow = resend ? resend3 : fixed3[layoutAt - 9];
+                    auto& wide = resend ? resend4 : fixed4[layoutAt - 9];
+                    if (resend || narrow.empty()) {
+                        narrow = captureLayout(*next, 3, 3, layoutAt, capAt, 15, resend);
+                        wide = captureLayout(*next, 4, 4, layoutAt, capAt, 15, resend);
                         for (int i = 0; i < 22; ++i) {
-                            if (i == layoutAt) session.send(next->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                            if (i == capAt) {
-                                session.intf->maxChannels = middle;
-                                if (resend) session.send(i < layoutAt ? first->asc : next->asc, C2FrameData::FLAG_CODEC_CONFIG);
-                            }
-                            if (i == returnAt) session.intf->maxChannels = initial;
-                            ids.push_back(session.frame(i < layoutAt ? *first : *next, i, i == 21));
+                            need(narrow[i].first[1] == 2 && narrow[i].second.size() == 2048,
+                                 "AAC cap PCE fixed narrow geometry");
+                            need(wide[i].first[1] == 4 && wide[i].second.size() == 4096,
+                                 "AAC cap PCE fixed wide geometry");
                         }
-                        auto output = collectCapFrames(session, ids);
-                        for (const auto& frame : output) need(!frame.second.empty(), "AAC cap PCE layout missing PCM");
-                        return output;
-                    };
-                    for (int layoutAt : {9, 10}) {
-                        const int capAt = layoutAt == 9 ? 9 + delay : 9;
-                        const auto narrow = capturePce(3, 3, layoutAt, capAt, 15);
-                        const auto wide = capturePce(4, 4, layoutAt, capAt, 15);
-                        for (int initial : {3, 4}) {
-                            const auto changed = capturePce(initial, 7 - initial, layoutAt, capAt, 15);
-                            for (int i = 0; i < 22; ++i) {
-                                int cap = i < capAt || i >= 15 ? initial : 7 - initial;
-                                need(changed[i] == (cap == 3 ? narrow[i] : wide[i]),
-                                     "AAC cap PCE layout displaced PCM");
-                            }
+                    }
+                    for (int initial : {3, 4}) {
+                        const auto changed = captureLayout(*next, initial, 7 - initial, layoutAt, capAt, 15, resend);
+                        for (int i = 0; i < 22; ++i) {
+                            int cap = i < capAt || i >= 15 ? initial : 7 - initial;
+                            need(changed[i] == (cap == 3 ? narrow[i] : wide[i]),
+                                 "AAC cap PCE layout displaced PCM");
                         }
+                    }
+                }
+            }
+            if (first != &pce) continue;
+            const auto narrow = captureLayout(fixed, 3, 3, 10, 9, -1, false);
+            const auto wide = captureLayout(fixed, 4, 4, 10, 9, -1, false);
+            for (int returnAt : {-1, 10}) {
+                const auto changed = captureLayout(fixed, 3, 4, 10, 9, returnAt, false);
+                for (int i = 0; i < 22; ++i) {
+                    const auto& expected = i < 9 || (returnAt == 10 && i >= 10) ? narrow[i] : wide[i];
+                    if (i == returnAt) {
+                        // 固定3対照はASC変更時に排出するため、切替最初の補間波形だけは同一としない。
+                        need(changed[i].first == expected.first && changed[i].second.size() == expected.second.size(),
+                             "AAC cap PCE to fixed layout changed first new work geometry");
+                    } else {
+                        need(changed[i] == expected, "AAC cap PCE to fixed layout displaced PCM");
                     }
                 }
             }
@@ -892,12 +911,24 @@ static void checkEldOutputLimitPulse() {
                             if (i == boundary) session.intf->maxChannels = newLimit;
                             ids.push_back(session.frame(input, i, ending == 0 && i == count - 1));
                         }
-                        if (ending == 1) session.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                        if (ending == 1) checkEmptyCapEos(session);
                         if (ending == 2) need(session.drain() == C2_OK, "ELD cap drain");
                         return collectCapFrames(session, ids);
                     };
                     const auto mono = capture(1, 1);
                     const auto stereo = capture(2, 2);
+                    for (int width : {1, 2}) {
+                        const auto& fixed = width == 1 ? mono : stereo;
+                        bool hasPulse = false;
+                        for (const auto& frame : fixed) {
+                            need(frame.first == std::array<int, 3>{48000, width, width == 1 ? 0x4 : 0xC} &&
+                                 frame.second.size() == static_cast<size_t>(length * ratio * width),
+                                 "ELD fixed cap geometry");
+                            hasPulse |= std::any_of(frame.second.begin(), frame.second.end(),
+                                                   [](INT_PCM pcm) { return pcm > 128 || pcm < -128; });
+                        }
+                        need(hasPulse, "ELD fixed cap pulse missing");
+                    }
                     for (int initial : {1, 2}) {
                         const auto changed = capture(initial, 3 - initial);
                         for (int i = 0; i < count; ++i) {
@@ -1939,7 +1970,7 @@ int main(int argc, char** argv) {
         need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
              "drain after flush completed discarded works");
         checkOutputLimitPulse();
-        checkOutputLimitBoundaries();
+        checkOutputLimitBoundaries(fixed4, fixed6, implicitHeInputs[3], implicitHeInputs[5], front, rear2, pce4);
         checkEldOutputLimitPulse();
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
