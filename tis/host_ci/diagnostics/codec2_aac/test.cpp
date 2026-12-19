@@ -49,7 +49,8 @@ struct EldEncoding {
 };
 static Encoded encode(int aot, int channels, int rate, int signaling = 2, int frequencyOffset = 0,
                       EldEncoding eld = {}, std::optional<int> pulseFrame = std::nullopt,
-                      int metadataMode = 0, int programRefDb = 0, bool drcGainProbe = false) {
+                      int metadataMode = 0, int programRefDb = 0, bool drcGainProbe = false,
+                      unsigned pulseSamples = 0) {
     HANDLE_AACENCODER encoder = nullptr;
     need(aacEncOpen(&encoder, 0, channels) == AACENC_OK, "encoder open");
     auto set = [&](AACENC_PARAM p, unsigned v) {
@@ -97,7 +98,7 @@ static Encoded encode(int aot, int channels, int rate, int signaling = 2, int fr
         for (unsigned i = 0; i < info.frameLength; i++)
             for (int c = 0; c < channels; c++)
                 pcm[i * channels + c] = static_cast<INT_PCM>(
-                    amplitude * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
+                    (pulseSamples && pulseFrame && i >= pulseSamples ? 0 : amplitude) * std::sin(2 * 3.141592653589793 * (300 + frequencyOffset + 220 * c) *
                                     (frame * info.frameLength + i) / rate));
         UCHAR encoded[8192];
         void* input[] = {pcm.data(), &metadata};
@@ -129,7 +130,8 @@ static Bytes hex(const char* s) {
     return b;
 }
 static Bytes adts(const Bytes& raw, int channels, int rate) {
-    int index = rate == 24000 ? 6 : 3;
+    int index = getSamplingRateIndex(rate, 4);
+    need(index < 13, "ADTS sampling frequency");
     unsigned n = raw.size() + 7;
     Bytes b{0xff,
             0xf1,
@@ -577,6 +579,430 @@ static void savePceMixChanges(const std::filesystem::path& dir, const Encoded& f
     }
 }
 
+using CapFrame = std::pair<std::array<int, 3>, std::vector<INT_PCM>>;
+
+static std::vector<CapFrame> collectCapFrames(Session& session, const std::vector<uint64_t>& ids) {
+    need(session.expectedResults.empty(), "AAC cap unreturned work");
+    std::vector<CapFrame> output;
+    for (uint64_t id : ids) {
+        need(session.completedFrames.count(id) == 1, "AAC cap work missing");
+        const auto& work = session.works.at(id);
+        const auto& result = work->worklets.front()->output;
+        need(work->workletsProcessed == 1 &&
+             work->input.ordinal.timestamp.peeku() == result.ordinal.timestamp.peeku(),
+             "AAC cap work timing changed");
+        if (result.buffers.empty()) {
+            output.emplace_back(session.formats.at(id), std::vector<INT_PCM>{});
+        } else {
+            need(result.buffers.size() == 1, "AAC cap unexpected buffer count");
+            auto view = result.buffers.front()->data().linearBlocks().front().map().get();
+            need(view.capacity() % sizeof(INT_PCM) == 0, "AAC cap PCM length not aligned to samples");
+            const auto* pcm = reinterpret_cast<const INT_PCM*>(view.data());
+            output.emplace_back(session.formats.at(id),
+                    std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
+        }
+    }
+    return output;
+}
+
+static void checkFixedLimit(const std::vector<CapFrame>& frames, const Encoded& input, int limit) {
+    const int width = limit < input.channels ? (limit == 1 ? 1 : 2) : input.channels;
+    const int mask = width == 1 ? 0x4 : width == 2 ? 0xC : width == 4 ? 0x41C : 0xFC;
+    const int samples = (input.rate == input.adtsRate ? 1024 : 2048) * width;
+    for (const auto& frame : frames) {
+        need(frame.first == std::array<int, 3>{input.rate, width, mask} &&
+             frame.second.size() == static_cast<size_t>(samples), "AAC fixed cap geometry");
+    }
+}
+
+// 同一のAACを復号中に出力上限だけを変更する。旧workを排出する目的で
+// 復号履歴を失うと、短音が切替直後のworkから欠落する。
+static void checkOutputLimitPulse() {
+    constexpr int kBoundary = 9;
+    constexpr int kWorks = 19;
+    using Frame = CapFrame;
+    const auto checkInput = [&](const Encoded& input, int low, bool returnAfterOne = false,
+                                const Bytes& equivalentAsc = {}) {
+        for (bool adts : {false, true}) {
+            std::array<std::vector<Frame>, 2> equivalent;
+            for (bool resend : {false, true}) {
+                auto capture = [&](int oldLimit, int newLimit, bool returnLimit = false, bool equivalent = false) {
+                    Session session(oldLimit, adts);
+                    session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    std::vector<uint64_t> ids;
+                    for (int i = 0; i < kWorks; ++i) {
+                        if (i == kBoundary) {
+                            session.intf->maxChannels = newLimit;
+                            if (equivalent) session.send(equivalentAsc, C2FrameData::FLAG_CODEC_CONFIG);
+                            else if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        } else if (returnLimit && i == kBoundary + 1) {
+                            session.intf->maxChannels = oldLimit;
+                            if (resend) session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        }
+                        ids.push_back(session.frame(input, i, i == kWorks - 1));
+                    }
+                    auto output = collectCapFrames(session, ids);
+                    for (const auto& frame : output) need(!frame.second.empty(), "AAC cap pulse PCM missing");
+                    return output;
+                };
+                const auto capped = capture(low, low);
+                const auto native = capture(input.channels, input.channels);
+                checkFixedLimit(capped, input, low);
+                checkFixedLimit(native, input, input.channels);
+                const auto hasPulse = [](const std::vector<Frame>& output) {
+                    return std::any_of(output.begin(), output.end(), [](const Frame& work) {
+                        return std::any_of(work.second.begin(), work.second.end(), [](INT_PCM sample) {
+                            return sample > 128 || sample < -128;
+                        });
+                    });
+                };
+                need(hasPulse(capped) && hasPulse(native), "AAC cap pulse missing from standalone decode");
+                for (int first : {low, input.channels}) {
+                    const int next = first == low ? input.channels : low;
+                    const auto switched = capture(first, next);
+                    const auto &old = first == low ? capped : native;
+                    const auto &now = first == low ? native : capped;
+                    for (int i = 0; i < kWorks; ++i) {
+                        const auto &ref = i < kBoundary ? old[i] : now[i];
+                        need(switched[i] == ref, "AAC cap change lost or displaced PCM");
+                    }
+                    if (returnAfterOne) {
+                        const auto returned = capture(first, next, true);
+                        for (int i = 0; i < kWorks; ++i) {
+                            need(returned[i] == (i == kBoundary ? now[i] : old[i]), "AAC cap return displaced PCM");
+                        }
+                    }
+                    if (!equivalentAsc.empty()) {
+                        auto& changed = equivalent[first == low ? 0 : 1];
+                        if (!resend) changed = capture(first, next, false, true);
+                        need(changed == switched, "equivalent ASC interrupted cap transition");
+                    }
+                }
+            }
+        }
+    };
+    for (int rate : {32000, 44100, 48000}) {
+        for (int aot : {2, 5}) {
+            for (int signaling : {0, 1, 2}) {
+                if (aot == 2 && signaling != 2) continue;
+                for (int channels : {4, 6}) {
+                    const auto input = encode(aot, channels, rate, signaling, 0, {}, 7,
+                                              0, 0, false, 192);
+                    const Bytes equivalentAsc = rate == 48000 && aot == 2 && channels == 6
+                            ? hex("17805dc030") : Bytes{};
+                    checkInput(input, channels == 4 ? 3 : 2, false, equivalentAsc);
+                }
+            }
+        }
+    }
+    // 通常ステレオと前方2 SCEの上限変更にも同じwork単位の対照を使う。
+    const auto stereo = encode(2, 2, 48000, 2, 0, {}, 7, 0, 0, false, 192);
+    const auto main = encode(2, 1, 48000, 2, 140, {}, 7, 0, 0, false, 192);
+    const auto sub = encode(2, 1, 48000, 2, 800, {}, 7, 0, 0, false, 192);
+    checkInput(encode(2, 4, 48000, 2, 0, {}, 7, 1, -31, false, 192), 3, true);
+    checkInput(stereo, 1);
+    checkInput(combined(hex("118004c80000001000"), {&main, &sub}), 1);
+}
+
+static void checkEmptyCapEos(Session& session) {
+    const auto eos = session.send({}, C2FrameData::FLAG_END_OF_STREAM);
+    need(session.completedFrames.count(eos) == 1 &&
+         session.works.at(eos)->worklets.front()->output.buffers.empty(),
+         "AAC cap empty EOS not completed or returned PCM");
+}
+
+static bool allPcmChannelsAudible(const CapFrame& frame, int excludedChannel = -1) {
+    const int channels = frame.first[1];
+    if (channels <= 0) return false;
+    for (int ch = 0; ch < channels; ++ch) {
+        if (ch == excludedChannel) continue;
+        bool audible = false;
+        for (size_t i = ch; i < frame.second.size(); i += channels) {
+            const auto sample = frame.second[i];
+            if (sample > 128 || sample < -128) {
+                audible = true;
+                break;
+            }
+        }
+        if (!audible) return false;
+    }
+    return true;
+}
+
+static void checkContinuousFixedAudio(const std::vector<CapFrame>& frames, int damaged = -1) {
+    for (int i = 2; i < static_cast<int>(frames.size()); ++i) {
+        if (i == damaged) continue;
+        // 固定6chのAndroid順では第4チャンネルがLFE。連続音源が通る残りの出力だけを確認する。
+        const int lfe = frames[i].first[2] == 0xFC ? 3 : -1;
+        need(allPcmChannelsAudible(frames[i], lfe), "AAC cap fixed control lost a channel");
+    }
+}
+
+static void checkPceControl(const CapFrame& narrow, const CapFrame& wide, int wideMask, bool audible) {
+    need(narrow.first == stereo48 && narrow.second.size() == 2048, "AAC cap fixed narrow PCE geometry");
+    need(wide.first == std::array<int, 3>{48000, 4, wideMask} && wide.second.size() == 4096,
+         "AAC cap fixed wide PCE geometry or channel mask");
+    if (audible) {
+        need(allPcmChannelsAudible(narrow) && allPcmChannelsAudible(wide), "AAC cap fixed PCE lost a channel");
+    }
+}
+
+// 開始時の遅延補償、終端排出、破損AUでも、上限変更が旧workのPCMを変えない。
+static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixed6,
+                                       const Encoded& implicit4, const Encoded& implicit6,
+                                       const Encoded& front, const Encoded& rear, const Encoded& pce) {
+    enum class Ending { AudioEos, EmptyEos, Drain };
+    const auto checkPceControls = [](const std::vector<CapFrame>& narrow, const std::vector<CapFrame>& wide,
+                                     int damaged = -1) {
+        for (int i = 0; i < static_cast<int>(narrow.size()); ++i) {
+            checkPceControl(narrow[i], wide[i], 0xCC, i >= 2 && i != damaged);
+        }
+    };
+    auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
+                      int count, bool useAdts, bool resend, Ending ending, int damaged = -1,
+                      const Bytes& equivalent = {}) {
+        Session session(oldLimit, useAdts);
+        session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < count; ++i) {
+            if (i == boundary) {
+                session.intf->maxChannels = newLimit;
+                if (resend) session.send(equivalent.empty() ? input.asc : equivalent, C2FrameData::FLAG_CODEC_CONFIG);
+            }
+            const bool eos = ending == Ending::AudioEos && i == count - 1;
+            if (i == damaged) {
+                auto raw = input.frames.at(i);
+                raw.resize(raw.size() / 2);
+                ids.push_back(session.send(useAdts ? adts(raw, input.adtsChannels, input.adtsRate) : raw,
+                        eos ? C2FrameData::FLAG_END_OF_STREAM : 0));
+            } else {
+                ids.push_back(session.frame(input, i, eos));
+            }
+        }
+        if (ending == Ending::EmptyEos) checkEmptyCapEos(session);
+        if (ending == Ending::Drain) need(session.drain() == C2_OK, "AAC cap drain");
+        return collectCapFrames(session, ids);
+    };
+    for (bool useAdts : {false, true}) {
+        for (bool resend : {false, true}) {
+            const auto narrow = capture(fixed, 3, 3, 1, 22, useAdts, resend, Ending::AudioEos);
+            const auto native = capture(fixed, 4, 4, 1, 22, useAdts, resend, Ending::AudioEos);
+            const auto switched = capture(fixed, 3, 4, 1, 22, useAdts, resend, Ending::AudioEos);
+            checkFixedLimit(narrow, fixed, 3);
+            checkFixedLimit(native, fixed, 4);
+            checkContinuousFixedAudio(narrow);
+            checkContinuousFixedAudio(native);
+            for (int i = 0; i < 22; ++i) {
+                need(switched[i] == (i == 0 ? narrow[i] : native[i]),
+                     "AAC cap startup displaced PCM");
+            }
+            // 代替無音のAUでも旧FDK幅の残りを消費し、後続の正常workをずらさない。
+            for (const auto& [input, low] : std::array{std::pair{&fixed, 3}, std::pair{&fixed6, 2},
+                                                        std::pair{&implicit4, 3}, std::pair{&implicit6, 3}}) {
+                for (int boundary : {1, 2, 9}) {
+                    for (int damaged : {boundary, boundary + 1}) {
+                        if (input->adtsRate != input->rate && (!resend || damaged != boundary)) continue;
+                        const auto capped = capture(*input, low, low, boundary, 14,
+                                useAdts, resend, Ending::AudioEos, damaged);
+                        const auto native = capture(*input, input->channels, input->channels, boundary, 14,
+                                useAdts, resend, Ending::AudioEos, damaged);
+                        checkFixedLimit(capped, *input, low);
+                        checkFixedLimit(native, *input, input->channels);
+                        checkContinuousFixedAudio(capped, damaged);
+                        checkContinuousFixedAudio(native, damaged);
+                        for (int oldLimit : {low, input->channels}) {
+                            const int newLimit = oldLimit == low ? input->channels : low;
+                            const auto& previous = oldLimit == low ? capped : native;
+                            const auto& steady = oldLimit == low ? native : capped;
+                            const auto changed = capture(*input, oldLimit, newLimit, boundary, 14,
+                                    useAdts, resend, Ending::AudioEos, damaged);
+                            if (input->adtsRate != input->rate && resend) {
+                                Bytes padded = input->asc;
+                                padded.push_back(0);
+                                const auto explicitFrequency = input->channels == 4 ? hex("17802ee020") : hex("17802ee030");
+                                for (const auto& asc : {padded, explicitFrequency}) {
+                                    const auto equivalent = capture(*input, oldLimit, newLimit, boundary, 14, useAdts, resend,
+                                            Ending::AudioEos, damaged, asc);
+                                    for (int i = 0; i < 14; ++i) {
+                                        need(i == damaged ? equivalent[i].first == changed[i].first &&
+                                             equivalent[i].second.size() == changed[i].second.size() : equivalent[i] == changed[i],
+                                             "equivalent implicit ASC displaced damaged transition PCM");
+                                    }
+                                }
+                            }
+                            for (int i = 0; i < 14; ++i) {
+                                if (i == damaged) {
+                                    need(changed[i].first == steady[i].first && changed[i].second.size() == steady[i].second.size(),
+                                         "AAC cap damaged AU changed format or PCM length");
+                                    continue;
+                                }
+                                const auto& expected = i < boundary ? previous[i] : steady[i];
+                                need(changed[i] == expected, "AAC cap damaged AU displaced normal fixed PCM");
+                            }
+                        }
+                    }
+                }
+            }
+            for (auto ending : {Ending::AudioEos, Ending::EmptyEos, Ending::Drain}) {
+                const auto unchanged = capture(pce, 4, 4, 9, 10, useAdts, resend, ending);
+                const auto narrow = capture(pce, 3, 3, 9, 10, useAdts, resend, ending);
+                const auto changed = capture(pce, 4, 3, 9, 10, useAdts, resend, ending);
+                checkPceControls(narrow, unchanged);
+                for (int i = 0; i < 9; ++i) {
+                    need(changed[i] == unchanged[i], "AAC cap terminal changed old PCE PCM");
+                }
+                need(changed[9] == narrow[9], "AAC cap terminal lost new PCE PCM");
+            }
+        }
+    }
+    const auto pceOther = combined(hex("118004c80000211000"), {&front, &rear});
+    for (bool useAdts : {false, true}) {
+        for (const auto* first : {&pce, &pceOther}) {
+            const auto* next = first == &pce ? &pceOther : &pce;
+            const auto captureLayout = [&](const Encoded& next, int initial, int middle, int layoutAt,
+                                            int capAt, int returnAt, bool resend) {
+                Session session(initial, useAdts);
+                session.send(first->asc, C2FrameData::FLAG_CODEC_CONFIG);
+                std::vector<uint64_t> ids;
+                for (int i = 0; i < 22; ++i) {
+                    if (i == layoutAt) session.send(next.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    if (i == capAt) {
+                        session.intf->maxChannels = middle;
+                        if (resend) session.send(i < layoutAt ? first->asc : next.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                    }
+                    if (i == returnAt) session.intf->maxChannels = initial;
+                    ids.push_back(session.frame(i < layoutAt ? *first : next, i, i == 21));
+                }
+                return collectCapFrames(session, ids);
+            };
+            const int initialMask = first == &pce ? 0xCC : 0x30C;
+            const int switchedMask = first == &pce ? 0x30C : 0xCC;
+            const auto checkLayoutControls = [&](const std::vector<CapFrame>& narrow,
+                                                 const std::vector<CapFrame>& wide, int layoutAt, int nextMask) {
+                for (int i = 0; i < 22; ++i) {
+                    checkPceControl(narrow[i], wide[i], i < layoutAt ? initialMask : nextMask, i >= 2);
+                }
+            };
+            std::array<std::vector<CapFrame>, 2> fixed3, fixed4;
+            for (const auto& [layoutAt, capAt] : std::array{std::pair{9, 9}, std::pair{9, 10}, std::pair{10, 9}}) {
+                for (bool resend : {false, true}) {
+                    std::vector<CapFrame> resend3, resend4;
+                    auto& narrow = resend ? resend3 : fixed3[layoutAt - 9];
+                    auto& wide = resend ? resend4 : fixed4[layoutAt - 9];
+                    if (resend || narrow.empty()) {
+                        narrow = captureLayout(*next, 3, 3, layoutAt, capAt, 15, resend);
+                        wide = captureLayout(*next, 4, 4, layoutAt, capAt, 15, resend);
+                        checkLayoutControls(narrow, wide, layoutAt, switchedMask);
+                    }
+                    for (int initial : {3, 4}) {
+                        const auto changed = captureLayout(*next, initial, 7 - initial, layoutAt, capAt, 15, resend);
+                        for (int i = 0; i < 22; ++i) {
+                            int cap = i < capAt || i >= 15 ? initial : 7 - initial;
+                            need(changed[i] == (cap == 3 ? narrow[i] : wide[i]),
+                                 "AAC cap PCE layout displaced PCM");
+                        }
+                    }
+                }
+            }
+            if (first != &pce) continue;
+            const auto narrow = captureLayout(fixed, 3, 3, 10, 9, -1, false);
+            const auto wide = captureLayout(fixed, 4, 4, 10, 9, -1, false);
+            checkLayoutControls(narrow, wide, 10, 0x41C);
+            for (int returnAt : {-1, 10}) {
+                const auto changed = captureLayout(fixed, 3, 4, 10, 9, returnAt, false);
+                for (int i = 0; i < 22; ++i) {
+                    const auto& expected = i < 9 || (returnAt == 10 && i >= 10) ? narrow[i] : wide[i];
+                    if (i == returnAt) {
+                        // 固定3対照はASC変更時に排出するため、切替最初の補間波形だけは同一としない。
+                        need(changed[i].first == expected.first && changed[i].second.size() == expected.second.size(),
+                             "AAC cap PCE to fixed layout changed first new work geometry");
+                        need(allPcmChannelsAudible(changed[i]),
+                             "AAC cap PCE to fixed layout first new work lost a channel");
+                        // 補間中は同じ波形を要求せず、左右の対応が逆側より近いことだけを確認する。
+                        int64_t aligned = 0;
+                        int64_t swapped = 0;
+                        for (size_t sample = 0; sample < changed[i].second.size(); ++sample) {
+                            const int value = changed[i].second[sample];
+                            aligned += std::abs(value - expected.second[sample]);
+                            swapped += std::abs(value - expected.second[sample ^ 1]);
+                        }
+                        need(aligned < swapped, "AAC cap PCE to fixed layout first new work lost stereo mapping");
+                    } else {
+                        need(changed[i] == expected, "AAC cap PCE to fixed layout displaced PCM");
+                    }
+                }
+            }
+        }
+    }
+    for (int damaged : {9, 10}) {
+        const auto steady = capture(pce, 3, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        const auto previous = capture(pce, 4, 4, 9, 22, false, false, Ending::AudioEos, damaged);
+        const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
+        checkPceControls(steady, previous, damaged);
+        for (int i = 0; i < 22; ++i) {
+            if (i == damaged) {
+                need(!steady[i].second.empty() && switched[i].first == steady[i].first &&
+                     switched[i].second.size() == steady[i].second.size(),
+                     "AAC cap damaged PCE AU changed format or PCM length");
+                continue;
+            }
+            const auto& expected = i < 9 ? previous[i] : steady[i];
+            need(!expected.second.empty() && switched[i] == expected,
+                 "AAC cap damaged AU displaced normal PCE PCM");
+        }
+    }
+}
+
+// 通常ELDのSBR履歴も上限のみの変更では切らない。
+static void checkEldOutputLimitPulse() {
+    constexpr int boundary = 9;
+    constexpr int count = 18;
+    for (int channels : {2, 3, 4, 6}) {
+        for (int ratio : {1, 2}) {
+            for (int length : {480, 512}) {
+                const auto input = encode(AOT_ER_AAC_ELD, channels, 48000, 2, 0,
+                                          {ratio, length, false}, 8, 0, 0, false, 192);
+                for (int ending : {0, 1, 2}) {
+                    const auto capture = [&](int oldLimit, int newLimit) {
+                        Session session(oldLimit);
+                        session.send(input.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                        std::vector<uint64_t> ids;
+                        for (int i = 0; i < count; ++i) {
+                            if (i == boundary) session.intf->maxChannels = newLimit;
+                            ids.push_back(session.frame(input, i, ending == 0 && i == count - 1));
+                        }
+                        if (ending == 1) checkEmptyCapEos(session);
+                        if (ending == 2) need(session.drain() == C2_OK, "ELD cap drain");
+                        return collectCapFrames(session, ids);
+                    };
+                    const auto mono = capture(1, 1);
+                    const auto stereo = capture(2, 2);
+                    for (int width : {1, 2}) {
+                        const auto& fixed = width == 1 ? mono : stereo;
+                        bool hasPulse = false;
+                        for (const auto& frame : fixed) {
+                            need(frame.first == std::array<int, 3>{48000, width, width == 1 ? 0x4 : 0xC} &&
+                                 frame.second.size() == static_cast<size_t>(length * ratio * width),
+                                 "ELD fixed cap geometry");
+                            hasPulse |= std::any_of(frame.second.begin(), frame.second.end(),
+                                                   [](INT_PCM pcm) { return pcm > 128 || pcm < -128; });
+                        }
+                        need(hasPulse, "ELD fixed cap pulse missing");
+                    }
+                    for (int initial : {1, 2}) {
+                        const auto changed = capture(initial, 3 - initial);
+                        for (int i = 0; i < count; ++i) {
+                            const auto& expected = ((i < boundary ? initial : 3 - initial) == 1 ? mono : stereo)[i];
+                            need(!expected.second.empty() && changed[i] == expected,
+                                 "ELD cap displaced PCM");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         const bool comparisonOnly = argc == 3 && std::string_view(argv[2]) == "--baseline";
@@ -859,18 +1285,22 @@ int main(int argc, char** argv) {
                 }
                 for (bool useAdts : {false, true}) {
                     for (int count : {1, 2}) {
-                        Session s(oldLimit, useAdts);
-                        s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                        for (int au = 0; au < 9; ++au) s.frame(stream, au);
-                        s.intf->maxChannels = newLimit;
-                        s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
-                        auto damaged = stream;
-                        for (int au = 9; au < 9 + count; ++au)
-                            damaged.frames[au].resize(damaged.frames[au].size() / 2);
-                        for (int au = 9; au < 15; ++au) s.frame(damaged, au);
-                        s.send({}, C2FrameData::FLAG_END_OF_STREAM);
-                        s.save(dir, "implicit_bad_new_limit_" + std::to_string(stream.channels) + "_" +
-                               std::to_string(newLimit) + "_" + std::to_string(count) + (useAdts ? "_adts" : ""));
+                        for (bool changeLimit : {false, true}) {
+                            if (!changeLimit && stream.channels == 4 && newLimit == 2) continue;
+                            Session s(oldLimit, useAdts);
+                            s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            for (int au = 0; au < 9; ++au) s.frame(stream, au);
+                            s.intf->maxChannels = changeLimit ? newLimit : oldLimit;
+                            s.send(stream.asc, C2FrameData::FLAG_CODEC_CONFIG);
+                            auto damaged = stream;
+                            for (int au = 9; au < 9 + count; ++au)
+                                damaged.frames[au].resize(damaged.frames[au].size() / 2);
+                            for (int au = 9; au < 15; ++au) s.frame(damaged, au);
+                            s.send({}, C2FrameData::FLAG_END_OF_STREAM);
+                            s.save(dir, "implicit_bad_new_limit_" + std::to_string(stream.channels) + "_" +
+                                   std::to_string(newLimit) + "_" + std::to_string(count) + (useAdts ? "_adts" : "") +
+                                   (changeLimit ? "" : "_fixed"));
+                        }
                     }
                 }
             }
@@ -1599,6 +2029,9 @@ int main(int argc, char** argv) {
         flushedDrain.flushAndResume(stereo48);
         need(flushedDrain.drain() == C2_OK && flushedDrain.completedFrames.empty(),
              "drain after flush completed discarded works");
+        checkOutputLimitPulse();
+        checkOutputLimitBoundaries(fixed4, fixed6, implicitHeInputs[3], implicitHeInputs[5], front, rear2, pce4);
+        checkEldOutputLimitPulse();
         std::cout << "Host AAC cases completed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

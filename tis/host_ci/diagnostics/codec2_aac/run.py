@@ -19,7 +19,8 @@ def run(command, **kwargs):
 
 def prepare(source, destination):
     destination.mkdir(parents=True, exist_ok=True)
-    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp"]:
+    for name in ["C2SoftAacDec.h", "AacOutputChannelOrder.h", "DrcPresModeWrap.h", "DrcPresModeWrap.cpp",
+                 "AacOutputTransition.h", "AacOutputTransition.cpp"]:
         path = source / name
         if path.exists():
             (destination / name).write_bytes(path.read_bytes())
@@ -875,7 +876,11 @@ def check_implicit_he_reconfiguration(baseline, patched):
                 old_fmt = (48000, old_width, 0x41C if old_width == 4 else 0xC, 2048 * old_width)
                 work_pcm = read_works(patched, case)
                 check([tuple(row[3:7]) for row in metadata[:9]] == [old_fmt] * 9
-                      and not is_quiet(work_pcm[8]), case + ": original HE limit or the last old PCM was lost")
+                      and not is_quiet(work_pcm[8])
+                      and work_pcm[:9] == read_works(
+                          patched, f"implicit_bad_new_limit_{channels}_{1 if channels == 4 else limit}_{damaged}{suffix}_fixed"
+                      )[:9],
+                      case + ": original HE limit or old PCM changed against fixed-cap control")
                 check([tuple(row[3:7]) for row in metadata[9:-1]] == [fmt] * 6 and metadata[-1][6] == 0,
                       case + ": damaged HE work retained the old channel limit")
                 restored = work_pcm[9 + damaged:-1]
@@ -1587,8 +1592,20 @@ def main():
         log.parent.mkdir(exist_ok=True)
         log.write_text("#pragma once\n#define ALOGV(...) ((void)0)\n")
         executable = destination / "test"
+        transition = destination / "AacOutputTransition.cpp"
+        extra = []
+        if transition.exists():
+            # 同じFDKアーカイブを使用し、製品と同じ関数境界をラップする。
+            extra = ["-I", str(fdk / "libAACdec/src"), str(transition),
+                     "-Wl,--wrap=pcmDmx_ApplyFrame",
+                     "-Wl,--wrap=_Z16pcmLimiter_ApplyP9TDLimiterPiPsS1_ij",
+                     "-Wl,--wrap=_Z26applyDrcLevelNormalizationP8CDrcInfoPiS1_S1_ijjjjj"]
+            run([compiler, "-std=c++17", "-O2", *includes,
+                 "-I", str(destination), "-I", str(fdk / "libPCMutils/src"), "-fsyntax-only",
+                 str(adapter / "mixguard.cpp")])
         run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
-             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"), str(library), "-o", str(executable)])
+             str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"),
+             *extra, str(library), "-o", str(executable)])
         result = destination / "results"
         command = [str(executable), str(result)]
         if name == "baseline":
