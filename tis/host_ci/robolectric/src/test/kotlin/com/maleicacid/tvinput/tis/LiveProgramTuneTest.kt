@@ -1971,6 +1971,9 @@ class LiveProgramTuneTest {
         REPLACE_DURING_RETRY,
         RETRY_TUNE_REJECTED,
         REPLACE_DURING_REJECTED_RETRY,
+        REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
+        REPLACE_DURING_RETRY_START_FAILURE,
+        REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
         REPLACE_DURING_INITIAL_DENIAL,
         ROLLBACK_FAILURE,
     }
@@ -2002,10 +2005,19 @@ class LiveProgramTuneTest {
             if (action !in setOf(AfterDenial.INDEPENDENT, AfterDenial.REPLACE_DURING_INITIAL_DENIAL)) {
                 old.onRelease()
             }
+            val replaceDuringRetry =
+                action in
+                    setOf(
+                        AfterDenial.REPLACE_DURING_RETRY,
+                        AfterDenial.REPLACE_DURING_REJECTED_RETRY,
+                        AfterDenial.REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
+                        AfterDenial.REPLACE_DURING_RETRY_START_FAILURE,
+                        AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
+                    )
             val heldAttempt =
-                when (action) {
-                    AfterDenial.REPLACE_DURING_INITIAL_DENIAL -> 1
-                    AfterDenial.REPLACE_DURING_RETRY, AfterDenial.REPLACE_DURING_REJECTED_RETRY -> 2
+                when {
+                    action == AfterDenial.REPLACE_DURING_INITIAL_DENIAL -> 1
+                    replaceDuringRetry -> 2
                     else -> null
                 }
             val retryTuneRejected =
@@ -2019,6 +2031,16 @@ class LiveProgramTuneTest {
                     check(retryResume.await(10, TimeUnit.SECONDS))
                 }
                 val before = sdk.filters.size
+                sdk.onSectionFilterOpened = {
+                    if (attempt == 2) {
+                        val filter = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(sdk.filters.last())
+                        filter.rejectConfigure = action == AfterDenial.REPLACE_DURING_RETRY_CONFIGURE_FAILURE
+                        filter.rejectStart =
+                            action == AfterDenial.REPLACE_DURING_RETRY_START_FAILURE ||
+                            action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
+                        filter.rejectClose = action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
+                    }
+                }
                 // EITと時刻の取得順に依存せず、同じPIDの二つ目の取得で拒否する。
                 sdk.sectionFilterCapacityReached = {
                     (
@@ -2088,13 +2110,23 @@ class LiveProgramTuneTest {
             if (action == AfterDenial.REPLACE_AFTER_TIMEOUT) replaceAfterQueuedTimeout(session, owner)
             resume.countDown()
             check(oldOwner.awaitTermination(5, TimeUnit.SECONDS))
-            if (action == AfterDenial.REPLACE_DURING_RETRY || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY) {
+            if (replaceDuringRetry) {
                 check(retryEntered.await(5, TimeUnit.SECONDS))
                 check(session.onTune(TvContract.buildChannelUri(1L)))
                 retryResume.countDown()
-                owner.callControl(5_000L) {
-                    check(attempts.get() == 3)
-                    check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                if (action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE) {
+                    owner.callControl(5_000L) {
+                        check(ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+                        check(attempts.get() == 2)
+                        checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current).filters.forEach {
+                            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).rejectClose = false
+                        }
+                    }
+                } else {
+                    owner.callControl(5_000L) {
+                        check(attempts.get() == 3)
+                        check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                    }
                 }
             } else {
                 verifyRetryOutcome(session, action, attempts, owner)
