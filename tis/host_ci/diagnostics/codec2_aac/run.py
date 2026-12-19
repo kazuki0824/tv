@@ -1601,7 +1601,7 @@ def main():
                      "-Wl,--wrap=_Z16pcmLimiter_ApplyP9TDLimiterPiPsS1_ij",
                      "-Wl,--wrap=_Z26applyDrcLevelNormalizationP8CDrcInfoPiS1_S1_ijjjjj"]
             run([compiler, "-std=c++17", "-O2", *includes,
-                 "-I", str(fdk / "libPCMutils/src"), "-fsyntax-only",
+                 "-I", str(destination), "-I", str(fdk / "libPCMutils/src"), "-fsyntax-only",
                  str(adapter / "mixguard.cpp")])
         run([compiler, "-std=c++17", "-O2", "-I", str(adapter), "-I", str(destination), *includes,
              str(adapter / "test.cpp"), str(destination / "DrcPresModeWrap.cpp"),

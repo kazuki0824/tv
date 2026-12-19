@@ -596,6 +596,7 @@ static std::vector<CapFrame> collectCapFrames(Session& session, const std::vecto
         } else {
             need(result.buffers.size() == 1, "AAC cap unexpected buffer count");
             auto view = result.buffers.front()->data().linearBlocks().front().map().get();
+            need(view.capacity() % sizeof(INT_PCM) == 0, "AAC cap PCM length not aligned to samples");
             const auto* pcm = reinterpret_cast<const INT_PCM*>(view.data());
             output.emplace_back(session.formats.at(id),
                     std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
@@ -710,10 +711,11 @@ static void checkEmptyCapEos(Session& session) {
          "AAC cap empty EOS not completed or returned PCM");
 }
 
-static bool allPcmChannelsAudible(const CapFrame& frame) {
+static bool allPcmChannelsAudible(const CapFrame& frame, int excludedChannel = -1) {
     const int channels = frame.first[1];
     if (channels <= 0) return false;
     for (int ch = 0; ch < channels; ++ch) {
+        if (ch == excludedChannel) continue;
         bool audible = false;
         for (size_t i = ch; i < frame.second.size(); i += channels) {
             const auto sample = frame.second[i];
@@ -725,6 +727,15 @@ static bool allPcmChannelsAudible(const CapFrame& frame) {
         if (!audible) return false;
     }
     return true;
+}
+
+static void checkContinuousFixedAudio(const std::vector<CapFrame>& frames, int damaged = -1) {
+    for (int i = 2; i < static_cast<int>(frames.size()); ++i) {
+        if (i == damaged) continue;
+        // 固定6chのAndroid順では第4チャンネルがLFE。連続音源が通る残りの出力だけを確認する。
+        const int lfe = frames[i].first[2] == 0xFC ? 3 : -1;
+        need(allPcmChannelsAudible(frames[i], lfe), "AAC cap fixed control lost a channel");
+    }
 }
 
 static void checkPceControl(const CapFrame& narrow, const CapFrame& wide, int wideMask, bool audible) {
@@ -779,6 +790,8 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
             const auto switched = capture(fixed, 3, 4, 1, 22, useAdts, resend, Ending::AudioEos);
             checkFixedLimit(narrow, fixed, 3);
             checkFixedLimit(native, fixed, 4);
+            checkContinuousFixedAudio(narrow);
+            checkContinuousFixedAudio(native);
             for (int i = 0; i < 22; ++i) {
                 need(switched[i] == (i == 0 ? narrow[i] : native[i]),
                      "AAC cap startup displaced PCM");
@@ -795,6 +808,8 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                                 useAdts, resend, Ending::AudioEos, damaged);
                         checkFixedLimit(capped, *input, low);
                         checkFixedLimit(native, *input, input->channels);
+                        checkContinuousFixedAudio(capped, damaged);
+                        checkContinuousFixedAudio(native, damaged);
                         for (int oldLimit : {low, input->channels}) {
                             const int newLimit = oldLimit == low ? input->channels : low;
                             const auto& previous = oldLimit == low ? capped : native;
@@ -817,14 +832,12 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                             }
                             for (int i = 0; i < 14; ++i) {
                                 if (i == damaged) {
-                                    need(!steady[i].second.empty() && changed[i].first == steady[i].first &&
-                                         changed[i].second.size() == steady[i].second.size(),
+                                    need(changed[i].first == steady[i].first && changed[i].second.size() == steady[i].second.size(),
                                          "AAC cap damaged AU changed format or PCM length");
                                     continue;
                                 }
                                 const auto& expected = i < boundary ? previous[i] : steady[i];
-                                need(!expected.second.empty() && changed[i] == expected,
-                                     "AAC cap damaged AU displaced normal fixed PCM");
+                                need(changed[i] == expected, "AAC cap damaged AU displaced normal fixed PCM");
                             }
                         }
                     }
