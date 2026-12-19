@@ -27,6 +27,7 @@ import com.maleicacid.tvinput.db.ChannelRecord
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
@@ -54,7 +55,7 @@ class MaleicacidLiveSession(
     private var releaseScheduled = false
     private var releaseRetryRequested = false
     private val controlStalled = AtomicBoolean(false)
-    private val resourcesReturned = CompletableFuture<Unit>()
+    private val resourcesReturned = CompletableFuture<Long?>()
 
     private var filterRetry: CompletableFuture<*>? = null
     private var releaseCleanup: ResourceCleanup? = null
@@ -580,14 +581,17 @@ class MaleicacidLiveSession(
                     .otherLiveSessions(this)
                     .filter { peer ->
                         if (!peer.releaseOnce.get()) return@filter false
-                        val held = peer.tunerController.hasSectionFilterLease
-                        val returnedAt = peer.tunerController.terminalSectionFiltersReturnedAtNanos
-                        if (returnedAt == null) held else returnedAt - attempt >= 0
+                        val controller = peer.tunerController
+                        // SDK応答から保持への切替で、どちらも未取得に見えない順で読む。
+                        val opening = controller.sectionFilterOpenInFlight
+                        val held = controller.hasSectionFilterLease
+                        val returnedAt = controller.sectionFilterReturnedAtNanos
+                        opening || held || (returnedAt != null && returnedAt - attempt >= 0)
                     }.map { it.resourcesReturned }
             // 一覧から外れたSessionも、取得開始後の返却済み時刻で拾う。
             val waitFor =
                 if (ChannelScanManager.liveSectionFilterReturnedSince(attempt)) {
-                    listOf(CompletableFuture.completedFuture(Unit))
+                    listOf(CompletableFuture.completedFuture<Long?>(attempt))
                 } else {
                     returning
                 }
@@ -603,25 +607,34 @@ class MaleicacidLiveSession(
         previous?.cancel(false)
     }
 
-    // 返却待ちが発生したときだけ、可変長引数のいずれかの完了を待つ。
-    @Suppress("SpreadOperator")
     private fun retryAfterReturn(
         uri: Uri,
-        returning: List<CompletableFuture<Unit>>,
+        returning: List<CompletableFuture<Long?>>,
         denied: TunerController.SectionOpenDenied,
     ) {
-        val wait = CompletableFuture.anyOf(*returning.toTypedArray())
+        val wait = CompletableFuture<Boolean>()
+        val attempt = denied.attemptStartedAtNanos
+        val remaining = AtomicInteger(returning.size)
+        for (peer in returning) {
+            peer.thenAccept { returnedAt ->
+                if (returnedAt != null && returnedAt - attempt >= 0) {
+                    wait.complete(true)
+                } else if (remaining.decrementAndGet() == 0) {
+                    wait.complete(false)
+                }
+            }
+        }
         filterRetry = wait
-        wait.orTimeout(SESSION_CONTROL_WAIT_MS, TimeUnit.MILLISECONDS).whenComplete { _, failure ->
+        wait.orTimeout(SESSION_CONTROL_WAIT_MS, TimeUnit.MILLISECONDS).whenComplete { returned, failure ->
             enqueueSessionAction(control = true) {
                 if (filterRetry !== wait) return@enqueueSessionAction
                 filterRetry = null
-                if (failure != null) {
+                if (returned != true) {
                     synchronized(tuneRequestLock) {
                         if (pendingTuneUri != null) return@enqueueSessionAction
                         releaseOnce.set(true)
                     }
-                    denied.addSuppressed(failure)
+                    if (failure != null) denied.addSuppressed(failure)
                     handleAcceptedTuneFailure(uri, denied)
                 } else {
                     if (synchronized(tuneRequestLock) { pendingTuneUri != null }) return@enqueueSessionAction
@@ -2146,9 +2159,9 @@ class MaleicacidLiveSession(
             // TunerControllerがCASも閉じ、内部の失敗資源だけを保持する。
             cleanup.release("tuner/CAS") {
                 tunerController.release()
-                val returnedAt = tunerController.terminalSectionFiltersReturnedAtNanos
+                val returnedAt = tunerController.sectionFilterReturnedAtNanos
                 if (returnedAt != null) ChannelScanManager.recordLiveSectionFilterReturn(returnedAt)
-                resourcesReturned.complete(Unit)
+                resourcesReturned.complete(returnedAt)
             }
             cleanup.release("SI engine") { aribSiEngine.close() }
         } else {
