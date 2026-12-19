@@ -355,6 +355,9 @@ class TunerController(
     @Volatile internal var hasSectionFilterLease = false
         private set
 
+    @Volatile internal var terminalSectionFiltersReturnedAtNanos: Long? = null
+        private set
+
     // 配送許可sourceだけを保持する。closing中の資源所有はsectionFilterHandlesに残る。
     private val sectionFilters = LinkedHashMap<TsPid, List<Filter>>()
     private val dynamicPmtPids = linkedSetOf<TsPid>()
@@ -628,14 +631,14 @@ class TunerController(
 
     fun tuneForLive(
         channelUri: Uri,
-        onInitialSectionOpenDenied: (() -> Unit)? = null,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
     ): TuneOutcome =
         callOnController {
             tuneForLiveOnController(
                 channelUri,
                 afterOldSectionFiltersClosed,
-                onInitialSectionOpenDenied,
+                onInitialSectionOpenAttempt,
             )
         }
 
@@ -643,7 +646,7 @@ class TunerController(
     private fun tuneForLiveOnController(
         channelUri: Uri,
         afterOldSectionFiltersClosed: (() -> Unit)?,
-        onInitialSectionOpenDenied: (() -> Unit)?,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(
@@ -664,7 +667,7 @@ class TunerController(
             resolved,
             eitPfActualOnly = false,
             afterOldSectionFiltersClosed = afterOldSectionFiltersClosed,
-            onInitialSectionOpenDenied = onInitialSectionOpenDenied,
+            onInitialSectionOpenAttempt = onInitialSectionOpenAttempt,
         )
     }
 
@@ -1147,7 +1150,7 @@ class TunerController(
         channel: ResolvedChannel,
         eitPfActualOnly: Boolean,
         afterOldSectionFiltersClosed: (() -> Unit)? = null,
-        onInitialSectionOpenDenied: (() -> Unit)? = null,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(false, Tuner.RESULT_UNKNOWN_ERROR, channel, tuneGeneration, "Tuner.close失敗後は資源解放未確定のため再選局不可")
@@ -1196,7 +1199,7 @@ class TunerController(
                 return TuneOutcome(false, Tuner.RESULT_UNAVAILABLE, channel, tuneGeneration, e.message.orEmpty())
             } ?: return cancelledSetupTune()
         return if (result == Tuner.RESULT_SUCCESS) {
-            initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly, onInitialSectionOpenDenied)
+            initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly, onInitialSectionOpenAttempt)
             if (tuneAccepted) {
                 TuneOutcome(true, result, channel, tuneGeneration)
             } else {
@@ -1260,7 +1263,7 @@ class TunerController(
         channel: ResolvedChannel?,
         generation: Long,
         eitPfActualOnly: Boolean,
-        onInitialSectionOpenDenied: (() -> Unit)?,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
         tuneGeneration = generation
@@ -1270,7 +1273,7 @@ class TunerController(
                     generation,
                     eitPfActualOnly,
                     forLive = channel?.uri != null,
-                    onInitialSectionOpenDenied = onInitialSectionOpenDenied,
+                    onInitialSectionOpenAttempt = onInitialSectionOpenAttempt,
                 )
             },
             commit = {
@@ -1290,7 +1293,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean,
         forLive: Boolean,
-        onInitialSectionOpenDenied: (() -> Unit)?,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)?,
     ) {
         initialSectionPids.forEach { pid ->
             if (isSetupCancelled()) return
@@ -1302,7 +1305,7 @@ class TunerController(
                         generation,
                         eitPfActualOnly,
                         requiredAtTune = !optionalEit,
-                        onInitialSectionOpenDenied = onInitialSectionOpenDenied.takeUnless { optionalEit },
+                        onInitialSectionOpenAttempt = onInitialSectionOpenAttempt.takeUnless { optionalEit },
                     )
                 }
             if (isSetupCancelled()) return
@@ -1397,7 +1400,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
         requiredAtTune: Boolean = false,
-        onInitialSectionOpenDenied: (() -> Unit)? = null,
+        onInitialSectionOpenAttempt: ((denied: Boolean) -> Unit)? = null,
     ): SectionFilterHandle {
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
@@ -1449,9 +1452,10 @@ class TunerController(
         try {
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
+                onInitialSectionOpenAttempt?.invoke(false)
                 val attemptStartedAt = if (requiredAtTune) System.nanoTime() else 0L
                 val filter = openSectionFilterObject(tunerInstance, pid, callback)
-                if (filter == null) onInitialSectionOpenDenied?.invoke()
+                if (filter == null) onInitialSectionOpenAttempt?.invoke(true)
                 if (filter != null) {
                     artifacts += SectionFilterArtifact(filter)
                     hasSectionFilterLease = true
@@ -1745,7 +1749,8 @@ class TunerController(
         dynamicEcmPids.retainAll(sectionFilterHandles.keys)
         dynamicEmmPids.retainAll(sectionFilterHandles.keys)
         failure?.let { throw it }
-        if (!terminal) hasSectionFilterLease = false
+        if (terminal && hasSectionFilterLease) terminalSectionFiltersReturnedAtNanos = System.nanoTime()
+        hasSectionFilterLease = false
     }
 
     private fun updateDynamicSectionFiltersOnController(
@@ -2649,7 +2654,6 @@ class TunerController(
         failure?.let { throw it }
         tunerCloseFailure?.let { throw TunerOneShotCloseFailure(it) }
         tuner?.let { closeTunerAfterFrontendRelease(it) }
-        hasSectionFilterLease = false
         tuner = null
         frontendLeaseType = null
         // 各既存ownerが保持する未解放資源は同じ実行器から再試行する。
