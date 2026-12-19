@@ -213,7 +213,7 @@ class MaleicacidLiveSession(
                 }
             }
             // 管理の失効は字幕入力に属し、映像・音声の停止中も公開言語に反映する。
-            latestService?.let(::updateTracks)
+            refreshPublishedTracks()
         }
     }
 
@@ -231,7 +231,7 @@ class MaleicacidLiveSession(
             if (!input.isCurrent) return@enqueueSessionAction
             val acceptsGeneration = PlaybackStartTransitions.acceptsGeneration(playbackState, generation)
             // Rust字幕JNIが確定した管理言語は、AV停止後に通知が届いても公開する。
-            if (managementReceived) latestService?.let(::updateTracks)
+            if (managementReceived) refreshPublishedTracks()
             if (acceptsGeneration) {
                 val trackId = input.sourceId
                 if (trackId.startsWith("superimpose:")) {
@@ -598,7 +598,7 @@ class MaleicacidLiveSession(
                 try {
                     SectionFilterPolicy.completeCleanup(
                         { beginCaptionPresentationGeneration(-1L, false) },
-                        ::refreshPublishedAudioSelection,
+                        ::refreshPublishedTracks,
                         { notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN) },
                     )
                 } catch (cleanup: Exception) {
@@ -625,7 +625,7 @@ class MaleicacidLiveSession(
                 playbackState = PlaybackStartState.Stopped
                 // ControllerのCAS更新が既にpipelineを停止しているため、世代を二重に進めない。
                 beginCaptionPresentationGeneration(-1L, false)
-                refreshPublishedAudioSelection()
+                refreshPublishedTracks()
                 notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING)
             }
         }
@@ -904,7 +904,7 @@ class MaleicacidLiveSession(
     ): Boolean {
         val service = latestService ?: return false
         if (type == TvTrackInfo.TYPE_AUDIO && !currentServicePolicy().registrationReady) {
-            refreshPublishedAudioSelection()
+            refreshPublishedTracks()
             return false
         }
         val currentEvent = currentProgramEvent(service.serviceKey)
@@ -1284,7 +1284,7 @@ class MaleicacidLiveSession(
         val generationChanged = previousGeneration != PlaybackStartTransitions.pipelineGeneration(next)
         if (generationChanged || next is PlaybackStartState.Failed) {
             // 新世代の通知が遷移より先に処理された場合も、現行出力を一度反映する。
-            refreshPublishedAudioSelection()
+            refreshPublishedTracks()
         }
         if (next is PlaybackStartState.Failed) {
             beginCaptionPresentationGeneration(-1L, false)
@@ -1301,18 +1301,21 @@ class MaleicacidLiveSession(
         playbackState = PlaybackStartState.Stopped
         tunerController.stopPlayback()
         beginCaptionPresentationGeneration(-1L, false)
-        refreshPublishedAudioSelection()
+        refreshPublishedTracks()
     }
 
-    private fun refreshPublishedAudioSelection() {
+    private fun refreshPublishedTracks() {
         val service = latestService
         if (service != null && currentServicePolicy().registrationReady) {
             updateTracks(service)
         } else {
+            val videoWasPublished = publishedTracks.any { it.type == TvTrackInfo.TYPE_VIDEO }
             if (publishedTracks.isNotEmpty()) {
                 publishedTracks = emptySet()
                 notifyTracksChanged(emptyList())
             }
+            if (videoWasPublished) notifyTrackSelected(TvTrackInfo.TYPE_VIDEO, null)
+            if (publishedSubtitleTrackId != null) notifySubtitleSelection(null)
             publishAudioSelection(null)
         }
     }
@@ -1359,7 +1362,7 @@ class MaleicacidLiveSession(
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         beginCaptionPresentationGeneration(-1L, false)
-        refreshPublishedAudioSelection()
+        refreshPublishedTracks()
         notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN)
     }
 
@@ -1401,7 +1404,7 @@ class MaleicacidLiveSession(
                 "reason=${reason.reason} detail=${reason.detail}",
         )
         if (!tunerController.isCurrentPlaybackGeneration(reason.generation)) {
-            refreshPublishedAudioSelection()
+            refreshPublishedTracks()
         }
         if (reason.reason == PlaybackPipeline.PlaybackUnavailableReason.PLAYBACK_RECOVERY_FAILED) {
             cancelPlaybackRetry()

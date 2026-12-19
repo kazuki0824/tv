@@ -6372,7 +6372,7 @@ class PlaybackFilterAdmissionTest {
             val selection = fixture.audioSelection().copy(video = null)
             val activeChannel = ReflectionHelpers.getField<TunerController.ResolvedChannel>(fixture.pipeline, "activeChannel")
             val channel = activeChannel.copy(serviceType = 2)
-            val session = fixture.audioSession(selection, selection, connectNotifications = true)
+            val session = fixture.audioSession(selection, selection, connectNotifications = true, serviceType = channel.serviceType)
             val physical = TunerSelectionPolicy.trackIdForAudio(requireNotNull(selection.audio))
             val sub = "$physical:sub"
             val started = fixture.pipeline.start(fixture.tuner, channel, selection)

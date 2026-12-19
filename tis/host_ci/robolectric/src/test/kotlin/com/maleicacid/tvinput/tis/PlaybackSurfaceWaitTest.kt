@@ -374,6 +374,56 @@ class PlaybackSurfaceWaitTest {
             awaitSession(session)
             check(replacement.languages.isNotEmpty() && published.size == previousCount && selected.last() == trackId)
         }
+        verifyIneligibleTrackPublication(management)
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyIneligibleTrackPublication(management: RealTsCaptionFactTest.CaptionPes) {
+        withSurfaceWaitSession(audioOnly = false, caption = true) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val stream = service.streams.single { it.isCaption }
+            val video = service.streams.single { it.streamType == 0x02 }
+            val sourceId = TunerSelectionPolicy.subtitleSourceId(stream)
+            val subtitleId = TunerSelectionPolicy.trackIdForSubtitle(stream)
+            val published = mutableListOf<List<TvTrackInfo>>()
+            val selected = mutableListOf<String?>()
+            val selectedVideo = mutableListOf<String?>()
+            observeCaptionTracks(session, published, selected, selectedVideo)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
+            val input = beginCaptionInput(controller, stream)
+            val generation = pipeline.playbackGeneration
+            deliver(session, sourceId, management, generation = generation)
+            val videoId = published.last().single { it.type == TvTrackInfo.TYPE_VIDEO }.id
+            check(selectedVideo.last() == videoId && selected.last() == subtitleId)
+            val eligible = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val withoutVideo = service.copy(streams = service.streams - video)
+            val facts =
+                eligible.semanticFactsByServiceKey
+                    .getValue(service.serviceKey)
+                    .copy(elementaryStreams = withoutVideo.streams)
+            val ineligible =
+                eligible.copy(
+                    services = listOf(withoutVideo),
+                    semanticFactsByServiceKey = mapOf(service.serviceKey to facts),
+                )
+            set(session, "latestLiveSnapshot", ineligible)
+            check(session.onSetSurface(null))
+            awaitSession(session)
+            check(published.last().isEmpty() && selected.last() == null && selectedVideo.last() == null)
+            check(subtitleIntentId(session) == subtitleId && input.isCurrent)
+            val count = published.size
+            deliver(session, sourceId, management, generation = generation)
+            val due = captionAlarms().scheduledAlarms.single { it.tag == "字幕管理" }
+            ShadowSystemClock.advanceBy(Duration.ofMillis(due.triggerAtMs - SystemClock.elapsedRealtime()))
+            fireCaptionExpiry(due, session, pipeline)
+            check(published.size == count && published.last().isEmpty())
+            set(session, "latestLiveSnapshot", eligible)
+            deliver(session, sourceId, management, generation = generation)
+            check(selectedVideo.takeLast(3) == listOf(videoId, null, videoId))
+            check(selected.takeLast(3) == listOf(subtitleId, null, subtitleId))
+        }
     }
 
     private fun subtitleIntent(session: MaleicacidLiveSession): TunerController.SubtitleIntent? =
@@ -386,6 +436,7 @@ class PlaybackSurfaceWaitTest {
         session: MaleicacidLiveSession,
         published: MutableList<List<TvTrackInfo>>,
         selected: MutableList<String?>,
+        selectedVideo: MutableList<String?>? = null,
     ) {
         val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
         val callback =
@@ -394,8 +445,16 @@ class PlaybackSurfaceWaitTest {
                 arrayOf(callbackType),
             ) { _, method, args ->
                 when (method.name) {
-                    "onTracksChanged" -> published += (args!![0] as List<*>).filterIsInstance<TvTrackInfo>()
-                    "onTrackSelected" -> if (args!![0] == TvTrackInfo.TYPE_SUBTITLE) selected += args[1] as String?
+                    "onTracksChanged" -> {
+                        published += (args!![0] as List<*>).filterIsInstance<TvTrackInfo>()
+                    }
+
+                    "onTrackSelected" -> {
+                        when (args!![0]) {
+                            TvTrackInfo.TYPE_SUBTITLE -> selected += args[1] as String?
+                            TvTrackInfo.TYPE_VIDEO -> selectedVideo?.add(args[1] as String?)
+                        }
+                    }
                 }
                 null
             }

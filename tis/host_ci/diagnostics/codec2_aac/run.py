@@ -890,8 +890,9 @@ def check_implicit_he_reconfiguration(baseline, patched):
                     for channel in range(width):
                         check(not is_quiet(pcm[channel::width]),
                               f"{case} AU {index}: HE did not recover on channel {channel}")
-                    check_tone_tracks(pcm, fixed[index - 1], tracks, f"{case} AU {index}")
-                    if width >= 2:
+                    check_tone_tracks(pcm, fixed[index - 1], tracks, f"{case} AU {index}",
+                                      separation=100 if width == 3 else None)
+                    if width == 2:
                         left, right = pcm[::width], pcm[1::width]
                         check(tone_power(left, 300, skip=0) > 100 * tone_power(left, 520, skip=0)
                               and tone_power(right, 520, skip=0) > 100 * tone_power(right, 300, skip=0),
