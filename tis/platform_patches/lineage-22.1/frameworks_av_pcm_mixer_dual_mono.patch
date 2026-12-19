@@ -879,7 +879,7 @@ index c547e85..0e322d9 100644
          "libFraunhoferAAC",
      ],
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..620abb2 100644
+index c770d0c..882d05c 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
 @@ -16,11 +16,13 @@
@@ -1691,7 +1691,7 @@ index c770d0c..620abb2 100644
  
              if (decoderErr != AAC_DEC_OK) {
                  ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -789,39 +1329,33 @@ void C2SoftAacDec::process(
+@@ -789,39 +1329,36 @@ void C2SoftAacDec::process(
                  return;
              }
  
@@ -1706,6 +1706,18 @@ index c770d0c..620abb2 100644
 -                    return;
 -                }
 -            } else {
+-                ALOGW("AAC decoder returned error 0x%4.4x, substituting silence", decoderErr);
+-
+-                memset(tmpOutBuffer, 0, numOutBytes); // TODO: check for overflow
+-
+-                if (!outputDelayRingBufferPutSamples(tmpOutBuffer,
+-                        mStreamInfo->frameSize * mStreamInfo->numChannels)) {
+-                    mSignalledError = true;
+-                    work->result = C2_CORRUPTED;
+-                    return;
+-                }
+-
+-                // Discard input buffer.
 +            const int decodedChannels = mStreamInfo->numChannels;
 +            const int frames = decodedChannels > 0 ? std::max(0, mStreamInfo->frameSize) : 0;
 +            const bool hasPcm = frames > 0;
@@ -1720,20 +1732,12 @@ index c770d0c..620abb2 100644
 +            const uint32_t channelMask = inInfo.channelOrder.mask;
 +            inInfo.pcmChannels = outputFormat.numChannels;
 +            inInfo.pcmSamples += frames * inInfo.pcmChannels;
++            // 暗黙SBRの構成を保留中は、FDKの有効な補間出力に正常AUの遅延分も含まれる。
++            const bool decoded = decoderErr == AAC_DEC_OK ||
++                    (implicitSbr && !mPendingCsd.empty() && IS_OUTPUT_VALID(decoderErr));
 +            if (decoderErr != AAC_DEC_OK) {
-                 ALOGW("AAC decoder returned error 0x%4.4x, substituting silence", decoderErr);
--
--                memset(tmpOutBuffer, 0, numOutBytes); // TODO: check for overflow
--
--                if (!outputDelayRingBufferPutSamples(tmpOutBuffer,
--                        mStreamInfo->frameSize * mStreamInfo->numChannels)) {
--                    mSignalledError = true;
--                    work->result = C2_CORRUPTED;
--                    return;
--                }
--
--                // Discard input buffer.
-+                std::fill_n(tmpOutBuffer, frames * decodedChannels, 0);
++                ALOGW("AAC decoder returned error 0x%4.4x, output valid=%d", decoderErr, decoded);
++                if (!decoded) std::fill_n(tmpOutBuffer, frames * decodedChannels, 0);
                  size = 0;
 -
                  aacDecoder_SetParam(mAACDecoder, AAC_TPDEC_CLEAR_BUFFER, 1);
@@ -1747,7 +1751,7 @@ index c770d0c..620abb2 100644
 +            }
 +            const bool queued = !hasPcm || (eldOutput
 +                    ? queueEldPcm(tmpOutBuffer, frames, decodedChannels, inInfo.pcmChannels)
-+                    : queueAacPcm(tmpOutBuffer, decoderErr == AAC_DEC_OK, nullptr));
++                    : queueAacPcm(tmpOutBuffer, decoded, nullptr));
 +            if (!queued) {
 +                mSignalledError = true;
 +                work->result = C2_CORRUPTED;
@@ -1755,7 +1759,7 @@ index c770d0c..620abb2 100644
              }
  
              /*
-@@ -838,22 +1372,22 @@ void C2SoftAacDec::process(
+@@ -838,22 +1375,22 @@ void C2SoftAacDec::process(
               * Thus, we could not say for sure whether a stream is
               * AAC+/eAAC+ until the first data frame is decoded.
               */
@@ -1784,7 +1788,7 @@ index c770d0c..620abb2 100644
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
                          { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -943,9 +1477,10 @@ void C2SoftAacDec::process(
+@@ -943,9 +1480,10 @@ void C2SoftAacDec::process(
          } while (decoderErr == AAC_DEC_OK);
      }
  
@@ -1797,7 +1801,7 @@ index c770d0c..620abb2 100644
      if (numSamplesInOutput > 0) {
          size_t actualOutputPortDelay = (outputDelay + numSamplesInOutput - 1) / numSamplesInOutput;
          if (actualOutputPortDelay > mOutputPortDelay) {
-@@ -970,7 +1505,7 @@ void C2SoftAacDec::process(
+@@ -970,7 +1508,7 @@ void C2SoftAacDec::process(
      }
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
@@ -1806,7 +1810,7 @@ index c770d0c..620abb2 100644
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
          int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1514,15 @@ void C2SoftAacDec::process(
+@@ -979,11 +1517,15 @@ void C2SoftAacDec::process(
          }
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
@@ -1824,7 +1828,7 @@ index c770d0c..620abb2 100644
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
      }
-@@ -1004,8 +1543,12 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1004,8 +1546,12 @@ c2_status_t C2SoftAacDec::drainInternal(
  
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
  
@@ -1838,7 +1842,7 @@ index c770d0c..620abb2 100644
  
      if (eos) {
          auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1030,98 +1573,72 @@ c2_status_t C2SoftAacDec::drainInternal(
+@@ -1030,98 +1576,72 @@ c2_status_t C2SoftAacDec::drainInternal(
  c2_status_t C2SoftAacDec::drain(
          uint32_t drainMode,
          const std::shared_ptr<C2BlockPool> &pool) {
