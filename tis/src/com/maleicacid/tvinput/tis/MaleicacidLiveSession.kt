@@ -533,9 +533,10 @@ class MaleicacidLiveSession(
         failure: Throwable,
     ) {
         synchronized(tuneRequestLock) {
-            val supersededDenial =
-                failure is TunerController.SectionOpenDenied && failure.suppressed.isEmpty()
-            if (supersededDenial && pendingTuneUri != null && !releaseOnce.get()) {
+            val canPreserveReplacement =
+                failure is RetriedTuneRejected ||
+                    (failure is TunerController.SectionOpenDenied && failure.suppressed.isEmpty())
+            if (canPreserveReplacement && pendingTuneUri != null && !releaseOnce.get()) {
                 return
             }
             releaseOnce.set(true)
@@ -650,7 +651,7 @@ class MaleicacidLiveSession(
         }
         if (returned) {
             // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-            runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it) }
+            runCatching { tuneLiveChannel(uri, retry = true) }.onFailure { handleAcceptedTuneFailure(uri, it) }
         } else {
             if (failure != null) denied.addSuppressed(failure)
             handleAcceptedTuneFailure(uri, denied)
@@ -682,7 +683,12 @@ class MaleicacidLiveSession(
         waiters.forEach { it(returnedAt) }
     }
 
-    private fun tuneLiveChannel(channelUri: Uri): Boolean {
+    private class RetriedTuneRejected : IllegalStateException("再試行の選局が失敗しました")
+
+    private fun tuneLiveChannel(
+        channelUri: Uri,
+        retry: Boolean = false,
+    ): Boolean {
         val outcome =
             tunerController.tuneForLive(channelUri) {
                 aribSiEngine.reset()
@@ -690,6 +696,7 @@ class MaleicacidLiveSession(
             }
         if (!outcome.success || outcome.channel == null) {
             tracePlaybackGate("TUNE_FAILED result=${outcome.resultCode} detail=${outcome.message}")
+            if (retry) throw RetriedTuneRejected()
             notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN)
             return false
         }
