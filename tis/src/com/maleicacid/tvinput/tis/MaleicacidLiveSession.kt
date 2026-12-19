@@ -57,7 +57,7 @@ class MaleicacidLiveSession(
     private val programRatingRefreshQueued = AtomicBoolean(false)
     private val programPublisher =
         LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
-            enqueueSessionAction {
+            enqueueSessionAction(control = true) {
                 if (input.tuneGeneration == currentGeneration && currentService == input.service) {
                     reevaluateProviderRating()
                 }
@@ -68,7 +68,7 @@ class MaleicacidLiveSession(
             override fun onChange(selfChange: Boolean) {
                 programProviderDirty.set(true)
                 if (releaseOnce.get() || !programRatingRefreshQueued.compareAndSet(false, true)) return
-                enqueueSessionAction {
+                enqueueSessionAction(control = true) {
                     programRatingRefreshQueued.set(false)
                     reevaluateProviderRating()
                 }
@@ -1675,22 +1675,23 @@ class MaleicacidLiveSession(
         if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
             authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
         ) {
-            reevaluateParentalControls(retryUnchangedAllowed = false)
+            reevaluateParentalControls(skipUnchanged = true)
         }
     }
 
     private fun reevaluateParentalControls(
         unblockResponse: Boolean = false,
-        retryUnchangedAllowed: Boolean = true,
+        skipUnchanged: Boolean = false,
     ) {
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
+                if (skipUnchanged && isAlreadyStoppedForRating(decision.rating)) return
                 rememberBlockedContent(decision.rating)
                 stopPlaybackForBlockedContent(decision.rating)
             }
 
             ContentAccessDecision.Allow -> {
-                val retry = retryUnchangedAllowed || lastParentalAccessState != ParentalAccessState.ALLOWED
+                val retry = !skipUnchanged || lastParentalAccessState != ParentalAccessState.ALLOWED
                 notifyAllowedContent(unblockResponse)
                 if (retry) {
                     latestService?.let { service ->
@@ -1701,10 +1702,16 @@ class MaleicacidLiveSession(
             }
 
             is ContentAccessDecision.HoldPrevious -> {
-                holdPreviousParentalAccessState(decision.reason)
+                if (!skipUnchanged || !isAlreadyStoppedForRating(lastBlockedRating)) {
+                    holdPreviousParentalAccessState(decision.reason)
+                }
             }
         }
     }
+
+    private fun isAlreadyStoppedForRating(rating: TvContentRating?): Boolean =
+        rating != null && lastParentalAccessState == ParentalAccessState.BLOCKED &&
+            lastBlockedRating == rating && playbackState == PlaybackStartState.Stopped
 
     private fun exactVideoFormatForTrack(
         service: AribService,
