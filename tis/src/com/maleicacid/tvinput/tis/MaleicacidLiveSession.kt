@@ -65,7 +65,7 @@ class MaleicacidLiveSession(
                     if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
                         authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
                     ) {
-                        reevaluateParentalControls()
+                        reevaluateParentalControls(retryUnchangedAllowed = false)
                     }
                 }
             }
@@ -1670,7 +1670,10 @@ class MaleicacidLiveSession(
         return false
     }
 
-    private fun reevaluateParentalControls(unblockResponse: Boolean = false) {
+    private fun reevaluateParentalControls(
+        unblockResponse: Boolean = false,
+        retryUnchangedAllowed: Boolean = true,
+    ) {
         when (val decision = contentAccessDecision()) {
             is ContentAccessDecision.Block -> {
                 rememberBlockedContent(decision.rating)
@@ -1678,10 +1681,13 @@ class MaleicacidLiveSession(
             }
 
             ContentAccessDecision.Allow -> {
+                val retry = retryUnchangedAllowed || lastParentalAccessState == ParentalAccessState.BLOCKED
                 notifyAllowedContent(unblockResponse)
-                latestService?.let { service ->
-                    playbackState = PlaybackStartTransitions.allowRetry(playbackState)
-                    maybeStartPlayback(service)
+                if (retry) {
+                    latestService?.let { service ->
+                        playbackState = PlaybackStartTransitions.allowRetry(playbackState)
+                        maybeStartPlayback(service)
+                    }
                 }
             }
 
