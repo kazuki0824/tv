@@ -1106,8 +1106,10 @@ class LiveProgramTuneTest {
         val resume = CountDownLatch(1)
         val texture = android.graphics.SurfaceTexture(0)
         val newSurface = android.view.Surface(texture)
+        val previousSurface = android.view.Surface(texture)
         try {
-            check(newSurface.isValid) { "試験用Surfaceが無効" }
+            check(newSurface.isValid && previousSurface.isValid) { "試験用Surfaceが無効" }
+            check(session.onSetSurface(previousSurface))
             owner.executeControl {
                 entered.countDown()
                 check(resume.await(8, TimeUnit.SECONDS))
@@ -1129,6 +1131,7 @@ class LiveProgramTuneTest {
         } finally {
             resume.countDown()
             session.releaseAndAwait()
+            previousSurface.release()
             newSurface.release()
             texture.release()
         }
