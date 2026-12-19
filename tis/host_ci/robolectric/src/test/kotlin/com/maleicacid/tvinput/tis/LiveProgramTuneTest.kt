@@ -222,11 +222,17 @@ class LiveProgramTuneTest {
     fun publicationCompletionReevaluatesBlockedUnratedProgram() {
         verifyPublicationRating(partialFailure = false)
         verifyPublicationRating(partialFailure = true)
+        verifyPublicationRating(partialFailure = false, fromUnknown = true)
+        verifyPublicationRating(partialFailure = false, videoUpdate = true)
     }
 
     // 公開前後の同じ選局と通知順序を一つの試験として維持する。
-    @Suppress("LongMethod")
-    private fun verifyPublicationRating(partialFailure: Boolean) {
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    private fun verifyPublicationRating(
+        partialFailure: Boolean,
+        fromUnknown: Boolean = false,
+        videoUpdate: Boolean = false,
+    ) {
         val application = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("rating").apply { retainCurrentRating = true }
         val batches = AtomicInteger()
@@ -247,7 +253,11 @@ class LiveProgramTuneTest {
                     override fun isRatingBlocked(
                         rating: String,
                         userId: Int,
-                    ) = rating == TvContentRating.UNRATED.flattenToString()
+                    ) = if (videoUpdate) {
+                        TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
+                    } else {
+                        rating == TvContentRating.UNRATED.flattenToString()
+                    }
                 },
                 0,
             )
@@ -271,6 +281,8 @@ class LiveProgramTuneTest {
         val resume = CountDownLatch(1)
         val key = ServiceKey(4, 1, 2)
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val texture = android.graphics.SurfaceTexture(0)
+        val surface = android.view.Surface(texture)
         try {
             check(session.onTune(TvContract.buildChannelUri(2L)))
             owner.callControl(5_000L) {
@@ -319,25 +331,61 @@ class LiveProgramTuneTest {
                             mapOf(key to facts),
                     ),
                 )
-                ReflectionHelpers.callInstanceMethod<Unit>(
-                    session,
-                    "reevaluateParentalControls",
-                    ClassParameter.from(Boolean::class.javaPrimitiveType, false),
-                    ClassParameter.from(Boolean::class.javaPrimitiveType, true),
-                )
-                check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "BLOCKED")
+                if (fromUnknown) {
+                    check(surface.isValid)
+                    ReflectionHelpers.setField(session, "surface", surface)
+                    provider.beforeProgramQuery = { error("初回の現在番組照会失敗") }
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        session,
+                        "maybeStartPlayback",
+                        ClassParameter.from(AribService::class.java, full.services.single()),
+                    )
+                    provider.beforeProgramQuery = {}
+                    check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "UNKNOWN")
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state == PlaybackStartState.Idle)
+                } else {
+                    if (videoUpdate) {
+                        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+                        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+                    }
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, !videoUpdate),
+                    )
+                    val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                    check(access == if (videoUpdate) "ALLOWED" else "BLOCKED")
+                }
+                if (videoUpdate) {
+                    provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
+                }
                 provider.beforeInsert = {
                     blocked.countDown()
                     check(resume.await(10, TimeUnit.SECONDS))
                 }
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
             }
+            if (videoUpdate) {
+                awaitPublicationNotification(owner)
+                owner.callControl(5_000L) {
+                    check(provider.ratingRow == null)
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state is PlaybackStartState.Started)
+                    provider.beforeBatch = {}
+                    val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "updateCurrentProgramVideoMetadata",
+                        ClassParameter.from(Long::class.javaPrimitiveType, 7L),
+                        ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
+                    )
+                }
+            }
             check(blocked.await(5, TimeUnit.SECONDS))
             resume.countDown()
-            awaitLivePublication()
-            val notificationDrained = CountDownLatch(1)
-            owner.execute { notificationDrained.countDown() }
-            check(notificationDrained.await(5, TimeUnit.SECONDS))
+            awaitPublicationNotification(owner)
             owner.callControl(5_000L) {
                 if (partialFailure) check(batches.get() > 1 && provider.writtenChannelIds.size in 1 until 65)
                 check(
@@ -345,13 +393,32 @@ class LiveProgramTuneTest {
                         ?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)
                         ?.contains("ISDB_12") == true,
                 )
-                check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == if (videoUpdate) "BLOCKED" else "ALLOWED")
+                if (videoUpdate) {
+                    check(provider.lastVideoWidth == 1920)
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state == PlaybackStartState.Stopped)
+                }
+                if (fromUnknown) {
+                    val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
+                    check("START_RESULT" in diagnostic) { diagnostic }
+                }
             }
         } finally {
             resume.countDown()
             session.onRelease()
             check(owner.awaitTermination(5, TimeUnit.SECONDS))
+            surface.release()
+            texture.release()
         }
+    }
+
+    private fun awaitPublicationNotification(owner: LifecycleSerialExecutor) {
+        awaitLivePublication()
+        val notificationDrained = CountDownLatch(1)
+        owner.execute { notificationDrained.countDown() }
+        check(notificationDrained.await(5, TimeUnit.SECONDS))
     }
 
     @Test(timeout = 60_000)
