@@ -2007,7 +2007,7 @@ class MaleicacidLiveSession(
 
     override fun onRelease() {
         releaseOnce.set(true)
-        scheduleRelease(retry = false)
+        scheduleRelease(retry = true)
     }
 
     private fun scheduleRelease(retry: Boolean) {
