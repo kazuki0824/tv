@@ -1207,6 +1207,84 @@ class LiveProgramTuneTest {
             verifyPeerRegistersDuringTune(returnBeforeNull = false, registerDuringOpen = registerDuringOpen)
             verifyPeerRegistersDuringTune(returnBeforeNull = true, registerDuringOpen = registerDuringOpen)
         }
+        verifyReleaseDuringFirstSectionOpen(allocated = true)
+        verifyReleaseDuringFirstSectionOpen(allocated = false)
+    }
+
+    // 共有16枠で最初のFilter取得がControllerに返る前に解放を受け付ける。
+    @Suppress("LongMethod")
+    private fun verifyReleaseDuringFirstSectionOpen(allocated: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("first-open")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val holder = MaleicacidLiveSession(context, context, "first-open", "B")
+        val holderSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        val returning = MaleicacidLiveSession(context, context, "first-open", "A")
+        val returningSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        val session = MaleicacidLiveSession(context, context, "first-open", "C")
+        val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val holderOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(holder, "sessionExecutor")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        try {
+            check(holder.onTune(TvContract.buildChannelUri(1L)))
+            holderOwner.callControl(5_000L) {
+                val controller = ReflectionHelpers.getField<TunerController>(holder, "tunerController")
+                repeat(if (allocated) 2 else 3) {
+                    check(controller.openProgramMapFilter(TsPid(0x100 + it)).isOpen)
+                }
+            }
+            val pauseFirstOpen = {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            if (allocated) {
+                returningSdk.onSectionFilterOpened = {
+                    returningSdk.onSectionFilterOpened = null
+                    pauseFirstOpen()
+                }
+            } else {
+                returningSdk.sectionFilterCapacityReached = {
+                    pauseFirstOpen()
+                    true
+                }
+            }
+            check(returning.onTune(TvContract.buildChannelUri(1L)))
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(returningSdk.filters.size == if (allocated) 1 else 0)
+            returning.onRelease()
+            sdk.sectionFilterCapacityReached = {
+                val open =
+                    sdk.filters.count { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 0 }
+                returningSdk.fullClosed == 0 && holderSdk.filters.size + returningSdk.filters.size + open == 16
+            }
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            val wait =
+                owner.callControl(5_000L) {
+                    check(sdk.requested.size == 1)
+                    ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(session, "filterRetry")
+                }
+            resume.countDown()
+            returning.releaseAndAwait()
+            check(wait.get(1, TimeUnit.SECONDS) == allocated)
+            if (allocated) {
+                owner.callControl(5_000L) {
+                    check(sdk.requested.size == 2)
+                    check(ReflectionHelpers.getField<ServiceKey?>(session, "currentService") == ServiceKey(4, 1, 2))
+                }
+            } else {
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(sdk.requested.size == 1)
+            }
+        } finally {
+            resume.countDown()
+            returning.releaseAndAwait()
+            holder.releaseAndAwait()
+            session.releaseAndAwait()
+        }
     }
 
     private enum class UnrelatedPeer { NONE, NO_LEASE, RESETS, RETURNS_EARLY, FILTERS_RETURNED, STOP_FAILED }

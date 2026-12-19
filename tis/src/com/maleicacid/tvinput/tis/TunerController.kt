@@ -200,6 +200,7 @@ class TunerController(
                     }
                     try {
                         artifact.filter.close()
+                        sectionFilterReturnedAtNanos = System.nanoTime()
                         iterator.remove()
                     } catch (error: RuntimeException) {
                         retain(error)
@@ -321,7 +322,10 @@ class TunerController(
     @Volatile internal var hasSectionFilterLease = false
         private set
 
-    @Volatile internal var terminalSectionFiltersReturnedAtNanos: Long? = null
+    @Volatile internal var sectionFilterOpenInFlight = false
+        private set
+
+    @Volatile internal var sectionFilterReturnedAtNanos: Long? = null
         private set
 
     // 配送許可sourceだけを保持する。closing中の資源所有はsectionFilterHandlesに残る。
@@ -1390,11 +1394,16 @@ class TunerController(
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
                 val attemptStartedAt = if (requiredAtTune) System.nanoTime() else 0L
-                val filter = openSectionFilterObject(tunerInstance, pid, callback)
-                if (filter != null) {
-                    artifacts += SectionFilterArtifact(filter)
-                    hasSectionFilterLease = true
-                }
+                sectionFilterOpenInFlight = true
+                val filter =
+                    try {
+                        openSectionFilterObject(tunerInstance, pid, callback)?.also {
+                            artifacts += SectionFilterArtifact(it)
+                            hasSectionFilterLease = true
+                        }
+                    } finally {
+                        sectionFilterOpenInFlight = false
+                    }
                 if (isSetupCancelled()) return handle
                 if (filter == null) throw SectionOpenDenied(pid, attemptStartedAt)
                 val config =
@@ -1661,7 +1670,7 @@ class TunerController(
 
     // 同一例外の再throw時に addSuppressed(self) が失敗しないよう同一性を検査する。
     @Suppress("KotlinConstantConditions", "TooGenericExceptionCaught")
-    private fun closeSectionFiltersOnController(terminal: Boolean = false) {
+    private fun closeSectionFiltersOnController() {
         sectionFilters.clear()
         var failure: RuntimeException? = null
         for (pid in sectionFilterHandles.keys.toList()) {
@@ -1681,7 +1690,6 @@ class TunerController(
         dynamicEmmPids.retainAll(sectionFilterHandles.keys)
         if (sectionFilterHandles.values.none { it.filterObjectCount > 0 }) {
             // stopに失敗してもclose済みなら枠は返却済み。失敗自体は呼出元に返す。
-            if (terminal && hasSectionFilterLease) terminalSectionFiltersReturnedAtNanos = System.nanoTime()
             hasSectionFilterLease = false
         }
         failure?.let { throw it }
@@ -2497,7 +2505,7 @@ class TunerController(
         }
         release { playbackPipeline.release() }
         release { cancelStreamIdDiscoveryOnController() }
-        release { closeSectionFiltersOnController(terminal = true) }
+        release { closeSectionFiltersOnController() }
         latestBroadcastClockAuthority = null
         release {
             casController?.close()
