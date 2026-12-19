@@ -67,7 +67,7 @@ class MaleicacidLiveSession(
             override fun onChange(selfChange: Boolean) {
                 programProviderDirty.set(true)
                 if (releaseOnce.get() || !programRatingRefreshQueued.compareAndSet(false, true)) return
-                enqueueSessionAction(control = true) {
+                sessionExecutor.executeOrderedCallback(releaseOnce::get, ::handleSubmissionFailure) {
                     programRatingRefreshQueued.set(false)
                     reevaluateProviderRating()
                 }
