@@ -785,9 +785,7 @@ class LiveProgramTuneTest {
             resume.countDown()
             awaitLivePublication()
             val written =
-                provider.intervals
-                    .filter { (id, _) -> id == sample.eventId }
-                    .map { (_, duration) -> duration }
+                provider.intervals.mapNotNull { (id, duration) -> if (id == sample.eventId) duration else null }
             val expected = if (videoOnly) listOf(60_000L, 120_000L) else listOf(120_000L, 180_000L)
             check(written == expected) { "公開順=$written" }
             if (videoOnly) check(provider.videoWidthsByEvent[ownEvent.eventId] == 1920)
