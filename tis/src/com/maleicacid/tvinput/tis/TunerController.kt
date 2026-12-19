@@ -218,6 +218,10 @@ class TunerController(
         val attemptStartedAtNanos: Long,
     ) : IllegalStateException("section openFilterがnullを返しました pid=$pid")
 
+    internal class InitialSectionSetupFailed(
+        message: String,
+    ) : IllegalStateException(message)
+
     private class UnavailableSectionFilterHandle(
         override val pid: TsPid,
         private val reason: String,
@@ -1413,7 +1417,7 @@ class TunerController(
                         .setSettings(settings)
                         .build()
                 val configured = beginSetupSdkOperation { filter.configure(config) } ?: return handle
-                check(configured == Tuner.RESULT_SUCCESS) { "section configureに失敗しました pid=$pid result=$configured" }
+                checkSectionSetupResult(configured, pid, "configure")
             }
             sectionFilters[pid] = artifacts.map { it.filter }
             startSectionFilters(pid, artifacts)
@@ -1437,8 +1441,18 @@ class TunerController(
     ) {
         for (artifact in artifacts) {
             val started = beginSetupSdkOperation { artifact.filter.start() } ?: return
-            check(started == Tuner.RESULT_SUCCESS) { "section startに失敗しました pid=$pid result=$started" }
+            checkSectionSetupResult(started, pid, "start")
             artifact.started = true
+        }
+    }
+
+    private fun checkSectionSetupResult(
+        result: Int,
+        pid: TsPid,
+        operation: String,
+    ) {
+        if (result != Tuner.RESULT_SUCCESS) {
+            throw InitialSectionSetupFailed("section ${operation}に失敗しました pid=$pid result=$result")
         }
     }
 
@@ -1448,7 +1462,7 @@ class TunerController(
         requiredAtTune: Boolean,
     ): SectionFilterHandle {
         // PIDではなく、初期化の成立に必要な取得かどうかで拒否理由を伝える。
-        if (error is SectionOpenDenied && requiredAtTune) throw error
+        if (requiredAtTune && (error is SectionOpenDenied || error is InitialSectionSetupFailed)) throw error
         return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
     }
 
