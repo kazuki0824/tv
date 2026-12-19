@@ -199,6 +199,7 @@ class PlaybackFilterAdmissionTest {
             session,
             "reevaluateParentalControls",
             ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
         )
     }
 

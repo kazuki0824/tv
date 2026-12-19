@@ -218,12 +218,23 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun publicationCompletionReevaluatesBlockedUnratedProgram() {
+        verifyPublicationRating(partialFailure = false)
+        verifyPublicationRating(partialFailure = true)
+    }
+
     // 公開前後の同じ選局と通知順序を一つの試験として維持する。
     @Suppress("LongMethod")
-    @Test(timeout = 30_000)
-    fun publicationCompletionReevaluatesBlockedUnratedProgram() {
+    private fun verifyPublicationRating(partialFailure: Boolean) {
         val application = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("rating").apply { retainCurrentRating = true }
+        val batches = AtomicInteger()
+        if (partialFailure) {
+            provider.beforeBatch = {
+                if (batches.incrementAndGet() > 1) throw android.content.OperationApplicationException("後続バッチ失敗")
+            }
+        }
         provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val manager =
@@ -279,10 +290,22 @@ class LiveProgramTuneTest {
                             smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS),
                         )
                     }
+                val events =
+                    if (partialFailure) {
+                        listOf(event) + List(64) { index ->
+                            event.copy(
+                                eventId = 200 + index,
+                                stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
+                                startTimeMillis = event.startTimeMillis + (index + 1) * event.durationMillis,
+                            )
+                        }
+                    } else {
+                        listOf(event)
+                    }
                 val programs =
                     full.programs.copy(
                         discoveryProfile = SiDiscoveryProfile.BS,
-                        events = listOf(event),
+                        events = events,
                         semanticFactsByServiceKey = mapOf(key to facts),
                     )
                 ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
@@ -299,6 +322,7 @@ class LiveProgramTuneTest {
                     session,
                     "reevaluateParentalControls",
                     ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                    ClassParameter.from(Boolean::class.javaPrimitiveType, true),
                 )
                 check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "BLOCKED")
                 provider.beforeInsert = {
@@ -310,7 +334,11 @@ class LiveProgramTuneTest {
             check(blocked.await(5, TimeUnit.SECONDS))
             resume.countDown()
             awaitLivePublication()
+            val notificationDrained = CountDownLatch(1)
+            owner.execute { notificationDrained.countDown() }
+            check(notificationDrained.await(5, TimeUnit.SECONDS))
             owner.callControl(5_000L) {
+                if (partialFailure) check(batches.get() > 1 && provider.writtenChannelIds.size in 1 until 65)
                 check(
                     provider.ratingRow
                         ?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)
@@ -791,7 +819,8 @@ class LiveProgramTuneTest {
                         ratingRow?.let { row ->
                             addRow(
                                 projection
-                                    .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }.toTypedArray(),
+                                    .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }
+                                    .toTypedArray(),
                             )
                         }
                     }
@@ -876,7 +905,7 @@ class LiveProgramTuneTest {
             if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 103) {
                 saved = ContentValues(program)
             }
-            if (retainCurrentRating) ratingRow = ContentValues(program)
+            if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
