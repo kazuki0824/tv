@@ -53,7 +53,7 @@ class MaleicacidLiveSession(
     private var releaseScheduled = false
     private var releaseRetryRequested = false
     private val controlStalled = AtomicBoolean(false)
-    private val resourcesReturned = CompletableFuture<Unit>()
+    private val resourcesReturned = CompletableFuture<Long>()
 
     @Volatile private var returningSectionLease = false
     private var filterRetry: CompletableFuture<*>? = null
@@ -522,6 +522,10 @@ class MaleicacidLiveSession(
                     .filter {
                         it.releaseOnce.get() && (it.tunerController.hasSectionFilterLease || it.returningSectionLease)
                     }.map { it.resourcesReturned }
+                    .filter { returned ->
+                        val returnedAt = returned.getNow(null)
+                        returnedAt == null || returnedAt - denied.occurredAtNanos >= 0
+                    }
             if (returning.isEmpty() || denied.suppressed.isNotEmpty()) throw denied
             retryAfterReturn(channelUri, returning, denied)
             true
@@ -538,7 +542,7 @@ class MaleicacidLiveSession(
     @Suppress("SpreadOperator")
     private fun retryAfterReturn(
         uri: Uri,
-        returning: List<CompletableFuture<Unit>>,
+        returning: List<CompletableFuture<Long>>,
         denied: TunerController.SectionOpenDenied,
     ) {
         val wait = CompletableFuture.anyOf(*returning.toTypedArray())
@@ -547,11 +551,15 @@ class MaleicacidLiveSession(
             enqueueSessionAction(control = true) {
                 if (filterRetry !== wait) return@enqueueSessionAction
                 filterRetry = null
-                if (synchronized(tuneRequestLock) { pendingTuneUri != null }) return@enqueueSessionAction
                 if (failure != null) {
+                    synchronized(tuneRequestLock) {
+                        if (pendingTuneUri != null) return@enqueueSessionAction
+                        releaseOnce.set(true)
+                    }
                     denied.addSuppressed(failure)
                     handleAcceptedTuneFailure(uri, denied)
                 } else {
+                    if (synchronized(tuneRequestLock) { pendingTuneUri != null }) return@enqueueSessionAction
                     // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
                     runCatching { tuneLiveChannel(uri) }.onFailure {
                         handleAcceptedTuneFailure(uri, it, allowSupersededDenial = true)
@@ -1936,7 +1944,7 @@ class MaleicacidLiveSession(
             cleanup.release("tuner/CAS") {
                 returningSectionLease = returningSectionLease || tunerController.hasSectionFilterLease
                 tunerController.release()
-                resourcesReturned.complete(Unit)
+                resourcesReturned.complete(System.nanoTime())
             }
             cleanup.release("SI engine") { aribSiEngine.close() }
         } else {

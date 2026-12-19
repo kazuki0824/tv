@@ -214,7 +214,9 @@ class TunerController(
 
     internal class SectionOpenDenied(
         pid: TsPid,
-    ) : IllegalStateException("section openFilterがnullを返しました pid=$pid")
+    ) : IllegalStateException("section openFilterがnullを返しました pid=$pid") {
+        val occurredAtNanos = System.nanoTime()
+    }
 
     private class UnavailableSectionFilterHandle(
         override val pid: TsPid,
