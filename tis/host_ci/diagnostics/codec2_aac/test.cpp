@@ -732,12 +732,17 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                                        const Encoded& implicit4, const Encoded& implicit6,
                                        const Encoded& front, const Encoded& rear, const Encoded& pce) {
     enum class Ending { AudioEos, EmptyEos, Drain };
-    const auto checkPceControls = [](const std::vector<CapFrame>& narrow, const std::vector<CapFrame>& wide) {
+    const auto checkPceControls = [](const std::vector<CapFrame>& narrow, const std::vector<CapFrame>& wide,
+                                     int damaged = -1) {
         for (size_t i = 0; i < narrow.size(); ++i) {
             need(narrow[i].first == stereo48 && narrow[i].second.size() == 2048,
                  "AAC cap fixed narrow PCE geometry");
             need(wide[i].first == std::array<int, 3>{48000, 4, 0xCC} && wide[i].second.size() == 4096,
                  "AAC cap fixed wide PCE geometry");
+            if (i >= 2 && static_cast<int>(i) != damaged) {
+                need(allPcmChannelsAudible(narrow[i]) && allPcmChannelsAudible(wide[i]),
+                     "AAC cap fixed PCE lost a channel");
+            }
         }
     };
     auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
@@ -866,7 +871,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                          "AAC cap layout fixed narrow geometry");
                     need(wide[i].first == std::array<int, 3>{48000, 4, i < layoutAt ? initialMask : nextMask} &&
                          wide[i].second.size() == 4096, "AAC cap layout fixed wide geometry or channel mask");
-                    if (i >= layoutAt) {
+                    if (i >= 2) {
                         need(allPcmChannelsAudible(narrow[i]) && allPcmChannelsAudible(wide[i]),
                              "AAC cap layout fixed control lost a channel");
                     }
@@ -907,6 +912,15 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                              "AAC cap PCE to fixed layout changed first new work geometry");
                         need(allPcmChannelsAudible(changed[i]),
                              "AAC cap PCE to fixed layout first new work lost a channel");
+                        // 補間中は同じ波形を要求せず、左右の対応が逆側より近いことだけを確認する。
+                        int64_t aligned = 0;
+                        int64_t swapped = 0;
+                        for (size_t sample = 0; sample < changed[i].second.size(); ++sample) {
+                            const int value = changed[i].second[sample];
+                            aligned += std::abs(value - expected.second[sample]);
+                            swapped += std::abs(value - expected.second[sample ^ 1]);
+                        }
+                        need(aligned < swapped, "AAC cap PCE to fixed layout first new work lost stereo mapping");
                     } else {
                         need(changed[i] == expected, "AAC cap PCE to fixed layout displaced PCM");
                     }
@@ -918,7 +932,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
         const auto steady = capture(pce, 3, 3, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto previous = capture(pce, 4, 4, 9, 22, false, false, Ending::AudioEos, damaged);
         const auto switched = capture(pce, 4, 3, 9, 22, false, false, Ending::AudioEos, damaged);
-        checkPceControls(steady, previous);
+        checkPceControls(steady, previous, damaged);
         for (int i = 0; i < 22; ++i) {
             if (i == damaged) {
                 need(!steady[i].second.empty() && switched[i].first == steady[i].first &&
