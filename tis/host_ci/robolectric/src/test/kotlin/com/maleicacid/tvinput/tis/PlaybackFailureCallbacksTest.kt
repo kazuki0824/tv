@@ -720,6 +720,35 @@ class PlaybackFailureCallbacksTest {
             check(ready.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.READY && ready.casDecisionReady)
             check(live.pendingNotifications.isEmpty())
         }
+        for (state in listOf(PlaybackStartState.Idle, PlaybackStartState.Stopped)) {
+            verifyTrackPublicationAfterPmtChange(state, "02b0120001c30000e102f0000fe102f0000d84e64f")
+            verifyTrackPublicationAfterPmtChange(state, "02b0170001c30000fffff0001be101f0000fe102f000f2aee945")
+        }
+    }
+
+    private fun verifyTrackPublicationAfterPmtChange(
+        state: PlaybackStartState,
+        invalidPmt: String,
+    ) {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            live.ingestPmt()
+            live.set(live.session, "playbackState", state)
+            live.refresh()
+            check(live.publishedTrackCount() == 2)
+            val published = live.pendingNotifications.size
+            live.ingest(0x100, invalidPmt)
+            check(!live.decision().registrationReady)
+            live.refresh()
+            check(live.publishedTrackCount() == 0 && live.pendingNotifications.size == published + 2)
+            live.ingest(0x100, "02b0170001c50000e101f0001be101f0000fe102f000c16403a9")
+            live.refresh()
+            check(live.publishedTrackCount() == 2 && live.pendingNotifications.size == published + 4)
+            live.ingest(0x100, "02b0170001c70000e101f0001be101f0000fe102f000eec26113")
+            live.refresh()
+            check(live.pendingNotifications.size == published + 4)
+        }
     }
 
     // 同じ実JNI失効からCAS・再生停止・通知までを一つの回帰で観測する。
@@ -854,6 +883,8 @@ class PlaybackFailureCallbacksTest {
                 .apply { isAccessible = true }
                 .invoke(session)
         }
+
+        fun publishedTrackCount() = ReflectionHelpers.getField<Set<*>>(session, "publishedTracks").size
 
         fun state() =
             MaleicacidLiveSession::class.java

@@ -578,6 +578,8 @@ class MaleicacidLiveSession(
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。
         if (decision.registrationReady && service != null) {
             updateTracksFromSi(service)
+        } else {
+            refreshPublishedTracks()
         }
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
@@ -905,7 +907,17 @@ class MaleicacidLiveSession(
         type: Int,
         trackId: String?,
     ): Boolean {
-        val service = latestService ?: return false
+        val service = latestService
+        if (type == TvTrackInfo.TYPE_SUBTITLE && trackId == null) {
+            if (currentService == null) return false
+            selectedSubtitleIntent = null
+            subtitleExplicitlyDisabled = true
+            captionController.selectTrack(null)
+            notifySubtitleSelection(null)
+            service?.let(::maybeStartPlayback)
+            return true
+        }
+        if (service == null) return false
         if ((type == TvTrackInfo.TYPE_AUDIO || trackId != null) && !currentServicePolicy().registrationReady) {
             refreshPublishedTracks()
             return false
@@ -1056,22 +1068,13 @@ class MaleicacidLiveSession(
             }
 
             TvTrackInfo.TYPE_SUBTITLE -> {
-                if (trackId == null) {
-                    selectedSubtitleIntent = null
-                    subtitleExplicitlyDisabled = true
-                    captionController.selectTrack(null)
-                    notifySubtitleSelection(null)
-                    maybeStartPlayback(service)
-                    true
-                } else {
-                    val subtitle = tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == trackId } ?: return false
-                    selectedSubtitleIntent = subtitle.subtitleIntent()
-                    subtitleExplicitlyDisabled = false
-                    captionController.selectTrack(subtitle)
-                    if (captionEnabled) notifySubtitleSelection(subtitle.id)
-                    maybeStartPlayback(service)
-                    true
-                }
+                val subtitle = tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == trackId } ?: return false
+                selectedSubtitleIntent = subtitle.subtitleIntent()
+                subtitleExplicitlyDisabled = false
+                captionController.selectTrack(subtitle)
+                if (captionEnabled) notifySubtitleSelection(subtitle.id)
+                maybeStartPlayback(service)
+                true
             }
 
             else -> {
