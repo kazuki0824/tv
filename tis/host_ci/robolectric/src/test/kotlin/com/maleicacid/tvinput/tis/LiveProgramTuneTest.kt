@@ -726,10 +726,11 @@ class LiveProgramTuneTest {
             resume.countDown()
             publisher.reset()
         }
-        verifyPublicationOrderAcrossSessions()
+        verifyPublicationOrderAcrossSessions(videoOnly = false)
+        verifyPublicationOrderAcrossSessions(videoOnly = true)
     }
 
-    private fun verifyPublicationOrderAcrossSessions() {
+    private fun verifyPublicationOrderAcrossSessions(videoOnly: Boolean) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("fifo").apply { recordIntervals = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -738,7 +739,8 @@ class LiveProgramTuneTest {
         val b = LiveProgramPublisher(context, "fifo", AtomicBoolean(), AtomicBoolean())
         val full = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
-        val sample = full.programs.events.single { it.serviceKey == key }
+        val ownEvent = full.programs.events.single { it.serviceKey == key }
+        val sample = if (videoOnly) full.programs.events.single { it.serviceKey != key } else ownEvent
         val initial =
             LiveProgramPublisher.Input(
                 full.programs,
@@ -763,13 +765,32 @@ class LiveProgramTuneTest {
                 check(resume.await(10, TimeUnit.SECONDS))
             }
             check(blocked.await(5, TimeUnit.SECONDS))
-            a.submit(version(1))
+            val first = version(1)
+            val mixed = first.copy(snapshot = first.snapshot.copy(events = first.snapshot.events + ownEvent))
+            a.submit(if (videoOnly) mixed else first)
             b.submit(version(2))
-            a.submit(version(3))
+            if (videoOnly) {
+                val ownIdentity = checkNotNull(ownEvent.stableIdentity)
+                check(mixed.decision.registrationReady)
+                a.submit(
+                    mixed.copy(
+                        videoKeys = setOf(ownIdentity),
+                        video = mapOf(ownIdentity to PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)),
+                    ),
+                )
+            } else {
+                a.submit(version(3))
+            }
             check(worker.queue.size == 2)
             resume.countDown()
             awaitLivePublication()
-            check(provider.intervals == listOf(120_000L, 180_000L)) { "公開順=${provider.intervals}" }
+            val written =
+                provider.intervals
+                    .filter { (id, _) -> id == sample.eventId }
+                    .map { (_, duration) -> duration }
+            val expected = if (videoOnly) listOf(60_000L, 120_000L) else listOf(120_000L, 180_000L)
+            check(written == expected) { "公開順=$written" }
+            if (videoOnly) check(provider.videoWidthsByEvent[ownEvent.eventId] == 1920)
         } finally {
             resume.countDown()
             a.reset()
@@ -1147,7 +1168,7 @@ class LiveProgramTuneTest {
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
-        val intervals = mutableListOf<Long>()
+        val intervals = mutableListOf<Pair<Int, Long>>()
         var recordIntervals = false
         var retainOldProgram = false
         var trackBatchRows = false
@@ -1279,9 +1300,10 @@ class LiveProgramTuneTest {
             if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
             if (recordIntervals) {
-                intervals +=
+                val duration =
                     program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
-                    program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                        program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                intervals += program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) to duration
             }
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
