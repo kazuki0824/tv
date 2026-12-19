@@ -528,9 +528,9 @@ class MaleicacidLiveSession(
                         opening || held || (returnedAt != null && returnedAt - attempt >= 0)
                     }.map { it.resourcesReturned }
             // 一覧から外れたSessionも、取得開始後の返却済み時刻で拾う。
-            val waitFor =
+            val waitFor: List<CompletableFuture<Long?>> =
                 if (ChannelScanManager.liveSectionFilterReturnedSince(attempt)) {
-                    listOf(CompletableFuture.completedFuture<Long?>(attempt))
+                    listOf(CompletableFuture.completedFuture(attempt))
                 } else {
                     returning
                 }
