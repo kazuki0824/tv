@@ -430,8 +430,18 @@ class PlaybackSurfaceWaitTest {
                 eligible.copy(semanticFactsByServiceKey = mapOf(service.serviceKey to missingPcr)),
             )
             check(!session.onSelectTrack(TvTrackInfo.TYPE_VIDEO, videoId))
+            val selection = controller.selectAvStreams(service.serviceKey, service.pcrPid, service.streams)
+            val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
+            set(session, "playbackState", PlaybackStartState.Failed(request, generation))
+            val format =
+                ReflectionHelpers.getField<(Long, PlaybackPipeline.VideoFormatInfo) -> Unit>(
+                    pipeline,
+                    "onVideoFormatDiscovered",
+                )
+            format(generation, PlaybackPipeline.VideoFormatInfo(video.streamType, "video/mpeg2", 720, 480))
             awaitSession(session)
             check(published.size == count && selected.last() == null && selectedVideo.last() == null)
+            set(session, "playbackState", PlaybackStartState.Stopped)
             check(subtitleIntentId(session) == subtitleId)
             set(session, "latestLiveSnapshot", ineligible)
             deliver(session, sourceId, management, generation = generation)

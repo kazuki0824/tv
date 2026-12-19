@@ -300,7 +300,7 @@ class MaleicacidLiveSession(
             // 実行中の変更は次の一件にまとめ、処理時点の有効な出力から一覧を再評価する。
             val latest = pendingAudioPresentationGeneration.getAndSet(null) ?: return@enqueueSessionAction
             if (PlaybackStartTransitions.acceptsGeneration(playbackState, latest)) {
-                latestService?.let(::updateTracks)
+                refreshPublishedTracks()
             }
         }
     }
@@ -883,7 +883,7 @@ class MaleicacidLiveSession(
                 dualMonoPresentation = presentation
             }
             // 要求が拒否されても、再照合中に主音声へ回復した場合は実出力を公開する。
-            if (applied != null) updateTracks(service, currentEvent, audioComponents)
+            if (applied != null) refreshPublishedTracks()
         }
     }
 
@@ -1707,7 +1707,7 @@ class MaleicacidLiveSession(
     ) {
         if (!PlaybackStartTransitions.acceptsGeneration(playbackState, generation)) return
         videoTrackFormat = generation to info
-        latestService?.let(::updateTracks)
+        refreshPublishedTracks()
         captionController.updateVideoGeometry(
             generation,
             info.width,

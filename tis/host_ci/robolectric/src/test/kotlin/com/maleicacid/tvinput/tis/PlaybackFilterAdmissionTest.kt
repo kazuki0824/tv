@@ -6198,7 +6198,41 @@ class PlaybackFilterAdmissionTest {
             assertTrue(fixture.selectAudio(session, sub))
             drainRouteAudioNotifications(session)
             assertEquals("選択:$sub", published.last())
+            verifyLateAudioNotificationAfterRegistrationLoss(session, generation, callback, published)
         }
+    }
+
+    private fun verifyLateAudioNotificationAfterRegistrationLoss(
+        session: MaleicacidLiveSession,
+        generation: Long,
+        onAudioPresentationChanged: (Long) -> Unit,
+        published: MutableList<String>,
+    ) {
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        owner.callControl(5_000L) {
+            val failure =
+                PlaybackPipeline.PlaybackUnavailable(
+                    PlaybackPipeline.PlaybackUnavailableReason.AUDIO_UNAVAILABLE,
+                    generation = generation,
+                )
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "handlePlaybackUnavailable",
+                ReflectionHelpers.ClassParameter.from(PlaybackPipeline.PlaybackUnavailable::class.java, failure),
+            )
+            assertTrue(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") is PlaybackStartState.Failed)
+            val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val key = snapshot.services.single().serviceKey
+            val facts = snapshot.semanticFactsByServiceKey.getValue(key).copy(pcrPidResolved = false)
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(semanticFactsByServiceKey = mapOf(key to facts)))
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshPublishedTracks")
+        }
+        drainRouteAudioNotifications(session)
+        assertEquals(listOf("一覧:", "選択:null"), published.takeLast(2))
+        val withdrawn = published.toList()
+        onAudioPresentationChanged(generation)
+        drainRouteAudioNotifications(session)
+        assertEquals(withdrawn, published)
     }
 
     @Test
