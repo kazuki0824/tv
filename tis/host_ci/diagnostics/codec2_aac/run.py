@@ -891,6 +891,11 @@ def check_implicit_he_reconfiguration(baseline, patched):
                         check(not is_quiet(pcm[channel::width]),
                               f"{case} AU {index}: HE did not recover on channel {channel}")
                     check_tone_tracks(pcm, fixed[index - 1], tracks, f"{case} AU {index}")
+                    if width >= 2:
+                        left, right = pcm[::width], pcm[1::width]
+                        check(tone_power(left, 300, skip=0) > 100 * tone_power(left, 520, skip=0)
+                              and tone_power(right, 520, skip=0) > 100 * tone_power(right, 300, skip=0),
+                              f"{case} AU {index}: restored left/right separation was lost")
 
 
 def check_pending_pce_after_flush(baseline, patched):

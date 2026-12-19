@@ -676,7 +676,7 @@ int main(int argc, char** argv) {
             const bool psSource = kind == 0;
             const int channels = psSource ? 1 : kind;
             const auto& implicit = psSource ? implicitPs : implicitHeInputs[channels - 1];
-            auto lc = encode(2, channels, 24000);
+            auto lc = channels == 1 ? lc1 : channels == 2 ? lc2 : encode(2, channels, 24000);
             lc.frames.front().resize(lc.frames.front().size() / 2);
             for (bool usePce : {false, true}) {
                 if (usePce && channels > 2) continue;
@@ -1296,8 +1296,9 @@ int main(int argc, char** argv) {
                     s.save(dir, "pce4_bad_first" + std::to_string(limit) + (useAdts ? "_adts" : ""));
                 }
             }
-            const auto frontLeft = encode(2, 1, 48000), frontRight = encode(2, 1, 48000, 2, 220),
-                       backRight = encode(2, 1, 48000, 2, 660);
+            const auto& frontLeft = lowerFront;
+            const auto frontRight = encode(2, 1, 48000, 2, 220);
+            const auto& backRight = lowerRear;
             const std::vector<std::pair<std::string, Encoded>> customPces{
                 {"sce_cpe", combined(hex("118004c8040000180000"), {&frontLeft, &frontRight, &rear2})},
                 {"cpe_sce", combined(hex("118004c4080020008000"), {&front, &rear1, &backRight})},

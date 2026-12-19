@@ -903,14 +903,18 @@ class MaleicacidLiveSession(
         trackId: String?,
     ): Boolean {
         val service = latestService ?: return false
+        if (type == TvTrackInfo.TYPE_AUDIO && !currentServicePolicy().registrationReady) {
+            refreshPublishedAudioSelection()
+            return false
+        }
         val currentEvent = currentProgramEvent(service.serviceKey)
         val audioComponents = audioComponentsByTag(currentEvent)
         val defaultComponentGroupTags = defaultComponentGroupTags(currentEvent)
         val output =
             if (type == TvTrackInfo.TYPE_AUDIO) {
                 tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag ->
-                tag?.let(audioComponents::get)
-            }
+                    tag?.let(audioComponents::get)
+                }
             } else {
                 currentAudioOutput(service, audioComponents)
             }

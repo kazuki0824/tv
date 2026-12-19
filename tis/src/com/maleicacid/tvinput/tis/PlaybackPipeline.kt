@@ -1031,7 +1031,7 @@ class PlaybackPipeline(
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod", "ComplexCondition", "LongMethod")
+    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod", "LongMethod")
     private fun switchAudioOnPlaybackExecutor(
         tuner: Tuner,
         selection: TunerController.AvStreamSelection,
@@ -2501,7 +2501,7 @@ class PlaybackPipeline(
             return mapped.slice()
         }
 
-        @Suppress("ReturnCount", "ThrowsCount")
+        @Suppress("ThrowsCount")
         private fun scanStartupAac(
             sample: MediaSample,
             startupAacBytes: ByteArray?,
@@ -4302,7 +4302,6 @@ class PlaybackPipeline(
             }
         }
 
-        @Suppress("ReturnCount")
         private fun reuseSignedAacMixdown(
             detected: AribAacConfiguration,
             inherited: AribAacConfiguration,

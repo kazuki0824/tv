@@ -108,7 +108,7 @@ internal object CodecFormatPolicy {
             )
 
     // Codecへ渡す実際の設定を比較する。出力PCMは設定済みのデコーダで照合する。
-    @Suppress("MagicNumber", "ReturnCount")
+    @Suppress("ReturnCount")
     fun sameAudioConfiguration(
         previous: TunerController.AvStreamSelection,
         next: TunerController.AvStreamSelection,
@@ -156,8 +156,6 @@ internal object CodecFormatPolicy {
         format.setInteger(MediaFormat.KEY_LEVEL, level)
     }
 
-    // 失敗の発生点ごとに既存の例外種別と原因を保ち、判定順を変えない。
-    @Suppress("ThrowsCount")
     fun adtsAudioConfiguration(
         bytes: ByteArray,
         facts: AribCodecFacts,
@@ -188,7 +186,6 @@ internal object CodecFormatPolicy {
             throw UnsupportedCodecFormat(error.message ?: "AAC構成が不正です", error)
         }
 
-    @Suppress("MagicNumber")
     internal fun aacAudioFormat(
         config: AribAacConfiguration,
         signaledCodec: String?,

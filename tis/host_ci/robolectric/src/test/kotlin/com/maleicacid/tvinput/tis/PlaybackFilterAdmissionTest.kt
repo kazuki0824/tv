@@ -3009,6 +3009,11 @@ class PlaybackFilterAdmissionTest {
                 assertEquals(1, first.releases)
                 assertEquals(1, fixture.feedAac(changed).releases)
                 assertTrue(fixture.pipeline.currentPlaybackGenerationForTest() > initialGeneration)
+                fixture.executor.callControl(5_000L) {
+                    ReflectionHelpers
+                        .getField<PlaybackPipeline.PtsEpochCoordinator>(fixture.pipeline, "ptsEpochCoordinator")
+                        .normalize(PlaybackPipeline.PtsTrack.AUDIO, 0L)
+                }
                 val nextPts90k = 7_680L
                 val next = fixture.feedAac(changed, offset = 2, pts90k = nextPts90k)
                 val replacement = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
@@ -4350,7 +4355,6 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             assertTrue(first.block === nativeCodec.lastInputBlock)
             assertEquals(0, first.releases)
-            fixture.applyAacPcmFormat(48_000)
             verifyAacOutputWithoutRepeatedPce(fixture, codec, generation, pce4, noPce3)
         }
         verifyAacFirstFrameAfterPcmRestart(pce4, noPce3, asc3)
@@ -5540,6 +5544,12 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.callInstanceMethod<Unit>(session, "stopPlaybackAndRefreshTracks")
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertTrue(published.last().isEmpty())
+            for (trackId in listOf("$otherPhysical:sub", otherPhysical, null)) {
+                assertFalse(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, trackId))
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertTrue(published.last().isEmpty())
+                assertNull(selected.last())
+            }
             ReflectionHelpers.setField(session, "latestLiveSnapshot", registered)
             refresh(otherService)
             assertTrue(published.last().isNotEmpty())
