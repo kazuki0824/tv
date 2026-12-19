@@ -50,6 +50,7 @@ import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -552,6 +553,9 @@ class LiveProgramTuneTest {
                 }
             }
             if (blockRated) verifyRepeatedProviderNotificationsDoNotStopAgain(active, currentOwner)
+            if (publication == RatingPublication.COMPLETE && replacement == null) {
+                verifyProviderNotificationsPreserveDataOrder(active, currentOwner, provider)
+            }
         } finally {
             resume.countDown()
             active.onRelease()
@@ -582,6 +586,42 @@ class LiveProgramTuneTest {
         } finally {
             session.onRelease()
             check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun verifyProviderNotificationsPreserveDataOrder(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        provider: ChannelOnlyProvider,
+    ) {
+        val resolver = RuntimeEnvironment.getApplication().contentResolver
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            for (uri in listOf(TvContract.buildChannelUri(1), TvContract.buildProgramUri(3001))) {
+                val drained = CountDownLatch(1)
+                val queueSizes = mutableListOf<Int>()
+                provider.beforeProgramQuery = {
+                    queueSizes += owner.queue.size
+                    if (queueSizes.size <= 65) {
+                        caller
+                            .submit {
+                                session.onAppPrivateCommand("fill-data-queue", null)
+                                resolver.notifyChange(uri, null)
+                            }.get(5, TimeUnit.SECONDS)
+                    } else {
+                        drained.countDown()
+                    }
+                }
+                resolver.notifyChange(uri, null)
+                check(drained.await(8, TimeUnit.SECONDS))
+                owner.callControl(5_000L) {
+                    check(queueSizes.size == 66 && queueSizes.all { it == 0 }) { "待ち件数=$queueSizes" }
+                    check(!ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+                    provider.beforeProgramQuery = {}
+                }
+            }
+        } finally {
+            caller.shutdownNow()
         }
     }
 
@@ -619,6 +659,7 @@ class LiveProgramTuneTest {
         repeat(2) {
             resolver.notifyChange(TvContract.buildChannelUri(1), null)
             resolver.notifyChange(TvContract.buildProgramUri(3001), null)
+            awaitPublicationNotification(owner)
             owner.callControl(5_000L) {
                 check(pipeline.currentPlaybackGenerationForTest() == generation)
                 val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")

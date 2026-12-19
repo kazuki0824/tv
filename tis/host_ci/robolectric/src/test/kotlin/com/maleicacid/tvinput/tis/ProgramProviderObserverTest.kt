@@ -113,7 +113,9 @@ class ProgramProviderObserverTest {
                 check(unblock.await(5, TimeUnit.SECONDS))
             }
             check(entered.await(5, TimeUnit.SECONDS))
+            val before = executor.queue.size
             repeat(128) { observer.onChange(false) }
+            check(executor.queue.size == before + 1)
             check(!released.get() && dirty.get() && reads.get() == 1)
             unblock.countDown()
             executor.callControl(5_000L) {
