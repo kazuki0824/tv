@@ -125,14 +125,7 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun codecProbeCrossesJniAsGeneratedTypedDto() {
-        val method =
-            NativeAribSiParser::class.java
-                .getDeclaredMethod(
-                    "nativeProbeAacConfiguration",
-                    ByteArray::class.java,
-                    ByteArray::class.java,
-                ).apply { isAccessible = true }
-        val result = method.invoke(null, ByteArray(0), null)
+        val result = probeWithoutObservedAdts(ByteArray(0))
         check(result is com.maleicacid.tvinput.aribsi.generated.AacConfigurationProbeDto)
         check(result.status == com.maleicacid.tvinput.aribsi.generated.AacProbeStatusDto.Pending)
         check(result.reason == null && result.configuration == null)
@@ -140,18 +133,22 @@ class NativeAribSiParserCasDiscoveryTest {
 
     @Test
     fun codecJniFailureDoesNotBecomeInvalidCodecData() {
-        val method =
-            NativeAribSiParser::class.java
-                .getDeclaredMethod(
-                    "nativeProbeAacConfiguration",
-                    ByteArray::class.java,
-                    ByteArray::class.java,
-                ).apply { isAccessible = true }
-        val thrown = runCatching { method.invoke(null, null, null) }.exceptionOrNull()
+        val thrown = runCatching { probeWithoutObservedAdts(null) }.exceptionOrNull()
         check(thrown is java.lang.reflect.InvocationTargetException)
         val failure = thrown.cause
         check(failure is NativeSiException && failure.reason == NativeSiFailureReason.JNI_INPUT)
     }
+
+    private fun probeWithoutObservedAdts(adts: ByteArray?): Any? =
+        NativeAribSiParser::class.java
+            .getDeclaredMethod(
+                "nativeProbeAacConfiguration",
+                ByteArray::class.java,
+                ByteArray::class.java,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, // 完全な先頭PCE付きフレームだけを対象にする
+            ).apply { isAccessible = true }
+            .invoke(null, adts, null, false, false)
 
     @Test
     fun providerJniInputFailureIsNotAnEmptyDomainValue() {

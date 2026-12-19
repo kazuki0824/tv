@@ -391,7 +391,7 @@ class PlaybackFailureCallbacksTest {
                             check(ecmPids.isEmpty() == !failCleanup)
                             check(fixture.pipeline.currentPlaybackGenerationForTest() == 8L)
                             check(fixture.notifications == 1)
-                            check(fixture.state == PlaybackStartState.Failed(fixture.signature, 7L))
+                            check(fixture.state == PlaybackStartState.Failed(fixture.request, 7L))
                             val failure = fixture.failures.single()
                             check(failure.generation == 7L)
                             check(failure.reason == PlaybackPipeline.PlaybackUnavailableReason.CAS_NO_KEY)
@@ -550,13 +550,13 @@ class PlaybackFailureCallbacksTest {
             val next =
                 PlaybackStartTransitions.afterRestartResult(
                     fixture.state,
-                    fixture.signature,
+                    fixture.request,
                     generation,
                     firstOutputPending = false,
                     started = false,
                 )
             MaleicacidLiveSession.commitPlaybackStartResult(next, { fixture.state = it }) {
-                check(fixture.state == PlaybackStartState.Failed(fixture.signature, generation))
+                check(fixture.state == PlaybackStartState.Failed(fixture.request, generation))
                 fixture.notifications++
             }
             check(fixture.notifications == 1)
@@ -720,6 +720,35 @@ class PlaybackFailureCallbacksTest {
             check(ready.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.READY && ready.casDecisionReady)
             check(live.pendingNotifications.isEmpty())
         }
+        for (state in listOf(PlaybackStartState.Idle, PlaybackStartState.Stopped)) {
+            verifyTrackPublicationAfterPmtChange(state, "02b0120001c30000e102f0000fe102f0000d84e64f")
+            verifyTrackPublicationAfterPmtChange(state, "02b0170001c30000fffff0001be101f0000fe102f000f2aee945")
+        }
+    }
+
+    private fun verifyTrackPublicationAfterPmtChange(
+        state: PlaybackStartState,
+        invalidPmt: String,
+    ) {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            live.ingestPmt()
+            live.set(live.session, "playbackState", state)
+            live.refresh()
+            check(live.publishedTrackCount() == 2)
+            val published = live.pendingNotifications.size
+            live.ingest(0x100, invalidPmt)
+            check(!live.decision().registrationReady)
+            live.refresh()
+            check(live.publishedTrackCount() == 0 && live.pendingNotifications.size == published + 2)
+            live.ingest(0x100, "02b0170001c50000e101f0001be101f0000fe102f000c16403a9")
+            live.refresh()
+            check(live.publishedTrackCount() == 2 && live.pendingNotifications.size == published + 4)
+            live.ingest(0x100, "02b0170001c70000e101f0001be101f0000fe102f000eec26113")
+            live.refresh()
+            check(live.pendingNotifications.size == published + 4)
+        }
     }
 
     // 同じ実JNI失効からCAS・再生停止・通知までを一つの回帰で観測する。
@@ -733,9 +762,18 @@ class PlaybackFailureCallbacksTest {
                 live.ingestPmt()
                 check(live.decision().state == com.maleicacid.tvinput.aribsi.ServicePolicyState.READY)
                 live.set(live.session, "latestLiveSnapshot", live.engine.livePlaybackSnapshot())
-                val signature =
-                    AvPlaybackSignature(live.key, TsPid(0x101), TsPid(0x101), 0x1b, TsPid(0x102), 0x0f, true, false)
-                val previousState = if (playing) PlaybackStartState.Started(signature, 7L) else PlaybackStartState.Idle
+                val request =
+                    PlaybackStartRequest(
+                        TunerController.AvStreamSelection(
+                            live.key,
+                            TsPid(0x101),
+                            AribElementaryStream(TsPid(0x101), 0x1b, null, null, null),
+                            AribElementaryStream(TsPid(0x102), 0x0f, null, null, null),
+                        ),
+                        requiresCas = false,
+                        casLinkageReady = false,
+                    )
+                val previousState = if (playing) PlaybackStartState.Started(request, 7L) else PlaybackStartState.Idle
                 live.set(live.session, "playbackState", previousState)
                 val emm = TsPid(0x123)
                 val metadata =
@@ -845,6 +883,8 @@ class PlaybackFailureCallbacksTest {
                 .apply { isAccessible = true }
                 .invoke(session)
         }
+
+        fun publishedTrackCount() = ReflectionHelpers.getField<Set<*>>(session, "publishedTracks").size
 
         fun state() =
             MaleicacidLiveSession::class.java
@@ -1364,22 +1404,12 @@ class PlaybackFailureCallbacksTest {
         private val video = AribElementaryStream(TsPid(0x101), 0x1b, null, null, null)
         private val audio = AribElementaryStream(TsPid(0x102), 0x0f, null, null, null, codec = "AAC")
         val selection = TunerController.AvStreamSelection(key, TsPid(0x100), if (audioOnly) null else video, audio)
-        val signature =
-            AvPlaybackSignature(
-                key,
-                TsPid(0x100),
-                selection.video?.elementaryPid,
-                selection.video?.streamType,
-                audio.elementaryPid,
-                audio.streamType,
-                true,
-                false,
-            )
+        val request = PlaybackStartRequest(selection, requiresCas = false, casLinkageReady = false)
         var state: PlaybackStartState =
             if (waiting) {
-                PlaybackStartState.WaitingFirstOutput(signature, 7L)
+                PlaybackStartState.WaitingFirstOutput(request, 7L)
             } else {
-                PlaybackStartState.Started(signature, 7L)
+                PlaybackStartState.Started(request, 7L)
             }
         val failures = mutableListOf<PlaybackPipeline.PlaybackUnavailable>()
         val restarts = mutableListOf<PlaybackPipeline.PlaybackGenerationRestart>()
@@ -1428,7 +1458,7 @@ class PlaybackFailureCallbacksTest {
             check(failure.reason == PlaybackPipeline.PlaybackUnavailableReason.PLAYBACK_RECOVERY_FAILED)
             check(failure.generation == 7L && failure.detail.contains("失敗注入対象フィルター"))
             check(pipeline.currentPlaybackGenerationForTest() == 8L)
-            check(notifications == 1 && state == PlaybackStartState.Failed(signature, 7L))
+            check(notifications == 1 && state == PlaybackStartState.Failed(request, 7L))
             check(restarts.isEmpty())
             checkRetainedThenReleased()
         }

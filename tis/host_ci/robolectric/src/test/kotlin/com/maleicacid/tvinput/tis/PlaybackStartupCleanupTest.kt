@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.graphics.SurfaceTexture
+import android.media.AudioTrack
 import android.media.MediaSync
 import android.media.MediaTimestamp
 import android.media.PlaybackParams
@@ -171,8 +172,10 @@ class PlaybackStartupCleanupTest {
     @Implements(MediaSync::class)
     class NativeMediaSync {
         val events = mutableListOf<String>()
+        val queuedAudioSizes = mutableListOf<Int>()
         var rejectCleanup = false
         var connected = false
+        private var audioTrackAttached = false
         var mediaTimestamp: MediaTimestamp? = null
 
         @Implementation
@@ -191,6 +194,11 @@ class PlaybackStartupCleanupTest {
         fun createInputSurface(): Surface = Surface(SurfaceTexture(0))
 
         @Implementation
+        fun setAudioTrack(track: AudioTrack) {
+            audioTrackAttached = true
+        }
+
+        @Implementation
         fun setPlaybackParams(params: PlaybackParams) = Unit
 
         @Implementation
@@ -206,12 +214,23 @@ class PlaybackStartupCleanupTest {
         ) = Unit
 
         @Implementation
+        fun queueAudio(
+            buffer: java.nio.ByteBuffer,
+            bufferId: Int,
+            presentationTimeUs: Long,
+        ) {
+            check(audioTrackAttached) { "MediaSyncにAudioTrackが未接続です" }
+            queuedAudioSizes += buffer.remaining()
+        }
+
+        @Implementation
         fun flush() = Unit
 
         @Implementation
         fun release() {
             check(!rejectCleanup) { "MediaSync解放失敗を注入" }
             connected = false
+            audioTrackAttached = false
             events += "release"
         }
     }

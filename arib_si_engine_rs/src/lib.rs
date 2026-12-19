@@ -16,7 +16,7 @@ use descriptors::json_escape;
 use discovery_requirements::DiscoveryProfile;
 use eit::{EitEvent, H_EIT_PID, L_EIT_PID, M_EIT_PID};
 use jni::objects::{JByteArray, JClass, JObject, JString, JThrowable, JValue};
-use jni::sys::{jint, jintArray, jlong, jobject, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jobject, jstring};
 use jni::JNIEnv;
 use maleicacid_arib_si_engine_core::codec_probe_dto::AacConfigurationProbeDto;
 use maleicacid_arib_si_engine_core::eit_instances::EitInstances;
@@ -927,23 +927,295 @@ fn bounded_codec_bytes(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeKeepsFixedAdts(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    prefix: jlong,
+    protected_payload_start: jint,
+    frame_length: jint,
+    mpeg_id: jint,
+    profile: jint,
+    frequency_index: jint,
+    channel_configuration: jint,
+) -> jboolean {
+    use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
+    let (Ok(payload_start), Ok(length), Some(configuration)) = (
+        u8::try_from(protected_payload_start),
+        usize::try_from(frame_length),
+        AdtsConfigurationDto::from_fields(mpeg_id, profile, frequency_index, channel_configuration),
+    ) else {
+        return jboolean::from(false);
+    };
+    jboolean::from(
+        maleicacid_arib_si_engine_core::codec_signaling::matches_confirmed_adts(
+            prefix.to_be_bytes(),
+            payload_start,
+            length,
+            configuration,
+        ),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_probeDualMono(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    frame: JByteArray<'_>,
+) -> jobject {
+    use maleicacid_arib_si_engine_core::codec_probe_dto::{
+        AacFramePresentationDto, AacProbeStatusDto,
+    };
+    let value = match bounded_codec_bytes(&mut env, &frame, 8191) {
+        Ok(bytes) => {
+            maleicacid_arib_si_engine_core::codec_signaling::frame_presentation_dto(&bytes)
+        }
+        Err(CodecInputFailure::TooLarge) => {
+            AacFramePresentationDto::unresolved(AacProbeStatusDto::Invalid)
+        }
+        Err(CodecInputFailure::Jni(error)) => {
+            return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
+                as jobject
+        }
+    };
+    match jvm_snapshot_generated::aac_frame_to_java(&mut env, &value) {
+        Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_configuredFrontPair(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    asc: JByteArray<'_>,
+) -> jobject {
+    let value = match bounded_codec_bytes(&mut env, &asc, 512) {
+        Ok(bytes) => maleicacid_arib_si_engine_core::codec_signaling::configured_front_pair(&bytes),
+        Err(CodecInputFailure::TooLarge) => None,
+        Err(CodecInputFailure::Jni(error)) => {
+            return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
+                as jobject
+        }
+    };
+    match jvm_snapshot_generated::aac_front_pair_to_java(&mut env, value) {
+        Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameAacDecoderConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    first: JByteArray<'_>,
+    second: JByteArray<'_>,
+    in_band_pce: jboolean,
+) -> jboolean {
+    let first = bounded_codec_bytes(&mut env, &first, 512);
+    let second = bounded_codec_bytes(&mut env, &second, 512);
+    match (first, second) {
+        (Ok(first), Ok(second)) => {
+            use maleicacid_arib_si_engine_core::codec_signaling;
+            let compare = if in_band_pce == 0 {
+                codec_signaling::same_aac_decoder_configuration
+            } else {
+                codec_signaling::same_in_band_aac_decoder_configuration
+            };
+            jboolean::from(compare(&first, &second))
+        }
+        (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
+            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameEffectiveAacDecoderConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    configured: JByteArray<'_>,
+    submitted: JByteArray<'_>,
+    requested: JByteArray<'_>,
+) -> jboolean {
+    let compared = (|| {
+        let configured = bounded_codec_bytes(&mut env, &configured, 512)?;
+        let submitted = bounded_codec_bytes(&mut env, &submitted, 512)?;
+        let requested = bounded_codec_bytes(&mut env, &requested, 512)?;
+        Ok(maleicacid_arib_si_engine_core::codec_signaling::same_effective_aac_decoder_configuration(
+            &configured, &submitted, &requested,
+        ))
+    })();
+    match compared {
+        Ok(matches) => jboolean::from(matches),
+        Err(CodecInputFailure::Jni(error)) => {
+            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error));
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeAacAscWithSubmittedMixdown(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    configured: JByteArray<'_>,
+    submitted: JByteArray<'_>,
+) -> jbyteArray {
+    let asc = (|| {
+        let configured = bounded_codec_bytes(&mut env, &configured, 512)?;
+        let submitted = bounded_codec_bytes(&mut env, &submitted, 512)?;
+        Ok(
+            maleicacid_arib_si_engine_core::codec_signaling::aac_asc_with_submitted_mixdown(
+                &configured,
+                &submitted,
+            ),
+        )
+    })();
+    match asc {
+        Ok(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
+            Ok(array) => array.into_raw(),
+            Err(error) => throw_si_failure(&mut env, SiJniFailureReason::JniOutput.failure(error)),
+        },
+        Err(CodecInputFailure::Jni(error)) => {
+            throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+use maleicacid_arib_si_engine_core::codec_probe_dto::AacConfigurationMatchDto;
+
+fn aac_configuration_match_object(
+    env: &mut JNIEnv<'_>,
+    result: Result<AacConfigurationMatchDto, CodecInputFailure>,
+) -> jobject {
+    let value = match result {
+        Ok(value) => value,
+        Err(CodecInputFailure::Jni(error)) => {
+            return throw_si_failure(env, SiJniFailureReason::JniInput.failure(error)) as jobject;
+        }
+        _ => AacConfigurationMatchDto::Unknown,
+    };
+    match jvm_snapshot_generated::build_aac_configuration_match(env, value) {
+        Ok(value) => value.into_raw(),
+        Err(error) => throw_si_failure(env, error) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeSameAacCoreConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    first: JByteArray<'_>,
+    second: JByteArray<'_>,
+) -> jobject {
+    let compared = (|| {
+        let first = bounded_codec_bytes(&mut env, &first, 512)?;
+        let second = bounded_codec_bytes(&mut env, &second, 512)?;
+        Ok(
+            maleicacid_arib_si_engine_core::codec_signaling::same_aac_core_configuration(
+                &first, &second,
+            )
+            .into(),
+        )
+    })();
+    aac_configuration_match_object(&mut env, compared)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeMatchesInheritedAacConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    first: JByteArray<'_>,
+    second: JByteArray<'_>,
+    header_only: jboolean,
+) -> jobject {
+    use maleicacid_arib_si_engine_core::codec_signaling;
+    let matches = bounded_codec_bytes(&mut env, &second, 512).and_then(|asc| {
+        if header_only == 0 {
+            let frame = bounded_codec_bytes(&mut env, &first, 8191)?;
+            return Ok(codec_signaling::check_inherited_aac_configuration(
+                &frame, &asc,
+            ));
+        }
+        let length = env
+            .get_array_length(&first)
+            .map_err(CodecInputFailure::Jni)? as usize;
+        if !(7..=8191).contains(&length) {
+            return Err(CodecInputFailure::TooLarge);
+        }
+        let mut prefix = [0i8; 7];
+        env.get_byte_array_region(&first, 0, &mut prefix)
+            .map_err(CodecInputFailure::Jni)?;
+        let prefix = prefix.map(|byte| byte as u8);
+        Ok(
+            codec_signaling::has_adts_lc_header_mismatch(&prefix, length, &asc)
+                .then_some(false)
+                .into(),
+        )
+    });
+    aac_configuration_match_object(&mut env, matches)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeMatchesObservedAacConfiguration(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    frequency_index: jint,
+    channel_configuration: jint,
+    element_order: jint,
+    asc: JByteArray<'_>,
+) -> jobject {
+    let matches =
+        (|| {
+            let frequency = u8::try_from(frequency_index)
+                .ok()
+                .filter(|&value| value < 13);
+            let channels = u8::try_from(channel_configuration)
+                .ok()
+                .filter(|&value| value <= 7);
+            let (Some(frequency), Some(channels)) = (frequency, channels) else {
+                return Ok(AacConfigurationMatchDto::Unknown);
+            };
+            let asc = bounded_codec_bytes(&mut env, &asc, 512)?;
+            Ok(maleicacid_arib_si_engine_core::codec_signaling::matches_observed_aac_configuration(
+            frequency,
+            channels,
+            u16::try_from(element_order).ok(),
+            &asc,
+        ).into())
+        })();
+    aac_configuration_match_object(&mut env, matches)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeProbeAacConfiguration(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     adts: JByteArray<'_>,
     asc: JByteArray<'_>,
+    infer_missing_pce_layout: jboolean,
+    require_verified_pce: jboolean,
 ) -> jobject {
     use maleicacid_arib_si_engine_core::codec_signaling::{
-        probe_adts_configuration, AacConfigurationProbe,
+        probe_complete_adts_configuration, AacConfigurationProbe,
     };
-    let input = bounded_codec_bytes(&mut env, &adts, 64 * 1024);
+    let input = bounded_codec_bytes(&mut env, &adts, 8191);
     let config = if asc.is_null() {
         Ok(None)
     } else {
         bounded_codec_bytes(&mut env, &asc, 255).map(Some)
     };
     let result = match (input, config) {
-        (Ok(input), Ok(config)) => probe_adts_configuration(&input, config.as_deref()),
+        (Ok(input), Ok(config)) => probe_complete_adts_configuration(
+            &input,
+            config.as_deref(),
+            infer_missing_pce_layout != 0,
+            require_verified_pce != 0,
+        ),
         (Err(CodecInputFailure::Jni(error)), _) | (_, Err(CodecInputFailure::Jni(error))) => {
             return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
                 as jobject;
@@ -954,10 +1226,64 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
             }
         }
     };
+    aac_configuration_probe_object(&mut env, result)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeConfigurationFromAacObservation(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    asc: JByteArray<'_>,
+    mpeg_id: jint,
+    profile: jint,
+    frequency_index: jint,
+    channel_configuration: jint,
+    element_order: jint,
+) -> jobject {
+    use maleicacid_arib_si_engine_core::codec_probe_dto::AdtsConfigurationDto;
+    use maleicacid_arib_si_engine_core::codec_signaling::{
+        configuration_from_adts_observation, AacConfigurationProbe,
+    };
+    let Some(header) =
+        AdtsConfigurationDto::from_fields(mpeg_id, profile, frequency_index, channel_configuration)
+    else {
+        return aac_configuration_probe_object(&mut env, AacConfigurationProbe::Pending);
+    };
+    let config = if asc.is_null() {
+        None
+    } else {
+        match bounded_codec_bytes(&mut env, &asc, 255) {
+            Ok(bytes) => Some(bytes),
+            Err(CodecInputFailure::TooLarge) => {
+                return aac_configuration_probe_object(
+                    &mut env,
+                    AacConfigurationProbe::Invalid {
+                        reason: "ASCの入力上限を超過しました",
+                    },
+                );
+            }
+            Err(CodecInputFailure::Jni(error)) => {
+                return throw_si_failure(&mut env, SiJniFailureReason::JniInput.failure(error))
+                    as jobject;
+            }
+        }
+    };
+    let result = configuration_from_adts_observation(
+        header,
+        config.as_deref(),
+        u16::try_from(element_order).ok(),
+    );
+    aac_configuration_probe_object(&mut env, result)
+}
+
+fn aac_configuration_probe_object(
+    env: &mut JNIEnv<'_>,
+    result: maleicacid_arib_si_engine_core::codec_signaling::AacConfigurationProbe,
+) -> jobject {
     let transport = AacConfigurationProbeDto::from(result);
-    match jvm_snapshot_generated::aac_probe_to_java(&mut env, &transport) {
+    match jvm_snapshot_generated::aac_probe_to_java(env, &transport) {
         Ok(value) => value.into_raw(),
-        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+        Err(failure) => throw_si_failure(env, failure) as jobject,
     }
 }
 
