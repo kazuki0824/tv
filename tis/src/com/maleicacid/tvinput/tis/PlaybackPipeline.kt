@@ -3931,11 +3931,9 @@ class PlaybackPipeline(
             mismatch: Boolean?,
         ): Boolean? {
             val verified = verifiedAacInputConfiguration ?: return mismatch
-            return if (signaledAacContradicted && confirmedCoreMismatch(verified.audioSpecificConfig, signaled) == true) {
-                true
-            } else {
-                mismatch
-            }
+            val contradicted =
+                signaledAacContradicted && confirmedCoreMismatch(verified.audioSpecificConfig, signaled) == true
+            return if (contradicted) true else mismatch
         }
 
         private fun updateSignaledAacCompatibility(mismatch: Boolean?) {
