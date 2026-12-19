@@ -1547,13 +1547,15 @@ class LiveProgramTuneTest {
             verifyPeerRegistersDuringTune(returnBeforeNull = false, registerDuringOpen = registerDuringOpen)
             verifyPeerRegistersDuringTune(returnBeforeNull = true, registerDuringOpen = registerDuringOpen)
         }
-        verifyReleaseDuringFirstSectionOpen(allocated = true)
-        verifyReleaseDuringFirstSectionOpen(allocated = false)
+        for (result in FirstSectionOpen.entries) verifyReleaseDuringFirstSectionOpen(result)
     }
 
+    private enum class FirstSectionOpen { ALLOCATED, NOT_ALLOCATED, REPEATED_REPLACEMENT }
+
     // 共有16枠で最初のFilter取得がControllerに返る前に解放を受け付ける。
-    @Suppress("LongMethod")
-    private fun verifyReleaseDuringFirstSectionOpen(allocated: Boolean) {
+    @Suppress("LongMethod", "ReturnCount")
+    private fun verifyReleaseDuringFirstSectionOpen(result: FirstSectionOpen) {
+        val allocated = result != FirstSectionOpen.NOT_ALLOCATED
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("first-open")
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -1579,7 +1581,7 @@ class LiveProgramTuneTest {
             }
             val pauseFirstOpen = {
                 entered.countDown()
-                check(resume.await(5, TimeUnit.SECONDS))
+                check(resume.await(12, TimeUnit.SECONDS))
             }
             if (allocated) {
                 returningSdk.onSectionFilterOpened = {
@@ -1607,6 +1609,10 @@ class LiveProgramTuneTest {
                     check(sdk.requested.size == 1)
                     ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(session, "filterRetry")
                 }
+            if (result == FirstSectionOpen.REPEATED_REPLACEMENT) {
+                verifyReplacingTuneRemovesReturnWaiters(session, owner, returning, sdk)
+                return
+            }
             resume.countDown()
             returning.releaseAndAwait()
             check(wait.get(1, TimeUnit.SECONDS) == allocated)
@@ -1625,6 +1631,30 @@ class LiveProgramTuneTest {
             holder.releaseAndAwait()
             session.releaseAndAwait()
         }
+    }
+
+    private fun verifyReplacingTuneRemovesReturnWaiters(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        returning: MaleicacidLiveSession,
+        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
+    ) {
+        check(sectionReturnWaiterCount(returning) == 1)
+        repeat(31) { index ->
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) {
+                check(sdk.requested.size == index + 2)
+                val count = sectionReturnWaiterCount(returning)
+                check(count == 1) { "選局置換後に旧待機が残っています index=$index count=$count" }
+            }
+        }
+        session.releaseAndAwait()
+        check(sectionReturnWaiterCount(returning) == 0)
+    }
+
+    private fun sectionReturnWaiterCount(session: MaleicacidLiveSession): Int {
+        val waiters = ReflectionHelpers.getField<Set<*>>(session, "sectionReturnWaiters")
+        return synchronized(waiters) { waiters.size }
     }
 
     private enum class UnrelatedPeer { NONE, NO_LEASE, RESETS, RETURNS_EARLY, FILTERS_RETURNED, STOP_FAILED }
@@ -2046,6 +2076,7 @@ class LiveProgramTuneTest {
             if (action == AfterDenial.RELEASE) session.releaseAndAwait()
             if (action == AfterDenial.TIMEOUT) {
                 check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(sectionReturnWaiterCount(old) == 0)
                 check(attempts.get() == 1)
                 return
             }

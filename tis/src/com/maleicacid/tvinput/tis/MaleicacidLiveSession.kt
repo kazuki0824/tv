@@ -55,7 +55,8 @@ class MaleicacidLiveSession(
     private var releaseScheduled = false
     private var releaseRetryRequested = false
     private val controlStalled = AtomicBoolean(false)
-    private val resourcesReturned = CompletableFuture<Long?>()
+    private val sectionReturnWaiters = mutableSetOf<(Long?) -> Unit>()
+    private var tunerReturned = false
 
     private var filterRetry: CompletableFuture<*>? = null
     private var releaseCleanup: ResourceCleanup? = null
@@ -587,16 +588,8 @@ class MaleicacidLiveSession(
                         val held = controller.hasSectionFilterLease
                         val returnedAt = controller.sectionFilterReturnedAtNanos
                         opening || held || (returnedAt != null && returnedAt - attempt >= 0)
-                    }.map { it.resourcesReturned }
-            // 一覧から外れたSessionも、取得開始後の返却済み時刻で拾う。
-            val waitFor: List<CompletableFuture<Long?>> =
-                if (ChannelScanManager.liveSectionFilterReturnedSince(attempt)) {
-                    listOf(CompletableFuture.completedFuture(attempt))
-                } else {
-                    returning
-                }
-            if (waitFor.isEmpty()) throw denied
-            retryAfterReturn(channelUri, waitFor, denied)
+                    }
+            retryAfterReturn(channelUri, returning, denied)
             true
         }
     }
@@ -609,42 +602,84 @@ class MaleicacidLiveSession(
 
     private fun retryAfterReturn(
         uri: Uri,
-        returning: List<CompletableFuture<Long?>>,
+        returning: List<MaleicacidLiveSession>,
         denied: TunerController.SectionOpenDenied,
     ) {
         val wait = CompletableFuture<Boolean>()
         val attempt = denied.attemptStartedAtNanos
         val remaining = AtomicInteger(returning.size)
-        for (peer in returning) {
-            peer.thenAccept { returnedAt ->
-                if (returnedAt != null && returnedAt - attempt >= 0) {
-                    wait.complete(true)
-                } else if (remaining.decrementAndGet() == 0) {
-                    wait.complete(false)
-                }
+        val receiveReturn: (Long?) -> Unit = { returnedAt ->
+            if (returnedAt != null && returnedAt - attempt >= 0) {
+                wait.complete(true)
+            } else if (remaining.decrementAndGet() == 0) {
+                wait.complete(false)
+            }
+        }
+        // 一覧から外れたSessionも、取得開始後の返却済み時刻で拾う。
+        if (ChannelScanManager.liveSectionFilterReturnedSince(attempt)) {
+            wait.complete(true)
+        } else {
+            if (returning.isEmpty()) throw denied
+            for (peer in returning) {
+                if (wait.isDone) break
+                peer.addSectionReturnWaiter(receiveReturn)
             }
         }
         filterRetry = wait
         wait.orTimeout(SESSION_CONTROL_WAIT_MS, TimeUnit.MILLISECONDS).whenComplete { returned, failure ->
+            // 置換・期限切れ・解放では、相手のTuner返却より先に待機登録を解除する。
+            returning.forEach { peer -> peer.removeSectionReturnWaiter(receiveReturn) }
+            if (wait.isCancelled) return@whenComplete
             enqueueSessionAction(control = true) {
                 if (filterRetry !== wait) return@enqueueSessionAction
                 filterRetry = null
-                if (returned != true) {
-                    synchronized(tuneRequestLock) {
-                        if (pendingTuneUri != null) return@enqueueSessionAction
-                        releaseOnce.set(true)
-                    }
-                    if (failure != null) denied.addSuppressed(failure)
-                    handleAcceptedTuneFailure(uri, denied)
-                } else {
-                    if (synchronized(tuneRequestLock) { pendingTuneUri != null }) return@enqueueSessionAction
-                    // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-                    runCatching { tuneLiveChannel(uri) }.onFailure {
-                        handleAcceptedTuneFailure(uri, it)
-                    }
-                }
+                completeFilterRetry(uri, denied, returned == true, failure)
             }
         }
+    }
+
+    private fun completeFilterRetry(
+        uri: Uri,
+        denied: TunerController.SectionOpenDenied,
+        returned: Boolean,
+        failure: Throwable?,
+    ) {
+        synchronized(tuneRequestLock) {
+            if (pendingTuneUri != null) return
+            if (!returned) releaseOnce.set(true)
+        }
+        if (returned) {
+            // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
+            runCatching { tuneLiveChannel(uri) }.onFailure { handleAcceptedTuneFailure(uri, it) }
+        } else {
+            if (failure != null) denied.addSuppressed(failure)
+            handleAcceptedTuneFailure(uri, denied)
+        }
+    }
+
+    private fun addSectionReturnWaiter(waiter: (Long?) -> Unit) {
+        synchronized(sectionReturnWaiters) {
+            if (!tunerReturned) {
+                sectionReturnWaiters.add(waiter)
+                return
+            }
+        }
+        waiter(tunerController.sectionFilterReturnedAtNanos)
+    }
+
+    private fun removeSectionReturnWaiter(waiter: (Long?) -> Unit) {
+        synchronized(sectionReturnWaiters) { sectionReturnWaiters.remove(waiter) }
+    }
+
+    private fun publishTunerReturn() {
+        val returnedAt = tunerController.sectionFilterReturnedAtNanos
+        if (returnedAt != null) ChannelScanManager.recordLiveSectionFilterReturn(returnedAt)
+        val waiters =
+            synchronized(sectionReturnWaiters) {
+                tunerReturned = true
+                sectionReturnWaiters.toList().also { sectionReturnWaiters.clear() }
+            }
+        waiters.forEach { it(returnedAt) }
     }
 
     private fun tuneLiveChannel(channelUri: Uri): Boolean {
@@ -2159,9 +2194,7 @@ class MaleicacidLiveSession(
             // TunerControllerがCASも閉じ、内部の失敗資源だけを保持する。
             cleanup.release("tuner/CAS") {
                 tunerController.release()
-                val returnedAt = tunerController.sectionFilterReturnedAtNanos
-                if (returnedAt != null) ChannelScanManager.recordLiveSectionFilterReturn(returnedAt)
-                resourcesReturned.complete(returnedAt)
+                publishTunerReturn()
             }
             cleanup.release("SI engine") { aribSiEngine.close() }
         } else {
