@@ -1530,24 +1530,24 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 60_000)
     fun initialEitAndOnlyReturningTunerCanTriggerRetry() {
-        verifyRelevantReturn(eit = true, unrelated = false)
-        verifyRelevantReturn(eit = false, unrelated = true)
-        verifyRelevantReturn(eit = false, unrelated = false, receiverFailure = true)
-        verifyRelevantReturn(eit = false, unrelated = false, lateAcquire = true)
-        verifyRelevantReturn(eit = false, unrelated = true, resetPeer = true)
-        verifyRelevantReturn(eit = false, unrelated = true, earlyReturn = true)
-        verifyRelevantReturn(eit = true, unrelated = true, earlyReturn = true)
+        verifyRelevantReturn(eit = true)
+        verifyRelevantReturn(eit = false, peer = UnrelatedPeer.NO_LEASE)
+        verifyRelevantReturn(eit = false, receiverFailure = true)
+        verifyRelevantReturn(eit = false, lateAcquire = true)
+        verifyRelevantReturn(eit = false, peer = UnrelatedPeer.RESETS)
+        verifyRelevantReturn(eit = false, peer = UnrelatedPeer.RETURNS_EARLY)
+        verifyRelevantReturn(eit = true, peer = UnrelatedPeer.RETURNS_EARLY)
     }
+
+    private enum class UnrelatedPeer { NONE, NO_LEASE, RESETS, RETURNS_EARLY }
 
     // 取得・返却・入替えの一連の所有権順序を同一fixtureで検査する。
     @Suppress("LongMethod", "CyclomaticComplexMethod")
     private fun verifyRelevantReturn(
         eit: Boolean,
-        unrelated: Boolean,
+        peer: UnrelatedPeer = UnrelatedPeer.NONE,
         receiverFailure: Boolean = false,
         lateAcquire: Boolean = false,
-        resetPeer: Boolean = false,
-        earlyReturn: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("probe")
@@ -1566,7 +1566,9 @@ class LiveProgramTuneTest {
             }
         val old = MaleicacidLiveSession(if (receiverFailure) wrapper else context, context, "probe", "A")
         val oldSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
-        val empty = if (unrelated) MaleicacidLiveSession(context, context, "probe", "B") else null
+        val empty = if (peer == UnrelatedPeer.NONE) null else MaleicacidLiveSession(context, context, "probe", "B")
+        val peerChanges = peer == UnrelatedPeer.RESETS || peer == UnrelatedPeer.RETURNS_EARLY
+        val pauseTune = lateAcquire || peerChanges
         val session = MaleicacidLiveSession(context, context, "probe", "C")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
 
@@ -1614,7 +1616,7 @@ class LiveProgramTuneTest {
                 check(oldSdk.filters.size == 7) { "旧所有者が保持した数=${oldSdk.filters.size}" }
             }
             if (empty != null) {
-                if (resetPeer || earlyReturn) {
+                if (peerChanges) {
                     check(empty.onTune(TvContract.buildChannelUri(1L)))
                     ownerOf(empty).callControl(5_000L) { Unit }
                 } else {
@@ -1624,7 +1626,7 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val n = attempts.incrementAndGet()
                 val before = sdk.filters.size
-                if (n == 1 && (lateAcquire || resetPeer || earlyReturn)) {
+                if (n == 1 && pauseTune) {
                     newTuneEntered.countDown()
                     check(resumeNewTune.await(10, TimeUnit.SECONDS))
                 }
@@ -1646,20 +1648,20 @@ class LiveProgramTuneTest {
                 }
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
-            if (lateAcquire || resetPeer || earlyReturn) {
+            if (pauseTune) {
                 check(newTuneEntered.await(5, TimeUnit.SECONDS))
                 if (lateAcquire) {
                     resumeOldTune.countDown()
                     pause(old, resume)
                     check(oldSdk.filters.size == 7)
                 }
-                if (resetPeer) {
+                if (peer == UnrelatedPeer.RESETS) {
                     val peer = checkNotNull(empty)
                     check(peer.onTune(TvContract.buildChannelUri(999L)))
                     pause(peer, resumeEmpty)
                     check(!ReflectionHelpers.getField<TunerController>(peer, "tunerController").hasSectionFilterLease)
                 }
-                if (earlyReturn) {
+                if (peer == UnrelatedPeer.RETURNS_EARLY) {
                     val peer = checkNotNull(empty)
                     peer.releaseAndAwait()
                     check(!ReflectionHelpers.getField<TunerController>(peer, "tunerController").hasSectionFilterLease)
@@ -1681,7 +1683,7 @@ class LiveProgramTuneTest {
             if (!owner.isShutdown) owner.callControl(5_000L) { Unit }
             val current = ReflectionHelpers.getField<ServiceKey?>(session, "currentService")
             check(!earlyRetry.get() && attempts.get() == 2 && current == ServiceKey(4, 1, 2)) {
-                "選局失敗 eit=$eit unrelated=$unrelated deniedAfter=$seen attempts=${attempts.get()} " +
+                "選局失敗 eit=$eit peer=$peer deniedAfter=$seen attempts=${attempts.get()} " +
                     "earlyRetry=${earlyRetry.get()} shutdown=${owner.isShutdown} current=$current"
             }
         } finally {
