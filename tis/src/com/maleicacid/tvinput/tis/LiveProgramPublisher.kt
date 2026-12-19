@@ -210,7 +210,7 @@ internal class LiveProgramPublisher(
                 it.serviceKey == key && it.operation in setOf("program-insert", "program-update", "program-batch")
             }
         val needsReevaluation = result.changed > 0 || possiblyPartial
-        if (input.videoKeys == null && needsReevaluation && canWrite()) onPublished(input)
+        if (needsReevaluation && canWrite()) onPublished(input)
     }
 
     private companion object {

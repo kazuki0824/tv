@@ -1681,7 +1681,7 @@ class MaleicacidLiveSession(
             }
 
             ContentAccessDecision.Allow -> {
-                val retry = retryUnchangedAllowed || lastParentalAccessState == ParentalAccessState.BLOCKED
+                val retry = retryUnchangedAllowed || lastParentalAccessState != ParentalAccessState.ALLOWED
                 notifyAllowedContent(unblockResponse)
                 if (retry) {
                     latestService?.let { service ->
