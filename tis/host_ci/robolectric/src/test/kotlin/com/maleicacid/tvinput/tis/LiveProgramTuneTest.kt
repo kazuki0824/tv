@@ -382,13 +382,14 @@ class LiveProgramTuneTest {
                     }
                 val events =
                     if (partialFailure) {
-                        listOf(event) + List(64) { index ->
-                            event.copy(
-                                eventId = 200 + index,
-                                stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
-                                startTimeMillis = event.startTimeMillis + (index + 1) * event.durationMillis,
-                            )
-                        }
+                        listOf(event) +
+                            List(64) { index ->
+                                event.copy(
+                                    eventId = 200 + index,
+                                    stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
+                                    startTimeMillis = event.startTimeMillis + (index + 1) * event.durationMillis,
+                                )
+                            }
                     } else {
                         listOf(event)
                     }
@@ -593,6 +594,91 @@ class LiveProgramTuneTest {
         verifyBounds(true, partial = true)
         verifyBounds(true, empty = true)
         verifyBounds(true, partial = true, publishPartial = true)
+        verifySeparateDeletionWindows()
+    }
+
+    // 保留・公開と削除後の同じProvider行を一続きで確認する。
+    @Suppress("LongMethod")
+    private fun verifySeparateDeletionWindows() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("disjoint").apply { retainOldProgram = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "disjoint", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val start = 1_700_000_000_000L
+        val scheduled =
+            full.programs.events.single { it.serviceKey == key }.copy(
+                eventId = 103,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 103),
+                startTimeMillis = start + 75 * 60_000L,
+                durationMillis = 15 * 60_000L,
+            )
+        val input =
+            LiveProgramPublisher.Input(
+                full.programs.copy(events = listOf(scheduled)),
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+        val startPublish = CountDownLatch(1)
+        val workerPaused = CountDownLatch(1)
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        try {
+            publisher.submit(input)
+            awaitLivePublication()
+            check(provider.saved != null)
+            worker.execute {
+                workerPaused.countDown()
+                check(startPublish.await(10, TimeUnit.SECONDS))
+            }
+            check(workerPaused.await(5, TimeUnit.SECONDS))
+            for ((version, range) in listOf(1 to (0 to 60), 2 to (120 to 180))) {
+                val (first, last) = range
+                val instance =
+                    com.maleicacid.tvinput.aribsi.EitInstanceState(
+                        key,
+                        0x4e,
+                        version,
+                        true,
+                        1,
+                        listOf(0, 1),
+                        emptyList(),
+                        listOf(0, 1),
+                        true,
+                        false,
+                    )
+                val window =
+                    AribEpgUpdateWindow(
+                        serviceKey = key,
+                        windowStartMillis = start + first * 60_000L,
+                        windowEndMillis = start + last * 60_000L,
+                        validProgramStableIdentities = emptyList(),
+                        deletionAuthoritative = true,
+                    )
+                publisher.submit(
+                    input.copy(
+                        snapshot =
+                            input.snapshot.copy(
+                                events = emptyList(),
+                                updateWindows = listOf(window),
+                                eitInstances = listOf(instance),
+                                authoritativeProgramKeysByService = mapOf(key to emptySet()),
+                            ),
+                    ),
+                )
+            }
+            startPublish.countDown()
+            awaitLivePublication()
+            check(provider.ranges.takeLast(2) == listOf(60L, 180L))
+            check(provider.saved != null)
+        } finally {
+            startPublish.countDown()
+            publisher.reset()
+        }
     }
 
     // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
@@ -931,12 +1017,14 @@ class LiveProgramTuneTest {
                         }
                     }
                     if (retainOldProgram) {
+                        val start = requireNotNull(uri.getQueryParameter("start_time")).toLong()
                         val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
                         ranges += (end - 1_700_000_000_000L) / 60_000L
                         return MatrixCursor(projection.toList().toTypedArray()).apply {
                             val program = saved
                             if (program != null &&
-                                program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end
+                                program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end &&
+                                program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) > start
                             ) {
                                 addRow(
                                     arrayOf<Any?>(

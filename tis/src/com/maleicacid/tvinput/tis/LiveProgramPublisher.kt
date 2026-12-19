@@ -106,7 +106,8 @@ internal class LiveProgramPublisher(
             (prior + window).sortedBy { it.windowStartMillis }.forEach { next ->
                 val last = combined.lastOrNull()
                 if (last != null && next.windowStartMillis <= last.windowEndMillis) {
-                    combined[combined.lastIndex] = last.copy(windowEndMillis = maxOf(last.windowEndMillis, next.windowEndMillis))
+                    combined[combined.lastIndex] =
+                        last.copy(windowEndMillis = maxOf(last.windowEndMillis, next.windowEndMillis))
                 } else {
                     combined += next
                 }
@@ -208,7 +209,8 @@ internal class LiveProgramPublisher(
             result.failures.any {
                 it.serviceKey == key && it.operation in setOf("program-insert", "program-update", "program-batch")
             }
-        if (input.videoKeys == null && (result.changed > 0 || possiblyPartial) && canWrite()) onPublished(input)
+        val needsReevaluation = result.changed > 0 || possiblyPartial
+        if (input.videoKeys == null && needsReevaluation && canWrite()) onPublished(input)
     }
 
     private companion object {
