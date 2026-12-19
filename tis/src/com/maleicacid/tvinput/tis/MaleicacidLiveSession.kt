@@ -574,18 +574,22 @@ class MaleicacidLiveSession(
         prepareSessionForTune(channelUri)
         // 取得中に解放が完了して管理対象から外れた場合も、同じ返却通知を参照できるようにする。
         val peers = ChannelScanManager.otherLiveSessions(this).filterNot { it.resourcesReturned.isDone }
+        var peersAtDenial = emptyList<MaleicacidLiveSession>()
         return try {
-            tuneLiveChannel(channelUri)
+            tuneLiveChannel(channelUri) {
+                // Controllerで拒否を観測した時点の候補を、巻き戻し前に保持する。
+                peersAtDenial = ChannelScanManager.otherLiveSessions(this)
+            }
         } catch (denied: TunerController.SectionOpenDenied) {
             val returning =
-                (peers + ChannelScanManager.otherLiveSessions(this).filterNot { it.resourcesReturned.isDone })
+                (peers + peersAtDenial)
                     .distinct()
                     .filter {
                         it.releaseOnce.get() && (it.tunerController.hasSectionFilterLease || it.returningSectionLease)
                     }.map { it.resourcesReturned }
                     .filter { returned ->
                         val returnedAt = returned.getNow(null)
-                        returnedAt == null || returnedAt - denied.occurredAtNanos >= 0
+                        returnedAt == null || returnedAt - denied.attemptStartedAtNanos >= 0
                     }
             if (returning.isEmpty() || denied.suppressed.isNotEmpty()) throw denied
             retryAfterReturn(channelUri, returning, denied)
@@ -630,9 +634,12 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun tuneLiveChannel(channelUri: Uri): Boolean {
+    private fun tuneLiveChannel(
+        channelUri: Uri,
+        onInitialSectionOpenDenied: (() -> Unit)? = null,
+    ): Boolean {
         val outcome =
-            tunerController.tuneForLive(channelUri) {
+            tunerController.tuneForLive(channelUri, onInitialSectionOpenDenied) {
                 aribSiEngine.reset()
                 sectionIngestController.resetForTune()
             }
