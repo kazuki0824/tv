@@ -3919,8 +3919,23 @@ class PlaybackPipeline(
                     }
                 }
             }
-            updateSignaledAacCompatibility(mismatch)
-            return mismatch == true
+            val incompatible =
+                if (observed.hasProgramConfig) mismatch else inheritedSignaledAacMismatch(signaled, mismatch)
+            updateSignaledAacCompatibility(incompatible)
+            return incompatible == true
+        }
+
+        // 要素のタグと順序だけでは、保存済みPCEの高さなどの配置を覆せない。
+        private fun inheritedSignaledAacMismatch(
+            signaled: ByteArray,
+            mismatch: Boolean?,
+        ): Boolean? {
+            val verified = verifiedAacInputConfiguration ?: return mismatch
+            return if (signaledAacContradicted && confirmedCoreMismatch(verified.audioSpecificConfig, signaled) == true) {
+                true
+            } else {
+                mismatch
+            }
         }
 
         private fun updateSignaledAacCompatibility(mismatch: Boolean?) {

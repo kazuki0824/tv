@@ -298,7 +298,7 @@ impl ProgramConfig<'_> {
 /// ARIBで用いるPCE。ESとASCの双方が同じ構文処理を使う。
 fn parse_program_config<'a>(bits: &mut AudioConfigBits<'a>) -> Option<ProgramConfig<'a>> {
     let mut duplicate_tag = false;
-    read_program_config(bits, false, false, &mut duplicate_tag)
+    read_program_config(bits, false, false, &mut duplicate_tag).filter(|pce| pce.channel_count != 0)
 }
 
 fn read_program_config<'a>(
@@ -361,9 +361,6 @@ fn read_program_config<'a>(
     for _ in 0..coupling {
         bits.read(1)?;
         bits.read_unique_element_tag(&mut element_tags[2], duplicate_tag)?;
-    }
-    if channel_count == 0 {
-        return None;
     }
     let fields_end = bits.offset;
     bits.offset = bits.offset.checked_add(7)? / 8 * 8;
@@ -890,7 +887,12 @@ pub fn check_inherited_aac_configuration(frame: &[u8], asc: &[u8]) -> AacConfigu
         return AacConfigurationMatchDto::Unknown;
     };
     let (parsed, mismatch, disproved) = aac_elements::inspect_lc_frame(frame, &header);
-    if mismatch || disproved {
+    if mismatch
+        || disproved
+        || (parsed.is_none()
+            && header.starts_with_program_config(frame)
+            && disproves_leading_program_config(frame, &header))
+    {
         return AacConfigurationMatchDto::Corrupt;
     }
     let header_match = adts_lc_header_layout(header.configuration, asc);
@@ -2393,6 +2395,23 @@ mod tests {
             probe_adts_configuration(&incomplete, Some(&asc), false),
             AacConfigurationProbe::Disproved { .. }
         ));
+    }
+
+    #[test]
+    fn zero_channel_pce_still_requires_comment_and_end() {
+        let asc = [0x11, 0x80, 0x04, 0xc8, 0, 0, 0, 0x10, 0];
+        let mut frame = [0xff, 0xf9, 0x4c, 0, 1, 0xbf, 4, 0xa0, 0x98, 0, 0, 0, 0];
+        for comment_length in [0, 1] {
+            frame[12] = comment_length;
+            assert!(matches!(
+                probe_adts_configuration(&frame, Some(&asc), false),
+                AacConfigurationProbe::Disproved { .. }
+            ));
+            assert_eq!(
+                check_inherited_aac_configuration(&frame, &asc),
+                AacConfigurationMatchDto::Corrupt
+            );
+        }
     }
 
     #[test]

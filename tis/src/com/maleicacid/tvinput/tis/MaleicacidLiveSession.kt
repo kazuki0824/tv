@@ -300,7 +300,7 @@ class MaleicacidLiveSession(
             // 実行中の変更は次の一件にまとめ、処理時点の有効な出力から一覧を再評価する。
             val latest = pendingAudioPresentationGeneration.getAndSet(null) ?: return@enqueueSessionAction
             if (PlaybackStartTransitions.acceptsGeneration(playbackState, latest)) {
-                refreshPublishedTracks()
+                refreshPublishedTracks(::updateTracksFromSi)
             }
         }
     }
@@ -875,15 +875,29 @@ class MaleicacidLiveSession(
             val service = latestService ?: return@enqueueSessionAction
             val currentEvent = currentProgramEvent(service.serviceKey)
             val audioComponents = audioComponentsByTag(currentEvent)
-            tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag ->
-                tag?.let(audioComponents::get)
+            if (!currentServicePolicy().registrationReady) {
+                refreshPublishedTracks()
+                return@enqueueSessionAction
             }
-            val applied = tunerController.setDualMonoPresentation(presentation)
+            val output =
+                tunerController.updateAudioPresentation(service.serviceKey, service.streams) { tag ->
+                    tag?.let(audioComponents::get)
+                }
+            val track =
+                output?.takeIf { it.selectable }?.let { current ->
+                    service.streams.firstOrNull {
+                        it.elementaryPid == current.pid && TunerSelectionPolicy.isSupportedAudioStream(it)
+                    }
+                }
+            val applied =
+                track?.let {
+                    tunerController.setDualMonoPresentation(presentation, TunerSelectionPolicy.trackIdForAudio(it))
+                }
             if (applied == true) {
                 dualMonoPresentation = presentation
             }
-            // 要求が拒否されても、再照合中に主音声へ回復した場合は実出力を公開する。
-            if (applied != null) refreshPublishedTracks()
+            // 適用時と同じ番組の記述子で、拒否後の既定モードへの復帰も含めて実出力を公開する。
+            updateTracks(service, currentEvent, audioComponents)
         }
     }
 
@@ -1310,10 +1324,12 @@ class MaleicacidLiveSession(
         refreshPublishedTracks()
     }
 
-    private fun refreshPublishedTracks() {
+    private fun refreshPublishedTracks() = refreshPublishedTracks(::updateTracks)
+
+    private fun refreshPublishedTracks(publish: (AribService) -> Unit) {
         val service = latestService
         if (service != null && currentServicePolicy().registrationReady) {
-            updateTracks(service)
+            publish(service)
         } else {
             val videoWasPublished = publishedTracks.any { it.type == TvTrackInfo.TYPE_VIDEO }
             if (publishedTracks.isNotEmpty()) {

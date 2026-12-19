@@ -3391,6 +3391,22 @@ class PlaybackFilterAdmissionTest {
 
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test
+    fun omittedPceDoesNotClearConfirmedHeightMismatch() {
+        registerAacDecoder()
+        withAacStartup("118004c80000001000") { fixture, _ ->
+            val omitted = aacBytes("fff84c000220045e5700c8000016400038")
+            val raised = aacBytes("fff84c000360049b06a0990000000203ac40f400c8000016400038")
+            val ordinary = aacBytes("fff84c000320047ca9a09900000002014100c8000016400038")
+            assertEquals(0, fixture.feedAac(omitted).releases)
+            assertEquals(1, fixture.feedAac(raised).releases)
+            assertEquals(1, fixture.feedAac(omitted).releases)
+            assertEquals(0, fixture.feedAac(ordinary).releases)
+            assertEquals(0, fixture.feedAac(omitted).releases)
+        }
+    }
+
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    @Test
     fun configuredPmtRejectsLaterIncompatiblePce() {
         registerAacDecoder()
         val pce21 = aacBytes("fff84c00036004799fa0988080040000206400019000000c800070")
@@ -5190,7 +5206,7 @@ class PlaybackFilterAdmissionTest {
             val ordinarySnapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
             val enteringPrograms = ordinarySnapshot.programs.copy(events = listOf(event), eitInstances = emptyList())
             ReflectionHelpers.setField(session, "latestLiveSnapshot", ordinarySnapshot.copy(programs = enteringPrograms))
-            nativeTrack.onModeChange = {
+            val expireEvent = {
                 val expired = event.copy(durationMillis = 1L)
                 ReflectionHelpers.setField(
                     session,
@@ -5198,6 +5214,7 @@ class PlaybackFilterAdmissionTest {
                     ordinarySnapshot.copy(programs = enteringPrograms.copy(events = listOf(expired))),
                 )
             }
+            nativeTrack.onModeChange = expireEvent
             try {
                 refresh()
             } finally {
@@ -5205,13 +5222,18 @@ class PlaybackFilterAdmissionTest {
             }
             assertEquals(AudioTrack.DUAL_MONO_MODE_LL, nativeTrack.modes.last())
             assertEquals("eng", published.last().single { it.id == "$physical:sub" }.language)
-            // 上のmode変更中に現在番組が失効した。AAC観測も失効させ、次のSIなしで手動選択する。
+            // 番組とAAC観測の失効を、次のSIや手動選択を待たずに出力更新だけで反映する。
             ReflectionHelpers.callInstanceMethod<Unit>(decoder, "clearReceivedAacPresentation")
-            assertFalse(fixture.selectAudio(session, "$physical:sub"))
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "requestAudioPresentationRefresh",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 7L),
+            )
+            drainRouteAudioNotifications(session)
             assertEquals(AudioTrack.DUAL_MONO_MODE_OFF, nativeTrack.modes.last())
             assertEquals(listOf(physical), published.last().filter { it.type == TvTrackInfo.TYPE_AUDIO }.map { it.id })
             assertEquals(physical, selected.last())
+            assertFalse(fixture.selectAudio(session, "$physical:sub"))
             ReflectionHelpers.setField(session, "latestLiveSnapshot", ordinarySnapshot)
             feed(dualFrame)
             refresh()
@@ -5251,6 +5273,9 @@ class PlaybackFilterAdmissionTest {
             assertEquals("$physical:main", selected.last())
             nativeTrack.rejectMode = null
             outputChanged()
+            val commandSnapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", ordinarySnapshot.copy(programs = enteringPrograms))
+            nativeTrack.onModeChange = expireEvent
             session.onAppPrivateCommand(
                 MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
                 android.os.Bundle().apply {
@@ -5262,8 +5287,11 @@ class PlaybackFilterAdmissionTest {
                 commandDrained.countDown()
             }
             assertTrue(commandDrained.await(5, TimeUnit.SECONDS))
+            nativeTrack.onModeChange = null
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals("$physical:sub", selected.last())
+            assertEquals("eng", published.last().single { it.id == "$physical:sub" }.language)
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", commandSnapshot)
             for ((suffix, mode) in listOf(
                 "sub" to AudioTrack.DUAL_MONO_MODE_RR,
                 "main_sub" to AudioTrack.DUAL_MONO_MODE_LR,
@@ -6100,6 +6128,10 @@ class PlaybackFilterAdmissionTest {
                 drainRouteAudioNotifications(session)
                 if (failuresAfterSi > 0) {
                     assertEquals("選択:null", published.last())
+                    val modes = native.modes.toList()
+                    sendPrivateMainAudioCommand(session)
+                    assertEquals(modes, native.modes)
+                    assertEquals("選択:null", published.last())
                     fixture.feedAac(frame)
                     drainRouteAudioNotifications(session)
                 }
@@ -6140,7 +6172,9 @@ class PlaybackFilterAdmissionTest {
             refreshAudioTracks(session)
             assertEquals(listOf("一覧:${TunerSelectionPolicy.trackIdForAudio(next)}", "選択:null"), published)
             assertFalse(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, sub))
+            sendPrivateMainAudioCommand(session)
             assertEquals(modes, native.modes)
+            assertEquals("選択:null", published.last())
             assertEquals(generation, fixture.pipeline.currentPlaybackGenerationForTest())
         }
     }
@@ -6469,6 +6503,16 @@ class PlaybackFilterAdmissionTest {
 
     private fun routeDevice(id: Int): AudioDeviceInfo =
         Shadow.newInstanceOf(AudioDeviceInfo::class.java).also { Shadow.extract<RouteDevice>(it).id = id }
+
+    private fun sendPrivateMainAudioCommand(session: MaleicacidLiveSession) {
+        session.onAppPrivateCommand(
+            MaleicacidLiveSession.ACTION_SET_DUAL_MONO_PRESENTATION,
+            android.os.Bundle().apply {
+                putString(MaleicacidLiveSession.EXTRA_DUAL_MONO_PRESENTATION, MaleicacidLiveSession.DUAL_MONO_MAIN)
+            },
+        )
+        drainRouteAudioNotifications(session)
+    }
 
     private fun drainRouteAudioNotifications(session: MaleicacidLiveSession) {
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")

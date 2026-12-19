@@ -495,44 +495,37 @@ index 0000000..2a294e2
 +
 +} // namespace android
 diff --git a/media/codec2/components/aac/C2SoftAacDec.cpp b/media/codec2/components/aac/C2SoftAacDec.cpp
-index c770d0c..a1430f4 100644
+index c770d0c..59c5ebd 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.cpp
 +++ b/media/codec2/components/aac/C2SoftAacDec.cpp
-@@ -16,11 +16,13 @@
-
+@@ -17,9 +17,11 @@
  //#define LOG_NDEBUG 0
  #define LOG_TAG "C2SoftAacDec"
 +
  #include <log/log.h>
-
+ 
 +#include <cstring>
  #include <inttypes.h>
  #include <math.h>
 -#include <numeric>
 +#include <optional>
-
+ 
  #include <cutils/properties.h>
- #include <media/stagefright/foundation/MediaDefs.h>
-@@ -32,6 +34,7 @@
- #include <SimpleC2Interface.h>
-
+@@ -33,4 +35,5 @@
+ 
  #include "C2SoftAacDec.h"
 +#include "tpdec_lib.h"
-
+ 
  #define FILEREAD_MAX_LAYERS 2
-
-@@ -258,6 +261,7 @@ public:
-     int32_t getDrcEffectType() const { return mDrcEffectType->value; }
+@@ -259,4 +262,5 @@ public:
      int32_t getDrcAlbumMode() const { return mDrcAlbumMode->value; }
      u_int32_t getMaxChannelCount() const { return mMaxChannelCount->value; }
 +    uint32_t getChannelMask() const { return mChannelMask->value; }
      int32_t getDrcOutputLoudness() const { return (mDrcOutputLoudness->value <= 0 ? -mDrcOutputLoudness->value * 4. + 0.5 : -1); }
-
- private:
-@@ -335,28 +339,31 @@ void C2SoftAacDec::onRelease() {
-     mOutputDelayRingBuffer.reset();
+ 
+@@ -336,26 +340,29 @@ void C2SoftAacDec::onRelease() {
  }
-
+ 
 +// FDKの上限は1、2、6、8。入力が要求以内なら、FDKの上限でネイティブ幅を止めない。
 +static int fdkOutputLimit(int requested, int sourceChannels) {
 +    if (requested <= 2 || requested == 6 || requested == 8) return requested;
@@ -554,7 +547,7 @@ index c770d0c..a1430f4 100644
 +        ALOGE("Could not initialize the AAC decoder");
 +        return UNKNOWN_ERROR;
      }
-
+ 
      mOutputDelayCompensated = 0;
      mOutputDelayRingBufferSize = 2048 * MAX_CHANNEL_COUNT * kNumDelayBlocksMax;
 -    mOutputDelayRingBuffer.reset(new short[mOutputDelayRingBufferSize]);
@@ -564,17 +557,15 @@ index c770d0c..a1430f4 100644
      mOutputDelayRingBufferWritePos = 0;
      mOutputDelayRingBufferReadPos = 0;
      mOutputDelayRingBufferFilled = 0;
-
+ 
 -    if (mAACDecoder == nullptr) {
 -        ALOGE("AAC decoder is null. TODO: Can not call aacDecoder_SetParam in the following code");
 -    }
 -
      //aacDecoder_SetParam(mAACDecoder, AAC_PCM_LIMITER_ENABLE, 0);
-
-     //init DRC wrapper
-@@ -403,11 +410,22 @@ status_t C2SoftAacDec::initDecoder() {
-     aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
-
+ 
+@@ -404,9 +411,21 @@ status_t C2SoftAacDec::initDecoder() {
+ 
      // AAC_PCM_MAX_OUTPUT_CHANNELS
 -    u_int32_t maxChannelCount = mIntf->getMaxChannelCount();
 +    const int maxChannelCount = fdkOutputLimit(mIntf->getMaxChannelCount(), 0);
@@ -583,6 +574,7 @@ index c770d0c..a1430f4 100644
 -
 -    return status;
 +    mAppliedMaxChannels = MAX_CHANNEL_COUNT;
++    mPsStereoLimitChanged = false;
 +    if (aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, maxChannelCount) == AAC_DEC_OK) {
 +        mAppliedMaxChannels = maxChannelCount;
 +    }
@@ -597,10 +589,8 @@ index c770d0c..a1430f4 100644
 +
 +    return OK;
  }
-
- bool C2SoftAacDec::outputDelayRingBufferPutSamples(INT_PCM *samples, int32_t numSamples) {
-@@ -494,29 +512,26 @@ void C2SoftAacDec::drainRingBuffer(
-         const std::unique_ptr<C2Work> &work,
+ 
+@@ -495,27 +514,24 @@ void C2SoftAacDec::drainRingBuffer(
          const std::shared_ptr<C2BlockPool> &pool,
          bool eos) {
 -    while (!mBuffersInfo.empty() && outputDelayRingBufferSamplesAvailable()
@@ -609,7 +599,7 @@ index c770d0c..a1430f4 100644
          Info &outInfo = mBuffersInfo.front();
          ALOGV("outInfo.frameIndex = %" PRIu64, outInfo.frameIndex);
 -        int samplesize __unused = mStreamInfo->numChannels * sizeof(int16_t);
-
+ 
          int available = outputDelayRingBufferSamplesAvailable();
 -        int numFrames = outInfo.decodedSizes.size();
 -        int numSamples = numFrames * (mStreamInfo->frameSize * mStreamInfo->numChannels);
@@ -627,16 +617,14 @@ index c770d0c..a1430f4 100644
 -                numSamples, available, numFrames);
 +        ALOGV("%d samples requested (%d available)", numSamples, available);
          ALOGV("getting %d from ringbuffer", numSamples);
-
+ 
          std::shared_ptr<C2LinearBlock> block;
          std::function<void(const std::unique_ptr<C2Work>&)> fillWork =
 -            [&block, numSamples, pool, this]()
 +            [&block, &outInfo, numSamples, pool, this]()
                      -> std::function<void(const std::unique_ptr<C2Work>&)> {
                  auto fillEmptyWork = [](
-                         const std::unique_ptr<C2Work> &work, c2_status_t err) {
-@@ -540,10 +555,17 @@ void C2SoftAacDec::drainRingBuffer(
-                 c2_status_t err = pool->fetchLinearBlock(bufferSize, usage, &block);
+@@ -541,8 +557,15 @@ void C2SoftAacDec::drainRingBuffer(
                  if (err != C2_OK) {
                      ALOGD("failed to fetch a linear block (%d)", err);
 +                    // このworkの完了時に、そのworkのPCMも破棄してリングの対応を保つ。
@@ -653,20 +641,16 @@ index c770d0c..a1430f4 100644
 +                }
                  INT_PCM *outBuffer = reinterpret_cast<INT_PCM *>(wView.data());
                  int32_t ns = outputDelayRingBufferGetSamples(outBuffer, numSamples);
-                 if (ns != numSamples) {
-@@ -551,6 +573,8 @@ void C2SoftAacDec::drainRingBuffer(
-                     mSignalledError = true;
+@@ -552,4 +575,6 @@ void C2SoftAacDec::drainRingBuffer(
                      return std::bind(fillEmptyWork, _1, C2_CORRUPTED);
                  }
 +                // 遅延したPCMを、このworkで通知したマスクの順に並べる。
 +                outInfo.channelOrder.apply(outBuffer, numSamples, outInfo.pcmChannels);
                  return [buffer = createLinearBuffer(block, 0, bufferSize)](
                          const std::unique_ptr<C2Work> &work) {
-                     work->result = C2_OK;
-@@ -574,6 +598,267 @@ void C2SoftAacDec::drainRingBuffer(
-     }
+@@ -575,4 +600,267 @@ void C2SoftAacDec::drainRingBuffer(
  }
-
+ 
 +// FDKのASC解析から既存のAAC系デコーダの出力寸法を判定する。
 +static int readAacConfiguration(const UCHAR *data, size_t size, CSAudioSpecificConfig &asc) {
 +    // transportDec_OutOfBandConfigと同じ大きさのバッファを使う。
@@ -883,22 +867,24 @@ index c770d0c..a1430f4 100644
 +            current.sampleRate != rate || current.numChannels != std::min(sourceChannels, maxChannels);
 +}
 +
-+bool C2SoftAacDec::queueEldPcm(INT_PCM *pcm, int frames, int channels, int nextChannels) {
++bool C2SoftAacDec::queueStereoPcm(INT_PCM *pcm, int frames, int channels, int nextChannels) {
 +    if (channels != 1 && channels != 2) return false;
-+    // FDKが返す幅に依存しないよう、ELDv2の遅延補償はPCMフレーム数で記録する。
-+    const int skip = std::clamp(static_cast<int>(mStreamInfo->outputDelay) - mOutputDelayCompensated,
-+                                0, frames);
++    const bool ps = mStreamInfo->flags & AC_PS_PRESENT;
++    // PSはFDKの幅を2のまま保つ。ELDv2は幅が変わるためフレーム数で遅延を記録する。
++    const int compensationWidth = ps ? channels : 1;
++    const int skip = std::clamp(static_cast<int>(mStreamInfo->outputDelay) -
++                               mOutputDelayCompensated / compensationWidth, 0, frames);
 +    pcm += skip * channels;
 +    frames -= skip;
-+    mOutputDelayCompensated += skip;
++    mOutputDelayCompensated += skip * compensationWidth;
 +
 +    auto append = [&](int count, int width) {
 +        if (count == 0) return true;
 +        if (width == 1 && channels == 2) {
 +            // 旧ステレオworkと新モノラルworkにまたがる復号出力のうち、モノラル分だけ合成する。
 +            for (int i = 0; i < count; ++i) {
-+                pcm[i] = std::clamp<int>(static_cast<int>(pcm[2 * i]) + pcm[2 * i + 1],
-+                                        INT16_MIN, INT16_MAX);
++                const int sum = static_cast<int>(pcm[2 * i]) + pcm[2 * i + 1];
++                pcm[i] = ps ? sum / 2 : std::clamp(sum, INT16_MIN, INT16_MAX);
 +            }
 +        } else if (width != channels) {
 +            return false;
@@ -930,17 +916,13 @@ index c770d0c..a1430f4 100644
 +
  void C2SoftAacDec::process(
          const std::unique_ptr<C2Work> &work,
-         const std::shared_ptr<C2BlockPool> &pool) {
-@@ -584,6 +869,7 @@ void C2SoftAacDec::process(
-     work->worklets.front()->output.flags = work->input.flags;
-
+@@ -585,4 +873,5 @@ void C2SoftAacDec::process(
+ 
      if (mSignalledError) {
 +        work->result = C2_CORRUPTED;
          return;
      }
-
-@@ -610,22 +896,128 @@ void C2SoftAacDec::process(
-         codecConfig = true;
+@@ -611,20 +900,132 @@ void C2SoftAacDec::process(
      }
  #endif
 -    if (codecConfig && size > 0u) {
@@ -977,6 +959,9 @@ index c770d0c..a1430f4 100644
 +    const int oldChannels = oldFormat.numChannels;
 +    const int oldLimit = mPceMixChannels ? mPceMixChannels : mAppliedMaxChannels;
 +    const bool eldV2 = isEldV2Stereo(oldFormat);
++    // 同一PS音源の上限変更では、既に動作中のステレオ復号を維持する。
++    const bool keepPsStereo = !hasCsd && !mAwaitingAudioAfterDrain &&
++            oldChannels == 2 && (oldFormat.flags & AC_PS_PRESENT);
 +    const bool limitChangesWidth = hasAudio && requestedLimit != oldLimit &&
 +            (oldChannels > requestedLimit || (oldChannels == oldLimit &&
 +             sourceChannels > oldChannels && requestedLimit > oldChannels));
@@ -999,7 +984,7 @@ index c770d0c..a1430f4 100644
 +            (channels > 0 && changesAacOutputGeometry(asc, channels, oldFormat, requestedLimit)) ||
 +            (needsMpegOrder(oldChannels) && useMpegOrder != mUsesMpegOrder) ||
 +            mixChannels != mPceMixChannels);
-+    if (oldChannels > 0 && (drainBeforeCsd || (!eldV2 && limitChangesWidth)) &&
++    if (oldChannels > 0 && (drainBeforeCsd || (!eldV2 && !keepPsStereo && limitChangesWidth)) &&
 +            !finishOutputFormat(pool)) {
 +        mSignalledError = true;
 +        work->result = C2_CORRUPTED;
@@ -1019,6 +1004,7 @@ index c770d0c..a1430f4 100644
 +    const auto applyOutputLimit = [&]() {
 +        // FDKの縮退式がないPCEは、ネイティブ復号したPCMを既存リングの手前で混ぜる。
 +        int decoderLimit = mixChannels ? MAX_CHANNEL_COUNT : requestedLimit;
++        if (keepPsStereo) decoderLimit = std::max(decoderLimit, 2);
 +        if (eldV2 && !drainBeforeCsd && requestedLimit == 1 &&
 +                std::any_of(mBuffersInfo.begin(), mBuffersInfo.end(),
 +                            [](const Info &pending) { return pending.pcmChannels == 2; })) {
@@ -1042,11 +1028,13 @@ index c770d0c..a1430f4 100644
 +        return;
 +    }
 +
++    if (keepPsStereo && requestedLimit == 1) mPsStereoLimitChanged = true;
 +    if (hasCsd) {
 +        if (waitForAudio) {
 +            mPendingCsd.assign(view.data() + offset, view.data() + offset + size);
 +        } else {
 +            mPendingCsd.clear();
++            if (drainBeforeCsd) mPsStereoLimitChanged = false;
 +            // 同じ寸法の連続復号ではFDKの履歴を維持し、旧workの残りに旧配置を使う。
 +            if (!drainBeforeCsd && mixChannels && !mBuffersInfo.empty()) {
 +                int pending = 0;
@@ -1079,20 +1067,16 @@ index c770d0c..a1430f4 100644
 +
          work->worklets.front()->output.flags = work->input.flags;
          work->worklets.front()->output.ordinal = work->input.ordinal;
-         work->worklets.front()->output.buffers.clear();
-@@ -635,8 +1027,6 @@ void C2SoftAacDec::process(
-     Info inInfo;
+@@ -636,6 +1037,4 @@ void C2SoftAacDec::process(
      inInfo.frameIndex = work->input.ordinal.frameIndex.peeku();
      inInfo.timestamp = work->input.ordinal.timestamp.peeku();
 -    inInfo.bufferSize = size;
 -    inInfo.decodedSizes.clear();
      while (size > 0u) {
          ALOGV("size = %zu", size);
-         if (mIntf->isAdts()) {
-@@ -693,6 +1083,26 @@ void C2SoftAacDec::process(
-             inBufferLength[0] = size;
+@@ -694,4 +1093,24 @@ void C2SoftAacDec::process(
          }
-
+ 
 +        if (!mPendingCsd.empty() && inBufferLength[0] != 0) {
 +            UCHAR *csd = mPendingCsd.data();
 +            const UINT csdSize = mPendingCsd.size();
@@ -1115,42 +1099,36 @@ index c770d0c..a1430f4 100644
 +
          // Fill and decode
          bytesValid[0] = inBufferLength[0];
-
-@@ -744,11 +1154,6 @@ void C2SoftAacDec::process(
-         ALOGV("AAC decoder using MPEG-D DRC album mode %d", albumMode);
+@@ -745,9 +1164,4 @@ void C2SoftAacDec::process(
          aacDecoder_SetParam(mAACDecoder, AAC_UNIDRC_ALBUM_MODE, albumMode);
-
+ 
 -        // AAC_PCM_MAX_OUTPUT_CHANNELS
 -        int32_t maxChannelCount = mIntf->getMaxChannelCount();
 -        ALOGV("AAC decoder using maximum output channel count %d", maxChannelCount);
 -        aacDecoder_SetParam(mAACDecoder, AAC_PCM_MAX_OUTPUT_CHANNELS, maxChannelCount);
 -
          mDrcWrap.update();
-
-         UINT inBufferUsedLength = inBufferLength[0] - bytesValid[0];
-@@ -765,18 +1170,14 @@ void C2SoftAacDec::process(
-                 break;
+ 
+@@ -766,5 +1180,4 @@ void C2SoftAacDec::process(
              }
-
+ 
 -            int numConsumed = mStreamInfo->numTotalBytes;
              decoderErr = aacDecoder_DecodeFrame(mAACDecoder,
                                         tmpOutBuffer,
-                                        2048 * MAX_CHANNEL_COUNT,
+@@ -772,10 +1185,7 @@ void C2SoftAacDec::process(
                                         0 /* flags */);
-
+ 
 -            numConsumed = mStreamInfo->numTotalBytes - numConsumed;
 -
              if (decoderErr == AAC_DEC_NOT_ENOUGH_BITS) {
                  break;
              }
 -            inInfo.decodedSizes.push_back(numConsumed);
-
+ 
              if (decoderErr != AAC_DEC_OK) {
-                 ALOGW("aacDecoder_DecodeFrame decoderErr = 0x%4.4x", decoderErr);
-@@ -789,39 +1190,36 @@ void C2SoftAacDec::process(
-                 return;
+@@ -790,37 +1200,35 @@ void C2SoftAacDec::process(
              }
-
+ 
 -            size_t numOutBytes =
 -                mStreamInfo->frameSize * sizeof(int16_t) * mStreamInfo->numChannels;
 -
@@ -1166,9 +1144,10 @@ index c770d0c..a1430f4 100644
 +            const int frames = decodedChannels > 0 ? std::max(0, mStreamInfo->frameSize) : 0;
 +            const bool hasPcm = frames > 0;
 +            if (hasPcm && decoderErr == AAC_DEC_OK) mAwaitingAudioAfterDrain = false;
-+            const bool eldOutput = isEldV2Stereo(*mStreamInfo);
++            const bool stereoOutput = isEldV2Stereo(*mStreamInfo) ||
++                    (mPsStereoLimitChanged && (mStreamInfo->flags & AC_PS_PRESENT) && decodedChannels == 2);
 +            CStreamInfo outputFormat = *mStreamInfo;
-+            if (hasPcm && eldOutput && requestedLimit == 1) outputFormat.numChannels = 1;
++            if (hasPcm && stereoOutput && requestedLimit == 1) outputFormat.numChannels = 1;
 +            if (hasPcm && mPceMixChannels) outputFormat.numChannels = mPceMixChannels;
 +
 +            // workごとのPCM幅と位置を記録してから、復号の遅延分を対応するworkに補う。
@@ -1204,36 +1183,33 @@ index c770d0c..a1430f4 100644
 +            if (hasPcm && mPceMixChannels) {
 +                mixPceOutput(tmpOutBuffer);
 +            }
-+            const bool queued = eldOutput
-+                    ? queueEldPcm(tmpOutBuffer, frames, decodedChannels, inInfo.pcmChannels)
++            const bool queued = stereoOutput
++                    ? queueStereoPcm(tmpOutBuffer, frames, decodedChannels, inInfo.pcmChannels)
 +                    : outputDelayRingBufferPutSamples(tmpOutBuffer, frames * inInfo.pcmChannels);
 +            if (!queued) {
 +                mSignalledError = true;
 +                work->result = C2_CORRUPTED;
 +                return;
              }
-
-             /*
-@@ -838,22 +1236,22 @@ void C2SoftAacDec::process(
-              * Thus, we could not say for sure whether a stream is
+ 
+@@ -839,5 +1247,5 @@ void C2SoftAacDec::process(
               * AAC+/eAAC+ until the first data frame is decoded.
               */
 -            if (!mStreamInfo->sampleRate || !mStreamInfo->numChannels) {
 +            if (!mStreamInfo->sampleRate || !hasPcm) {
                  // if ((mInputBufferCount > 2) && (mOutputBufferCount <= 1)) {
                      ALOGD("Invalid AAC stream");
-                     // TODO: notify(OMX_EventError, OMX_ErrorUndefined, decoderErr, NULL);
-                     // mSignalledError = true;
+@@ -846,13 +1254,13 @@ void C2SoftAacDec::process(
                  // }
              } else if ((mStreamInfo->sampleRate != prevSampleRate) ||
 -                       (mStreamInfo->numChannels != prevNumChannels)) {
-+                       (!eldOutput && mStreamInfo->numChannels != prevNumChannels) ||
++                       (!stereoOutput && mStreamInfo->numChannels != prevNumChannels) ||
 +                       (channelMask != mIntf->getChannelMask())) {
                  ALOGI("Reconfiguring decoder: %d->%d Hz, %d->%d channels",
                        prevSampleRate, mStreamInfo->sampleRate,
 -                      prevNumChannels, mStreamInfo->numChannels);
 +                      prevNumChannels, inInfo.pcmChannels);
-
+ 
                  C2StreamSampleRateInfo::output sampleRateInfo(0u, mStreamInfo->sampleRate);
 -                C2StreamChannelCountInfo::output channelCountInfo(0u, mStreamInfo->numChannels);
 -                C2StreamChannelMaskInfo::output channelMaskInfo(0u,
@@ -1242,37 +1218,33 @@ index c770d0c..a1430f4 100644
 +                C2StreamChannelMaskInfo::output channelMaskInfo(0u, channelMask);
                  std::vector<std::unique_ptr<C2SettingResult>> failures;
                  c2_status_t err = mIntf->config(
-                         { &sampleRateInfo, &channelCountInfo, &channelMaskInfo },
-@@ -943,9 +1341,10 @@ void C2SoftAacDec::process(
-         } while (decoderErr == AAC_DEC_OK);
+@@ -944,7 +1352,8 @@ void C2SoftAacDec::process(
      }
-
+ 
 -    int32_t outputDelay = mStreamInfo->outputDelay * mStreamInfo->numChannels;
 +    const int pcmChannels = mPceMixChannels ? mPceMixChannels : mStreamInfo->numChannels;
 +    int32_t outputDelay = mStreamInfo->outputDelay * pcmChannels;
-
+ 
 -    size_t numSamplesInOutput = mStreamInfo->frameSize * mStreamInfo->numChannels;
 +    size_t numSamplesInOutput = mStreamInfo->frameSize * pcmChannels;
      if (numSamplesInOutput > 0) {
          size_t actualOutputPortDelay = (outputDelay + numSamplesInOutput - 1) / numSamplesInOutput;
-         if (actualOutputPortDelay > mOutputPortDelay) {
-@@ -970,7 +1369,7 @@ void C2SoftAacDec::process(
-     }
+@@ -971,5 +1380,7 @@ void C2SoftAacDec::process(
      mBuffersInfo.push_back(std::move(inInfo));
      work->workletsProcessed = 0u;
 -    if (!eos && mOutputDelayCompensated < outputDelay) {
-+    if (!isEldV2Stereo(*mStreamInfo) && mOutputDelayCompensated < outputDelay) {
++    if (!isEldV2Stereo(*mStreamInfo) &&
++            !(mPsStereoLimitChanged && (mStreamInfo->flags & AC_PS_PRESENT) && mStreamInfo->numChannels == 2) &&
++            mOutputDelayCompensated < outputDelay) {
          // discard outputDelay at the beginning
          int32_t toCompensate = outputDelay - mOutputDelayCompensated;
-         int32_t discard = outputDelayRingBufferSamplesAvailable();
-@@ -979,11 +1378,15 @@ void C2SoftAacDec::process(
-         }
+@@ -980,9 +1391,13 @@ void C2SoftAacDec::process(
          int32_t discarded = outputDelayRingBufferGetSamples(nullptr, discard);
          mOutputDelayCompensated += discarded;
 -        return;
 +        if (!eos) return;
      }
-
+ 
      if (eos) {
 -        drainInternal(DRAIN_COMPONENT_WITH_EOS, pool, work);
 +        const c2_status_t status = drainInternal(DRAIN_COMPONENT_WITH_EOS, pool, work);
@@ -1282,11 +1254,9 @@ index c770d0c..a1430f4 100644
 +        }
      } else {
          drainRingBuffer(work, pool, false /* not EOS */);
-     }
-@@ -1004,8 +1407,12 @@ c2_status_t C2SoftAacDec::drainInternal(
-
+@@ -1005,6 +1420,10 @@ c2_status_t C2SoftAacDec::drainInternal(
      bool eos = (drainMode == DRAIN_COMPONENT_WITH_EOS);
-
+ 
 -    drainDecoder();
 +    if (mSignalledError || !drainDecoder()) {
 +        mSignalledError = true;
@@ -1294,11 +1264,9 @@ index c770d0c..a1430f4 100644
 +    }
      drainRingBuffer(work, pool, eos);
 +    if (mSignalledError) return C2_CORRUPTED;
-
+ 
      if (eos) {
-         auto fillEmptyWork = [](const std::unique_ptr<C2Work> &work) {
-@@ -1030,97 +1437,74 @@ c2_status_t C2SoftAacDec::drainInternal(
- c2_status_t C2SoftAacDec::drain(
+@@ -1031,95 +1450,74 @@ c2_status_t C2SoftAacDec::drain(
          uint32_t drainMode,
          const std::shared_ptr<C2BlockPool> &pool) {
 -    return drainInternal(drainMode, pool, nullptr);
@@ -1309,7 +1277,7 @@ index c770d0c..a1430f4 100644
 +    }
 +    return status;
  }
-
+ 
  c2_status_t C2SoftAacDec::onFlush_sm() {
 -    drainDecoder();
 -    mBuffersInfo.clear();
@@ -1334,6 +1302,7 @@ index c770d0c..a1430f4 100644
      }
 +    mPendingCsd.clear();
 +    mAwaitingAudioAfterDrain = true;
++    mPsStereoLimitChanged = false;
 +    mBuffersInfo.clear();
      mOutputDelayRingBufferReadPos = mOutputDelayRingBufferWritePos;
 -
@@ -1344,7 +1313,7 @@ index c770d0c..a1430f4 100644
 +    mSignalledError = !flushed;
 +    return flushed ? C2_OK : C2_CORRUPTED;
  }
-
+ 
 -void C2SoftAacDec::drainDecoder() {
 -    // flush decoder until outputDelay is compensated
 -    while (mOutputDelayCompensated > 0) {
@@ -1357,7 +1326,8 @@ index c770d0c..a1430f4 100644
 +    int pendingSamples = 0;
 +    for (const Info &info : mBuffersInfo) pendingSamples += info.pcmSamples;
 +    int remaining = pendingSamples - outputDelayRingBufferSamplesAvailable();
-+    const bool eldV2 = isEldV2Stereo(*mStreamInfo);
++    const bool stereoDrain = isEldV2Stereo(*mStreamInfo) ||
++            (mPsStereoLimitChanged && (mStreamInfo->flags & AC_PS_PRESENT) && mStreamInfo->numChannels == 2);
 +    // 早期EOSでは、先頭の遅延サンプルのうち未補償分を読み飛ばす。
 +    const int pcmChannels = mPceMixChannels ? mPceMixChannels : mStreamInfo->numChannels;
 +    int padding = static_cast<int>(mStreamInfo->outputDelay) * pcmChannels - mOutputDelayCompensated;
@@ -1433,8 +1403,8 @@ index c770d0c..a1430f4 100644
 -                    | CHANNEL_OUT_LFE);
 -        default:
 -            return 0;
-+        if (eldV2) {
-+            if (!queueEldPcm(pcm, mStreamInfo->frameSize, mStreamInfo->numChannels, 0)) return false;
++        if (stereoDrain) {
++            if (!queueStereoPcm(pcm, mStreamInfo->frameSize, mStreamInfo->numChannels, 0)) return false;
 +            remaining = pendingSamples - outputDelayRingBufferSamplesAvailable();
 +            continue;
 +        }
@@ -1449,30 +1419,27 @@ index c770d0c..a1430f4 100644
 +    mPceMixTail.clear();
 +    return true;
  }
-
- class C2SoftAacDecFactory : public C2ComponentFactory {
+ 
 diff --git a/media/codec2/components/aac/C2SoftAacDec.h b/media/codec2/components/aac/C2SoftAacDec.h
-index f85d45f..0970533 100644
+index f85d45f..7408654 100644
 --- a/media/codec2/components/aac/C2SoftAacDec.h
 +++ b/media/codec2/components/aac/C2SoftAacDec.h
-@@ -19,8 +19,11 @@
-
+@@ -20,6 +20,9 @@
  #include <SimpleC2Component.h>
-
+ 
 +#include <deque>
 +#include <vector>
-
+ 
 -#include "aacdecoder_lib.h"
 +
 +#include "AacOutputChannelOrder.h"
  #include "DrcPresModeWrap.h"
-
- namespace android {
-@@ -58,11 +61,25 @@ private:
-     size_t mOutputBufferCount;
+ 
+@@ -59,9 +62,24 @@ private:
      bool mSignalledError;
      size_t mOutputPortDelay;
 +    int mAppliedMaxChannels = 0;
++    bool mPsStereoLimitChanged = false;
 +    int mConfiguredChannels = 0;
 +    std::vector<UCHAR> mAcceptedCsd;
 +    std::vector<UCHAR> mPendingCsd;
@@ -1495,27 +1462,22 @@ index f85d45f..0970533 100644
 +        int pcmChannels = 0;
      };
      std::list<Info> mBuffersInfo;
-
-@@ -77,7 +94,10 @@ private:
-     void initPorts();
+@@ -78,5 +96,8 @@ private:
      status_t initDecoder();
      bool isConfigured() const;
 -    void drainDecoder();
 +    bool drainDecoder(bool retryFlushError = false);
-+    bool queueEldPcm(INT_PCM *pcm, int frames, int channels, int nextChannels);
++    bool queueStereoPcm(INT_PCM *pcm, int frames, int channels, int nextChannels);
 +    void mixPceOutput(INT_PCM *pcm);
 +    bool finishOutputFormat(const std::shared_ptr<C2BlockPool> &pool);
-
+ 
      void drainRingBuffer(
-             const std::unique_ptr<C2Work> &work,
-@@ -102,7 +122,6 @@ private:
-     int32_t outputDelayRingBufferGetSamples(INT_PCM *samples, int numSamples);
+@@ -103,5 +124,4 @@ private:
      int32_t outputDelayRingBufferSamplesAvailable();
      int32_t outputDelayRingBufferSpaceLeft();
 -    uint32_t maskFromCount(uint32_t channelCount);
-
+ 
      C2_DO_NOT_COPY(C2SoftAacDec);
- };
 diff --git a/media/codec2/components/aac/DrcPresModeWrap.cpp b/media/codec2/components/aac/DrcPresModeWrap.cpp
 index 7ce5c9d..19036ed 100644
 --- a/media/codec2/components/aac/DrcPresModeWrap.cpp

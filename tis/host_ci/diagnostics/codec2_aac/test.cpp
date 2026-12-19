@@ -405,16 +405,68 @@ static void saveEldV2Return(const std::filesystem::path& dir, bool comparisonOnl
     }
 }
 
+// PSの復号履歴と旧workの帰属は、同じASCの上限だけを変更しても維持する。
+static void checkPsOutputLimit() {
+    const auto ps = encode(29, 2, 48000, 2);
+    const auto capture = [&](bool pulse, int limitAt, int returnAt) {
+        Session session(2);
+        session.send(ps.asc, C2FrameData::FLAG_CODEC_CONFIG);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 30; ++i) {
+            if (pulse && i == limitAt) session.intf->maxChannels = 1;
+            if (pulse && i == returnAt) session.intf->maxChannels = 2;
+            ids.push_back(session.frame(ps, i, i == 29));
+        }
+        std::vector<std::pair<std::array<int, 3>, std::vector<INT_PCM>>> output;
+        for (auto id : ids) {
+            need(session.completedFrames.count(id) == 1, "PS incomplete work");
+            const auto& buffers = session.works.at(id)->worklets.front()->output.buffers;
+            need(buffers.size() == 1, "PS missing PCM work");
+            auto view = buffers.front()->data().linearBlocks().front().map().get();
+            const auto* pcm = reinterpret_cast<const INT_PCM*>(view.data());
+            output.emplace_back(session.formats.at(id), std::vector<INT_PCM>(pcm, pcm + view.capacity() / sizeof(INT_PCM)));
+        }
+        return output;
+    };
+    const auto steady = capture(false, 0, 0);
+    for (auto [at, back] : {std::pair{1, 2}, std::pair{1, 9}, std::pair{9, 10}, std::pair{9, 15}}) {
+        const auto changed = capture(true, at, back);
+        for (int i = 0; i < 30; ++i) {
+            if (i >= at && i < back) {
+                need(changed[i].first[1] == 1 && changed[i].second.size() * 2 == steady[i].second.size(),
+                     "PS cap did not return mono PCM for the requested work");
+            } else {
+                need(changed[i] == steady[i], "PS cap displaced stereo PCM or lost its channel separation");
+            }
+        }
+        need(std::any_of(steady[back + 1].second.begin(), steady[back + 1].second.end(),
+                         [](INT_PCM sample) { return sample > 128 || sample < -128; }),
+             "PS stereo reference is silent");
+        bool separated = false;
+        const auto& pcm = steady[back + 1].second;
+        for (size_t i = 0; i < pcm.size(); i += 2) {
+            separated |= std::abs(static_cast<int>(pcm[i]) - pcm[i + 1]) > 128;
+        }
+        need(separated, "PS stereo reference lost separation");
+    }
+}
+
 static void saveDrcAfterEldChange(const std::filesystem::path& dir, bool comparisonOnly,
                                   const Encoded& eldV2, const Encoded& eldV2Sbr) {
     for (int level : {17, 23, 29}) {
         for (int mode : {1, 2}) {
             const auto label = "eld_drc_" + std::to_string(level) + "_" + std::to_string(mode);
+            std::optional<Encoded> regularLc;
             for (const std::string_view boundary : {"direct", "drain", "flush"}) {
                 const bool light = level == 23 && mode == 1 && boundary == "direct";
                 if (comparisonOnly && boundary == "flush") continue;
                 if (comparisonOnly && boundary == "drain" && (level != 23 || mode != 1)) continue;
-                const auto lc = encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level, light);
+                if (!light && !regularLc) {
+                    regularLc = encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level);
+                }
+                const auto lightLc = light ? encode(AOT_AAC_LC, 2, 48000, 2, 0, {}, std::nullopt, mode, -level, true)
+                                           : Encoded{};
+                const auto& lc = light ? lightLc : *regularLc;
                 Session s(8, false, false, /* heavyCompression */ !light);
                 if (comparisonOnly) {
                     s.send(lc.asc, C2FrameData::FLAG_CODEC_CONFIG);
@@ -1211,6 +1263,7 @@ int main(int argc, char** argv) {
         }
         saveLowDelayCsdChanges(dir, comparisonOnly, eldV2, eldV2Sbr);
         saveEldV2Return(dir, comparisonOnly, front, eldV2, eldV2Sbr);
+        if (!comparisonOnly) checkPsOutputLimit();
         saveDrcAfterEldChange(dir, comparisonOnly, eldV2, eldV2Sbr);
         saveCsdChange("eld_v2_to_lc3", eldV2Sbr, fixed3, 1, 2);
         saveCsdChange("lc1_to_lc2", rear1, front, 1, 2);
