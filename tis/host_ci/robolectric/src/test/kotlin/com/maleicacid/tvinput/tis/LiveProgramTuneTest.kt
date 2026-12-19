@@ -1236,7 +1236,8 @@ class LiveProgramTuneTest {
         val empty = if (peer == UnrelatedPeer.NONE) null else MaleicacidLiveSession(context, context, "probe", "B")
         val emptySdk = TunerFrontendLeaseTransitionTest.NativeTuner.current.takeIf { empty != null }
         val closingOnlyTuner = CountDownLatch(1)
-        val peerChanges = peer in setOf(UnrelatedPeer.RESETS, UnrelatedPeer.RETURNS_EARLY, UnrelatedPeer.FILTERS_RETURNED)
+        val peerChanges =
+            peer in setOf(UnrelatedPeer.RESETS, UnrelatedPeer.RETURNS_EARLY, UnrelatedPeer.FILTERS_RETURNED)
         val pauseTune = lateAcquire || peerChanges
         val session = MaleicacidLiveSession(context, context, "probe", "C")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
@@ -1365,7 +1366,11 @@ class LiveProgramTuneTest {
                     }
                     checkNotNull(empty).onRelease()
                     check(closingOnlyTuner.await(5, TimeUnit.SECONDS))
-                    check(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
+                    val closedFilters =
+                        sdk.filters.count { filter ->
+                            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).closes == 1
+                        }
+                    check(closedFilters == sdk.filters.size)
                 }
                 resumeNewTune.countDown()
             }
@@ -1518,13 +1523,19 @@ class LiveProgramTuneTest {
                 check(resume.await(10, TimeUnit.SECONDS))
             }
             check(entered.await(5, TimeUnit.SECONDS))
-            if (action != AfterDenial.INDEPENDENT && action != AfterDenial.REPLACE_DURING_INITIAL_DENIAL) old.onRelease()
+            if (action !in setOf(AfterDenial.INDEPENDENT, AfterDenial.REPLACE_DURING_INITIAL_DENIAL)) {
+                old.onRelease()
+            }
+            val heldAttempt =
+                when (action) {
+                    AfterDenial.REPLACE_DURING_INITIAL_DENIAL -> 1
+                    AfterDenial.REPLACE_DURING_RETRY -> 2
+                    else -> null
+                }
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
                 val attempt = attempts.incrementAndGet()
-                if ((attempt == 2 && action == AfterDenial.REPLACE_DURING_RETRY) ||
-                    (attempt == 1 && action == AfterDenial.REPLACE_DURING_INITIAL_DENIAL)
-                ) {
+                if (attempt == heldAttempt) {
                     retryEntered.countDown()
                     check(retryResume.await(10, TimeUnit.SECONDS))
                 }
