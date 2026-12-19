@@ -314,17 +314,30 @@ class LiveProgramTuneTest {
         verifyPublicationRating(partialFailure = true)
         verifyPublicationRating(partialFailure = false, fromUnknown = true)
         verifyPublicationRating(partialFailure = false, videoUpdate = true)
+        for (replacement in RatingReplacement.entries) {
+            for (blockRated in listOf(false, true)) {
+                verifyPublicationRating(partialFailure = false, replacement = replacement, blockRated = blockRated)
+            }
+        }
     }
 
+    private enum class RatingReplacement { RETUNE, NEW_SESSION }
+
     // 公開前後の同じ選局と通知順序を一つの試験として維持する。
-    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
     private fun verifyPublicationRating(
         partialFailure: Boolean,
         fromUnknown: Boolean = false,
         videoUpdate: Boolean = false,
+        replacement: RatingReplacement? = null,
+        blockRated: Boolean = videoUpdate,
     ) {
         val application = RuntimeEnvironment.getApplication()
-        val provider = ChannelOnlyProvider("rating").apply { retainCurrentRating = true }
+        val provider =
+            ChannelOnlyProvider("rating").apply {
+                retainCurrentRating = true
+                notifyProgramWrites = replacement != null
+            }
         val batches = AtomicInteger()
         if (partialFailure) {
             provider.beforeBatch = {
@@ -343,7 +356,7 @@ class LiveProgramTuneTest {
                     override fun isRatingBlocked(
                         rating: String,
                         userId: Int,
-                    ) = if (videoUpdate) {
+                    ) = if (blockRated) {
                         TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
                     } else {
                         rating == TvContentRating.UNRATED.flattenToString()
@@ -366,6 +379,7 @@ class LiveProgramTuneTest {
                     if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
             }
         val session = MaleicacidLiveSession(context, context, "rating", "rating")
+        var active = session
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val blocked = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -446,7 +460,7 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, !videoUpdate),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    check(access == if (videoUpdate) "ALLOWED" else "BLOCKED")
+                    check(access == if (blockRated) "ALLOWED" else "BLOCKED")
                 }
                 if (videoUpdate) {
                     provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
@@ -474,17 +488,49 @@ class LiveProgramTuneTest {
                 }
             }
             check(blocked.await(5, TimeUnit.SECONDS))
+            val currentOwner =
+                if (replacement == null) {
+                    owner
+                } else {
+                    val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+                    if (replacement == RatingReplacement.NEW_SESSION) {
+                        session.onRelease()
+                        check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                        active = MaleicacidLiveSession(context, context, "rating", "rating-new")
+                    }
+                    check(active.onTune(TvContract.buildChannelUri(2L)))
+                    val activeOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(active, "sessionExecutor")
+                    activeOwner.callControl(5_000L) {
+                        check(provider.ratingRow == null)
+                        ReflectionHelpers.setField(active, "latestLiveSnapshot", snapshot)
+                        ReflectionHelpers.setField(
+                            active,
+                            "currentRatingProfile",
+                            AribRatingMapper.BroadcastProfile.BS_CS,
+                        )
+                        ReflectionHelpers.callInstanceMethod<Unit>(
+                            active,
+                            "reevaluateParentalControls",
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        )
+                        val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
+                        check(access == if (blockRated) "ALLOWED" else "BLOCKED")
+                    }
+                    activeOwner
+                }
             resume.countDown()
-            awaitPublicationNotification(owner)
-            owner.callControl(5_000L) {
+            awaitPublicationNotification(currentOwner)
+            currentOwner.callControl(5_000L) {
                 if (partialFailure) check(batches.get() > 1 && provider.writtenChannelIds.size in 1 until 65)
                 check(
                     provider.ratingRow
                         ?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)
                         ?.contains("ISDB_12") == true,
                 )
-                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                check(access == if (videoUpdate) "BLOCKED" else "ALLOWED")
+                val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
+                check(access == if (blockRated) "BLOCKED" else "ALLOWED")
+                if (replacement != null) check(provider.writtenChannelIds == listOf(2L))
                 if (videoUpdate) {
                     check(provider.lastVideoWidth == 1920)
                     val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
@@ -497,8 +543,9 @@ class LiveProgramTuneTest {
             }
         } finally {
             resume.countDown()
-            session.onRelease()
-            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+            active.onRelease()
+            val activeOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(active, "sessionExecutor")
+            check(activeOwner.awaitTermination(5, TimeUnit.SECONDS))
             surface.release()
             texture.release()
         }
@@ -1036,6 +1083,7 @@ class LiveProgramTuneTest {
 
         var saved: ContentValues? = null
         var retainCurrentRating = false
+        var notifyProgramWrites = false
         var ratingRow: ContentValues? = null
         val ranges = mutableListOf<Long>()
         var beforeProgramQuery: () -> Unit = {}
@@ -1158,7 +1206,9 @@ class LiveProgramTuneTest {
             if (trackBatchRows) {
                 batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
             }
-            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id)
+            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id).also { programUri ->
+                if (notifyProgramWrites) requireNotNull(context).contentResolver.notifyChange(programUri, null)
+            }
         }
 
         override fun update(
