@@ -1535,6 +1535,8 @@ class LiveProgramTuneTest {
         verifyRelevantReturn(eit = false, unrelated = false, receiverFailure = true)
         verifyRelevantReturn(eit = false, unrelated = false, lateAcquire = true)
         verifyRelevantReturn(eit = false, unrelated = true, resetPeer = true)
+        verifyRelevantReturn(eit = false, unrelated = true, earlyReturn = true)
+        verifyRelevantReturn(eit = true, unrelated = true, earlyReturn = true)
     }
 
     // 取得・返却・入替えの一連の所有権順序を同一fixtureで検査する。
@@ -1545,6 +1547,7 @@ class LiveProgramTuneTest {
         receiverFailure: Boolean = false,
         lateAcquire: Boolean = false,
         resetPeer: Boolean = false,
+        earlyReturn: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("probe")
@@ -1611,7 +1614,7 @@ class LiveProgramTuneTest {
                 check(oldSdk.filters.size == 7) { "旧所有者が保持した数=${oldSdk.filters.size}" }
             }
             if (empty != null) {
-                if (resetPeer) {
+                if (resetPeer || earlyReturn) {
                     check(empty.onTune(TvContract.buildChannelUri(1L)))
                     ownerOf(empty).callControl(5_000L) { Unit }
                 } else {
@@ -1621,7 +1624,7 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val n = attempts.incrementAndGet()
                 val before = sdk.filters.size
-                if (n == 1 && (lateAcquire || resetPeer)) {
+                if (n == 1 && (lateAcquire || resetPeer || earlyReturn)) {
                     newTuneEntered.countDown()
                     check(resumeNewTune.await(10, TimeUnit.SECONDS))
                 }
@@ -1643,7 +1646,7 @@ class LiveProgramTuneTest {
                 }
             }
             check(session.onTune(TvContract.buildChannelUri(2L)))
-            if (lateAcquire || resetPeer) {
+            if (lateAcquire || resetPeer || earlyReturn) {
                 check(newTuneEntered.await(5, TimeUnit.SECONDS))
                 if (lateAcquire) {
                     resumeOldTune.countDown()
@@ -1654,6 +1657,11 @@ class LiveProgramTuneTest {
                     val peer = checkNotNull(empty)
                     check(peer.onTune(TvContract.buildChannelUri(999L)))
                     pause(peer, resumeEmpty)
+                    check(!ReflectionHelpers.getField<TunerController>(peer, "tunerController").hasSectionFilterLease)
+                }
+                if (earlyReturn) {
+                    val peer = checkNotNull(empty)
+                    peer.releaseAndAwait()
                     check(!ReflectionHelpers.getField<TunerController>(peer, "tunerController").hasSectionFilterLease)
                 }
                 resumeNewTune.countDown()
