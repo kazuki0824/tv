@@ -1095,10 +1095,16 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun stalledSurfaceReattachKeepsLatestValidSurface() {
-        for (replace in listOf(false, true)) verifyStalledSurfaceReattach(replace)
+        for (replace in listOf(false, true)) {
+            verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = false)
+            verifyStalledSurfaceReattach(replace, surfaceTimesOutFirst = true)
+        }
     }
 
-    private fun verifyStalledSurfaceReattach(replace: Boolean) {
+    private fun verifyStalledSurfaceReattach(
+        replace: Boolean,
+        surfaceTimesOutFirst: Boolean,
+    ) {
         val context = RuntimeEnvironment.getApplication()
         val session = MaleicacidLiveSession(context, context, "probe", "probe")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
@@ -1115,8 +1121,8 @@ class LiveProgramTuneTest {
                 check(resume.await(8, TimeUnit.SECONDS))
             }
             check(entered.await(5, TimeUnit.SECONDS))
-            check(!session.onSelectTrack(android.media.tv.TvTrackInfo.TYPE_AUDIO, "first"))
-            val detached = session.onSetSurface(null)
+            if (!surfaceTimesOutFirst) check(!session.onSelectTrack(android.media.tv.TvTrackInfo.TYPE_AUDIO, "first"))
+            check(!session.onSetSurface(null))
             val invalidSurface = android.view.Surface(texture)
             check(!session.onSetSurface(invalidSurface))
             invalidSurface.release()
@@ -1126,7 +1132,7 @@ class LiveProgramTuneTest {
                 val current = ReflectionHelpers.getField<android.view.Surface?>(session, "surface")
                 check(
                     current === (if (replace) newSurface else null),
-                ) { "新しいSurfaceが消失 detached=$detached replace=$replace valid=${newSurface.isValid} current=$current" }
+                ) { "Surface再適用失敗 surfaceTimesOutFirst=$surfaceTimesOutFirst replace=$replace current=$current" }
             }
         } finally {
             resume.countDown()
