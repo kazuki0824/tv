@@ -1629,6 +1629,8 @@ class LiveProgramTuneTest {
         REPLACE_AFTER_TIMEOUT,
         INDEPENDENT,
         REPLACE_DURING_RETRY,
+        RETRY_TUNE_REJECTED,
+        REPLACE_DURING_REJECTED_RETRY,
         REPLACE_DURING_INITIAL_DENIAL,
         ROLLBACK_FAILURE,
     }
@@ -1663,12 +1665,15 @@ class LiveProgramTuneTest {
             val heldAttempt =
                 when (action) {
                     AfterDenial.REPLACE_DURING_INITIAL_DENIAL -> 1
-                    AfterDenial.REPLACE_DURING_RETRY -> 2
+                    AfterDenial.REPLACE_DURING_RETRY, AfterDenial.REPLACE_DURING_REJECTED_RETRY -> 2
                     else -> null
                 }
+            val retryTuneRejected =
+                action == AfterDenial.RETRY_TUNE_REJECTED || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
                 val attempt = attempts.incrementAndGet()
+                TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = !(retryTuneRejected && attempt == 2)
                 if (attempt == heldAttempt) {
                     retryEntered.countDown()
                     check(retryResume.await(10, TimeUnit.SECONDS))
@@ -1743,7 +1748,7 @@ class LiveProgramTuneTest {
             if (action == AfterDenial.REPLACE_AFTER_TIMEOUT) replaceAfterQueuedTimeout(session, owner)
             resume.countDown()
             check(oldOwner.awaitTermination(5, TimeUnit.SECONDS))
-            if (action == AfterDenial.REPLACE_DURING_RETRY) {
+            if (action == AfterDenial.REPLACE_DURING_RETRY || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY) {
                 check(retryEntered.await(5, TimeUnit.SECONDS))
                 check(session.onTune(TvContract.buildChannelUri(1L)))
                 retryResume.countDown()
@@ -1795,7 +1800,7 @@ class LiveProgramTuneTest {
         attempts: AtomicInteger,
         owner: LifecycleSerialExecutor,
     ) {
-        if (action == AfterDenial.RELEASE || action == AfterDenial.DENY_AGAIN) {
+        if (action in setOf(AfterDenial.RELEASE, AfterDenial.DENY_AGAIN, AfterDenial.RETRY_TUNE_REJECTED)) {
             check(owner.awaitTermination(5, TimeUnit.SECONDS))
             check(attempts.get() == if (action == AfterDenial.RELEASE) 1 else 2)
         } else {
