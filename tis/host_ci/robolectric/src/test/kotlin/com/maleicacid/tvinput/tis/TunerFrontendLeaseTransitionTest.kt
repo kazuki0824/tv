@@ -712,6 +712,7 @@ class TunerFrontendLeaseTransitionTest {
         var sectionFilterCount = 32
         var demuxCapabilitiesAvailable = true
         var sectionFilterCapacityReached: () -> Boolean = { false }
+        var onSectionFilterOpened: (() -> Unit)? = null
         var fullClosed = 0
         var failNextFullClose = false
         var oneShotClosed = false
@@ -866,6 +867,7 @@ class TunerFrontendLeaseTransitionTest {
             filter.setCallback(callback, executor)
             filters += filter
             filterCallbacks[filter] = callback
+            if (subtype == Filter.SUBTYPE_SECTION) onSectionFilterOpened?.invoke()
             return filter
         }
 
