@@ -661,7 +661,8 @@ class MaleicacidLiveSession(
         }
         if (returned) {
             // 再試行は一度だけ。再度の取得拒否も通常の初期化失敗として処理する。
-            runCatching { tuneLiveChannel(uri, retry = true) }.onFailure { handleAcceptedTuneFailure(uri, it, retry = true) }
+            runCatching { tuneLiveChannel(uri, retry = true) }
+                .onFailure { handleAcceptedTuneFailure(uri, it, retry = true) }
         } else {
             if (failure != null) denied.addSuppressed(failure)
             handleAcceptedTuneFailure(uri, denied)
