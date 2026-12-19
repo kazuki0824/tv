@@ -831,6 +831,17 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                 }
                 return collectCapFrames(session, ids);
             };
+            const int initialMask = first == &pce ? 0xCC : 0x30C;
+            const auto checkLayoutControls = [&](const std::vector<CapFrame>& narrow,
+                                                 const std::vector<CapFrame>& wide, int layoutAt, int nextMask) {
+                for (int i = 0; i < 22; ++i) {
+                    need(narrow[i].first[1] == 2 && narrow[i].second.size() == 2048,
+                         "AAC cap layout fixed narrow geometry");
+                    need(wide[i].first[1] == 4 && wide[i].second.size() == 4096 &&
+                         wide[i].first[2] == (i < layoutAt ? initialMask : nextMask),
+                         "AAC cap layout fixed wide geometry or channel mask");
+                }
+            };
             std::array<std::vector<CapFrame>, 2> fixed3, fixed4;
             for (const auto& [layoutAt, capAt] : std::array{std::pair{9, 9}, std::pair{9, 10}, std::pair{10, 9}}) {
                 for (bool resend : {false, true}) {
@@ -840,12 +851,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                     if (resend || narrow.empty()) {
                         narrow = captureLayout(*next, 3, 3, layoutAt, capAt, 15, resend);
                         wide = captureLayout(*next, 4, 4, layoutAt, capAt, 15, resend);
-                        for (int i = 0; i < 22; ++i) {
-                            need(narrow[i].first[1] == 2 && narrow[i].second.size() == 2048,
-                                 "AAC cap PCE fixed narrow geometry");
-                            need(wide[i].first[1] == 4 && wide[i].second.size() == 4096,
-                                 "AAC cap PCE fixed wide geometry");
-                        }
+                        checkLayoutControls(narrow, wide, layoutAt, next == &pce ? 0xCC : 0x30C);
                     }
                     for (int initial : {3, 4}) {
                         const auto changed = captureLayout(*next, initial, 7 - initial, layoutAt, capAt, 15, resend);
@@ -860,6 +866,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
             if (first != &pce) continue;
             const auto narrow = captureLayout(fixed, 3, 3, 10, 9, -1, false);
             const auto wide = captureLayout(fixed, 4, 4, 10, 9, -1, false);
+            checkLayoutControls(narrow, wide, 10, 0x41C);
             for (int returnAt : {-1, 10}) {
                 const auto changed = captureLayout(fixed, 3, 4, 10, 9, returnAt, false);
                 for (int i = 0; i < 22; ++i) {
@@ -868,6 +875,9 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                         // 固定3対照はASC変更時に排出するため、切替最初の補間波形だけは同一としない。
                         need(changed[i].first == expected.first && changed[i].second.size() == expected.second.size(),
                              "AAC cap PCE to fixed layout changed first new work geometry");
+                        need(std::any_of(changed[i].second.begin(), changed[i].second.end(),
+                                         [](INT_PCM sample) { return sample > 128 || sample < -128; }),
+                             "AAC cap PCE to fixed layout first new work is silent");
                     } else {
                         need(changed[i] == expected, "AAC cap PCE to fixed layout displaced PCM");
                     }
