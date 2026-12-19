@@ -67,13 +67,13 @@ internal class LiveProgramPublisher(
     fun submit(input: Input) {
         if (released.get() || (input.videoKeys != null && !input.decision.registrationReady)) return
         val previous = pending
-        // 映像属性も同じ選局の最新の全体像を渡す。全体の再評価が必要なら対象を狭めない。
+        // 映像属性だけでは番組表の受信順を進めず、待機中の全体更新の位置と受信事実を保つ。
+        if (previous != null && previous.videoKeys == null && input.videoKeys != null) {
+            pending = previous.copy(video = previous.video + input.video)
+            return
+        }
         pending =
             when {
-                previous != null && previous.videoKeys == null -> {
-                    input.copy(videoKeys = null)
-                }
-
                 previous?.videoKeys != null && input.videoKeys != null -> {
                     input.copy(videoKeys = previous.videoKeys + input.videoKeys)
                 }
