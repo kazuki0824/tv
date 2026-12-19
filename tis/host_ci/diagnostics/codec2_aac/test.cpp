@@ -727,6 +727,15 @@ static bool allPcmChannelsAudible(const CapFrame& frame) {
     return true;
 }
 
+static void checkPceControl(const CapFrame& narrow, const CapFrame& wide, int wideMask, bool audible) {
+    need(narrow.first == stereo48 && narrow.second.size() == 2048, "AAC cap fixed narrow PCE geometry");
+    need(wide.first == std::array<int, 3>{48000, 4, wideMask} && wide.second.size() == 4096,
+         "AAC cap fixed wide PCE geometry or channel mask");
+    if (audible) {
+        need(allPcmChannelsAudible(narrow) && allPcmChannelsAudible(wide), "AAC cap fixed PCE lost a channel");
+    }
+}
+
 // 開始時の遅延補償、終端排出、破損AUでも、上限変更が旧workのPCMを変えない。
 static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixed6,
                                        const Encoded& implicit4, const Encoded& implicit6,
@@ -734,15 +743,8 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
     enum class Ending { AudioEos, EmptyEos, Drain };
     const auto checkPceControls = [](const std::vector<CapFrame>& narrow, const std::vector<CapFrame>& wide,
                                      int damaged = -1) {
-        for (size_t i = 0; i < narrow.size(); ++i) {
-            need(narrow[i].first == stereo48 && narrow[i].second.size() == 2048,
-                 "AAC cap fixed narrow PCE geometry");
-            need(wide[i].first == std::array<int, 3>{48000, 4, 0xCC} && wide[i].second.size() == 4096,
-                 "AAC cap fixed wide PCE geometry");
-            if (i >= 2 && static_cast<int>(i) != damaged) {
-                need(allPcmChannelsAudible(narrow[i]) && allPcmChannelsAudible(wide[i]),
-                     "AAC cap fixed PCE lost a channel");
-            }
+        for (int i = 0; i < static_cast<int>(narrow.size()); ++i) {
+            checkPceControl(narrow[i], wide[i], 0xCC, i >= 2 && i != damaged);
         }
     };
     auto capture = [](const Encoded& input, int oldLimit, int newLimit, int boundary,
@@ -836,9 +838,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
                 for (int i = 0; i < 9; ++i) {
                     need(changed[i] == unchanged[i], "AAC cap terminal changed old PCE PCM");
                 }
-                need(std::any_of(narrow[9].second.begin(), narrow[9].second.end(),
-                                 [](INT_PCM sample) { return sample != 0; }) &&
-                     changed[9] == narrow[9], "AAC cap terminal lost new PCE PCM");
+                need(changed[9] == narrow[9], "AAC cap terminal lost new PCE PCM");
             }
         }
     }
@@ -867,14 +867,7 @@ static void checkOutputLimitBoundaries(const Encoded& fixed, const Encoded& fixe
             const auto checkLayoutControls = [&](const std::vector<CapFrame>& narrow,
                                                  const std::vector<CapFrame>& wide, int layoutAt, int nextMask) {
                 for (int i = 0; i < 22; ++i) {
-                    need(narrow[i].first == stereo48 && narrow[i].second.size() == 2048,
-                         "AAC cap layout fixed narrow geometry");
-                    need(wide[i].first == std::array<int, 3>{48000, 4, i < layoutAt ? initialMask : nextMask} &&
-                         wide[i].second.size() == 4096, "AAC cap layout fixed wide geometry or channel mask");
-                    if (i >= 2) {
-                        need(allPcmChannelsAudible(narrow[i]) && allPcmChannelsAudible(wide[i]),
-                             "AAC cap layout fixed control lost a channel");
-                    }
+                    checkPceControl(narrow[i], wide[i], i < layoutAt ? initialMask : nextMask, i >= 2);
                 }
             };
             std::array<std::vector<CapFrame>, 2> fixed3, fixed4;
