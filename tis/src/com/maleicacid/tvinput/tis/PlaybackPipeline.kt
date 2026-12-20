@@ -314,7 +314,12 @@ class PlaybackPipeline(
     ) {
         // キューの寿命に閉じた映像診断。workerが設定するqueueStartedNsはFuture完了後だけ読む。
         var pendingSinceNs = 0L
+            private set
         var queueStartedNs = 0L
+
+        fun markPending() {
+            if (!isAudio) pendingSinceNs = System.nanoTime()
+        }
     }
 
     private data class AvailabilityArm(
@@ -2130,7 +2135,7 @@ class PlaybackPipeline(
                     }
                     return
                 }
-                if (!sample.isAudio) sample.pendingSinceNs = System.nanoTime()
+                sample.markPending()
                 pendingSamples.addLast(sample)
                 onInputAccepted()
                 queueInternal(sample)

@@ -103,7 +103,9 @@ class SectionIngestController(
                     sdtLastActualDropNs = System.nanoTime()
                 }
 
-                0x46 -> sdtOtherDroppedCount++
+                0x46 -> {
+                    sdtOtherDroppedCount++
+                }
             }
         }
     }

@@ -1921,6 +1921,16 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    private fun assertVideoInputTiming() {
+        val logs = ShadowLog.getLogsForTag(LogTags.TIS)
+        val queued = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_QUEUE ") }.msg
+        val returned = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_RETURN ") }.msg
+        val started = queued.substringAfter("queueStartedNs=").substringBefore(' ').toLong()
+        assertTrue("pendingNs=" in queued && "workerWaitNs=" in queued)
+        assertTrue("queueStartedNs=$started " in returned)
+        assertTrue("returnNs=" in returned && "ownerWaitNs=" in returned)
+    }
+
     @Test
     fun codecBlockModelCallbackReportsVideoInputOutputAndRenderedFrameSeparately() {
         ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
@@ -1944,13 +1954,7 @@ class PlaybackFilterAdmissionTest {
             // Codecが同じ入力indexを返すまではHALの共有slotを再利用させない。
             returnCodecInputAndAwaitEventRelease(codec, packet)
             fixture.drain()
-            val logs = ShadowLog.getLogsForTag(LogTags.TIS)
-            val queued = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_QUEUE ") }.msg
-            val returned = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_RETURN ") }.msg
-            val started = queued.substringAfter("queueStartedNs=").substringBefore(' ').toLong()
-            assertTrue("pendingNs=" in queued && "workerWaitNs=" in queued)
-            assertTrue("queueStartedNs=$started " in returned)
-            assertTrue("returnNs=" in returned && "ownerWaitNs=" in returned)
+            assertVideoInputTiming()
             assertEquals(1, Shadow.extract<NativeMediaEvent>(packet).releases)
             assertEquals(
                 1,

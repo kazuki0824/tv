@@ -28,6 +28,7 @@ import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
+import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -1819,6 +1820,26 @@ class TunerController(
         onSectionOnController(pid, section, generation, readNs)
     }
 
+    private fun ingestSiSection(
+        pid: TsPid,
+        section: ByteArray,
+        generation: Long,
+        readNs: Long?,
+    ): SiIngestResult? {
+        val startNs = if (readNs != null) System.nanoTime() else 0L
+        val result = sectionIngestController?.onSection(pid, section)
+        if (readNs != null) {
+            val endNs = System.nanoTime()
+            Log.d(
+                LogTags.TIS,
+                "SI_SECTION sessionId=$tvInputSessionId generation=$generation pid=${pid.value} " +
+                    "tableId=${section.first().toInt()} readNs=$readNs waitNs=${startNs - readNs} " +
+                    "ingestNs=${endNs - startNs} status=${result?.status}",
+            )
+        }
+        return result
+    }
+
     @Suppress("MaxLineLength")
     private fun onSectionOnController(
         pid: TsPid,
@@ -1834,17 +1855,7 @@ class TunerController(
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
-                val startNs = if (readNs != null) System.nanoTime() else 0L
-                val result = sectionIngestController?.onSection(pid, section)
-                if (readNs != null) {
-                    val endNs = System.nanoTime()
-                    Log.d(
-                        LogTags.TIS,
-                        "SI_SECTION sessionId=$tvInputSessionId generation=$generation pid=${pid.value} " +
-                            "tableId=${section.first().toInt()} readNs=$readNs waitNs=${startNs - readNs} " +
-                            "ingestNs=${endNs - startNs} status=${result?.status}",
-                    )
-                }
+                val result = ingestSiSection(pid, section, generation, readNs)
                 val accepted = result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK
                 retireCaptionInputsAfterPmt(pid, section, accepted)
                 var registrationSnapshot: ServiceRegistrationSnapshot? = null
