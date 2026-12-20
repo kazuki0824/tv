@@ -634,6 +634,7 @@ impl ServiceDiscoveryEngine {
 
     fn invalidate_nit_transport_metadata(&mut self, scopes: &BTreeSet<(u16, u16)>) {
         for (tsid, onid) in scopes {
+            let mut partial_services = Vec::new();
             if let Some(transport) = self.transports.get_mut(&(*tsid, *onid)) {
                 transport.network_name = None;
                 transport.ts_name = None;
@@ -647,8 +648,14 @@ impl ServiceDiscoveryEngine {
                 service.network_name = None;
                 service.ts_name = None;
                 service.remote_control_key_id = None;
-                service.partial_reception = false;
+                if service.partial_reception {
+                    partial_services.push(service.service_id);
+                    service.partial_reception = false;
+                }
                 service.system_management = SystemManagementFacts::default();
+            }
+            for service_id in partial_services {
+                self.refresh_pat_pmt_mapping(*tsid, service_id);
             }
         }
     }
@@ -747,6 +754,7 @@ impl ServiceDiscoveryEngine {
             candidates.filter(|(key, service)| {
                 service.actual_sdt_eit_flags.is_some()
                     || service.other_sdt_member
+                    || service.partial_reception
                     || self.nit_members.values().any(|members| members.entries.contains_key(key))
                     || self.bouquets.values().any(|bouquet| bouquet.services.contains(key))
             });
@@ -1075,12 +1083,6 @@ impl ServiceDiscoveryEngine {
                     .insert(service_id);
                 self.service_entry_mut(tsid, onid, service_id)
                     .partial_reception = true;
-                self.nit_members
-                    .entry(subtable)
-                    .or_default()
-                    .entries
-                    .entry((tsid, onid, service_id))
-                    .or_default();
                 self.refresh_pat_pmt_mapping(tsid, service_id);
             }
             let transport = self.transport_entry_mut(tsid, onid);
@@ -3328,7 +3330,7 @@ mod tests {
             let malformed = revise(nit.clone(), |bytes| bytes.push(0xff));
             let invalid_list = nit_with_transport_descriptors(onid, b"\x41\x04\x00\x01\xc0\x00");
             let omitted = revise(
-                nit_with_transport_descriptors(onid, b"\x41\x03\x00\x02\x01"),
+                nit_with_transport_descriptors(onid, b"\x41\x03\x00\x02\x01\xfb\x02\x00\x01"),
                 |bytes| bytes[5] = 0xc3,
             );
             let mut collector = ServiceDiscoveryCollector::default();
