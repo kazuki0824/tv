@@ -128,8 +128,8 @@ pub struct DiscoveredService {
     pub system_management: SystemManagementFacts,
     actual_sdt_eit_flags: Option<u8>,
     other_sdt_member: bool,
-    actual_sdt_service_type: Option<u8>,
-    other_sdt_service_type: Option<u8>,
+    actual_sdt_service_type: ServiceTypeEvidence,
+    other_sdt_service_type: ServiceTypeEvidence,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -407,8 +407,36 @@ type NitSubtable = (u8, u16);
 
 #[derive(Clone, Debug, Default)]
 struct NitServices {
-    entries: BTreeMap<ServiceKey, Option<u8>>,
+    entries: BTreeMap<ServiceKey, ServiceTypeEvidence>,
     listed_transports: BTreeSet<(u16, u16)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ServiceTypeEvidence {
+    #[default]
+    Unspecified,
+    Known(u8),
+    Conflicting,
+}
+
+impl ServiceTypeEvidence {
+    fn observe(&mut self, candidate: u8, satellite: bool) {
+        if !valid_service_type(candidate, satellite) {
+            return;
+        }
+        *self = match *self {
+            Self::Unspecified => Self::Known(candidate),
+            Self::Known(current) if current == candidate => *self,
+            Self::Known(_) | Self::Conflicting => Self::Conflicting,
+        };
+    }
+
+    fn resolved(self) -> Option<u8> {
+        match self {
+            Self::Known(kind) => Some(kind),
+            Self::Unspecified | Self::Conflicting => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -457,9 +485,9 @@ impl ServiceDiscoveryEngine {
         self.snapshot_with_service_type(|key, service| {
             self.nit_members
                 .get(&(0x40, key.1))
-                .and_then(|nit| nit.entries.get(key).copied().flatten())
-                .or(service.actual_sdt_service_type)
-                .or(service.other_sdt_service_type)
+                .and_then(|nit| nit.entries.get(key).copied()?.resolved())
+                .or(service.actual_sdt_service_type.resolved())
+                .or(service.other_sdt_service_type.resolved())
         })
     }
 
@@ -633,7 +661,7 @@ impl ServiceDiscoveryEngine {
         {
             if !actual {
                 service.other_sdt_member = false;
-                service.other_sdt_service_type = None;
+                service.other_sdt_service_type = ServiceTypeEvidence::Unspecified;
                 if service.actual_sdt_eit_flags.is_some() {
                     continue;
                 }
@@ -643,7 +671,7 @@ impl ServiceDiscoveryEngine {
             service.service_name = None;
             if actual {
                 service.actual_sdt_eit_flags = None;
-                service.actual_sdt_service_type = None;
+                service.actual_sdt_service_type = ServiceTypeEvidence::Unspecified;
             }
             service.running_status = None;
             service.free_ca_mode = None;
@@ -682,8 +710,8 @@ impl ServiceDiscoveryEngine {
                 system_management: SystemManagementFacts::default(),
                 actual_sdt_eit_flags: None,
                 other_sdt_member: false,
-                actual_sdt_service_type: None,
-                other_sdt_service_type: None,
+                actual_sdt_service_type: ServiceTypeEvidence::Unspecified,
+                other_sdt_service_type: ServiceTypeEvidence::Unspecified,
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -1052,7 +1080,7 @@ impl ServiceDiscoveryEngine {
                     .or_default()
                     .entries
                     .entry((tsid, onid, service_id))
-                    .or_insert(None);
+                    .or_default();
                 self.refresh_pat_pmt_mapping(tsid, service_id);
             }
             let transport = self.transport_entry_mut(tsid, onid);
@@ -1179,10 +1207,9 @@ impl ServiceDiscoveryEngine {
                 .entry(subtable)
                 .or_default()
                 .entries
-                .insert(
-                    (tsid, onid, service_id),
-                    valid_service_type(service_type, satellite).then_some(service_type),
-                );
+                .entry((tsid, onid, service_id))
+                .or_default()
+                .observe(service_type, satellite);
             self.service_entry_mut(tsid, onid, service_id);
             self.transport_entry_mut(tsid, onid)
                 .services
@@ -1266,9 +1293,13 @@ impl ServiceDiscoveryEngine {
                                 continue;
                             }
                             if section[0] == 0x42 {
-                                entry.actual_sdt_service_type = Some(service_type);
+                                entry
+                                    .actual_sdt_service_type
+                                    .observe(service_type, satellite);
                             } else {
-                                entry.other_sdt_service_type = Some(service_type);
+                                entry
+                                    .other_sdt_service_type
+                                    .observe(service_type, satellite);
                             }
                             if !metadata_applies {
                                 dc = body_end;
@@ -1534,7 +1565,7 @@ impl ServiceDiscoveryCollector {
                     }
                     if let Some(nit) = self.engine.nit_members.get(&(*table_id, onid)) {
                         match nit.entries.get(&(tsid, onid, sid)) {
-                            Some(Some(kind)) => return Some(*kind),
+                            Some(kind @ ServiceTypeEvidence::Known(_)) => return kind.resolved(),
                             None if nit.listed_transports.contains(&(tsid, onid)) => return None,
                             _ => break,
                         }
@@ -1543,10 +1574,10 @@ impl ServiceDiscoveryCollector {
                 if (current_ts || !observed_pat)
                     && self.sdt_actual_complete_for_transport(onid, tsid)
                 {
-                    return service.actual_sdt_service_type;
+                    return service.actual_sdt_service_type.resolved();
                 }
                 if !current_ts && self.sdt_other_complete_for_transport(onid, tsid) {
-                    return service.other_sdt_service_type;
+                    return service.other_sdt_service_type.resolved();
                 }
                 None
             });
@@ -2351,7 +2382,7 @@ fn parse_nit_transport_metadata(
                     ));
                 }
             }
-            0xfb if len % 2 == 0 => {
+            0xfb if !satellite && len % 2 == 0 => {
                 for service in descriptors[body_start..body_end].chunks_exact(2) {
                     metadata
                         .partial_reception_services
@@ -3371,6 +3402,44 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_service_types_agree_or_fall_back_and_partial_reception_is_terrestrial() {
+        for onid in [4, 0x7fe0] {
+            let sdt = sdt_with_service_names(onid, 0, 1, b"", b"?M");
+            for (entries, expected) in [([0x01, 0xc0], 1), ([0xc0, 0x01], 1), ([0xc0, 0xc0], 0xc0)]
+            {
+                let nit = nit_with_transport_descriptors(
+                    onid,
+                    &[0x41, 6, 0, 1, entries[0], 0, 1, entries[1], 0xfb, 2, 0, 1],
+                );
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.push_section(0x10, &nit);
+                collector.push_section(0x11, &sdt);
+                let state = collector.state();
+                assert_eq!(state.snapshot.services[0].service_type, Some(expected));
+                assert_eq!(state.snapshot.services[0].partial_reception, onid == 0x7fe0);
+
+                let mut next = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\xc0");
+                next.truncate(next.len() - 4);
+                next[5] = 0xc3;
+                collector.push_section(0x10, &section_with_crc(next));
+                assert_eq!(
+                    collector.state().snapshot.services[0].service_type,
+                    Some(0xc0)
+                );
+            }
+
+            let sdt = sdt_with_service_descriptor(
+                onid,
+                0,
+                b"\x48\x05\x01\x00\x02?M\x48\x05\xc0\x00\x02?M",
+            );
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0x11, &sdt);
+            assert_eq!(collector.state().snapshot.services[0].service_type, None);
+        }
+    }
+
+    #[test]
     fn invalid_sdt_service_type_does_not_replace_nit_type_or_decode_name() {
         for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
             let nit = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
@@ -4214,7 +4283,7 @@ mod semantic_facts_coverage_tests {
             original_network_id: 0x0022,
             transport_stream_id: 0x0011,
             service_id: 1,
-            actual_sdt_service_type: Some(0x01),
+            actual_sdt_service_type: super::ServiceTypeEvidence::Known(0x01),
             free_ca_mode: Some(false),
             pmt_pid: Some(0x0100),
             pcr_pid: Some(0x0101),
@@ -4707,7 +4776,7 @@ mod semantic_facts_coverage_tests {
         let video = semantic_facts_for(base_service(vec![stream(0x0101, 0x1b)]));
         let mut audio_service = base_service(vec![stream(0x0201, 0x0f)]);
         audio_service.service_id = 2;
-        audio_service.actual_sdt_service_type = Some(0x02);
+        audio_service.actual_sdt_service_type = super::ServiceTypeEvidence::Known(0x02);
         let audio = semantic_facts_for(audio_service);
 
         assert_eq!(video.service_id, 1);
