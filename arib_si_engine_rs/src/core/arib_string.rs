@@ -355,13 +355,17 @@ fn decode_arib_string_with_policy(
     let mut index = 0usize;
     while index < bytes.len() && remaining_width != 0 {
         let byte = bytes[index];
-        // 図形文字とSPを符号単位で数える。NSZは2、MSZは1を消費する。
-        if matches!(byte, 0x19 | 0x1d | 0x20..=0x7e | 0xa1..=0xfe) {
-            let width = if state.middle_size { 1 } else { 2 };
+        // 図形文字・SP・置換に同じ幅を使う。正常な制御は表示幅を消費しない。
+        let width = if state.middle_size { 1 } else { 2 };
+        let mut consume_width = || {
             let Some(remaining) = remaining_width.checked_sub(width) else {
-                break;
+                return false;
             };
             remaining_width = remaining;
+            true
+        };
+        if matches!(byte, 0x19 | 0x1d | 0x20..=0x7e | 0xa1..=0xfe) && !consume_width() {
+            break;
         }
         match byte {
             0x00 => {}
@@ -380,6 +384,9 @@ fn decode_arib_string_with_policy(
                 if let Err(error) = result {
                     if error_policy == ErrorPolicy::Strict {
                         return Err(error);
+                    }
+                    if !consume_width() {
+                        break;
                     }
                     let reason = if error == AribStringDecodeError::TruncatedEscape {
                         diagnostic.truncated_escape_count =
@@ -406,6 +413,9 @@ fn decode_arib_string_with_policy(
                     Err(error) => {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeError::MalformedCsi);
+                        }
+                        if !consume_width() {
+                            break;
                         }
                         let consumed = match error {
                             CsiError::Malformed(consumed) => consumed,
@@ -473,6 +483,9 @@ fn decode_arib_string_with_policy(
             _ => {
                 if error_policy == ErrorPolicy::Strict {
                     return Err(AribStringDecodeError::UnsupportedControl);
+                }
+                if !consume_width() {
+                    break;
                 }
                 diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
                 diagnostic.record_entry(

@@ -338,18 +338,18 @@ mod eit_scope_contract_tests {
     }
 
     fn short_event_section(title: &[u8], description: &[u8], onid: u16) -> Vec<u8> {
-        let short_event_length = 5 + title.len() + description.len();
-        let section_length = 11 + 12 + 2 + short_event_length + 4;
-        let mut section = vec![0x4e, 0xf0, section_length as u8];
+        let descriptor_length =
+            u8::try_from(5 + title.len() + description.len()).expect("短形式記述子長は8ビット");
+        let descriptors_loop_length = 2 + u16::from(descriptor_length);
+        let section_length = 11 + 12 + descriptors_loop_length + 4;
+        let mut section = vec![0x4e];
+        section.extend_from_slice(&(0xf000 | section_length).to_be_bytes());
         section.extend_from_slice(b"\x00\x97\xc1\x00\x01\x40\x10");
         section.extend_from_slice(&onid.to_be_bytes());
         section.extend_from_slice(b"\x01\x4e");
-        section.extend_from_slice(b"\x12\x34\xef\xd2\x14\x00\x00\x01\x00\x00\x00");
-        section.extend([
-            (2 + short_event_length) as u8,
-            0x4d,
-            short_event_length as u8,
-        ]);
+        section.extend_from_slice(b"\x12\x34\xef\xd2\x14\x00\x00\x01\x00\x00");
+        section.extend_from_slice(&descriptors_loop_length.to_be_bytes());
+        section.extend([0x4d, descriptor_length]);
         section.extend_from_slice(b"jpn");
         section.push(title.len() as u8);
         section.extend_from_slice(title);
@@ -504,6 +504,53 @@ mod eit_scope_contract_tests {
                 assert_eq!(decoded, format!("{}�", "人".repeat(limit - 1)));
             }
         }
+    }
+
+    #[test]
+    fn terrestrial_short_event_display_limit_counts_control_and_graphic_replacements() {
+        for (is_title, limit) in [(true, 40), (false, 80)] {
+            for invalid in [&b"\x9b1 f"[..], b"\x1b$X", b"\x01", b"\xf4"] {
+                let mut text = b"?M".repeat(limit - 1);
+                text.extend_from_slice(invalid);
+                text.extend_from_slice(b"\x0eB");
+                let (title, description) = if is_title {
+                    (text.as_slice(), b"".as_slice())
+                } else {
+                    (b"".as_slice(), text.as_slice())
+                };
+                let section = short_event_section(title, description, 0x7fe0);
+                let facts = parse_eit_section_facts(H_EIT_PID, &section);
+                let [event] = facts.events.as_slice() else {
+                    panic!("番組情報は1件");
+                };
+                let fields = event_provider_fields(&event.descriptors);
+                let decoded = if is_title {
+                    fields.title
+                } else {
+                    fields.description
+                };
+                assert_eq!(decoded, format!("{}�", "人".repeat(limit - 1)));
+                assert_eq!(event.diagnostics.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn terrestrial_short_event_keeps_both_fields_at_their_display_limits() {
+        let mut title = vec![0x0f; 10];
+        title.extend(b"?M".repeat(40));
+        let description = b"?M".repeat(80);
+        let section = short_event_section(&title, &description, 0x7fe0);
+        assert!(section_crc_valid(&section));
+        let facts = parse_eit_section_facts(H_EIT_PID, &section);
+        assert!(facts.event_loop_complete);
+        let [event] = facts.events.as_slice() else {
+            panic!("番組情報は1件");
+        };
+        let fields = event_provider_fields(&event.descriptors);
+        assert_eq!(fields.title, "人".repeat(40));
+        assert_eq!(fields.description, "人".repeat(80));
+        assert!(event.diagnostics.is_empty());
     }
 
     #[test]
