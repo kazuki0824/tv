@@ -813,11 +813,8 @@ fn finish_extended_event_item(
     };
     let first_len = first_item.text.len();
     let text_limits = AribTextLimits {
-        standard_chars: if satellite && continuation.is_none() {
-            100
-        } else {
-            200
-        },
+        standard_chars: if satellite { 100 } else { 200 },
+        reset_width_at: (satellite && continuation.is_some()).then_some(first_len),
         cut_between_fragments: (first_item.text_truncated && first_len < text.len())
             .then_some(first_len),
         cut_at_end: continuation.map_or(first_item.text_truncated, |(_, second)| {
@@ -2066,6 +2063,49 @@ mod mirakc_scope_extended_event_tests {
                 assert!(parsed.diagnostics.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn satellite_extended_event_applies_character_limit_to_each_descriptor() {
+        for over_limit in [0xf4, 0xa2] {
+            let mut long = b"?M".repeat(99);
+            long.extend([0xa2, over_limit]);
+            for (first, second, expected) in [
+                (
+                    long.as_slice(),
+                    &b"?M"[..],
+                    format!("{}あ人", "人".repeat(99)),
+                ),
+                (
+                    &b"?M"[..],
+                    long.as_slice(),
+                    format!("{}あ", "人".repeat(100)),
+                ),
+            ] {
+                let bytes = [
+                    extended_item(0x01, b"jpn", b"\x0eA", first),
+                    extended_item(0x11, b"jpn", b"", second),
+                ]
+                .concat();
+                let parsed = parse_event_descriptors(&bytes, 0x0004);
+                assert!(parsed.diagnostics.is_empty());
+                assert!(parsed.incomplete_extended_languages.is_empty());
+                assert_eq!(parsed.extended_items[0].item_text, expected);
+            }
+        }
+        let mut first = vec![0xa2; 100];
+        first.push(0x0e);
+        let bytes = [
+            extended_item(0x01, b"jpn", b"\x0eA", &first),
+            extended_item(0x11, b"jpn", b"", b"B"),
+        ]
+        .concat();
+        let parsed = parse_event_descriptors(&bytes, 0x0004);
+        assert!(parsed.diagnostics.is_empty());
+        assert_eq!(
+            parsed.extended_items[0].item_text,
+            format!("{}B", "あ".repeat(100))
+        );
     }
 
     #[test]

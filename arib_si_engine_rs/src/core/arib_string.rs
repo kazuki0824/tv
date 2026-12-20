@@ -69,6 +69,13 @@ impl AribStringDecodeDiagnostic {
         });
     }
 
+    fn limit_preview(&mut self, end: usize) {
+        for entry in &mut self.entries {
+            let prefix_len = end.saturating_sub(entry.offset).saturating_mul(2);
+            entry.input_prefix_hex.truncate(prefix_len);
+        }
+    }
+
     pub fn summary(&self) -> String {
         let entries = self
             .entries
@@ -309,6 +316,7 @@ pub(crate) struct AribTextLimits {
     pub standard_chars: usize,
     pub line_breaks: usize,
     pub cut_between_fragments: Option<usize>,
+    pub reset_width_at: Option<usize>,
     pub cut_at_end: bool,
 }
 
@@ -319,6 +327,7 @@ impl Default for AribTextLimits {
             standard_chars: usize::MAX,
             line_breaks: usize::MAX,
             cut_between_fragments: None,
+            reset_width_at: None,
             cut_at_end: false,
         }
     }
@@ -372,13 +381,32 @@ fn decode_arib_string_with_policy(
 ) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
     let input_prefix = &input[..input.len().min(limits.byte_count)];
     let clipped = input_prefix.len() < input.len() || limits.cut_at_end;
-    let mut remaining_width = limits.standard_chars.saturating_mul(2);
+    let width_limit = limits.standard_chars.saturating_mul(2);
+    let mut remaining_width = width_limit;
+    let mut reset_width_at = limits.reset_width_at;
+    let mut width_exceeded = false;
     let mut remaining_line_breaks = limits.line_breaks;
     let mut state = InvocationState::default();
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
-    while index < input_prefix.len() && remaining_width != 0 {
+    while index < input_prefix.len() {
+        if let Some(boundary) = reset_width_at {
+            if width_exceeded {
+                diagnostic.limit_preview(index);
+                index = boundary;
+            }
+            if index >= boundary {
+                remaining_width = width_limit;
+                reset_width_at = None;
+                width_exceeded = false;
+            }
+        }
+        if index == input_prefix.len()
+            || (reset_width_at.is_none() && (remaining_width == 0 || width_exceeded))
+        {
+            break;
+        }
         let fragment_cut = limits
             .cut_between_fragments
             .filter(|cut| index < *cut && *cut < input_prefix.len());
@@ -389,13 +417,14 @@ fn decode_arib_string_with_policy(
         let width = if state.middle_size { 1 } else { 2 };
         let mut consume_width = || {
             let Some(remaining) = remaining_width.checked_sub(width) else {
+                width_exceeded = true;
                 return false;
             };
             remaining_width = remaining;
             true
         };
         if matches!(byte, 0x19 | 0x1d | 0x20..=0x7e | 0xa1..=0xfe) && !consume_width() {
-            break;
+            continue;
         }
         match byte {
             0x00 => {}
@@ -428,7 +457,7 @@ fn decode_arib_string_with_policy(
                         return Err(error);
                     }
                     if !consume_width() {
-                        break;
+                        continue;
                     }
                     let reason = if error == AribStringDecodeError::TruncatedEscape {
                         diagnostic.truncated_escape_count =
@@ -463,7 +492,7 @@ fn decode_arib_string_with_policy(
                             return Err(AribStringDecodeError::MalformedCsi);
                         }
                         if !consume_width() {
-                            break;
+                            continue;
                         }
                         let consumed = match error {
                             CsiError::Malformed(consumed) => consumed,
@@ -540,7 +569,7 @@ fn decode_arib_string_with_policy(
                     return Err(AribStringDecodeError::UnsupportedControl);
                 }
                 if !consume_width() {
-                    break;
+                    continue;
                 }
                 diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
                 diagnostic.record_entry(
@@ -557,10 +586,7 @@ fn decode_arib_string_with_policy(
     }
     if index < input_prefix.len() {
         // 文字幅で打ち切った位置以降は、各診断の16進プレビューにも含めない。
-        for entry in &mut diagnostic.entries {
-            let prefix_len = index.saturating_sub(entry.offset).saturating_mul(2);
-            entry.input_prefix_hex.truncate(prefix_len);
-        }
+        diagnostic.limit_preview(index);
     }
     Ok((out.trim_matches('\0').to_string(), diagnostic))
 }
