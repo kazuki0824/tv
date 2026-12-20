@@ -73,6 +73,7 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1587,6 +1588,9 @@ class RealTsHalSiIntegrationTest {
         val required = setOf(0, 257)
         val resent = mutableMapOf<Int, Long>()
         val rejected = mutableMapOf<Int, Pair<RealTsSection, Long>>()
+        val slots = ReflectionHelpers.getField<Semaphore>(owner, "pendingDataSlots")
+        val initialRejections = owner.dataCapacityRejectionCount()
+        val initialLoss = ingest.inputDeliveryLossCount
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         owner.executeControl {
@@ -1604,22 +1608,30 @@ class RealTsHalSiIntegrationTest {
             writeSectionCrc(other)
             schedule.take(14).forEach { deliver(tuner, it) }
             repeat(2) { deliver(tuner, sdt.copy(bytes = other)) }
-            assertEquals(15, owner.queue.size)
-            assertEquals(1, ingest.inputDeliveryLossCount)
+            // data枠と即時拒否を確認する。診断controlはdata許可枠を消費しない。
+            assertEquals(1, slots.availablePermits())
+            assertEquals(1L, owner.dataCapacityRejectionCount() - initialRejections)
+            assertEquals(initialLoss, ingest.inputDeliveryLossCount)
             for (section in sections) {
                 // 27 MHzのPCR差220998172 ticks / 93699 packets。
                 TimeUnit.NANOSECONDS.sleep(started + section.packet * 87_355L - System.nanoTime())
                 val before = owner.dataCapacityRejectionCount()
                 deliver(tuner, section)
                 if (section === sdt) {
-                    assertEquals(before, ingest.inputDeliveryLossCount)
-                    assertEquals(16, owner.queue.size)
+                    assertEquals(before, owner.dataCapacityRejectionCount())
+                    assertEquals(0, slots.availablePermits())
                     // SDT-actual自身も合計16件の上限を超えられない。
                     deliver(tuner, sdt)
-                    assertEquals(before + 1, ingest.inputDeliveryLossCount)
+                    assertEquals(before + 1, owner.dataCapacityRejectionCount())
+                    assertEquals(0, slots.availablePermits())
+                    assertEquals(initialLoss, ingest.inputDeliveryLossCount)
+                    val expectedLoss = owner.dataCapacityRejectionCount() - initialRejections
                     assertEquals(required, rejected.keys)
                     resume.countDown()
                     awaitIdle(owner)
+                    // 現行Filterへの診断帰属はowner再開後に検査する。
+                    assertEquals(expectedLoss, (ingest.inputDeliveryLossCount - initialLoss).toLong())
+                    assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
                     val actual = ingest.diagnostics().single { it.tableId == 0x42 && it.status == SiStatus.OK }
                     assertEquals(1, actual.acceptedCount)
                     check(!collectionComplete(engine))
