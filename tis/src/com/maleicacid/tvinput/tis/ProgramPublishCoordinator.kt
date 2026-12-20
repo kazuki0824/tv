@@ -80,7 +80,7 @@ class ProgramPublishCoordinator(
         val videoOnly: Boolean,
     )
 
-    private var lastLivePublication: LivePublication? = null
+    private var lastLivePublication: Pair<LivePublication, Set<EpgUpdateWindow>>? = null
     private val dirtyWindows = linkedMapOf<DirtyWindowKey, DirtyWindow>()
 
     fun reset() {
@@ -192,8 +192,14 @@ class ProgramPublishCoordinator(
             } else {
                 null
             }
-        if (livePublication != null && dirtyWindows.isEmpty() && livePublication == lastLivePublication) {
-            return ProgramPublishResult(0, 0, skippedUnchanged = allServiceKeys.size)
+        val last = lastLivePublication
+        if (last != null && dirtyWindows.isEmpty() && livePublication == last.first) {
+            return ProgramPublishResult(
+                0,
+                0,
+                skippedUnchanged = allServiceKeys.size,
+                committedDeletionWindows = last.second,
+            )
         }
         val publication =
             runCatching {
@@ -245,7 +251,9 @@ class ProgramPublishCoordinator(
         val committedTargets = committedEligibleServiceKeys + committedActualPfServiceKeys + committedActualScheduleServiceKeys
         removeRetryWindows(succeededWindows)
         // 優先度によるLIVEの保存省略も正常評価とする。起動時取得の完了は実際に確定した対象だけを数える。
-        if (live) lastLivePublication = livePublication.takeIf { result.failures.isEmpty() }
+        if (livePublication != null) {
+            lastLivePublication = (livePublication to succeededWindows).takeIf { result.failures.isEmpty() }
+        }
         if (result.failures.isNotEmpty()) enqueueFailedWindows(failedWindows - succeededWindows, result.failures)
         return ProgramPublishResult(
             inserted = result.inserted,

@@ -768,13 +768,19 @@ class LiveProgramTuneTest {
     fun coalescedVideoUpdatesRetainBothProgramKeys() {
         verifyCoalescedVideoPreservesNewEit(startCorrected = false)
         verifyCoalescedVideoPreservesNewEit(startCorrected = true)
+        verifyCoalescedVideoPreservesNewEit(startCorrected = false, replacesEvent = true, coalesce = false)
+        verifyCoalescedVideoPreservesNewEit(startCorrected = false, replacesEvent = true)
         verifyPublicationOrderAcrossSessions(videoOnly = false)
         verifyPublicationOrderAcrossSessions(videoOnly = true)
     }
 
     // 同じ公開順で既存の同一・訂正済み時刻の行を確認する。
     @Suppress("LongMethod")
-    private fun verifyCoalescedVideoPreservesNewEit(startCorrected: Boolean) {
+    private fun verifyCoalescedVideoPreservesNewEit(
+        startCorrected: Boolean,
+        replacesEvent: Boolean = false,
+        coalesce: Boolean = true,
+    ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("video-keys").apply { trackProgramRows = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -806,36 +812,54 @@ class LiveProgramTuneTest {
                 mapOf(firstKey to firstFormat),
                 videoKeys = setOf(firstKey),
             )
-        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
-        val blocked = CountDownLatch(1)
         val resume = CountDownLatch(1)
         try {
-            worker.execute {
-                blocked.countDown()
-                check(resume.await(10, TimeUnit.SECONDS))
+            if (replacesEvent) {
+                publisher.submit(initial.copy(snapshot = snapshot.copy(events = listOf(first)), videoKeys = null))
+                awaitLivePublication()
             }
-            check(blocked.await(5, TimeUnit.SECONDS))
+            if (coalesce) pauseProgramPublication(resume)
             publisher.submit(initial)
+            if (!coalesce) awaitLivePublication()
+            val correctedId = if (replacesEvent) 104 else first.eventId
+            val correctedKey = checkNotNull(ProviderDataBridge.buildProgramKey(key, correctedId))
             val corrected =
                 first.copy(
+                    eventId = correctedId,
+                    stableIdentity = correctedKey,
                     startTimeMillis = first.startTimeMillis + (if (startCorrected) 1000 else 0),
                     durationMillis = first.durationMillis / 2,
                     title = "訂正された番組",
                 )
+            val windows =
+                if (replacesEvent) {
+                    listOf(
+                        AribEpgUpdateWindow(
+                            serviceKey = key,
+                            windowStartMillis = first.startTimeMillis,
+                            windowEndMillis = first.startTimeMillis + first.durationMillis,
+                            validProgramStableIdentities = listOf(correctedKey),
+                            deletionAuthoritative = true,
+                        ),
+                    )
+                } else {
+                    emptyList()
+                }
             other.submit(
                 initial.copy(
-                    snapshot = snapshot.copy(events = listOf(corrected)),
+                    snapshot = snapshot.copy(events = listOf(corrected), updateWindows = windows),
                     video = emptyMap(),
                     videoKeys = null,
                 ),
             )
+            if (!coalesce) awaitLivePublication()
             publisher.submit(
                 initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)),
             )
             resume.countDown()
             awaitLivePublication()
             val rows = provider.programRows.values.associateBy { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
-            val correctedRow = rows.getValue(first.eventId)
+            val correctedRow = rows.getValue(correctedId)
             check(provider.programRows.size == 2)
             check(correctedRow.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == corrected.startTimeMillis)
             check(
@@ -843,9 +867,9 @@ class LiveProgramTuneTest {
                     corrected.startTimeMillis + corrected.durationMillis,
             )
             check(correctedRow.getAsString(TvContract.Programs.COLUMN_TITLE) == corrected.title)
-            val firstWidth = if (startCorrected) null else 1920
+            val firstWidth = if (startCorrected || replacesEvent) null else 1920
             val widths = rows.mapValues { it.value.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) }
-            check(widths == mapOf(102 to firstWidth, 103 to 1280))
+            check(widths == mapOf(correctedId to firstWidth, 103 to 1280))
         } finally {
             resume.countDown()
             publisher.reset()
@@ -921,14 +945,15 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun coalescedVersionRetainsUnpublishedDeletionWindow() {
-        verifyBounds(false)
-        verifyBounds(true)
-        verifyBounds(true, partial = true)
-        verifyBounds(true, empty = true)
-        verifyBounds(true, partial = true, publishPartial = true)
+        verifyBounds(DeletionQueueMode.SERIAL)
+        verifyBounds(DeletionQueueMode.COALESCED)
+        verifyBounds(DeletionQueueMode.COALESCED, partial = true)
+        verifyBounds(DeletionQueueMode.COALESCED, empty = true)
+        verifyBounds(DeletionQueueMode.COALESCED, partial = true, publishPartial = true)
         verifySeparateDeletionWindows()
         verifySeparateDeletionWindows(bounded = true)
-        verifyBounds(coalesce = true, failFirstC = true)
+        verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
+        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
     }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
@@ -1029,10 +1054,31 @@ class LiveProgramTuneTest {
         }
     }
 
+    private enum class DeletionQueueMode { SERIAL, COALESCED, REPLAY_COMMITTED }
+
+    private fun verifyCommittedDeletionSkipped(
+        publisher: LiveProgramPublisher,
+        provider: ChannelOnlyProvider,
+        dirty: AtomicBoolean,
+        submit: (Int, Int, Int) -> Unit,
+    ) {
+        check(provider.saved == null)
+        dirty.set(true)
+        submit(2, 15, 20)
+        awaitLivePublication()
+        submit(2, 15, 20)
+        awaitLivePublication()
+        check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+        dirty.set(true)
+        submit(3, 16, 20)
+        awaitLivePublication()
+        check(provider.ranges.last() == 20L)
+    }
+
     // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
     @Suppress("CyclomaticComplexMethod")
     private fun verifyBounds(
-        coalesce: Boolean,
+        queueMode: DeletionQueueMode,
         partial: Boolean = false,
         empty: Boolean = false,
         publishPartial: Boolean = false,
@@ -1042,7 +1088,8 @@ class LiveProgramTuneTest {
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
-        val publisher = LiveProgramPublisher(context, "window", AtomicBoolean(), AtomicBoolean())
+        val dirty = AtomicBoolean()
+        val publisher = LiveProgramPublisher(context, "window", AtomicBoolean(), dirty)
         val policy =
             com.maleicacid.tvinput.aribsi
                 .EpgPublicationPolicy()
@@ -1120,22 +1167,19 @@ class LiveProgramTuneTest {
                 ),
             )
         }
-        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
         val resume = CountDownLatch(1)
-        val blocked = CountDownLatch(1)
         try {
             submitVersion(1, 30, 60)
             awaitLivePublication()
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
-            if (coalesce) {
-                worker.execute {
-                    blocked.countDown()
-                    check(resume.await(10, TimeUnit.SECONDS))
-                }
-                check(blocked.await(3, TimeUnit.SECONDS))
-            }
+            if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
             submitVersion(2, 15, 20)
-            if (!coalesce) awaitLivePublication()
+            if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
+            if (queueMode == DeletionQueueMode.REPLAY_COMMITTED) {
+                return verifyCommittedDeletionSkipped(publisher, provider, dirty) { v, split, end ->
+                    submitVersion(v, split, end)
+                }
+            }
             if (partial) {
                 submitVersion(3, 16, 20, complete = false)
                 if (publishPartial) {
@@ -1151,14 +1195,33 @@ class LiveProgramTuneTest {
             if (failFirstC) check(provider.saved != null)
             submitVersion(3, 16, 20)
             awaitLivePublication()
-            val finalEnd = if (empty) -1L else 20L
-            val expected = listOf(60L, 60L) + (if (partial) listOf(-1L) else emptyList()) + listOf(finalEnd, finalEnd)
-            check(ends == expected) { "ends=$ends expected=$expected" }
-            check(provider.saved == null) { "版Aの次番組 103 が残る" }
+            checkBoundsResult(ends, partial, empty, provider.saved)
         } finally {
             resume.countDown()
             publisher.reset()
         }
+    }
+
+    private fun pauseProgramPublication(resume: CountDownLatch) {
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        val blocked = CountDownLatch(1)
+        worker.execute {
+            blocked.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        check(blocked.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun checkBoundsResult(
+        ends: List<Long>,
+        partial: Boolean,
+        empty: Boolean,
+        saved: ContentValues?,
+    ) {
+        val finalEnd = if (empty) -1L else 20L
+        val expected = listOf(60L, 60L) + (if (partial) listOf(-1L) else emptyList()) + listOf(finalEnd, finalEnd)
+        check(ends == expected) { "ends=$ends expected=$expected" }
+        check(saved == null) { "版Aの次番組 103 が残る" }
     }
 
     private fun verifyRejectedServicePublication(
@@ -1346,7 +1409,7 @@ class LiveProgramTuneTest {
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
                 beforeProgramQuery()
-                if (trackProgramRows) return queryProgramRows(checkNotNull(projection))
+                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection))
                 if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
                         ratingRow?.let { row ->
@@ -1429,9 +1492,19 @@ class LiveProgramTuneTest {
             }
         }
 
-        private fun queryProgramRows(projection: Array<out String>): Cursor =
+        private fun queryProgramRows(
+            uri: Uri,
+            projection: Array<out String>,
+        ): Cursor =
             MatrixCursor(projection.toList().toTypedArray()).apply {
+                val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
+                val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
                 programRows.forEach { (id, program) ->
+                    if (start >= program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ||
+                        end <= program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    ) {
+                        return@forEach
+                    }
                     val row =
                         ContentValues(program).apply {
                             put(TvContract.Programs._ID, id)
@@ -1489,7 +1562,15 @@ class LiveProgramTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            if (trackBatchRows) return if (batchRows.remove(ContentUris.parseId(uri)) != null) 1 else 0
+            val tracked =
+                if (trackProgramRows) {
+                    programRows
+                } else if (trackBatchRows) {
+                    batchRows
+                } else {
+                    null
+                }
+            if (tracked != null) return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
             check(retainOldProgram && uri.lastPathSegment == "1002")
             saved = null
             return 1

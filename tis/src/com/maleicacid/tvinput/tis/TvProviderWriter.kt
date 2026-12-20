@@ -427,6 +427,17 @@ class TvProviderWriter private constructor(
         videoOnly: Boolean = false,
     ): UpsertResult = synchronized(programWriteLock) { upsertPreparedProgramsLocked(publication, videoOnly) }
 
+    private fun hasOverlappingActualPf(
+        program: ProgramRecord,
+        rows: List<ExistingProgramIndexEntry>,
+    ): Boolean {
+        val end = checkNotNull(checkedProgramEndTimeMillis(program))
+        return rows.any { row ->
+            row.sourceTableId == EIT_PF_ACTUAL &&
+                row.startTimeMillis < end && program.startTimeMillis < row.endTimeMillis
+        }
+    }
+
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -586,6 +597,8 @@ class TvProviderWriter private constructor(
                             }
                             return@mapNotNull PendingWrite(video, sameOccurrence.programId)
                         }
+                        // 映像属性だけの旧入力で、別のactual p/fが占める区間に旧番組を挿入しない。
+                        if (videoOnly && hasOverlappingActualPf(program, existingPfRows)) return@mapNotNull null
                         val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended =
                             program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty() ||
