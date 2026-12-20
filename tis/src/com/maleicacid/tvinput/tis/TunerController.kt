@@ -250,7 +250,8 @@ class TunerController(
 
     internal sealed class InitialSectionFailure(
         message: String,
-    ) : IllegalStateException(message) {
+        cause: IllegalStateException? = null,
+    ) : IllegalStateException(message, cause) {
         // 個々の解放時の診断とは別に、初期化全体の巻き戻し結果を伝える。
         var rollbackCompleted = false
     }
@@ -262,7 +263,8 @@ class TunerController(
 
     internal class InitialSectionSetupFailed(
         message: String,
-    ) : InitialSectionFailure(message)
+        cause: IllegalStateException? = null,
+    ) : InitialSectionFailure(message, cause)
 
     private class UnavailableSectionFilterHandle(
         override val pid: TsPid,
@@ -1259,13 +1261,13 @@ class TunerController(
         latestBroadcastClockAuthority = null
     }
 
-    private fun resetBeforeTune() =
+    private fun resetBeforeTune(initializationRollback: Boolean = false) =
         completeRetuneReset(
             invalidate = { invalidateTuneOnController() },
             { playbackPipeline.stop() },
             { tuner?.clearOnTuneEventListener() },
             { cancelStreamIdDiscoveryOnController() },
-            { closeSectionFiltersOnController() },
+            { closeSectionFiltersOnController(stopFailureIsDiagnostic = initializationRollback) },
             { casController?.clearForResourceLoss() },
         )
 
@@ -1289,7 +1291,7 @@ class TunerController(
                 tuneAccepted = true
             },
             rollback = { failure ->
-                resetBeforeTune()
+                resetBeforeTune(initializationRollback = failure is InitialSectionFailure)
                 if (failure is InitialSectionFailure) failure.rollbackCompleted = true
             },
         )
@@ -1475,8 +1477,7 @@ class TunerController(
                         .setTpid(pid.value)
                         .setSettings(settings)
                         .build()
-                val configured = beginSetupSdkOperation { filter.configure(config) } ?: return handle
-                checkSectionSetupResult(configured, pid, "configure")
+                if (!prepareSectionFilter(pid, "configure") { filter.configure(config) }) return handle
             }
             sectionFilters[pid] = artifacts.map { it.filter }
             startSectionFilters(pid, artifacts)
@@ -1499,20 +1500,28 @@ class TunerController(
         artifacts: List<SectionFilterArtifact>,
     ) {
         for (artifact in artifacts) {
-            val started = beginSetupSdkOperation { artifact.filter.start() } ?: return
-            checkSectionSetupResult(started, pid, "start")
+            if (!prepareSectionFilter(pid, "start") { artifact.filter.start() }) return
             artifact.started = true
         }
     }
 
-    private fun checkSectionSetupResult(
-        result: Int,
+    private fun prepareSectionFilter(
         pid: TsPid,
         operation: String,
-    ) {
+        action: () -> Int,
+    ): Boolean {
+        val result =
+            beginSetupSdkOperation {
+                try {
+                    action()
+                } catch (failure: IllegalStateException) {
+                    throw InitialSectionSetupFailed("section ${operation}中に利用できなくなりました pid=$pid", failure)
+                }
+            } ?: return false
         if (result != Tuner.RESULT_SUCCESS) {
             throw InitialSectionSetupFailed("section ${operation}に失敗しました pid=$pid result=$result")
         }
+        return true
     }
 
     private fun unavailableSectionFilter(
@@ -1747,7 +1756,7 @@ class TunerController(
 
     // 同一例外の再throw時に addSuppressed(self) が失敗しないよう同一性を検査する。
     @Suppress("KotlinConstantConditions", "TooGenericExceptionCaught")
-    private fun closeSectionFiltersOnController() {
+    private fun closeSectionFiltersOnController(stopFailureIsDiagnostic: Boolean = false) {
         sectionFilters.clear()
         var failure: RuntimeException? = null
         for (pid in sectionFilterHandles.keys.toList()) {
@@ -1766,8 +1775,12 @@ class TunerController(
         dynamicEcmPids.retainAll(sectionFilterHandles.keys)
         dynamicEmmPids.retainAll(sectionFilterHandles.keys)
         if (sectionFilterHandles.values.none { it.filterObjectCount > 0 }) {
-            // stopに失敗してもclose済みなら枠は返却済み。失敗自体は呼出元に返す。
             hasSectionFilterLease = false
+            // 初期化の巻き戻しでは、全Filterが返却された場合に限りstopの失敗を診断に残す。
+            if (stopFailureIsDiagnostic && failure != null) {
+                Log.w(LogTags.TIS, "初期化の巻き戻しで返却済みFilterの停止に失敗しました inputId=$inputId", failure)
+                return
+            }
         }
         failure?.let { throw it }
     }
