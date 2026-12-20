@@ -69,42 +69,8 @@ import java.util.concurrent.locks.ReentrantLock
 class TunerFrontendLeaseTransitionTest {
     @Suppress("LongMethod")
     @Test
-    fun actualDeliveryLossDuringFilterStartupIsReportedForTheAcceptedTune() {
-        val controller = controller()
-        val engine = AribSiEngine(RuntimeEnvironment.getApplication())
-        val ingest = SectionIngestController(engine)
-        controller.setSectionIngestController(ingest)
-        NativeTuner.successfulTunes = true
-        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
-        try {
-            val window = controller.beginSectionWindow()
-            var sent = false
-            NativeFilter.onStart = {
-                val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
-                if (!sent && sources.containsKey(WellKnownSectionPid.EIT)) {
-                    sent = true
-                    repeat(16) { deliverPat(sources.getValue(WellKnownSectionPid.PAT).first()) }
-                    deliverPat(sources.getValue(WellKnownSectionPid.NIT).first(), byteArrayOf(0x40, 0, 0))
-                    deliverPat(sources.getValue(WellKnownSectionPid.SDT_BAT).first(), byteArrayOf(0x42, 0, 0))
-                }
-            }
-            val first = controller.tuneForScan(satellite())
-            check(first.success && sent)
-            check("capacityRejectionsDelta=2" in controller.finishSectionMetricsWindow(window))
-            check("nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
-            check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
-            val logged = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") }.msg
-            check("tuneGeneration=${first.generation}" in logged && "nitLastActualDropNs=null" !in logged)
-            NativeFilter.onStart = null
-            check(controller.tuneForScan(terrestrial(), afterOldSectionFiltersClosed = ingest::resetForTune).success)
-            check("nitActualDropped=0" in ingest.nitDeliveryDiagnostic())
-            check("sdtActualDropped=0" in ingest.sdtDeliveryDiagnostic())
-        } finally {
-            NativeFilter.onStart = null
-            controller.release()
-            engine.close()
-        }
-    }
+    fun actualDeliveryLossDuringFilterStartupIsReportedForTheAcceptedTune() =
+        assertActualDeliveryLossDuringFilterStartup(controller(), satellite(), terrestrial(), VALID_PAT, ::deliverPat)
 
     @Test
     fun captionManagementAloneDeterminesAdvertisedLanguages() {
@@ -1178,5 +1144,47 @@ class TunerFrontendLeaseTransitionTest {
                 0xf9.toByte(),
                 0xb6.toByte(),
             )
+    }
+}
+
+private fun assertActualDeliveryLossDuringFilterStartup(
+    controller: TunerController,
+    satelliteChannel: ScanCandidate,
+    terrestrialChannel: ScanCandidate,
+    patSection: ByteArray,
+    deliverSection: (Filter, ByteArray) -> Unit,
+) {
+    val engine = AribSiEngine(RuntimeEnvironment.getApplication())
+    val ingest = SectionIngestController(engine)
+    controller.setSectionIngestController(ingest)
+    TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+    ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
+    try {
+        val window = controller.beginSectionWindow()
+        var sent = false
+        TunerFrontendLeaseTransitionTest.NativeFilter.onStart = {
+            val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
+            if (!sent && sources.containsKey(WellKnownSectionPid.EIT)) {
+                sent = true
+                repeat(16) { deliverSection(sources.getValue(WellKnownSectionPid.PAT).first(), patSection) }
+                deliverSection(sources.getValue(WellKnownSectionPid.NIT).first(), byteArrayOf(0x40, 0, 0))
+                deliverSection(sources.getValue(WellKnownSectionPid.SDT_BAT).first(), byteArrayOf(0x42, 0, 0))
+            }
+        }
+        val first = controller.tuneForScan(satelliteChannel)
+        check(first.success && sent)
+        check("capacityRejectionsDelta=2" in controller.finishSectionMetricsWindow(window))
+        check("nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
+        check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
+        val logged = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") }.msg
+        check("tuneGeneration=${first.generation}" in logged && "nitLastActualDropNs=null" !in logged)
+        TunerFrontendLeaseTransitionTest.NativeFilter.onStart = null
+        check(controller.tuneForScan(terrestrialChannel, afterOldSectionFiltersClosed = ingest::resetForTune).success)
+        check("nitActualDropped=0" in ingest.nitDeliveryDiagnostic())
+        check("sdtActualDropped=0" in ingest.sdtDeliveryDiagnostic())
+    } finally {
+        TunerFrontendLeaseTransitionTest.NativeFilter.onStart = null
+        controller.release()
+        engine.close()
     }
 }
