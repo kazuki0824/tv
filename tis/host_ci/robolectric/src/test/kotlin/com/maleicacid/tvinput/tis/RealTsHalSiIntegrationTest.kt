@@ -1584,7 +1584,7 @@ class RealTsHalSiIntegrationTest {
         // PMTの入口だけ先に作る。PATとPMT自体は最初の放送copyが拒否されるまで入力しない。
         val pmts = sections.filter { it.bytes[0] == 0x02.toByte() }.map { TsPid(it.pid) }.toSet()
         tuner.updatePmtFilters(pmts, tune.generation)
-        val required = setOf(0, 257, 17)
+        val required = setOf(0, 257)
         val resent = mutableMapOf<Int, Long>()
         val rejected = mutableMapOf<Int, Pair<RealTsSection, Long>>()
         val entered = CountDownLatch(1)
@@ -1596,24 +1596,40 @@ class RealTsHalSiIntegrationTest {
         val started = System.nanoTime()
         try {
             check(entered.await(1, TimeUnit.SECONDS))
-            schedule.take(16).forEach { deliver(tuner, it) }
-            assertEquals(16, owner.queue.size)
+            // 同じPIDのSDT-otherは通常枠を使い、EITと合わせても最後の1枠には入れない。
+            val sdt = sections.first { it.pid == 17 && it.bytes[0].toInt() == 0x42 }
+            val other = sdt.bytes.clone()
+            other[0] = 0x46
+            ByteBuffer.wrap(other).putShort(3, 0x1234)
+            writeSectionCrc(other)
+            schedule.take(14).forEach { deliver(tuner, it) }
+            repeat(2) { deliver(tuner, sdt.copy(bytes = other)) }
+            assertEquals(15, owner.queue.size)
+            assertEquals(1, ingest.inputDeliveryLossCount)
             for (section in sections) {
                 // 27 MHzのPCR差220998172 ticks / 93699 packets。
                 TimeUnit.NANOSECONDS.sleep(started + section.packet * 87_355L - System.nanoTime())
                 val before = owner.dataCapacityRejectionCount()
                 deliver(tuner, section)
+                if (section === sdt) {
+                    assertEquals(before, ingest.inputDeliveryLossCount)
+                    assertEquals(16, owner.queue.size)
+                    // SDT-actual自身も合計16件の上限を超えられない。
+                    deliver(tuner, sdt)
+                    assertEquals(before + 1, ingest.inputDeliveryLossCount)
+                    assertEquals(required, rejected.keys)
+                    resume.countDown()
+                    awaitIdle(owner)
+                    val actual = ingest.diagnostics().single { it.tableId == 0x42 && it.status == SiStatus.OK }
+                    assertEquals(1, actual.acceptedCount)
+                    check(!collectionComplete(engine))
+                }
                 if (section.pid !in required) continue
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                 if (owner.dataCapacityRejectionCount() > before) {
                     rejected.putIfAbsent(section.pid, section to elapsedMs)
                 } else if (rejected[section.pid]?.first?.bytes?.contentEquals(section.bytes) == true) {
                     resent.putIfAbsent(section.pid, elapsedMs)
-                }
-                if (resume.count != 0L && rejected.keys == required) {
-                    resume.countDown()
-                    awaitIdle(owner)
-                    check(!collectionComplete(engine))
                 }
             }
         } finally {

@@ -75,23 +75,26 @@ class ControllerSerialExecutorReviewBoundaryTest {
         val executor = ControllerSerialExecutor("section-admission-boundary", maxPendingDataTasks = 16)
         val started = CountDownLatch(1)
         val releaseControl = CountDownLatch(1)
-        val slots =
-            generateSequence<Class<*>>(executor.javaClass) { it.superclass }
-                .mapNotNull { type -> type.declaredFields.singleOrNull { it.name == "pendingDataSlots" } }
-                .first()
-                .apply { isAccessible = true }
-                .get(executor) as Semaphore
+        val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+        val shared = ReflectionHelpers.getField<Semaphore>(executor, "sharedSlots")
         try {
             executor.executeControl {
                 started.countDown()
                 runCatching { releaseControl.await() }
             }
             check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
-            repeat(16) { executor.executeData { error("未実行data taskが実行されました") } }
+            repeat(15) { executor.executeData(keepOneSlot = true) { error("通常入力が実行されました") } }
+            val rejected = runCatching { executor.executeData(keepOneSlot = true) {} }
+            check(rejected.exceptionOrNull() is DataCapacityExceededException)
+            check(slots.availablePermits() == 1 && shared.availablePermits() == 0)
+            executor.executeData(keepOneSlot = false) { error("予約入力が実行されました") }
             check(slots.availablePermits() == 0)
             check(runCatching { executor.executeData {} }.exceptionOrNull() is DataCapacityExceededException)
             check(executor.shutdownNow().size == 16)
-            check(slots.availablePermits() == 16)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+            // shutdown後は投入自体に失敗する。この場合もどちらの枠も消費しない。
+            check(runCatching { executor.executeData(keepOneSlot = true) {} }.isFailure)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
         } finally {
             releaseControl.countDown()
             executor.shutdownNow()

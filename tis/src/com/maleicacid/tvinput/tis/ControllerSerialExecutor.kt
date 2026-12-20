@@ -3,6 +3,7 @@ package com.maleicacid.tvinput.tis
 import java.util.concurrent.Callable
 import java.util.concurrent.Future
 import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -15,8 +16,10 @@ import java.util.concurrent.atomic.AtomicReference
 @Suppress("TooManyFunctions")
 internal class ControllerSerialExecutor(
     threadName: String,
-    maxPendingDataTasks: Int = DEFAULT_MAX_PENDING_DATA_TASKS,
+    private val maxPendingDataTasks: Int = DEFAULT_MAX_PENDING_DATA_TASKS,
 ) : PrioritySerialExecutor(threadName, maxPendingDataTasks) {
+    // 残数の照会と取得を分けると、並行する通常入力が最後の1枠まで使える。
+    private val sharedSlots = Semaphore(maxPendingDataTasks - 1)
     private val inFlightPeak = AtomicInteger()
     private val dataCapacityRejections = AtomicLong()
     private val dataTasksFinished = AtomicLong()
@@ -158,6 +161,25 @@ internal class ControllerSerialExecutor(
     }
 
     fun executeData(command: Runnable) = acquireDataSlotAndEnqueue(command)
+
+    fun executeData(
+        keepOneSlot: Boolean,
+        command: Runnable,
+    ) {
+        if (!keepOneSlot) return executeData(command)
+        if (!sharedSlots.tryAcquire()) {
+            onDataSlotsRejected(maxPendingDataTasks - pendingDataSlots.availablePermits())
+            throw DataCapacityExceededException("予約分を除いたdata受付上限に達しました")
+        }
+        val release = {
+            pendingDataSlots.release()
+            sharedSlots.release()
+        }
+        // 投入失敗時の総枠は共通処理が返す。受理後は終了と未実行破棄の双方で両枠を返す。
+        runCatching {
+            acquireDataSlotAndEnqueue(command, onFinished = release, onDiscarded = release)
+        }.onFailure { sharedSlots.release() }.getOrThrow()
+    }
 
     fun <T> submitControl(
         cleanup: Boolean = false,
