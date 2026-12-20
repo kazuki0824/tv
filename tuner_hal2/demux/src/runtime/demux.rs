@@ -4435,6 +4435,7 @@ impl DemuxRuntime {
             let Some(filter) = self.filters.get_mut(&filter_id) else {
                 continue;
             };
+            let pes_pts_90khz = packet.pts_90khz;
             let payloads = match filter.prepare_av_media_payloads(packet, origin) {
                 Ok(payloads) => payloads,
                 Err(super::filter::AvTimestampFailure::Video(
@@ -4453,10 +4454,17 @@ impl DemuxRuntime {
                         ));
                     continue;
                 }
-                Err(_) => {
+                Err(failure) => {
+                    let video_failure = match failure {
+                        super::filter::AvTimestampFailure::Video(reason) => Some(reason),
+                        super::filter::AvTimestampFailure::Audio(_) => None,
+                    };
                     report.diagnostics.push(
-                        crate::packet_pipeline::PipelineDiagnostic::av_authoritative_timestamp_unavailable(
-                            pid, filter_id,
+                        PipelineDiagnostic::av_authoritative_timestamp_unavailable(
+                            pid,
+                            filter_id,
+                            video_failure,
+                            pes_pts_90khz,
                         ),
                     );
                     continue;

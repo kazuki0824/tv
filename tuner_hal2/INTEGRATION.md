@@ -441,6 +441,14 @@ adb shell dumpsys android.hardware.tv.tuner.ITuner/default
 機器障害、受信読み取り障害、FMQ配送障害、コールバック障害等の正本設計が要求するケースについて、このコマンドで対応するtyped診断または取得失敗が観測できることを実機確認する。Soongの`maleicacid_tuner_hal2_aidl_service_test`はBinder取得入口と診断snapshot接続を検査するが、ホストCIの成功だけでAndroid上のBinder接続・実機取得を確認済みとは扱わない。
 
 
+## 映像PES破棄と時刻欠落の切り分け
+
+Tuner HALのdumpの `PacketPipelineDiagnosticRecord` をdemux世代・PID・filter IDで照合する。
+
+- `PesAssemblerDrop` の `MalformedPes` は当該ヘッダーの異常。`MalformedNextPes` は次の開始を確定できず直前の長さ未指定PESも破棄した場合で、`discarded_pts_90khz` は直前の検証済みPTSを示す。`drop_generation` はそのassembler内の破棄通番であり、再生成をまたぐ累計には使えない。
+- `AvAuthoritativeTimestampUnavailable` の `video_failure` と `pes_pts_90khz` は映像時刻の確定に失敗した理由と入力PESのPTS。AVCではPESとアクセスユニットが一対一とは限らない。
+- 履歴は有界で、dump間で失われた記録の内訳や、個々の破棄の正確な時刻は復元できない。
+
 ## 実AVCキャプチャのAU境界・PTS回帰
 
 `demux/src/av/video_timestamp.rs` の `captured_transport_frames_have_individual_timestamps` は `#[ignore]` であり、通常のhost CIの成功件数へ含めない。

@@ -45,7 +45,7 @@ pub use av::{
     AvDataId, AvDataIdAllocator, AvFileIdentity, AvFlowDiagnosticSnapshot,
     AvHandleReleaseDescriptor, AvHandleReleaseOutcome, AvMediaEventDescriptor,
     AvMediaEventMetadata, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedBackingError,
-    AvSharedHandleExport,
+    AvSharedHandleExport, VideoTimestampFailure,
 };
 pub use config::{
     AvSettings, AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterConfigKind, FilterDelayHint,
@@ -3593,6 +3593,77 @@ mod tests {
     }
 
     #[test]
+    fn video_diagnostics_separate_invalid_pts_from_a_valid_pes_without_pts() {
+        let filter_id = 39;
+        let pid = 0x0140;
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                filter_id,
+                1,
+                FilterOpenType::TsVideo,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                filter_id,
+                FilterPipelineConfig {
+                    tpid: Some(pid),
+                    raw: false,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        let _handle = demux.export_filter_av_shared_handle(filter_id).unwrap();
+        demux.start_filter_runtime(filter_id).unwrap();
+        let origin = TsInputOrigin::frontend(1);
+
+        let is_media_or_overflow = |event: &PipelineGeneratedEvent| {
+            matches!(
+                event,
+                PipelineGeneratedEvent::AvMedia { .. }
+                    | PipelineGeneratedEvent::FilterStatus {
+                        status: FilterStatusEvent::Overflow,
+                        ..
+                    }
+            )
+        };
+
+        let invalid = [0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5, 0x20, 0, 1, 0, 1, 0xaa];
+        let report =
+            demux.push_ts_packet_from_origin(&pes_start_packet(pid as u16, 0, &invalid), origin);
+        assert_eq!(
+            report.drop_reasons,
+            [crate::packet_pipeline::PipelineDropReason::AssemblyDrop]
+        );
+        assert!(report
+            .diagnostics
+            .contains(&PipelineDiagnostic::PesAssemblerDrop {
+                pid: packet_pid(pid),
+                filter_id,
+                reason: crate::ts_core::PesDropReason::MalformedPes(
+                    crate::ts_core::PesHeaderError::InvalidPts
+                ),
+                drop_generation: 1,
+            }));
+        assert!(!report.generated_events.iter().any(is_media_or_overflow));
+
+        let no_pts = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let report =
+            demux.push_ts_packet_from_origin(&pes_start_packet(pid as u16, 1, &no_pts), origin);
+        assert!(report.diagnostics.contains(
+            &PipelineDiagnostic::AvAuthoritativeTimestampUnavailable {
+                pid: packet_pid(pid),
+                filter_id,
+                video_failure: Some(crate::VideoTimestampFailure::MissingAnchor),
+                pes_pts_90khz: None,
+            }
+        ));
+        assert!(!report.generated_events.iter().any(is_media_or_overflow));
+    }
+
+    #[test]
     fn audio_timestamp_association_is_fenced_by_flush_and_transport_discontinuity() {
         let filter_id = 39;
         let pid = 0x0101;
@@ -3622,6 +3693,8 @@ mod tests {
             &PipelineDiagnostic::AvAuthoritativeTimestampUnavailable {
                 pid: packet_pid(pid),
                 filter_id,
+                video_failure: None,
+                pes_pts_90khz: None,
             }
         ));
 
@@ -3644,6 +3717,8 @@ mod tests {
             &PipelineDiagnostic::AvAuthoritativeTimestampUnavailable {
                 pid: packet_pid(pid),
                 filter_id,
+                video_failure: None,
+                pes_pts_90khz: None,
             }
         ));
     }

@@ -602,6 +602,7 @@ pub enum PipelineDiagnostic {
         pid: PacketPid,
         filter_id: i32,
         reason: PesDropReason,
+        drop_generation: u64,
     },
     ResidualBytesDrop,
     SourceFilterValidationFailure {
@@ -647,6 +648,8 @@ pub enum PipelineDiagnostic {
     AvAuthoritativeTimestampUnavailable {
         pid: PacketPid,
         filter_id: i32,
+        video_failure: Option<crate::VideoTimestampFailure>,
+        pes_pts_90khz: Option<u64>,
     },
     AvPayloadEmpty {
         pid: PacketPid,
@@ -784,8 +787,18 @@ impl PipelineDiagnostic {
         Self::AvSharedBackingMissing { pid, filter_id }
     }
 
-    pub fn av_authoritative_timestamp_unavailable(pid: PacketPid, filter_id: i32) -> Self {
-        Self::AvAuthoritativeTimestampUnavailable { pid, filter_id }
+    pub fn av_authoritative_timestamp_unavailable(
+        pid: PacketPid,
+        filter_id: i32,
+        video_failure: Option<crate::VideoTimestampFailure>,
+        pes_pts_90khz: Option<u64>,
+    ) -> Self {
+        Self::AvAuthoritativeTimestampUnavailable {
+            pid,
+            filter_id,
+            video_failure,
+            pes_pts_90khz,
+        }
     }
 
     pub fn av_payload_empty(pid: PacketPid, filter_id: i32) -> Self {
@@ -1369,21 +1382,28 @@ impl PacketPipeline {
                         matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
                     }),
                 );
-                if let Some((reason, _generation)) = self
+                if let Some((reason, drop_generation)) = self
                     .pes_assemblers
                     .get_mut(&(origin, pid, filter_id))
                     .and_then(|state| state.take_drop_diagnostic())
                 {
                     report.dropped_packets += 1;
-                    report
-                        .drop_reasons
-                        .push(PipelineDropReason::PesAssemblerOverflow);
+                    report.drop_reasons.push(match reason {
+                        PesDropReason::OversizedPes | PesDropReason::AllocationFailed => {
+                            PipelineDropReason::PesAssemblerOverflow
+                        }
+                        PesDropReason::MalformedPes(_)
+                        | PesDropReason::MalformedNextPes { .. }
+                        | PesDropReason::ContinuationWithoutStart
+                        | PesDropReason::FlushDiscard => PipelineDropReason::AssemblyDrop,
+                    });
                     report
                         .diagnostics
                         .push(PipelineDiagnostic::PesAssemblerDrop {
                             pid,
                             filter_id,
                             reason,
+                            drop_generation,
                         });
                     if reason == PesDropReason::AllocationFailed {
                         report

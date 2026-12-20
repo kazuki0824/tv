@@ -4,7 +4,7 @@ use crate::ts_core::PesPacket;
 use crate::TsInputOrigin;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VideoTimestampFailure {
+pub enum VideoTimestampFailure {
     MissingAnchor,
     AllocationFailed,
     OriginChange,
