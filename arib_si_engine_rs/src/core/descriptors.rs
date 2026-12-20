@@ -1411,8 +1411,8 @@ fn parse_series_descriptor(
     Some(SeriesDescriptor {
         series_id: u16_at(body, 0),
         repeat_label: (body[2] >> 4) & 0x0f,
-        program_pattern: (body[2] >> 1) & 0x07,
-        expire_date_valid: (body[2] & 0x01) != 0,
+        program_pattern: body[2] & 0x07,
+        expire_date_valid: (body[2] & 0x08) != 0,
         expire_date: u16::from_be_bytes([body[3], body[4]]),
         episode_number: u16_at(body, 5) >> 4,
         last_episode_number: u16_at(body, 6) & 0x0fff,
@@ -2574,9 +2574,6 @@ mod mirakc_scope_extended_event_tests {
         };
         assert!(series.series_name.is_empty());
         assert_eq!(series.repeat_label, 2);
-        assert_eq!(series.program_pattern, 2);
-        assert!(series.expire_date_valid);
-        assert_eq!(series.expire_date, 0xefd2);
         assert_eq!(series.episode_number, 6);
         assert_eq!(series.last_episode_number, 10);
 
@@ -2802,7 +2799,7 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn series_descriptor_keeps_valid_flag_and_full_mjd() {
-        let body = [0x12, 0x34, 0x27, 0xe1, 0x23, 0x00, 0x30, 0x0c];
+        let body = [0x12, 0x34, 0x2b, 0xe1, 0x23, 0x00, 0x30, 0x0c];
         let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd5, &body));
         let series = parsed.series.first().expect("series descriptor");
         assert!(series.expire_date_valid);

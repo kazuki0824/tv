@@ -127,8 +127,6 @@ pub struct DiscoveredService {
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
     actual_sdt_eit_flags: Option<u8>,
-    actual_sdt_service_type: Option<u8>,
-    other_sdt_service_type: Option<u8>,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -401,7 +399,6 @@ pub struct ServiceDiscoveryCollector {
 }
 
 type ServiceKey = (u16, u16, u16);
-type NitSubtable = (u8, u16);
 
 #[derive(Clone, Debug, Default)]
 struct Bouquet {
@@ -419,7 +416,6 @@ pub struct ServiceDiscoveryEngine {
     cat_ca: CatCaMetadata,
     malformed_ca_descriptor_diagnostics: Vec<MalformedCaDescriptorDiagnostic>,
     bouquets: BTreeMap<u16, Bouquet>,
-    nit_service_types: BTreeMap<ServiceKey, BTreeMap<NitSubtable, u8>>,
 }
 
 impl ServiceDiscoveryEngine {
@@ -448,15 +444,6 @@ impl ServiceDiscoveryEngine {
         let mut transports: Vec<DiscoveredTransport> = self.transports.values().cloned().collect();
         transports.sort_by_key(|t| (t.original_network_id, t.transport_stream_id));
         let mut services = self.services.clone();
-        for (key, service) in &mut services {
-            // 有効なNITを優先し、NITで種別が未確定の間は現行SDTを使う。
-            service.service_type = self
-                .nit_service_types
-                .get(key)
-                .and_then(|by_subtable| by_subtable.values().next().copied())
-                .or(service.actual_sdt_service_type)
-                .or(service.other_sdt_service_type);
-        }
         // 最小のbouquet_idを代表名とし、別のサービスの追加や受信順で切り替えない。
         for bouquet in self.bouquets.values() {
             let Some(name) = &bouquet.name else {
@@ -569,12 +556,7 @@ impl ServiceDiscoveryEngine {
                     });
                 }
             }
-            (0x0010, 0x40 | 0x41) => {
-                self.nit_service_types.retain(|_, by_subtable| {
-                    by_subtable.remove(&(table_id, table_extension));
-                    !by_subtable.is_empty()
-                });
-            }
+            (0x0010, 0x40 | 0x41) => {}
             (0x0011, 0x42 | 0x46) => {}
             (0x0011, 0x4a) => {
                 self.bouquets.remove(&table_extension);
@@ -612,9 +594,6 @@ impl ServiceDiscoveryEngine {
             service.service_name = None;
             if actual {
                 service.actual_sdt_eit_flags = None;
-                service.actual_sdt_service_type = None;
-            } else {
-                service.other_sdt_service_type = None;
             }
             service.running_status = None;
             service.free_ca_mode = None;
@@ -649,8 +628,6 @@ impl ServiceDiscoveryEngine {
                 remote_control_key_id: None,
                 system_management: SystemManagementFacts::default(),
                 actual_sdt_eit_flags: None,
-                actual_sdt_service_type: None,
-                other_sdt_service_type: None,
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -944,7 +921,6 @@ impl ServiceDiscoveryEngine {
         if section.len() < 10 {
             return;
         }
-        let nit_subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
         let body_end = 3 + section_len(section) - 4;
         let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
         let Some(network_desc_end) = checked_end(10, descriptors_length, body_end) else {
@@ -1015,12 +991,7 @@ impl ServiceDiscoveryEngine {
                 &mut transport.text_decode_diagnostics,
                 metadata.ts_name.and_then(|decoded| decoded.diagnostic),
             );
-            self.parse_service_list_descriptor(
-                nit_subtable,
-                tsid,
-                onid,
-                &section[desc_start..desc_end],
-            );
+            self.parse_service_list_descriptor(tsid, onid, &section[desc_start..desc_end]);
             if let Some(entry) = self.transports.get_mut(&(tsid, onid)) {
                 entry.services.extend(
                     self.services
@@ -1082,22 +1053,9 @@ impl ServiceDiscoveryEngine {
         }
     }
 
-    fn parse_service_list_descriptor(
-        &mut self,
-        subtable: NitSubtable,
-        tsid: u16,
-        onid: u16,
-        descriptors: &[u8],
-    ) {
-        let satellite = is_satellite_original_network(onid);
+    fn parse_service_list_descriptor(&mut self, tsid: u16, onid: u16, descriptors: &[u8]) {
         for (service_id, service_type) in parse_service_list(descriptors) {
-            self.service_entry_mut(tsid, onid, service_id);
-            if valid_service_type(service_type, satellite) {
-                self.nit_service_types
-                    .entry((tsid, onid, service_id))
-                    .or_default()
-                    .insert(subtable, service_type);
-            }
+            self.service_entry_mut(tsid, onid, service_id).service_type = Some(service_type);
             self.transport_entry_mut(tsid, onid)
                 .services
                 .insert(service_id);
@@ -1144,10 +1102,6 @@ impl ServiceDiscoveryEngine {
                     if tag == 0x48 && body_end >= body_start + 3 {
                         let service_type = section[body_start];
                         let satellite = is_satellite_original_network(onid);
-                        if !valid_service_type(service_type, satellite) {
-                            dc = body_end;
-                            continue;
-                        }
                         let provider_len = section[body_start + 1] as usize;
                         let provider_start = body_start + 2;
                         let Some(provider_end) =
@@ -1164,11 +1118,7 @@ impl ServiceDiscoveryEngine {
                                 dc = body_end;
                                 continue;
                             }
-                            if section[0] == 0x42 {
-                                entry.actual_sdt_service_type = Some(service_type);
-                            } else {
-                                entry.other_sdt_service_type = Some(service_type);
-                            }
+                            entry.service_type = Some(service_type);
                             let provider_valid = if satellite {
                                 provider_len <= 20
                             } else {
@@ -2368,12 +2318,6 @@ fn parse_service_ids_from_descriptors(descriptors: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-// TR-B14 6.5-E1 表30-4-3-3・31-33とTR-B15 4.6-E1 表31-16・31-56の受信規定。
-fn valid_service_type(service_type: u8, satellite: bool) -> bool {
-    matches!(service_type, 0x01 | 0x02 | 0xa1..=0xa4 | 0xaa | 0xc0)
-        || (satellite && service_type == 0xa8)
-}
-
 fn parse_bouquet_name(descriptors: &[u8]) -> Option<DecodedSiText> {
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
@@ -3118,107 +3062,22 @@ mod tests {
     }
 
     #[test]
-    fn invalid_sdt_service_type_does_not_replace_nit_type_or_decode_name() {
+    fn sdt_ignores_a_service_descriptor_with_undeclared_trailing_bytes() {
         for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
             let nit = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
-            for (service_type, expected_name, diagnostics) in [(0xff, None, 0), (1, Some("�"), 1)]
-            {
-                let sdt = sdt_with_service_names(onid, 0, service_type, b"", b"\xf4");
-                for inputs in [[(0x10, &nit), (0x11, &sdt)], [(0x11, &sdt), (0x10, &nit)]] {
-                    let mut collector = ServiceDiscoveryCollector::default();
-                    for (pid, section) in inputs {
-                        collector.push_section(pid, section);
-                    }
-                    let snapshot = collector.state().snapshot;
-                    assert_eq!(snapshot.services[0].service_type, Some(1));
-                    assert_eq!(snapshot.services[0].service_name.as_deref(), expected_name);
-                    assert_eq!(
-                        snapshot.services[0].text_decode_diagnostics.len(),
-                        diagnostics
-                    );
-                    assert_eq!(snapshot.services[1].service_name.as_deref(), Some("人"));
-                }
-            }
-            for (nit_type, sdt_type, expected) in [
-                (0xff, 1, Some(1)),
-                (0xff, 0xff, None),
-                (0xaa, 0xaa, Some(0xaa)),
-                (0xa8, 0xa8, (onid != 0x7fe0).then_some(0xa8)),
-                (0xc1, 0xc1, None),
+            for (descriptor, expected, service_type) in [
+                (&b"\x48\x06\x02\x00\x02?M\xf4"[..], None, 1),
+                (&b"\x48\x05\x02\x00\x01\xf4\xa2"[..], None, 1),
+                (&b"\x48\x05\x02\x00\x02?M"[..], Some("人"), 2),
             ] {
-                let nit = nit_with_transport_descriptors(onid, &[0x41, 3, 0, 1, nit_type]);
-                let sdt = sdt_with_service_names(onid, 0, sdt_type, b"", b"\xf4");
-                for inputs in [[(0x10, &nit), (0x11, &sdt)], [(0x11, &sdt), (0x10, &nit)]] {
-                    let mut collector = ServiceDiscoveryCollector::default();
-                    for (pid, section) in inputs {
-                        collector.push_section(pid, section);
-                    }
-                    let snapshot = collector.state().snapshot;
-                    let service = &snapshot.services[0];
-                    assert_eq!(service.service_type, expected);
-                    assert_eq!(service.service_name.as_deref(), expected.map(|_| "�"));
-                    assert_eq!(
-                        service.text_decode_diagnostics.len(),
-                        usize::from(expected.is_some())
-                    );
-                }
-            }
-
-            for (descriptor, expected) in [
-                (&b"\x48\x06\x02\x00\x02?M\xf4"[..], None),
-                (&b"\x48\x05\x02\x00\x01\xf4\xa2"[..], None),
-                (&b"\x48\x05\x02\x00\x02?M"[..], Some("人")),
-            ] {
-                let sdt = sdt_with_service_descriptor(onid, 0, descriptor);
                 let mut collector = ServiceDiscoveryCollector::default();
                 collector.push_section(0x10, &nit);
-                collector.push_section(0x11, &sdt);
+                collector.push_section(0x11, &sdt_with_service_descriptor(onid, 0, descriptor));
                 let snapshot = collector.state().snapshot;
-                assert_eq!(snapshot.services[0].service_type, Some(1));
+                assert_eq!(snapshot.services[0].service_type, Some(service_type));
                 assert_eq!(snapshot.services[0].service_name.as_deref(), expected);
                 assert!(snapshot.services[0].text_decode_diagnostics.is_empty());
                 assert_eq!(snapshot.services[1].service_name.as_deref(), Some("人"));
-
-                let mut engine = ServiceDiscoveryEngine::default();
-                engine.push_section(0x11, &sdt);
-                assert_eq!(
-                    engine.snapshot().services[0].service_type,
-                    expected.map(|_| 2)
-                );
-            }
-            let first = sdt_with_service_names(onid, 0, 2, b"", b"?M");
-            let invalid = sdt_with_service_names(onid, 1, 0xff, b"", b"\xf4");
-            for (inputs, expected) in [
-                (vec![(0x10, &nit), (0x11, &first)], Some(1)),
-                (vec![(0x11, &first), (0x10, &nit)], Some(1)),
-                (vec![(0x11, &first)], None),
-            ] {
-                let mut collector = ServiceDiscoveryCollector::default();
-                for (pid, section) in inputs {
-                    collector.push_section(pid, section);
-                }
-                assert_eq!(
-                    collector.state().snapshot.services[0].service_type,
-                    expected.or(Some(2))
-                );
-                collector.push_section(0x11, &invalid);
-                let snapshot = collector.state().snapshot;
-                assert_eq!(snapshot.services[0].service_type, expected);
-                assert!(snapshot.services[0].service_name.is_none());
-                assert!(snapshot.services[0].text_decode_diagnostics.is_empty());
-                if expected.is_some() {
-                    collector.push_section(0x10, &nit);
-                    assert_eq!(
-                        collector.state().snapshot.services[0].service_type,
-                        expected
-                    );
-                    let mut invalid_nit =
-                        nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\xff");
-                    invalid_nit.truncate(invalid_nit.len() - 4);
-                    invalid_nit[5] = 0xc3;
-                    collector.push_section(0x10, &section_with_crc(invalid_nit));
-                    assert_eq!(collector.state().snapshot.services[0].service_type, None);
-                }
             }
         }
     }
@@ -3772,7 +3631,7 @@ mod semantic_facts_coverage_tests {
             original_network_id: 0x0022,
             transport_stream_id: 0x0011,
             service_id: 1,
-            actual_sdt_service_type: Some(0x01),
+            service_type: Some(0x01),
             free_ca_mode: Some(false),
             pmt_pid: Some(0x0100),
             pcr_pid: Some(0x0101),
@@ -4265,7 +4124,7 @@ mod semantic_facts_coverage_tests {
         let video = semantic_facts_for(base_service(vec![stream(0x0101, 0x1b)]));
         let mut audio_service = base_service(vec![stream(0x0201, 0x0f)]);
         audio_service.service_id = 2;
-        audio_service.actual_sdt_service_type = Some(0x02);
+        audio_service.service_type = Some(0x02);
         let audio = semantic_facts_for(audio_service);
 
         assert_eq!(video.service_id, 1);
