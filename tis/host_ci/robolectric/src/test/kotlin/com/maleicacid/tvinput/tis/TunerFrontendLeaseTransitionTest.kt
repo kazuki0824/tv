@@ -977,6 +977,8 @@ class TunerFrontendLeaseTransitionTest {
         var closes = 0
         var rejectClose = false
         var rejectStop = false
+        var stopFailures = 0
+            private set
         var rejectConfigure = false
         var rejectStart = false
         var onClose: (() -> Unit)? = null
@@ -1005,7 +1007,11 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        fun nativeStopFilter(): Int = if (rejectStop) Tuner.RESULT_UNKNOWN_ERROR else Tuner.RESULT_SUCCESS
+        fun nativeStopFilter(): Int {
+            if (!rejectStop) return Tuner.RESULT_SUCCESS
+            stopFailures++
+            return Tuner.RESULT_UNKNOWN_ERROR
+        }
 
         var afterRead: ((ByteArray, Int) -> Unit)? = null
 
