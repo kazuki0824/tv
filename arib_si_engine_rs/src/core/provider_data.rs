@@ -210,6 +210,8 @@ struct ScheduleDetailObservationV1 {
     #[serde(default)]
     section_number: Option<i64>,
     complete: bool,
+    #[serde(default)]
+    language_coverage_incomplete: bool,
     table_complete: bool,
     descriptors: DetailCandidateV1,
     #[serde(skip)]
@@ -235,9 +237,13 @@ impl ScheduleDetailObservationV1 {
         !self.complete || self.incomplete_languages.contains(language)
     }
 
+    fn can_confirm_absence(&self) -> bool {
+        self.table_complete && self.complete && !self.language_coverage_incomplete
+    }
+
     fn replaces(&self, previous: &ScheduleDetailSourceV1, language: &str) -> bool {
         let source = self.source();
-        self.table_complete
+        self.can_confirm_absence()
             && !self.incomplete(language)
             && !self.present_languages.contains(language)
             && source.same_family(previous)
@@ -1225,11 +1231,7 @@ fn schedule_coverage(
     for observation in observed {
         let source = observation.source();
         let present = &observation.present_languages;
-        if !source.is_valid()
-            || !observation.complete
-            || !observation.table_complete
-            || source.cycle().is_none()
-        {
+        if !source.is_valid() || !observation.can_confirm_absence() || source.cycle().is_none() {
             continue;
         }
         let coverage = ScheduleDetailSourceV1 {
@@ -3261,6 +3263,64 @@ mod provider_data_tests {
             stored["extendedItems"],
             serde_json::json!([request["extendedItems"][0], another_production])
         );
+    }
+
+    #[test]
+    fn unknown_extended_language_preserves_unobserved_details_and_updates_known_languages() {
+        use crate::descriptors::{extended_item, parse_event_descriptors};
+        let old_japanese = extended_item(0, b"jpn", b"\x0eA", b"\x0eB");
+        let english = extended_item(0, b"eng", b"\x0eC", b"\x0eD");
+        let new_japanese = extended_item(0, b"jpn", b"\x0eI", b"\x0eJ");
+        let unknown = extended_item(0, b"\0\0\0", b"\x0eE", b"\x0eF");
+        for onid in [4, 0x7fe0] {
+            let request = |wire: &[u8]| {
+                let parsed = parse_event_descriptors(wire, onid);
+                let mut request = minimal_program_request_value();
+                request["extendedItems"] = serde_json::json!(parsed
+                    .extended_items
+                    .iter()
+                    .map(|item| {
+                        serde_json::json!({"parseStatus":"OK","languageCode":item.language_code,
+                        "description":item.item_description,"text":item.item_text})
+                    })
+                    .collect::<Vec<_>>());
+                request["observedScheduleDetails"] = serde_json::json!([{
+                    "pid":18,"tableId":0x58,"sectionNumber":0,"tableComplete":true,"complete":true,
+                    "incompleteLanguages":parsed.incomplete_extended_languages,
+                    "languageCoverageIncomplete":parsed.unknown_extended_language
+                }]);
+                request
+            };
+            let stored_items = |result: ProviderDataResult| {
+                assert!(result.success, "{result:?}");
+                let data: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+                data["extendedItems"].clone()
+            };
+            let initial = request(&[old_japanese.as_slice(), english.as_slice()].concat());
+            let stored = build_schedule_fixture(&initial, None);
+            assert!(stored.success, "{stored:?}");
+            let known = request(&new_japanese)["extendedItems"][0].clone();
+            let retained = request(&english)["extendedItems"][0].clone();
+            for order in [[&new_japanese, &unknown], [&unknown, &new_japanese]] {
+                let input = request(&order.into_iter().flatten().copied().collect::<Vec<_>>());
+                assert_eq!(
+                    input["observedScheduleDetails"][0]["languageCoverageIncomplete"],
+                    true
+                );
+                let updated = build_schedule_fixture(&input, Some(stored.json.as_bytes()));
+                assert_eq!(
+                    stored_items(updated.clone()),
+                    serde_json::json!([retained, known])
+                );
+                assert_eq!(
+                    stored_items(build_schedule_fixture(&input, None)),
+                    serde_json::json!([known])
+                );
+                let withdrawn =
+                    build_schedule_fixture(&request(&new_japanese), Some(updated.json.as_bytes()));
+                assert_eq!(stored_items(withdrawn), serde_json::json!([known]));
+            }
+        }
     }
 
     #[test]

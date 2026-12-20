@@ -476,10 +476,10 @@ mod eit_scope_contract_tests {
     #[test]
     fn terrestrial_short_event_diagnostic_preview_stops_at_the_character_limit() {
         for (is_title, limit) in [(true, 40), (false, 80)] {
-            let mut text = b"?M".repeat(limit - 1);
-            text.extend([0xf4, 0xa2]);
-            for outside in [0xa2, 0xa3] {
-                text[2 * limit - 1] = outside;
+            for outside in [&b"\xa2"[..], b"\xa3", b"\x9b1 X", b"\x9b2 X"] {
+                let mut text = b"?M".repeat(limit - 1);
+                text.push(0xf4);
+                text.extend_from_slice(outside);
                 let (title, description) = if is_title {
                     (text.as_slice(), b"\x0eB".as_slice())
                 } else {
@@ -503,6 +503,55 @@ mod eit_scope_contract_tests {
                 };
                 assert_eq!(decoded, format!("{}�", "人".repeat(limit - 1)));
             }
+        }
+    }
+
+    #[test]
+    fn crc_eit_xcs_uses_remaining_width_before_substituting_the_unassigned_graphic() {
+        for (is_title, limit) in [(true, 40), (false, 80)] {
+            let mut text = vec![0xa2; limit - 1];
+            text.extend_from_slice(b"\x89\x0eA\x8a\x0f$|\x9b0 f\x89\x0eZ\x8a\x0f\x9b1 f?M");
+            let (title, description) = if is_title {
+                (text.as_slice(), b"".as_slice())
+            } else {
+                (b"".as_slice(), text.as_slice())
+            };
+            let section = short_event_section(title, description, 0x7fe0);
+            assert!(section_crc_valid(&section));
+            let facts = parse_eit_section_facts(H_EIT_PID, &section);
+            let [event] = facts.events.as_slice() else {
+                panic!("番組情報は1件");
+            };
+            let fields = event_provider_fields(&event.descriptors);
+            let decoded = if is_title {
+                fields.title
+            } else {
+                fields.description
+            };
+            assert!(decoded.ends_with("AZ"), "{decoded}");
+            let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                panic!("未割当の診断は1件");
+            };
+            assert!(diagnostic.message.contains("replacement_count=0"));
+        }
+    }
+
+    #[test]
+    fn crc_eit_audio_xcs_cannot_resume_after_the_first_alternative_apr_exceeds_the_limit() {
+        let mut descriptor = b"\xc4\0\xf2\x03\x01\x0f\xff\x4fjpn".to_vec();
+        descriptor.extend_from_slice(b"\x0eA\rB\x0f$|\x9b0 f\r\x0eC\x0f\x9b1 f?M");
+        descriptor[1] = (descriptor.len() - 2) as u8;
+        for onid in [4, 0x7fe0] {
+            let section = extended_event_section(onid, &descriptor);
+            assert!(section_crc_valid(&section));
+            let facts = parse_eit_section_facts(H_EIT_PID, &section);
+            let [event] = facts.events.as_slice() else {
+                panic!("番組情報は1件");
+            };
+            assert_eq!(event.descriptors.audio_components[0].text, "A\nB");
+            assert!(event.descriptors.diagnostics[0]
+                .message
+                .contains("replacement_count=0"));
         }
     }
 

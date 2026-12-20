@@ -430,9 +430,7 @@ fn decode_arib_string_from_state(
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
-    let mut previous_unassigned = None;
     while index < input_prefix.len() {
-        let mut reset_at_token = false;
         if let Some(boundary) = reset_width_at {
             if index >= boundary {
                 if let Some(end) = hidden_from.take() {
@@ -440,16 +438,9 @@ fn decode_arib_string_from_state(
                 }
                 remaining_width = width_limit;
                 reset_width_at = None;
-                reset_at_token = true;
             }
         }
-        let preceding_replacement = previous_unassigned
-            .take()
-            .filter(|&(end, _)| end == index && input_prefix[index] == 0x9b);
-        if reset_width_at.is_none()
-            && (remaining_width == 0 || hidden_from.is_some())
-            && preceding_replacement.is_none()
-        {
+        if reset_width_at.is_none() && (remaining_width == 0 || hidden_from.is_some()) {
             break;
         }
         let fragment_cut = limits
@@ -462,15 +453,15 @@ fn decode_arib_string_from_state(
         let width = if state.middle_size { 1 } else { 2 };
         let token_start = index;
         let hidden = hidden_from.is_some();
-        let mut consume_width = || {
+        let consume_width = |remaining_width: &mut usize, hidden_from: &mut Option<usize>| {
             if hidden_from.is_some() {
                 return false;
             }
             let Some(remaining) = remaining_width.checked_sub(width) else {
-                hidden_from = Some(token_start);
+                *hidden_from = Some(token_start);
                 return false;
             };
-            remaining_width = remaining;
+            *remaining_width = remaining;
             true
         };
         match byte {
@@ -502,7 +493,7 @@ fn decode_arib_string_from_state(
                     Err(consumed) => (consumed, Err(AribStringDecodeError::TruncatedEscape)),
                 };
                 if let Err(error) = result {
-                    if !consume_width() {
+                    if !consume_width(&mut remaining_width, &mut hidden_from) {
                         index += consumed;
                         continue;
                     }
@@ -528,7 +519,7 @@ fn decode_arib_string_from_state(
                 index += consumed - 1;
             }
             0x20 => {
-                if consume_width() {
+                if consume_width(&mut remaining_width, &mut hidden_from) {
                     out.push(' ');
                 }
             }
@@ -537,54 +528,7 @@ fn decode_arib_string_from_state(
             0x9b => {
                 let cut = fragment_cut.map(|cut| cut - index);
                 let consumed = match consume_csi_or_xcs(&input_prefix[index..], cut) {
-                    Ok((consumed, alternative)) => {
-                        if let (Some((_, output_start)), Some(alternative)) =
-                            (preceding_replacement, alternative)
-                        {
-                            // 代替表記内の制御は本来の文字列の呼出状態に持ち出さない。
-                            let end = index + alternative.end;
-                            let start = index + alternative.start;
-                            let limits = AribTextLimits {
-                                line_breaks: remaining_line_breaks,
-                                cut_between_fragments: fragment_cut
-                                    .filter(|cut| start < *cut && *cut < end)
-                                    .map(|cut| cut - start),
-                                ..AribTextLimits::default()
-                            };
-                            let available = remaining_width.saturating_add(if reset_at_token {
-                                0
-                            } else {
-                                width
-                            });
-                            if let Ok((text, _, remaining)) = decode_arib_string_from_state(
-                                &input_prefix[start..end],
-                                ErrorPolicy::Strict,
-                                limits,
-                                state,
-                                available,
-                            ) {
-                                if !text.is_empty() {
-                                    out.truncate(output_start);
-                                    out.push_str(&text);
-                                    remaining_width = remaining.width;
-                                    remaining_line_breaks = remaining.line_breaks;
-                                    if remaining.width_exceeded {
-                                        hidden_from = Some(index + consumed);
-                                    }
-                                    diagnostic.replacement_count -= 1;
-                                    if let Some(entry) = diagnostic.entries.last_mut() {
-                                        entry.replacement_emitted = false;
-                                    }
-                                    if remaining.line_breaks_exceeded {
-                                        line_breaks_exceeded = true;
-                                        index += consumed;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        consumed
-                    }
+                    Ok((consumed, _)) => consumed,
                     Err(CsiError::UnclosedXcs) if clipped => break,
                     Err(CsiError::IncompleteAtEnd) if clipped_fragment => {
                         if fragment_cut.is_none() {
@@ -599,7 +543,7 @@ fn decode_arib_string_from_state(
                             CsiError::IncompleteAtEnd => bytes.len() - index,
                             CsiError::UnclosedXcs => input_prefix.len() - index,
                         };
-                        if !consume_width() {
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
                             index += consumed;
                             continue;
                         }
@@ -641,7 +585,7 @@ fn decode_arib_string_from_state(
                     state.middle_size,
                 ) {
                     Ok(consumed) => {
-                        if !consume_width() {
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
                             out.truncate(output_start);
                         }
                         consumed
@@ -654,11 +598,60 @@ fn decode_arib_string_from_state(
                         continue;
                     }
                     Err((error, consumed)) => {
-                        if !consume_width() {
-                            index = offset + consumed;
+                        let diagnostic_offset = if consumed == 0 { index } else { offset };
+                        let graphic_end = offset + consumed;
+                        if error == AribStringDecodeError::UnassignedGraphic
+                            && error_policy == ErrorPolicy::Replace
+                            && !hidden
+                        {
+                            let reset_before_xcs =
+                                reset_width_at.is_some_and(|boundary| graphic_end >= boundary);
+                            let width = if reset_before_xcs {
+                                width_limit
+                            } else {
+                                remaining_width
+                            };
+                            let limits = AribTextLimits {
+                                line_breaks: remaining_line_breaks,
+                                cut_between_fragments: fragment_cut
+                                    .filter(|cut| graphic_end < *cut)
+                                    .map(|cut| cut - graphic_end),
+                                ..AribTextLimits::default()
+                            };
+                            if let Some((length, text, budget)) = decode_xcs_alternative(
+                                &input_prefix[graphic_end..],
+                                limits,
+                                state,
+                                width,
+                            ) {
+                                diagnostic.record_entry(
+                                    bytes,
+                                    diagnostic_offset,
+                                    context,
+                                    "unassigned_graphic",
+                                    false,
+                                );
+                                out.push_str(&text);
+                                remaining_width = budget.width;
+                                remaining_line_breaks = budget.line_breaks;
+                                if reset_before_xcs {
+                                    reset_width_at = None;
+                                }
+                                index = graphic_end + length;
+                                if budget.width_exceeded {
+                                    hidden_from = Some(index);
+                                }
+                                if budget.line_breaks_exceeded {
+                                    line_breaks_exceeded = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
+                            index = graphic_end;
                             continue;
                         }
-                        let diagnostic_offset = if consumed == 0 { index } else { offset };
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeFailure {
                                 error,
@@ -680,9 +673,6 @@ fn decode_arib_string_from_state(
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
                         diagnostic.record_entry(bytes, diagnostic_offset, context, reason, true);
-                        if error == AribStringDecodeError::UnassignedGraphic {
-                            previous_unassigned = Some((offset + consumed, output_start));
-                        }
                         out.push('�');
                         consumed
                     }
@@ -691,7 +681,7 @@ fn decode_arib_string_from_state(
                 continue;
             }
             _ => {
-                if !consume_width() {
+                if !consume_width(&mut remaining_width, &mut hidden_from) {
                     index += 1;
                     continue;
                 }
@@ -726,6 +716,30 @@ fn decode_arib_string_from_state(
         line_breaks_exceeded,
     };
     Ok((out, diagnostic, budget))
+}
+
+// 未割当図形を置換する前に、直後のXCSを親の残り枠で評価する。
+fn decode_xcs_alternative(
+    bytes: &[u8],
+    mut limits: AribTextLimits,
+    state: InvocationState,
+    width: usize,
+) -> Option<(usize, String, RemainingTextBudget)> {
+    if !bytes.starts_with(b"\x9b0 f") {
+        return None;
+    }
+    let (consumed, alternative) = consume_csi_or_xcs(bytes, limits.cut_between_fragments).ok()?;
+    let range = alternative?;
+    limits.cut_between_fragments = limits
+        .cut_between_fragments
+        .filter(|cut| range.start < *cut && *cut < range.end)
+        .map(|cut| cut - range.start);
+    // 書字状態はコピーして渡し、代替表記の中に閉じる。
+    let (text, _, budget) =
+        decode_arib_string_from_state(&bytes[range], ErrorPolicy::Strict, limits, state, width)
+            .ok()?;
+    (!text.is_empty() || budget.width_exceeded || budget.line_breaks_exceeded)
+        .then_some((consumed, text, budget))
 }
 
 // ESCの中間バイトは0x20–0x2f、終端は0x30–0x7e。途中切れの後の制御は再評価する。
