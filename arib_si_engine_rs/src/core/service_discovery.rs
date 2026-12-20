@@ -4969,16 +4969,16 @@ mod semantic_facts_coverage_tests {
             .sdt_actual_transport_scopes
             .insert((0x0011, 0x0022));
         collector.section_trackers.insert(
-            (0x0010, 0x40, 0x0001, super::TRACKER_GLOBAL_SCOPE),
+            (0x0010, 0x40, key.1, super::TRACKER_GLOBAL_SCOPE),
             complete_tracker(),
         );
         collector
             .engine
             .nit_members
-            .entry((0x40, 0x0001))
+            .entry((0x40, key.1))
             .or_default()
             .transport_facts
-            .insert((0x0011, 0x0022), NitTransportFacts::default());
+            .insert((key.0, key.1), NitTransportFacts::default());
         collector
             .state()
             .semantic_facts_by_service
@@ -4994,6 +4994,7 @@ mod semantic_facts_coverage_tests {
         assert_eq!(facts.elementary_streams.len(), 1);
         assert_eq!(facts.elementary_streams[0].stream_type, 0x02);
         assert!(!facts.requires_cas);
+        assert!(!facts.missing_components.contains(&"NIT"));
     }
 
     fn assert_provider_data_accepts_cas_facts(facts: &ServiceSemanticFacts, accepted: bool) {
