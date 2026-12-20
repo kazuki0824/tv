@@ -1,4 +1,5 @@
 include!("arib_jis_x0208_table.rs");
+include!("arib_jis_x0213_table.rs");
 include!("arib_extended_graphic_table.rs");
 
 pub const ARIB_STRING_DECODER_SCOPE: &str = "mirakc_scope_non_caption_si_epg_only";
@@ -102,8 +103,15 @@ enum GraphicSet {
     Hiragana,
     Katakana,
     JisX0201Katakana,
-    Kanji,
+    Kanji(KanjiSet),
     AdditionalSymbols,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KanjiSet {
+    Legacy,
+    Plane1,
+    Plane2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,10 +146,10 @@ impl InvocationState {
 
 impl Default for InvocationState {
     fn default() -> Self {
-        // SI運用profileの従来8単位符号初期状態に合わせ、G0/GLはKanjiとする。
+        // SI運用profileの従来8単位符号初期状態に合わせ、G0/GLは漢字第1面とする。
         // G1は英数字、G2はひらがな、G3はカタカナ、GRはLS2R(G2)。
         Self {
-            g0: GraphicSet::Kanji,
+            g0: GraphicSet::Kanji(KanjiSet::Plane1),
             g1: GraphicSet::Alnum,
             g2: GraphicSet::Hiragana,
             g3: GraphicSet::Katakana,
@@ -165,7 +173,7 @@ fn decode_single_shift(
         GraphicSet::Hiragana => map_hiragana(first).to_string(),
         GraphicSet::Katakana => map_katakana(first).to_string(),
         GraphicSet::JisX0201Katakana => map_jis_x0201_katakana(first).to_string(),
-        GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
+        GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
             let second = *bytes
                 .get(index + 2)
                 .ok_or(AribStringDecodeError::TruncatedGraphic)?;
@@ -474,7 +482,7 @@ fn decode_arib_string_with_policy(
                 GraphicSet::Hiragana => out.push_str(map_hiragana(byte)),
                 GraphicSet::Katakana => out.push_str(map_katakana(byte)),
                 GraphicSet::JisX0201Katakana => out.push_str(map_jis_x0201_katakana(byte)),
-                GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
+                GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
                     let Some(next) = bytes.get(index + 1).copied() else {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeError::TruncatedGraphic);
@@ -538,7 +546,7 @@ fn decode_arib_string_with_policy(
                     GraphicSet::JisX0201Katakana => {
                         out.push_str(map_jis_x0201_katakana(normalized))
                     }
-                    GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
+                    GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
                         let Some(next) = bytes.get(index + 1).copied() else {
                             if error_policy == ErrorPolicy::Strict {
                                 return Err(AribStringDecodeError::TruncatedGraphic);
@@ -710,25 +718,25 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
                     state.g3 = GraphicSet::Hiragana;
                     3
                 }
-                (b'$', final_byte @ (b'B' | b'@' | b';')) => {
-                    state.g0 = two_byte_graphic_set(final_byte)?;
-                    3
-                }
-                (b'$', b'(') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
+                (b'$', b'(') => {
                     state.g0 = two_byte_graphic_set(bytes[3])?;
                     4
                 }
-                (b'$', b')') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
+                (b'$', b')') => {
                     state.g1 = two_byte_graphic_set(bytes[3])?;
                     4
                 }
-                (b'$', b'*') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
+                (b'$', b'*') => {
                     state.g2 = two_byte_graphic_set(bytes[3])?;
                     4
                 }
-                (b'$', b'+') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
+                (b'$', b'+') => {
                     state.g3 = two_byte_graphic_set(bytes[3])?;
                     4
+                }
+                (b'$', final_byte) => {
+                    state.g0 = two_byte_graphic_set(final_byte)?;
+                    3
                 }
                 _ => return Err(AribStringDecodeError::UnsupportedEscape),
             }
@@ -738,12 +746,14 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
 }
 
 fn is_two_byte_graphic(set: GraphicSet) -> bool {
-    matches!(set, GraphicSet::Kanji | GraphicSet::AdditionalSymbols)
+    matches!(set, GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols)
 }
 
 fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeError> {
     match final_byte {
-        b'B' | b'@' => Ok(GraphicSet::Kanji),
+        b'B' | b'@' => Ok(GraphicSet::Kanji(KanjiSet::Legacy)),
+        b'9' => Ok(GraphicSet::Kanji(KanjiSet::Plane1)),
+        b':' => Ok(GraphicSet::Kanji(KanjiSet::Plane2)),
         b';' => Ok(GraphicSet::AdditionalSymbols),
         _ => Err(AribStringDecodeError::UnsupportedEscape),
     }
@@ -751,7 +761,9 @@ fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeEr
 
 fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> &'static str {
     match set {
-        GraphicSet::Kanji => map_kanji(first, second),
+        GraphicSet::Kanji(KanjiSet::Legacy) => map_jis_x0208(first, second),
+        GraphicSet::Kanji(KanjiSet::Plane1) => map_jis_x0213(0, first, second),
+        GraphicSet::Kanji(KanjiSet::Plane2) => map_jis_x0213(1, first, second),
         GraphicSet::AdditionalSymbols => map_arib_additional_symbol(first, second),
         _ => "�",
     }
@@ -801,10 +813,6 @@ fn map_jis_x0201_katakana(byte: u8) -> &'static str {
         .get(usize::from(byte.saturating_sub(0x21)))
         .copied()
         .unwrap_or("�")
-}
-
-fn map_kanji(first: u8, second: u8) -> &'static str {
-    map_jis_x0208(first, second)
 }
 
 #[cfg(test)]
@@ -888,18 +896,22 @@ mod tests {
     }
 
     #[test]
-    fn jis_x0213_plane_designations_are_outside_si_profile() {
-        for bytes in [
-            &[0x1b, b'$', b'(', b'9', 0x21, 0x21][..],
-            &[0x1b, b'$', b'(', b':', 0x21, 0x21][..],
+    fn jis_x0213_plane_designations_select_distinct_two_byte_sets() {
+        for (bytes, expected) in [
+            (&b"\x24\x77"[..], "か\u{309a}"), // 初期G0は第1面
+            (&b"\x1b$9\x2e\x22"[..], "𠀋"),
+            (&b"\x1b$(9\x21\x21"[..], "　"),
+            (&b"\x1b$:\x21\x21"[..], "𠂉"),
+            (&b"\x1b$):\x0e\x21\x21"[..], "𠂉"), // LS1 → G1をGLに呼び出す
+            (&b"\x1b$*9\x19\x24\x77"[..], "か\u{309a}"), // SS2
+            (&b"\x1b$*:\xa1\xa1"[..], "𠂉"),     // 初期GRのG2を再指示
+            (&b"\x1b$+9\x1d\x24\x77"[..], "か\u{309a}"), // SS3
+            (&b"\x1b$+9\x1b|\xa4\xf7"[..], "か\u{309a}"), // LS3R
         ] {
-            assert_eq!(
-                decode_arib_string(bytes),
-                Err(AribStringDecodeError::UnsupportedEscape)
-            );
-            let (_decoded, diagnostic) = decode_arib_string_lossy(bytes);
-            assert_eq!(diagnostic.unsupported_escape_count, 1);
-            assert!(diagnostic.replacement_count >= 1);
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic, Default::default());
         }
     }
 

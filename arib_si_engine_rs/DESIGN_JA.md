@@ -32,7 +32,11 @@ strict APIとlossy APIはdesignation / invocation、graphic set、APR/SP/MSZ/NSZ
 
 ARIB適合性の規範対象と検証証拠の分離は `../開発規則.md` を正とする。本decoderがSI/EPG文字列として受理する符号profileは、対象放送方式に適用される現行日本語TR-B14 / TR-B15のSI運用規定を正とし、STD-B24が定義する汎用的な文字符号機能全体をSI/EPG入力能力へ自動的に昇格させない。STD-B10 / STD-B24は、当該SI運用profileから参照される構文、designation / invocation、文字集合、制御機能の意味を解釈する基礎規格として用いる。取得可能なARIB公式英語版を条項単位の検証証拠に用いる場合も、現行日本語原文との版差を未証明差分として残し、改定概要、版一覧、二次資料を未取得本文の具体規定の代用にしない。
 
-従来8単位符号のSI/EPG文字列は、TR-B14 / TR-B15のSI運用profileで定義された初期状態と使用文字集合を適用する。初期状態は G0=Kanji、G1=Alphanumeric、G2=Hiragana、G3=Katakana、GL=LS0(G0)、GR=LS2R(G2)、文字サイズ=NSZ とする。SI運用profileが使用しないMacro code set、DRCS code set、外字字形転送を正常なSI入力として要求しない。これらがSI/EPG入力に現れた場合、strict APIは規格外または未対応入力としてエラーにし、lossy APIだけが`U+FFFD`とoffset・理由付き診断へ変換する。STD-B24の汎用Macro展開器、DRCS renderer、字幕組版機能を本crateのSI decoder capabilityとして設計しない。
+従来8単位符号のSI/EPG文字列は、TR-B14 / TR-B15のSI運用profileで定義された初期状態と使用文字集合を適用する。初期状態は G0=JIS互換漢字第1面、G1=Alphanumeric、G2=Hiragana、G3=Katakana、GL=LS0(G0)、GR=LS2R(G2)、文字サイズ=NSZ とする。SI運用profileが使用しないMacro code set、DRCS code set、外字字形転送を正常なSI入力として要求しない。これらがSI/EPG入力に現れた場合、strict APIは規格外または未対応入力としてエラーにし、lossy APIだけが`U+FFFD`とoffset・理由付き診断へ変換する。STD-B24の汎用Macro展開器、DRCS renderer、字幕組版機能を本crateのSI decoder capabilityとして設計しない。
+
+2バイト集合指定の終端 `0x39` と `0x3a` は、それぞれ JIS X 0213:2004 第1面と第2面を指定先のG集合に設定する。GL/GRの呼出先はG集合番号のまま維持し、SS2/SS3でも指定された面の2バイトを復号する。従来の漢字集合指定 `0x42` / `0x40` と追加記号指定 `0x3b` は各既存表を参照する。条項の検証証拠は [ARIB TR-B15 4.6-E1 第4編 §4.1–4.3](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=31) と [ARIB STD-B24 5.1-E2 第1編 §7.1.1.3](https://www.arib.or.jp/english/html/overview/doc/6-STD-B24v5_1-1p3-E2.pdf#page=51) の公式英語本文で、現行日本語原文との差分は未証明である。
+
+漢字面のUnicode対応は Project X0213 の [2009-05-03 対応表](https://x0213.org/codetable/jisx0213-2004-std.txt) から生成する。合成文字のUnicode列を保持し、全角形の指定がある記号はその形を使う。既存の共通記号 `￣`、`―`、`￥` は表示上の対応を維持する。更新時は上記テキスト（SHA-256 `388ae7822cbf0aecff09b8466dd630ea343673d01a3c7df9d61947ad1ad5b2dd`）を入力し、モジュールのディレクトリで `rustc --edition=2021 codegen/jis_x0213.rs -o /tmp/jis_x0213` と `/tmp/jis_x0213 jisx0213-2004-std.txt src/core/arib_jis_x0213.bin` を実行する。
 
 SI運用profileで使用するAPR、SP、MSZ、NSZは、未対応制御ではなく正常なSI/EPG入力として受理する。APRはoperation positionで改行を発生させ、SPは空白を出力する。MSZはmiddle size（半角）へ、NSZはstandard size（全角）へ文字サイズ状態を切り替える。MSZを指定できる対象はSI運用profileの制約に従い、alphanumeric characterとspaceに限定し、対象外の文字へMSZを適用する入力はstrict APIでエラー、lossy APIで置換とoffset・理由付き診断にする。LS0 / LS1 / SS2 / SS3 / ESCは後記designation / invocation契約、XCS(CSI)は後記CSI / XCS契約に従う。
 
@@ -44,8 +48,8 @@ XCS の実装方針は、実装上の先例として `xtne6f/EDCB` の `work-plu
 
 | 項目 | 対応境界 |
 |---|---|
-| 初期状態 | 対象放送方式のSI運用profileに従い、従来8単位符号では G0=Kanji、G1=Alphanumeric、G2=Hiragana、G3=Katakana、GL=LS0(G0)、GR=LS2R(G2)、NSZ |
-| 文字集合 | SI/EPG運用profileで使用するKanji、Alphanumeric、Hiragana、Katakana、追加記号だけを正常な文字入力として扱う |
+| 初期状態 | 対象放送方式のSI運用profileに従い、従来8単位符号では G0=JIS互換漢字第1面、G1=Alphanumeric、G2=Hiragana、G3=Katakana、GL=LS0(G0)、GR=LS2R(G2)、NSZ |
+| 文字集合 | SI/EPG運用profileで使用する漢字、JIS互換漢字第1面・第2面、Alphanumeric、Hiragana、Katakana、追加記号を正常な文字入力として扱う |
 | designation / invocation | SI運用profileで使用可能な文字集合を選択するために必要なESC designation、LS/SS invocationだけを受理し、汎用STD-B24 capabilityを理由に使用禁止集合へ遷移しない |
 | SI control (APR / SP / MSZ / NSZ) | APR、SP、MSZ、NSZを正常なSI controlとして受理する。APRは改行、SPは空白、MSZはmiddle size（半角）、NSZはstandard size（全角）として扱う。MSZの適用対象はSI運用profileで許可されたalphanumeric characterとspaceに限定する |
 | Macro | SI運用profileで使用しない。Macro code setを正常なSI/EPG入力能力として宣言せず、出現時はstrictでエラー、lossyで置換と診断にする |
