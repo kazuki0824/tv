@@ -2243,7 +2243,8 @@ class PlaybackPipeline(
                 LogTags.TIS,
                 "PLAYBACK_CODEC_INPUT_RETURN sessionId=$sessionId generation=$generation index=${callback.index} " +
                     "ptsUs=${sample.presentationTimeUs} queueStartedNs=${sample.queueStartedNs} " +
-                    "queueUs=${sample.queueDurationNs / 1_000L} returnNs=$returnNs ownerWaitNs=$ownerWaitNs returnedCount=$count",
+                    "queueUs=${sample.queueDurationNs / 1_000L} returnNs=$returnNs " +
+                    "ownerWaitNs=$ownerWaitNs returnedCount=$count",
             )
         }
 

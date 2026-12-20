@@ -1431,15 +1431,7 @@ class MaleicacidLiveSession(
                     android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
                     if (playbackRetryTask !== reservation) return@enqueueSessionAction
                     playbackRetryTask = null
-                    val skipped =
-                        when {
-                            releaseOnce.get() -> "released"
-                            tuneGeneration != currentGeneration -> "generation_changed"
-                            playbackState != failed -> "state_changed"
-                            failed.signature.videoPid != null && surface?.isValid != true -> "surface_invalid"
-                            frontendSignalUnavailable -> "frontend_unavailable"
-                            else -> null
-                        }
+                    val skipped = playbackRetrySkipCause(failed, tuneGeneration)
                     if (skipped != null) {
                         android.util.Log.d(tag, "$diagnostic stage=skipped cause=$skipped")
                         return@enqueueSessionAction
@@ -1458,6 +1450,19 @@ class MaleicacidLiveSession(
         android.util.Log.d(tag, "$diagnostic stage=scheduled delayMs=$RECOVERABLE_PLAYBACK_RETRY_DELAY_MS")
         return true
     }
+
+    private fun playbackRetrySkipCause(
+        failed: PlaybackStartState.Failed,
+        tuneGeneration: Long,
+    ): String? =
+        when {
+            releaseOnce.get() -> "released"
+            tuneGeneration != currentGeneration -> "generation_changed"
+            playbackState != failed -> "state_changed"
+            failed.signature.videoPid != null && surface?.isValid != true -> "surface_invalid"
+            frontendSignalUnavailable -> "frontend_unavailable"
+            else -> null
+        }
 
     private fun stopPlaybackForBlockedContent(rating: TvContentRating) {
         notifyContentBlocked(rating)

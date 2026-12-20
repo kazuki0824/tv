@@ -174,12 +174,13 @@ class TunerController(
                         if (!ingest.recordInputDeliveryLoss(pid, tableId)) return
                         actualDeliveryLossDiagnostic(ingest)
                     } else {
-                        if (preparingSectionGeneration == generation &&
-                            (
-                                (pid == TsPid.NIT && tableId == NIT_ACTUAL) ||
-                                    (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
-                            )
-                        ) {
+                        val actualTable =
+                            when (pid) {
+                                TsPid.NIT -> tableId == NIT_ACTUAL
+                                TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
+                                else -> false
+                            }
+                        if (preparingSectionGeneration == generation && actualTable) {
                             val key = pid to tableId
                             val previous = preparingActualLosses[key]?.count ?: 0
                             preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
