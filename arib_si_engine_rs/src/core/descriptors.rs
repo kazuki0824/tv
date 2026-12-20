@@ -710,18 +710,7 @@ fn parse_extended_event_fragments(
     for language_code in language_order {
         let mut fragments = by_language.remove(&language_code).unwrap_or_default();
         fragments.sort_by_key(|fragment| fragment.descriptor_number);
-        let first = &fragments[0];
-        let sequence_ok = usize::from(first.last_descriptor_number) + 1 == fragments.len()
-            && fragments.iter().enumerate().all(|(number, fragment)| {
-                fragment.last_descriptor_number == first.last_descriptor_number
-                    && usize::from(fragment.descriptor_number) == number
-            });
-        if !sequence_ok {
-            mark_extended_event_incomplete(
-                first,
-                out,
-                "記述子番号に欠落、重複または終端番号の不一致があります",
-            );
+        if !validate_extended_event_numbering(&fragments, out) {
             continue;
         }
 
@@ -754,6 +743,74 @@ fn parse_extended_event_fragments(
         }
         finish_extended_event_item(pending_item, satellite, out);
     }
+}
+
+fn validate_extended_event_numbering(
+    fragments: &[ExtendedEventFragment],
+    out: &mut EventDescriptors,
+) -> bool {
+    let Some(first) = fragments.first() else {
+        return false;
+    };
+    let last = first.last_descriptor_number;
+    for fragment in fragments {
+        if fragment.descriptor_number > fragment.last_descriptor_number {
+            mark_extended_event_incomplete(
+                fragment,
+                out,
+                &format!(
+                    "番号が範囲外です last_descriptor_number={}",
+                    fragment.last_descriptor_number
+                ),
+            );
+            return false;
+        }
+        if fragment.last_descriptor_number != last {
+            mark_extended_event_incomplete(
+                fragment,
+                out,
+                &format!("終端番号が一致しません last_descriptor_number={} expected_last_descriptor_number={last}", fragment.last_descriptor_number),
+            );
+            return false;
+        }
+    }
+    for pair in fragments.windows(2) {
+        if pair[0].descriptor_number == pair[1].descriptor_number {
+            mark_extended_event_incomplete(&pair[1], out, "番号が重複しています");
+            return false;
+        }
+    }
+
+    let missing = (0..=last)
+        .zip(fragments.iter().map(Some).chain(std::iter::repeat(None)))
+        .find(|(number, fragment)| {
+            !fragment.is_some_and(|fragment| fragment.descriptor_number == *number)
+        });
+    if let Some((number, following)) = missing {
+        let offset = following.map_or_else(
+            || {
+                fragments
+                    .iter()
+                    .map(|fragment| fragment.descriptor_offset + 2 + fragment.declared_length)
+                    .max()
+                    .unwrap_or(first.descriptor_offset)
+            },
+            |fragment| fragment.descriptor_offset,
+        );
+        out.incomplete_extended_languages
+            .insert(first.language_code.clone());
+        out.diagnostics.push(descriptor_diagnostic_from_prefix(
+            DescriptorParseStatus::UnsupportedValue,
+            0x4e,
+            offset,
+            0,
+            0,
+            std::iter::empty(),
+            &format!("extended_event_descriptorの番号が欠落しています language={} missing_descriptor_number={number} last_descriptor_number={last}", first.language_code),
+        ));
+        return false;
+    }
+    true
 }
 
 fn mark_extended_event_incomplete(
@@ -1206,8 +1263,12 @@ fn parse_component_descriptor(
     if body.len() < 6 {
         return Err(DescriptorParseStatus::MalformedLength);
     }
+    let stream_content = body[0] & 0x0f;
+    if stream_content != 1 {
+        return Err(DescriptorParseStatus::UnsupportedValue);
+    }
     Ok(ComponentDescriptor {
-        stream_content: body[0] & 0x0f,
+        stream_content,
         component_type: body[1],
         component_tag: body[2],
         language_code: validated_language(&body[3..6])?,
@@ -1235,6 +1296,11 @@ fn parse_audio_component_descriptor(
     if body.len() < 9 {
         return Err(DescriptorParseStatus::MalformedLength);
     }
+    let stream_content = body[0] & 0x0f;
+    let stream_type = body[3];
+    if stream_content != 2 || stream_type != 0x0f {
+        return Err(DescriptorParseStatus::UnsupportedValue);
+    }
     let flags = body[5];
     let second_language = (flags & 0x80) != 0;
     let mut cursor = 9usize;
@@ -1248,10 +1314,10 @@ fn parse_audio_component_descriptor(
         None
     };
     Ok(AudioComponentDescriptor {
-        stream_content: body[0] & 0x0f,
+        stream_content,
         component_type: body[1],
         component_tag: body[2],
-        stream_type: body[3],
+        stream_type,
         simulcast_group_tag: body[4],
         es_multi_lingual_flag: second_language,
         main_component_flag: (flags & 0x40) != 0,
@@ -2107,52 +2173,51 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn extended_event_continuation_diagnostic_points_to_the_failing_descriptor() {
-        let first = extended_item(0x01, b"jpn", b"\x0eA", b"\x0eB");
-        let continuation = extended_item(0x11, b"jpn", b"", b"\x1b");
-        for (bytes, offset) in [
-            ([first.as_slice(), &continuation].concat(), first.len()),
-            ([continuation.as_slice(), &first].concat(), 0),
-        ] {
-            let parsed = parse_terrestrial_event_descriptors(&bytes);
-            assert!(parsed.incomplete_extended_languages.contains("jpn"));
-            let [diagnostic] = parsed.diagnostics.as_slice() else {
-                panic!("継続側の診断は1件");
-            };
-            assert_eq!(diagnostic.offset, offset);
-            assert_eq!(diagnostic.raw_prefix, continuation);
-            assert!(diagnostic.message.contains("descriptor_number=1"));
-            assert!(diagnostic
-                .message
-                .contains(&format!("field_offset={}", offset + 9)));
-        }
-    }
-
-    #[test]
-    fn extended_event_continuation_diagnostic_can_point_to_either_descriptor() {
         for (first_text, second_text, first_is_invalid) in [
             (&b"\x0eB\x1b"[..], &b"\x0eC"[..], true),
             (&b"\x0eB"[..], &b"\x1b"[..], false),
         ] {
             let first = extended_item(0x01, b"jpn", b"\x0eA", first_text);
             let second = extended_item(0x11, b"jpn", b"", second_text);
-            let bytes = [first.as_slice(), &second].concat();
-            let parsed = parse_terrestrial_event_descriptors(&bytes);
-            let [diagnostic] = parsed.diagnostics.as_slice() else {
-                panic!("異常を含む記述子の診断は1件");
-            };
-            let (fragment, offset, code_offset, number) = if first_is_invalid {
-                (&first, 0, 13, 0)
-            } else {
-                (&second, first.len(), first.len() + 9, 1)
-            };
-            assert_eq!(diagnostic.offset, offset);
-            assert_eq!(&diagnostic.raw_prefix, fragment);
-            assert!(diagnostic
-                .message
-                .contains(&format!("descriptor_number={number}")));
-            assert!(diagnostic
-                .message
-                .contains(&format!("code_offset={code_offset}")));
+            for reverse in [false, true] {
+                let (ordered, first_offset, second_offset) = if reverse {
+                    ([second.as_slice(), &first], second.len(), 0)
+                } else {
+                    ([first.as_slice(), &second], 0, first.len())
+                };
+                let parsed = parse_terrestrial_event_descriptors(&ordered.concat());
+                assert!(parsed.incomplete_extended_languages.contains("jpn"));
+                assert!(parsed.extended_items.is_empty());
+                let [diagnostic] = parsed.diagnostics.as_slice() else {
+                    panic!("異常を含む記述子の診断は1件");
+                };
+                let (fragment, offset, field_offset, code_offset, number) = if first_is_invalid {
+                    (
+                        &first,
+                        first_offset,
+                        first_offset + 11,
+                        first_offset + 13,
+                        0,
+                    )
+                } else {
+                    (
+                        &second,
+                        second_offset,
+                        second_offset + 9,
+                        second_offset + 9,
+                        1,
+                    )
+                };
+                assert_eq!(diagnostic.offset, offset);
+                assert_eq!(&diagnostic.raw_prefix, fragment);
+                for (label, expected) in [
+                    ("descriptor_number", number),
+                    ("field_offset", field_offset),
+                    ("code_offset", code_offset),
+                ] {
+                    assert!(diagnostic.message.contains(&format!("{label}={expected}")));
+                }
+            }
         }
     }
 
@@ -2236,20 +2301,25 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn extended_event_item_can_split_inside_a_kanji_or_control() {
-        for (left, right, expected) in [
-            (&b"\x1b$9\x4d"[..], &b"\x51"[..], "用"),
-            (&b"\x1b$"[..], &b"9\x4d\x51"[..], "用"),
-        ] {
-            let mut bytes = extended_item(0x11, b"jpn", b"", right);
-            bytes.extend(extended_item(0x01, b"jpn", b"\x0eA", left));
-            let parsed = parse_terrestrial_event_descriptors(&bytes);
-            assert!(parsed.diagnostics.is_empty());
-            assert!(parsed.incomplete_extended_languages.is_empty());
-            let [item] = parsed.extended_items.as_slice() else {
-                panic!("expected one continued item");
-            };
-            assert_eq!(item.item_description, "A");
-            assert_eq!(item.item_text, expected);
+        let text = b"\x89\x23A\x8a\x1b$:\x21\x21\x1b$+9\x1b|\xa4\xf7";
+        for onid in [0x0004, 0x7fe0] {
+            for split in 1..text.len() {
+                let first = extended_item(0x01, b"jpn", b"\x0eA", &text[..split]);
+                let second = extended_item(0x11, b"jpn", b"", &text[split..]);
+                for descriptors in [[first.as_slice(), &second], [second.as_slice(), &first]] {
+                    let parsed = parse_event_descriptors(&descriptors.concat(), onid);
+                    assert!(
+                        parsed.diagnostics.is_empty(),
+                        "onid={onid:#x} split={split}"
+                    );
+                    assert!(parsed.incomplete_extended_languages.is_empty());
+                    let [item] = parsed.extended_items.as_slice() else {
+                        panic!("継続項目は1件");
+                    };
+                    assert_eq!(item.item_description, "A");
+                    assert_eq!(item.item_text, "A𠂉か\u{309a}");
+                }
+            }
         }
 
         for (control, expected) in [
@@ -2470,7 +2540,7 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn audio_component_sampling_rate_ignores_reserved_lsb() {
-        let body = [0x20, 0x03, 0x08, 0x0f, 0x00, 0b0101_1111, b'j', b'p', b'n'];
+        let body = [0x22, 0x03, 0x08, 0x0f, 0x00, 0b0101_1111, b'j', b'p', b'n'];
         let mut diagnostics = EventDescriptors::default();
         let parsed =
             parse_audio_component_descriptor(&body, &mut diagnostics, 0xc4, 0, body.len()).unwrap();
@@ -2708,8 +2778,9 @@ mod r51_descriptor_coverage_tests {
                 char_boundary.push(0xf4);
                 let mut byte_boundary = vec![0x0f; byte_count];
                 byte_boundary[0] = 0xa2;
+                byte_boundary[byte_count - 1] = 0xa2;
                 byte_boundary.push(0xf4);
-                for (text, expected) in [(char_boundary, char_count), (byte_boundary, 1)] {
+                for (text, expected) in [(char_boundary, char_count), (byte_boundary, 2)] {
                     let body = [header, &text].concat();
                     let parsed = parse_event_descriptors(&descriptor(tag, &body), onid);
                     let name = match tag {
@@ -2836,20 +2907,64 @@ mod r51_descriptor_coverage_tests {
     }
 
     #[test]
-    fn malformed_extended_event_sequence_does_not_project_text_or_items() {
-        let text = arib_alnum(b"AB");
-        let mut first = vec![0x00, b'j', b'p', b'n', 0x00, text.len() as u8];
-        first.extend_from_slice(&text);
-        let mut second = vec![0x20, b'j', b'p', b'n', 0x00, text.len() as u8];
-        second.extend_from_slice(&text);
-        let mut bytes = descriptor(0x4e, &first);
-        bytes.extend_from_slice(&descriptor(0x4e, &second));
-        let parsed = parse_terrestrial_event_descriptors(&bytes);
-        assert!(parsed.extended_items.is_empty());
-        assert!(parsed
-            .diagnostics
-            .iter()
-            .any(|d| d.parse_status == DescriptorParseStatus::UnsupportedValue));
+    fn extended_event_sequence_validates_each_number_for_each_language() {
+        let english = extended_item(0, b"eng", b"\x0eC", b"\x0eD");
+        for (numbers, error) in [
+            ([0x01, 0x11], None),
+            ([0x02, 0x12], Some(("missing_descriptor_number=2", false))),
+            ([0x01, 0x12], Some(("last_descriptor_number=2", true))),
+            ([0x01, 0x01], Some(("番号が重複", true))),
+            ([0x01, 0x21], Some(("番号が範囲外", true))),
+            ([0x02, 0x22], Some(("missing_descriptor_number=1", false))),
+        ] {
+            let first = extended_item(numbers[0], b"jpn", b"\x0eA", b"\x0eB");
+            let second = extended_item(numbers[1], b"jpn", b"\x0eE", b"\x0eF");
+            for reverse in [false, true] {
+                let (left, right) = if reverse {
+                    (&second, &first)
+                } else {
+                    (&first, &second)
+                };
+                let bytes = [left.as_slice(), &english, right].concat();
+                let parsed = parse_terrestrial_event_descriptors(&bytes);
+                let items = |lang| {
+                    parsed
+                        .extended_items
+                        .iter()
+                        .filter(|item| item.language_code == lang)
+                        .map(|item| (item.item_description.as_str(), item.item_text.as_str()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(items("eng"), [("C", "D")]);
+                if let Some((message, offending_fragment)) = error {
+                    assert!(items("jpn").is_empty());
+                    assert!(parsed.incomplete_extended_languages.contains("jpn"));
+                    let [diagnostic] = parsed.diagnostics.as_slice() else {
+                        panic!("番号列の診断は1件");
+                    };
+                    assert_eq!(
+                        diagnostic.parse_status,
+                        DescriptorParseStatus::UnsupportedValue
+                    );
+                    assert!(diagnostic.message.contains(message));
+                    if offending_fragment {
+                        let (fragment, offset) = if reverse && numbers[0] != numbers[1] {
+                            (left, 0)
+                        } else {
+                            (right, left.len() + english.len())
+                        };
+                        assert_eq!(diagnostic.offset, offset);
+                        assert_eq!(&diagnostic.raw_prefix, fragment);
+                    } else {
+                        assert!(diagnostic.raw_prefix.is_empty());
+                    }
+                } else {
+                    assert_eq!(items("jpn"), [("A", "B"), ("E", "F")]);
+                    assert!(parsed.incomplete_extended_languages.is_empty());
+                    assert!(parsed.diagnostics.is_empty());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2861,7 +2976,7 @@ mod r51_descriptor_coverage_tests {
 
         let parsed = parse_terrestrial_event_descriptors(&descriptor(
             0xc4,
-            &[0x20, 0x03, 0x08, 0x0f, 0x00, 0x80, b'j', b'p', b'n'],
+            &[0x22, 0x03, 0x08, 0x0f, 0x00, 0x80, b'j', b'p', b'n'],
         ));
         assert!(parsed.audio_components.is_empty());
         assert!(parsed.diagnostics.iter().any(|d| d.descriptor_tag == 0xc4

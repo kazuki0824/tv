@@ -973,6 +973,7 @@ mod tests {
             (b'9', 0x24, 0x77, "か\u{309a}"),
             (b':', 0x21, 0x21, "𠂉"),
             (b':', 0x7e, 0x76, "𪚲"),
+            (b';', 0x7a, 0x56, "🈑"),
         ] {
             for (designation, invocation, bias) in [
                 (b'(', &b""[..], 0),
@@ -1003,7 +1004,18 @@ mod tests {
     }
 
     #[test]
-    fn jis_x0213_plane_two_omits_empty_rows_without_shifting_later_rows() {
+    fn single_shift_returns_to_the_previous_gl_set() {
+        for bytes in [b"\x0e\x1b$+9\x1d?MB", b"\x0e\x1b$*9\x19?MB"] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), "人B");
+            assert_eq!(
+                decode_arib_string_lossy(bytes),
+                ("人B".into(), Default::default())
+            );
+        }
+    }
+
+    #[test]
+    fn kanji_and_additional_symbols_keep_unassigned_cells_distinct() {
         assert_eq!(decode_arib_string(b"\x1b$:\x7e\x76").unwrap(), "𪚲");
         for (bytes, offset) in [
             (&b"\x1b$9\x24\x7c"[..], 3), // 第1面の未割当セル
@@ -1011,6 +1023,7 @@ mod tests {
             (&b"\x1b$:\x7e\x7e"[..], 3), // 第2面の割当済み行内の空きセル
             (&b"\x1b$*:\xa2\xa1"[..], 4),
             (&b"\x1b$*:\x19\x22\x21"[..], 5),
+            (&b"\x1b$;\x77\x21"[..], 3), // 追加記号の未割当セル
         ] {
             assert_eq!(
                 decode_arib_string(bytes),

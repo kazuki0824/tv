@@ -323,7 +323,7 @@ fn civil_to_unix_millis(
 #[cfg(test)]
 mod eit_scope_contract_tests {
     use super::{classify_table_id, parse_eit_section_facts, EitScope, H_EIT_PID};
-    use crate::descriptors::event_provider_fields;
+    use crate::descriptors::{event_provider_fields, DescriptorParseStatus};
     use crate::sections::{crc32_mpeg, section_crc_valid};
 
     #[test]
@@ -607,6 +607,51 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn invalid_component_fields_do_not_publish_their_text() {
+        let video = b"\x50\x08\xf1\xb3\x01jpn\x0eB";
+        let audio = b"\xc4\x0b\xf2\x03\x10\x0f\xff\x4feng\x0eB";
+        for onid in [0x0004, 0x7fe0] {
+            for (invalid, valid) in [
+                (&b"\x50\x0b\xff\xb3\x00jpn\x1b$9?M"[..], video.as_slice()),
+                (
+                    &b"\xc4\x0e\xff\x03\x10\x0f\xff\x4feng\x1b$9?M"[..],
+                    audio.as_slice(),
+                ),
+                (
+                    &b"\xc4\x0e\xf2\x03\x10\xff\xff\x4feng\x1b$9?M"[..],
+                    audio.as_slice(),
+                ),
+            ] {
+                let bytes = extended_event_section(onid, &[invalid, valid].concat());
+                let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
+                assert!(facts.event_loop_complete);
+                let [event] = facts.events.as_slice() else {
+                    panic!("後続の有効な記述子を含む番組は公開される");
+                };
+                if invalid[0] == 0x50 {
+                    let [component] = event.descriptors.components.as_slice() else {
+                        panic!("有効な映像記述子は1件");
+                    };
+                    assert_eq!(component.text, "B");
+                } else {
+                    let [component] = event.descriptors.audio_components.as_slice() else {
+                        panic!("有効な音声記述子は1件");
+                    };
+                    assert_eq!(component.text, "B");
+                }
+                let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                    panic!("無効な固定欄の診断は1件");
+                };
+                assert_eq!(
+                    diagnostic.parse_status,
+                    DescriptorParseStatus::UnsupportedValue
+                );
+                assert_eq!(diagnostic.raw_prefix, invalid);
+            }
+        }
+    }
+
+    #[test]
     fn extended_item_limits_follow_the_originating_network() {
         use crate::descriptors::extended_item;
         for (onid, limit) in [
@@ -615,32 +660,32 @@ mod eit_scope_contract_tests {
             (0x0007, 200),
             (0x7fe0, 220),
         ] {
-            let item_name = [b"\x0e".as_slice(), &[b'A'; 16]].concat();
-            for oversized in [false, true] {
-                let mut head = vec![0x0f; limit - 1 + usize::from(oversized)];
-                head.push(0x3f);
-                let mut tail = vec![0x4d];
-                tail.extend(vec![0x0f; limit - 1]);
-                tail.push(b'?');
-                let descriptors = [
-                    extended_item(0x01, b"jpn", &item_name, &head),
-                    extended_item(0x11, b"jpn", b"", &tail),
-                ]
-                .concat();
-                let bytes = extended_event_section(onid, &descriptors);
-                let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
-                assert!(facts.event_loop_complete);
-                let descriptors = &facts.events[0].descriptors;
-                if oversized {
-                    assert!(descriptors.extended_items.is_empty());
-                    assert!(descriptors.incomplete_extended_languages.contains("jpn"));
-                } else {
-                    assert_eq!(
-                        descriptors.extended_items[0].item_description,
-                        "A".repeat(8)
-                    );
-                    assert_eq!(descriptors.extended_items[0].item_text, "人");
-                    assert!(descriptors.incomplete_extended_languages.is_empty());
+            let width_boundary = [b"\x0e".as_slice(), &[b'A'; 16]].concat();
+            let byte_boundary = [[0x0f; 14].as_slice(), b"?M\xf4"].concat();
+            for (item_name, expected) in [(width_boundary, "AAAAAAAA"), (byte_boundary, "人")] {
+                for oversized in [false, true] {
+                    let mut head = vec![0x0f; limit - 1 + usize::from(oversized)];
+                    head.push(0x3f);
+                    let mut tail = vec![0x4d];
+                    tail.extend(vec![0x0f; limit - 1]);
+                    tail.push(b'?');
+                    let descriptors = [
+                        extended_item(0x01, b"jpn", &item_name, &head),
+                        extended_item(0x11, b"jpn", b"", &tail),
+                    ]
+                    .concat();
+                    let bytes = extended_event_section(onid, &descriptors);
+                    let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
+                    assert!(facts.event_loop_complete);
+                    let descriptors = &facts.events[0].descriptors;
+                    if oversized {
+                        assert!(descriptors.extended_items.is_empty());
+                        assert!(descriptors.incomplete_extended_languages.contains("jpn"));
+                    } else {
+                        assert_eq!(descriptors.extended_items[0].item_description, expected);
+                        assert_eq!(descriptors.extended_items[0].item_text, "人");
+                        assert!(descriptors.incomplete_extended_languages.is_empty());
+                    }
                 }
             }
         }
@@ -680,6 +725,16 @@ mod eit_scope_contract_tests {
                 &b"?M"[..],
                 format!("{}あああああ人", "人".repeat(95)),
             ),
+            (
+                [[0xa2; 100].as_slice(), b"\x1b$X\x0e"].concat(),
+                &b"B"[..],
+                format!("{}B", "あ".repeat(100)),
+            ),
+            (
+                [[0xa2; 100].as_slice(), b"\x9b1 f\x0e"].concat(),
+                &b"B"[..],
+                format!("{}B", "あ".repeat(100)),
+            ),
         ] {
             let descriptors = [
                 extended_item(0x01, b"jpn", b"\x0eA", &head),
@@ -697,18 +752,29 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
-    fn terrestrial_item_does_not_spend_continuation_width_on_a_clipped_symbol() {
+    fn clipped_item_symbol_does_not_consume_continuation_width() {
         use crate::descriptors::extended_item;
         let near_width_limit =
             [[0xa2; 199].as_slice(), b"\x89\x0eA\x8a", &[0x0f; 16], b"?M"].concat();
-        let split_only = [b"?M".as_slice(), &[0x0f; 217], b"?M"].concat();
-        for (head, tail, expected) in [
+        for (onid, head, tail, expected) in [
             (
+                0x7fe0,
                 near_width_limit,
                 &b"\x89\x0eB"[..],
                 format!("{}AB", "あ".repeat(199)),
             ),
-            (split_only, &b"?M"[..], "人人".to_string()),
+            (
+                0x7fe0,
+                [b"?M".as_slice(), &[0x0f; 217], b"?M"].concat(),
+                &b"?M"[..],
+                "人人".to_string(),
+            ),
+            (
+                0x0004,
+                [b"?M".as_slice(), &[0x0f; 197], b"?M"].concat(),
+                &b"?M"[..],
+                "人人".to_string(),
+            ),
         ] {
             let first = extended_item(0x01, b"jpn", b"\x0eA", &head);
             let second = extended_item(0x11, b"jpn", b"", tail);
@@ -716,7 +782,7 @@ mod eit_scope_contract_tests {
                 [first.as_slice(), &second].concat(),
                 [second.as_slice(), &first].concat(),
             ] {
-                let bytes = extended_event_section(0x7fe0, &descriptors);
+                let bytes = extended_event_section(onid, &descriptors);
                 let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
                 let descriptors = &facts.events[0].descriptors;
                 assert!(descriptors.diagnostics.is_empty());
