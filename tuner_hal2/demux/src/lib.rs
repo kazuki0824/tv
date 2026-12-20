@@ -55,8 +55,8 @@ pub use config::{
 pub use parser::packet_pipeline::{
     PacketDescramblePolicyFailure, PacketPid, PipelineAssemblySuppressionReason,
     PipelineBoundaryReason, PipelineDeliveryAction, PipelineDiagnostic, PipelineDiagnosticCounters,
-    PipelineDiagnosticPidContext, PipelineGeneratedEvent, PipelineReport, PipelineResetReport,
-    TsPacketValidationError, ValidatedTsPacket,
+    PipelineDiagnosticPidContext, PipelineDropReason, PipelineGeneratedEvent, PipelineReport,
+    PipelineResetReport, TsPacketValidationError, ValidatedTsPacket,
 };
 pub use parser::record_index::{
     supported_record_sc_index_mask, supported_record_ts_index_mask, TsRecordEventData,

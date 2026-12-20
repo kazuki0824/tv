@@ -775,7 +775,10 @@ mod pes_flush_tests {
 
 #[cfg(test)]
 mod pes_optional_header_contract_tests {
-    use super::{packet_pid_for_test, parse_pes_header, PesAssembler};
+    use super::{
+        packet_pid_for_test, parse_pes_header, parse_pes_header_status, PesAssembler,
+        PesHeaderError, PesHeaderParseStatus,
+    };
 
     fn pes_with_optional(
         stream_id: u8,
@@ -825,6 +828,24 @@ mod pes_optional_header_contract_tests {
         [0x11, 0x00, 0x01, 0x00, 0x01]
     }
 
+    fn assert_header_error(bytes: &[u8], expected: PesHeaderError) {
+        match parse_pes_header_status(bytes) {
+            PesHeaderParseStatus::Malformed(actual) => assert_eq!(actual, expected),
+            _ => panic!("ヘッダー異常が必要です: {expected:?}"),
+        }
+    }
+
+    #[test]
+    fn declared_length_and_timestamp_shortage_have_distinct_errors() {
+        let mut short_packet_length =
+            pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field(), &[0xaa]);
+        short_packet_length[5] = 7;
+        assert_header_error(&short_packet_length, PesHeaderError::PacketLength);
+
+        let short_timestamp = pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field()[..4], &[0xaa]);
+        assert_header_error(&short_timestamp, PesHeaderError::ShortTimestampFields);
+    }
+
     #[test]
     fn c06_accepts_optional_header_marker_pattern_for_video_stream() {
         let bytes = pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field(), &[0xaa]);
@@ -834,13 +855,13 @@ mod pes_optional_header_contract_tests {
     #[test]
     fn c06_rejects_invalid_optional_header_marker_pattern() {
         let bytes = pes_with_optional(0xe0, 0x40, 0x80, &pts_only_field(), &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::FixedFlags);
     }
 
     #[test]
     fn c06_rejects_forbidden_pts_dts_flags() {
         let bytes = pes_with_optional(0xe0, 0x80, 0x40, &[], &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::ForbiddenPtsDtsFlags);
     }
 
     #[test]
@@ -889,7 +910,7 @@ mod pes_optional_header_contract_tests {
         header.extend_from_slice(&pts_dts_pts_field());
         header.extend_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01]);
         let bytes = pes_with_optional(0xe0, 0x80, 0xc0, &header, &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::InvalidDts);
     }
 
     #[test]
@@ -929,7 +950,7 @@ mod pes_optional_header_contract_tests {
         let mut header = vec![0x8e];
         header.extend_from_slice(&[0x5a; 15]);
         let bytes = pes_with_optional(0xe0, 0x80, 0x01, &header, &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::OptionalFields);
 
         let mut assembler = PesAssembler::default();
         assert!(assembler
