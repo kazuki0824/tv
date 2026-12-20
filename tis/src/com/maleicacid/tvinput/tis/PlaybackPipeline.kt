@@ -316,6 +316,7 @@ class PlaybackPipeline(
             private set
 
         @Volatile var queueStartedNs = 0L
+
         // workerが設定し、ownerは入力完了後にだけ読む。
         var queueDurationNs = 0L
 
