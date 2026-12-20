@@ -438,6 +438,42 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn terrestrial_short_event_csi_diagnostics_depend_only_on_bytes_within_the_limit() {
+        for (is_title, limit) in [(true, 96), (false, 192)] {
+            for (csi, expected, count) in [(&b"\x9b0 "[..], "人", 0), (&b"\x9b1 f"[..], "人�", 1)]
+            {
+                let mut text = b"?M".to_vec();
+                text.resize(limit - csi.len(), 0x0f);
+                text.extend_from_slice(csi);
+                text.push(0);
+                for outside in 0..=u8::MAX {
+                    text[limit] = outside;
+                    let (title, description) = if is_title {
+                        (text.as_slice(), b"\x0eB".as_slice())
+                    } else {
+                        (b"\x0eB".as_slice(), text.as_slice())
+                    };
+                    let section = short_event_section(title, description, 0x7fe0);
+                    let facts = parse_eit_section_facts(H_EIT_PID, &section);
+                    assert!(facts.event_loop_complete);
+                    let [event] = facts.events.as_slice() else {
+                        panic!("番組情報は1件");
+                    };
+                    let fields = event_provider_fields(&event.descriptors);
+                    if is_title {
+                        assert_eq!(fields.title, expected);
+                        assert_eq!(fields.description, "B");
+                    } else {
+                        assert_eq!(fields.title, "B");
+                        assert_eq!(fields.description, expected);
+                    }
+                    assert_eq!(event.diagnostics.len(), count);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn terrestrial_short_event_counts_standard_and_middle_size_in_arib_units() {
         let mut composed_name = b"?M".repeat(39);
         composed_name.extend_from_slice(b"\x24\x77\xf4");

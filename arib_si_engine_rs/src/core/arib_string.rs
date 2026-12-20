@@ -218,20 +218,25 @@ fn decode_graphic(
     Ok(1)
 }
 
-// 構文異常でも終端までの長さを返す。範囲外のバイトは次の入力として残す。
-fn consume_csi(bytes: &[u8]) -> Result<usize, usize> {
+enum CsiError {
+    Malformed(usize),
+    IncompleteAtEnd,
+}
+
+// 構文異常では消費した長さを返す。範囲外バイトは次の入力として残す。
+fn consume_csi(bytes: &[u8]) -> Result<usize, CsiError> {
     let mut seen_intermediate = false;
     let mut invalid_order = false;
     for (index, byte) in bytes.iter().copied().enumerate().skip(1) {
         match byte {
             0x20..=0x2f => seen_intermediate = true,
             0x30..=0x3f => invalid_order |= seen_intermediate,
-            0x40..=0x7e if invalid_order => return Err(index + 1),
+            0x40..=0x7e if invalid_order => return Err(CsiError::Malformed(index + 1)),
             0x40..=0x7e => return Ok(index + 1),
-            _ => return Err(index),
+            _ => return Err(CsiError::Malformed(index)),
         }
     }
-    Err(bytes.len())
+    Err(CsiError::IncompleteAtEnd)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,11 +255,11 @@ fn csi_xcs_marker(sequence: &[u8]) -> Result<Option<XcsMarker>, AribStringDecode
 }
 
 // エラー時は置換する範囲を返す。未完の代替文字列は表示しない。
-fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
+fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, CsiError> {
     let first_len = consume_csi(bytes)?;
     match csi_xcs_marker(&bytes[..first_len]) {
         Ok(None) => return Ok(first_len),
-        Ok(Some(XcsMarker::End)) | Err(_) => return Err(first_len),
+        Ok(Some(XcsMarker::End)) | Err(_) => return Err(CsiError::Malformed(first_len)),
         Ok(Some(XcsMarker::Start)) => {}
     }
     let mut cursor = first_len;
@@ -272,7 +277,11 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
                     Ok(Some(XcsMarker::End)) => {
                         depth -= 1;
                         if depth == 0 {
-                            return if malformed { Err(end) } else { Ok(end) };
+                            return if malformed {
+                                Err(CsiError::Malformed(end))
+                            } else {
+                                Ok(end)
+                            };
                         }
                     }
                     Ok(Some(XcsMarker::Start)) => {
@@ -284,13 +293,14 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
                 }
                 cursor = end;
             }
-            Err(consumed) => {
+            Err(CsiError::Malformed(consumed)) => {
                 malformed = true;
                 cursor += consumed;
             }
+            Err(CsiError::IncompleteAtEnd) => return Err(CsiError::IncompleteAtEnd),
         }
     }
-    Err(bytes.len())
+    Err(CsiError::IncompleteAtEnd)
 }
 
 /// 字幕以外の ARIB SI/EPG 文字列を復号する。
@@ -390,13 +400,17 @@ fn decode_arib_string_with_policy(
             0x89 => state.middle_size = true,
             0x8a => state.middle_size = false,
             0x9b => {
-                let consumed = match consume_csi_or_xcs(&input[index..]) {
-                    Ok(consumed) | Err(consumed) if consumed > bytes.len() - index => break,
+                let consumed = match consume_csi_or_xcs(&bytes[index..]) {
                     Ok(consumed) => consumed,
-                    Err(consumed) => {
+                    Err(CsiError::IncompleteAtEnd) if clipped => break,
+                    Err(error) => {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeError::MalformedCsi);
                         }
+                        let consumed = match error {
+                            CsiError::Malformed(consumed) => consumed,
+                            CsiError::IncompleteAtEnd => bytes.len() - index,
+                        };
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
                         diagnostic.record_entry(
