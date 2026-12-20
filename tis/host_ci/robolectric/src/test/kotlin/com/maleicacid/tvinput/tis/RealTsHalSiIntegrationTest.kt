@@ -123,8 +123,8 @@ class RealTsHalSiIntegrationTest {
                     assertTrue("通常候補の収集が開始されていません", generation >= 0L)
                     val firstArrival = SystemClock.elapsedRealtime()
                     rejectFirstSdt(tuner, owner, pat, sdt.first())
-                    assertEquals(1, ingest.inputDeliveryLossCount)
                     awaitIdle(owner)
+                    assertEquals(1, ingest.inputDeliveryLossCount)
                     // setup登録に必要なPAT・NIT・PMTだけを配送する。EIT scheduleは通常setupでは購読しない。
                     val registrationTables = sections.filter { it.pid == 0 || it.pid == 16 || it.bytes[0].toInt() == 2 }
                     replay(tuner, owner, registrationTables.distinctBy { it.pid })
@@ -191,8 +191,10 @@ class RealTsHalSiIntegrationTest {
         }
         try {
             check(entered.await(5, TimeUnit.SECONDS))
+            val before = owner.dataCapacityRejectionCount()
             repeat(16) { deliver(tuner, pat) }
             deliver(tuner, sdt)
+            assertEquals(1L, owner.dataCapacityRejectionCount() - before)
         } finally {
             resume.countDown()
         }
@@ -777,6 +779,8 @@ class RealTsHalSiIntegrationTest {
                     // EIT先行で既存16枠を占有し、他FilterのPAT/PMT/SDT/NITを含むburstを同時配送する。
                     schedule.take(16).forEach { deliver(tuner, it) }
                     assertEquals(16, owner.queue.size)
+                    val rejectionBaseline = owner.dataCapacityRejectionCount()
+                    val maxQueuedDiagnostics = handles(tuner).size
                     val groups = sections.groupBy { it.pid }
                     val callbacks = Executors.newFixedThreadPool(groups.size)
                     try {
@@ -786,8 +790,10 @@ class RealTsHalSiIntegrationTest {
                         callbacks.shutdownNow()
                         check(callbacks.awaitTermination(5, TimeUnit.SECONDS))
                     }
-                    assertEquals(sections.size, ingest.inputDeliveryLossCount)
-                    assertEquals(16, owner.queue.size)
+                    assertEquals(sections.size.toLong(), owner.dataCapacityRejectionCount() - rejectionBaseline)
+                    assertEquals(baseline.inputDeliveryLoss, ingest.inputDeliveryLossCount)
+                    // 元のdata 16件と、Filterハンドルあたり最大1件の診断通知だけが待機する。
+                    assertTrue(owner.queue.size in 17..(16 + maxQueuedDiagnostics))
                 } finally {
                     resume.countDown()
                 }
@@ -1044,11 +1050,11 @@ class RealTsHalSiIntegrationTest {
             for (section in sections) {
                 // 27 MHzのPCR差220998172 ticks / 93699 packets。
                 TimeUnit.NANOSECONDS.sleep(started + section.packet * 87_355L - System.nanoTime())
-                val before = ingest.inputDeliveryLossCount
+                val before = owner.dataCapacityRejectionCount()
                 deliver(tuner, section)
                 if (section.pid !in required) continue
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-                if (ingest.inputDeliveryLossCount > before) {
+                if (owner.dataCapacityRejectionCount() > before) {
                     rejected.putIfAbsent(section.pid, section to elapsedMs)
                 } else if (rejected[section.pid]?.first?.bytes?.contentEquals(section.bytes) == true) {
                     resent.putIfAbsent(section.pid, elapsedMs)
@@ -1065,6 +1071,7 @@ class RealTsHalSiIntegrationTest {
         awaitIdle(owner)
         assertEquals(required, rejected.keys)
         assertEquals(required, resent.keys)
+        assertTrue(ingest.inputDeliveryLossCount >= required.size)
         assertEquals(tune.generation, tuner.currentGeneration())
         assertTrue(collectionComplete(engine))
         assertTrue(engine.livePlaybackSnapshot().services.any { it.serviceKey == service && it.name == "TBS1" })
