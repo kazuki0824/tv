@@ -126,10 +126,10 @@ pub struct DiscoveredService {
     pub ts_name: Option<String>,
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
-    actual_sdt_eit_flags: ObservedByte,
+    actual_sdt_eit_flags: SdtEitFlags,
     other_sdt_member: bool,
-    actual_sdt_service_type: ObservedByte,
-    other_sdt_service_type: ObservedByte,
+    actual_sdt_service_type: ServiceTypeEvidence,
+    other_sdt_service_type: ServiceTypeEvidence,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -407,9 +407,10 @@ type NitSubtable = (u8, u16);
 
 #[derive(Clone, Debug, Default)]
 struct NitServices {
-    entries: BTreeMap<ServiceKey, ObservedByte>,
+    entries: BTreeMap<ServiceKey, ServiceTypeEvidence>,
     listed_transports: BTreeSet<(u16, u16)>,
     transport_facts: BTreeMap<(u16, u16), NitTransportFacts>,
+    satellite_network: bool,
 }
 
 impl NitServices {
@@ -426,6 +427,7 @@ impl NitServices {
 struct NitTransportFacts {
     metadata: DiscoveredTransport,
     partial_services: BTreeSet<u16>,
+    satellite_delivery: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -450,6 +452,56 @@ impl ObservedByte {
             Self::Known(kind) => Some(kind),
             Self::Unspecified | Self::Conflicting => None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ServiceTypeEvidence {
+    common: ObservedByte,
+    satellite_compatibility: bool,
+}
+
+impl ServiceTypeEvidence {
+    fn observe(&mut self, value: u8) {
+        if value == 0xa8 {
+            self.satellite_compatibility = true;
+        } else if valid_service_type(value, false) {
+            self.common.observe(value);
+        }
+    }
+
+    fn resolved(self, satellite: bool) -> Option<u8> {
+        if satellite && self.satellite_compatibility {
+            (self.common == ObservedByte::Unspecified).then_some(0xa8)
+        } else {
+            self.common.resolved()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SdtEitFlags {
+    sending: ObservedByte,
+    layers: ObservedByte,
+}
+
+impl SdtEitFlags {
+    fn observe(&mut self, flags: u8) {
+        self.sending.observe(flags & 0x03);
+        self.layers.observe(flags & 0x1c);
+    }
+
+    fn is_observed(self) -> bool {
+        self.sending != ObservedByte::Unspecified
+    }
+
+    fn resolved(self, terrestrial: bool) -> Option<u8> {
+        let layers = if terrestrial {
+            self.layers.resolved()?
+        } else {
+            0x1c
+        };
+        Some(self.sending.resolved()? | layers)
     }
 }
 
@@ -660,8 +712,8 @@ impl ServiceDiscoveryEngine {
         {
             if !actual {
                 service.other_sdt_member = false;
-                service.other_sdt_service_type = ObservedByte::Unspecified;
-                if service.actual_sdt_eit_flags != ObservedByte::Unspecified {
+                service.other_sdt_service_type = ServiceTypeEvidence::default();
+                if service.actual_sdt_eit_flags.is_observed() {
                     continue;
                 }
             }
@@ -669,8 +721,8 @@ impl ServiceDiscoveryEngine {
             service.provider_name = None;
             service.service_name = None;
             if actual {
-                service.actual_sdt_eit_flags = ObservedByte::Unspecified;
-                service.actual_sdt_service_type = ObservedByte::Unspecified;
+                service.actual_sdt_eit_flags = SdtEitFlags::default();
+                service.actual_sdt_service_type = ServiceTypeEvidence::default();
             }
             service.running_status = None;
             service.free_ca_mode = None;
@@ -707,10 +759,10 @@ impl ServiceDiscoveryEngine {
                 ts_name: None,
                 remote_control_key_id: None,
                 system_management: SystemManagementFacts::default(),
-                actual_sdt_eit_flags: ObservedByte::Unspecified,
+                actual_sdt_eit_flags: SdtEitFlags::default(),
                 other_sdt_member: false,
-                actual_sdt_service_type: ObservedByte::Unspecified,
-                other_sdt_service_type: ObservedByte::Unspecified,
+                actual_sdt_service_type: ServiceTypeEvidence::default(),
+                other_sdt_service_type: ServiceTypeEvidence::default(),
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -728,7 +780,7 @@ impl ServiceDiscoveryEngine {
     }
 
     fn sdt_or_bat_contains(&self, key: &ServiceKey, service: &DiscoveredService) -> bool {
-        service.actual_sdt_eit_flags != ObservedByte::Unspecified
+        service.actual_sdt_eit_flags.is_observed()
             || service.other_sdt_member
             || self
                 .bouquets
@@ -1007,6 +1059,25 @@ impl ServiceDiscoveryEngine {
         }
     }
 
+    fn suppress_network_partial_reception(&mut self, subtable: NitSubtable) {
+        let nit = self.nit_members.entry(subtable).or_default();
+        if std::mem::replace(&mut nit.satellite_network, true) {
+            return;
+        }
+        let retired: Vec<_> = nit
+            .transport_facts
+            .iter_mut()
+            .flat_map(|(&(tsid, _), facts)| {
+                std::mem::take(&mut facts.partial_services)
+                    .into_iter()
+                    .map(move |sid| (tsid, sid))
+            })
+            .collect();
+        for (tsid, sid) in retired {
+            self.refresh_pat_pmt_mapping(tsid, sid);
+        }
+    }
+
     fn parse_nit(&mut self, section: &[u8], terrestrial_input: bool) {
         if section.len() < 10 {
             return;
@@ -1036,6 +1107,13 @@ impl ServiceDiscoveryEngine {
         let Some(transport_end) = checked_end(cursor, transport_loop_length, body_end) else {
             return;
         };
+        if satellite_system || is_satellite_original_network(subtable.1) {
+            self.suppress_network_partial_reception(subtable);
+        }
+        let satellite_network = self
+            .nit_members
+            .get(&subtable)
+            .is_some_and(|nit| nit.satellite_network);
         while cursor + 6 <= transport_end {
             let tsid = u16::from_be_bytes([section[cursor], section[cursor + 1]]);
             let onid = u16::from_be_bytes([section[cursor + 2], section[cursor + 3]]);
@@ -1069,6 +1147,7 @@ impl ServiceDiscoveryEngine {
                         ..DiscoveredTransport::default()
                     },
                     partial_services: BTreeSet::new(),
+                    satellite_delivery: false,
                 });
             let transport = &mut facts.metadata;
             if !transport.system_management.descriptor_present {
@@ -1107,14 +1186,23 @@ impl ServiceDiscoveryEngine {
             ] {
                 retain_text_decode_diagnostic(&mut transport.text_decode_diagnostics, diagnostic);
             }
-            facts
-                .partial_services
-                .extend(metadata.partial_reception_services.iter().copied());
-            for service_id in metadata.partial_reception_services {
-                self.transport_entry_mut(tsid, onid)
-                    .services
-                    .insert(service_id);
-                self.service_entry_mut(tsid, onid, service_id);
+            facts.satellite_delivery |= metadata.satellite_delivery;
+            let accepts_partial = !satellite_network && !facts.satellite_delivery;
+            let changed_services = if accepts_partial {
+                facts
+                    .partial_services
+                    .extend(metadata.partial_reception_services.iter().copied());
+                metadata.partial_reception_services
+            } else {
+                std::mem::take(&mut facts.partial_services)
+            };
+            for service_id in changed_services {
+                if accepts_partial {
+                    self.transport_entry_mut(tsid, onid)
+                        .services
+                        .insert(service_id);
+                    self.service_entry_mut(tsid, onid, service_id);
+                }
                 self.refresh_pat_pmt_mapping(tsid, service_id);
             }
             self.parse_service_list_descriptor(
@@ -1195,7 +1283,6 @@ impl ServiceDiscoveryEngine {
         onid: u16,
         descriptors: &[u8],
     ) {
-        let satellite = is_satellite_original_network(onid);
         let Some(services) = parse_service_list(descriptors) else {
             return;
         };
@@ -1212,9 +1299,7 @@ impl ServiceDiscoveryEngine {
                 .entries
                 .entry((tsid, onid, service_id))
                 .or_default();
-            if valid_service_type(service_type, satellite) {
-                evidence.observe(service_type);
-            }
+            evidence.observe(service_type);
             self.service_entry_mut(tsid, onid, service_id);
             self.transport_entry_mut(tsid, onid)
                 .services
@@ -1247,9 +1332,7 @@ impl ServiceDiscoveryEngine {
             {
                 let entry = self.service_entry_mut(tsid, onid, service_id);
                 if section[0] == 0x42 {
-                    if entry.actual_sdt_eit_flags == ObservedByte::Unspecified
-                        && entry.other_sdt_member
-                    {
+                    if !entry.actual_sdt_eit_flags.is_observed() && entry.other_sdt_member {
                         entry.service_name = None;
                         entry.provider_name = None;
                         entry.text_decode_diagnostics.retain(|diagnostic| {
@@ -1266,7 +1349,7 @@ impl ServiceDiscoveryEngine {
                     entry.other_sdt_member = true;
                 }
                 let metadata_applies =
-                    section[0] == 0x42 || entry.actual_sdt_eit_flags == ObservedByte::Unspecified;
+                    section[0] == 0x42 || !entry.actual_sdt_eit_flags.is_observed();
                 if metadata_applies {
                     entry.running_status = Some(running_status);
                     entry.free_ca_mode = Some(free_ca_mode);
@@ -1282,7 +1365,7 @@ impl ServiceDiscoveryEngine {
                     if tag == 0x48 && body_end >= body_start + 3 {
                         let service_type = section[body_start];
                         let satellite = is_satellite_original_network(onid);
-                        if !valid_service_type(service_type, satellite) {
+                        if !valid_service_type(service_type, true) {
                             dc = body_end;
                             continue;
                         }
@@ -1307,7 +1390,7 @@ impl ServiceDiscoveryEngine {
                             } else {
                                 entry.other_sdt_service_type.observe(service_type);
                             }
-                            if !metadata_applies {
+                            if !metadata_applies || !valid_service_type(service_type, satellite) {
                                 dc = body_end;
                                 continue;
                             }
@@ -1515,13 +1598,10 @@ impl ServiceDiscoveryCollector {
             .services
             .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
             .filter_map(|((_, _, sid), service)| {
-                let flags = service.actual_sdt_eit_flags.resolved()?;
-                let flags = if self.discovery_profile == DiscoveryProfile::IsdbT {
-                    flags
-                } else {
-                    flags | 0x1c
-                };
-                Some((*sid, flags))
+                service
+                    .actual_sdt_eit_flags
+                    .resolved(self.discovery_profile == DiscoveryProfile::IsdbT)
+                    .map(|flags| (*sid, flags))
             });
         Some((tsid, onid, flags))
     }
@@ -1591,8 +1671,11 @@ impl ServiceDiscoveryCollector {
             let tsid = service.transport_stream_id;
             let onid = service.original_network_id;
             let sid = service.service_id;
+            let mut satellite = is_satellite_original_network(onid);
             if let Some(nit) = tables.get(&(tsid, onid)) {
+                satellite |= nit.satellite_network;
                 if let Some(facts) = nit.transport_facts.get(&(tsid, onid)) {
+                    satellite |= facts.satellite_delivery;
                     service
                         .network_name
                         .clone_from(&facts.metadata.network_name);
@@ -1604,9 +1687,11 @@ impl ServiceDiscoveryCollector {
                     service.partial_reception = facts.partial_services.contains(&sid);
                 }
                 match nit.entries.get(&(tsid, onid, sid)) {
-                    Some(kind @ ObservedByte::Known(_)) => {
-                        service.service_type = kind.resolved();
-                        continue;
+                    Some(evidence) => {
+                        service.service_type = evidence.resolved(satellite);
+                        if service.service_type.is_some() {
+                            continue;
+                        }
                     }
                     None if nit.listed_transports.contains(&(tsid, onid)) => continue,
                     _ => {}
@@ -1616,9 +1701,9 @@ impl ServiceDiscoveryCollector {
             if (current_ts || actual_tsids.is_empty())
                 && self.sdt_actual_complete_for_transport(onid, tsid)
             {
-                service.service_type = service.actual_sdt_service_type.resolved();
+                service.service_type = service.actual_sdt_service_type.resolved(satellite);
             } else if !current_ts && self.sdt_other_complete_for_transport(onid, tsid) {
-                service.service_type = service.other_sdt_service_type.resolved();
+                service.service_type = service.other_sdt_service_type.resolved(satellite);
             }
         }
     }
@@ -1813,7 +1898,7 @@ impl ServiceDiscoveryCollector {
                 })
                 .map(|status| status.component)
                 .collect::<Vec<_>>();
-            if service.actual_sdt_eit_flags == ObservedByte::Unspecified
+            if !service.actual_sdt_eit_flags.is_observed()
                 && actual_tsids.contains(&service.transport_stream_id)
                 && self.sdt_actual_complete_for_transport(
                     service.original_network_id,
@@ -1883,12 +1968,15 @@ impl ServiceDiscoveryCollector {
             }
             semantic_diagnostics.sort_unstable();
             semantic_diagnostics.dedup();
-            let eit_flags = service.actual_sdt_eit_flags.resolved().filter(|_| {
-                self.sdt_actual_complete_for_transport(
-                    service.original_network_id,
-                    service.transport_stream_id,
-                )
-            });
+            let eit_flags = service
+                .actual_sdt_eit_flags
+                .resolved(self.discovery_profile == DiscoveryProfile::IsdbT)
+                .filter(|_| {
+                    self.sdt_actual_complete_for_transport(
+                        service.original_network_id,
+                        service.transport_stream_id,
+                    )
+                });
             semantic_facts_by_service.push(ServiceSemanticFacts {
                 eit_present_following: eit_flags.map(|flags| flags & 1 != 0),
                 eit_schedule: eit_flags.map(|flags| flags & 2 != 0),
@@ -2400,6 +2488,7 @@ struct NitTransportMetadata {
     ts_name: Option<DecodedSiText>,
     remote_control_key_id: Option<u8>,
     partial_reception_services: BTreeSet<u16>,
+    satellite_delivery: bool,
 }
 
 fn parse_nit_transport_metadata(
@@ -2407,7 +2496,6 @@ fn parse_nit_transport_metadata(
     satellite: bool,
 ) -> Option<NitTransportMetadata> {
     let mut metadata = NitTransportMetadata::default();
-    let mut satellite_delivery = false;
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
         let tag = descriptors[cursor];
@@ -2434,7 +2522,7 @@ fn parse_nit_transport_metadata(
                     ));
                 }
             }
-            0x43 if len == 11 => satellite_delivery = true,
+            0x43 if len == 11 => metadata.satellite_delivery = true,
             0xfb if !satellite && len % 2 == 0 => {
                 for service in descriptors[body_start..body_end].chunks_exact(2) {
                     metadata
@@ -2446,13 +2534,11 @@ fn parse_nit_transport_metadata(
         }
         cursor = body_end;
     }
-    if satellite_delivery {
-        metadata.partial_reception_services.clear();
-    }
     if metadata.network_name.is_none()
         && metadata.ts_name.is_none()
         && metadata.remote_control_key_id.is_none()
         && metadata.partial_reception_services.is_empty()
+        && !metadata.satellite_delivery
     {
         None
     } else {
@@ -3541,6 +3627,63 @@ mod tests {
     }
 
     #[test]
+    fn satellite_evidence_suppresses_partial_services_across_nit_sections() {
+        let onid = 0x22;
+        let with_numbers = |mut section: Vec<u8>, number, last, version: u8| {
+            section.truncate(section.len() - 4);
+            section[5] = 0xc1 | (version << 1);
+            section[6] = number;
+            section[7] = last;
+            section_with_crc(section)
+        };
+        let partial = with_numbers(
+            nit_with_transport_descriptors(onid, b"\x41\x03\0\x01\xc0\xfb\x04\0\x01\0\x02"),
+            1,
+            1,
+            0,
+        );
+        let pat = section_with_crc(vec![
+            0, 0xb0, 17, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 2, 0xe1, 1,
+        ]);
+        for (identifier, delivery) in [
+            (Some(2), false),
+            (Some(4), false),
+            (None, true),
+            (Some(3), false),
+        ] {
+            let descriptors: &[u8] = if delivery {
+                &[0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            } else {
+                &[]
+            };
+            let mut first = nit_with_transport_descriptors(onid, descriptors);
+            if let Some(identifier) = identifier {
+                first = with_nit_network_descriptors(first, onid, &[0xfe, 2, identifier, 0]);
+            }
+            let first = with_numbers(first, 0, 1, 0);
+            let terrestrial = identifier == Some(3);
+            for sections in [[&first, &partial], [&partial, &first]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.push_section(0, &pat);
+                for section in sections {
+                    assert!(collector.push_section_at(0x10, section, std::time::Instant::now()));
+                }
+                let snapshot = collector.state().snapshot;
+                assert_eq!(snapshot.services[0].service_type, Some(0xc0));
+                assert_eq!(snapshot.services[0].partial_reception, terrestrial);
+                assert_eq!(snapshot.services.len(), if terrestrial { 2 } else { 1 });
+                assert_eq!(
+                    snapshot.pmt_pids_by_service.len(),
+                    if terrestrial { 2 } else { 1 }
+                );
+                assert_eq!(collector.pmt_pids_for_section_filters(), [0x100, 0x101]);
+                collector.push_section(0x10, &with_numbers(partial.clone(), 0, 0, 1));
+                assert!(collector.state().snapshot.services[0].partial_reception);
+            }
+        }
+    }
+
+    #[test]
     fn current_complete_nit_metadata_is_order_independent_and_scoped() {
         let onid = 0x7fe0;
         let sdt = sdt_with_service_names(onid, 0, 1, b"", b"?M");
@@ -3625,6 +3768,88 @@ mod tests {
                 .unwrap();
             assert_eq!(service.service_type, Some(1));
             assert!(service.missing_components.contains(&"SDT"));
+        }
+    }
+
+    #[test]
+    fn completed_nit_medium_controls_type_selection_for_nit_and_sdt() {
+        let onid = 0x22;
+        for (system, delivery, satellite) in [
+            (2, false, true),
+            (4, false, true),
+            (3, true, true),
+            (3, false, false),
+        ] {
+            for (nit_kind, sdt_kind) in [(0xa8, 1), (0xff, 0xa8)] {
+                let mut descriptors = vec![0x41, 3, 0, 1, nit_kind];
+                if delivery {
+                    descriptors.extend([0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                let nit = with_nit_network_descriptors(
+                    nit_with_transport_descriptors(onid, &descriptors),
+                    onid,
+                    &[0xfe, 2, system, 0],
+                );
+                let sdt = sdt_with_service_names(onid, 0, sdt_kind, b"", b"?M");
+                for order in [[(0x10, &nit), (0x11, &sdt)], [(0x11, &sdt), (0x10, &nit)]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    for (pid, section) in order {
+                        collector.push_section(pid, section);
+                    }
+                    let service = &collector.state().snapshot.services[0];
+                    let expected = if satellite {
+                        Some(0xa8)
+                    } else {
+                        (sdt_kind == 1).then_some(1)
+                    };
+                    assert_eq!(service.service_type, expected);
+                }
+            }
+        }
+        let mut evidence = super::ServiceTypeEvidence::default();
+        for kind in [1, 0xa8] {
+            evidence.observe(kind);
+        }
+        assert_eq!(evidence.resolved(false), Some(1));
+        assert_eq!(evidence.resolved(true), None);
+    }
+
+    #[test]
+    fn satellite_sdt_sending_evidence_ignores_terrestrial_layer_bits() {
+        use super::DiscoveryProfile;
+        for (profile, onid) in [(DiscoveryProfile::Bs, 4), (DiscoveryProfile::Cs110, 6)] {
+            let sdt = |number, flags| {
+                let mut section = sdt_with_service_names(onid, 0, 1, b"", b"?M");
+                section.truncate(section.len() - 4);
+                section[6] = number;
+                section[7] = 1;
+                section[13] = flags;
+                section_with_crc(section)
+            };
+            for (first, next, expected) in [(0xfc, 0xe0, false), (0xff, 0xe3, true)] {
+                let first = sdt(0, first);
+                let next = sdt(1, next);
+                for order in [[&first, &next], [&next, &first]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    collector.set_discovery_profile(profile);
+                    for section in order {
+                        collector.push_section(0x11, section);
+                    }
+                    let (_, _, flags) = collector.confirmed_sdt_eit_flags(order[1]).unwrap();
+                    assert_eq!(
+                        flags
+                            .into_iter()
+                            .find(|(sid, _)| *sid == 1)
+                            .map(|(_, value)| value),
+                        Some(if expected { 0x1f } else { 0x1c })
+                    );
+                    let state = collector.state();
+                    let service = &state.semantic_facts_by_service[0];
+                    assert_eq!(service.eit_present_following, Some(expected));
+                    assert_eq!(service.eit_schedule, Some(expected));
+                    assert_eq!(service.eit_layer_flags, None);
+                }
+            }
         }
     }
 
@@ -4504,8 +4729,14 @@ mod semantic_facts_coverage_tests {
             original_network_id: 0x0022,
             transport_stream_id: 0x0011,
             service_id: 1,
-            actual_sdt_service_type: super::ObservedByte::Known(0x01),
-            actual_sdt_eit_flags: super::ObservedByte::Known(0x1f),
+            actual_sdt_service_type: ServiceTypeEvidence {
+                common: ObservedByte::Known(0x01),
+                ..ServiceTypeEvidence::default()
+            },
+            actual_sdt_eit_flags: SdtEitFlags {
+                sending: ObservedByte::Known(3),
+                layers: ObservedByte::Known(0x1c),
+            },
             free_ca_mode: Some(false),
             pmt_pid: Some(0x0100),
             pcr_pid: Some(0x0101),
@@ -4998,7 +5229,7 @@ mod semantic_facts_coverage_tests {
         let video = semantic_facts_for(base_service(vec![stream(0x0101, 0x1b)]));
         let mut audio_service = base_service(vec![stream(0x0201, 0x0f)]);
         audio_service.service_id = 2;
-        audio_service.actual_sdt_service_type = super::ObservedByte::Known(0x02);
+        audio_service.actual_sdt_service_type.common = ObservedByte::Known(0x02);
         let audio = semantic_facts_for(audio_service);
 
         assert_eq!(video.service_id, 1);
