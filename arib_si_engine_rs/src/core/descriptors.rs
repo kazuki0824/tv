@@ -1486,8 +1486,8 @@ fn parse_series_descriptor(
     Some(SeriesDescriptor {
         series_id: u16_at(body, 0),
         repeat_label: (body[2] >> 4) & 0x0f,
-        program_pattern: body[2] & 0x07,
-        expire_date_valid: (body[2] & 0x08) != 0,
+        program_pattern: (body[2] >> 1) & 0x07,
+        expire_date_valid: (body[2] & 0x01) != 0,
         expire_date: u16::from_be_bytes([body[3], body[4]]),
         episode_number: u16_at(body, 5) >> 4,
         last_episode_number: u16_at(body, 6) & 0x0fff,
@@ -2988,13 +2988,15 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn series_descriptor_keeps_valid_flag_and_full_mjd() {
-        let body = [0x12, 0x34, 0x2b, 0xe1, 0x23, 0x00, 0x30, 0x0c];
-        let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd5, &body));
-        let series = parsed.series.first().expect("series descriptor");
-        assert!(series.expire_date_valid);
-        assert_eq!(series.expire_date, 0xe123);
-        assert_eq!(series.repeat_label, 2);
-        assert_eq!(series.program_pattern, 3);
+        for (flags, pattern, valid) in [(0x25, 2, true), (0x24, 2, false), (0x2a, 5, false)] {
+            let body = [0x12, 0x34, flags, 0xe1, 0x23, 0x00, 0x30, 0x0c];
+            let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd5, &body));
+            let series = parsed.series.first().expect("シリーズ記述子");
+            assert_eq!(series.expire_date_valid, valid);
+            assert_eq!(series.expire_date, 0xe123);
+            assert_eq!(series.repeat_label, 2);
+            assert_eq!(series.program_pattern, pattern);
+        }
     }
 
     #[test]
