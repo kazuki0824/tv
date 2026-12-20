@@ -1048,6 +1048,10 @@ impl ServiceDiscoveryEngine {
         let system_management = parse_system_management_descriptor(network_descriptors);
         let terrestrial =
             terrestrial_input || system_management.broadcast_system == Some(BroadcastSystem::IsdbT);
+        let satellite_system = matches!(
+            system_management.broadcast_system,
+            Some(BroadcastSystem::IsdbSBs | BroadcastSystem::IsdbS110Cs)
+        );
         let mut cursor = 10usize + descriptors_length;
         if cursor + 2 > body_end {
             return;
@@ -1074,7 +1078,7 @@ impl ServiceDiscoveryEngine {
             self.transport_entry_mut(tsid, onid).system_management = system_management.clone();
             let metadata = parse_nit_transport_metadata(
                 &section[desc_start..desc_end],
-                is_satellite_original_network(onid),
+                satellite_system || is_satellite_original_network(onid),
             )
             .unwrap_or_default();
             for service_id in metadata.partial_reception_services {
@@ -2358,6 +2362,7 @@ fn parse_nit_transport_metadata(
     satellite: bool,
 ) -> Option<NitTransportMetadata> {
     let mut metadata = NitTransportMetadata::default();
+    let mut satellite_delivery = false;
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
         let tag = descriptors[cursor];
@@ -2384,6 +2389,7 @@ fn parse_nit_transport_metadata(
                     ));
                 }
             }
+            0x43 if len == 11 => satellite_delivery = true,
             0xfb if !satellite && len % 2 == 0 => {
                 for service in descriptors[body_start..body_end].chunks_exact(2) {
                     metadata
@@ -2394,6 +2400,9 @@ fn parse_nit_transport_metadata(
             _ => {}
         }
         cursor = body_end;
+    }
+    if satellite_delivery {
+        metadata.partial_reception_services.clear();
     }
     if metadata.network_name.is_none()
         && metadata.ts_name.is_none()
@@ -3438,6 +3447,38 @@ mod tests {
             let mut collector = ServiceDiscoveryCollector::default();
             collector.push_section(0x11, &sdt);
             assert_eq!(collector.state().snapshot.services[0].service_type, None);
+        }
+    }
+
+    #[test]
+    fn satellite_delivery_or_broadcast_system_disables_partial_reception_with_an_unrecognized_onid()
+    {
+        for (delivery, identifier) in [
+            (true, None),
+            (false, Some(2)),
+            (false, Some(4)),
+            (false, Some(3)),
+        ] {
+            let mut descriptors = b"\x41\x03\x00\x01\xc0\xfb\x02\x00\x01".to_vec();
+            if delivery {
+                descriptors.extend([0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            let mut nit = nit_with_transport_descriptors(0x22, &descriptors);
+            if let Some(identifier) = identifier {
+                nit.truncate(nit.len() - 4);
+                nit[9] = 4;
+                nit.splice(10..10, [0xfe, 2, identifier, 0]);
+                nit[2] = (nit.len() + 1) as u8;
+                nit = section_with_crc(nit);
+            }
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0x10, &nit);
+            let snapshot = collector.state().snapshot;
+            assert_eq!(snapshot.services[0].service_type, Some(0xc0));
+            assert_eq!(
+                snapshot.services[0].partial_reception,
+                identifier == Some(3)
+            );
         }
     }
 
