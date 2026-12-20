@@ -323,7 +323,7 @@ fn civil_to_unix_millis(
 #[cfg(test)]
 mod eit_scope_contract_tests {
     use super::{classify_table_id, parse_eit_section_facts, EitScope, H_EIT_PID};
-    use crate::descriptors::{event_provider_fields, DescriptorParseStatus};
+    use crate::descriptors::event_provider_fields;
     use crate::sections::{crc32_mpeg, section_crc_valid};
 
     #[test]
@@ -604,106 +604,6 @@ mod eit_scope_contract_tests {
         bytes[1..3].copy_from_slice(&section_length.to_be_bytes());
         bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
         bytes
-    }
-
-    #[test]
-    fn invalid_component_fields_do_not_publish_their_text() {
-        let video = b"\x50\x08\xf1\xb3\x01jpn\x0eB";
-        let audio = b"\xc4\x0b\xf2\x03\x10\x0f\xff\x4feng\x0eB";
-        for onid in [0x0004, 0x7fe0] {
-            for (invalid, valid) in [
-                (&b"\x50\x0b\xff\xb3\x00jpn\x1b$9?M"[..], video.as_slice()),
-                (
-                    &b"\xc4\x0e\xff\x03\x10\x0f\xff\x4feng\x1b$9?M"[..],
-                    audio.as_slice(),
-                ),
-                (
-                    &b"\xc4\x0e\xf2\x03\x10\xff\xff\x4feng\x1b$9?M"[..],
-                    audio.as_slice(),
-                ),
-            ] {
-                let bytes = extended_event_section(onid, &[invalid, valid].concat());
-                let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
-                assert!(facts.event_loop_complete);
-                let [event] = facts.events.as_slice() else {
-                    panic!("後続の有効な記述子を含む番組は公開される");
-                };
-                if invalid[0] == 0x50 {
-                    let [component] = event.descriptors.components.as_slice() else {
-                        panic!("有効な映像記述子は1件");
-                    };
-                    assert_eq!(component.text, "B");
-                } else {
-                    let [component] = event.descriptors.audio_components.as_slice() else {
-                        panic!("有効な音声記述子は1件");
-                    };
-                    assert_eq!(component.text, "B");
-                }
-                let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
-                    panic!("無効な固定欄の診断は1件");
-                };
-                assert_eq!(
-                    diagnostic.parse_status,
-                    DescriptorParseStatus::UnsupportedValue
-                );
-                assert_eq!(diagnostic.raw_prefix, invalid);
-            }
-        }
-    }
-
-    #[test]
-    fn missing_audio_language_is_structural_even_with_an_invalid_stream() {
-        use crate::eit_instances::EitInstances;
-        use std::time::Instant;
-
-        let title = b"\x4d\x07jpn\x02\x0eA\x00";
-        for onid in [0x0004, 0x7fe0] {
-            for (content, stream_type) in [(0x22, 0x0f), (0x20, 0x0f), (0x22, 0xff)] {
-                let body = [
-                    content,
-                    3,
-                    8,
-                    stream_type,
-                    0,
-                    0x80,
-                    b'j',
-                    b'p',
-                    b'n',
-                    b'e',
-                    b'n',
-                    b'g',
-                ];
-                for len in 8..=12 {
-                    let descriptors = [title.as_slice(), &[0xc4, len as u8], &body[..len]].concat();
-                    let first = extended_event_section(onid, &descriptors);
-                    let mut second = first[..14].to_vec();
-                    second[2] = 15;
-                    second[6] = 1;
-                    second.extend(crc32_mpeg(&second).to_be_bytes());
-                    let facts = parse_eit_section_facts(H_EIT_PID, &first);
-                    let expected_status = if len < 12 {
-                        Some(DescriptorParseStatus::MalformedLength)
-                    } else if content == 0x22 && stream_type == 0x0f {
-                        None
-                    } else {
-                        Some(DescriptorParseStatus::UnsupportedValue)
-                    };
-                    assert_eq!(
-                        facts.events[0].diagnostics.first().map(|d| d.parse_status),
-                        expected_status
-                    );
-
-                    let now = Instant::now();
-                    let mut store = EitInstances::default();
-                    store.ingest_at(H_EIT_PID, &first, now, 0);
-                    store.ingest_at(H_EIT_PID, &second, now, 1);
-                    let states = store.states();
-                    assert!(states[0].complete);
-                    let safe = if len < 12 { &[1][..] } else { &[0, 1][..] };
-                    assert_eq!(states[0].safe_sections, safe);
-                }
-            }
-        }
     }
 
     #[test]

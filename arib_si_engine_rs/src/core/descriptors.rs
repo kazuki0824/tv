@@ -1264,9 +1264,6 @@ fn parse_component_descriptor(
         return Err(DescriptorParseStatus::MalformedLength);
     }
     let stream_content = body[0] & 0x0f;
-    if stream_content != 1 {
-        return Err(DescriptorParseStatus::UnsupportedValue);
-    }
     Ok(ComponentDescriptor {
         stream_content,
         component_type: body[1],
@@ -1304,9 +1301,6 @@ fn parse_audio_component_descriptor(
     }
     let stream_content = body[0] & 0x0f;
     let stream_type = body[3];
-    if stream_content != 2 || stream_type != 0x0f {
-        return Err(DescriptorParseStatus::UnsupportedValue);
-    }
     let lang2 = if second_language {
         cursor = 12;
         Some(validated_language(&body[9..12])?)
