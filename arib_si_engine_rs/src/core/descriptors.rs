@@ -117,8 +117,8 @@ pub struct DescriptorDiagnostic {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RawExtendedEventDescriptor {
-    body: Vec<u8>,
+struct RawExtendedEventDescriptor<'a> {
+    body: &'a [u8],
     tag: u8,
     offset: usize,
     declared_length: usize,
@@ -316,7 +316,8 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
     // H-EITは地上・衛星で共通。BS・110度CSは番組送出元のONIDで識別する。
     let satellite = is_satellite_original_network(original_network_id);
     let mut out = EventDescriptors::default();
-    let mut extended_event_bodies: Vec<RawExtendedEventDescriptor> = Vec::new();
+    let mut extended_event_bodies = Vec::new();
+    let mut fallback_short_event = None;
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         if cursor + 2 > bytes.len() {
@@ -374,9 +375,17 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
         }
         let body = &bytes[body_start..body_end];
         match tag {
-            0x4d => parse_short_event(body, &mut out, tag, cursor, len, satellite),
+            0x4d => parse_short_event(
+                body,
+                &mut out,
+                tag,
+                cursor,
+                len,
+                satellite,
+                &mut fallback_short_event,
+            ),
             0x4e => extended_event_bodies.push(RawExtendedEventDescriptor {
-                body: body.to_vec(),
+                body,
                 tag,
                 offset: cursor,
                 declared_length: len,
@@ -486,6 +495,11 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
         cursor = body_end;
     }
     parse_extended_event_fragments(&extended_event_bodies, satellite, &mut out);
+    if let Some(fallback) = fallback_short_event.filter(|_| out.short_events.is_empty()) {
+        out.title.clone_from(&fallback.title);
+        out.description.clone_from(&fallback.text);
+        out.short_events.push(fallback);
+    }
     if !out.title.is_empty() {
         for series in &mut out.series {
             if series.series_name.is_empty() {
@@ -503,6 +517,7 @@ fn parse_short_event(
     offset: usize,
     declared_length: usize,
     satellite: bool,
+    fallback: &mut Option<ShortEventText>,
 ) {
     if body.len() < 4 {
         out.diagnostics.push(descriptor_diagnostic(
@@ -581,7 +596,9 @@ fn parse_short_event(
         return;
     }
     let language_code = language(&body[0..3]);
-    if language_code.len() != 3 || !language_code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+    let invalid_language =
+        language_code.len() != 3 || !language_code.bytes().all(|byte| byte.is_ascii_alphabetic());
+    if invalid_language {
         out.diagnostics.push(descriptor_diagnostic(
             DescriptorParseStatus::UnsupportedValue,
             tag,
@@ -591,12 +608,12 @@ fn parse_short_event(
             body,
             "short_event_descriptorのISO_639_language_codeが不正です",
         ));
-        return;
     }
-    if out
-        .short_events
-        .iter()
-        .any(|candidate| candidate.language_code == language_code)
+    if !invalid_language
+        && out
+            .short_events
+            .iter()
+            .any(|candidate| candidate.language_code == language_code)
     {
         out.diagnostics.push(descriptor_diagnostic(
             DescriptorParseStatus::InvalidSequence,
@@ -641,6 +658,14 @@ fn parse_short_event(
     )
     .trim()
     .to_string();
+    if invalid_language {
+        fallback.get_or_insert(ShortEventText {
+            language_code: "jpn".to_string(),
+            title,
+            text,
+        });
+        return;
+    }
     out.short_events.push(ShortEventText {
         language_code,
         title: title.clone(),
@@ -653,20 +678,20 @@ fn parse_short_event(
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ExtendedEventFragment {
+struct ExtendedEventFragment<'a> {
     descriptor_number: u8,
     last_descriptor_number: u8,
     language_code: String,
-    items: Vec<ExtendedEventItemFragment>,
+    items: Vec<ExtendedEventItemFragment<'a>>,
     descriptor_offset: usize,
     declared_length: usize,
-    raw_body: Vec<u8>,
+    raw_body: &'a [u8],
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ExtendedEventItemFragment {
-    description: Vec<u8>,
-    text: Vec<u8>,
+struct ExtendedEventItemFragment<'a> {
+    description: &'a [u8],
+    text: &'a [u8],
     description_offset: usize,
     text_offset: usize,
     description_truncated: bool,
@@ -674,13 +699,16 @@ struct ExtendedEventItemFragment {
 }
 
 struct PendingExtendedEventItem<'a> {
-    first_fragment: &'a ExtendedEventFragment,
-    first_item: &'a ExtendedEventItemFragment,
-    continuation: Option<(&'a ExtendedEventFragment, &'a ExtendedEventItemFragment)>,
+    first_fragment: &'a ExtendedEventFragment<'a>,
+    first_item: &'a ExtendedEventItemFragment<'a>,
+    continuation: Option<(
+        &'a ExtendedEventFragment<'a>,
+        &'a ExtendedEventItemFragment<'a>,
+    )>,
 }
 
 fn parse_extended_event_fragments(
-    bodies: &[RawExtendedEventDescriptor],
+    bodies: &[RawExtendedEventDescriptor<'_>],
     satellite: bool,
     out: &mut EventDescriptors,
 ) {
@@ -696,7 +724,8 @@ fn parse_extended_event_fragments(
     if fragments.is_empty() {
         return;
     }
-    let mut by_language = std::collections::BTreeMap::<String, Vec<ExtendedEventFragment>>::new();
+    let mut by_language =
+        std::collections::BTreeMap::<String, Vec<ExtendedEventFragment<'_>>>::new();
     let mut language_order = Vec::<String>::new();
     for fragment in fragments {
         if !by_language.contains_key(&fragment.language_code) {
@@ -734,7 +763,10 @@ fn parse_extended_event_fragments(
                         continuation: None,
                     });
                 }
-                [] => finish_extended_event_item(pending_item.take(), satellite, out),
+                [] => {
+                    finish_extended_event_item(pending_item.take(), satellite, out);
+                    mark_extended_event_incomplete(fragment, out, "項目がありません");
+                }
                 _ => {
                     finish_extended_event_item(pending_item.take(), satellite, out);
                     mark_extended_event_incomplete(fragment, out, "1記述子に複数の項目があります");
@@ -746,7 +778,7 @@ fn parse_extended_event_fragments(
 }
 
 fn validate_extended_event_numbering(
-    fragments: &[ExtendedEventFragment],
+    fragments: &[ExtendedEventFragment<'_>],
     out: &mut EventDescriptors,
 ) -> bool {
     let Some(first) = fragments.first() else {
@@ -814,7 +846,7 @@ fn validate_extended_event_numbering(
 }
 
 fn mark_extended_event_incomplete(
-    fragment: &ExtendedEventFragment,
+    fragment: &ExtendedEventFragment<'_>,
     out: &mut EventDescriptors,
     reason: &str,
 ) {
@@ -827,7 +859,7 @@ fn mark_extended_event_incomplete(
         fragment.descriptor_offset,
         fragment.declared_length,
         fragment.raw_body.len(),
-        &fragment.raw_body,
+        fragment.raw_body,
         &format!(
             "extended_event_descriptorの{} language={} descriptor_number={}",
             reason, fragment.language_code, fragment.descriptor_number
@@ -854,7 +886,7 @@ fn finish_extended_event_item(
         ..AribTextLimits::default()
     };
     let description = decode_extended_event_field(
-        &first_item.description,
+        first_item.description,
         description_limits,
         (first_fragment, first_item.description_offset),
         None,
@@ -862,8 +894,8 @@ fn finish_extended_event_item(
         out,
     );
     let text = match continuation {
-        Some((_, second)) => Cow::Owned([first_item.text.as_slice(), &second.text].concat()),
-        None => Cow::Borrowed(first_item.text.as_slice()),
+        Some((_, second)) => Cow::Owned([first_item.text, second.text].concat()),
+        None => Cow::Borrowed(first_item.text),
     };
     let first_len = first_item.text.len();
     let text_limits = AribTextLimits {
@@ -885,11 +917,13 @@ fn finish_extended_event_item(
         out,
     );
     if let (Some(description), Some(text)) = (description, text) {
+        let description = description.trim();
+        let text = text.trim();
         if !description.is_empty() || !text.is_empty() {
             out.extended_items.push(ExtendedEventItem {
                 language_code: first_fragment.language_code.clone(),
-                item_description: description.trim().to_string(),
-                item_text: text.trim().to_string(),
+                item_description: description.to_string(),
+                item_text: text.to_string(),
             });
         }
     }
@@ -898,8 +932,8 @@ fn finish_extended_event_item(
 fn decode_extended_event_field(
     bytes: &[u8],
     limits: AribTextLimits,
-    first: (&ExtendedEventFragment, usize),
-    continuation: Option<(usize, &ExtendedEventFragment, usize)>,
+    first: (&ExtendedEventFragment<'_>, usize),
+    continuation: Option<(usize, &ExtendedEventFragment<'_>, usize)>,
     field_kind: &str,
     out: &mut EventDescriptors,
 ) -> Option<String> {
@@ -924,7 +958,7 @@ fn decode_extended_event_field(
                 fragment.descriptor_offset,
                 fragment.declared_length,
                 fragment.raw_body.len(),
-                &fragment.raw_body,
+                fragment.raw_body,
                 &format!(
                     "extended_event_descriptorの厳密な文字復号に失敗しました language={} descriptor_number={} field={} field_offset={} code_offset={}: {:?}; {}",
                     fragment.language_code,
@@ -941,11 +975,11 @@ fn decode_extended_event_field(
     }
 }
 
-fn parse_extended_event_fragment(
-    raw: &RawExtendedEventDescriptor,
+fn parse_extended_event_fragment<'a>(
+    raw: &RawExtendedEventDescriptor<'a>,
     item_limit: usize,
     out: &mut EventDescriptors,
-) -> Option<ExtendedEventFragment> {
+) -> Option<ExtendedEventFragment<'a>> {
     let RawExtendedEventDescriptor {
         body,
         tag,
@@ -1052,8 +1086,8 @@ fn parse_extended_event_fragment(
         let valid_description_len = desc_len.min(16);
         let valid_item_len = item_len.min(item_limit);
         items.push(ExtendedEventItemFragment {
-            description: body[desc_start..desc_start + valid_description_len].to_vec(),
-            text: body[item_start..item_start + valid_item_len].to_vec(),
+            description: &body[desc_start..desc_start + valid_description_len],
+            text: &body[item_start..item_start + valid_item_len],
             description_offset: offset.saturating_add(2).saturating_add(desc_start),
             text_offset: offset.saturating_add(2).saturating_add(item_start),
             description_truncated: valid_description_len < desc_len,
@@ -1084,7 +1118,7 @@ fn parse_extended_event_fragment(
         items,
         descriptor_offset: offset,
         declared_length,
-        raw_body: body.clone(),
+        raw_body: body,
     })
 }
 
@@ -1563,7 +1597,7 @@ fn record_descriptor_text_replacements(
     field: DescriptorTextField<'_>,
 ) -> String {
     let (field_kind, field_offset) = field;
-    if diagnostic.replacement_count != 0 {
+    if let Some(first) = diagnostic.entries.first() {
         out.diagnostics.push(descriptor_diagnostic(
             DescriptorParseStatus::UnsupportedValue,
             tag,
@@ -1572,9 +1606,11 @@ fn record_descriptor_text_replacements(
             descriptor_body.len(),
             descriptor_body,
             &format!(
-                "記述子の文字列を代替復号しました field={} field_offset={}: {}",
+                "記述子の文字列を代替復号しました field={} field_offset={} offset={} reason={}: {}",
                 field_kind,
                 field_offset,
+                first.offset,
+                first.reason,
                 diagnostic.summary(),
             ),
         ));
@@ -2015,6 +2051,57 @@ mod mirakc_scope_extended_event_tests {
     }
 
     #[test]
+    fn limited_extended_item_omits_only_empty_values_and_marks_missing_items() {
+        for onid in [0x0004, 0x7fe0] {
+            let mut descriptors = extended_item(0x01, b"jpn", b"        ?M", b" ");
+            descriptors.extend(extended_item(0x11, b"jpn", b"       ?M", b" "));
+            let event = parse_event_descriptors(&descriptors, onid);
+            assert_eq!(event.extended_items.len(), 1);
+            assert_eq!(event.extended_items[0].item_description, "人");
+            assert!(event.extended_items[0].item_text.is_empty());
+
+            let mut empty = descriptor(0x4e, b"\x01jpn\x00\x00");
+            empty.extend(extended_item(0x11, b"jpn", b"?M", b""));
+            let event = parse_event_descriptors(&empty, onid);
+            assert!(event
+                .incomplete_extended_languages
+                .iter()
+                .any(|code| code == "jpn"));
+        }
+    }
+
+    #[test]
+    fn short_event_recovers_bad_language_and_never_replaces_a_valid_candidate() {
+        let invalid = descriptor(0x4d, b"\x00\x00\x00\x05\x1b$9?M\x02\x0eB");
+        let valid = descriptor(0x4d, b"eng\x02\x0eA\x00");
+        let series = descriptor(0xd5, b"\x12\x34\x25\xef\xd2\x00\x60\x0a");
+        for onid in [0x0004, 0x7fe0] {
+            let event = parse_event_descriptors(&[&invalid[..], &series].concat(), onid);
+            assert_eq!(
+                (event.title.as_str(), event.description.as_str()),
+                ("人", "B")
+            );
+            assert_eq!(event.series[0].series_name, "人");
+            assert_eq!(event.short_events[0].language_code, "jpn");
+            assert_eq!(
+                event.diagnostics[0].parse_status,
+                DescriptorParseStatus::UnsupportedValue
+            );
+            for descriptors in [[&invalid[..], &valid], [&valid[..], &invalid]] {
+                let event = parse_event_descriptors(&descriptors.concat(), onid);
+                assert_eq!(event.title, "A");
+                assert_eq!(event.short_events.len(), 1);
+            }
+
+            let bad_graphic = descriptor(0x4d, b"jpn\x0c\x1b$:\x22\x21\x0eABCDEF\x00");
+            let event = parse_event_descriptors(&bad_graphic, onid);
+            let json = descriptor_diagnostic_to_json_scoped(&event.diagnostics[0], None);
+            assert!(json.contains("field=eventName"));
+            assert!(json.contains("offset=3 reason=unassigned_graphic"));
+        }
+    }
+
+    #[test]
     fn extended_event_ignores_text_char_without_invalidating_the_item() {
         for unused in [&b"\xf4"[..], &b"?M"[..]] {
             let mut input = extended_item(0, b"jpn", b"\x0eA", b"\x0eB");
@@ -2282,9 +2369,11 @@ mod mirakc_scope_extended_event_tests {
             assert_eq!(item.language_code, "eng");
             assert_eq!(item.item_description, "A");
             assert_eq!(item.item_text, "B");
-            let [diagnostic] = parsed.diagnostics.as_slice() else {
-                panic!("継続元のない記述子を診断する");
-            };
+            let diagnostic = parsed
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.offset == offset)
+                .expect("継続元のない記述子を診断する");
             assert_eq!(
                 diagnostic.parse_status,
                 DescriptorParseStatus::UnsupportedValue

@@ -1162,6 +1162,8 @@ class NativeAribSiParserCasDiscoveryTest {
 
             check(event.descriptors.series?.expireDateValid == true)
             check(event.descriptors.series?.expireDate == 0xe123)
+            check(event.descriptors.series?.episodeNumber == 3)
+            check(event.descriptors.series?.lastEpisodeNumber == 12)
             check(
                 event.descriptors.linkage
                     .single()
@@ -1198,6 +1200,9 @@ class NativeAribSiParserCasDiscoveryTest {
             val providerSeries = providerData.getJSONObject("series")
             check(providerSeries.getBoolean("expireDateValid"))
             check(providerSeries.getInt("expireDate") == 0xe123)
+            check(providerSeries.getInt("episodeNumber") == 3)
+            check(providerSeries.getInt("lastEpisodeNumber") == 12)
+            check(!providerData.toString().contains("field=seriesName"))
             check(providerData.getJSONArray("linkage").getJSONObject(0).getString("privateDataPrefixHex") == "aabb")
             check(!providerData.getJSONObject("freeCaMode").has("text"))
         } finally {
@@ -1628,15 +1633,14 @@ class NativeAribSiParserCasDiscoveryTest {
                     'n'.code,
                     'g'.code,
                     0xd5,
-                    0x09,
+                    0x08,
                     0x12,
                     0x34,
                     0x2b,
                     0xe1,
                     0x23,
                     0x00,
-                    0x03,
-                    0x00,
+                    0x30,
                     0x0c,
                     0x4a,
                     0x09,
