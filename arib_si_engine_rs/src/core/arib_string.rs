@@ -218,16 +218,20 @@ fn decode_graphic(
     Ok(1)
 }
 
-fn consume_csi(bytes: &[u8]) -> Option<usize> {
+// 構文異常でも終端までの長さを返す。範囲外のバイトは次の入力として残す。
+fn consume_csi(bytes: &[u8]) -> Result<usize, usize> {
+    let mut seen_intermediate = false;
+    let mut invalid_order = false;
     for (index, byte) in bytes.iter().copied().enumerate().skip(1) {
-        if (0x40..=0x7e).contains(&byte) {
-            return Some(index + 1);
-        }
-        if !(0x20..=0x3f).contains(&byte) {
-            return None;
+        match byte {
+            0x20..=0x2f => seen_intermediate = true,
+            0x30..=0x3f => invalid_order |= seen_intermediate,
+            0x40..=0x7e if invalid_order => return Err(index + 1),
+            0x40..=0x7e => return Ok(index + 1),
+            _ => return Err(index),
         }
     }
-    None
+    Err(bytes.len())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -247,24 +251,35 @@ fn csi_xcs_marker(sequence: &[u8]) -> Result<Option<XcsMarker>, AribStringDecode
 
 // エラー時は置換する範囲を返す。未完の代替文字列は表示しない。
 fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
-    let first_len = consume_csi(bytes).ok_or(bytes.len())?;
+    let first_len = consume_csi(bytes)?;
     match csi_xcs_marker(&bytes[..first_len]) {
         Ok(None) => return Ok(first_len),
         Ok(Some(XcsMarker::End)) | Err(_) => return Err(first_len),
         Ok(Some(XcsMarker::Start)) => {}
     }
     let mut cursor = first_len;
+    let mut malformed = false;
     while cursor < bytes.len() {
         if bytes[cursor] != 0x9b {
             cursor += 1;
             continue;
         }
-        let consumed = consume_csi(&bytes[cursor..]).ok_or(bytes.len())?;
-        let end = cursor + consumed;
-        match csi_xcs_marker(&bytes[cursor..end]) {
-            Ok(Some(XcsMarker::End)) => return Ok(end),
-            Ok(None) => cursor = end,
-            Ok(Some(XcsMarker::Start)) | Err(_) => return Err(bytes.len()),
+        match consume_csi(&bytes[cursor..]) {
+            Ok(consumed) => {
+                let end = cursor + consumed;
+                match csi_xcs_marker(&bytes[cursor..end]) {
+                    Ok(Some(XcsMarker::End)) if malformed => return Err(end),
+                    Ok(Some(XcsMarker::End)) => return Ok(end),
+                    Ok(Some(XcsMarker::Start)) => return Err(bytes.len()),
+                    Ok(None) => {}
+                    Err(_) => malformed = true,
+                }
+                cursor = end;
+            }
+            Err(consumed) => {
+                malformed = true;
+                cursor += consumed;
+            }
         }
     }
     Err(bytes.len())
@@ -1045,6 +1060,53 @@ mod tests {
         assert_eq!(diagnostic.entries[0].code_set_or_control, "ESC");
         assert_eq!(diagnostic.entries[0].reason, "unsupported_escape");
         assert!(diagnostic.entries[0].replacement_emitted);
+    }
+
+    #[test]
+    fn csi_preserves_following_control_and_rejects_parameters_after_intermediates() {
+        assert_eq!(decode_arib_string(b"\x0eA\x9b1 XB").unwrap(), "AB");
+        for (bytes, expected) in [
+            (&b"\x0eA\x9b 1XB"[..], "A�B"),
+            (&b"\x0eA\x9b0 \x1b$9\x0f?M"[..], "A�人"),
+            (&b"\x0eA\x9b0 \x0eB"[..], "A�B"),
+            (&b"\x0eA\x9b0 "[..], "A�"),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("CSIの診断は1件");
+            };
+            assert_eq!(entry.offset, 2);
+            assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
+    }
+
+    #[test]
+    fn malformed_xcs_recovers_at_the_matching_end_without_outputting_fallback() {
+        for (bytes, expected) in [
+            (&b"\x0eA\x9b0 fALT\x9b2 fX\x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b 1XX\x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b0 \x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b2 fX"[..], "A�"),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("XCSの診断は1件");
+            };
+            assert_eq!(entry.offset, 2);
+            assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
     }
 
     #[test]

@@ -2025,6 +2025,8 @@ mod mirakc_scope_extended_event_tests {
         for (control, expected) in [
             (&b"2 f\x0eB"[..], None),
             (&b"1 f\x0eB"[..], None),
+            (&b" 1XB"[..], None),
+            (&b"1 XB"[..], Some("AB")),
             (&b"0 fX\x9b1 f\x0eB"[..], Some("AB")),
         ] {
             let prefix = b"\x0eA\x9b";
@@ -2039,7 +2041,7 @@ mod mirakc_scope_extended_event_tests {
                 let parsed = parse_event_descriptors(&bytes);
                 if let Some(expected) = expected {
                     let [item] = parsed.extended_items.as_slice() else {
-                        panic!("正当なXCSを含む項目が残る");
+                        panic!("正当な制御を含む項目が残る");
                     };
                     assert_eq!(item.item_text, expected);
                     assert!(parsed.diagnostics.is_empty());

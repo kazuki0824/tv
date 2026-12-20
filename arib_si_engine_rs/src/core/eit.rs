@@ -374,19 +374,37 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
-    fn short_event_title_keeps_kanji_after_an_unsupported_designation() {
-        let section = short_event_section(b"\x1b$* @?M", b"");
-        let facts = parse_eit_section_facts(H_EIT_PID, &section);
-        assert!(facts.event_loop_complete);
-        let [event] = facts.events.as_slice() else {
-            panic!("番組情報は1件");
-        };
-        assert_eq!(event_provider_fields(&event.descriptors).title, "�人");
-        assert!(event
-            .descriptors
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("unsupported_escape")));
+    fn short_event_title_preserves_graphics_after_an_invalid_control() {
+        for (title, expected, reason) in [
+            (&b"\x1b$* @?M"[..], "�人", "unsupported_escape"),
+            (
+                &b"\x0eA\x9b0 \x1b$9\x0f?M"[..],
+                "A�人",
+                "malformed_or_truncated_csi",
+            ),
+            (
+                &b"\x0eA\x9b0 \x0eB"[..],
+                "A�B",
+                "malformed_or_truncated_csi",
+            ),
+            (
+                &b"\x0eA\x9b0 fALT\x9b2 fX\x9b1 fB"[..],
+                "A�B",
+                "malformed_or_truncated_csi",
+            ),
+        ] {
+            let section = short_event_section(title, b"");
+            let facts = parse_eit_section_facts(H_EIT_PID, &section);
+            assert!(facts.event_loop_complete);
+            let [event] = facts.events.as_slice() else {
+                panic!("番組情報は1件");
+            };
+            assert_eq!(event_provider_fields(&event.descriptors).title, expected);
+            let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                panic!("文字列の診断は1件");
+            };
+            assert!(diagnostic.message.contains(reason));
+        }
     }
 
     #[test]
