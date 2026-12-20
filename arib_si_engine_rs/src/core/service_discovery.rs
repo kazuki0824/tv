@@ -571,7 +571,7 @@ impl ServiceDiscoveryEngine {
             service.text_decode_diagnostics.retain(|diagnostic| {
                 !matches!(
                     diagnostic.field,
-                    SiTextField::ServiceName | SiTextField::ServiceProviderName
+                    SiTextField::Service | SiTextField::Provider
                 )
             });
         }
@@ -585,7 +585,7 @@ impl ServiceDiscoveryEngine {
                 service.bouquet_name = None;
                 service
                     .text_decode_diagnostics
-                    .retain(|diagnostic| diagnostic.field != SiTextField::BouquetName);
+                    .retain(|diagnostic| diagnostic.field != SiTextField::Bouquet);
             }
         }
     }
@@ -1112,7 +1112,7 @@ impl ServiceDiscoveryEngine {
                             };
                             if provider_valid {
                                 let provider_name = decode_si_text_lossy(
-                                    SiTextField::ServiceProviderName,
+                                    SiTextField::Provider,
                                     &section[provider_start..provider_end],
                                 );
                                 entry.provider_name = Some(provider_name.value);
@@ -1123,7 +1123,7 @@ impl ServiceDiscoveryEngine {
                             }
                             if name_len <= 20 {
                                 let service_name = decode_si_text_lossy(
-                                    SiTextField::ServiceName,
+                                    SiTextField::Service,
                                     &section[name_start..name_end],
                                 );
                                 entry.service_name = Some(service_name.value);
@@ -1992,7 +1992,7 @@ fn parse_network_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x40 {
             return Some(decode_si_text_lossy(
-                SiTextField::NetworkName,
+                SiTextField::Network,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2088,7 +2088,7 @@ fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetada
         match tag {
             0x40 => {
                 metadata.network_name = Some(decode_si_text_lossy(
-                    SiTextField::NetworkName,
+                    SiTextField::Network,
                     &descriptors[body_start..body_end],
                 ))
             }
@@ -2102,7 +2102,7 @@ fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetada
                     if ts_name_len <= remaining {
                         let ts_name_end = ts_name_start + ts_name_len;
                         metadata.ts_name = Some(decode_si_text_lossy(
-                            SiTextField::TransportStreamName,
+                            SiTextField::TransportStream,
                             &descriptors[ts_name_start..ts_name_end],
                         ));
                     }
@@ -2302,7 +2302,7 @@ fn parse_bouquet_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x47 {
             return Some(decode_si_text_lossy(
-                SiTextField::BouquetName,
+                SiTextField::Bouquet,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2335,21 +2335,21 @@ fn dedup_malformed_ca_diagnostics(diagnostics: &mut Vec<MalformedCaDescriptorDia
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SiTextField {
-    NetworkName,
-    TransportStreamName,
-    BouquetName,
-    ServiceName,
-    ServiceProviderName,
+    Network,
+    TransportStream,
+    Bouquet,
+    Service,
+    Provider,
 }
 
 impl SiTextField {
     fn as_str(self) -> &'static str {
         match self {
-            Self::NetworkName => "networkName",
-            Self::TransportStreamName => "transportStreamName",
-            Self::BouquetName => "bouquetName",
-            Self::ServiceName => "serviceName",
-            Self::ServiceProviderName => "serviceProviderName",
+            Self::Network => "networkName",
+            Self::TransportStream => "transportStreamName",
+            Self::Bouquet => "bouquetName",
+            Self::Service => "serviceName",
+            Self::Provider => "serviceProviderName",
         }
     }
 }
@@ -3045,13 +3045,13 @@ mod tests {
                 service
                     .text_decode_diagnostics
                     .iter()
-                    .filter(|diagnostic| diagnostic.field == SiTextField::ServiceName)
+                    .filter(|diagnostic| diagnostic.field == SiTextField::Service)
                     .count(),
                 count
             );
             if version == 0 {
                 let entry = collector.engine.service_entry_mut(0x11, 0x7fe0, 1);
-                let bouquet = decode_si_text_lossy(SiTextField::BouquetName, b"\xf4");
+                let bouquet = decode_si_text_lossy(SiTextField::Bouquet, b"\xf4");
                 retain_text_decode_diagnostic(
                     &mut entry.text_decode_diagnostics,
                     bouquet.diagnostic,
@@ -3060,7 +3060,7 @@ mod tests {
                 assert_eq!(service.text_decode_diagnostics.len(), 1);
                 assert_eq!(
                     service.text_decode_diagnostics[0].field,
-                    SiTextField::BouquetName
+                    SiTextField::Bouquet
                 );
             }
         }
