@@ -1209,6 +1209,8 @@ private fun assertActualDeliveryLossDuringFilterStartup(
         }
         val first = controller.tuneForScan(satelliteChannel) { engine.reset(SiDiscoveryProfile.CS110) }
         check(first.success && sent)
+        // 選局完了のあと、同じcontrolキューに入った両方の拒否診断を待つ。
+        check(controller.currentGeneration() == first.generation)
         check("capacityRejectionsDelta=2" in controller.finishSectionMetricsWindow(window))
         check("nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
         check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
