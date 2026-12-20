@@ -4266,7 +4266,7 @@ mod tests {
         let pmt = section_with_crc(vec![
             0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
         ]);
-        let revise = |mut section: Vec<u8>, table, version| {
+        let revise = |mut section: Vec<u8>, table, version: u8| {
             section.truncate(section.len() - 4);
             section[0] = table;
             section[5] = 0xc1 | (version << 1);
