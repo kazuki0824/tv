@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use crate::arib_string::{decode_arib_string, decode_arib_string_lossy};
+use crate::arib_string::{
+    decode_arib_string, decode_arib_string_lossy, decode_arib_string_lossy_with_limits,
+    AribStringDecodeDiagnostic,
+};
 use crate::provider_data::{DescriptorDiagnosticV1, DescriptorScopeV1, SectionScopeV1};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -318,14 +321,11 @@ fn record_incomplete_extended(body: &[u8], out: &mut EventDescriptors) {
     }
 }
 
-pub fn parse_event_descriptors(bytes: &[u8]) -> EventDescriptors {
-    parse_event_descriptors_with_item_limit(bytes, 220)
-}
-
-pub(crate) fn parse_event_descriptors_with_item_limit(
-    bytes: &[u8],
-    extended_item_limit: usize,
-) -> EventDescriptors {
+/// EITの送出元ONIDに対応する受信基準で記述子を解析する。
+pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventDescriptors {
+    // H-EITは地上・衛星で共通。BS・110度CSは番組送出元のONIDで識別する。
+    let satellite = matches!(original_network_id, 0x0004 | 0x0006 | 0x0007);
+    let extended_item_limit = if satellite { 200 } else { 220 };
     let mut out = EventDescriptors::default();
     let mut extended_event_bodies: Vec<RawExtendedEventDescriptor> = Vec::new();
     let mut cursor = 0usize;
@@ -385,7 +385,7 @@ pub(crate) fn parse_event_descriptors_with_item_limit(
         }
         let body = &bytes[body_start..body_end];
         match tag {
-            0x4d => parse_short_event(body, &mut out, tag, cursor, len),
+            0x4d => parse_short_event(body, &mut out, tag, cursor, len, satellite),
             0x4e => extended_event_bodies.push(RawExtendedEventDescriptor {
                 body: body.to_vec(),
                 tag,
@@ -506,6 +506,7 @@ fn parse_short_event(
     tag: u8,
     offset: usize,
     declared_length: usize,
+    satellite: bool,
 ) {
     if body.len() < 4 {
         out.diagnostics.push(descriptor_diagnostic(
@@ -612,8 +613,15 @@ fn parse_short_event(
         ));
         return;
     }
-    let title = decode_descriptor_text_lossy(
-        &body[name_start..name_end],
+    let decode_text = |bytes, byte_limit, width_limit| {
+        if satellite {
+            decode_arib_string_lossy(bytes)
+        } else {
+            decode_arib_string_lossy_with_limits(bytes, byte_limit, width_limit)
+        }
+    };
+    let title = record_descriptor_text_replacements(
+        decode_text(&body[name_start..name_end], 96, 40),
         out,
         tag,
         offset,
@@ -626,8 +634,8 @@ fn parse_short_event(
     )
     .trim()
     .to_string();
-    let text = decode_descriptor_text_lossy(
-        &body[text_start..text_end],
+    let text = record_descriptor_text_replacements(
+        decode_text(&body[text_start..text_end], 192, 80),
         out,
         tag,
         offset,
@@ -1168,8 +1176,8 @@ fn parse_component_descriptor(
         component_type: body[1],
         component_tag: body[2],
         language_code: validated_language(&body[3..6])?,
-        text: decode_descriptor_text_lossy(
-            &body[6..],
+        text: record_descriptor_text_replacements(
+            decode_arib_string_lossy(&body[6..]),
             out,
             tag,
             offset,
@@ -1216,8 +1224,8 @@ fn parse_audio_component_descriptor(
         sampling_rate: (flags >> 1) & 0x07,
         language_code: validated_language(&body[6..9])?,
         language_code_2: lang2,
-        text: decode_descriptor_text_lossy(
-            body.get(cursor..).unwrap_or(&[]),
+        text: record_descriptor_text_replacements(
+            decode_arib_string_lossy(body.get(cursor..).unwrap_or(&[])),
             out,
             tag,
             offset,
@@ -1307,8 +1315,8 @@ fn parse_series_descriptor(
         episode_number: (((body[5] & 0x0f) as u16) << 8) | body[6] as u16,
         last_episode_number: (((body[7] & 0x0f) as u16) << 8) | body[8] as u16,
         series_name: if body.len() > 9 {
-            decode_descriptor_text_lossy(
-                &body[9..],
+            record_descriptor_text_replacements(
+                decode_arib_string_lossy(&body[9..]),
                 out,
                 tag,
                 offset,
@@ -1434,8 +1442,8 @@ fn language(bytes: &[u8]) -> String {
 
 type DescriptorTextField<'a> = (&'a str, usize);
 
-fn decode_descriptor_text_lossy(
-    bytes: &[u8],
+fn record_descriptor_text_replacements(
+    (decoded, diagnostic): (String, AribStringDecodeDiagnostic),
     out: &mut EventDescriptors,
     tag: u8,
     descriptor_offset: usize,
@@ -1444,7 +1452,6 @@ fn decode_descriptor_text_lossy(
     field: DescriptorTextField<'_>,
 ) -> String {
     let (field_kind, field_offset) = field;
-    let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
     if diagnostic.replacement_count != 0 {
         out.diagnostics.push(descriptor_diagnostic(
             DescriptorParseStatus::UnsupportedValue,
@@ -1500,6 +1507,11 @@ pub struct DescriptorSectionScope {
     pub transport_stream_id: Option<u16>,
     pub service_id: Option<u16>,
     pub event_id: Option<u16>,
+}
+
+#[cfg(test)]
+fn parse_terrestrial_event_descriptors(bytes: &[u8]) -> EventDescriptors {
+    parse_event_descriptors(bytes, 0x7fe0)
 }
 
 #[cfg(test)]
@@ -1892,7 +1904,7 @@ mod mirakc_scope_extended_event_tests {
             *input.last_mut().unwrap() = unused.len() as u8;
             input.extend_from_slice(unused);
             input[1] += unused.len() as u8;
-            let parsed = parse_event_descriptors(&input);
+            let parsed = parse_terrestrial_event_descriptors(&input);
             assert!(parsed.extended_texts.is_empty());
             assert!(parsed.extended_description.is_empty());
             assert!(parsed.incomplete_extended_languages.is_empty());
@@ -1901,10 +1913,10 @@ mod mirakc_scope_extended_event_tests {
 
             let mut truncated = input;
             truncated.pop();
-            let parsed = parse_event_descriptors(&truncated);
+            let parsed = parse_terrestrial_event_descriptors(&truncated);
             assert!(parsed.diagnostics[0].parse_status.is_structural_error());
         }
-        let parsed = parse_event_descriptors(&descriptor(0x4e, b"\x00jpn\x00\x02?M"));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4e, b"\x00jpn\x00\x02?M"));
         assert!(parsed.extended_description.is_empty());
         assert!(parsed.extended_items.is_empty());
     }
@@ -1914,21 +1926,21 @@ mod mirakc_scope_extended_event_tests {
         let third = extended_item(0x22, b"jpn", b"", b"M");
         let first = extended_item(0x02, b"jpn", b"\x0eA", b"?M");
         let second = extended_item(0x12, b"jpn", b"", b"?");
-        let parsed = parse_event_descriptors(&[first, second, third].concat());
+        let parsed = parse_terrestrial_event_descriptors(&[first, second, third].concat());
         assert!(parsed.extended_items.is_empty());
         assert!(parsed.incomplete_extended_languages.contains("jpn"));
 
         let first = extended_item(0x02, b"jpn", b"\x0eA", b"?");
         let second = extended_item(0x12, b"jpn", b"", b"M");
         let third = extended_item(0x22, b"jpn", b"\x0eB", b"\x0eC");
-        let parsed = parse_event_descriptors(&[third, second, first].concat());
+        let parsed = parse_terrestrial_event_descriptors(&[third, second, first].concat());
         assert_eq!(parsed.extended_items[0].item_text, "人");
         assert_eq!(parsed.extended_items[1].item_text, "C");
         assert!(parsed.diagnostics.is_empty());
 
         let first = descriptor(0x4e, b"\x01jpn\x0b\x02\x0eA\x02\x0eB\x02\x0eC\x01?\x00");
         let second = extended_item(0x11, b"jpn", b"", b"M");
-        let parsed = parse_event_descriptors(&[first, second].concat());
+        let parsed = parse_terrestrial_event_descriptors(&[first, second].concat());
         assert!(parsed.extended_items.is_empty());
         assert!(parsed.incomplete_extended_languages.contains("jpn"));
         assert!(parsed
@@ -1967,7 +1979,7 @@ mod mirakc_scope_extended_event_tests {
         second.push(0x00);
         let mut bytes = descriptor(0x4e, &first);
         bytes.extend_from_slice(&descriptor(0x4e, &second));
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
         assert_eq!(parsed.extended_items.len(), 1);
         assert_eq!(parsed.extended_items[0].item_description, "ABC");
         assert_eq!(parsed.extended_items[0].item_text, "DEF");
@@ -1988,7 +2000,7 @@ mod mirakc_scope_extended_event_tests {
             ([empty.as_slice(), &orphan(0x11)].concat(), empty.len()),
         ] {
             bytes.extend_from_slice(&other_language);
-            let parsed = parse_event_descriptors(&bytes);
+            let parsed = parse_terrestrial_event_descriptors(&bytes);
             assert!(parsed.incomplete_extended_languages.contains("jpn"));
             assert!(!parsed.incomplete_extended_languages.contains("eng"));
             let [item] = parsed.extended_items.as_slice() else {
@@ -2031,7 +2043,7 @@ mod mirakc_scope_extended_event_tests {
         ] {
             let mut bytes = item_descriptor(1, 1, b"", right);
             bytes.extend(item_descriptor(0, 1, b"\x0eA", left));
-            let parsed = parse_event_descriptors(&bytes);
+            let parsed = parse_terrestrial_event_descriptors(&bytes);
             assert!(parsed.diagnostics.is_empty());
             assert!(parsed.incomplete_extended_languages.is_empty());
             let [item] = parsed.extended_items.as_slice() else {
@@ -2057,7 +2069,7 @@ mod mirakc_scope_extended_event_tests {
             ]
             .concat();
             for bytes in [single, split] {
-                let parsed = parse_event_descriptors(&bytes);
+                let parsed = parse_terrestrial_event_descriptors(&bytes);
                 if let Some(expected) = expected {
                     let [item] = parsed.extended_items.as_slice() else {
                         panic!("正当な制御を含む項目が残る");
@@ -2110,7 +2122,7 @@ mod mirakc_scope_extended_event_tests {
 
         let mut bytes = descriptor(0x4e, &first);
         bytes.extend_from_slice(&descriptor(0x4e, &second));
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
         assert_eq!(parsed.extended_items.len(), 2);
         assert_eq!(parsed.extended_items[0].item_text, "B");
         assert_eq!(parsed.extended_items[1].item_text, "東");
@@ -2120,7 +2132,7 @@ mod mirakc_scope_extended_event_tests {
     fn extended_event_language_sets_are_completed_independently() {
         let jpn = extended_item(0x00, b"jpn", b"\x0eA", b"\x0eJP");
         let eng = extended_item(0x00, b"eng", b"\x0eB", b"\x0eEN");
-        let parsed = parse_event_descriptors(&[jpn.clone(), eng.clone()].concat());
+        let parsed = parse_terrestrial_event_descriptors(&[jpn.clone(), eng.clone()].concat());
         assert_eq!(parsed.extended_items.len(), 2);
         assert_eq!(parsed.extended_items[0].language_code, "jpn");
         assert_eq!(parsed.extended_items[0].item_text, "JP");
@@ -2130,7 +2142,7 @@ mod mirakc_scope_extended_event_tests {
 
         let mut incomplete_eng = eng;
         incomplete_eng[2] = 0x11;
-        let parsed = parse_event_descriptors(&[jpn, incomplete_eng].concat());
+        let parsed = parse_terrestrial_event_descriptors(&[jpn, incomplete_eng].concat());
         assert_eq!(parsed.extended_items.len(), 1);
         assert_eq!(parsed.extended_items[0].item_text, "JP");
         assert!(parsed.incomplete_extended_languages.contains("eng"));
@@ -2147,8 +2159,12 @@ mod mirakc_scope_extended_event_tests {
             (&b"\x1b$:\x22\x21"[..], "unassigned_graphic"),
             (&b"\xf4"[..], "unassigned_graphic"),
         ] {
-            let parsed =
-                parse_event_descriptors(&extended_item(0, b"jpn", b"\x0eA", malformed_text));
+            let parsed = parse_terrestrial_event_descriptors(&extended_item(
+                0,
+                b"jpn",
+                b"\x0eA",
+                malformed_text,
+            ));
             assert!(parsed.incomplete_extended_languages.contains("jpn"));
             assert!(!parsed.unknown_extended_language);
             assert!(parsed.extended_items.is_empty());
@@ -2190,7 +2206,7 @@ mod mirakc_scope_extended_event_tests {
         ] {
             let mut bytes = item(0, b'C', first);
             bytes.extend(item(1, b'A', second));
-            let parsed = parse_event_descriptors(&bytes);
+            let parsed = parse_terrestrial_event_descriptors(&bytes);
             assert_eq!(
                 parsed.incomplete_extended_languages.contains("jpn"),
                 count == 1
@@ -2212,7 +2228,7 @@ mod mirakc_scope_extended_event_tests {
                 bytes.extend(descriptor(0x4e, &[number, b'e', b'n', b'g', 0, 0]));
             }
         }
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
         assert!(parsed.incomplete_extended_languages.contains("eng"));
         let diagnostic = parsed
             .diagnostics
@@ -2232,7 +2248,7 @@ mod mirakc_scope_extended_event_tests {
     fn complete_unknown_descriptors_do_not_invalidate_extended_languages() {
         for tag in [0xfe, 0xff] {
             for body in [&[][..], &[0x11, 0x22][..]] {
-                let parsed = parse_event_descriptors(&descriptor(tag, body));
+                let parsed = parse_terrestrial_event_descriptors(&descriptor(tag, body));
                 assert!(!parsed.unknown_extended_language);
                 assert!(parsed.incomplete_extended_languages.is_empty());
                 assert_eq!(
@@ -2251,7 +2267,7 @@ mod mirakc_scope_extended_event_tests {
             &[0xff],
             &[0xfe, 4, 0x12, 0x34],
         ] {
-            let parsed = parse_event_descriptors(input);
+            let parsed = parse_terrestrial_event_descriptors(input);
             assert!(parsed.unknown_extended_language);
 
             let diagnostic = &parsed.diagnostics[0];
@@ -2280,7 +2296,7 @@ mod mirakc_scope_extended_event_tests {
         bytes.extend_from_slice(&descriptor(0x50, &component));
         bytes.extend_from_slice(&descriptor(0xc4, &audio));
         bytes.extend_from_slice(&descriptor(0xd5, &series));
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
 
         for field in ["eventName", "text", "seriesName"] {
             assert!(parsed.diagnostics.iter().any(|diagnostic| {
@@ -2308,7 +2324,7 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn parental_rating_keeps_full_rating_byte_and_reports_bad_length() {
-        let desc = parse_event_descriptors(&[0x55, 0x05, b'J', b'P', b'N', 0x8f, 0xaa]);
+        let desc = parse_terrestrial_event_descriptors(&[0x55, 0x05, b'J', b'P', b'N', 0x8f, 0xaa]);
         assert!(desc.parental_ratings.is_empty());
         assert!(desc.parental_rating_descriptors[0].entries.is_empty());
         assert_eq!(
@@ -2323,15 +2339,16 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn series_descriptor_requires_complete_nine_byte_fixed_part() {
-        let desc =
-            parse_event_descriptors(&[0xd5, 0x08, 0x12, 0x34, 0x10, 0x0f, 0xff, 0x01, 0x02, 0x03]);
+        let desc = parse_terrestrial_event_descriptors(&[
+            0xd5, 0x08, 0x12, 0x34, 0x10, 0x0f, 0xff, 0x01, 0x02, 0x03,
+        ]);
         assert!(desc.series.is_empty());
         assert!(desc.diagnostics.iter().any(|d| d.descriptor_tag == 0xd5));
     }
 
     #[test]
     fn malformed_descriptor_loop_is_recorded_in_diagnostics() {
-        let desc = parse_event_descriptors(&[0x4d, 0x10, b'j', b'p']);
+        let desc = parse_terrestrial_event_descriptors(&[0x4d, 0x10, b'j', b'p']);
         assert!(desc
             .diagnostics
             .iter()
@@ -2364,7 +2381,7 @@ mod r51_descriptor_coverage_tests {
         body.extend_from_slice(&title);
         body.push(text.len() as u8);
         body.extend_from_slice(&text);
-        let parsed = parse_event_descriptors(&descriptor(0x4d, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4d, &body));
         assert_eq!(parsed.title, "AB");
         assert_eq!(parsed.description, "CD");
         assert_eq!(parsed.short_events.len(), 1);
@@ -2379,7 +2396,7 @@ mod r51_descriptor_coverage_tests {
         english.extend_from_slice(&english_text);
         let mut multilingual = descriptor(0x4d, &body);
         multilingual.extend_from_slice(&descriptor(0x4d, &english));
-        let parsed = parse_event_descriptors(&multilingual);
+        let parsed = parse_terrestrial_event_descriptors(&multilingual);
         assert_eq!(parsed.title, "AB");
         assert_eq!(parsed.description, "CD");
         assert_eq!(parsed.short_events.len(), 2);
@@ -2389,7 +2406,7 @@ mod r51_descriptor_coverage_tests {
 
         let mut duplicate = descriptor(0x4d, &body);
         duplicate.extend_from_slice(&descriptor(0x4d, &body));
-        let parsed = parse_event_descriptors(&duplicate);
+        let parsed = parse_terrestrial_event_descriptors(&duplicate);
         assert_eq!(parsed.short_events.len(), 1);
         assert!(parsed
             .diagnostics
@@ -2402,7 +2419,7 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn content_descriptor_keeps_arib_classification_and_display_name() {
-        let parsed = parse_event_descriptors(&descriptor(0x54, &[0x12, 0x34]));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x54, &[0x12, 0x34]));
         assert_eq!(parsed.contents.len(), 1);
         assert_eq!(parsed.contents[0].content_nibble_level_1, 1);
         assert_eq!(parsed.contents[0].content_nibble_level_2, 2);
@@ -2415,7 +2432,7 @@ mod r51_descriptor_coverage_tests {
     fn component_descriptor_keeps_language_and_text() {
         let mut body = vec![0x11, 0xb3, 0x07, b'j', b'p', b'n'];
         body.extend_from_slice(&arib_alnum(b"V"));
-        let parsed = parse_event_descriptors(&descriptor(0x50, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x50, &body));
         assert_eq!(parsed.components.len(), 1);
         assert_eq!(parsed.components[0].stream_content, 1);
         assert_eq!(parsed.components[0].component_type, 0xb3);
@@ -2431,7 +2448,7 @@ mod r51_descriptor_coverage_tests {
             body.extend_from_slice(&invalid);
             let mut bytes = descriptor(0x50, &body);
             bytes.extend_from_slice(&descriptor(0x50, &[0x11, 0xb3, 0x08, b'j', b'p', b'n']));
-            let parsed = parse_event_descriptors(&bytes);
+            let parsed = parse_terrestrial_event_descriptors(&bytes);
             assert_eq!(parsed.components.len(), 1);
             assert_eq!(parsed.components[0].component_tag, 8);
             assert_eq!(
@@ -2449,7 +2466,7 @@ mod r51_descriptor_coverage_tests {
                 0x12, 0x03, 0x10, 0x0f, 0, 0x80, b'j', b'p', b'n', b'e', b'n', b'g',
             ];
             body[language_start] = 0xff;
-            let parsed = parse_event_descriptors(&descriptor(0xc4, &body));
+            let parsed = parse_terrestrial_event_descriptors(&descriptor(0xc4, &body));
             assert!(parsed.audio_components.is_empty());
             assert_eq!(
                 parsed.diagnostics[0].parse_status,
@@ -2462,7 +2479,7 @@ mod r51_descriptor_coverage_tests {
     #[test]
     fn event_group_descriptor_keeps_same_network_reference() {
         let body = [0x11, 0x00, 0x65, 0x01, 0x23];
-        let parsed = parse_event_descriptors(&descriptor(0xd6, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd6, &body));
         assert_eq!(parsed.event_groups.len(), 1);
         assert_eq!(parsed.event_groups[0].group_type, 1);
         assert_eq!(parsed.event_groups[0].events[0].service_id, 101);
@@ -2472,7 +2489,7 @@ mod r51_descriptor_coverage_tests {
     #[test]
     fn linkage_descriptor_keeps_private_data() {
         let body = [0x00, 0x11, 0x00, 0x22, 0x00, 0x65, 0x0d, 0xaa, 0xbb];
-        let parsed = parse_event_descriptors(&descriptor(0x4a, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4a, &body));
         assert_eq!(parsed.linkages.len(), 1);
         assert_eq!(parsed.linkages[0].transport_stream_id, 0x0011);
         assert_eq!(parsed.linkages[0].original_network_id, 0x0022);
@@ -2484,7 +2501,7 @@ mod r51_descriptor_coverage_tests {
     #[test]
     fn series_descriptor_keeps_valid_flag_and_full_mjd() {
         let body = [0x12, 0x34, 0x2b, 0xe1, 0x23, 0x00, 0x03, 0x00, 0x0c];
-        let parsed = parse_event_descriptors(&descriptor(0xd5, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd5, &body));
         let series = parsed.series.first().expect("series descriptor");
         assert!(series.expire_date_valid);
         assert_eq!(series.expire_date, 0xe123);
@@ -2494,7 +2511,7 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn unknown_descriptor_is_preserved_for_diagnostics() {
-        let parsed = parse_event_descriptors(&descriptor(0xfe, &[0x12, 0x34, 0x56]));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0xfe, &[0x12, 0x34, 0x56]));
         assert_eq!(parsed.unknown, vec![(0xfe, vec![0x12, 0x34, 0x56])]);
         assert!(parsed.diagnostics.iter().any(|d| d.descriptor_tag == 0xfe
             && d.parse_status == DescriptorParseStatus::UnsupportedValue));
@@ -2507,7 +2524,7 @@ mod r51_descriptor_coverage_tests {
     #[test]
     fn unsupported_country_bytes_remain_in_descriptor_facts_without_normal_rating_promotion() {
         let raw = descriptor(0x55, &[b'J', b'P', b'N', 12, 0xff, 0, b'X', 0x8f]);
-        let parsed = parse_event_descriptors(&raw);
+        let parsed = parse_terrestrial_event_descriptors(&raw);
         assert!(parsed.parental_ratings.is_empty());
         let descriptor = &parsed.parental_rating_descriptors[0];
         assert_eq!(
@@ -2528,7 +2545,8 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn parental_rating_descriptor_diagnostics_keep_android_rating_domain_out_of_rust_output() {
-        let parsed = parse_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12]));
+        let parsed =
+            parse_terrestrial_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12]));
         assert_eq!(parsed.parental_ratings.len(), 1);
         let json = event_descriptors_to_json(&parsed);
         assert!(json.contains("\"country\":\"JPN\""));
@@ -2546,7 +2564,8 @@ mod r51_descriptor_coverage_tests {
     #[test]
     fn malformed_and_truncated_parental_rating_descriptors_are_diagnostics_not_android_projection()
     {
-        let malformed = parse_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12, 0xaa]));
+        let malformed =
+            parse_terrestrial_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12, 0xaa]));
         assert!(malformed
             .diagnostics
             .iter()
@@ -2558,7 +2577,7 @@ mod r51_descriptor_coverage_tests {
         assert!(!malformed_json.contains(android_domain.as_str()));
         assert!(!malformed_json.contains(isdb_rating.as_str()));
 
-        let truncated = parse_event_descriptors(&[0x55, 0x04, b'J', b'P']);
+        let truncated = parse_terrestrial_event_descriptors(&[0x55, 0x04, b'J', b'P']);
         assert!(truncated
             .diagnostics
             .iter()
@@ -2575,7 +2594,7 @@ mod r51_descriptor_coverage_tests {
         let mut body = b"jpn".to_vec();
         body.push(10);
         body.extend_from_slice(&arib_alnum(b"A"));
-        let parsed = parse_event_descriptors(&descriptor(0x4d, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4d, &body));
         assert!(parsed.title.is_empty());
         assert!(parsed.description.is_empty());
         assert!(parsed
@@ -2594,7 +2613,7 @@ mod r51_descriptor_coverage_tests {
         second.extend_from_slice(&text);
         let mut bytes = descriptor(0x4e, &first);
         bytes.extend_from_slice(&descriptor(0x4e, &second));
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
         assert!(parsed.extended_description.is_empty());
         assert!(parsed.extended_items.is_empty());
         assert!(parsed
@@ -2605,12 +2624,12 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn malformed_content_audio_and_event_group_are_not_partially_projected() {
-        let parsed = parse_event_descriptors(&descriptor(0x54, &[0x12]));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x54, &[0x12]));
         assert!(parsed.contents.is_empty());
         assert!(parsed.diagnostics.iter().any(|d| d.descriptor_tag == 0x54
             && d.parse_status == DescriptorParseStatus::MalformedLength));
 
-        let parsed = parse_event_descriptors(&descriptor(
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(
             0xc4,
             &[0x20, 0x03, 0x08, 0x0f, 0x00, 0x80, b'j', b'p', b'n'],
         ));
@@ -2618,7 +2637,7 @@ mod r51_descriptor_coverage_tests {
         assert!(parsed.diagnostics.iter().any(|d| d.descriptor_tag == 0xc4
             && d.parse_status == DescriptorParseStatus::MalformedLength));
 
-        let parsed = parse_event_descriptors(&descriptor(0xd6, &[0x40, 0x00]));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0xd6, &[0x40, 0x00]));
         assert!(parsed.event_groups.is_empty());
         assert!(parsed.diagnostics.iter().any(|d| d.descriptor_tag == 0xd6
             && d.parse_status == DescriptorParseStatus::MalformedLength));
@@ -2626,7 +2645,8 @@ mod r51_descriptor_coverage_tests {
 
     #[test]
     fn parental_rating_raw_descriptor_hex_includes_tag_and_declared_length() {
-        let parsed = parse_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12]));
+        let parsed =
+            parse_terrestrial_event_descriptors(&descriptor(0x55, &[b'J', b'P', b'N', 12]));
         let json = event_descriptors_to_json(&parsed);
         assert!(json.contains("\"rawDescriptorHex\":\"55044a504e0c\""));
     }
@@ -2636,7 +2656,7 @@ mod r51_descriptor_coverage_tests {
         let mut body = b"jpn".to_vec();
         body.push(10);
         body.extend_from_slice(&arib_alnum(b"A"));
-        let parsed = parse_event_descriptors(&descriptor(0x4d, &body));
+        let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4d, &body));
         let json = event_descriptors_to_json(&parsed);
         assert!(json.contains("\"schemaVersion\":1"));
         assert!(json.contains("\"diagnostics\":["));
@@ -2705,7 +2725,7 @@ mod component_group_structure_tests {
         let body = [0x01, 0x01, 0x13, 0x00, 0x10, 0x30, 0x00];
         let mut bytes = vec![0xd9, body.len() as u8];
         bytes.extend_from_slice(&body);
-        let parsed = parse_event_descriptors(&bytes);
+        let parsed = parse_terrestrial_event_descriptors(&bytes);
         assert!(parsed.diagnostics.is_empty());
         assert_eq!(parsed.component_groups.len(), 1);
         let descriptor = &parsed.component_groups[0];

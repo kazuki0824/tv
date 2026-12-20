@@ -296,13 +296,23 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
 /// 字幕以外の ARIB SI/EPG 文字列を復号する。
 /// サービス名、番組名、短形式イベント、長形式イベント用であり、字幕描画器ではない。
 pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict).map(|(decoded, _)| decoded)
+    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict, bytes.len(), usize::MAX)
+        .map(|(decoded, _)| decoded)
 }
 
 /// 字幕以外の SI/EPG 文字列向けの劣化許容復号を行う。
 /// 不正な放送データで設定処理や EPG スキャンを停止させないため、未対応バイトは置換文字にする。
 pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagnostic) {
-    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace) {
+    decode_arib_string_lossy_with_limits(bytes, bytes.len(), usize::MAX)
+}
+
+pub(crate) fn decode_arib_string_lossy_with_limits(
+    bytes: &[u8],
+    byte_limit: usize,
+    standard_size_limit: usize,
+) -> (String, AribStringDecodeDiagnostic) {
+    let width_limit = standard_size_limit.saturating_mul(2);
+    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace, byte_limit, width_limit) {
         Ok(result) => result,
         Err(error) => {
             let mut diagnostic = AribStringDecodeDiagnostic {
@@ -322,15 +332,27 @@ pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagno
 }
 
 fn decode_arib_string_with_policy(
-    bytes: &[u8],
+    input: &[u8],
     error_policy: ErrorPolicy,
+    byte_limit: usize,
+    mut remaining_width: usize,
 ) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
+    let bytes = &input[..input.len().min(byte_limit)];
+    let clipped = bytes.len() < input.len();
     let mut state = InvocationState::default();
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
-    while index < bytes.len() {
+    while index < bytes.len() && remaining_width != 0 {
         let byte = bytes[index];
+        // 図形文字とSPを符号単位で数える。NSZは2、MSZは1を消費する。
+        if matches!(byte, 0x19 | 0x1d | 0x20..=0x7e | 0xa1..=0xfe) {
+            let width = if state.middle_size { 1 } else { 2 };
+            let Some(remaining) = remaining_width.checked_sub(width) else {
+                break;
+            };
+            remaining_width = remaining;
+        }
         match byte {
             0x00 => {}
             0x0d => out.push('\n'),             // APR
@@ -342,6 +364,7 @@ fn decode_arib_string_with_policy(
                         consumed,
                         apply_escape(&mut state, &bytes[index..index + consumed]),
                     ),
+                    Err(consumed) if clipped && index + consumed == bytes.len() => break,
                     Err(consumed) => (consumed, Err(AribStringDecodeError::TruncatedEscape)),
                 };
                 if let Err(error) = result {
@@ -367,7 +390,8 @@ fn decode_arib_string_with_policy(
             0x89 => state.middle_size = true,
             0x8a => state.middle_size = false,
             0x9b => {
-                let consumed = match consume_csi_or_xcs(&bytes[index..]) {
+                let consumed = match consume_csi_or_xcs(&input[index..]) {
+                    Ok(consumed) | Err(consumed) if consumed > bytes.len() - index => break,
                     Ok(consumed) => consumed,
                     Err(consumed) => {
                         if error_policy == ErrorPolicy::Strict {
@@ -404,6 +428,7 @@ fn decode_arib_string_with_policy(
                     state.middle_size,
                 ) {
                     Ok(consumed) => consumed,
+                    Err((AribStringDecodeError::TruncatedGraphic, _)) if clipped => break,
                     Err((error, consumed)) => {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(error);
@@ -774,6 +799,43 @@ mod tests {
     }
 
     #[test]
+    fn same_kanji_cell_decodes_across_gl_gr_and_single_shifts() {
+        for (plane, first, second, expected) in [
+            (b'B', 0x3f, 0x4d, "人"),
+            (b'9', 0x3f, 0x4d, "人"),
+            (b'9', 0x24, 0x77, "か\u{309a}"),
+            (b':', 0x21, 0x21, "𠂉"),
+            (b':', 0x7e, 0x76, "𪚲"),
+        ] {
+            for (designation, invocation, bias) in [
+                (b'(', &b""[..], 0),
+                (b')', &b"\x0e"[..], 0),
+                (b'*', &b"\x1bn"[..], 0),
+                (b'+', &b"\x1bo"[..], 0),
+                (b')', &b"\x1b~"[..], 0x80),
+                (b'*', &b"\x1b}"[..], 0x80),
+                (b'+', &b"\x1b|"[..], 0x80),
+                (b'*', &b"\x19"[..], 0),
+                (b'+', &b"\x1d"[..], 0),
+            ] {
+                let mut bytes = vec![0x1b, b'$', designation, plane];
+                bytes.extend_from_slice(invocation);
+                bytes.extend([first | bias, second | bias]);
+                assert_eq!(
+                    decode_arib_string(&bytes).unwrap(),
+                    expected,
+                    "{bytes:02x?}"
+                );
+                assert_eq!(
+                    decode_arib_string_lossy(&bytes),
+                    (expected.to_string(), Default::default()),
+                    "{bytes:02x?}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn jis_x0213_plane_two_omits_empty_rows_without_shifting_later_rows() {
         assert_eq!(decode_arib_string(b"\x1b$:\x7e\x76").unwrap(), "𪚲");
         for (bytes, offset) in [
@@ -1101,9 +1163,6 @@ mod tests {
             (&b"\x0eA\x9b0 fALT\x9b 1XX\x9b1 fB"[..], "A�B"),
             (&b"\x0eA\x9b0 fALT\x9b0 \x9b1 fB"[..], "A�B"),
             (&b"\x0eA\x9b0 fALT\x9b2 fX"[..], "A�"),
-            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZ\x9b1 fB"[..], "A�B"),
-            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZ\x9b1 f\x0f?M"[..], "A�人"),
-            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZB"[..], "A�"),
         ] {
             assert_eq!(
                 decode_arib_string(bytes),
@@ -1117,6 +1176,44 @@ mod tests {
             };
             assert_eq!(entry.offset, 2);
             assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
+    }
+
+    #[test]
+    fn xcs_preserves_following_text_only_when_all_starts_are_closed() {
+        for starts in 1..=4 {
+            for ends in 0..=starts {
+                for (suffix, text) in [(&b"B"[..], "B"), (&b"\x0f?M"[..], "人")] {
+                    let mut bytes = b"\x0eA".to_vec();
+                    for _ in 0..starts {
+                        bytes.extend_from_slice(b"\x9b0 fX");
+                    }
+                    for _ in 0..ends {
+                        bytes.extend_from_slice(b"\x9b1 f");
+                    }
+                    bytes.extend_from_slice(suffix);
+                    let closed = starts == ends;
+                    let malformed = starts > 1 || !closed;
+                    let expected = format!(
+                        "A{}{}",
+                        if malformed { "�" } else { "" },
+                        if closed { text } else { "" }
+                    );
+                    let (decoded, diagnostic) = decode_arib_string_lossy(&bytes);
+                    assert_eq!(decoded, expected);
+                    assert_eq!(diagnostic.replacement_count, usize::from(malformed));
+                    assert_eq!(diagnostic.entries.len(), usize::from(malformed));
+                    if malformed {
+                        assert_eq!(
+                            decode_arib_string(&bytes),
+                            Err(AribStringDecodeError::MalformedCsi)
+                        );
+                        assert_eq!(diagnostic.entries[0].offset, 2);
+                    } else {
+                        assert_eq!(decode_arib_string(&bytes).unwrap(), expected);
+                    }
+                }
+            }
         }
     }
 

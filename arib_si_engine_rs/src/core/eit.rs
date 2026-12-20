@@ -1,6 +1,6 @@
 use crate::descriptors::{
-    event_descriptor_loop_truncated_diagnostic, parse_event_descriptors_with_item_limit,
-    DescriptorDiagnostic, DescriptorParseStatus, EventDescriptors, TruncatedDescriptorLoop,
+    event_descriptor_loop_truncated_diagnostic, parse_event_descriptors, DescriptorDiagnostic,
+    DescriptorParseStatus, EventDescriptors, TruncatedDescriptorLoop,
 };
 use crate::sections::parse_section_header;
 
@@ -128,11 +128,6 @@ pub fn parse_eit_section_facts(pid: u16, section: &[u8]) -> EitSectionFacts {
     let service_id = u16_at(section, 3);
     let tsid = u16_at(section, 8);
     let onid = u16_at(section, 10);
-    // H-EITは衛星・地上で共通。番組送出元のBS・110度CSのネットワークIDで判定する。
-    let extended_item_limit = match onid {
-        0x0004 | 0x0006 | 0x0007 => 200,
-        _ => 220,
-    };
     let scope = classify_table_id(header.table_id);
     let mut out = Vec::new();
     let mut cursor = 14usize;
@@ -153,8 +148,7 @@ pub fn parse_eit_section_facts(pid: u16, section: &[u8]) -> EitSectionFacts {
         let descriptor_truncated = desc_end > body_end;
         // CRC手前の受信範囲だけを共通parserへ渡し、読める記述子事実を保持する。
         let available = &section[desc_start..desc_end.min(body_end)];
-        let mut descriptors =
-            parse_event_descriptors_with_item_limit(available, extended_item_limit);
+        let mut descriptors = parse_event_descriptors(available, onid);
         if descriptor_truncated {
             descriptors.truncated_loop = Some(TruncatedDescriptorLoop {
                 declared_length: desc_len,
@@ -343,11 +337,13 @@ mod eit_scope_contract_tests {
         assert_eq!(classify_table_id(0x70), EitScope::Unknown);
     }
 
-    fn short_event_section(title: &[u8], description: &[u8]) -> Vec<u8> {
+    fn short_event_section(title: &[u8], description: &[u8], onid: u16) -> Vec<u8> {
         let short_event_length = 5 + title.len() + description.len();
         let section_length = 11 + 12 + 2 + short_event_length + 4;
         let mut section = vec![0x4e, 0xf0, section_length as u8];
-        section.extend_from_slice(b"\x00\x97\xc1\x00\x01\x40\x10\x00\x04\x01\x4e");
+        section.extend_from_slice(b"\x00\x97\xc1\x00\x01\x40\x10");
+        section.extend_from_slice(&onid.to_be_bytes());
+        section.extend_from_slice(b"\x01\x4e");
         section.extend_from_slice(b"\x12\x34\xef\xd2\x14\x00\x00\x01\x00\x00\x00");
         section.extend([
             (2 + short_event_length) as u8,
@@ -366,7 +362,7 @@ mod eit_scope_contract_tests {
     #[test]
     fn decodes_kanji_plane_designations_in_short_event_title() {
         let title = b"\x1b$;\x7a\x56\x0e7\x0f\x1b$9\x3f\x4d\xce\x1b$9\x3d\x77\x4a\x5b\x38\x6e\x3b\x4e\x0e#6";
-        let section = short_event_section(title, b"\x0eEPG summary");
+        let section = short_event_section(title, b"\x0eEPG summary", 0x0004);
         assert!(section_crc_valid(&section));
         let facts = parse_eit_section_facts(H_EIT_PID, &section);
         assert!(facts.event_loop_complete);
@@ -399,7 +395,7 @@ mod eit_scope_contract_tests {
                 "malformed_or_truncated_csi",
             ),
         ] {
-            let section = short_event_section(title, b"");
+            let section = short_event_section(title, b"", 0x0004);
             let facts = parse_eit_section_facts(H_EIT_PID, &section);
             assert!(facts.event_loop_complete);
             let [event] = facts.events.as_slice() else {
@@ -410,6 +406,76 @@ mod eit_scope_contract_tests {
                 panic!("文字列の診断は1件");
             };
             assert!(diagnostic.message.contains(reason));
+        }
+    }
+
+    #[test]
+    fn terrestrial_short_event_byte_limits_preserve_the_next_field() {
+        let mut name = b"?M".to_vec();
+        name.extend([0x0f; 94]);
+        name.push(0xf4);
+        let mut description = b"?M".to_vec();
+        description.extend([0x0f; 190]);
+        description.push(0xf4);
+        let split_kanji = [[0x0f; 95].as_slice(), b"?M"].concat();
+        for (name, description, expected_name, expected_description) in [
+            (name.as_slice(), b"\x0eB".as_slice(), "人", "B"),
+            (b"\x0eA".as_slice(), description.as_slice(), "A", "人"),
+            (split_kanji.as_slice(), b"\x0eB".as_slice(), "", "B"),
+        ] {
+            let section = short_event_section(name, description, 0x7fe0);
+            assert!(section_crc_valid(&section));
+            let facts = parse_eit_section_facts(H_EIT_PID, &section);
+            assert!(facts.event_loop_complete);
+            let [event] = facts.events.as_slice() else {
+                panic!("番組情報は1件");
+            };
+            let fields = event_provider_fields(&event.descriptors);
+            assert_eq!(fields.title, expected_name);
+            assert_eq!(fields.description, expected_description);
+            assert!(event.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn terrestrial_short_event_counts_standard_and_middle_size_in_arib_units() {
+        let mut composed_name = b"?M".repeat(39);
+        composed_name.extend_from_slice(b"\x24\x77\xf4");
+        let expected_composed_name = format!("{}か\u{309a}", "人".repeat(39));
+        let middle_size = [b"\x89\x0e".as_slice(), &[b'A'; 81]].concat();
+        let expected_middle_size = "A".repeat(80);
+        let description = b"?M".repeat(81);
+        let expected_description = "人".repeat(80);
+        for (name, description, expected_name, expected_description) in [
+            (
+                composed_name.as_slice(),
+                b"".as_slice(),
+                expected_composed_name.as_str(),
+                "",
+            ),
+            (
+                middle_size.as_slice(),
+                b"".as_slice(),
+                expected_middle_size.as_str(),
+                "",
+            ),
+            (
+                b"\x0eA".as_slice(),
+                description.as_slice(),
+                "A",
+                expected_description.as_str(),
+            ),
+        ] {
+            let section = short_event_section(name, description, 0x7fe0);
+            let facts = parse_eit_section_facts(H_EIT_PID, &section);
+            assert!(facts.event_loop_complete);
+            let [event] = facts.events.as_slice() else {
+                panic!("番組情報は1件");
+            };
+            let fields = event_provider_fields(&event.descriptors);
+            assert_eq!(fields.title, expected_name);
+            assert_eq!(fields.description, expected_description);
+            assert!(event.diagnostics.is_empty());
         }
     }
 
@@ -438,8 +504,7 @@ mod eit_scope_contract_tests {
             (0x0007, 200),
             (0x7fe0, 220),
         ] {
-            let mut title_section = short_event_section(b"\x0eA", b"");
-            title_section[10..12].copy_from_slice(&onid.to_be_bytes());
+            let title_section = short_event_section(b"\x0eA", b"", onid);
             let item_name = [b"\x0e".as_slice(), &[b'A'; 16]].concat();
             for oversized in [false, true] {
                 let mut head = vec![0x0f; limit - 1 + usize::from(oversized)];
@@ -475,7 +540,7 @@ mod eit_scope_contract_tests {
     #[test]
     fn decodes_middle_size_two_byte_alphanumerics_and_space_in_eit() {
         let title = b"\x0eX\x0f\x89\x23\x41\x21\x21\x23\x32\x8a\x23\x42";
-        let section = short_event_section(title, b"\x0eEPG summary");
+        let section = short_event_section(title, b"\x0eEPG summary", 0x0004);
         assert!(section_crc_valid(&section));
         let facts = parse_eit_section_facts(H_EIT_PID, &section);
         assert!(facts.event_loop_complete);

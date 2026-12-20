@@ -1406,7 +1406,8 @@ mod tests {
         let bytes = [
             0xd5, 9, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0xd5, 9, 0, 2, 0, 0, 0, 0, 3, 0, 4,
         ];
-        event.descriptors = crate::descriptors::parse_event_descriptors(&bytes);
+        event.descriptors =
+            crate::descriptors::parse_event_descriptors(&bytes, event.original_network_id);
         let dto = runtime_snapshot_build::event(&event, None);
         assert!(dto.descriptors.series.is_none());
         assert_eq!(dto.descriptors.series_candidates.len(), 2);
