@@ -258,6 +258,7 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
         Ok(Some(XcsMarker::Start)) => {}
     }
     let mut cursor = first_len;
+    let mut depth = 1;
     let mut malformed = false;
     while cursor < bytes.len() {
         if bytes[cursor] != 0x9b {
@@ -268,9 +269,16 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, usize> {
             Ok(consumed) => {
                 let end = cursor + consumed;
                 match csi_xcs_marker(&bytes[cursor..end]) {
-                    Ok(Some(XcsMarker::End)) if malformed => return Err(end),
-                    Ok(Some(XcsMarker::End)) => return Ok(end),
-                    Ok(Some(XcsMarker::Start)) => return Err(bytes.len()),
+                    Ok(Some(XcsMarker::End)) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return if malformed { Err(end) } else { Ok(end) };
+                        }
+                    }
+                    Ok(Some(XcsMarker::Start)) => {
+                        depth += 1;
+                        malformed = true;
+                    }
                     Ok(None) => {}
                     Err(_) => malformed = true,
                 }
@@ -1093,6 +1101,9 @@ mod tests {
             (&b"\x0eA\x9b0 fALT\x9b 1XX\x9b1 fB"[..], "A�B"),
             (&b"\x0eA\x9b0 fALT\x9b0 \x9b1 fB"[..], "A�B"),
             (&b"\x0eA\x9b0 fALT\x9b2 fX"[..], "A�"),
+            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZ\x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZ\x9b1 f\x0f?M"[..], "A�人"),
+            (&b"\x0eA\x9b0 fX\x9b0 fY\x9b1 fZB"[..], "A�"),
         ] {
             assert_eq!(
                 decode_arib_string(bytes),

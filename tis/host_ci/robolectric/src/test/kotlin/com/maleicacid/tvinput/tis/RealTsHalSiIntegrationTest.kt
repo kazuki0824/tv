@@ -349,11 +349,13 @@ class RealTsHalSiIntegrationTest {
                 assertEquals(SiStatus.OK, SectionIngestController(engine).onSection(TsPid.EIT, futureSchedule).status)
             }
             val titleEventId = 0xba12
-            val titleSection = kanjiPlaneTitleSection(sections, key, titleEventId)
+            val titleSections = kanjiPlaneTitleSections(sections, key, titleEventId)
             executor.callControl(15_000L) {
                 val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
                 val ingest = SectionIngestController(engine)
-                assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, titleSection).status)
+                for (section in titleSections) {
+                    assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, section).status)
+                }
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
             }
@@ -365,11 +367,11 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
-    private fun kanjiPlaneTitleSection(
+    private fun kanjiPlaneTitleSections(
         sections: List<RealTsSection>,
         service: ServiceKey,
         eventId: Int,
-    ): ByteArray {
+    ): List<ByteArray> {
         val reference =
             sections
                 .first { section ->
@@ -390,13 +392,19 @@ class RealTsHalSiIntegrationTest {
             putShort(1, ((getShort(1).toInt() and 0xf000) or (section.size - 3)).toShort())
             val versionAndFlags = get(5).toInt() and 0xff
             put(5, ((versionAndFlags and 0xc1) or ((versionAndFlags + 2) and 0x3e)).toByte())
-            for (offset in listOf(6, 7, 12)) put(offset, 0)
             putShort(14, eventId.toShort())
             putShort(16, (getShort(16) + 3).toShort())
-            putShort(24, ((getShort(24).toInt() and 0xf000) or shortEvent.size).toShort())
+            putShort(24, ((getShort(24).toInt() and 0x1000) or shortEvent.size).toShort())
         }
         writeSectionCrc(section)
-        return section
+        // presentの終端番号は実TSのままにし、同じ版の空のfollowingで表を完成させる。
+        val following = section.copyOfRange(0, 14) + ByteArray(4)
+        ByteBuffer.wrap(following).apply {
+            putShort(1, ((getShort(1).toInt() and 0xf000) or (following.size - 3)).toShort())
+            put(6, 1)
+        }
+        writeSectionCrc(following)
+        return listOf(section, following)
     }
 
     private fun verifyUntitledSupplementalPublication(

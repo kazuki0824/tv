@@ -1,6 +1,6 @@
 use crate::descriptors::{
-    event_descriptor_loop_truncated_diagnostic, parse_event_descriptors, DescriptorDiagnostic,
-    DescriptorParseStatus, EventDescriptors, TruncatedDescriptorLoop,
+    event_descriptor_loop_truncated_diagnostic, parse_event_descriptors_with_item_limit,
+    DescriptorDiagnostic, DescriptorParseStatus, EventDescriptors, TruncatedDescriptorLoop,
 };
 use crate::sections::parse_section_header;
 
@@ -128,6 +128,11 @@ pub fn parse_eit_section_facts(pid: u16, section: &[u8]) -> EitSectionFacts {
     let service_id = u16_at(section, 3);
     let tsid = u16_at(section, 8);
     let onid = u16_at(section, 10);
+    // H-EITは衛星・地上で共通。番組送出元のBS・110度CSのネットワークIDで判定する。
+    let extended_item_limit = match onid {
+        0x0004 | 0x0006 | 0x0007 => 200,
+        _ => 220,
+    };
     let scope = classify_table_id(header.table_id);
     let mut out = Vec::new();
     let mut cursor = 14usize;
@@ -148,7 +153,8 @@ pub fn parse_eit_section_facts(pid: u16, section: &[u8]) -> EitSectionFacts {
         let descriptor_truncated = desc_end > body_end;
         // CRC手前の受信範囲だけを共通parserへ渡し、読める記述子事実を保持する。
         let available = &section[desc_start..desc_end.min(body_end)];
-        let mut descriptors = parse_event_descriptors(available);
+        let mut descriptors =
+            parse_event_descriptors_with_item_limit(available, extended_item_limit);
         if descriptor_truncated {
             descriptors.truncated_loop = Some(TruncatedDescriptorLoop {
                 declared_length: desc_len,
@@ -341,8 +347,8 @@ mod eit_scope_contract_tests {
         let short_event_length = 5 + title.len() + description.len();
         let section_length = 11 + 12 + 2 + short_event_length + 4;
         let mut section = vec![0x4e, 0xf0, section_length as u8];
-        section.extend_from_slice(b"\x00\x97\xc1\x00\x00\x40\x10\x00\x04\x00\x4e");
-        section.extend_from_slice(b"\x12\x34\xef\xd2\x14\x00\x00\x01\x00\x00\x80");
+        section.extend_from_slice(b"\x00\x97\xc1\x00\x01\x40\x10\x00\x04\x01\x4e");
+        section.extend_from_slice(b"\x12\x34\xef\xd2\x14\x00\x00\x01\x00\x00\x00");
         section.extend([
             (2 + short_event_length) as u8,
             0x4d,
@@ -404,6 +410,65 @@ mod eit_scope_contract_tests {
                 panic!("文字列の診断は1件");
             };
             assert!(diagnostic.message.contains(reason));
+        }
+    }
+
+    #[test]
+    fn extended_item_limits_follow_the_originating_network() {
+        let item = |number, name: &[u8], text: &[u8]| {
+            let mut bytes = vec![
+                0x4e,
+                (8 + name.len() + text.len()) as u8,
+                number,
+                b'j',
+                b'p',
+                b'n',
+                (2 + name.len() + text.len()) as u8,
+                name.len() as u8,
+            ];
+            bytes.extend_from_slice(name);
+            bytes.push(text.len() as u8);
+            bytes.extend_from_slice(text);
+            bytes.push(0);
+            bytes
+        };
+        for (onid, limit) in [
+            (0x0004u16, 200),
+            (0x0006, 200),
+            (0x0007, 200),
+            (0x7fe0, 220),
+        ] {
+            let mut title_section = short_event_section(b"\x0eA", b"");
+            title_section[10..12].copy_from_slice(&onid.to_be_bytes());
+            let item_name = [b"\x0e".as_slice(), &[b'A'; 16]].concat();
+            for oversized in [false, true] {
+                let mut head = vec![0x0f; limit - 1 + usize::from(oversized)];
+                head.push(0x3f);
+                let mut tail = vec![0x4d];
+                tail.extend(vec![0x0f; limit - 1]);
+                tail.push(b'?');
+                let descriptors = [item(0x01, &item_name, &head), item(0x11, b"", &tail)].concat();
+                let mut bytes = title_section[..26].to_vec();
+                bytes[24..26].copy_from_slice(&(descriptors.len() as u16).to_be_bytes());
+                bytes.extend(descriptors);
+                let section_length = 0xf000 | (bytes.len() as u16 + 1);
+                bytes[1..3].copy_from_slice(&section_length.to_be_bytes());
+                bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
+                let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
+                assert!(facts.event_loop_complete);
+                let descriptors = &facts.events[0].descriptors;
+                if oversized {
+                    assert!(descriptors.extended_items.is_empty());
+                    assert!(descriptors.incomplete_extended_languages.contains("jpn"));
+                } else {
+                    assert_eq!(
+                        descriptors.extended_items[0].item_description,
+                        "A".repeat(15)
+                    );
+                    assert_eq!(descriptors.extended_items[0].item_text, "人");
+                    assert!(descriptors.incomplete_extended_languages.is_empty());
+                }
+            }
         }
     }
 
