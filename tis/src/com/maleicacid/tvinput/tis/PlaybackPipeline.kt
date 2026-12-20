@@ -2107,15 +2107,16 @@ class PlaybackPipeline(
                 }
                 val queueBudget = if (codec == null) budget.startup else budget.pending
                 if (!withinQueueBudget(sample, queueBudget)) {
+                    val detail = pendingInputDiagnostic(sample, queueBudget)
                     decoderBackpressureDrops++
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
                     releaseMediaSample(sample)
                     if (codec != null) {
-                        stopAfterCompressedInputLoss(generation, pendingInputDiagnostic(sample, queueBudget))
+                        stopAfterCompressedInputLoss(generation, detail)
                         return
                     }
                     if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcInputLoss(pendingInputDiagnostic(sample, queueBudget))
+                        failHevcInputLoss(detail)
                         return
                     }
                     val nowMs = SystemClock.elapsedRealtime()
@@ -2128,9 +2129,7 @@ class PlaybackPipeline(
                         } else {
                             budget.decoderStartupDeadlineMs
                         }
-                    val reason =
-                        "${pendingInputDiagnostic(sample, queueBudget)} " +
-                            "blockedMs=${nowMs - startedAtMs} deadlineMs=$deadlineMs"
+                    val reason = "$detail blockedMs=${nowMs - startedAtMs} deadlineMs=$deadlineMs"
                     onSampleRejected(reason)
                     if (backpressureDeadlineReached(startedAtMs, nowMs, deadlineMs)) {
                         onBackpressureDeadline(reason)
@@ -2174,6 +2173,7 @@ class PlaybackPipeline(
             val pendingBytes = pendingSamples.sumOf { it.size.toLong() }
             val heldSamples = pendingSamples.size + submittingCount
             val heldBytes = pendingBytes + (submitting?.size ?: 0)
+            val callbackCount = inboundCodecInputIndexes.size
             return "PENDING_QUEUE_FULL generation=$generation isAudio=${sample.isAudio} " +
                 "pendingSamples=${pendingSamples.size} pendingBytes=$pendingBytes " +
                 "submittingSamples=$submittingCount submittingBytes=${submitting?.size ?: 0} " +
@@ -2183,15 +2183,16 @@ class PlaybackPipeline(
                 "byteLimitExceeded=${heldBytes + sample.size > queueBudget.maxBytes} " +
                 "maxSamples=${queueBudget.maxSamples} maxBytes=${queueBudget.maxBytes} " +
                 "availableInputs=${availableInputIndexes.size} queuedInputs=${queuedSamples.size} " +
-                "inboundInputCallbacks=${inboundCodecInputIndexes.size}" +
-                if (sample.isAudio) "" else videoInputAgeDiagnostic(submission, submissionDone)
+                "inboundInputCallbacks=$callbackCount" +
+                if (sample.isAudio) "" else videoInputAgeDiagnostic(submission, submissionDone, callbackCount)
         }
 
         private fun videoInputAgeDiagnostic(
             submission: InputSubmission?,
             submissionDone: Boolean?,
+            callbackCount: Int,
         ): String {
-            val firstCallback = inboundCodecInputIndexes.peek()
+            val firstCallback = if (callbackCount == 0) null else inboundCodecInputIndexes.peek()
             val startedNs = submission?.sample?.queueStartedNs?.takeUnless { it == 0L }
             val stage =
                 when {

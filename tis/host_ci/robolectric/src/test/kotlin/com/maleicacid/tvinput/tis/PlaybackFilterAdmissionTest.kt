@@ -1929,12 +1929,25 @@ class PlaybackFilterAdmissionTest {
 
     private fun assertVideoInputTiming() {
         val logs = ShadowLog.getLogsForTag(LogTags.TIS)
-        val queued = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_QUEUE ") }.msg
-        val returned = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_RETURN ") }.msg
-        val started = queued.substringAfter("queueStartedNs=").substringBefore(' ').toLong()
-        assertTrue("pendingNs=" in queued && "workerWaitNs=" in queued)
-        assertTrue("queueStartedNs=$started " in returned)
-        assertTrue("queueUs=" in returned && "returnNs=" in returned && "ownerWaitNs=" in returned)
+
+        fun fields(event: String): Map<String, String> =
+            logs
+                .single { it.msg.startsWith("$event ") }
+                .msg
+                .split(' ')
+                .drop(1)
+                .associate { it.substringBefore('=') to it.substringAfter('=') }
+        val queued = fields("PLAYBACK_CODEC_INPUT_QUEUE")
+        val returned = fields("PLAYBACK_CODEC_INPUT_RETURN")
+        for (key in listOf("sessionId", "generation", "index", "queueStartedNs", "queueUs")) {
+            assertEquals(queued.getValue(key), returned.getValue(key), key)
+        }
+        for (key in listOf("queueUs", "pendingNs", "workerWaitNs")) {
+            assertTrue(queued.getValue(key).toLong() >= 0L, key)
+        }
+        for (key in listOf("returnNs", "ownerWaitNs")) {
+            assertTrue(returned.getValue(key).toLong() >= 0L, key)
+        }
     }
 
     @Test
@@ -2535,6 +2548,8 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(detail.contains("sampleLimitExceeded=true"))
                 assertTrue(detail.contains("byteLimitExceeded=false"))
                 assertTrue(detail.contains("generation=7"))
+                assertTrue(detail.contains("inboundInputCallbacks=0 "))
+                assertTrue(detail.contains("callbackAgeNs=null"))
                 fixture.executor.callControl(5_000L) {
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
                     val submission = ReflectionHelpers.getField<Any>(decoder, "inputSubmission")
@@ -2543,6 +2558,39 @@ class PlaybackFilterAdmissionTest {
                     future.get(2, TimeUnit.SECONDS)
                     assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), true, "OWNER_PENDING", hasCallAge = true)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun videoInputLossReportsTheStageBeforeReleasingTheRejectedEvent() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            fixture.withVideoInputWaiting(codec) { resume ->
+                val rejected = mappedMediaEvent()
+                val event = Shadow.extract<NativeMediaEvent>(rejected)
+                val future =
+                    fixture.executor.callControl(5_000L) {
+                        val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                        val budget = ReflectionHelpers.getField<Any>(decoder, "budget")
+                        val pending = ReflectionHelpers.getField<Any>(budget, "pending")
+                        ReflectionHelpers.setField(pending, "maxSamples", 1)
+                        val submission = ReflectionHelpers.getField<Any>(decoder, "inputSubmission")
+                        ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(submission, "completed")
+                    }
+                val released = CountDownLatch(1)
+                event.onRelease = {
+                    resume.countDown()
+                    future.get(5, TimeUnit.SECONDS)
+                    released.countDown()
+                }
+                deliver(fixture.avFilter(false), rejected)
+                assertTrue(released.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val log = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("PLAYBACK_INPUT_LOSS ") }
+                assertInputSubmissionDiagnostic(log.msg.substringAfter("detail="), false, "CODEC_CALL", hasCallAge = true)
+                assertEquals(1, event.releases)
             }
         }
     }
