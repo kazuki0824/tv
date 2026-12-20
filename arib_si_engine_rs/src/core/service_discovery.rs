@@ -1166,7 +1166,9 @@ impl ServiceDiscoveryCollector {
         ) else {
             return ((0, 0), (0, 0));
         };
-        let scope = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope) = tracker_scope_extension(section) else {
+            return ((0, 0), (0, 0));
+        };
         let tracker = self
             .section_trackers
             .get(&(pid, header.table_id, extension, scope));
@@ -1258,7 +1260,9 @@ impl ServiceDiscoveryCollector {
         ) else {
             return false;
         };
-        let scope = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope) = tracker_scope_extension(section) else {
+            return false;
+        };
         matches!((pid, header.table_id), (0x10, 0x40) | (0x11, 0x42))
             && self
                 .section_trackers
@@ -1618,7 +1622,9 @@ impl ServiceDiscoveryCollector {
         let Some(table_extension) = header.table_id_extension else {
             return;
         };
-        let scope_extension = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope_extension) = tracker_scope_extension(section) else {
+            return;
+        };
         self.section_trackers
             .remove(&(pid, header.table_id, table_extension, scope_extension));
         match (pid, header.table_id) {
@@ -1634,17 +1640,14 @@ impl ServiceDiscoveryCollector {
                     .remove(&(header.table_id, table_extension));
             }
             (0x0011, 0x42 | 0x46) => {
-                if let Some((tsid, onid)) = sdt_transport_scope_from_section(section) {
-                    self.engine.invalidate_sdt_service_metadata(
-                        tsid,
-                        onid,
-                        header.table_id == 0x42,
-                    );
-                    if header.table_id == 0x42 {
-                        self.sdt_actual_transport_scopes.remove(&(tsid, onid));
-                    } else {
-                        self.sdt_other_transport_scopes.remove(&(tsid, onid));
-                    }
+                let tsid = table_extension;
+                let onid = scope_extension;
+                self.engine
+                    .invalidate_sdt_service_metadata(tsid, onid, header.table_id == 0x42);
+                if header.table_id == 0x42 {
+                    self.sdt_actual_transport_scopes.remove(&(tsid, onid));
+                } else {
+                    self.sdt_other_transport_scopes.remove(&(tsid, onid));
                 }
             }
             (0x0011, 0x4a) => {
@@ -1672,7 +1675,9 @@ impl ServiceDiscoveryCollector {
         let Some(version) = header.version else {
             return false;
         };
-        let scope_extension = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope_extension) = tracker_scope_extension(section) else {
+            return false;
+        };
         self.section_trackers
             .get(&(pid, header.table_id, table_extension, scope_extension))
             .is_some_and(|tracker| {
@@ -1690,7 +1695,9 @@ impl ServiceDiscoveryCollector {
         let (Some(extension), Some(version)) = (header.table_id_extension, header.version) else {
             return false;
         };
-        let scope = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope) = tracker_scope_extension(section) else {
+            return false;
+        };
         self.section_trackers
             .get(&(pid, header.table_id, extension, scope))
             .map_or(true, |tracker| tracker.accepts_version_at(version, now))
@@ -1708,7 +1715,9 @@ impl ServiceDiscoveryCollector {
         ) else {
             return false;
         };
-        let scope = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
+        let Some(scope) = tracker_scope_extension(section) else {
+            return false;
+        };
         self.section_trackers
             .entry((pid, header.table_id, extension, scope))
             .or_default()
@@ -1879,7 +1888,11 @@ const TRACKER_GLOBAL_SCOPE: u16 = 0xffff;
 fn tracker_scope_extension(section: &[u8]) -> Option<u16> {
     let header = parse_section_header(section)?;
     match header.table_id {
-        0x42 | 0x46 => sdt_transport_scope_from_section(section).map(|(_, onid)| onid),
+        // 版管理にはCRCより前のONIDを使う。後続の予約欄がなくても版を識別できる。
+        0x42 | 0x46 if header.total_length >= 14 => {
+            Some(u16::from_be_bytes([section[8], section[9]]))
+        }
+        0x42 | 0x46 => None,
         _ => Some(TRACKER_GLOBAL_SCOPE),
     }
 }
@@ -2453,6 +2466,48 @@ mod tests {
             .insert((0x4010, 0x0004));
         assert!(collector.sdt_actual_complete_for_transport(0x0004, 0x4010));
         assert!(!collector.sdt_actual_complete_for_transport(0x7fe0, 0x4010));
+    }
+
+    #[test]
+    fn short_sdt_uses_onid_for_version_tracking_without_merging_networks() {
+        let short = |onid, version, number, last| {
+            section_with_crc(vec![
+                0x42, 0xf0, 0x0b, 0x40, 0x10, version, number, last, 0, onid,
+            ])
+        };
+        let mut collector = ServiceDiscoveryCollector::default();
+        let now = std::time::Instant::now();
+        for section in [short(4, 0xc1, 0, 1), short(5, 0xc1, 1, 1)] {
+            assert!(collector.push_section_at(0x11, &section, now));
+            assert!(!collector.has_complete_actual_section(0x11, &section));
+        }
+        for number in [0, 1] {
+            let unidentified =
+                section_with_crc(vec![0x42, 0xf0, 0x0a, 0x40, 0x10, 0xc1, number, 1, 0]);
+            assert!(!collector.push_section_at(0x11, &unidentified, now));
+            assert!(!collector.has_complete_actual_section(0x11, &unidentified));
+        }
+        let mut collector = ServiceDiscoveryCollector::default();
+        let complete = section_with_crc(vec![
+            0x42, 0xf0, 0x11, 0x40, 0x10, 0xc1, 0, 0, 0, 4, 0xff, 0, 1, 0xe5, 0x80, 0,
+        ]);
+        assert!(collector.push_section_at(0x11, &complete, now));
+        assert_eq!(
+            collector.state().semantic_facts_by_service[0].eit_layer_flags,
+            Some(1)
+        );
+        assert!(collector.push_section_at(0x11, &short(5, 0xc3, 0, 0), now));
+        assert_eq!(
+            collector.state().semantic_facts_by_service[0].eit_layer_flags,
+            Some(1)
+        );
+        assert!(collector.push_section_at(0x11, &short(4, 0xc3, 0, 0), now));
+        assert!(!collector.has_complete_actual_section(0x11, &complete));
+        assert!(collector
+            .state()
+            .semantic_facts_by_service
+            .iter()
+            .all(|facts| facts.eit_layer_flags.is_none()));
     }
 
     #[test]

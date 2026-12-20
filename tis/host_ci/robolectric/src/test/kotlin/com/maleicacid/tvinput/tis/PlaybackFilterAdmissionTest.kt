@@ -1942,7 +1942,7 @@ class PlaybackFilterAdmissionTest {
         for (key in listOf("sessionId", "generation", "index", "queueStartedNs", "queueUs")) {
             assertEquals(queued.getValue(key), returned.getValue(key), key)
         }
-        for (key in listOf("queueUs", "pendingNs", "workerWaitNs")) {
+        for (key in listOf("queueUs", "pendingNs", "workerWaitNs", "ownerAfterQueueNs")) {
             assertTrue(queued.getValue(key).toLong() >= 0L, key)
         }
         for (key in listOf("returnNs", "ownerWaitNs")) {

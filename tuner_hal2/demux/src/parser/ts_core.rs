@@ -345,6 +345,16 @@ pub struct PesAssembler {
     drop_diagnostics: [Option<(PesDropReason, u64)>; 2],
 }
 
+// 固定欄3バイト未満の宣言でも、次のPUSIまでに宣言分が届けば長さ矛盾と分かる。
+fn reached_short_pes_length(bytes: &[u8]) -> bool {
+    bytes.get(3..6).is_some_and(|header| {
+        let declared = u16::from_be_bytes([header[1], header[2]]) as usize;
+        pes_stream_has_optional_header(header[0])
+            && (1..3).contains(&declared)
+            && bytes.len() >= 6 + declared
+    })
+}
+
 impl PesAssembler {
     pub fn push(
         &mut self,
@@ -381,22 +391,21 @@ impl PesAssembler {
             } else {
                 if let Some(previous) = self.unbounded_summary {
                     self.reset_with_drop(PesDropReason::MalformedNextPes {
-                        cause: if self.pid == Some(pid) {
-                            PesHeaderError::InterruptedByStart
-                        } else {
+                        cause: if self.pid != Some(pid) {
                             PesHeaderError::PidChanged
+                        } else if self
+                            .next_header
+                            .as_deref()
+                            .is_some_and(reached_short_pes_length)
+                        {
+                            PesHeaderError::PacketLength
+                        } else {
+                            PesHeaderError::InterruptedByStart
                         },
                         discarded_pts_90khz: previous.pts_90khz,
                     });
                 } else if !self.buf.is_empty() {
-                    // 固定欄3バイト未満の宣言でも、宣言分が届けば長さ矛盾と分かる。
-                    let length_mismatch = self.buf.get(3..6).is_some_and(|header| {
-                        let declared = u16::from_be_bytes([header[1], header[2]]) as usize;
-                        pes_stream_has_optional_header(header[0])
-                            && (1..3).contains(&declared)
-                            && self.buf.len() >= 6 + declared
-                    });
-                    let reason = if length_mismatch {
+                    let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
                     } else {
                         let discarded_pts_90khz =
@@ -1104,6 +1113,34 @@ mod pes_boundary_tests {
                 };
                 assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
                 assert_eq!(assembler.take_drop_diagnostic(), None);
+
+                let unbounded = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xbb];
+                for next_pid in [pid, packet_pid_for_test(0x101)] {
+                    let mut assembler = PesAssembler::default();
+                    assert!(assembler.push(pid, true, &unbounded).is_empty());
+                    assert!(assembler.push(pid, true, &short[..len]).is_empty());
+                    let packets = assembler.push(next_pid, true, &next);
+                    assert_eq!(packets.len(), 1);
+                    assert_eq!(packets[0].raw_bytes, next);
+                    let cause = if next_pid != pid {
+                        super::PesHeaderError::PidChanged
+                    } else if reached {
+                        super::PesHeaderError::PacketLength
+                    } else {
+                        super::PesHeaderError::InterruptedByStart
+                    };
+                    assert_eq!(
+                        assembler.take_drop_diagnostic(),
+                        Some((
+                            PesDropReason::MalformedNextPes {
+                                cause,
+                                discarded_pts_90khz: Some(1),
+                            },
+                            1,
+                        ))
+                    );
+                    assert_eq!(assembler.take_drop_diagnostic(), None);
+                }
             }
         }
     }

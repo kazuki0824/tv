@@ -12,6 +12,7 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_descrambler::DescramblerPid;
 use std::collections::BTreeMap;
+use std::io::Write;
 
 const PIPELINE_GENERATION_INITIAL: u64 = 0;
 
@@ -1402,7 +1403,9 @@ impl PacketPipeline {
                             });
                     }
                     if state.take_drop_generation_saturation() {
-                        eprintln!(
+                        // 診断先の書き込み失敗でPES配送を止めない。
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "diagnostic_counter_saturated counter=pes_drop_generation owner=PesAssembler pid={pid:?} filter_id={filter_id} origin={origin:?}"
                         );
                     }

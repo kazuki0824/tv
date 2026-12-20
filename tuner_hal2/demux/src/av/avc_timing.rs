@@ -136,14 +136,18 @@ impl AvcTiming {
         let mut unsupported_padding = false;
         // active SPS確定後にSEIを読む。NAL数に比例するRBSP保管配列は持たない。
         for nal in nals(payload).filter(|nal| nal.first().is_some_and(|header| header & 31 == 6)) {
-            // Annex BのNAL間にあるtrailing_zero_8bitsはSEIのRBSPに含まれない。
-            let mut ebsp = &nal[1..];
-            while let Some((0, data)) = ebsp.split_last() {
-                ebsp = data;
-            }
-            let rbsp = nal_to_rbsp(ebsp).map_err(|_| VideoTimestampFailure::AllocationFailed)?;
+            let rbsp =
+                nal_to_rbsp(&nal[1..]).map_err(|_| VideoTimestampFailure::AllocationFailed)?;
             let mut rest = rbsp.as_slice();
-            while !rest.is_empty() && rest != [0x80] {
+            while !rest.is_empty() {
+                // SEI本文を消費した境界でのみ、終端後のAnnex B詰め物を識別する。
+                if let [0x80, padding @ ..] = rest {
+                    if padding.iter().all(|&byte| byte == 0) {
+                        // 旧実装は詰め物が1バイトまでの入力を受理する。
+                        unsupported_padding |= padding.len() > 1;
+                        break;
+                    }
+                }
                 let kind = sei_number(&mut rest).ok_or(VideoTimestampFailure::MalformedAvc)?;
                 let len = sei_number(&mut rest).ok_or(VideoTimestampFailure::MalformedAvc)?;
                 let body = rest.get(..len).ok_or(VideoTimestampFailure::MalformedAvc)?;
@@ -181,14 +185,6 @@ impl AvcTiming {
                     }
                     _ => {}
                 }
-            }
-            let padding_bytes = nal.len() - 1 - ebsp.len();
-            if padding_bytes != 0 {
-                if rest != [0x80] {
-                    return Err(VideoTimestampFailure::MalformedAvc);
-                }
-                // 旧実装が受理した1バイトまでの入力は同じ時刻を返す。
-                unsupported_padding |= padding_bytes > 1;
             }
         }
         if unsupported_padding {
@@ -659,6 +655,22 @@ pub(crate) mod tests {
                 assert_eq!(result.unwrap().pts, 90000);
             } else {
                 assert_eq!(result, Err(VideoTimestampFailure::UnsupportedAnnexBPadding));
+            }
+        }
+        for sei in [&[0x05, 0x01, 0x00][..], &[0x03, 0x00][..]] {
+            for trailing_bits in [None, Some(0x80)] {
+                let mut input = input.clone();
+                input.splice(
+                    next_nal..next_nal,
+                    [0, 0, 0, 1, 0x06]
+                        .into_iter()
+                        .chain(sei.iter().copied())
+                        .chain(trailing_bits),
+                );
+                let timestamp = AvcTiming::default()
+                    .timestamp(&input, Some(90000), Some(83994))
+                    .unwrap();
+                assert_eq!(timestamp.pts, 90000);
             }
         }
         input.splice(next_nal..next_nal, [0, 0]);

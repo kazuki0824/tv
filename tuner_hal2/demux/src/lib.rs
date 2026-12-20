@@ -3662,6 +3662,40 @@ mod tests {
             }
         ));
         assert!(!report.generated_events.iter().any(is_media_or_overflow));
+
+        demux
+            .configure_filter_av_stream_type(
+                filter_id,
+                AvStreamTypeConfig {
+                    kind: AvStreamKind::Video,
+                    stream_type: 5,
+                },
+            )
+            .unwrap();
+        let au = [0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x65, 0xe0];
+        let with_pts = |pts| {
+            let mut pes = bounded_audio_pes(&au, Some(pts));
+            pes[3] = 0xe0;
+            pes
+        };
+        let first_au = demux.push_ts_packet_from_origin(
+            &pes_start_packet(pid as u16, 2, &with_pts(90_000)),
+            origin,
+        );
+        assert!(!first_au.generated_events.iter().any(is_media_or_overflow));
+        let report = demux
+            .push_ts_packet_from_origin(&pes_start_packet(pid as u16, 3, &with_pts(1_234)), origin);
+        assert!(report.diagnostics.contains(
+            &PipelineDiagnostic::AvAuthoritativeTimestampUnavailable {
+                pid: packet_pid(pid),
+                filter_id,
+                video_failure: Some(crate::VideoTimestampError {
+                    reason: crate::VideoTimestampFailure::MissingParameterSet,
+                    au_pts_90khz: Some(90_000),
+                }),
+                pes_pts_90khz: Some(1_234),
+            }
+        ));
     }
 
     #[test]

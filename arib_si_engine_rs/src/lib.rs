@@ -1331,16 +1331,33 @@ mod tests {
                 state.ingest_section_with_completion(0x11, &section, &mut completion),
                 STATUS_MALFORMED_DESCRIPTOR
             );
-            assert_eq!(completion.unwrap().1, None);
+            assert_eq!(
+                completion.map(|(_, onid)| onid),
+                (body.len() == 10).then_some(None)
+            );
             assert!(state.sdt_actual_transport_keys().is_empty());
 
-            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc1\0\0\0\x04\xff".to_vec());
+            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc3\0\0\0\x04\xff".to_vec());
             completion = None;
             assert_eq!(
                 state.ingest_section_with_completion(0x11, &complete, &mut completion),
                 STATUS_OK
             );
             assert_eq!(completion.unwrap().1, Some(4));
+        }
+    }
+
+    #[test]
+    fn nit_actual_completion_is_reported_only_on_the_first_section() {
+        let nit = section_with_crc(vec![0x40, 0xf0, 0x0d, 0, 4, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0]);
+        let mut state = ParserState::default();
+        for expected in [true, false] {
+            let mut completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x10, &nit, &mut completion),
+                STATUS_OK
+            );
+            assert_eq!(completion.is_some(), expected);
         }
     }
 

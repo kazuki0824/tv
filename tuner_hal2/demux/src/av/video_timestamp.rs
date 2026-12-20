@@ -431,11 +431,8 @@ mod tests {
                     Ok(output) => frames.extend(output),
                     Err(failure) => {
                         assert!(frames.is_empty(), "同期後のAVC拒否: {failure:?}");
-                        assert!(matches!(
-                            failure.reason,
-                            VideoTimestampFailure::MissingAnchor
-                                | VideoTimestampFailure::MissingParameterSet
-                        ));
+                        assert_eq!(failure.reason, VideoTimestampFailure::MissingParameterSet);
+                        assert_eq!(failure.au_pts_90khz, Some(2929240955));
                         failures += 1;
                     }
                 }

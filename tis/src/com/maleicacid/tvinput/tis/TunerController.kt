@@ -161,32 +161,6 @@ class TunerController(
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
         override val filterObjectCount: Int get() = artifacts.size
 
-        fun recordInputDeliveryLossIfCurrent(
-            ingest: SectionIngestController?,
-            tableId: Int?,
-        ) {
-            // callback側ではowner専用のFilter集合を読まない。
-            if (ingest == null || released || closing) return
-            val diagnostic =
-                synchronized(sectionDeliveryDiagnosticsLock) {
-                    when {
-                        generation != tuneGeneration -> {
-                            null
-                        }
-
-                        tuneAccepted -> {
-                            if (ingest.recordInputDeliveryLoss(pid, tableId)) ingest.actualDeliveryLossDiagnostic() else null
-                        }
-
-                        else -> {
-                            stageActualSectionLoss(pid, tableId, generation)
-                            null
-                        }
-                    }
-                }
-            if (diagnostic != null) logFirstActualDeliveryLoss(diagnostic, generation)
-        }
-
         override fun close(): Unit =
             callOnController {
                 closing = true
@@ -380,35 +354,6 @@ class TunerController(
     private var currentTune: ResolvedChannel? = null
 
     @Volatile private var tuneAccepted = false
-    private val sectionDeliveryDiagnosticsLock = Any()
-    private var preparingSectionGeneration: Long? = null
-
-    private data class ActualSectionLoss(
-        val count: Int,
-        val lastDropNs: Long,
-    )
-
-    private val preparingActualLosses = mutableMapOf<Pair<TsPid, Int?>, ActualSectionLoss>()
-
-    // sectionDeliveryDiagnosticsLockの内側で、準備中の当該選局だけに帰属させる。
-    private fun stageActualSectionLoss(
-        pid: TsPid,
-        tableId: Int?,
-        generation: Long,
-    ) {
-        if (preparingSectionGeneration != generation) return
-        val actual =
-            when (pid) {
-                TsPid.NIT -> tableId == NIT_ACTUAL
-                TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
-                else -> false
-            }
-        if (actual) {
-            val key = pid to tableId
-            val previous = preparingActualLosses[key]?.count ?: 0
-            preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
-        }
-    }
 
     private fun logFirstActualDeliveryLoss(
         diagnostic: String,
@@ -1221,11 +1166,7 @@ class TunerController(
 
     private fun invalidateTuneOnController() {
         currentTune = null
-        synchronized(sectionDeliveryDiagnosticsLock) {
-            tuneAccepted = false
-            preparingSectionGeneration = null
-            preparingActualLosses.clear()
-        }
+        tuneAccepted = false
         clearCaptionInputs()
         failedDynamicPmtPids.clear()
         failedDynamicEcmPids.clear()
@@ -1253,10 +1194,7 @@ class TunerController(
         eitPfActualOnly: Boolean,
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
-        synchronized(sectionDeliveryDiagnosticsLock) {
-            tuneGeneration = generation
-            preparingSectionGeneration = generation
-        }
+        tuneGeneration = generation
         completeTuneInitialization(
             prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly) },
             commit = {
@@ -1264,27 +1202,11 @@ class TunerController(
                 currentTune = channel
                 this.eitPfActualOnly = eitPfActualOnly
                 if (channel?.uri != null) sectionFilterTargets = setOf(channel.serviceKey)
-                commitSectionDeliveryDiagnostics(generation)
+                sectionIngestController?.resetActualDeliveryDiagnostics()
+                tuneAccepted = true
             },
             rollback = { resetBeforeTune() },
         )
-    }
-
-    private fun commitSectionDeliveryDiagnostics(generation: Long) {
-        val ingest = sectionIngestController
-        val diagnostic =
-            synchronized(sectionDeliveryDiagnosticsLock) {
-                ingest?.resetActualDeliveryDiagnostics()
-                for ((key, loss) in preparingActualLosses) {
-                    ingest?.recordInputDeliveryLoss(key.first, key.second, loss.count, loss.lastDropNs)
-                }
-                val summary = ingest?.takeIf { preparingActualLosses.isNotEmpty() }?.actualDeliveryLossDiagnostic()
-                preparingActualLosses.clear()
-                preparingSectionGeneration = null
-                tuneAccepted = true
-                summary
-            }
-        if (diagnostic != null) logFirstActualDeliveryLoss(diagnostic, generation)
     }
 
     @Suppress("MaxLineLength")
@@ -1599,7 +1521,16 @@ class TunerController(
                     }
                 }
             }) {
-                handle.recordInputDeliveryLossIfCurrent(ingest, tableId)
+                val dropNs = if (actual) System.nanoTime() else null
+                // Framework callbackからownerを待たず、現行Filterの拒否だけを計上する。
+                sectionExecutor.executeControl {
+                    if (!released && isCurrentSectionFilter(pid, generation, filter)) {
+                        val ownerIngest = sectionIngestController
+                        if (ownerIngest?.recordInputDeliveryLoss(pid, tableId, lastDropNs = dropNs) == true) {
+                            logFirstActualDeliveryLoss(ownerIngest.actualDeliveryLossDiagnostic(), generation)
+                        }
+                    }
+                }
             }
         }.onFailure { error ->
             if (!released) {
