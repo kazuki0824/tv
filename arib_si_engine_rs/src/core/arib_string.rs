@@ -176,7 +176,7 @@ fn decode_graphic(
         return Err((AribStringDecodeError::UnsupportedControl, 0));
     }
     let first = first & 0x7f;
-    match set {
+    let text = match set {
         GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
             let second = *bytes
                 .get(1)
@@ -196,12 +196,16 @@ fn decode_graphic(
             }
             return Ok(2);
         }
-        GraphicSet::Alnum => out.push(char::from(first)),
+        GraphicSet::Alnum => {
+            out.push(char::from(first));
+            return Ok(1);
+        }
         _ if middle_size => return Err((AribStringDecodeError::MiddleSizeGraphic, 1)),
-        GraphicSet::Hiragana => out.push_str(map_hiragana(first)),
-        GraphicSet::Katakana => out.push_str(map_katakana(first)),
-        GraphicSet::JisX0201Katakana => out.push_str(map_jis_x0201_katakana(first)),
-    }
+        GraphicSet::Hiragana => map_hiragana(first),
+        GraphicSet::Katakana => map_katakana(first),
+        GraphicSet::JisX0201Katakana => map_jis_x0201_katakana(first),
+    };
+    out.push_str(text.ok_or((AribStringDecodeError::UnassignedGraphic, 1))?);
     Ok(1)
 }
 
@@ -624,23 +628,23 @@ fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> Option<&'stat
     (text != "�").then_some(text)
 }
 
-fn map_hiragana(byte: u8) -> &'static str {
+fn map_hiragana(byte: u8) -> Option<&'static str> {
     const TABLE: &[&str] = &[
         "ぁ", "あ", "ぃ", "い", "ぅ", "う", "ぇ", "え", "ぉ", "お", "か", "が", "き", "ぎ", "く",
         "ぐ", "け", "げ", "こ", "ご", "さ", "ざ", "し", "じ", "す", "ず", "せ", "ぜ", "そ", "ぞ",
         "た", "だ", "ち", "ぢ", "っ", "つ", "づ", "て", "で", "と", "ど", "な", "に", "ぬ", "ね",
         "の", "は", "ば", "ぱ", "ひ", "び", "ぴ", "ふ", "ぶ", "ぷ", "へ", "べ", "ぺ", "ほ", "ぼ",
         "ぽ", "ま", "み", "む", "め", "も", "ゃ", "や", "ゅ", "ゆ", "ょ", "よ", "ら", "り", "る",
-        "れ", "ろ", "ゎ", "わ", "ゐ", "ゑ", "を", "ん", "�", "�", "�", "ゝ", "ゞ", "ー", "。",
-        "「", "」", "、", "・",
+        "れ", "ろ", "ゎ", "わ", "ゐ", "ゑ", "を", "ん", "", "", "", "ゝ", "ゞ", "ー", "。", "「",
+        "」", "、", "・",
     ];
     TABLE
         .get((byte.saturating_sub(0x21)) as usize)
         .copied()
-        .unwrap_or("�")
+        .filter(|text| !text.is_empty())
 }
 
-fn map_katakana(byte: u8) -> &'static str {
+fn map_katakana(byte: u8) -> Option<&'static str> {
     const TABLE: &[&str] = &[
         "ァ", "ア", "ィ", "イ", "ゥ", "ウ", "ェ", "エ", "ォ", "オ", "カ", "ガ", "キ", "ギ", "ク",
         "グ", "ケ", "ゲ", "コ", "ゴ", "サ", "ザ", "シ", "ジ", "ス", "ズ", "セ", "ゼ", "ソ", "ゾ",
@@ -650,13 +654,10 @@ fn map_katakana(byte: u8) -> &'static str {
         "レ", "ロ", "ヮ", "ワ", "ヰ", "ヱ", "ヲ", "ン", "ヴ", "ヵ", "ヶ", "ヽ", "ヾ", "ー", "。",
         "「", "」", "、", "・",
     ];
-    TABLE
-        .get((byte.saturating_sub(0x21)) as usize)
-        .copied()
-        .unwrap_or("�")
+    TABLE.get((byte.saturating_sub(0x21)) as usize).copied()
 }
 
-fn map_jis_x0201_katakana(byte: u8) -> &'static str {
+fn map_jis_x0201_katakana(byte: u8) -> Option<&'static str> {
     // ESC ( Iで指定されるJIS X 0201片仮名は、ARIBのESC ( 1と別の符号表。
     const TABLE: &[&str] = &[
         "｡", "｢", "｣", "､", "･", "ｦ", "ｧ", "ｨ", "ｩ", "ｪ", "ｫ", "ｬ", "ｭ", "ｮ", "ｯ", "ｰ", "ｱ", "ｲ",
@@ -664,10 +665,7 @@ fn map_jis_x0201_katakana(byte: u8) -> &'static str {
         "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", "ﾊ", "ﾋ", "ﾌ", "ﾍ", "ﾎ", "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", "ﾔ", "ﾕ", "ﾖ",
         "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", "ﾜ", "ﾝ", "ﾞ", "ﾟ",
     ];
-    TABLE
-        .get(usize::from(byte.saturating_sub(0x21)))
-        .copied()
-        .unwrap_or("�")
+    TABLE.get(usize::from(byte.saturating_sub(0x21))).copied()
 }
 
 #[cfg(test)]
@@ -728,6 +726,30 @@ mod tests {
             decode_arib_string_lossy(&[0x1b, b')', b'1', 0x0e, 0x22, 0x79]).0,
             "アー"
         );
+    }
+
+    #[test]
+    fn unassigned_one_byte_graphics_are_reported_for_each_invocation() {
+        for (bytes, offset) in [
+            (&b"\x1b(0\x74\x0d\x0eA"[..], 3),
+            (&b"\xf5\x0d\x0eA"[..], 0),
+            (&b"\x19\x76\x0d\x0eA"[..], 1),
+            (&b"\x1b+I\x1d\x60\x0d\x0eA"[..], 4),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::UnassignedGraphic)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, "�\nA");
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件");
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, "unassigned_graphic");
+        }
+        assert_eq!(decode_arib_string(b"\x1b(I\x5f").unwrap(), "ﾟ");
     }
 
     #[test]
@@ -1018,7 +1040,7 @@ mod tests {
             assert_eq!(decoded, expected);
             assert_eq!(diagnostic, Default::default());
         }
-        // Plane 2 at the same code point contains a kanji, not the 2-byte space.
+        // 第2面の同じ区点は漢字に割り当てられており、2バイト空白としては扱わない。
         assert_eq!(
             decode_arib_string(b"\x1b$:\x89\x21\x21"),
             Err(AribStringDecodeError::MiddleSizeGraphic)

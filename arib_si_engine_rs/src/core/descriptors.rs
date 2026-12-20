@@ -740,14 +740,14 @@ fn parse_extended_event_fragments(
                     decoded_text_fragments.push(text);
                 }
             }
-            // The descriptor sequence is complete and ordered. An empty item loop breaks continuity.
+            // 完全な記述子列を番号順に処理する。項目のない記述子では継続を打ち切る。
             if fragment.items.is_empty() {
                 finish_extended_event_item(pending_item.take(), out);
             }
             for (item_index, item) in fragment.items.iter().enumerate() {
                 if item_index == 0 && item.description.is_empty() {
                     if let Some(previous) = pending_item.as_mut() {
-                        // ARIB permits a split at any byte, including inside a character or ESC.
+                        // ARIBではバイト単位で分割できるため、文字やESCの途中でも連結する。
                         previous.text.to_mut().extend_from_slice(&item.text);
                         continue;
                     }
@@ -2051,6 +2051,7 @@ mod mirakc_scope_extended_event_tests {
         for (malformed_text, reason) in [
             (&b"\x1b("[..], "truncated_escape"),
             (&b"\x1b$:\x22\x21"[..], "unassigned_graphic"),
+            (&b"\xf4"[..], "unassigned_graphic"),
         ] {
             let mut body = vec![0x00, b'j', b'p', b'n', 0, malformed_text.len() as u8];
             body.extend_from_slice(malformed_text);
