@@ -1990,10 +1990,10 @@ mod mirakc_scope_extended_event_tests {
     }
 
     #[test]
-    fn extended_event_item_can_split_inside_a_kanji_or_escape() {
-        let item_descriptor = |number: u8, label: &[u8], text: &[u8]| {
+    fn extended_event_item_can_split_inside_a_kanji_or_control() {
+        let item_descriptor = |number: u8, last: u8, label: &[u8], text: &[u8]| {
             let mut body = vec![
-                (number << 4) | 1,
+                (number << 4) | last,
                 b'j',
                 b'p',
                 b'n',
@@ -2010,8 +2010,8 @@ mod mirakc_scope_extended_event_tests {
             (&b"\x1b$9\x4d"[..], &b"\x51"[..], "用"),
             (&b"\x1b$"[..], &b"9\x4d\x51"[..], "用"),
         ] {
-            let mut bytes = item_descriptor(1, b"", right);
-            bytes.extend(item_descriptor(0, b"\x0eA", left));
+            let mut bytes = item_descriptor(1, 1, b"", right);
+            bytes.extend(item_descriptor(0, 1, b"\x0eA", left));
             let parsed = parse_event_descriptors(&bytes);
             assert!(parsed.diagnostics.is_empty());
             assert!(parsed.incomplete_extended_languages.is_empty());
@@ -2020,6 +2020,38 @@ mod mirakc_scope_extended_event_tests {
             };
             assert_eq!(item.item_description, "A");
             assert_eq!(item.item_text, expected);
+        }
+
+        for (control, expected) in [
+            (&b"2 f\x0eB"[..], None),
+            (&b"1 f\x0eB"[..], None),
+            (&b"0 fX\x9b1 f\x0eB"[..], Some("AB")),
+        ] {
+            let prefix = b"\x0eA\x9b";
+            let full_text = [prefix.as_slice(), control].concat();
+            let single = item_descriptor(0, 0, b"\x0eA", &full_text);
+            let split = [
+                item_descriptor(0, 1, b"\x0eA", prefix),
+                item_descriptor(1, 1, b"", control),
+            ]
+            .concat();
+            for bytes in [single, split] {
+                let parsed = parse_event_descriptors(&bytes);
+                if let Some(expected) = expected {
+                    let [item] = parsed.extended_items.as_slice() else {
+                        panic!("正当なXCSを含む項目が残る");
+                    };
+                    assert_eq!(item.item_text, expected);
+                    assert!(parsed.diagnostics.is_empty());
+                    assert!(parsed.incomplete_extended_languages.is_empty());
+                } else {
+                    assert!(parsed.extended_items.is_empty());
+                    assert!(parsed.incomplete_extended_languages.contains("jpn"));
+                    assert!(parsed.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.message.contains("malformed_or_truncated_csi")
+                    }));
+                }
+            }
         }
     }
 

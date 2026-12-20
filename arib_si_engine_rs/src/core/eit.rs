@@ -374,6 +374,22 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn short_event_title_keeps_kanji_after_an_unsupported_designation() {
+        let section = short_event_section(b"\x1b$* @?M", b"");
+        let facts = parse_eit_section_facts(H_EIT_PID, &section);
+        assert!(facts.event_loop_complete);
+        let [event] = facts.events.as_slice() else {
+            panic!("番組情報は1件");
+        };
+        assert_eq!(event_provider_fields(&event.descriptors).title, "�人");
+        assert!(event
+            .descriptors
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("unsupported_escape")));
+    }
+
+    #[test]
     fn decodes_middle_size_two_byte_alphanumerics_and_space_in_eit() {
         let title = b"\x0eX\x0f\x89\x23\x41\x21\x21\x23\x32\x8a\x23\x42";
         let section = short_event_section(title, b"\x0eEPG summary");

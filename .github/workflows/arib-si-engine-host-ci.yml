@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "arib_si_engine_rs/**/*.rs"
+      - "arib_si_engine_rs/src/core/arib_jis_x0213.bin"
       - "arib_si_engine_rs/**/Cargo.toml"
       - "arib_si_engine_rs/host_ci/Cargo.lock"
       - "arib_si_engine_rs/codegen/**"
@@ -15,6 +16,7 @@ on:
     branches: [main]
     paths:
       - "arib_si_engine_rs/**/*.rs"
+      - "arib_si_engine_rs/src/core/arib_jis_x0213.bin"
       - "arib_si_engine_rs/**/Cargo.toml"
       - "arib_si_engine_rs/host_ci/Cargo.lock"
       - "tis/src/com/maleicacid/tvinput/aribsi/generated/**/*.kt"
