@@ -766,11 +766,21 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun coalescedVideoUpdatesRetainBothProgramKeys() {
+        verifyCoalescedVideoPreservesNewEit(startCorrected = false)
+        verifyCoalescedVideoPreservesNewEit(startCorrected = true)
+        verifyPublicationOrderAcrossSessions(videoOnly = false)
+        verifyPublicationOrderAcrossSessions(videoOnly = true)
+    }
+
+    // 同じ公開順で既存の同一・訂正済み時刻の行を確認する。
+    @Suppress("LongMethod")
+    private fun verifyCoalescedVideoPreservesNewEit(startCorrected: Boolean) {
         val context = RuntimeEnvironment.getApplication()
-        val provider = ChannelOnlyProvider("video-keys")
+        val provider = ChannelOnlyProvider("video-keys").apply { trackProgramRows = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val publisher = LiveProgramPublisher(context, "video-keys", AtomicBoolean(), AtomicBoolean())
+        val other = LiveProgramPublisher(context, "video-keys", AtomicBoolean(), AtomicBoolean())
         val full = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
         val first = full.programs.events.single { it.serviceKey == key }
@@ -806,18 +816,41 @@ class LiveProgramTuneTest {
             }
             check(blocked.await(5, TimeUnit.SECONDS))
             publisher.submit(initial)
+            val corrected =
+                first.copy(
+                    startTimeMillis = first.startTimeMillis + (if (startCorrected) 1000 else 0),
+                    durationMillis = first.durationMillis / 2,
+                    title = "訂正された番組",
+                )
+            other.submit(
+                initial.copy(
+                    snapshot = snapshot.copy(events = listOf(corrected)),
+                    video = emptyMap(),
+                    videoKeys = null,
+                ),
+            )
             publisher.submit(
                 initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)),
             )
             resume.countDown()
             awaitLivePublication()
-            check(provider.videoWidthsByEvent == mapOf(102 to 1920, 103 to 1280))
+            val rows = provider.programRows.values.associateBy { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+            val correctedRow = rows.getValue(first.eventId)
+            check(provider.programRows.size == 2)
+            check(correctedRow.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == corrected.startTimeMillis)
+            check(
+                correctedRow.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ==
+                    corrected.startTimeMillis + corrected.durationMillis,
+            )
+            check(correctedRow.getAsString(TvContract.Programs.COLUMN_TITLE) == corrected.title)
+            val firstWidth = if (startCorrected) null else 1920
+            val widths = rows.mapValues { it.value.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) }
+            check(widths == mapOf(102 to firstWidth, 103 to 1280))
         } finally {
             resume.countDown()
             publisher.reset()
+            other.reset()
         }
-        verifyPublicationOrderAcrossSessions(videoOnly = false)
-        verifyPublicationOrderAcrossSessions(videoOnly = true)
     }
 
     private fun verifyPublicationOrderAcrossSessions(videoOnly: Boolean) {
@@ -894,11 +927,13 @@ class LiveProgramTuneTest {
         verifyBounds(true, empty = true)
         verifyBounds(true, partial = true, publishPartial = true)
         verifySeparateDeletionWindows()
+        verifySeparateDeletionWindows(bounded = true)
+        verifyBounds(coalesce = true, failFirstC = true)
     }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
     @Suppress("LongMethod")
-    private fun verifySeparateDeletionWindows() {
+    private fun verifySeparateDeletionWindows(bounded: Boolean = false) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("disjoint").apply { retainOldProgram = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -935,7 +970,11 @@ class LiveProgramTuneTest {
                 check(startPublish.await(10, TimeUnit.SECONDS))
             }
             check(workerPaused.await(5, TimeUnit.SECONDS))
-            for ((version, range) in listOf(1 to (0 to 60), 2 to (120 to 180))) {
+            val limit = ProgramPublishCoordinator.MAX_DIRTY_WINDOWS
+            val windows = if (bounded) limit + 2 else 2
+            for (index in 0 until windows) {
+                val version = index % 32
+                val range = index * 120 to index * 120 + 60
                 val (first, last) = range
                 val instance =
                     com.maleicacid.tvinput.aribsi.EitInstanceState(
@@ -970,13 +1009,23 @@ class LiveProgramTuneTest {
                     ),
                 )
             }
+            val coverage = ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage")
+            check(coverage.size == minOf(limit, windows))
             startPublish.countDown()
             awaitLivePublication()
-            check(provider.ranges.takeLast(2) == listOf(60L, 180L))
+            val ranges = (maxOf(0, windows - limit) until windows).map { it * 120L + 60L }
+            check(provider.ranges == ranges)
             check(provider.saved != null)
         } finally {
             startPublish.countDown()
             publisher.reset()
+        }
+    }
+
+    private fun failNextProgramBatch(provider: ChannelOnlyProvider) {
+        val fail = AtomicBoolean(true)
+        provider.beforeBatch = {
+            if (fail.compareAndSet(true, false)) throw android.content.OperationApplicationException("一時的な保存失敗")
         }
     }
 
@@ -987,6 +1036,7 @@ class LiveProgramTuneTest {
         partial: Boolean = false,
         empty: Boolean = false,
         publishPartial: Boolean = false,
+        failFirstC: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
@@ -1094,9 +1144,11 @@ class LiveProgramTuneTest {
                     check(provider.saved != null)
                 }
             }
+            if (failFirstC) failNextProgramBatch(provider)
             submitVersion(3, 16, 20)
             resume.countDown()
             awaitLivePublication()
+            if (failFirstC) check(provider.saved != null)
             submitVersion(3, 16, 20)
             awaitLivePublication()
             val finalEnd = if (empty) -1L else 20L
@@ -1260,6 +1312,8 @@ class LiveProgramTuneTest {
         var recordIntervals = false
         var retainOldProgram = false
         var trackBatchRows = false
+        var trackProgramRows = false
+        val programRows = mutableMapOf<Long, ContentValues>()
         val batchRows = mutableMapOf<Long, ByteArray>()
         var beforeBatch: (Int) -> Unit = {}
 
@@ -1292,6 +1346,7 @@ class LiveProgramTuneTest {
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
                 beforeProgramQuery()
+                if (trackProgramRows) return queryProgramRows(checkNotNull(projection))
                 if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
                         ratingRow?.let { row ->
@@ -1374,6 +1429,18 @@ class LiveProgramTuneTest {
             }
         }
 
+        private fun queryProgramRows(projection: Array<out String>): Cursor =
+            MatrixCursor(projection.toList().toTypedArray()).apply {
+                programRows.forEach { (id, program) ->
+                    val row =
+                        ContentValues(program).apply {
+                            put(TvContract.Programs._ID, id)
+                            put(TvContract.Programs.COLUMN_PACKAGE_NAME, checkNotNull(context).packageName)
+                        }
+                    addRow(projection.map(row::get).toTypedArray())
+                }
+            }
+
         override fun getType(uri: Uri): String? = null
 
         override fun insert(
@@ -1396,6 +1463,7 @@ class LiveProgramTuneTest {
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
             val id = 1000L + writtenChannelIds.size
+            if (trackProgramRows) programRows[id] = ContentValues(program)
             if (trackBatchRows) {
                 batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
             }
@@ -1410,7 +1478,10 @@ class LiveProgramTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            error("現在局の新規Programだけを書き込むはずです")
+            check(trackProgramRows) { "現在局の新規Programだけを書き込むはずです" }
+            val stored = programRows.getValue(ContentUris.parseId(uri))
+            stored.putAll(checkNotNull(values))
+            return 1
         }
 
         override fun delete(

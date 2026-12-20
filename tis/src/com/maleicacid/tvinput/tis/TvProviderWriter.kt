@@ -66,6 +66,7 @@ class TvProviderWriter private constructor(
         val initialBrowsablePendingChannelIds: Map<ServiceKey, Long> = emptyMap(),
         val succeededActualPfServiceKeys: Set<ServiceKey> = emptySet(),
         val storedActualScheduleServiceKeys: Set<ServiceKey> = emptySet(),
+        val committedDeletionWindows: Set<ProgramPublishCoordinator.EpgUpdateWindow> = emptySet(),
     )
 
     data class ExistingProgramIndexEntry(
@@ -421,15 +422,20 @@ class TvProviderWriter private constructor(
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
     ): UpsertResult = upsertPreparedPrograms(prepareProgramPublication(programs, windows))
 
-    internal fun upsertPreparedPrograms(publication: PreparedProgramPublication): UpsertResult =
-        synchronized(programWriteLock) { upsertPreparedProgramsLocked(publication) }
+    internal fun upsertPreparedPrograms(
+        publication: PreparedProgramPublication,
+        videoOnly: Boolean = false,
+    ): UpsertResult = synchronized(programWriteLock) { upsertPreparedProgramsLocked(publication, videoOnly) }
 
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 候補の処理と入れ子の資源寿命を同じ手順内で確認できる構造を保つ。
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "NestedBlockDepth")
-    private fun upsertPreparedProgramsLocked(publication: PreparedProgramPublication): UpsertResult {
+    private fun upsertPreparedProgramsLocked(
+        publication: PreparedProgramPublication,
+        videoOnly: Boolean,
+    ): UpsertResult {
         var inserted = 0
         var updated = 0
         var deleted = 0
@@ -439,6 +445,7 @@ class TvProviderWriter private constructor(
         val succeededServiceKeys = linkedSetOf<ServiceKey>()
         val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
         val storedActualScheduleServiceKeys = linkedSetOf<ServiceKey>()
+        val committedDeletionWindows = linkedSetOf<ProgramPublishCoordinator.EpgUpdateWindow>()
         publication.services.forEach { service ->
             if (!programWriteAllowed()) return@forEach
             val serviceStartedAtNs = System.nanoTime()
@@ -563,6 +570,22 @@ class TvProviderWriter private constructor(
                         }
                         val existingEntry = matchingExistingEntry(program, key)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
+                        if (videoOnly && existingEntry != null) {
+                            // 既存行の放送内容はEIT公開の正本。旧時刻の行を再生成しない。
+                            val width = values.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
+                            val height = values.getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT)
+                            if (sameOccurrence == null || width == null || height == null) return@mapNotNull null
+                            val video =
+                                ContentValues().apply {
+                                    put(TvContract.Programs.COLUMN_VIDEO_WIDTH, width)
+                                    put(TvContract.Programs.COLUMN_VIDEO_HEIGHT, height)
+                                }
+                            if (sameOccurrence.values?.let { programValuesMatch(video, it) } == true) {
+                                skippedUnchanged++
+                                return@mapNotNull null
+                            }
+                            return@mapNotNull PendingWrite(video, sameOccurrence.programId)
+                        }
                         val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended =
                             program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty() ||
@@ -664,7 +687,7 @@ class TvProviderWriter private constructor(
                                     } else {
                                         updated++
                                     }
-                                    genreTargets[programId] = write.values
+                                    if (!videoOnly || write.existingId == null) genreTargets[programId] = write.values
                                 }
                             }
                             if (genreTargets.isNotEmpty() && programWriteAllowed()) {
@@ -699,6 +722,7 @@ class TvProviderWriter private constructor(
                         failures += Diagnostic(serviceKey, "program-delete-obsolete", deleteResult.exceptionOrNull()?.message.orEmpty())
                     } else {
                         deleted += deleteResult.getOrNull() ?: 0
+                        committedDeletionWindows += window
                     }
                 }
             }
@@ -732,6 +756,7 @@ class TvProviderWriter private constructor(
             succeededActualPfServiceKeys = succeededActualPfServiceKeys,
             storedActualScheduleServiceKeys = storedActualScheduleServiceKeys,
             genreDiagnostics = genreDiagnostics,
+            committedDeletionWindows = committedDeletionWindows,
         )
     }
 
