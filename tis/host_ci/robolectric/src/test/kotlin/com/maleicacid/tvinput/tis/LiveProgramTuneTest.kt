@@ -386,6 +386,10 @@ class LiveProgramTuneTest {
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val blocked = CountDownLatch(1)
         val resume = CountDownLatch(1)
+        val blockInsertion: () -> Unit = {
+            blocked.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
         val key = ServiceKey(4, 1, 2)
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
         val texture = android.graphics.SurfaceTexture(0)
@@ -468,10 +472,7 @@ class LiveProgramTuneTest {
                 if (videoUpdate) {
                     provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
                 }
-                provider.beforeInsert = {
-                    blocked.countDown()
-                    check(resume.await(10, TimeUnit.SECONDS))
-                }
+                if (!videoUpdate) provider.beforeInsert = blockInsertion
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
             }
             if (videoUpdate) {
@@ -488,6 +489,12 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Long::class.javaPrimitiveType, 7L),
                         ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
                     )
+                }
+                awaitLivePublication()
+                owner.callControl(5_000L) {
+                    check(provider.ratingRow == null)
+                    provider.beforeInsert = blockInsertion
+                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
                 }
             }
             check(blocked.await(5, TimeUnit.SECONDS))
@@ -766,21 +773,31 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun coalescedVideoUpdatesRetainBothProgramKeys() {
-        verifyCoalescedVideoPreservesNewEit(startCorrected = false)
-        verifyCoalescedVideoPreservesNewEit(startCorrected = true)
-        verifyCoalescedVideoPreservesNewEit(startCorrected = false, replacesEvent = true, coalesce = false)
-        verifyCoalescedVideoPreservesNewEit(startCorrected = false, replacesEvent = true)
+        for (correction in ProgramCorrection.entries) {
+            verifyCoalescedVideoPreservesNewEit(correction, coalesce = true)
+            if (correction.replacesEvent) verifyCoalescedVideoPreservesNewEit(correction, coalesce = false)
+        }
         verifyPublicationOrderAcrossSessions(videoOnly = false)
         verifyPublicationOrderAcrossSessions(videoOnly = true)
     }
 
-    // 同じ公開順で既存の同一・訂正済み時刻の行を確認する。
+    private enum class ProgramCorrection(
+        val replacesEvent: Boolean = false,
+    ) {
+        END_ONLY,
+        START_MOVED,
+        REPLACED(replacesEvent = true),
+        ENDS_AT_OLD_START(replacesEvent = true),
+        VACANCY(replacesEvent = true),
+    }
+
+    // 同じ公開順で訂正済みの行と、訂正が空けた区間にあった削除済みの行を確認する。
     @Suppress("LongMethod")
     private fun verifyCoalescedVideoPreservesNewEit(
-        startCorrected: Boolean,
-        replacesEvent: Boolean = false,
-        coalesce: Boolean = true,
+        correction: ProgramCorrection,
+        coalesce: Boolean,
     ) {
+        val duration = 30_000L
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("video-keys").apply { trackProgramRows = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -814,31 +831,36 @@ class LiveProgramTuneTest {
             )
         val resume = CountDownLatch(1)
         try {
-            if (replacesEvent) {
-                publisher.submit(initial.copy(snapshot = snapshot.copy(events = listOf(first)), videoKeys = null))
-                awaitLivePublication()
-            }
+            publisher.submit(initial.copy(video = emptyMap(), videoKeys = null))
+            awaitLivePublication()
+            check(provider.programRows.size == 2)
             if (coalesce) pauseProgramPublication(resume)
             publisher.submit(initial)
             if (!coalesce) awaitLivePublication()
-            val correctedId = if (replacesEvent) 104 else first.eventId
+            val correctedId = if (correction.replacesEvent) 104 else first.eventId
             val correctedKey = checkNotNull(ProviderDataBridge.buildProgramKey(key, correctedId))
             val corrected =
                 first.copy(
                     eventId = correctedId,
                     stableIdentity = correctedKey,
-                    startTimeMillis = first.startTimeMillis + (if (startCorrected) 1000 else 0),
-                    durationMillis = first.durationMillis / 2,
+                    startTimeMillis =
+                        when (correction) {
+                            ProgramCorrection.START_MOVED -> first.startTimeMillis + 1000
+                            ProgramCorrection.ENDS_AT_OLD_START -> first.startTimeMillis - duration
+                            else -> first.startTimeMillis
+                        },
+                    durationMillis = duration,
                     title = "訂正された番組",
                 )
+            val correctedEvents = listOfNotNull(corrected.takeUnless { correction == ProgramCorrection.VACANCY })
             val windows =
-                if (replacesEvent) {
+                if (correction.replacesEvent) {
                     listOf(
                         AribEpgUpdateWindow(
                             serviceKey = key,
                             windowStartMillis = first.startTimeMillis,
                             windowEndMillis = first.startTimeMillis + first.durationMillis,
-                            validProgramStableIdentities = listOf(correctedKey),
+                            validProgramStableIdentities = correctedEvents.map { checkNotNull(it.stableIdentity) },
                             deletionAuthoritative = true,
                         ),
                     )
@@ -847,7 +869,7 @@ class LiveProgramTuneTest {
                 }
             other.submit(
                 initial.copy(
-                    snapshot = snapshot.copy(events = listOf(corrected), updateWindows = windows),
+                    snapshot = snapshot.copy(events = correctedEvents, updateWindows = windows),
                     video = emptyMap(),
                     videoKeys = null,
                 ),
@@ -859,17 +881,19 @@ class LiveProgramTuneTest {
             resume.countDown()
             awaitLivePublication()
             val rows = provider.programRows.values.associateBy { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
-            val correctedRow = rows.getValue(correctedId)
-            check(provider.programRows.size == 2)
-            check(correctedRow.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == corrected.startTimeMillis)
-            check(
-                correctedRow.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ==
-                    corrected.startTimeMillis + corrected.durationMillis,
-            )
-            check(correctedRow.getAsString(TvContract.Programs.COLUMN_TITLE) == corrected.title)
-            val firstWidth = if (startCorrected || replacesEvent) null else 1920
+            check(rows.keys == (correctedEvents.map { it.eventId } + 103).toSet())
+            check(provider.programRows.size == rows.size)
             val widths = rows.mapValues { it.value.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) }
-            check(widths == mapOf(correctedId to firstWidth, 103 to 1280))
+            check(widths.getValue(103) == 1280)
+            correctedEvents.singleOrNull()?.let {
+                val row = rows.getValue(correctedId)
+                check(row.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == it.startTimeMillis)
+                val expectedEnd = it.startTimeMillis + it.durationMillis
+                check(row.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) == expectedEnd)
+                check(row.getAsString(TvContract.Programs.COLUMN_TITLE) == it.title)
+                val expectedWidth = if (correction == ProgramCorrection.END_ONLY) 1920 else null
+                check(widths.getValue(correctedId) == expectedWidth)
+            }
         } finally {
             resume.countDown()
             publisher.reset()

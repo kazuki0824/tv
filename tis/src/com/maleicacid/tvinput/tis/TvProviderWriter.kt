@@ -427,17 +427,6 @@ class TvProviderWriter private constructor(
         videoOnly: Boolean = false,
     ): UpsertResult = synchronized(programWriteLock) { upsertPreparedProgramsLocked(publication, videoOnly) }
 
-    private fun hasOverlappingActualPf(
-        program: ProgramRecord,
-        rows: List<ExistingProgramIndexEntry>,
-    ): Boolean {
-        val end = checkNotNull(checkedProgramEndTimeMillis(program))
-        return rows.any { row ->
-            row.sourceTableId == EIT_PF_ACTUAL &&
-                row.startTimeMillis < end && program.startTimeMillis < row.endTimeMillis
-        }
-    }
-
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -581,8 +570,8 @@ class TvProviderWriter private constructor(
                         }
                         val existingEntry = matchingExistingEntry(program, key)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
-                        if (videoOnly && existingEntry != null) {
-                            // 既存行の放送内容はEIT公開の正本。旧時刻の行を再生成しない。
+                        if (videoOnly) {
+                            // 行の作成・削除はEIT公開が担う。映像属性だけで旧行を再生成しない。
                             val width = values.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
                             val height = values.getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT)
                             if (sameOccurrence == null || width == null || height == null) return@mapNotNull null
@@ -597,8 +586,6 @@ class TvProviderWriter private constructor(
                             }
                             return@mapNotNull PendingWrite(video, sameOccurrence.programId)
                         }
-                        // 映像属性だけの旧入力で、別のactual p/fが占める区間に旧番組を挿入しない。
-                        if (videoOnly && hasOverlappingActualPf(program, existingPfRows)) return@mapNotNull null
                         val blocked = blockedByPf(program, existingEntry, pfRows)
                         val hasExtended =
                             program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty() ||
@@ -700,7 +687,7 @@ class TvProviderWriter private constructor(
                                     } else {
                                         updated++
                                     }
-                                    if (!videoOnly || write.existingId == null) genreTargets[programId] = write.values
+                                    if (!videoOnly) genreTargets[programId] = write.values
                                 }
                             }
                             if (genreTargets.isNotEmpty() && programWriteAllowed()) {
