@@ -192,7 +192,6 @@ class PlaybackPipeline(
             java.util.concurrent.CompletableFuture(),
         // workerが完了通知前に設定し、ownerはFuture完了後にだけ読む。
         var queued: Boolean = false,
-        var queueDurationNs: Long = 0L,
     ) {
         val dispatchedNs = if (sample.isAudio) 0L else System.nanoTime()
     }
@@ -317,6 +316,7 @@ class PlaybackPipeline(
             private set
 
         @Volatile var queueStartedNs = 0L
+        // workerが設定し、ownerは入力完了後にだけ読む。
         var queueDurationNs = 0L
 
         fun markPending() {
@@ -2478,7 +2478,7 @@ class PlaybackPipeline(
                             .setLinearBlock(sample.block, sample.offset, sample.size)
                             .setPresentationTimeUs(sample.presentationTimeUs)
                             .queue()
-                        submission.queueDurationNs = System.nanoTime() - startedAtNs
+                        sample.queueDurationNs = System.nanoTime() - startedAtNs
                         submission.queued = true
                     }
                     null
@@ -2508,7 +2508,6 @@ class PlaybackPipeline(
             inputSubmission = null
             val sample = submission.sample
             if (submission.queued) {
-                sample.queueDurationNs = submission.queueDurationNs
                 queuedSamples[submission.index] = sample
                 if (!stopping) {
                     backpressureStartedAtMs = null
@@ -2522,7 +2521,7 @@ class PlaybackPipeline(
                             LogTags.TIS,
                             "PLAYBACK_CODEC_INPUT_QUEUE sessionId=$sessionId generation=$generation isAudio=${sample.isAudio} " +
                                 "index=${submission.index} bytes=${sample.size} ptsUs=${sample.presentationTimeUs} " +
-                                "queueUs=${submission.queueDurationNs / 1_000L} " +
+                                "queueUs=${sample.queueDurationNs / 1_000L} " +
                                 "pending=${pendingSamples.size} queued=${queuedSamples.size} " +
                                 "inputCount=$inputCount returnedCount=$returnedCount" +
                                 if (sample.isAudio) "" else videoInputTiming(submission),
@@ -2541,7 +2540,7 @@ class PlaybackPipeline(
 
         private fun videoInputTiming(submission: InputSubmission): String {
             val sample = submission.sample
-            val queuedNs = sample.queueStartedNs + submission.queueDurationNs
+            val queuedNs = sample.queueStartedNs + sample.queueDurationNs
             return " queueStartedNs=${sample.queueStartedNs}" +
                 " pendingNs=${submission.dispatchedNs - sample.pendingSinceNs}" +
                 " workerWaitNs=${sample.queueStartedNs - submission.dispatchedNs}" +

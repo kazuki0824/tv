@@ -5,7 +5,8 @@ use crate::ca_descriptor::{
 };
 use crate::discovery_requirements::{optional_table_requirement, DiscoveryProfile};
 use crate::sections::{
-    parse_section_header, section_crc_valid, section_has_malformed_descriptor_loop, SectionTracker,
+    parse_section_header, section_crc_valid, section_has_malformed_descriptor_loop, SectionHeader,
+    SectionTracker,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1166,7 +1167,7 @@ impl ServiceDiscoveryCollector {
         ) else {
             return ((0, 0), (0, 0));
         };
-        let Some(scope) = tracker_scope_extension(section) else {
+        let Some(scope) = tracker_scope_extension(&header, section) else {
             return ((0, 0), (0, 0));
         };
         let tracker = self
@@ -1260,7 +1261,7 @@ impl ServiceDiscoveryCollector {
         ) else {
             return false;
         };
-        let Some(scope) = tracker_scope_extension(section) else {
+        let Some(scope) = tracker_scope_extension(&header, section) else {
             return false;
         };
         matches!((pid, header.table_id), (0x10, 0x40) | (0x11, 0x42))
@@ -1622,7 +1623,7 @@ impl ServiceDiscoveryCollector {
         let Some(table_extension) = header.table_id_extension else {
             return;
         };
-        let Some(scope_extension) = tracker_scope_extension(section) else {
+        let Some(scope_extension) = tracker_scope_extension(&header, section) else {
             return;
         };
         self.section_trackers
@@ -1675,7 +1676,7 @@ impl ServiceDiscoveryCollector {
         let Some(version) = header.version else {
             return false;
         };
-        let Some(scope_extension) = tracker_scope_extension(section) else {
+        let Some(scope_extension) = tracker_scope_extension(&header, section) else {
             return false;
         };
         self.section_trackers
@@ -1695,7 +1696,7 @@ impl ServiceDiscoveryCollector {
         let (Some(extension), Some(version)) = (header.table_id_extension, header.version) else {
             return false;
         };
-        let Some(scope) = tracker_scope_extension(section) else {
+        let Some(scope) = tracker_scope_extension(&header, section) else {
             return false;
         };
         self.section_trackers
@@ -1715,7 +1716,7 @@ impl ServiceDiscoveryCollector {
         ) else {
             return false;
         };
-        let Some(scope) = tracker_scope_extension(section) else {
+        let Some(scope) = tracker_scope_extension(&header, section) else {
             return false;
         };
         self.section_trackers
@@ -1885,23 +1886,21 @@ fn valid_current_section(section: &[u8]) -> bool {
 
 const TRACKER_GLOBAL_SCOPE: u16 = 0xffff;
 
-fn tracker_scope_extension(section: &[u8]) -> Option<u16> {
-    let header = parse_section_header(section)?;
+fn tracker_scope_extension(header: &SectionHeader, section: &[u8]) -> Option<u16> {
     match header.table_id {
-        // 版管理にはCRCより前のONIDを使う。後続の予約欄がなくても版を識別できる。
-        0x42 | 0x46 if header.total_length >= 14 => {
-            Some(u16::from_be_bytes([section[8], section[9]]))
-        }
-        0x42 | 0x46 => None,
+        0x42 | 0x46 => sdt_transport_scope(header, section).map(|(_, onid)| onid),
         _ => Some(TRACKER_GLOBAL_SCOPE),
     }
 }
 
 pub fn sdt_transport_scope_from_section(section: &[u8]) -> Option<(u16, u16)> {
-    let header = parse_section_header(section)?;
+    sdt_transport_scope(&parse_section_header(section)?, section)
+}
+
+fn sdt_transport_scope(header: &SectionHeader, section: &[u8]) -> Option<(u16, u16)> {
     let tsid = header.table_id_extension?;
-    // SDTの固定部は宣言範囲のCRCより前に収まる必要がある。
-    if !matches!(header.table_id, 0x42 | 0x46) || header.total_length - 4 < 11 {
+    // TSの識別に使う2バイトはCRC前に必要。後続の予約欄は識別に使わない。
+    if !matches!(header.table_id, 0x42 | 0x46) || header.total_length < 14 {
         return None;
     }
     let onid = u16::from_be_bytes([section[8], section[9]]);

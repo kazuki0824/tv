@@ -251,7 +251,8 @@ impl ParserState {
                 && matches!(table_id, 0x40 | 0x42)
                 && self.collector.has_complete_actual_section(pid, section)
             {
-                let onid = if table_id == 0x42 {
+                // ログのONID表示には予約欄を含む固定部全体が必要。
+                let onid = if table_id == 0x42 && header.total_length >= 15 {
                     service_discovery::sdt_transport_scope_from_section(section)
                         .map(|(_, onid)| onid)
                 } else {
@@ -1335,7 +1336,11 @@ mod tests {
                 completion.map(|(_, onid)| onid),
                 (body.len() == 10).then_some(None)
             );
-            assert!(state.sdt_actual_transport_keys().is_empty());
+            let transports: Vec<_> = (body.len() == 10)
+                .then_some((0x4010, 4))
+                .into_iter()
+                .collect();
+            assert_eq!(state.sdt_actual_transport_keys(), transports);
 
             let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc3\0\0\0\x04\xff".to_vec());
             completion = None;
@@ -1712,6 +1717,67 @@ mod tests {
             last,
             0x4e,
         ])
+    }
+
+    #[test]
+    fn short_sdt_section_preserves_eit_stop_and_resume_in_both_orders() {
+        let ingest_sdt = |state: &mut ParserState, version: u8, flags, short_first| {
+            let version_field = 0xc1 | (version << 1);
+            let service = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x11,
+                0,
+                0x11,
+                version_field,
+                0,
+                1,
+                0,
+                0x22,
+                0xff,
+                0,
+                1,
+                flags,
+                0x80,
+                0,
+            ]);
+            let short = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x0b,
+                0,
+                0x11,
+                version_field,
+                1,
+                1,
+                0,
+                0x22,
+            ]);
+            let service = (service, STATUS_OK);
+            let short = (short, STATUS_MALFORMED_DESCRIPTOR);
+            let sections = if short_first {
+                [short, service]
+            } else {
+                [service, short]
+            };
+            for (section, status) in sections {
+                assert_eq!(state.ingest_section(0x11, &section), status);
+            }
+        };
+
+        for short_first in [false, true] {
+            let mut state = ParserState::default();
+            let eit = eit_section(1, 0, 0, 0);
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
+            ingest_sdt(&mut state, 0, 0xfe, short_first);
+            assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
+            ingest_sdt(&mut state, 1, 0xff, short_first);
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
+        }
     }
 
     #[test]

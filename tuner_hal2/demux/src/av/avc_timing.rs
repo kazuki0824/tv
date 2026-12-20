@@ -142,7 +142,8 @@ impl AvcTiming {
             while !rest.is_empty() {
                 // SEI本文を消費した境界でのみ、終端後のAnnex B詰め物を識別する。
                 if let [0x80, padding @ ..] = rest {
-                    if padding.iter().all(|&byte| byte == 0) {
+                    // エミュレーション防止バイトを除いた結果だけでは詰め物と見なさない。
+                    if nal.ends_with(rest) && padding.iter().all(|&byte| byte == 0) {
                         // 旧実装は詰め物が1バイトまでの入力を受理する。
                         unsupported_padding |= padding.len() > 1;
                         break;
@@ -656,6 +657,14 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(result, Err(VideoTimestampFailure::UnsupportedAnnexBPadding));
             }
+        }
+        for suffix in [&[0, 0, 3][..], &[0, 0, 3, 0][..]] {
+            let mut escaped = input.clone();
+            escaped.splice(next_nal..next_nal, suffix.iter().copied());
+            assert_eq!(
+                AvcTiming::default().timestamp(&escaped, Some(90000), Some(83994)),
+                Err(VideoTimestampFailure::MalformedAvc)
+            );
         }
         for sei in [&[0x05, 0x01, 0x00][..], &[0x03, 0x00][..]] {
             for trailing_bits in [None, Some(0x80)] {
