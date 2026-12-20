@@ -510,11 +510,17 @@ class PlaybackFilterAdmissionTest {
             assertFalse(fixture.hasReservation())
             assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
         }
+        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
         RetryFixture().use { fixture ->
             fixture.failAndSchedule(7L)
             assertTrue(fixture.hasReservation())
             fixture.detachSurface()
             fixture.runReservation()
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any {
+                    "generation=7 reason=FIRST_FRAME_TIMEOUT stage=skipped cause=surface_invalid" in it.msg
+                },
+            )
             assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
         }
     }
@@ -1928,7 +1934,7 @@ class PlaybackFilterAdmissionTest {
         val started = queued.substringAfter("queueStartedNs=").substringBefore(' ').toLong()
         assertTrue("pendingNs=" in queued && "workerWaitNs=" in queued)
         assertTrue("queueStartedNs=$started " in returned)
-        assertTrue("returnNs=" in returned && "ownerWaitNs=" in returned)
+        assertTrue("queueUs=" in returned && "returnNs=" in returned && "ownerWaitNs=" in returned)
     }
 
     @Test

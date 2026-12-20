@@ -29,6 +29,7 @@ use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
 use provider_data as provider_data_api;
 use sections::{
     parse_section_header, section_crc_valid_with_header, section_has_malformed_descriptor_loop,
+    SectionHeader,
 };
 use service_discovery::{DiscoveryPublishStage, ServiceDiscoveryCollector};
 use std::collections::BTreeMap;
@@ -141,7 +142,17 @@ impl ParserState {
             || (table_id == 0x02 && self.collector.is_known_pmt_pid(pid))
     }
 
+    #[cfg(test)]
     fn ingest_section(&mut self, pid: u16, section: &[u8]) -> jint {
+        self.ingest_section_with_completion(pid, section, &mut None)
+    }
+
+    fn ingest_section_with_completion(
+        &mut self,
+        pid: u16,
+        section: &[u8],
+        completion: &mut Option<(SectionHeader, Option<u16>)>,
+    ) -> jint {
         let now = Instant::now();
         self.maintain_at(now);
         if self.identity_exhausted {
@@ -240,11 +251,13 @@ impl ParserState {
                 && matches!(table_id, 0x40 | 0x42)
                 && self.collector.has_complete_actual_section(pid, section)
             {
-                log::debug!(
-                    target: "MaleicacidTIS",
-                    "SI_TABLE_COMPLETE pid={pid} tableId={table_id} extension={:?} version={:?} section={:?}",
-                    header.table_id_extension, header.version, header.section_number,
-                );
+                let onid = if table_id == 0x42 {
+                    service_discovery::sdt_transport_scope_from_section(section)
+                        .map(|(_, onid)| onid)
+                } else {
+                    None
+                };
+                *completion = Some((header, onid));
             }
             if changed && table_id == 0x42 {
                 if let Some((tsid, onid, flags)) = self.collector.confirmed_sdt_eit_flags(section) {
@@ -1174,9 +1187,18 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         Ok(v) => v,
         Err(_) => return STATUS_JNI_ERROR,
     };
-    with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
-        state.ingest_section(pid as u16, &section)
-    })
+    let mut completion = None;
+    let status = with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
+        state.ingest_section_with_completion(pid as u16, &section, &mut completion)
+    });
+    if let Some((header, onid)) = completion {
+        log::debug!(
+            target: "MaleicacidTIS",
+            "SI_TABLE_COMPLETE pid={pid} tableId={} extension={:?} onid={onid:?} version={:?} section={:?}",
+            header.table_id, header.table_id_extension, header.version, header.section_number,
+        );
+    }
+    status
 }
 
 #[no_mangle]

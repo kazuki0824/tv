@@ -89,25 +89,31 @@ class SectionIngestController(
     fun recordInputDeliveryLoss(
         pid: TsPid? = null,
         tableId: Int? = null,
-    ) {
-        inputDeliveryLossCount++
-        if (pid != null) droppedByPid[pid] = (droppedByPid[pid] ?: 0) + 1
+        count: Int = 1,
+        lastDropNs: Long? = null,
+    ): Boolean {
+        var firstActualDrop = false
+        inputDeliveryLossCount += count
+        if (pid != null) droppedByPid[pid] = (droppedByPid[pid] ?: 0) + count
         if (pid == WellKnownSectionPid.NIT && tableId == 0x40) {
-            nitActualDroppedCount++
-            nitLastActualDropNs = System.nanoTime()
+            firstActualDrop = nitActualDroppedCount == 0
+            nitActualDroppedCount += count
+            nitLastActualDropNs = lastDropNs ?: System.nanoTime()
         }
         if (pid == WellKnownSectionPid.SDT_BAT) {
             when (tableId) {
                 0x42 -> {
-                    sdtActualDroppedCount++
-                    sdtLastActualDropNs = System.nanoTime()
+                    firstActualDrop = sdtActualDroppedCount == 0
+                    sdtActualDroppedCount += count
+                    sdtLastActualDropNs = lastDropNs ?: System.nanoTime()
                 }
 
                 0x46 -> {
-                    sdtOtherDroppedCount++
+                    sdtOtherDroppedCount += count
                 }
             }
         }
+        return firstActualDrop
     }
 
     // SDK FilterのoverflowはControllerの入場拒否と別の入力喪失として観測する。

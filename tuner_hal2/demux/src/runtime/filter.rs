@@ -1,6 +1,6 @@
 use crate::av::{
     AudioMediaFrame, AudioTimestampAssociation, AudioTimestampAssociationFailure,
-    AvMediaEventMetadata, VideoTimestampAssociation, VideoTimestampFailure,
+    AvMediaEventMetadata, VideoTimestampAssociation, VideoTimestampError, VideoTimestampFailure,
 };
 use crate::config::{
     AvStreamTypeConfig, FilterDelayHint, FilterDelayHints, FilterDelayReadiness, FilterOpenType,
@@ -213,7 +213,7 @@ pub struct FilterRuntime {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AvTimestampFailure {
     Audio(AudioTimestampAssociationFailure),
-    Video(VideoTimestampFailure),
+    Video(VideoTimestampError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -647,7 +647,7 @@ impl FilterRuntime {
         }
         if self.open_type == FilterOpenType::TsVideo && packet.pts_90khz.is_none() {
             return Err(AvTimestampFailure::Video(
-                VideoTimestampFailure::MissingAnchor,
+                VideoTimestampFailure::MissingAnchor.into(),
             ));
         }
         if self.open_type != FilterOpenType::TsAudio {
@@ -1150,7 +1150,7 @@ mod video_pts_contract_tests {
         assert_eq!(
             filter.prepare_av_media_payloads(video_packet(None), TsInputOrigin::frontend(1)),
             Err(AvTimestampFailure::Video(
-                VideoTimestampFailure::MissingAnchor
+                VideoTimestampFailure::MissingAnchor.into()
             ))
         );
         let prepared = filter

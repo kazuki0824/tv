@@ -312,10 +312,12 @@ class PlaybackPipeline(
         val presentationTimeUs: Long,
         val isAudio: Boolean,
     ) {
-        // キューの寿命に閉じた映像診断。workerが設定するqueueStartedNsはFuture完了後だけ読む。
+        // キューの寿命に閉じた映像診断。開始時刻だけをworkerから完了前のownerへ公開する。
         var pendingSinceNs = 0L
             private set
-        var queueStartedNs = 0L
+
+        @Volatile var queueStartedNs = 0L
+        var queueDurationNs = 0L
 
         fun markPending() {
             if (!isAudio) pendingSinceNs = System.nanoTime()
@@ -2185,9 +2187,19 @@ class PlaybackPipeline(
 
         private fun videoInputAgeDiagnostic(): String {
             val firstCallback = inboundCodecInputIndexes.peek()
+            val submission = inputSubmission
+            val startedNs = submission?.sample?.queueStartedNs?.takeUnless { it == 0L }
+            val stage =
+                when {
+                    submission == null -> null
+                    submission.completed.isDone -> "OWNER_PENDING"
+                    startedNs == null -> "WORKER_PENDING"
+                    else -> "CODEC_CALL"
+                }
             val nowNs = System.nanoTime()
             return " oldestPendingNs=${pendingSamples.peekFirst()?.let { nowNs - it.pendingSinceNs }}" +
-                " submissionAgeNs=${inputSubmission?.let { nowNs - it.dispatchedNs }}" +
+                " submissionAgeNs=${submission?.let { nowNs - it.dispatchedNs }}" +
+                " submissionStage=$stage codecCallAgeNs=${startedNs?.let { nowNs - it }}" +
                 " oldestQueuedNs=${queuedSamples.values.maxOfOrNull { nowNs - it.queueStartedNs }}" +
                 " callbackAgeNs=${firstCallback?.let { nowNs - it.receivedNs }}"
         }
@@ -2205,8 +2217,11 @@ class PlaybackPipeline(
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT_AVAILABLE, isAudio)
                 queuedSamples.remove(index)?.let { sample ->
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT_RETURNED, isAudio)
-                    if (!isAudio && Log.isLoggable(LogTags.TIS, Log.DEBUG)) traceVideoInputReturn(sample, callback)
+                    val ownerReceivedNs = if (isAudio) null else System.nanoTime()
                     releaseMediaSample(sample)
+                    if (ownerReceivedNs != null && Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
+                        traceVideoInputReturn(sample, callback, ownerReceivedNs)
+                    }
                 }
                 availableInputIndexes.addLast(index)
                 drainPendingInput()
@@ -2218,16 +2233,17 @@ class PlaybackPipeline(
         private fun traceVideoInputReturn(
             sample: MediaSample,
             callback: CodecInputCallback,
+            ownerReceivedNs: Long,
         ) {
             val count = dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT_RETURNED, false)
             val returnNs = callback.receivedNs - sample.queueStartedNs
-            val ownerWaitNs = System.nanoTime() - callback.receivedNs
+            val ownerWaitNs = ownerReceivedNs - callback.receivedNs
             if (count != 1L && count % 32L != 0L && maxOf(returnNs, ownerWaitNs) < 100_000_000L) return
             Log.d(
                 LogTags.TIS,
                 "PLAYBACK_CODEC_INPUT_RETURN sessionId=$sessionId generation=$generation index=${callback.index} " +
                     "ptsUs=${sample.presentationTimeUs} queueStartedNs=${sample.queueStartedNs} " +
-                    "returnNs=$returnNs ownerWaitNs=$ownerWaitNs returnedCount=$count",
+                    "queueUs=${sample.queueDurationNs / 1_000L} returnNs=$returnNs ownerWaitNs=$ownerWaitNs returnedCount=$count",
             )
         }
 
@@ -2486,6 +2502,7 @@ class PlaybackPipeline(
             inputSubmission = null
             val sample = submission.sample
             if (submission.queued) {
+                sample.queueDurationNs = submission.queueDurationNs
                 queuedSamples[submission.index] = sample
                 if (!stopping) {
                     backpressureStartedAtMs = null

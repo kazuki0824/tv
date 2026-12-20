@@ -4438,9 +4438,10 @@ impl DemuxRuntime {
             let pes_pts_90khz = packet.pts_90khz;
             let payloads = match filter.prepare_av_media_payloads(packet, origin) {
                 Ok(payloads) => payloads,
-                Err(super::filter::AvTimestampFailure::Video(
-                    crate::av::VideoTimestampFailure::AllocationFailed,
-                )) => {
+                Err(super::filter::AvTimestampFailure::Video(crate::av::VideoTimestampError {
+                    reason: crate::av::VideoTimestampFailure::AllocationFailed,
+                    ..
+                })) => {
                     report
                         .generated_events
                         .push(PipelineGeneratedEvent::FilterStatus {
@@ -4455,9 +4456,11 @@ impl DemuxRuntime {
                     continue;
                 }
                 Err(failure) => {
-                    let video_failure = match failure {
-                        super::filter::AvTimestampFailure::Video(reason) => Some(reason),
-                        super::filter::AvTimestampFailure::Audio(_) => None,
+                    let (video_failure, au_pts_90khz) = match failure {
+                        super::filter::AvTimestampFailure::Video(error) => {
+                            (Some(error.reason), error.au_pts_90khz)
+                        }
+                        super::filter::AvTimestampFailure::Audio(_) => (None, None),
                     };
                     report.diagnostics.push(
                         PipelineDiagnostic::av_authoritative_timestamp_unavailable(
@@ -4465,6 +4468,7 @@ impl DemuxRuntime {
                             filter_id,
                             video_failure,
                             pes_pts_90khz,
+                            au_pts_90khz,
                         ),
                     );
                     continue;
@@ -4649,8 +4653,9 @@ impl DemuxRuntime {
             // 同じPIDでも汎用PES filterの局所失敗でAVの時刻対応を失効させない。
             let assembly_gap = diagnostics.iter().any(|diagnostic| {
                 matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
-                    pid: diagnostic_pid, filter_id: diagnostic_filter, ..
-                } if *diagnostic_pid == pid && diagnostic_filter == filter_id)
+                    pid: diagnostic_pid, filter_id: diagnostic_filter, reason, ..
+                } if *diagnostic_pid == pid && diagnostic_filter == filter_id
+                    && !matches!(reason, crate::PesDropReason::InterruptedPes { .. }))
             });
             if (timeline_gap || assembly_gap)
                 && filter

@@ -312,6 +312,9 @@ pub enum PesDropReason {
         cause: PesHeaderError,
         discarded_pts_90khz: Option<u64>,
     },
+    InterruptedPes {
+        discarded_pts_90khz: Option<u64>,
+    },
     OversizedPes,
     AllocationFailed,
     FlushDiscard,
@@ -328,7 +331,7 @@ pub struct PesAssembler {
     overflow_generation: u64,
     overflow_drop_counter_saturated: bool,
     overflow_generation_counter_saturated: bool,
-    last_drop_reason: Option<PesDropReason>,
+    drop_diagnostics: [Option<(PesDropReason, u64)>; 2],
 }
 
 impl PesAssembler {
@@ -373,6 +376,12 @@ impl PesAssembler {
                             PesHeaderError::PidChanged
                         },
                         discarded_pts_90khz: previous.pts_90khz,
+                    });
+                } else if !self.buf.is_empty() {
+                    let discarded_pts_90khz =
+                        parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
+                    self.reset_with_drop(PesDropReason::InterruptedPes {
+                        discarded_pts_90khz,
                     });
                 } else {
                     self.reset_state_only();
@@ -476,11 +485,14 @@ impl PesAssembler {
                 Some(next) => self.overflow_drop_count = next,
                 None => self.overflow_drop_counter_saturated = true,
             }
-            match self.overflow_generation.checked_add(1) {
-                Some(next) => self.overflow_generation = next,
-                None => self.overflow_generation_counter_saturated = true,
+            self.overflow_generation = self.overflow_generation.saturating_add(1);
+            // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
+            let diagnostic = Some((reason, self.overflow_generation));
+            if self.drop_diagnostics[0].is_none() {
+                self.drop_diagnostics[0] = diagnostic;
+            } else {
+                self.drop_diagnostics[1] = diagnostic;
             }
-            self.last_drop_reason = Some(reason);
         }
         self.reset_state_only();
         if reason == PesDropReason::AllocationFailed {
@@ -489,9 +501,15 @@ impl PesAssembler {
     }
 
     pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
-        self.last_drop_reason
-            .take()
-            .map(|reason| (reason, self.overflow_generation))
+        let next = self.drop_diagnostics[1].take();
+        std::mem::replace(&mut self.drop_diagnostics[0], next)
+    }
+
+    pub fn take_drop_generation_saturation(&mut self) -> bool {
+        let reached_limit =
+            self.overflow_generation == u64::MAX && !self.overflow_generation_counter_saturated;
+        self.overflow_generation_counter_saturated |= reached_limit;
+        reached_limit
     }
 
     #[cfg(test)]
@@ -962,6 +980,61 @@ mod pes_boundary_tests {
                     1
                 ))
             );
+        }
+    }
+
+    #[test]
+    fn one_start_retains_the_previous_pes_and_new_header_failures() {
+        use super::PesHeaderError;
+        let pid = packet_pid_for_test(0x100);
+        let first = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
+        let mut invalid = first;
+        invalid[9] = 0x20;
+        let mut assembler = PesAssembler::default();
+        assert!(assembler.push(pid, true, &first).is_empty());
+        assert!(assembler.push(pid, true, &first[..5]).is_empty());
+        assert!(assembler.push(pid, true, &invalid).is_empty());
+        assert_eq!(
+            assembler.take_drop_diagnostic(),
+            Some((
+                PesDropReason::MalformedNextPes {
+                    cause: PesHeaderError::InterruptedByStart,
+                    discarded_pts_90khz: Some(1)
+                },
+                1,
+            ))
+        );
+        assert_eq!(
+            assembler.take_drop_diagnostic(),
+            Some((PesDropReason::MalformedPes(PesHeaderError::InvalidPts), 2))
+        );
+        assert_eq!(assembler.take_drop_diagnostic(), None);
+    }
+
+    #[test]
+    fn bounded_pes_interruption_records_available_pts_and_saturates_once() {
+        let pid = packet_pid_for_test(0x100);
+        let bounded = [0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
+        for (bytes, pts) in [(&bounded[..5], None), (&bounded[..14], Some(1))] {
+            let mut assembler = PesAssembler {
+                overflow_generation: u64::MAX - 1,
+                ..Default::default()
+            };
+            assert!(assembler.push(pid, true, bytes).is_empty());
+            assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
+            assert_eq!(
+                assembler.take_drop_diagnostic(),
+                Some((
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: pts
+                    },
+                    u64::MAX,
+                ))
+            );
+            assert!(assembler.take_drop_generation_saturation());
+            assert!(!assembler.take_drop_generation_saturation());
+            assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
+            assert_eq!(assembler.take_drop_diagnostic(), None);
         }
     }
 

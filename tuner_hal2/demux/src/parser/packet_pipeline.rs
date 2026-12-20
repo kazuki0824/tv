@@ -355,6 +355,10 @@ impl PipelinePesState {
     pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
         self.inner.take_drop_diagnostic()
     }
+
+    fn take_drop_generation_saturation(&mut self) -> bool {
+        self.inner.take_drop_generation_saturation()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -650,6 +654,7 @@ pub enum PipelineDiagnostic {
         filter_id: i32,
         video_failure: Option<crate::VideoTimestampFailure>,
         pes_pts_90khz: Option<u64>,
+        au_pts_90khz: Option<u64>,
     },
     AvPayloadEmpty {
         pid: PacketPid,
@@ -792,12 +797,14 @@ impl PipelineDiagnostic {
         filter_id: i32,
         video_failure: Option<crate::VideoTimestampFailure>,
         pes_pts_90khz: Option<u64>,
+        au_pts_90khz: Option<u64>,
     ) -> Self {
         Self::AvAuthoritativeTimestampUnavailable {
             pid,
             filter_id,
             video_failure,
             pes_pts_90khz,
+            au_pts_90khz,
         }
     }
 
@@ -1382,36 +1389,45 @@ impl PacketPipeline {
                         matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
                     }),
                 );
-                if let Some((reason, drop_generation)) = self
-                    .pes_assemblers
-                    .get_mut(&(origin, pid, filter_id))
-                    .and_then(|state| state.take_drop_diagnostic())
-                {
-                    report.dropped_packets += 1;
-                    report.drop_reasons.push(match reason {
-                        PesDropReason::OversizedPes | PesDropReason::AllocationFailed => {
-                            PipelineDropReason::PesAssemblerOverflow
+                if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
+                    let mut counted_drop = None;
+                    while let Some((reason, drop_generation)) = state.take_drop_diagnostic() {
+                        if !matches!(reason, PesDropReason::InterruptedPes { .. }) {
+                            counted_drop = Some(reason);
                         }
-                        PesDropReason::MalformedPes(_)
-                        | PesDropReason::MalformedNextPes { .. }
-                        | PesDropReason::ContinuationWithoutStart
-                        | PesDropReason::FlushDiscard => PipelineDropReason::AssemblyDrop,
-                    });
-                    report
-                        .diagnostics
-                        .push(PipelineDiagnostic::PesAssemblerDrop {
-                            pid,
-                            filter_id,
-                            reason,
-                            drop_generation,
-                        });
-                    if reason == PesDropReason::AllocationFailed {
                         report
-                            .generated_events
-                            .push(PipelineGeneratedEvent::FilterStatus {
+                            .diagnostics
+                            .push(PipelineDiagnostic::PesAssemblerDrop {
+                                pid,
                                 filter_id,
-                                status: crate::runtime::FilterStatusEvent::Overflow,
+                                reason,
+                                drop_generation,
                             });
+                    }
+                    if state.take_drop_generation_saturation() {
+                        eprintln!(
+                            "diagnostic_counter_saturated counter=pes_drop_generation owner=PesAssembler pid={pid:?} filter_id={filter_id} origin={origin:?}"
+                        );
+                    }
+                    if let Some(reason) = counted_drop {
+                        report.dropped_packets += 1;
+                        let overflow = matches!(
+                            reason,
+                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
+                        );
+                        report.drop_reasons.push(if overflow {
+                            PipelineDropReason::PesAssemblerOverflow
+                        } else {
+                            PipelineDropReason::AssemblyDrop
+                        });
+                        if reason == PesDropReason::AllocationFailed {
+                            report
+                                .generated_events
+                                .push(PipelineGeneratedEvent::FilterStatus {
+                                    filter_id,
+                                    status: crate::runtime::FilterStatusEvent::Overflow,
+                                });
+                        }
                     }
                 }
                 for packet in packets {

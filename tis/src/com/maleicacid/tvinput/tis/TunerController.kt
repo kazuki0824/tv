@@ -165,11 +165,29 @@ class TunerController(
             ingest: SectionIngestController?,
             tableId: Int?,
         ) {
-            // callback側ではowner専用のFilter集合を読まず、既存handleの閉鎖状態を使う。
-            if (released || closing) return
-            if (tuneAccepted && generation == tuneGeneration) {
-                ingest?.recordInputDeliveryLoss(pid, tableId)
-            }
+            // callback側ではowner専用のFilter集合を読まない。
+            if (ingest == null || released || closing) return
+            val diagnostic =
+                synchronized(sectionDeliveryDiagnosticsLock) {
+                    if (generation != tuneGeneration) return
+                    if (tuneAccepted) {
+                        if (!ingest.recordInputDeliveryLoss(pid, tableId)) return
+                        actualDeliveryLossDiagnostic(ingest)
+                    } else {
+                        if (preparingSectionGeneration == generation &&
+                            (
+                                (pid == TsPid.NIT && tableId == NIT_ACTUAL) ||
+                                    (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
+                            )
+                        ) {
+                            val key = pid to tableId
+                            val previous = preparingActualLosses[key]?.count ?: 0
+                            preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
+                        }
+                        return
+                    }
+                }
+            logFirstActualDeliveryLoss(diagnostic, generation)
         }
 
         override fun close(): Unit =
@@ -365,6 +383,25 @@ class TunerController(
     private var currentTune: ResolvedChannel? = null
 
     @Volatile private var tuneAccepted = false
+    private val sectionDeliveryDiagnosticsLock = Any()
+    private var preparingSectionGeneration: Long? = null
+
+    private data class ActualSectionLoss(
+        val count: Int,
+        val lastDropNs: Long,
+    )
+
+    private val preparingActualLosses = mutableMapOf<Pair<TsPid, Int?>, ActualSectionLoss>()
+
+    private fun actualDeliveryLossDiagnostic(ingest: SectionIngestController): String =
+        "${ingest.nitDeliveryDiagnostic()} ${ingest.sdtDeliveryDiagnostic()}"
+
+    private fun logFirstActualDeliveryLoss(
+        diagnostic: String,
+        generation: Long,
+    ) {
+        Log.d(LogTags.TIS, "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId tuneGeneration=$generation $diagnostic")
+    }
 
     @Volatile private var tuneGeneration: Long = 0L
     private var streamIdDiscovery: StreamIdDiscoveryOperation? = null
@@ -1166,7 +1203,11 @@ class TunerController(
 
     private fun invalidateTuneOnController() {
         currentTune = null
-        tuneAccepted = false
+        synchronized(sectionDeliveryDiagnosticsLock) {
+            tuneAccepted = false
+            preparingSectionGeneration = null
+            preparingActualLosses.clear()
+        }
         clearCaptionInputs()
         failedDynamicPmtPids.clear()
         failedDynamicEcmPids.clear()
@@ -1194,7 +1235,10 @@ class TunerController(
         eitPfActualOnly: Boolean,
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
-        tuneGeneration = generation
+        synchronized(sectionDeliveryDiagnosticsLock) {
+            tuneGeneration = generation
+            preparingSectionGeneration = generation
+        }
         completeTuneInitialization(
             prepare = { prepareInitialSectionFiltersOnController(generation, eitPfActualOnly) },
             commit = {
@@ -1202,10 +1246,26 @@ class TunerController(
                 currentTune = channel
                 this.eitPfActualOnly = eitPfActualOnly
                 if (channel?.uri != null) sectionFilterTargets = setOf(channel.serviceKey)
-                tuneAccepted = true
+                commitSectionDeliveryDiagnostics(generation)
             },
             rollback = { resetBeforeTune() },
         )
+    }
+
+    private fun commitSectionDeliveryDiagnostics(generation: Long) {
+        val ingest = sectionIngestController
+        val diagnostic =
+            synchronized(sectionDeliveryDiagnosticsLock) {
+                for ((key, loss) in preparingActualLosses) {
+                    ingest?.recordInputDeliveryLoss(key.first, key.second, loss.count, loss.lastDropNs)
+                }
+                val summary = ingest?.takeIf { preparingActualLosses.isNotEmpty() }?.let(::actualDeliveryLossDiagnostic)
+                preparingActualLosses.clear()
+                preparingSectionGeneration = null
+                tuneAccepted = true
+                summary
+            }
+        if (diagnostic != null) logFirstActualDeliveryLoss(diagnostic, generation)
     }
 
     @Suppress("MaxLineLength")

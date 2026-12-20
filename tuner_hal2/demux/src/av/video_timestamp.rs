@@ -6,8 +6,25 @@ use crate::TsInputOrigin;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoTimestampFailure {
     MissingAnchor,
+    MissingParameterSet,
+    MalformedAvc,
     AllocationFailed,
     OriginChange,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VideoTimestampError {
+    pub reason: VideoTimestampFailure,
+    pub au_pts_90khz: Option<u64>,
+}
+
+impl From<VideoTimestampFailure> for VideoTimestampError {
+    fn from(reason: VideoTimestampFailure) -> Self {
+        Self {
+            reason,
+            au_pts_90khz: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,7 +67,7 @@ impl VideoTimestampAssociation {
         &mut self,
         packet: PesPacket,
         origin: TsInputOrigin,
-    ) -> Result<Vec<VideoMediaFrame>, VideoTimestampFailure> {
+    ) -> Result<Vec<VideoMediaFrame>, VideoTimestampError> {
         let result = self.extract_inner(packet, origin);
         if result.is_err() {
             self.reset();
@@ -62,9 +79,9 @@ impl VideoTimestampAssociation {
         &mut self,
         packet: PesPacket,
         origin: TsInputOrigin,
-    ) -> Result<Vec<VideoMediaFrame>, VideoTimestampFailure> {
+    ) -> Result<Vec<VideoMediaFrame>, VideoTimestampError> {
         if self.origin.is_some_and(|old| old != origin) {
-            return Err(VideoTimestampFailure::OriginChange);
+            return Err(VideoTimestampFailure::OriginChange.into());
         }
         self.origin = Some(origin);
         if packet.payload.is_empty() {
@@ -120,11 +137,17 @@ impl VideoTimestampAssociation {
                         context.is_pes_private_data,
                     )
                 };
-                let timestamp = self.timing.timestamp(
-                    &self.bytes[start..end],
-                    metadata.pts_90khz,
-                    metadata.dts_90khz,
-                )?;
+                let timestamp = self
+                    .timing
+                    .timestamp(
+                        &self.bytes[start..end],
+                        metadata.pts_90khz,
+                        metadata.dts_90khz,
+                    )
+                    .map_err(|reason| VideoTimestampError {
+                        reason,
+                        au_pts_90khz: metadata.pts_90khz,
+                    })?;
                 let mut payload = Vec::new();
                 payload
                     .try_reserve_exact(end - start)
@@ -257,13 +280,19 @@ mod tests {
         malformed.extend_from_slice(&second);
         assert_eq!(
             video.extract_avc(packet(malformed, Some(180000)), origin),
-            Err(VideoTimestampFailure::MissingAnchor)
+            Err(super::VideoTimestampError {
+                reason: VideoTimestampFailure::MalformedAvc,
+                au_pts_90khz: Some(180000)
+            })
         );
         let mut unanchored = second.clone();
         unanchored.extend_from_slice(&second);
         assert_eq!(
             video.extract_avc(packet(unanchored, None), origin),
-            Err(VideoTimestampFailure::MissingAnchor)
+            Err(super::VideoTimestampError {
+                reason: VideoTimestampFailure::MissingParameterSet,
+                au_pts_90khz: None
+            })
         );
         let mut recovery = first.clone();
         recovery.extend_from_slice(&second);
@@ -346,6 +375,33 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_au_report_uses_its_pts_and_distinguishes_reference_and_syntax() {
+        let origin = TsInputOrigin::frontend(1);
+        let next = vec![0, 0, 1, 9, 0x10, 0, 0, 1, 0x65, 0xe0];
+        for (nal, pts, reason) in [
+            (
+                0x65,
+                Some(90_000),
+                VideoTimestampFailure::MissingParameterSet,
+            ),
+            (0xe5, Some(90_000), VideoTimestampFailure::MalformedAvc),
+            (0x65, None, VideoTimestampFailure::MissingParameterSet),
+        ] {
+            let mut video = VideoTimestampAssociation::default();
+            let first = vec![0, 0, 1, 9, 0x10, 0, 0, 1, nal, 0xe0];
+            assert!(video
+                .extract_avc(packet(first, pts), origin)
+                .unwrap()
+                .is_empty());
+            let failure = video
+                .extract_avc(packet(next.clone(), Some(1234)), origin)
+                .unwrap_err();
+            assert_eq!(failure.reason, reason);
+            assert_eq!(failure.au_pts_90khz, pts);
+        }
+    }
+
+    #[test]
     #[ignore = "放送captureをAVC_CAPTURE_PATHで明示して実行する"]
     fn captured_transport_frames_have_individual_timestamps() {
         let path = std::env::var("AVC_CAPTURE_PATH").expect("capture path");
@@ -373,7 +429,11 @@ mod tests {
                     Ok(output) => frames.extend(output),
                     Err(failure) => {
                         assert!(frames.is_empty(), "同期後のAVC拒否: {failure:?}");
-                        assert_eq!(failure, VideoTimestampFailure::MissingAnchor);
+                        assert!(matches!(
+                            failure.reason,
+                            VideoTimestampFailure::MissingAnchor
+                                | VideoTimestampFailure::MissingParameterSet
+                        ));
                         failures += 1;
                     }
                 }

@@ -73,6 +73,7 @@ pub use parser::record_index::{
 };
 pub use parser::sections::{normalize_length_field_bits, parse_section_header, SectionHeader};
 pub use parser::ts_core::MAX_PES_BUFFER_BYTES;
+pub use parser::ts_core::{PesDropReason, PesHeaderError};
 pub use runtime::{
     CommittedDvrQueueCleanup, CommittedFilterQueueCleanup, DemuxRuntime, DemuxRuntimeError,
     DemuxRuntimeErrorKind, DemuxRuntimeQuarantineRequest, DemuxRuntimeRollbackCommitRequest,
@@ -3658,6 +3659,7 @@ mod tests {
                 filter_id,
                 video_failure: Some(crate::VideoTimestampFailure::MissingAnchor),
                 pes_pts_90khz: None,
+                au_pts_90khz: None,
             }
         ));
         assert!(!report.generated_events.iter().any(is_media_or_overflow));
@@ -3695,6 +3697,7 @@ mod tests {
                 filter_id,
                 video_failure: None,
                 pes_pts_90khz: None,
+                au_pts_90khz: None,
             }
         ));
 
@@ -3719,6 +3722,7 @@ mod tests {
                 filter_id,
                 video_failure: None,
                 pes_pts_90khz: None,
+                au_pts_90khz: None,
             }
         ));
     }

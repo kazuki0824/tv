@@ -69,6 +69,44 @@ import java.util.concurrent.locks.ReentrantLock
 class TunerFrontendLeaseTransitionTest {
     @Suppress("LongMethod")
     @Test
+    fun actualDeliveryLossDuringFilterStartupIsReportedForTheAcceptedTune() {
+        val controller = controller()
+        val engine = AribSiEngine(RuntimeEnvironment.getApplication())
+        val ingest = SectionIngestController(engine)
+        controller.setSectionIngestController(ingest)
+        NativeTuner.successfulTunes = true
+        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
+        try {
+            val window = controller.beginSectionWindow()
+            var sent = false
+            NativeFilter.onStart = {
+                val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
+                if (!sent && sources.containsKey(WellKnownSectionPid.EIT)) {
+                    sent = true
+                    repeat(16) { deliverPat(sources.getValue(WellKnownSectionPid.PAT).first()) }
+                    deliverPat(sources.getValue(WellKnownSectionPid.NIT).first(), byteArrayOf(0x40, 0, 0))
+                    deliverPat(sources.getValue(WellKnownSectionPid.SDT_BAT).first(), byteArrayOf(0x42, 0, 0))
+                }
+            }
+            val first = controller.tuneForScan(satellite())
+            check(first.success && sent)
+            check("capacityRejectionsDelta=2" in controller.finishSectionMetricsWindow(window))
+            check("nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
+            check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
+            val logged = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") }.msg
+            check("tuneGeneration=${first.generation}" in logged && "nitLastActualDropNs=null" !in logged)
+            NativeFilter.onStart = null
+            check(controller.tuneForScan(terrestrial(), afterOldSectionFiltersClosed = ingest::resetForTune).success)
+            check("nitActualDropped=0" in ingest.nitDeliveryDiagnostic())
+            check("sdtActualDropped=0" in ingest.sdtDeliveryDiagnostic())
+        } finally {
+            NativeFilter.onStart = null
+            controller.release()
+            engine.close()
+        }
+    }
+
+    @Test
     fun captionManagementAloneDeterminesAdvertisedLanguages() {
         val controller = controller()
         try {
@@ -639,9 +677,10 @@ class TunerFrontendLeaseTransitionTest {
         }
     }
 
-    private fun deliverPat(filter: Filter) {
-        // 既存native PAT受理試験と同じ有効section。section_length=13、CRC-32/MPEG=4521f9b6。
-        val payload = VALID_PAT
+    private fun deliverPat(
+        filter: Filter,
+        payload: ByteArray = VALID_PAT,
+    ) {
         Shadow.extract<NativeFilter>(filter).offer(payload)
         val event =
             ReflectionHelpers.callConstructor(

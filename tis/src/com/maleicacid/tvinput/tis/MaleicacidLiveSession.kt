@@ -87,7 +87,14 @@ class MaleicacidLiveSession(
     private var playbackState: PlaybackStartState = PlaybackStartState.Idle
 
     // 同時に一件の再開予約だけを保持し、取消・実行後は後の障害を受け付ける。
-    private var playbackRetryTask: Runnable? = null
+    private var playbackRetryTask: PlaybackRetryTask? = null
+
+    private class PlaybackRetryTask(
+        val diagnostic: String,
+        private val runTask: (PlaybackRetryTask) -> Unit,
+    ) : Runnable {
+        override fun run() = runTask(this)
+    }
 
     // セクション更新ごとの重複ログを抑える診断用の最終出力値.判定の正本ではない。
     private var lastPlaybackGateDiagnostic: String? = null
@@ -1390,7 +1397,7 @@ class MaleicacidLiveSession(
             unblockTimerHandler.removeCallbacks(it)
             android.util.Log.d(
                 com.maleicacid.tvinput.common.LogTags.TIS,
-                "PLAYBACK_RETRY sessionId=$sessionId tuneGeneration=$currentGeneration stage=cancelled",
+                "${it.diagnostic} stage=cancelled",
             )
         }
         playbackRetryTask = null
@@ -1416,26 +1423,30 @@ class MaleicacidLiveSession(
         val scheduledMs = android.os.SystemClock.uptimeMillis()
         // 予約を消費してから通常の開始入口へ戻る。過去の復旧回数は開始条件にしない。
         val task =
-            object : Runnable {
-                override fun run() {
-                    val firedMs = android.os.SystemClock.uptimeMillis()
-                    android.util.Log.d(tag, "$diagnostic stage=timer elapsedMs=${firedMs - scheduledMs}")
-                    enqueueSessionAction {
-                        val ownerWaitMs = android.os.SystemClock.uptimeMillis() - firedMs
-                        android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
-                        if (playbackRetryTask !== this) return@enqueueSessionAction
-                        playbackRetryTask = null
-                        val current = playbackState as? PlaybackStartState.Failed ?: return@enqueueSessionAction
-                        if (releaseOnce.get() || tuneGeneration != currentGeneration ||
-                            current != failed || (current.signature.videoPid != null && surface?.isValid != true) ||
-                            frontendSignalUnavailable
-                        ) {
-                            return@enqueueSessionAction
+            PlaybackRetryTask(diagnostic) { reservation ->
+                val firedMs = android.os.SystemClock.uptimeMillis()
+                android.util.Log.d(tag, "$diagnostic stage=timer elapsedMs=${firedMs - scheduledMs}")
+                enqueueSessionAction {
+                    val ownerWaitMs = android.os.SystemClock.uptimeMillis() - firedMs
+                    android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
+                    if (playbackRetryTask !== reservation) return@enqueueSessionAction
+                    playbackRetryTask = null
+                    val skipped =
+                        when {
+                            releaseOnce.get() -> "released"
+                            tuneGeneration != currentGeneration -> "generation_changed"
+                            playbackState != failed -> "state_changed"
+                            failed.signature.videoPid != null && surface?.isValid != true -> "surface_invalid"
+                            frontendSignalUnavailable -> "frontend_unavailable"
+                            else -> null
                         }
-                        playbackState = PlaybackStartState.Idle
-                        android.util.Log.d(tag, "$diagnostic stage=eligible servicePresent=${latestService != null}")
-                        latestService?.let(::maybeStartPlayback)
+                    if (skipped != null) {
+                        android.util.Log.d(tag, "$diagnostic stage=skipped cause=$skipped")
+                        return@enqueueSessionAction
                     }
+                    playbackState = PlaybackStartState.Idle
+                    android.util.Log.d(tag, "$diagnostic stage=eligible servicePresent=${latestService != null}")
+                    latestService?.let(::maybeStartPlayback)
                 }
             }
         playbackRetryTask = task

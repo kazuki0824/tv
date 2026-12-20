@@ -1884,7 +1884,7 @@ fn tracker_scope_extension(section: &[u8]) -> Option<u16> {
     }
 }
 
-fn sdt_transport_scope_from_section(section: &[u8]) -> Option<(u16, u16)> {
+pub fn sdt_transport_scope_from_section(section: &[u8]) -> Option<(u16, u16)> {
     let header = parse_section_header(section)?;
     let tsid = header.table_id_extension?;
     if section.len() < 11 {
