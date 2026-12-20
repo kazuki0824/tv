@@ -411,6 +411,7 @@ struct RemainingTextBudget {
     line_breaks: usize,
     width_exceeded: bool,
     line_breaks_exceeded: bool,
+    preview_cut: Option<usize>,
 }
 
 fn decode_arib_string_from_state(
@@ -631,6 +632,9 @@ fn decode_arib_string_from_state(
                                     "unassigned_graphic",
                                     false,
                                 );
+                                if let Some(cut) = budget.preview_cut {
+                                    diagnostic.limit_preview(graphic_end + cut);
+                                }
                                 out.push_str(&text);
                                 remaining_width = budget.width;
                                 remaining_line_breaks = budget.line_breaks;
@@ -706,14 +710,16 @@ fn decode_arib_string_from_state(
     }
     // 文字幅で打ち切った位置以降は、診断の16進プレビューにも含めない。
     let decoded_end = hidden_from.unwrap_or(index);
-    if decoded_end < input_prefix.len() {
-        diagnostic.limit_preview(decoded_end);
+    let preview_cut = (decoded_end < input_prefix.len()).then_some(decoded_end);
+    if let Some(cut) = preview_cut {
+        diagnostic.limit_preview(cut);
     }
     let budget = RemainingTextBudget {
         width: remaining_width,
         line_breaks: remaining_line_breaks,
         width_exceeded: hidden_from.is_some(),
         line_breaks_exceeded,
+        preview_cut,
     };
     Ok((out, diagnostic, budget))
 }
@@ -735,9 +741,11 @@ fn decode_xcs_alternative(
         .filter(|cut| range.start < *cut && *cut < range.end)
         .map(|cut| cut - range.start);
     // 書字状態はコピーして渡し、代替表記の中に閉じる。
-    let (text, _, budget) =
+    let start = range.start;
+    let (text, _, mut budget) =
         decode_arib_string_from_state(&bytes[range], ErrorPolicy::Strict, limits, state, width)
             .ok()?;
+    budget.preview_cut = budget.preview_cut.map(|cut| start + cut);
     (!text.is_empty() || budget.width_exceeded || budget.line_breaks_exceeded)
         .then_some((consumed, text, budget))
 }
