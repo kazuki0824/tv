@@ -150,6 +150,13 @@ class TunerController(
         var started: Boolean = false,
     )
 
+    private class PendingSectionLoss(
+        val filter: Filter,
+        val tableId: Int?,
+        var count: Int = 0,
+        var lastDropNs: Long? = null,
+    )
+
     @Suppress("TooGenericExceptionCaught", "MaxLineLength")
     private inner class TunerSectionFilterHandle(
         override val pid: TsPid,
@@ -160,6 +167,46 @@ class TunerController(
         val isClosed: Boolean get() = artifacts.isEmpty()
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
         override val filterObjectCount: Int get() = artifacts.size
+
+        private val pendingLosses = mutableListOf<PendingSectionLoss>()
+
+        fun enqueueInputDeliveryLoss(
+            filter: Filter,
+            tableId: Int?,
+            actual: Boolean,
+        ) {
+            // transport診断が区別する表だけを別扱いし、同じFilterの他の拒否はまとめる。
+            val diagnosticTable = if (actual || (pid == TsPid.SDT_BAT && tableId == SDT_OTHER)) tableId else null
+            synchronized(pendingLosses) {
+                if (released || closing) return
+                val schedule = pendingLosses.isEmpty()
+                val loss =
+                    pendingLosses.firstOrNull { it.filter === filter && it.tableId == diagnosticTable }
+                        ?: PendingSectionLoss(filter, diagnosticTable).also { pendingLosses.add(it) }
+                loss.count++
+                if (actual) loss.lastDropNs = System.nanoTime()
+                if (schedule) {
+                    try {
+                        sectionExecutor.executeControl { recordPendingInputDeliveryLosses() }
+                    } catch (error: RuntimeException) {
+                        pendingLosses.clear()
+                        throw error
+                    }
+                }
+            }
+        }
+
+        private fun recordPendingInputDeliveryLosses() {
+            val losses = synchronized(pendingLosses) { pendingLosses.toList().also { pendingLosses.clear() } }
+            val ingest = sectionIngestController ?: return
+            for (loss in losses) {
+                if (!released && isCurrentSectionFilter(pid, generation, loss.filter)) {
+                    if (ingest.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs)) {
+                        logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
+                    }
+                }
+            }
+        }
 
         override fun close(): Unit =
             callOnController {
@@ -1521,16 +1568,7 @@ class TunerController(
                     }
                 }
             }) {
-                val dropNs = if (actual) System.nanoTime() else null
-                // Framework callbackからownerを待たず、現行Filterの拒否だけを計上する。
-                sectionExecutor.executeControl {
-                    if (!released && isCurrentSectionFilter(pid, generation, filter)) {
-                        val ownerIngest = sectionIngestController
-                        if (ownerIngest?.recordInputDeliveryLoss(pid, tableId, lastDropNs = dropNs) == true) {
-                            logFirstActualDeliveryLoss(ownerIngest.actualDeliveryLossDiagnostic(), generation)
-                        }
-                    }
-                }
+                handle.enqueueInputDeliveryLoss(filter, tableId, actual)
             }
         }.onFailure { error ->
             if (!released) {
@@ -2555,6 +2593,7 @@ class TunerController(
         private const val PMT: Byte = 0x02
         private const val NIT_ACTUAL = 0x40
         private const val SDT_ACTUAL: Byte = 0x42
+        private const val SDT_OTHER = 0x46
         private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
         private val initialSectionPids =
             setOf(

@@ -578,54 +578,8 @@ class TunerFrontendLeaseTransitionTest {
     }
 
     @Test
-    fun sameGenerationReplacedSdtFilterCannotConsumeFirstActualDrop() {
-        val controller = controller()
-        val engine = AribSiEngine(RuntimeEnvironment.getApplication())
-        val ingest = SectionIngestController(engine)
-        controller.setSectionIngestController(ingest)
-        NativeTuner.successfulTunes = true
-        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
-        try {
-            val tune = controller.tuneForScan(terrestrial())
-            check(tune.success)
-            val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
-            val slots = ReflectionHelpers.getField<java.util.concurrent.Semaphore>(owner, "pendingDataSlots")
-            val capacity = ReflectionHelpers.getField<Int>(owner, "dataSlotLimit")
-            val pid = WellKnownSectionPid.SDT_BAT
-            val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
-            val actual = byteArrayOf(0x42, 0, 0)
-            check(slots.tryAcquire(capacity, 5, TimeUnit.SECONDS))
-            try {
-                owner.submitControl {
-                    val stale = sources.getValue(pid).single()
-                    // 拒否を受けたあと、診断のcontrol taskより前に旧Filterを交換する。
-                    deliverSection(stale, actual)
-                    controller.closeSectionFilter(pid)
-                    check(controller.openSectionFilter(pid).isOpen)
-                    check(sources.getValue(pid).single() !== stale)
-                }.get(5, TimeUnit.SECONDS)
-                owner.submitControl {
-                    check("sdtActualDropped=0" in ingest.sdtDeliveryDiagnostic())
-                    check("sdtPidDropped=0" in ingest.sdtDeliveryDiagnostic())
-                    check(ShadowLog.getLogsForTag(LogTags.TIS).none { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") })
-                    deliverSection(sources.getValue(pid).single(), actual)
-                }.get(5, TimeUnit.SECONDS)
-                owner.submitControl {
-                    check(ReflectionHelpers.getField<Long>(controller, "tuneGeneration") == tune.generation)
-                    check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
-                    check("sdtPidDropped=1" in ingest.sdtDeliveryDiagnostic())
-                    val fields = actualDeliveryLossLogFields(tune.generation, "sdt")
-                    check(fields["sdtActualDropped"] == "1")
-                    check(fields["sdtLastActualDropNs"]?.toLongOrNull() != null)
-                }.get(5, TimeUnit.SECONDS)
-            } finally {
-                slots.release(capacity)
-            }
-        } finally {
-            controller.release()
-            engine.close()
-        }
-    }
+    fun sameGenerationReplacedSdtFilterCannotConsumeFirstActualDrop() =
+        assertReplacedSdtFilterDoesNotConsumeFirstActualDrop(controller(), terrestrial())
 
     @Test
     fun sameGenerationReplacedSdtFilterCannotIncrementReadDiagnostic() {
@@ -1165,6 +1119,87 @@ class TunerFrontendLeaseTransitionTest {
 
         internal fun satellite(): ScanCandidate = JapanIsdbScanPlan.isdbs110CsBands().first()
     }
+}
+
+private fun assertReplacedSdtFilterDoesNotConsumeFirstActualDrop(
+    controller: TunerController,
+    candidate: ScanCandidate,
+) {
+    val engine = AribSiEngine(RuntimeEnvironment.getApplication())
+    val ingest = SectionIngestController(engine)
+    controller.setSectionIngestController(ingest)
+    TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+    ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
+    try {
+        val tune = controller.tuneForScan(candidate)
+        check(tune.success)
+        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
+        val slots = ReflectionHelpers.getField<java.util.concurrent.Semaphore>(owner, "pendingDataSlots")
+        val capacity = ReflectionHelpers.getField<Int>(owner, "dataSlotLimit")
+        check(slots.tryAcquire(capacity, 5, TimeUnit.SECONDS))
+        try {
+            assertSdtLossBatches(controller, owner, ingest, tune.generation)
+        } finally {
+            slots.release(capacity)
+        }
+    } finally {
+        controller.release()
+        engine.close()
+    }
+}
+
+private fun assertSdtLossBatches(
+    controller: TunerController,
+    owner: ControllerSerialExecutor,
+    ingest: SectionIngestController,
+    generation: Long,
+) {
+    val pid = WellKnownSectionPid.SDT_BAT
+    val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
+    val actual = byteArrayOf(0x42, 0, 0)
+    val other = byteArrayOf(0x46, 0, 0)
+    val replaced =
+        owner.submitControl {
+            val stale = sources.getValue(pid).single()
+            // 拒否の計上が動く前に同じ世代のFilterを交換する。
+            rejectSdtBurst(owner, stale, actual)
+            controller.closeSectionFilter(pid)
+            check(controller.openSectionFilter(pid).isOpen)
+            check(sources.getValue(pid).single() !== stale)
+        }
+    replaced.get(5, TimeUnit.SECONDS)
+    val firstCurrent =
+        owner.submitControl {
+            check(ingest.inputDeliveryLossCount == 0)
+            check(ShadowLog.getLogsForTag(LogTags.TIS).none { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") })
+            deliverSection(sources.getValue(pid).single(), actual)
+        }
+    firstCurrent.get(5, TimeUnit.SECONDS)
+    val currentBurst =
+        owner.submitControl {
+            check(ingest.inputDeliveryLossCount == 1)
+            val fields = actualDeliveryLossLogFields(generation, "sdt")
+            check(fields["sdtLastActualDropNs"]?.toLongOrNull() != null)
+            rejectSdtBurst(owner, sources.getValue(pid).single(), actual, other)
+        }
+    currentBurst.get(5, TimeUnit.SECONDS)
+
+    check(controller.currentGeneration() == generation)
+    check(ingest.inputDeliveryLossCount == 513)
+    val diagnostic = ingest.sdtDeliveryDiagnostic()
+    check("sdtPidDropped=513" in diagnostic)
+    check("sdtActualDropped=257 sdtOtherDropped=256" in diagnostic)
+    check(ShadowLog.getLogsForTag(LogTags.TIS).count { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") } == 1)
+}
+
+private fun rejectSdtBurst(
+    owner: ControllerSerialExecutor,
+    filter: Filter,
+    vararg sections: ByteArray,
+) {
+    val queuedBefore = owner.queue.size
+    repeat(512) { deliverSection(filter, sections[it % sections.size]) }
+    check(owner.queue.size == queuedBefore + 1)
 }
 
 private fun assertNitActualReadTiming(generation: Long) {
