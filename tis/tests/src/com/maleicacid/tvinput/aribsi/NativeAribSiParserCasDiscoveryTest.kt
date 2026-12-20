@@ -238,7 +238,8 @@ class NativeAribSiParserCasDiscoveryTest {
                 for (index in undefinedRange) body[index] = 0xff
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
                 if (undefinedRange.isEmpty()) {
-                    val detail = eitWithDescriptors(listOf(0x4e, 10, 0, 0x6a, 0x70, 0x6e, 0, 4, 0x1b, 0x28, 0x42, 0x41))
+                    val detail =
+                        eitWithDescriptors(listOf(0x4e, 12, 0, 0x6a, 0x70, 0x6e, 6, 2, 0x0e, 0x42, 2, 0x0e, 0x41, 0))
                     detail[0] = 0x58
                     detail[13] = 0x58
                     check(parser.ingestSection(TsPid(PID_EIT), section(detail)) == SiStatus.OK)
@@ -249,7 +250,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     val excluded = snapshot.excludedEventDescriptorFacts.single()
                     check(excluded.source.tableId == 0x58)
                     val observation = event.observedScheduleDetails.getValue(excluded.source)
-                    check(observation.extendedTexts.single().text == "A")
+                    check(observation.extendedItems.single() == AribExtendedItem("jpn", "B", "A"))
                     verifyScheduleDetailPublished(event, snapshot.discoveryProfile)
                 } else {
                     check(event.timingState == EitTimingState.UNDEFINED_TIME)
@@ -292,7 +293,9 @@ class NativeAribSiParserCasDiscoveryTest {
                             .testCasFacts(),
                 )
         val data = ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success
-        check(JSONObject(data.json).getJSONArray("extendedTexts").getJSONObject(0).getString("text") == "A")
+        val item = JSONObject(data.json).getJSONArray("extendedItems").getJSONObject(0)
+        check(item.getString("description") == "B")
+        check(item.getString("text") == "A")
     }
 
     @Test fun presentEmptyAuthorityIsIndependentOfFollowingAndWholeTableCompletion() {

@@ -39,6 +39,7 @@
 
 - 公開経路。既存のTIS番組公開処理に合成EITを渡し、Android 15 Robolectricの試験用TvProviderに現在番組を書き込む。presentの終端番号は実TSの値を保ち、同版の空のfollowingで表を完成させる。
 - 試験。 `realTsProducesServiceAndProgramFacts` で試験用TvProviderを再照会し、イベントID `0xba12` と番組名 `🈑7人の女弁護士#6` が一致することを確認する。
+- ホスト試験。現在番組の視聴年齢制限と拡張scheduleの詳細公開を併せて検証する入力を、見出しと本文のある長形式項目に変更する。
 - 未確認。報告回の生EIT、製品Soongビルド、実機のLive TV表示。
 
 # 2026-12-20 初回選局、映像入力、再試行を診断
