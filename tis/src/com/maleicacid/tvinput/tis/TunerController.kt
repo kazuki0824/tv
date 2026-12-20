@@ -169,26 +169,32 @@ class TunerController(
             if (ingest == null || released || closing) return
             val diagnostic =
                 synchronized(sectionDeliveryDiagnosticsLock) {
-                    if (generation != tuneGeneration) return
-                    if (tuneAccepted) {
-                        if (!ingest.recordInputDeliveryLoss(pid, tableId)) return
-                        actualDeliveryLossDiagnostic(ingest)
-                    } else {
-                        val actualTable =
-                            when (pid) {
-                                TsPid.NIT -> tableId == NIT_ACTUAL
-                                TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
-                                else -> false
-                            }
-                        if (preparingSectionGeneration == generation && actualTable) {
-                            val key = pid to tableId
-                            val previous = preparingActualLosses[key]?.count ?: 0
-                            preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
+                    when {
+                        generation != tuneGeneration -> {
+                            null
                         }
-                        return
+
+                        tuneAccepted -> {
+                            if (ingest.recordInputDeliveryLoss(pid, tableId)) actualDeliveryLossDiagnostic(ingest) else null
+                        }
+
+                        else -> {
+                            val actualTable =
+                                when (pid) {
+                                    TsPid.NIT -> tableId == NIT_ACTUAL
+                                    TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
+                                    else -> false
+                                }
+                            if (preparingSectionGeneration == generation && actualTable) {
+                                val key = pid to tableId
+                                val previous = preparingActualLosses[key]?.count ?: 0
+                                preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
+                            }
+                            null
+                        }
                     }
                 }
-            logFirstActualDeliveryLoss(diagnostic, generation)
+            if (diagnostic != null) logFirstActualDeliveryLoss(diagnostic, generation)
         }
 
         override fun close(): Unit =
