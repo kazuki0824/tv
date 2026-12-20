@@ -799,14 +799,19 @@ impl ServiceDiscoveryEngine {
             service.actual_sdt_eit_flags.is_observed()
                 || self
                     .nit_members
-                    .iter()
-                    .any(|(&(table, _), nit)| table == 0x40 && nit.contains_service(key))
+                    .get(&(0x40, key.1))
+                    .is_some_and(|nit| nit.contains_service(key))
         });
         if let Some(((_, onid, _), _)) = actual.next() {
             return actual.next().is_none().then_some(*onid);
         }
-        let mut supplemental =
-            candidates.filter(|(key, service)| self.sdt_or_bat_contains(key, service));
+        let mut supplemental = candidates.filter(|(key, service)| {
+            self.sdt_or_bat_contains(key, service)
+                || self
+                    .nit_members
+                    .get(&(0x41, key.1))
+                    .is_some_and(|nit| nit.contains_service(key))
+        });
         let ((_, onid, _), _) = supplemental.next()?;
         supplemental.next().is_none().then_some(*onid)
     }
@@ -4252,6 +4257,70 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn nit_other_and_sdt_other_compete_for_pmt_until_an_actual_service_is_found() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let revise = |mut section: Vec<u8>, table, version| {
+            section.truncate(section.len() - 4);
+            section[0] = table;
+            section[5] = 0xc1 | (version << 1);
+            section_with_crc(section)
+        };
+        let list = b"\x41\x03\x00\x01\x01";
+        let nit_other = revise(nit_with_transport_descriptors(4, list), 0x41, 0);
+        let sdt_other = revise(sdt_with_service_names(6, 0, 1, b"", b"\x0eA"), 0x46, 0);
+        let nit_actual = nit_with_transport_descriptors(7, list);
+        let retired_actual = revise(
+            nit_with_transport_descriptors(7, b"\x41\x03\x00\x02\x01"),
+            0x40,
+            1,
+        );
+        let verify = |collector: &ServiceDiscoveryCollector, onid: Option<u16>| {
+            let snapshot = collector.state().snapshot;
+            assert_eq!(
+                snapshot
+                    .pmt_pids_by_service
+                    .iter()
+                    .filter(|mapping| mapping.service_id == 1)
+                    .map(|mapping| (mapping.original_network_id, mapping.pmt_pid))
+                    .collect::<Vec<_>>(),
+                onid.map(|onid| (onid, 0x100))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                snapshot
+                    .services
+                    .iter()
+                    .filter(|service| service.service_id == 1 && service.pmt_parsed)
+                    .map(|service| (service.original_network_id, service.pcr_pid))
+                    .collect::<Vec<_>>(),
+                onid.map(|onid| (onid, Some(0x101)))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        };
+        for ((first_pid, first), (second_pid, second), initial_onid) in [
+            ((0x10, &nit_other), (0x11, &sdt_other), 4),
+            ((0x11, &sdt_other), (0x10, &nit_other), 6),
+        ] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            collector.push_section(first_pid, first);
+            verify(&collector, Some(initial_onid));
+            collector.push_section(second_pid, second);
+            verify(&collector, None);
+            collector.push_section(0x10, &nit_actual);
+            verify(&collector, Some(7));
+            collector.push_section(0x10, &retired_actual);
+            verify(&collector, None);
         }
     }
 
