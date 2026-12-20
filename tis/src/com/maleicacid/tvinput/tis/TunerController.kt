@@ -179,17 +179,7 @@ class TunerController(
                         }
 
                         else -> {
-                            val actualTable =
-                                when (pid) {
-                                    TsPid.NIT -> tableId == NIT_ACTUAL
-                                    TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
-                                    else -> false
-                                }
-                            if (preparingSectionGeneration == generation && actualTable) {
-                                val key = pid to tableId
-                                val previous = preparingActualLosses[key]?.count ?: 0
-                                preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
-                            }
+                            stageActualSectionLoss(pid, tableId, generation)
                             null
                         }
                     }
@@ -399,6 +389,26 @@ class TunerController(
     )
 
     private val preparingActualLosses = mutableMapOf<Pair<TsPid, Int?>, ActualSectionLoss>()
+
+    // sectionDeliveryDiagnosticsLockの内側で、準備中の当該選局だけに帰属させる。
+    private fun stageActualSectionLoss(
+        pid: TsPid,
+        tableId: Int?,
+        generation: Long,
+    ) {
+        if (preparingSectionGeneration != generation) return
+        val actual =
+            when (pid) {
+                TsPid.NIT -> tableId == NIT_ACTUAL
+                TsPid.SDT_BAT -> tableId == SDT_ACTUAL.toInt()
+                else -> false
+            }
+        if (actual) {
+            val key = pid to tableId
+            val previous = preparingActualLosses[key]?.count ?: 0
+            preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
+        }
+    }
 
     private fun actualDeliveryLossDiagnostic(ingest: SectionIngestController): String =
         "${ingest.nitDeliveryDiagnostic()} ${ingest.sdtDeliveryDiagnostic()}"
