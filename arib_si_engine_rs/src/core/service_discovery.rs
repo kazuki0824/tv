@@ -3835,12 +3835,9 @@ mod tests {
                     for section in order {
                         collector.push_section(0x11, section);
                     }
-                    let (_, _, flags) = collector.confirmed_sdt_eit_flags(order[1]).unwrap();
+                    let (_, _, mut flags) = collector.confirmed_sdt_eit_flags(order[1]).unwrap();
                     assert_eq!(
-                        flags
-                            .into_iter()
-                            .find(|(sid, _)| *sid == 1)
-                            .map(|(_, value)| value),
+                        flags.find(|(sid, _)| *sid == 1).map(|(_, value)| value),
                         Some(if expected { 0x1f } else { 0x1c })
                     );
                     let state = collector.state();
