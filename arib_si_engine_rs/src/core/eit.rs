@@ -607,6 +607,48 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn crc_eit_preserves_unknown_detail_authority_and_ignores_empty_short_fallbacks() {
+        use crate::descriptors::extended_item;
+        let empty_short = b"\x4d\x05\x00\x00\x00\x00\x00";
+        let recoverable_short = b"\x4d\x0c\xff\xff\xff\x05\x1b\x24\x39?M\x02\x0eB";
+        let english = extended_item(0, b"eng", b"\x0eA", b"\x0eB");
+        let japanese = extended_item(0, b"jpn", b"\x0eC", b"\x0eD");
+        let unknown = extended_item(0, b"\0\0\0", b"\x0eE", b"\x0eF");
+        let ambiguous = extended_item(0, b"\xff\xff\xff", b"\x0eG", b"\x0eH");
+        for onid in [0x0004, 0x7fe0] {
+            let decode = |descriptors: &[u8]| {
+                let facts =
+                    parse_eit_section_facts(H_EIT_PID, &extended_event_section(onid, descriptors));
+                assert!(facts.event_loop_complete);
+                facts.events.into_iter().next().unwrap().descriptors
+            };
+            for order in [
+                [&empty_short[..], &recoverable_short[..]],
+                [&recoverable_short[..], &empty_short[..]],
+            ] {
+                let decoded = decode(&order.concat());
+                assert_eq!(
+                    (decoded.title.as_str(), decoded.description.as_str()),
+                    ("人", "B")
+                );
+            }
+            let decoded = decode(&[&empty_short[..], english.as_slice()].concat());
+            assert!(decoded.short_events.is_empty());
+            assert_eq!(decoded.extended_items[0].language_code, "eng");
+            for (wire, unknown_language, expected_count) in [
+                ([unknown.as_slice(), ambiguous.as_slice()].concat(), true, 0),
+                ([unknown.as_slice(), japanese.as_slice()].concat(), true, 1),
+                (unknown.clone(), false, 1),
+                (Vec::new(), false, 0),
+            ] {
+                let decoded = decode(&wire);
+                assert_eq!(decoded.unknown_extended_language, unknown_language);
+                assert_eq!(decoded.extended_items.len(), expected_count);
+            }
+        }
+    }
+
+    #[test]
     fn extended_item_limits_follow_the_originating_network() {
         use crate::descriptors::extended_item;
         for (onid, limit) in [

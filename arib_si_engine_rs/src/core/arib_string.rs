@@ -406,19 +406,27 @@ fn decode_arib_string_with_policy(
     .map(|(text, diagnostic, _)| (text, diagnostic))
 }
 
+struct RemainingTextBudget {
+    width: usize,
+    line_breaks: usize,
+    width_exceeded: bool,
+    line_breaks_exceeded: bool,
+}
+
 fn decode_arib_string_from_state(
     input: &[u8],
     error_policy: ErrorPolicy,
     limits: AribTextLimits,
     mut state: InvocationState,
     width_limit: usize,
-) -> Result<(String, AribStringDecodeDiagnostic, usize), AribStringDecodeFailure> {
+) -> Result<(String, AribStringDecodeDiagnostic, RemainingTextBudget), AribStringDecodeFailure> {
     let input_prefix = &input[..input.len().min(limits.byte_count)];
     let clipped = input_prefix.len() < input.len() || limits.cut_at_end;
     let mut remaining_width = width_limit;
     let mut reset_width_at = limits.reset_width_at;
     let mut hidden_from = None;
     let mut remaining_line_breaks = limits.line_breaks;
+    let mut line_breaks_exceeded = false;
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
@@ -469,6 +477,7 @@ fn decode_arib_string_from_state(
             0x00 => {}
             0x0d if !hidden => {
                 let Some(remaining) = remaining_line_breaks.checked_sub(1) else {
+                    line_breaks_exceeded = true;
                     break;
                 };
                 remaining_line_breaks = remaining;
@@ -536,7 +545,7 @@ fn decode_arib_string_from_state(
                             let end = index + alternative.end;
                             let start = index + alternative.start;
                             let limits = AribTextLimits {
-                                line_breaks: 0,
+                                line_breaks: remaining_line_breaks,
                                 cut_between_fragments: fragment_cut
                                     .filter(|cut| start < *cut && *cut < end)
                                     .map(|cut| cut - start),
@@ -557,10 +566,19 @@ fn decode_arib_string_from_state(
                                 if !text.is_empty() {
                                     out.truncate(output_start);
                                     out.push_str(&text);
-                                    remaining_width = remaining;
+                                    remaining_width = remaining.width;
+                                    remaining_line_breaks = remaining.line_breaks;
+                                    if remaining.width_exceeded {
+                                        hidden_from = Some(index + consumed);
+                                    }
                                     diagnostic.replacement_count -= 1;
                                     if let Some(entry) = diagnostic.entries.last_mut() {
                                         entry.replacement_emitted = false;
+                                    }
+                                    if remaining.line_breaks_exceeded {
+                                        line_breaks_exceeded = true;
+                                        index += consumed;
+                                        break;
                                     }
                                 }
                             }
@@ -701,7 +719,13 @@ fn decode_arib_string_from_state(
     if decoded_end < input_prefix.len() {
         diagnostic.limit_preview(decoded_end);
     }
-    Ok((out, diagnostic, remaining_width))
+    let budget = RemainingTextBudget {
+        width: remaining_width,
+        line_breaks: remaining_line_breaks,
+        width_exceeded: hidden_from.is_some(),
+        line_breaks_exceeded,
+    };
+    Ok((out, diagnostic, budget))
 }
 
 // ESCの中間バイトは0x20–0x2f、終端は0x30–0x7e。途中切れの後の制御は再評価する。
@@ -839,8 +863,9 @@ mod tests {
     }
 
     use super::{
-        decode_arib_string, decode_arib_string_lossy, decode_arib_string_with_limits,
-        AribStringDecodeError, AribTextLimits, ARIB_STRING_DECODER_SCOPE,
+        decode_arib_string, decode_arib_string_lossy, decode_arib_string_lossy_with_limits,
+        decode_arib_string_with_limits, AribStringDecodeError, AribTextLimits,
+        ARIB_STRING_DECODER_SCOPE,
     };
 
     #[test]
@@ -1346,12 +1371,51 @@ mod tests {
     }
 
     #[test]
+    fn xcs_alternative_uses_the_parent_line_and_width_budget() {
+        let with_break = b"$|\x9b0 f\x0eA\rB\x0f\x9b1 f?M";
+        let inline_break = b"\x0eA\rB\x0f?M";
+        for (line_breaks, expected) in [(1, "A\nB人"), (0, "A")] {
+            let limits = AribTextLimits {
+                line_breaks,
+                ..AribTextLimits::default()
+            };
+            assert_eq!(
+                decode_arib_string_lossy_with_limits(with_break, limits).0,
+                expected
+            );
+            assert_eq!(
+                decode_arib_string_lossy_with_limits(inline_break, limits).0,
+                expected
+            );
+        }
+        let alternate = b"$|\x9b0 f\x89\x0eA\x8aB\x0f\x9b1 f\x89\x0eZ";
+        let inline = b"\x89\x0eA\x8aB\x0f\x89\x0eZ";
+        let limits = AribTextLimits {
+            standard_chars: 40,
+            ..AribTextLimits::default()
+        };
+        for (prefix_len, expected) in [(38, "ABZ"), (39, "A")] {
+            let prefix = vec![0xa2; prefix_len];
+            let decoded = |tail: &[u8]| {
+                decode_arib_string_lossy_with_limits(&[&prefix, tail].concat(), limits).0
+            };
+            assert!(
+                decoded(alternate).ends_with(expected),
+                "{}",
+                decoded(alternate)
+            );
+            assert_eq!(decoded(alternate), decoded(inline));
+        }
+    }
+
+    #[test]
     fn xcs_falls_back_only_for_unassigned_graphics_and_keeps_the_diagnostic() {
         let alternate = b"\x9b0 f\x0eALT\x0f\x9b1 f?M";
         let unassigned = [&b"$|"[..], alternate].concat();
         let (text, diagnostic) = decode_arib_string_lossy(&unassigned);
         assert_eq!(text, "ALT人");
         assert_eq!(diagnostic.replacement_count, 0);
+        assert_eq!(diagnostic.entries.len(), 1);
         assert_eq!(diagnostic.entries[0].reason, "unassigned_graphic");
         assert!(!diagnostic.entries[0].replacement_emitted);
         assert_eq!(

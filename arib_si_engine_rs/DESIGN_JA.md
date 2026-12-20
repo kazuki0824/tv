@@ -28,7 +28,7 @@ SI JNIライブラリの公開ロード入口`JNI_OnLoad`で標準`android_logge
 未対応の SI/EPG 文字・escape は `panic` させず、置換文字または診断によって安定動作させる。字幕 payload を `decode_arib_string_lossy()` に渡す経路は禁止する。字幕本文処理は TIS 側の libaribcaption 経路だけで行う。
 `arib_si_engine_rs` は libaribcaption ラッパーを所有しない。libaribcaption は TIS 側の字幕 path から Rust JNI boundary と安全なRustラッパー経由で呼ぶ。
 
-strict APIとlossy APIはdesignation / invocation、graphic set、APR/SP/MSZ/NSZ、CSI/XCSを処理するdecoder coreを一つだけ共有する。差分は`ErrorPolicy::Strict`が最初の異常を返すか、`ErrorPolicy::Replace`が`U+FFFD`とoffset・理由付き診断へ変換するかだけとする。正常入力で両APIの文字出力が一致しなければならない。意味論を二本のdecoderへ複製しない。
+strict APIとlossy APIはdesignation / invocation、graphic set、APR/SP/MSZ/NSZ、CSI/XCSを処理するdecoder coreを一つだけ共有する。差分は`ErrorPolicy::Strict`が最初の異常を返すか、`ErrorPolicy::Replace`がoffset・理由付き診断を残し、通常は`U+FFFD`、未割当図形の直後に有効なXCSがある場合は代替表記を出力するかとする。正常入力で両APIの文字出力が一致しなければならない。意味論を二本のdecoderへ複製しない。
 
 ARIB適合性の規範対象と検証証拠の分離は `../開発規則.md` を正とする。本decoderがSI/EPG文字列として受理する符号profileは、対象放送方式に適用される現行日本語TR-B14 / TR-B15のSI運用規定を正とし、STD-B24が定義する汎用的な文字符号機能全体をSI/EPG入力能力へ自動的に昇格させない。STD-B10 / STD-B24は、当該SI運用profileから参照される構文、designation / invocation、文字集合、制御機能の意味を解釈する基礎規格として用いる。取得可能なARIB公式英語版を条項単位の検証証拠に用いる場合も、現行日本語原文との版差を未証明差分として残し、改定概要、版一覧、二次資料を未取得本文の具体規定の代用にしない。
 
@@ -44,7 +44,7 @@ SI運用profileで使用するAPR、SP、MSZ、NSZは、未対応制御ではな
 
 UCSについても、STD-B24に符号方式が存在することだけを根拠にSI/EPG入力として受理しない。対象放送方式のSI運用profileが対象fieldについてUCSのsignalingとcoding formを明示的に許可する場合に限り、そのprofileが指定する境界で受理する。適用profile上でUCSを使用しないfieldでは、BOMやbyte patternからUCSを推測して復号しない。したがって、SI/EPG decoderの通常契約に「BOMなしならUTF-8」「`FE FF`ならUTF-16BE」のようなSTD-B24汎用UCS判定を置かず、profileで許可されたUCS入力専用の入口を設ける場合にだけSTD-B24のcoding-form規定を適用する。
 
-CSIはパラメーター、中間バイト、終端の順に読んで通常列中の予約パラメーターを拒否する。XCSは開始と終了が対応するブロックとして消費する。先行図形を表示できる場合は代替列を読み飛ばす。未割当図形に正しい代替列が直結する場合は、置換復号でその表記を文字幅の範囲内で採用し、元の位置と異常理由は保持する。代替列の呼出状態は外へ持ち出さない。厳密復号は元の未割当をエラーとする。受信上限内の完全な開始は長形式の継続先まで追い、開始自体が上限で途切れた場合と区別する。孤立した終了や不正な入れ子は異常とし、終了位置を確定できない代替列は表示しない。
+CSIはパラメーター、中間バイト、終端の順に読んで通常列中の予約パラメーターを拒否する。XCSは開始と終了が対応するブロックとして消費する。先行図形を表示できる場合は代替列を読み飛ばす。未割当図形に正しい代替列が直結する場合は、置換復号でその表記を文字幅の範囲内で採用し、元の位置と異常理由は保持する。代替列は親の改行・表示幅を使い、消費数と打ち切りを引き継ぐ。呼出状態は外へ持ち出さない。厳密復号は元の未割当をエラーとする。受信上限内の完全な開始は長形式の継続先まで追い、開始自体が上限で途切れた場合と区別する。孤立した終了や不正な入れ子は異常とし、終了位置を確定できない代替列は表示しない。
 
 本decoderの適合主張は、字幕ではないSI/EPG文字列について、次の境界に限定する。
 
@@ -219,7 +219,7 @@ EIT event の stable key は `DEFINED` または `UNDEFINED_TIME` の場合だ�
 
 ## ARIB 文字列 decoder 入力境界と TvProvider 連携境界
 
-ARIB SI/EPG文字デコードの仕様固定に使う入力形態は、実波 TS ファイルを必須形式にせず、descriptor byte array / section builder を主入力とする。対象は SDT サービス名、EIT short_event、extended_event fragment、長形式イベント項目、component、audio_component、series、従来8単位符号のunsupported escape、truncated text、replacement 診断である。APR / SP / MSZ / NSZは正常系回帰試験に含め、APRの改行、SPの空白、MSZ→NSZの文字サイズ状態遷移、およびMSZ適用対象外入力のstrict/lossy境界を確認する。XCSはEDCB方式の回帰試験として、構文的に正しいCSI/XCS sequenceの直後に通常文字列を置き、XCS sequence全体がconsumeされ、XCS自体の置換文字や出力が発生せず、後続文字列が初期のdesignation / invocation stateを保って復号されることを確認する。切り詰めまたは構文不正のCSI/XCSはstrict APIで失敗し、lossy APIではoffset・理由付き診断と置換になることを確認する。extended_eventについては、言語別complete set、通常fieldの初期化、連続するdescriptorで`item_description_length == 0`となる規定継続時の状態継承と2バイト文字・ESCの分割、継続条件外でstateを持ち越さないこと、継続元のない長さ0の項目を正常項目へ採用せず、言語と記述子番号を診断に残すことを入力契約と試験対象に含める。別coding systemの入力試験を追加する場合は、対象放送方式のSI運用profileが当該fieldについてそのcoding systemを許可・signalingすることを先に設計契約へ固定し、汎用STD-B24 capabilityだけを根拠に試験対象へ加えない。
+ARIB SI/EPG文字デコードの仕様固定に使う入力形態は、実波 TS ファイルを必須形式にせず、descriptor byte array / section builder を主入力とする。対象は SDT サービス名、EIT short_event、extended_event fragment、長形式イベント項目、component、audio_component、series、従来8単位符号のunsupported escape、truncated text、replacement 診断である。APR / SP / MSZ / NSZは正常系回帰試験に含め、APRの改行、SPの空白、MSZ→NSZの文字サイズ状態遷移、およびMSZ適用対象外入力のstrict/lossy境界を確認する。XCSの回帰試験では、割当済みの `2e 21` に続く代替を読み飛ばして「俱人」とし、未割当の `24 7c` に続く代替を置換復号で「ALT人」とする。後者は診断1件、replacement_count=0で、厳密復号はエラーとする。代替列を含む入力と同じ本文を直書きした入力で、APRと表示幅の打ち切りも照合する。切り詰めまたは構文不正のCSI/XCSはstrict APIで失敗し、lossy APIではoffset・理由付き診断と置換になることを確認する。extended_eventについては、言語別complete set、通常fieldの初期化、連続するdescriptorで`item_description_length == 0`となる規定継続時の状態継承と2バイト文字・ESCの分割、継続条件外でstateを持ち越さないこと、継続元のない長さ0の項目を正常項目へ採用せず、言語と記述子番号を診断に残すことを入力契約と試験対象に含める。別coding systemの入力試験を追加する場合は、対象放送方式のSI運用profileが当該fieldについてそのcoding systemを許可・signalingすることを先に設計契約へ固定し、汎用STD-B24 capabilityだけを根拠に試験対象へ加えない。
 
 Rust descriptorモデルからKotlin/TvProviderへ渡す通常境界は、`ProgramProviderDataV1` とTvProvider投影に必要な構造化DTOだけにする。series候補はRustのbulk snapshotからJNI construction境界で`List<AribSeries>`として直接構築し、TvProvider writerはそのtyped factだけを投影判断へ使用する。provider-data保存用のcanonical JSON文字列を標準列投影の入力として再解釈しない。Rust snapshotからJVM typed objectを構築できない場合は正常なfactなしへ丸めず、JNI/SI境界のtyped failureとして当該publicationを停止する。Kotlin側に候補fieldの第二validatorを置かない。旧来の `eventGroupText`、`freeCaText`、`seriesName` のような表示用flatフィールドは通常境界では使わず、放送factは本書のprovider-data schemaに従って構造化する。title / description / long descriptionその他の標準列や一般UI本文への最終投影は `ARIB_SI_EPG_TvProvider投影方針.md` をSSOTとし、本crateでは具体列への採否を再掲しない。
 

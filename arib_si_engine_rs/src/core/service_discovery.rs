@@ -445,7 +445,21 @@ impl ServiceDiscoveryEngine {
     pub fn snapshot(&self) -> DiscoverySnapshot {
         let mut transports: Vec<DiscoveredTransport> = self.transports.values().cloned().collect();
         transports.sort_by_key(|t| (t.original_network_id, t.transport_stream_id));
-        let mut services = self.services.clone();
+        let mut services: BTreeMap<_, _> = self
+            .services
+            .iter()
+            .filter(|(key, service)| {
+                service.partial_reception || self.has_service_membership(key, service)
+            })
+            .map(|(key, service)| (*key, service.clone()))
+            .collect();
+        for transport in &mut transports {
+            let tsid = transport.transport_stream_id;
+            let onid = transport.original_network_id;
+            transport
+                .services
+                .retain(|sid| services.contains_key(&(tsid, onid, *sid)));
+        }
         // 最小のbouquet_idを代表名とし、別のサービスの追加や受信順で切り替えない。
         for bouquet in self.bouquets.values() {
             let Some(name) = &bouquet.name else {
@@ -669,22 +683,25 @@ impl ServiceDiscoveryEngine {
         self.pat_programs.get(&(tsid, service_id)).copied()
     }
 
+    fn has_service_membership(&self, key: &ServiceKey, service: &DiscoveredService) -> bool {
+        service.actual_sdt_eit_flags.is_some()
+            || service.other_sdt_member
+            || self
+                .nit_members
+                .values()
+                .any(|members| members.contains(key))
+            || self
+                .bouquets
+                .values()
+                .any(|bouquet| bouquet.services.contains(key))
+    }
+
     fn resolved_onid_for_pat_program(&self, tsid: u16, service_id: u16) -> Option<u16> {
         let mut matches = self
             .services
             .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
             .filter(|(key, service)| {
-                service.service_id == service_id
-                    && (service.actual_sdt_eit_flags.is_some()
-                        || service.other_sdt_member
-                        || self
-                            .nit_members
-                            .values()
-                            .any(|members| members.contains(key))
-                        || self
-                            .bouquets
-                            .values()
-                            .any(|bouquet| bouquet.services.contains(key)))
+                service.service_id == service_id && self.has_service_membership(key, service)
             });
         let ((_, onid, _), _) = matches.next()?;
         matches.next().is_none().then_some(*onid)
@@ -3236,13 +3253,41 @@ mod tests {
             4
         );
         collector.push_section(0x11, &bat_with_services(2, 1, &[2], b""));
-        assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
+        let retired = collector.state();
+        assert!(retired.snapshot.pmt_pids_by_service.is_empty());
+        assert!(retired
+            .snapshot
+            .services
+            .iter()
+            .all(|service| service.service_id != 1));
+        assert!(retired
+            .table_requirements
+            .iter()
+            .all(|status| status.service_id != Some(1)));
         assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x100]);
         collector.push_section(0x11, &sdt_with_service_names(6, 0, 1, b"", b"\x0eA"));
         assert_eq!(
             collector.state().snapshot.pmt_pids_by_service[0].original_network_id,
             6
         );
+    }
+
+    #[test]
+    fn nit_replacement_removes_the_last_membership_and_accepts_its_return() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (version, sid) in [(0, 2), (1, 1), (2, 2)] {
+            let mut nit = nit_with_transport_descriptors(4, &[0x41, 3, 0, sid, 1]);
+            nit.truncate(nit.len() - 4);
+            nit[5] = 0xc1 | (version << 1);
+            collector.push_section(0x10, &section_with_crc(nit));
+            let snapshot = collector.state().snapshot;
+            assert_eq!(snapshot.services.len(), 1);
+            assert_eq!(snapshot.services[0].service_id, sid as u16);
+            assert_eq!(
+                snapshot.transports[0].services,
+                [sid as u16].into_iter().collect()
+            );
+        }
     }
 
     #[test]
@@ -3721,6 +3766,7 @@ mod semantic_facts_coverage_tests {
             transport_stream_id: 0x0011,
             service_id: 1,
             service_type: Some(0x01),
+            actual_sdt_eit_flags: Some(0x1f),
             free_ca_mode: Some(false),
             pmt_pid: Some(0x0100),
             pcr_pid: Some(0x0101),
