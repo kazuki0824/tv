@@ -248,14 +248,21 @@ class TunerController(
             "TunerSectionFilterHandle(pid=$pid, generation=$generation, filters=${artifacts.size}, closing=$closing)"
     }
 
+    internal sealed class InitialSectionFailure(
+        message: String,
+    ) : IllegalStateException(message) {
+        // 個々の解放時の診断とは別に、初期化全体の巻き戻し結果を伝える。
+        var rollbackCompleted = false
+    }
+
     internal class SectionOpenDenied(
         pid: TsPid,
         val attemptStartedAtNanos: Long,
-    ) : IllegalStateException("section openFilterがnullを返しました pid=$pid")
+    ) : InitialSectionFailure("section openFilterがnullを返しました pid=$pid")
 
     internal class InitialSectionSetupFailed(
         message: String,
-    ) : IllegalStateException(message)
+    ) : InitialSectionFailure(message)
 
     private class UnavailableSectionFilterHandle(
         override val pid: TsPid,
@@ -1281,7 +1288,10 @@ class TunerController(
                 sectionIngestController?.resetActualDeliveryDiagnostics()
                 tuneAccepted = true
             },
-            rollback = { resetBeforeTune() },
+            rollback = { failure ->
+                resetBeforeTune()
+                if (failure is InitialSectionFailure) failure.rollbackCompleted = true
+            },
         )
     }
 
@@ -2736,14 +2746,14 @@ class TunerController(
         internal fun completeTuneInitialization(
             prepare: () -> Unit,
             commit: () -> Unit,
-            rollback: () -> Unit,
+            rollback: (Exception) -> Unit,
         ) {
             try {
                 prepare()
                 commit()
             } catch (failure: Exception) {
                 try {
-                    rollback()
+                    rollback(failure)
                 } catch (cleanup: Exception) {
                     if (cleanup !== failure) failure.addSuppressed(cleanup)
                 }

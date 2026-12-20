@@ -542,8 +542,8 @@ class MaleicacidLiveSession(
             val canPreserveReplacement =
                 when (failure) {
                     is RetriedTuneRejected -> true
-                    is TunerController.SectionOpenDenied -> failure.suppressed.isEmpty()
-                    is TunerController.InitialSectionSetupFailed -> retry && failure.suppressed.isEmpty()
+                    is TunerController.SectionOpenDenied -> failure.rollbackCompleted
+                    is TunerController.InitialSectionSetupFailed -> retry && failure.rollbackCompleted
                     else -> false
                 }
             if (canPreserveReplacement && pendingTuneUri != null && !releaseOnce.get()) {
@@ -586,7 +586,7 @@ class MaleicacidLiveSession(
         return try {
             tuneLiveChannel(channelUri)
         } catch (denied: TunerController.SectionOpenDenied) {
-            if (denied.suppressed.isNotEmpty()) throw denied
+            if (!denied.rollbackCompleted) throw denied
             val attempt = denied.attemptStartedAtNanos
             val returning =
                 ChannelScanManager

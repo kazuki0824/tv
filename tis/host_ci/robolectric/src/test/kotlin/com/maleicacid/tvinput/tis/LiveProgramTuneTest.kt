@@ -1973,6 +1973,7 @@ class LiveProgramTuneTest {
         REPLACE_DURING_REJECTED_RETRY,
         REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
         REPLACE_DURING_RETRY_START_FAILURE,
+        REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE,
         REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
         REPLACE_DURING_INITIAL_DENIAL,
         ROLLBACK_FAILURE,
@@ -1994,6 +1995,7 @@ class LiveProgramTuneTest {
         val attempts = AtomicInteger()
         val retryEntered = CountDownLatch(1)
         val retryResume = CountDownLatch(1)
+        var failedTimeFilters = emptyList<TunerFrontendLeaseTransitionTest.NativeFilter>()
         TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
         try {
             check(old.onTune(TvContract.buildChannelUri(1L)))
@@ -2012,6 +2014,7 @@ class LiveProgramTuneTest {
                         AfterDenial.REPLACE_DURING_REJECTED_RETRY,
                         AfterDenial.REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
                         AfterDenial.REPLACE_DURING_RETRY_START_FAILURE,
+                        AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE,
                         AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
                     )
             val heldAttempt =
@@ -2039,6 +2042,9 @@ class LiveProgramTuneTest {
                             action == AfterDenial.REPLACE_DURING_RETRY_START_FAILURE ||
                             action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
                         filter.rejectClose = action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
+                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE) {
+                            failedTimeFilters = failTimeFilterStartAndStop(sdk, before, filter)
+                        }
                     }
                 }
                 // EITと時刻の取得順に依存せず、同じPIDの二つ目の取得で拒否する。
@@ -2126,6 +2132,10 @@ class LiveProgramTuneTest {
                     owner.callControl(5_000L) {
                         check(attempts.get() == 3)
                         check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE) {
+                            check(failedTimeFilters.size == 2 && failedTimeFilters.all { it.closes == 1 })
+                            check(failedTimeFilters.first().stopFailures == 1)
+                        }
                     }
                 }
             } else {
@@ -2137,6 +2147,26 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             old.releaseAndAwait()
             session.releaseAndAwait()
+        }
+    }
+
+    private fun failTimeFilterStartAndStop(
+        sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
+        before: Int,
+        current: TunerFrontendLeaseTransitionTest.NativeFilter,
+    ): List<TunerFrontendLeaseTransitionTest.NativeFilter> {
+        if (sdk.filters.size - before < 2) return emptyList()
+        val previous =
+            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(
+                sdk.filters[sdk.filters.lastIndex - 1],
+            )
+        return if ((previous.configuration as TsFilterConfiguration).tpid == TsPid.TDT.value) {
+            // 二つ目の時刻Filterの開始に失敗させ、開始済みの一つ目の停止だけを拒否する。
+            previous.rejectStop = true
+            current.rejectStart = true
+            listOf(previous, current)
+        } else {
+            emptyList()
         }
     }
 
