@@ -87,7 +87,14 @@ class MaleicacidLiveSession(
     private var playbackState: PlaybackStartState = PlaybackStartState.Idle
 
     // 同時に一件の再開予約だけを保持し、取消・実行後は後の障害を受け付ける。
-    private var playbackRetryTask: Runnable? = null
+    private var playbackRetryTask: PlaybackRetryTask? = null
+
+    private class PlaybackRetryTask(
+        val diagnostic: String,
+        private val runTask: (PlaybackRetryTask) -> Unit,
+    ) : Runnable {
+        override fun run() = runTask(this)
+    }
 
     // セクション更新ごとの重複ログを抑える診断用の最終出力値.判定の正本ではない。
     private var lastPlaybackGateDiagnostic: String? = null
@@ -562,10 +569,11 @@ class MaleicacidLiveSession(
         if (decision.registrationReady) service?.let(::updateTracks)
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
+            val nitDelivery = if ("NIT" in decision.reasons) " ${sectionIngestController.nitDeliveryDiagnostic()}" else ""
             val sdtDelivery = if ("SDT" in decision.reasons) " ${sectionIngestController.sdtDeliveryDiagnostic()}" else ""
             tracePlaybackGate(
                 "SI_PENDING servicePresent=${service != null} pmtPids=$pmtPids " +
-                    "state=${decision.state} reasons=${decision.reasons}$sdtDelivery",
+                    "state=${decision.state} reasons=${decision.reasons}$nitDelivery$sdtDelivery",
             )
             tunerController.updatePmtFilters(pmtPids, currentGeneration)
             publishLiveProgramSnapshot()
@@ -1385,7 +1393,13 @@ class MaleicacidLiveSession(
     }
 
     private fun cancelPlaybackRetry() {
-        playbackRetryTask?.let(unblockTimerHandler::removeCallbacks)
+        playbackRetryTask?.let {
+            unblockTimerHandler.removeCallbacks(it)
+            android.util.Log.d(
+                com.maleicacid.tvinput.common.LogTags.TIS,
+                "${it.diagnostic} stage=cancelled",
+            )
+        }
         playbackRetryTask = null
     }
 
@@ -1401,23 +1415,31 @@ class MaleicacidLiveSession(
         }
         if (failed.pipelineGeneration != reason.generation || playbackRetryTask != null) return false
         val tuneGeneration = currentGeneration
+        val diagnostic =
+            "PLAYBACK_RETRY sessionId=$sessionId tuneGeneration=$tuneGeneration " +
+                "generation=${reason.generation} reason=${reason.reason}"
+        val tag = com.maleicacid.tvinput.common.LogTags.TIS
+        // Handlerの遅延と同じuptimeでtimer発火とsession ownerへの配送を分ける。
+        val scheduledMs = android.os.SystemClock.uptimeMillis()
         // 予約を消費してから通常の開始入口へ戻る。過去の復旧回数は開始条件にしない。
         val task =
-            object : Runnable {
-                override fun run() {
-                    enqueueSessionAction {
-                        if (playbackRetryTask !== this) return@enqueueSessionAction
-                        playbackRetryTask = null
-                        val current = playbackState as? PlaybackStartState.Failed ?: return@enqueueSessionAction
-                        if (releaseOnce.get() || tuneGeneration != currentGeneration ||
-                            current != failed || (current.signature.videoPid != null && surface?.isValid != true) ||
-                            frontendSignalUnavailable
-                        ) {
-                            return@enqueueSessionAction
-                        }
-                        playbackState = PlaybackStartState.Idle
-                        latestService?.let(::maybeStartPlayback)
+            PlaybackRetryTask(diagnostic) { reservation ->
+                val firedMs = android.os.SystemClock.uptimeMillis()
+                android.util.Log.d(tag, "$diagnostic stage=timer elapsedMs=${firedMs - scheduledMs}")
+                val dispatchedMs = android.os.SystemClock.uptimeMillis()
+                enqueueSessionAction {
+                    val ownerWaitMs = android.os.SystemClock.uptimeMillis() - dispatchedMs
+                    android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
+                    if (playbackRetryTask !== reservation) return@enqueueSessionAction
+                    playbackRetryTask = null
+                    val skipped = playbackRetrySkipCause(failed, tuneGeneration)
+                    if (skipped != null) {
+                        android.util.Log.d(tag, "$diagnostic stage=skipped cause=$skipped")
+                        return@enqueueSessionAction
                     }
+                    playbackState = PlaybackStartState.Idle
+                    android.util.Log.d(tag, "$diagnostic stage=eligible servicePresent=${latestService != null}")
+                    latestService?.let(::maybeStartPlayback)
                 }
             }
         playbackRetryTask = task
@@ -1426,8 +1448,22 @@ class MaleicacidLiveSession(
             android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "再生再試行timerの投入に失敗しました")
             return false
         }
+        android.util.Log.d(tag, "$diagnostic stage=scheduled delayMs=$RECOVERABLE_PLAYBACK_RETRY_DELAY_MS")
         return true
     }
+
+    private fun playbackRetrySkipCause(
+        failed: PlaybackStartState.Failed,
+        tuneGeneration: Long,
+    ): String? =
+        when {
+            releaseOnce.get() -> "released"
+            tuneGeneration != currentGeneration -> "generation_changed"
+            playbackState != failed -> "state_changed"
+            failed.signature.videoPid != null && surface?.isValid != true -> "surface_invalid"
+            frontendSignalUnavailable -> "frontend_unavailable"
+            else -> null
+        }
 
     private fun stopPlaybackForBlockedContent(rating: TvContentRating) {
         notifyContentBlocked(rating)

@@ -174,9 +174,24 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
     Some(is_private_data)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PesHeaderError {
+    StartCodePrefix,
+    ZeroLengthNonVideo,
+    FixedFlags,
+    PacketLength,
+    ForbiddenPtsDtsFlags,
+    ShortTimestampFields,
+    InvalidPts,
+    InvalidDts,
+    OptionalFields,
+    InterruptedByStart,
+    PidChanged,
+}
+
 enum PesHeaderParseStatus {
     Incomplete,
-    Malformed,
+    Malformed(PesHeaderError),
     Complete(PesHeaderSummary),
 }
 
@@ -185,12 +200,12 @@ fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
         return PesHeaderParseStatus::Incomplete;
     }
     if bytes[..3] != [0x00, 0x00, 0x01] {
-        return PesHeaderParseStatus::Malformed;
+        return PesHeaderParseStatus::Malformed(PesHeaderError::StartCodePrefix);
     }
     let stream_id = bytes[3];
     let packet_length = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     if packet_length == 0 && !(0xe0..=0xef).contains(&stream_id) {
-        return PesHeaderParseStatus::Malformed;
+        return PesHeaderParseStatus::Malformed(PesHeaderError::ZeroLengthNonVideo);
     }
     if !pes_stream_has_optional_header(stream_id) {
         let expected_len = if packet_length == 0 {
@@ -216,18 +231,22 @@ fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
     let header_data_len = bytes[8] as usize;
     let payload_offset = 9 + header_data_len;
     if (flags1 & 0xc0) != 0x80 {
-        return PesHeaderParseStatus::Malformed;
+        return PesHeaderParseStatus::Malformed(PesHeaderError::FixedFlags);
     }
     if packet_length != 0 && packet_length < 3 + header_data_len {
-        return PesHeaderParseStatus::Malformed;
+        return PesHeaderParseStatus::Malformed(PesHeaderError::PacketLength);
     }
     let pts_dts_flags = (flags2 >> 6) & 0x03;
     if pts_dts_flags == 0b01 {
-        return PesHeaderParseStatus::Malformed;
+        return PesHeaderParseStatus::Malformed(PesHeaderError::ForbiddenPtsDtsFlags);
     }
     match pts_dts_flags {
-        0b10 if header_data_len < 5 => return PesHeaderParseStatus::Malformed,
-        0b11 if header_data_len < 10 => return PesHeaderParseStatus::Malformed,
+        0b10 if header_data_len < 5 => {
+            return PesHeaderParseStatus::Malformed(PesHeaderError::ShortTimestampFields)
+        }
+        0b11 if header_data_len < 10 => {
+            return PesHeaderParseStatus::Malformed(PesHeaderError::ShortTimestampFields)
+        }
         _ => {}
     }
     if bytes.len() < payload_offset {
@@ -237,24 +256,24 @@ fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
     let pts_90khz = match pts_dts_flags {
         0b10 => match pts_dts_field_value(&bytes[9..14], 0b0010) {
             Some(value) => Some(value),
-            None => return PesHeaderParseStatus::Malformed,
+            None => return PesHeaderParseStatus::Malformed(PesHeaderError::InvalidPts),
         },
         0b11 => match pts_dts_field_value(&bytes[9..14], 0b0011) {
             Some(value) => Some(value),
-            None => return PesHeaderParseStatus::Malformed,
+            None => return PesHeaderParseStatus::Malformed(PesHeaderError::InvalidPts),
         },
         _ => None,
     };
     let dts_90khz = match pts_dts_flags {
         0b11 => match pts_dts_field_value(&bytes[14..19], 0b0001) {
             Some(value) => Some(value),
-            None => return PesHeaderParseStatus::Malformed,
+            None => return PesHeaderParseStatus::Malformed(PesHeaderError::InvalidDts),
         },
         _ => None,
     };
     let is_pes_private_data = match pes_private_data_presence(flags2, &bytes[9..payload_offset]) {
         Some(value) => value,
-        None => return PesHeaderParseStatus::Malformed,
+        None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
     };
     let expected_len = if packet_length == 0 {
         None
@@ -275,7 +294,7 @@ fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
 pub fn parse_pes_header_summary(bytes: &[u8]) -> Option<PesHeaderSummary> {
     match parse_pes_header_status(bytes) {
         PesHeaderParseStatus::Complete(summary) => Some(summary),
-        PesHeaderParseStatus::Incomplete | PesHeaderParseStatus::Malformed => None,
+        PesHeaderParseStatus::Incomplete | PesHeaderParseStatus::Malformed(_) => None,
     }
 }
 
@@ -287,10 +306,29 @@ fn parse_pes_header(bytes: &[u8]) -> Option<PesHeaderSummary> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PesDropReason {
     ContinuationWithoutStart,
-    MalformedPes,
+    MalformedPes(PesHeaderError),
+    // 次の開始で破棄する旧バッファの診断。新しいPESの配送は継続する。
+    MalformedBufferedPes(PesHeaderError),
+    // 長さ未指定の直前PESも次の開始位置を検証できなければ破棄する。
+    MalformedNextPes {
+        cause: PesHeaderError,
+        discarded_pts_90khz: Option<u64>,
+    },
+    InterruptedPes {
+        discarded_pts_90khz: Option<u64>,
+    },
     OversizedPes,
     AllocationFailed,
     FlushDiscard,
+}
+
+impl PesDropReason {
+    pub(crate) fn counts_against_delivery(self) -> bool {
+        !matches!(
+            self,
+            Self::InterruptedPes { .. } | Self::MalformedBufferedPes(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -300,11 +338,19 @@ pub struct PesAssembler {
     expected_len: Option<usize>,
     unbounded_summary: Option<PesHeaderSummary>,
     next_header: Option<Vec<u8>>,
-    overflow_drop_count: u64,
-    overflow_generation: u64,
-    overflow_drop_counter_saturated: bool,
-    overflow_generation_counter_saturated: bool,
-    last_drop_reason: Option<PesDropReason>,
+    drop_generation: u64,
+    drop_generation_saturation_reported: bool,
+    drop_diagnostics: [Option<(PesDropReason, u64)>; 2],
+}
+
+// 固定欄3バイト未満の宣言でも、次のPUSIまでに宣言分が届けば長さ矛盾と分かる。
+fn reached_short_pes_length(bytes: &[u8]) -> bool {
+    bytes.get(3..6).is_some_and(|header| {
+        let declared = u16::from_be_bytes([header[1], header[2]]) as usize;
+        pes_stream_has_optional_header(header[0])
+            && (1..3).contains(&declared)
+            && bytes.len() >= 6 + declared
+    })
 }
 
 impl PesAssembler {
@@ -341,8 +387,32 @@ impl PesAssembler {
             {
                 self.next_header = Some(Vec::new());
             } else {
-                if self.unbounded_summary.is_some() {
-                    self.reset_with_drop(PesDropReason::MalformedPes);
+                if let Some(previous) = self.unbounded_summary {
+                    self.reset_with_drop(PesDropReason::MalformedNextPes {
+                        cause: if self.pid != Some(pid) {
+                            PesHeaderError::PidChanged
+                        } else if self
+                            .next_header
+                            .as_deref()
+                            .is_some_and(reached_short_pes_length)
+                        {
+                            PesHeaderError::PacketLength
+                        } else {
+                            PesHeaderError::InterruptedByStart
+                        },
+                        discarded_pts_90khz: previous.pts_90khz,
+                    });
+                } else if !self.buf.is_empty() {
+                    let reason = if reached_short_pes_length(&self.buf) {
+                        PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
+                    } else {
+                        let discarded_pts_90khz =
+                            parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
+                        PesDropReason::InterruptedPes {
+                            discarded_pts_90khz,
+                        }
+                    };
+                    self.reset_with_drop(reason);
                 } else {
                     self.reset_state_only();
                 }
@@ -363,8 +433,11 @@ impl PesAssembler {
                     self.next_header = Some(header);
                     return out;
                 }
-                PesHeaderParseStatus::Malformed => {
-                    self.reset_with_drop(PesDropReason::MalformedPes);
+                PesHeaderParseStatus::Malformed(cause) => {
+                    self.reset_with_drop(PesDropReason::MalformedNextPes {
+                        cause,
+                        discarded_pts_90khz: self.unbounded_summary.and_then(|pes| pes.pts_90khz),
+                    });
                     return out;
                 }
                 PesHeaderParseStatus::Complete(_) => {
@@ -398,8 +471,8 @@ impl PesAssembler {
                     };
                 }
                 PesHeaderParseStatus::Incomplete => {}
-                PesHeaderParseStatus::Malformed => {
-                    self.reset_with_drop(PesDropReason::MalformedPes);
+                PesHeaderParseStatus::Malformed(cause) => {
+                    self.reset_with_drop(PesDropReason::MalformedPes(cause));
                     return out;
                 }
             }
@@ -438,15 +511,14 @@ impl PesAssembler {
             || self.expected_len.is_some()
             || self.unbounded_summary.is_some()
         {
-            match self.overflow_drop_count.checked_add(1) {
-                Some(next) => self.overflow_drop_count = next,
-                None => self.overflow_drop_counter_saturated = true,
+            self.drop_generation = self.drop_generation.saturating_add(1);
+            // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
+            let diagnostic = Some((reason, self.drop_generation));
+            if self.drop_diagnostics[0].is_none() {
+                self.drop_diagnostics[0] = diagnostic;
+            } else {
+                self.drop_diagnostics[1] = diagnostic;
             }
-            match self.overflow_generation.checked_add(1) {
-                Some(next) => self.overflow_generation = next,
-                None => self.overflow_generation_counter_saturated = true,
-            }
-            self.last_drop_reason = Some(reason);
         }
         self.reset_state_only();
         if reason == PesDropReason::AllocationFailed {
@@ -455,14 +527,15 @@ impl PesAssembler {
     }
 
     pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
-        self.last_drop_reason
-            .take()
-            .map(|reason| (reason, self.overflow_generation))
+        let next = self.drop_diagnostics[1].take();
+        std::mem::replace(&mut self.drop_diagnostics[0], next)
     }
 
-    #[cfg(test)]
-    fn overflow_drop_count(&self) -> u64 {
-        self.overflow_drop_count
+    pub fn take_drop_generation_saturation(&mut self) -> bool {
+        let reached_limit =
+            self.drop_generation == u64::MAX && !self.drop_generation_saturation_reported;
+        self.drop_generation_saturation_reported |= reached_limit;
+        reached_limit
     }
 
     fn take_completed(&mut self) -> Option<PesPacket> {
@@ -699,7 +772,10 @@ mod pes_flush_tests {
             .is_empty());
         assert_eq!(
             assembler.take_drop_diagnostic(),
-            Some((PesDropReason::MalformedPes, 1))
+            Some((
+                PesDropReason::MalformedPes(super::PesHeaderError::ZeroLengthNonVideo),
+                1
+            ))
         );
     }
 
@@ -720,7 +796,10 @@ mod pes_flush_tests {
 
 #[cfg(test)]
 mod pes_optional_header_contract_tests {
-    use super::{packet_pid_for_test, parse_pes_header, PesAssembler};
+    use super::{
+        packet_pid_for_test, parse_pes_header, parse_pes_header_status, PesAssembler,
+        PesHeaderError, PesHeaderParseStatus,
+    };
 
     fn pes_with_optional(
         stream_id: u8,
@@ -770,6 +849,24 @@ mod pes_optional_header_contract_tests {
         [0x11, 0x00, 0x01, 0x00, 0x01]
     }
 
+    fn assert_header_error(bytes: &[u8], expected: PesHeaderError) {
+        match parse_pes_header_status(bytes) {
+            PesHeaderParseStatus::Malformed(actual) => assert_eq!(actual, expected),
+            _ => panic!("ヘッダー異常が必要です: {expected:?}"),
+        }
+    }
+
+    #[test]
+    fn declared_length_and_timestamp_shortage_have_distinct_errors() {
+        let mut short_packet_length =
+            pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field(), &[0xaa]);
+        short_packet_length[5] = 7;
+        assert_header_error(&short_packet_length, PesHeaderError::PacketLength);
+
+        let short_timestamp = pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field()[..4], &[0xaa]);
+        assert_header_error(&short_timestamp, PesHeaderError::ShortTimestampFields);
+    }
+
     #[test]
     fn c06_accepts_optional_header_marker_pattern_for_video_stream() {
         let bytes = pes_with_optional(0xe0, 0x80, 0x80, &pts_only_field(), &[0xaa]);
@@ -779,13 +876,13 @@ mod pes_optional_header_contract_tests {
     #[test]
     fn c06_rejects_invalid_optional_header_marker_pattern() {
         let bytes = pes_with_optional(0xe0, 0x40, 0x80, &pts_only_field(), &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::FixedFlags);
     }
 
     #[test]
     fn c06_rejects_forbidden_pts_dts_flags() {
         let bytes = pes_with_optional(0xe0, 0x80, 0x40, &[], &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::ForbiddenPtsDtsFlags);
     }
 
     #[test]
@@ -834,7 +931,7 @@ mod pes_optional_header_contract_tests {
         header.extend_from_slice(&pts_dts_pts_field());
         header.extend_from_slice(&[0x21, 0x00, 0x01, 0x00, 0x01]);
         let bytes = pes_with_optional(0xe0, 0x80, 0xc0, &header, &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::InvalidDts);
     }
 
     #[test]
@@ -874,7 +971,7 @@ mod pes_optional_header_contract_tests {
         let mut header = vec![0x8e];
         header.extend_from_slice(&[0x5a; 15]);
         let bytes = pes_with_optional(0xe0, 0x80, 0x01, &header, &[0xaa]);
-        assert!(parse_pes_header(&bytes).is_none());
+        assert_header_error(&bytes, PesHeaderError::OptionalFields);
 
         let mut assembler = PesAssembler::default();
         assert!(assembler
@@ -898,10 +995,15 @@ mod pes_boundary_tests {
 
     #[test]
     fn invalid_or_other_pid_start_does_not_complete_unbounded_pes() {
-        let first = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0xaa];
-        for (pid, next) in [
-            (0x0100, vec![0, 0, 2, 0xe0, 0, 0, 0x80, 0, 0]),
-            (0x0101, first.to_vec()),
+        use super::PesHeaderError;
+        let first = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
+        for (pid, next, cause) in [
+            (
+                0x0100,
+                vec![0, 0, 2, 0xe0, 0, 0, 0x80, 0, 0],
+                PesHeaderError::StartCodePrefix,
+            ),
+            (0x0101, first.to_vec(), PesHeaderError::PidChanged),
         ] {
             let mut assembler = PesAssembler::default();
             assert!(assembler
@@ -912,8 +1014,123 @@ mod pes_boundary_tests {
                 .is_empty());
             assert_eq!(
                 assembler.take_drop_diagnostic(),
-                Some((PesDropReason::MalformedPes, 1))
+                Some((
+                    PesDropReason::MalformedNextPes {
+                        cause,
+                        discarded_pts_90khz: Some(1)
+                    },
+                    1
+                ))
             );
+        }
+    }
+
+    #[test]
+    fn one_start_retains_the_previous_pes_and_new_header_failures() {
+        use super::PesHeaderError;
+        let pid = packet_pid_for_test(0x100);
+        let first = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
+        let mut invalid = first;
+        invalid[9] = 0x20;
+        let mut assembler = PesAssembler::default();
+        assert!(assembler.push(pid, true, &first).is_empty());
+        assert!(assembler.push(pid, true, &first[..5]).is_empty());
+        assert!(assembler.push(pid, true, &invalid).is_empty());
+        assert_eq!(
+            assembler.take_drop_diagnostic(),
+            Some((
+                PesDropReason::MalformedNextPes {
+                    cause: PesHeaderError::InterruptedByStart,
+                    discarded_pts_90khz: Some(1)
+                },
+                1,
+            ))
+        );
+        assert_eq!(
+            assembler.take_drop_diagnostic(),
+            Some((PesDropReason::MalformedPes(PesHeaderError::InvalidPts), 2))
+        );
+        assert_eq!(assembler.take_drop_diagnostic(), None);
+    }
+
+    #[test]
+    fn bounded_pes_interruption_records_available_pts_and_saturates_once() {
+        let pid = packet_pid_for_test(0x100);
+        let bounded = [0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
+        for (bytes, pts) in [(&bounded[..5], None), (&bounded[..14], Some(1))] {
+            let mut assembler = PesAssembler {
+                drop_generation: u64::MAX - 1,
+                ..Default::default()
+            };
+            assert!(assembler.push(pid, true, bytes).is_empty());
+            assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
+            assert_eq!(
+                assembler.take_drop_diagnostic(),
+                Some((
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: pts
+                    },
+                    u64::MAX,
+                ))
+            );
+            assert!(assembler.take_drop_generation_saturation());
+            assert!(!assembler.take_drop_generation_saturation());
+            assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
+            assert_eq!(assembler.take_drop_diagnostic(), None);
+        }
+    }
+
+    #[test]
+    fn short_bounded_pes_distinguishes_reached_length_from_interruption() {
+        let pid = packet_pid_for_test(0x100);
+        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        for length in [1u8, 2] {
+            let short = [0, 0, 1, 0xe0, 0, length, 0x80, 0];
+            for reached in [true, false] {
+                let mut assembler = PesAssembler::default();
+                let len = 6 + usize::from(length) - usize::from(!reached);
+                assert!(assembler.push(pid, true, &short[..len]).is_empty());
+                let packets = assembler.push(pid, true, &next);
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].raw_bytes, next);
+                let expected = if reached {
+                    PesDropReason::MalformedBufferedPes(super::PesHeaderError::PacketLength)
+                } else {
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: None,
+                    }
+                };
+                assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
+                assert_eq!(assembler.take_drop_diagnostic(), None);
+
+                let unbounded = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xbb];
+                for next_pid in [pid, packet_pid_for_test(0x101)] {
+                    let mut assembler = PesAssembler::default();
+                    assert!(assembler.push(pid, true, &unbounded).is_empty());
+                    assert!(assembler.push(pid, true, &short[..len]).is_empty());
+                    let packets = assembler.push(next_pid, true, &next);
+                    assert_eq!(packets.len(), 1);
+                    assert_eq!(packets[0].raw_bytes, next);
+                    let cause = if next_pid != pid {
+                        super::PesHeaderError::PidChanged
+                    } else if reached {
+                        super::PesHeaderError::PacketLength
+                    } else {
+                        super::PesHeaderError::InterruptedByStart
+                    };
+                    assert_eq!(
+                        assembler.take_drop_diagnostic(),
+                        Some((
+                            PesDropReason::MalformedNextPes {
+                                cause,
+                                discarded_pts_90khz: Some(1),
+                            },
+                            1,
+                        ))
+                    );
+                    assert_eq!(assembler.take_drop_diagnostic(), None);
+                }
+            }
         }
     }
 
@@ -993,7 +1210,6 @@ mod pes_oversized_tests {
         assert!(assembler
             .push(packet_pid_for_test(0x0100), true, &oversized)
             .is_empty());
-        assert_eq!(assembler.overflow_drop_count(), 1);
         assert_eq!(
             assembler.take_drop_diagnostic(),
             Some((PesDropReason::OversizedPes, 1))
@@ -1065,7 +1281,10 @@ mod pes_split_and_recovery_tests {
             .is_empty());
         assert_eq!(
             assembler.take_drop_diagnostic(),
-            Some((PesDropReason::MalformedPes, 1))
+            Some((
+                PesDropReason::MalformedPes(super::PesHeaderError::StartCodePrefix),
+                1
+            ))
         );
 
         let out = assembler.push(

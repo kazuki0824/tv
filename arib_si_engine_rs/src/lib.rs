@@ -29,6 +29,7 @@ use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
 use provider_data as provider_data_api;
 use sections::{
     parse_section_header, section_crc_valid_with_header, section_has_malformed_descriptor_loop,
+    SectionHeader,
 };
 use service_discovery::{DiscoveryPublishStage, ServiceDiscoveryCollector};
 use std::collections::BTreeMap;
@@ -141,7 +142,17 @@ impl ParserState {
             || (table_id == 0x02 && self.collector.is_known_pmt_pid(pid))
     }
 
+    #[cfg(test)]
     fn ingest_section(&mut self, pid: u16, section: &[u8]) -> jint {
+        self.ingest_section_with_completion(pid, section, &mut None)
+    }
+
+    fn ingest_section_with_completion(
+        &mut self,
+        pid: u16,
+        section: &[u8],
+        completion: &mut Option<(SectionHeader, Option<u16>)>,
+    ) -> jint {
         let now = Instant::now();
         self.maintain_at(now);
         if self.identity_exhausted {
@@ -235,6 +246,20 @@ impl ParserState {
                 return self.last_status;
             }
             let changed = self.collector.push_section_at(pid, section, now);
+            // 新規sectionで完成した時だけ記録する。同じ版の再送にもSTATUS_OKを返す。
+            if changed
+                && matches!(table_id, 0x40 | 0x42)
+                && self.collector.has_complete_actual_section(pid, section)
+            {
+                // ログのONID表示には予約欄を含む固定部全体が必要。
+                let onid = if table_id == 0x42 && header.total_length >= 15 {
+                    service_discovery::sdt_transport_scope_from_section(section)
+                        .map(|(_, onid)| onid)
+                } else {
+                    None
+                };
+                *completion = Some((header, onid));
+            }
             if changed && table_id == 0x42 {
                 if let Some((tsid, onid, flags)) = self.collector.confirmed_sdt_eit_flags(section) {
                     self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags);
@@ -1163,9 +1188,18 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
         Ok(v) => v,
         Err(_) => return STATUS_JNI_ERROR,
     };
-    with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
-        state.ingest_section(pid as u16, &section)
-    })
+    let mut completion = None;
+    let status = with_state_mut(handle, STATUS_INVALID_HANDLE, |state| {
+        state.ingest_section_with_completion(pid as u16, &section, &mut completion)
+    });
+    if let Some((header, onid)) = completion {
+        log::debug!(
+            target: "MaleicacidTIS",
+            "SI_TABLE_COMPLETE pid={pid} tableId={} extension={:?} onid={onid:?} version={:?} section={:?}",
+            header.table_id, header.table_id_extension, header.version, header.section_number,
+        );
+    }
+    status
 }
 
 #[no_mangle]
@@ -1282,6 +1316,54 @@ mod tests {
         let crc = crc32_mpeg(&body);
         body.extend_from_slice(&crc.to_be_bytes());
         body
+    }
+
+    #[test]
+    fn sdt_completion_never_uses_crc_bytes_as_network_id() {
+        for body in [
+            &b"\x42\xf0\x09\x40\x10\xc1\0\0"[..],
+            b"\x42\xf0\x0a\x40\x10\xc1\0\0\0",
+            b"\x42\xf0\x0b\x40\x10\xc1\0\0\0\x04",
+        ] {
+            let section = section_with_crc(body.to_vec());
+            let mut state = ParserState::default();
+            let mut completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x11, &section, &mut completion),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(
+                completion.map(|(_, onid)| onid),
+                (body.len() == 10).then_some(None)
+            );
+            let transports: Vec<_> = (body.len() == 10)
+                .then_some((0x4010, 4))
+                .into_iter()
+                .collect();
+            assert_eq!(state.sdt_actual_transport_keys(), transports);
+
+            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc3\0\0\0\x04\xff".to_vec());
+            completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x11, &complete, &mut completion),
+                STATUS_OK
+            );
+            assert_eq!(completion.unwrap().1, Some(4));
+        }
+    }
+
+    #[test]
+    fn nit_actual_completion_is_reported_only_on_the_first_section() {
+        let nit = section_with_crc(vec![0x40, 0xf0, 0x0d, 0, 4, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0]);
+        let mut state = ParserState::default();
+        for expected in [true, false] {
+            let mut completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x10, &nit, &mut completion),
+                STATUS_OK
+            );
+            assert_eq!(completion.is_some(), expected);
+        }
     }
 
     fn minimal_event_for_related_items(group_type: u8, event_id: u16) -> EitEvent {
@@ -1635,6 +1717,67 @@ mod tests {
             last,
             0x4e,
         ])
+    }
+
+    #[test]
+    fn short_sdt_section_preserves_eit_stop_and_resume_in_both_orders() {
+        let ingest_sdt = |state: &mut ParserState, version: u8, flags, short_first| {
+            let version_field = 0xc1 | (version << 1);
+            let service = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x11,
+                0,
+                0x11,
+                version_field,
+                0,
+                1,
+                0,
+                0x22,
+                0xff,
+                0,
+                1,
+                flags,
+                0x80,
+                0,
+            ]);
+            let short = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x0b,
+                0,
+                0x11,
+                version_field,
+                1,
+                1,
+                0,
+                0x22,
+            ]);
+            let service = (service, STATUS_OK);
+            let short = (short, STATUS_MALFORMED_DESCRIPTOR);
+            let sections = if short_first {
+                [short, service]
+            } else {
+                [service, short]
+            };
+            for (section, status) in sections {
+                assert_eq!(state.ingest_section(0x11, &section), status);
+            }
+        };
+
+        for short_first in [false, true] {
+            let mut state = ParserState::default();
+            let eit = eit_section(1, 0, 0, 0);
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
+            ingest_sdt(&mut state, 0, 0xfe, short_first);
+            assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
+            ingest_sdt(&mut state, 1, 0xff, short_first);
+            assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
+            assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
+        }
     }
 
     #[test]

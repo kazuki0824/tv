@@ -52,16 +52,16 @@ impl AvcTiming {
         for nal in nals(payload) {
             let (&header, body) = nal
                 .split_first()
-                .ok_or(VideoTimestampFailure::MissingAnchor)?;
+                .ok_or(VideoTimestampFailure::MalformedAvc)?;
             if header & 0x80 != 0 {
-                return Err(VideoTimestampFailure::MissingAnchor);
+                return Err(VideoTimestampFailure::MalformedAvc);
             }
             let kind = header & 31;
             if matches!(kind, 6 | 9..=12) {
                 continue;
             }
             if !matches!(kind, 1 | 5 | 7 | 8) {
-                return Err(VideoTimestampFailure::MissingAnchor);
+                return Err(VideoTimestampFailure::MalformedAvc);
             }
             // sliceでは先頭3個のue(v)だけを読む。各最大63 bitとemulation prevention分を
             // 含む64 byteに限定し、圧縮picture本体をRBSPへ複製しない。
@@ -75,7 +75,7 @@ impl AvcTiming {
             match header & 31 {
                 7 => {
                     let (id, sps) =
-                        parse_sps(&mut bits).ok_or(VideoTimestampFailure::MissingAnchor)?;
+                        parse_sps(&mut bits).ok_or(VideoTimestampFailure::MalformedAvc)?;
                     let id = id as usize;
                     if self.sps.len() <= id {
                         self.sps
@@ -86,10 +86,10 @@ impl AvcTiming {
                     self.sps[id] = Some(sps);
                 }
                 8 => {
-                    let pps = bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)?;
-                    let sps = bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)?;
+                    let pps = bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)?;
+                    let sps = bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)?;
                     if pps > 255 || sps > 31 {
-                        return Err(VideoTimestampFailure::MissingAnchor);
+                        return Err(VideoTimestampFailure::MalformedAvc);
                     }
                     let pps = pps as usize;
                     if self.pps.len() <= pps {
@@ -101,63 +101,72 @@ impl AvcTiming {
                     self.pps[pps] = Some(sps);
                 }
                 1 | 5 => {
-                    bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)?;
-                    if bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)? > 9 {
-                        return Err(VideoTimestampFailure::MissingAnchor);
+                    bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)?;
+                    if bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)? > 9 {
+                        return Err(VideoTimestampFailure::MalformedAvc);
                     }
-                    let pps = bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)?;
+                    let pps = bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)?;
+                    if pps > 255 {
+                        return Err(VideoTimestampFailure::MalformedAvc);
+                    }
                     let sps_id = self
                         .pps
                         .get(pps as usize)
                         .copied()
                         .flatten()
-                        .ok_or(VideoTimestampFailure::MissingAnchor)?;
+                        .ok_or(VideoTimestampFailure::MissingParameterSet)?;
                     if active.is_some_and(|old| old != sps_id) {
-                        return Err(VideoTimestampFailure::MissingAnchor);
+                        return Err(VideoTimestampFailure::MalformedAvc);
                     }
                     active = Some(sps_id);
                 }
-                _ => return Err(VideoTimestampFailure::MissingAnchor),
+                _ => return Err(VideoTimestampFailure::MalformedAvc),
             }
         }
-        let sps_id = active.ok_or(VideoTimestampFailure::MissingAnchor)?;
+        let sps_id = active.ok_or(VideoTimestampFailure::MalformedAvc)?;
         let sps = self
             .sps
             .get(sps_id as usize)
             .copied()
             .flatten()
-            .ok_or(VideoTimestampFailure::MissingAnchor)?;
+            .ok_or(VideoTimestampFailure::MissingParameterSet)?;
         let hrd = sps.nal_hrd.or(sps.vcl_hrd);
         let mut buffering_period = false;
         let mut delays = None;
+        let mut unsupported_padding = false;
         // active SPS確定後にSEIを読む。NAL数に比例するRBSP保管配列は持たない。
         for nal in nals(payload).filter(|nal| nal.first().is_some_and(|header| header & 31 == 6)) {
             let rbsp =
                 nal_to_rbsp(&nal[1..]).map_err(|_| VideoTimestampFailure::AllocationFailed)?;
             let mut rest = rbsp.as_slice();
-            while !rest.is_empty() && rest != [0x80] {
-                let kind = sei_number(&mut rest).ok_or(VideoTimestampFailure::MissingAnchor)?;
-                let len = sei_number(&mut rest).ok_or(VideoTimestampFailure::MissingAnchor)?;
-                let body = rest
-                    .get(..len)
-                    .ok_or(VideoTimestampFailure::MissingAnchor)?;
-                rest = rest
-                    .get(len..)
-                    .ok_or(VideoTimestampFailure::MissingAnchor)?;
+            while !rest.is_empty() {
+                // SEI本文を消費した境界でのみ、終端後のAnnex B詰め物を識別する。
+                if let [0x80, padding @ ..] = rest {
+                    // エミュレーション防止バイトを除いた結果だけでは詰め物と見なさない。
+                    if padding.iter().all(|&byte| byte == 0) && nal.ends_with(rest) {
+                        // 配送互換性のためゼロは1バイトまで受理し、2バイト以上は構文不正と区別して配送しない。
+                        unsupported_padding |= padding.len() > 1;
+                        break;
+                    }
+                }
+                let kind = sei_number(&mut rest).ok_or(VideoTimestampFailure::MalformedAvc)?;
+                let len = sei_number(&mut rest).ok_or(VideoTimestampFailure::MalformedAvc)?;
+                let body = rest.get(..len).ok_or(VideoTimestampFailure::MalformedAvc)?;
+                rest = rest.get(len..).ok_or(VideoTimestampFailure::MalformedAvc)?;
                 let mut bits = BitReader::new(body);
                 match kind {
                     0 => {
                         if buffering_period
-                            || bits.read_ue().ok_or(VideoTimestampFailure::MissingAnchor)? != sps_id
+                            || bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)? != sps_id
                         {
-                            return Err(VideoTimestampFailure::MissingAnchor);
+                            return Err(VideoTimestampFailure::MalformedAvc);
                         }
                         for hrd in [sps.nal_hrd, sps.vcl_hrd].into_iter().flatten() {
                             for _ in 0..hrd.count {
                                 bits.read_bits(hrd.initial_bits)
-                                    .ok_or(VideoTimestampFailure::MissingAnchor)?;
+                                    .ok_or(VideoTimestampFailure::MalformedAvc)?;
                                 bits.read_bits(hrd.initial_bits)
-                                    .ok_or(VideoTimestampFailure::MissingAnchor)?;
+                                    .ok_or(VideoTimestampFailure::MalformedAvc)?;
                             }
                         }
                         buffering_period = true;
@@ -165,19 +174,22 @@ impl AvcTiming {
                     1 => {
                         if let Some(hrd) = hrd {
                             if delays.is_some() {
-                                return Err(VideoTimestampFailure::MissingAnchor);
+                                return Err(VideoTimestampFailure::MalformedAvc);
                             }
                             delays = Some((
                                 bits.read_bits(hrd.cpb_bits)
-                                    .ok_or(VideoTimestampFailure::MissingAnchor)?,
+                                    .ok_or(VideoTimestampFailure::MalformedAvc)?,
                                 bits.read_bits(hrd.dpb_bits)
-                                    .ok_or(VideoTimestampFailure::MissingAnchor)?,
+                                    .ok_or(VideoTimestampFailure::MalformedAvc)?,
                             ));
                         }
                     }
                     _ => {}
                 }
             }
+        }
+        if unsupported_padding {
+            return Err(VideoTimestampFailure::UnsupportedAnnexBPadding);
         }
         // HRDを持たないstreamは明示PTSを持つAUだけを配送する。
         let Some((cpb, dpb)) = delays else {
@@ -209,7 +221,7 @@ impl AvcTiming {
             let decode = output - i128::from(dpb) * tick;
             if let Some(dts) = dts {
                 if (decode.div_euclid(scale)).rem_euclid(PTS_MODULUS) != i128::from(dts) {
-                    return Err(VideoTimestampFailure::MissingAnchor);
+                    return Err(VideoTimestampFailure::ExplicitDtsMismatch);
                 }
             }
             (decode, output, decode - i128::from(elapsed) * tick)
@@ -619,6 +631,111 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn explicit_dts_mismatch_is_distinct_from_an_absent_anchor() {
+        let au = au(true, true, 60, 2, 1001, 30000);
+        let mut timing = AvcTiming::default();
+        assert_eq!(
+            timing.timestamp(&au, Some(90000), Some(83995)),
+            Err(VideoTimestampFailure::ExplicitDtsMismatch)
+        );
+        assert!(timing.timestamp(&au, Some(90000), Some(83994)).is_ok());
+    }
+
+    #[test]
+    fn annex_b_padding_does_not_change_sei_timestamp_or_hide_a_short_message() {
+        let mut input = au(true, true, 60, 2, 1001, 30000);
+        let next_nal = input
+            .windows(5)
+            .position(|window| window == [0, 0, 0, 1, 0x65])
+            .unwrap();
+        for padding in 0..=6 {
+            let mut padded = input.clone();
+            padded.splice(next_nal..next_nal, vec![0; padding]);
+            let result = AvcTiming::default().timestamp(&padded, Some(90000), Some(83994));
+            if padding < 2 {
+                assert_eq!(result.unwrap().pts, 90000);
+            } else {
+                assert_eq!(result, Err(VideoTimestampFailure::UnsupportedAnnexBPadding));
+            }
+        }
+        for suffix in [&[0, 0, 3][..], &[0, 0, 3, 0][..]] {
+            let mut escaped = input.clone();
+            escaped.splice(next_nal..next_nal, suffix.iter().copied());
+            assert_eq!(
+                AvcTiming::default().timestamp(&escaped, Some(90000), Some(83994)),
+                Err(VideoTimestampFailure::MalformedAvc)
+            );
+        }
+        for (tail, expected) in [
+            (&[0x80][..], Ok(90000)),
+            (
+                &[0x05, 0x02, 0x11][..],
+                Err(VideoTimestampFailure::MalformedAvc),
+            ),
+        ] {
+            let mut input = input.clone();
+            input.splice(
+                next_nal..next_nal,
+                [0, 0, 0, 1, 0x06, 0x80, 0x01, 0x11]
+                    .into_iter()
+                    .chain(tail.iter().copied()),
+            );
+            assert_eq!(
+                AvcTiming::default()
+                    .timestamp(&input, Some(90000), Some(83994))
+                    .map(|timestamp| timestamp.pts),
+                expected
+            );
+        }
+        for sei in [&[0x05, 0x01, 0x00][..], &[0x03, 0x00][..]] {
+            for trailing_bits in [None, Some(0x80)] {
+                let mut input = input.clone();
+                input.splice(
+                    next_nal..next_nal,
+                    [0, 0, 0, 1, 0x06]
+                        .into_iter()
+                        .chain(sei.iter().copied())
+                        .chain(trailing_bits),
+                );
+                let timestamp = AvcTiming::default()
+                    .timestamp(&input, Some(90000), Some(83994))
+                    .unwrap();
+                assert_eq!(timestamp.pts, 90000);
+            }
+        }
+        input.splice(next_nal..next_nal, [0, 0]);
+        let message_length = input
+            .windows(5)
+            .position(|window| window == [0, 0, 0, 1, 6])
+            .unwrap()
+            + 6;
+        input[message_length] = 0x7f;
+        assert_eq!(
+            AvcTiming::default().timestamp(&input, Some(90000), Some(83994)),
+            Err(VideoTimestampFailure::MalformedAvc)
+        );
+    }
+
+    #[test]
+    fn slice_pps_id_distinguishes_an_unreceived_set_from_invalid_syntax() {
+        for (pps_id, error) in [
+            (255, VideoTimestampFailure::MissingParameterSet),
+            (256, VideoTimestampFailure::MalformedAvc),
+        ] {
+            let mut bits = Bits(Vec::new());
+            bits.ue(0);
+            bits.ue(2);
+            bits.ue(pps_id);
+            let mut au = vec![0, 0, 1, 9, 0x10];
+            nal(&mut au, 0x65, &bits.finish());
+            assert_eq!(
+                AvcTiming::default().timestamp(&au, Some(90000), None),
+                Err(error)
+            );
+        }
+    }
+
+    #[test]
     fn delay_and_pts_wrap_and_fractional_ticks_keep_one_rational_anchor() {
         let mut timing = AvcTiming::default();
         let base = (1_u64 << 33) - 4;
@@ -666,6 +783,10 @@ pub(crate) mod tests {
         sei.extend(std::iter::repeat(255).take(size / 255));
         sei.push((size % 255) as u8);
         sei.extend(std::iter::repeat(0x55).take(size));
+        // 0x80で始まる通常メッセージをRBSP終端と取り違えない。
+        for _ in 0..16_384 {
+            sei.extend_from_slice(&[0x80, 0x01, 0x11]);
+        }
         sei.push(0x80);
         nal(&mut second, 6, &sei);
         assert_eq!(timing.timestamp(&second, None, None).unwrap().pts, 96006);

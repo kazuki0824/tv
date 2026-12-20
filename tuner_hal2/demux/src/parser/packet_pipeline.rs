@@ -12,6 +12,7 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_descrambler::DescramblerPid;
 use std::collections::BTreeMap;
+use std::io::Write;
 
 const PIPELINE_GENERATION_INITIAL: u64 = 0;
 
@@ -355,6 +356,10 @@ impl PipelinePesState {
     pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
         self.inner.take_drop_diagnostic()
     }
+
+    fn take_drop_generation_saturation(&mut self) -> bool {
+        self.inner.take_drop_generation_saturation()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -602,6 +607,7 @@ pub enum PipelineDiagnostic {
         pid: PacketPid,
         filter_id: i32,
         reason: PesDropReason,
+        drop_generation: u64,
     },
     ResidualBytesDrop,
     SourceFilterValidationFailure {
@@ -647,6 +653,8 @@ pub enum PipelineDiagnostic {
     AvAuthoritativeTimestampUnavailable {
         pid: PacketPid,
         filter_id: i32,
+        video_failure: Option<crate::VideoTimestampError>,
+        pes_pts_90khz: Option<u64>,
     },
     AvPayloadEmpty {
         pid: PacketPid,
@@ -784,8 +792,18 @@ impl PipelineDiagnostic {
         Self::AvSharedBackingMissing { pid, filter_id }
     }
 
-    pub fn av_authoritative_timestamp_unavailable(pid: PacketPid, filter_id: i32) -> Self {
-        Self::AvAuthoritativeTimestampUnavailable { pid, filter_id }
+    pub fn av_authoritative_timestamp_unavailable(
+        pid: PacketPid,
+        filter_id: i32,
+        video_failure: Option<crate::VideoTimestampError>,
+        pes_pts_90khz: Option<u64>,
+    ) -> Self {
+        Self::AvAuthoritativeTimestampUnavailable {
+            pid,
+            filter_id,
+            video_failure,
+            pes_pts_90khz,
+        }
     }
 
     pub fn av_payload_empty(pid: PacketPid, filter_id: i32) -> Self {
@@ -1369,29 +1387,47 @@ impl PacketPipeline {
                         matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
                     }),
                 );
-                if let Some((reason, _generation)) = self
-                    .pes_assemblers
-                    .get_mut(&(origin, pid, filter_id))
-                    .and_then(|state| state.take_drop_diagnostic())
-                {
-                    report.dropped_packets += 1;
-                    report
-                        .drop_reasons
-                        .push(PipelineDropReason::PesAssemblerOverflow);
-                    report
-                        .diagnostics
-                        .push(PipelineDiagnostic::PesAssemblerDrop {
-                            pid,
-                            filter_id,
-                            reason,
-                        });
-                    if reason == PesDropReason::AllocationFailed {
+                if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
+                    let mut counted_drop = None;
+                    while let Some((reason, drop_generation)) = state.take_drop_diagnostic() {
+                        if reason.counts_against_delivery() {
+                            counted_drop = Some(reason);
+                        }
                         report
-                            .generated_events
-                            .push(PipelineGeneratedEvent::FilterStatus {
+                            .diagnostics
+                            .push(PipelineDiagnostic::PesAssemblerDrop {
+                                pid,
                                 filter_id,
-                                status: crate::runtime::FilterStatusEvent::Overflow,
+                                reason,
+                                drop_generation,
                             });
+                    }
+                    if state.take_drop_generation_saturation() {
+                        // 診断先の書き込み失敗でPES配送を止めない。
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "diagnostic_counter_saturated counter=pes_drop_generation owner=PesAssembler pid={pid:?} filter_id={filter_id} origin={origin:?}"
+                        );
+                    }
+                    if let Some(reason) = counted_drop {
+                        report.dropped_packets += 1;
+                        let overflow = matches!(
+                            reason,
+                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
+                        );
+                        report.drop_reasons.push(if overflow {
+                            PipelineDropReason::PesAssemblerOverflow
+                        } else {
+                            PipelineDropReason::AssemblyDrop
+                        });
+                        if reason == PesDropReason::AllocationFailed {
+                            report
+                                .generated_events
+                                .push(PipelineGeneratedEvent::FilterStatus {
+                                    filter_id,
+                                    status: crate::runtime::FilterStatusEvent::Overflow,
+                                });
+                        }
                     }
                 }
                 for packet in packets {

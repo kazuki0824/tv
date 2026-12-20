@@ -28,6 +28,7 @@ import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
+import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -149,6 +150,13 @@ class TunerController(
         var started: Boolean = false,
     )
 
+    private class PendingSectionLoss(
+        val filter: Filter,
+        val tableId: Int?,
+        var count: Int = 0,
+        var lastDropNs: Long? = null,
+    )
+
     @Suppress("TooGenericExceptionCaught", "MaxLineLength")
     private inner class TunerSectionFilterHandle(
         override val pid: TsPid,
@@ -160,14 +168,43 @@ class TunerController(
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
         override val filterObjectCount: Int get() = artifacts.size
 
-        fun recordInputDeliveryLossIfCurrent(
-            ingest: SectionIngestController?,
+        private val pendingLosses = mutableListOf<PendingSectionLoss>()
+
+        fun enqueueInputDeliveryLoss(
+            filter: Filter,
             tableId: Int?,
+            actual: Boolean,
         ) {
-            // callback側ではowner専用のFilter集合を読まず、既存handleの閉鎖状態を使う。
-            if (released || closing) return
-            if (tuneAccepted && generation == tuneGeneration) {
-                ingest?.recordInputDeliveryLoss(pid, tableId)
+            // transport診断が区別する表だけを別扱いし、同じFilterの他の拒否はまとめる。
+            val diagnosticTable = if (actual || (pid == TsPid.SDT_BAT && tableId == SDT_OTHER)) tableId else null
+            synchronized(pendingLosses) {
+                if (released || closing) return
+                val schedule = pendingLosses.isEmpty()
+                val loss =
+                    pendingLosses.firstOrNull { it.filter === filter && it.tableId == diagnosticTable }
+                        ?: PendingSectionLoss(filter, diagnosticTable).also { pendingLosses.add(it) }
+                loss.count++
+                if (actual) loss.lastDropNs = System.nanoTime()
+                if (schedule) {
+                    try {
+                        sectionExecutor.executeControl { recordPendingInputDeliveryLosses() }
+                    } catch (error: RuntimeException) {
+                        pendingLosses.clear()
+                        throw error
+                    }
+                }
+            }
+        }
+
+        private fun recordPendingInputDeliveryLosses() {
+            val losses = synchronized(pendingLosses) { pendingLosses.toList().also { pendingLosses.clear() } }
+            val ingest = sectionIngestController ?: return
+            for (loss in losses) {
+                if (!released && isCurrentSectionFilter(pid, generation, loss.filter)) {
+                    if (ingest.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs)) {
+                        logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
+                    }
+                }
             }
         }
 
@@ -364,6 +401,17 @@ class TunerController(
     private var currentTune: ResolvedChannel? = null
 
     @Volatile private var tuneAccepted = false
+
+    private fun logFirstActualDeliveryLoss(
+        diagnostic: String,
+        generation: Long,
+    ) {
+        Log.d(
+            LogTags.TIS,
+            "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId sessionId=$tvInputSessionId " +
+                "tuneGeneration=$generation $diagnostic",
+        )
+    }
 
     @Volatile private var tuneGeneration: Long = 0L
     private var streamIdDiscovery: StreamIdDiscoveryOperation? = null
@@ -1201,6 +1249,7 @@ class TunerController(
                 currentTune = channel
                 this.eitPfActualOnly = eitPfActualOnly
                 if (channel?.uri != null) sectionFilterTargets = setOf(channel.serviceKey)
+                sectionIngestController?.resetActualDeliveryDiagnostics()
                 tuneAccepted = true
             },
             rollback = { resetBeforeTune() },
@@ -1484,6 +1533,10 @@ class TunerController(
         val generation = handle.generation
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
+        val actual =
+            (pid == TsPid.NIT && tableId == NIT_ACTUAL) ||
+                (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
+        val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData({
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
@@ -1496,7 +1549,7 @@ class TunerController(
                 ) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
-                        onSectionFromFilter(pid, section, generation, filter)
+                        onSectionFromFilter(pid, section, generation, filter, readNs)
                     }
 
                     SectionFilterPolicy.ReadDecision.SHORT_READ -> {
@@ -1515,7 +1568,7 @@ class TunerController(
                     }
                 }
             }) {
-                handle.recordInputDeliveryLossIfCurrent(ingest, tableId)
+                handle.enqueueInputDeliveryLoss(filter, tableId, actual)
             }
         }.onFailure { error ->
             if (!released) {
@@ -1809,9 +1862,30 @@ class TunerController(
         section: ByteArray,
         generation: Long,
         filter: Filter,
+        readNs: Long?,
     ) {
         if (!isCurrentSectionFilter(pid, generation, filter)) return
-        onSectionOnController(pid, section, generation)
+        onSectionOnController(pid, section, generation, readNs)
+    }
+
+    private fun ingestSiSection(
+        pid: TsPid,
+        section: ByteArray,
+        generation: Long,
+        readNs: Long?,
+    ): SiIngestResult? {
+        val startNs = if (readNs != null) System.nanoTime() else 0L
+        val result = sectionIngestController?.onSection(pid, section)
+        if (readNs != null) {
+            val endNs = System.nanoTime()
+            Log.d(
+                LogTags.TIS,
+                "SI_SECTION sessionId=$tvInputSessionId generation=$generation pid=${pid.value} " +
+                    "tableId=${section.first().toInt()} readNs=$readNs waitNs=${startNs - readNs} " +
+                    "ingestNs=${endNs - startNs} status=${result?.status}",
+            )
+        }
+        return result
     }
 
     @Suppress("MaxLineLength")
@@ -1819,6 +1893,7 @@ class TunerController(
         pid: TsPid,
         section: ByteArray,
         generation: Long = tuneGeneration,
+        readNs: Long? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
@@ -1828,7 +1903,7 @@ class TunerController(
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
-                val result = sectionIngestController?.onSection(pid, section)
+                val result = ingestSiSection(pid, section, generation, readNs)
                 val accepted = result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK
                 retireCaptionInputsAfterPmt(pid, section, accepted)
                 var registrationSnapshot: ServiceRegistrationSnapshot? = null
@@ -2516,7 +2591,9 @@ class TunerController(
 
     companion object {
         private const val PMT: Byte = 0x02
+        private const val NIT_ACTUAL = 0x40
         private const val SDT_ACTUAL: Byte = 0x42
+        private const val SDT_OTHER = 0x46
         private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
         private val initialSectionPids =
             setOf(

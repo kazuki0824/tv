@@ -173,7 +173,7 @@ jobs:
           assert startup.get("skipped", "0") == "0", startup.attrib
           playback_report = report.with_name("TEST-com.maleicacid.tvinput.tis.PlaybackFilterAdmissionTest.xml")
           playback = ET.parse(playback_report).getroot()
-          assert playback.get("tests") == "73", playback.attrib
+          assert playback.get("tests") == "74", playback.attrib
           assert playback.get("failures") == "0" and playback.get("errors") == "0", playback.attrib
           assert playback.get("skipped", "0") == "0", playback.attrib
           for case in playback.findall("testcase"):
@@ -183,7 +183,7 @@ jobs:
           assert resolver.get("failures") == "0" and resolver.get("errors") == "0", resolver.attrib
           assert resolver.get("skipped", "0") == "0", resolver.attrib
           lease = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.xml")).getroot()
-          assert lease.get("tests") == "17", lease.attrib
+          assert lease.get("tests") == "19", lease.attrib
           assert lease.get("failures") == "0" and lease.get("errors") == "0", lease.attrib
           assert lease.get("skipped", "0") == "0", lease.attrib
           for case in lease.findall("testcase"):

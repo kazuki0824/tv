@@ -45,6 +45,9 @@ class SectionIngestController(
         private set
 
     private val droppedByPid = linkedMapOf<TsPid, Int>()
+    private var nitActualDroppedCount = 0
+    private var nitLastActualDropNs: Long? = null
+    private var sdtLastActualDropNs: Long? = null
     private var sdtActualReadCount = 0
     private var sdtOtherReadCount = 0
     private var sdtActualDroppedCount = 0
@@ -56,11 +59,20 @@ class SectionIngestController(
         inputDeliveryLossCount = 0
         filterOverflowCount = 0
         droppedByPid.clear()
+        resetActualDeliveryDiagnostics()
         sdtActualReadCount = 0
         sdtOtherReadCount = 0
-        sdtActualDroppedCount = 0
         sdtOtherDroppedCount = 0
         counters.clear()
+    }
+
+    // スキャン中も選局ごとにactualの受付拒否を測り、走査全体の喪失数は差分集計に残す。
+    @Synchronized
+    fun resetActualDeliveryDiagnostics() {
+        nitActualDroppedCount = 0
+        nitLastActualDropNs = null
+        sdtActualDroppedCount = 0
+        sdtLastActualDropNs = null
     }
 
     // 正常長のSDTを既存controller所有者がFilter実体・世代照合後、解析前に観測する。
@@ -83,15 +95,31 @@ class SectionIngestController(
     fun recordInputDeliveryLoss(
         pid: TsPid? = null,
         tableId: Int? = null,
-    ) {
-        inputDeliveryLossCount++
-        if (pid != null) droppedByPid[pid] = (droppedByPid[pid] ?: 0) + 1
+        count: Int = 1,
+        lastDropNs: Long? = null,
+    ): Boolean {
+        var firstActualDrop = false
+        inputDeliveryLossCount += count
+        if (pid != null) droppedByPid[pid] = (droppedByPid[pid] ?: 0) + count
+        if (pid == WellKnownSectionPid.NIT && tableId == 0x40) {
+            firstActualDrop = nitActualDroppedCount == 0
+            nitActualDroppedCount += count
+            nitLastActualDropNs = lastDropNs ?: System.nanoTime()
+        }
         if (pid == WellKnownSectionPid.SDT_BAT) {
             when (tableId) {
-                0x42 -> sdtActualDroppedCount++
-                0x46 -> sdtOtherDroppedCount++
+                0x42 -> {
+                    firstActualDrop = sdtActualDroppedCount == 0
+                    sdtActualDroppedCount += count
+                    sdtLastActualDropNs = lastDropNs ?: System.nanoTime()
+                }
+
+                0x46 -> {
+                    sdtOtherDroppedCount += count
+                }
             }
         }
+        return firstActualDrop
     }
 
     // SDK FilterのoverflowはControllerの入場拒否と別の入力喪失として観測する。
@@ -102,6 +130,26 @@ class SectionIngestController(
 
     @Synchronized
     fun transportLossSnapshot() = SectionTransportLossSnapshot(inputDeliveryLossCount, filterOverflowCount)
+
+    @Suppress("MagicNumber")
+    @Synchronized
+    fun nitDeliveryDiagnostic(): String {
+        val pid = WellKnownSectionPid.NIT
+        val actual = counters[Triple(pid, 0x40, SiStatus.OK)]?.accepted ?: 0
+        val other = counters[Triple(pid, 0x41, SiStatus.OK)]?.accepted ?: 0
+        return "nitActualAccepted=$actual nitOtherAccepted=$other nitPidDropped=${droppedByPid[pid] ?: 0} " +
+            nitActualLossDiagnostic()
+    }
+
+    private fun nitActualLossDiagnostic(): String =
+        "nitActualDropped=$nitActualDroppedCount " +
+            "nitLastActualDropNs=$nitLastActualDropNs"
+
+    private fun sdtActualLossTimestamp(): String = sdtLastActualDropNs?.let { " sdtLastActualDropNs=$it" }.orEmpty()
+
+    @Synchronized
+    internal fun actualDeliveryLossDiagnostic(): String =
+        nitActualLossDiagnostic() + " sdtActualDropped=$sdtActualDroppedCount" + sdtActualLossTimestamp()
 
     @Suppress("MagicNumber")
     @Synchronized
@@ -117,7 +165,8 @@ class SectionIngestController(
                 .sumOf { it.value.accepted }
         return "sdtActualAccepted=$actual sdtOtherAccepted=$other sdtPidDropped=${droppedByPid[pid] ?: 0} " +
             "sdtActualRead=$sdtActualReadCount sdtOtherRead=$sdtOtherReadCount " +
-            "sdtActualDropped=$sdtActualDroppedCount sdtOtherDropped=$sdtOtherDroppedCount"
+            "sdtActualDropped=$sdtActualDroppedCount sdtOtherDropped=$sdtOtherDroppedCount" +
+            sdtActualLossTimestamp()
     }
 
     private val counters = linkedMapOf<Triple<TsPid, Int, Int>, MutableCounter>()

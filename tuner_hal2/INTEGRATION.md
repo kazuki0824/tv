@@ -441,6 +441,14 @@ adb shell dumpsys android.hardware.tv.tuner.ITuner/default
 機器障害、受信読み取り障害、FMQ配送障害、コールバック障害等の正本設計が要求するケースについて、このコマンドで対応するtyped診断または取得失敗が観測できることを実機確認する。Soongの`maleicacid_tuner_hal2_aidl_service_test`はBinder取得入口と診断snapshot接続を検査するが、ホストCIの成功だけでAndroid上のBinder接続・実機取得を確認済みとは扱わない。
 
 
+## 映像PES破棄と時刻欠落の切り分け
+
+Tuner HALのdumpの `PacketPipelineDiagnosticRecord` をdemux世代・PID・filter IDで照合する。
+
+- `PesAssemblerDrop` の `MalformedPes` は当該ヘッダーの異常。`MalformedNextPes` は次の開始を確定できず直前の長さ未指定PESも破棄した場合で、`discarded_pts_90khz` は直前の検証済みPTSを示す。`MalformedBufferedPes(PacketLength)` は次の開始時に破棄した旧PESが短い宣言長まで到達していた場合。次の配送の破棄数や時刻対応には影響しない。`drop_generation` はそのassembler内の破棄通番であり、再生成をまたぐ累計には使えない。
+- `AvAuthoritativeTimestampUnavailable` の `video_failure` と `pes_pts_90khz（今回入力したPES）と au_pts_90khz（時刻付けに失敗したAU）` は映像時刻の確定に失敗した理由と入力PESのPTS。AVCではPESとアクセスユニットが一対一とは限らない。 `UnsupportedAnnexBPadding` は、SEIの構文を確認できたもののAnnex Bの末尾ゼロで従来の時刻算出を継続できない場合。
+- 履歴は有界で、dump間で失われた記録の内訳や、個々の破棄の正確な時刻は復元できない。
+
 ## 実AVCキャプチャのAU境界・PTS回帰
 
 `demux/src/av/video_timestamp.rs` の `captured_transport_frames_have_individual_timestamps` は `#[ignore]` であり、通常のhost CIの成功件数へ含めない。
@@ -458,4 +466,4 @@ AVC_CAPTURE_PATH=/absolute/path/capture.ts cargo +1.81.0 test \
 
 実行ログで対象の試験名と**1件実行**を確認する。0件実行を成功証跡にしない。
 
-固定captureの期待値は完成AU 119件と最初の出力前の `MissingAnchor` 1件で、末尾の未確定AUは含めない。各AUについて、各payloadのAUDが1件、明示PTSを持たないAUの存在、全隣接AUの33-bit wrapを考慮したPTS差`6006`である。実行ログの対象名・実行件数・pass/fail、frames/failures出力を保存し、使用fixtureと対応付ける。これは実キャプチャによるproducer単体回帰であり、実機MediaSync/Codecのnative待機・最終描画、およびscan停止後のHAL worker→Framework/TRM→Frontend再取得を証明する試験ではない。これらは各実機統合手順に沿って別途確認する。
+固定captureの期待値は完成AU 119件と最初の出力前の `MissingParameterSet` 1件（AUのPTSは `2929240955`、90 kHz単位）で、末尾の未確定AUは含めない。各AUについて、各payloadのAUDが1件、明示PTSを持たないAUの存在、全隣接AUの33-bit wrapを考慮したPTS差`6006`である。実行ログの対象名・実行件数・pass/fail、frames/failures出力を保存し、使用fixtureと対応付ける。これは実キャプチャによるproducer単体回帰であり、実機MediaSync/Codecのnative待機・最終描画、およびscan停止後のHAL worker→Framework/TRM→Frontend再取得を証明する試験ではない。これらは各実機統合手順に沿って別途確認する。

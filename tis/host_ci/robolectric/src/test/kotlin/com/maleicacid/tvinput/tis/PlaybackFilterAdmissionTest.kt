@@ -319,6 +319,19 @@ class PlaybackFilterAdmissionTest {
                 val expected =
                     if (surfaceReady) TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING else TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN
                 assertEquals(listOf(expected), reasons)
+                if (surfaceReady) {
+                    fixture.runReservation()
+                    val retry =
+                        ShadowLog.getLogsForTag(LogTags.TIS).map { it.msg }.filter {
+                            it.startsWith("PLAYBACK_RETRY ") && "generation=7 reason=COMPRESSED_INPUT_LOSS" in it
+                        }
+                    assertEquals(
+                        listOf("scheduled", "timer", "owner", "eligible"),
+                        retry.map { it.substringAfter("stage=").substringBefore(' ') },
+                    )
+                    assertTrue("delayMs=300" in retry.first())
+                    assertTrue("ownerWaitMs=" in retry[2])
+                }
             }
         }
     }
@@ -497,11 +510,17 @@ class PlaybackFilterAdmissionTest {
             assertFalse(fixture.hasReservation())
             assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
         }
+        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
         RetryFixture().use { fixture ->
             fixture.failAndSchedule(7L)
             assertTrue(fixture.hasReservation())
             fixture.detachSurface()
             fixture.runReservation()
+            assertTrue(
+                ShadowLog.getLogsForTag(LogTags.TIS).any {
+                    "generation=7 reason=FIRST_FRAME_TIMEOUT stage=skipped cause=surface_invalid" in it.msg
+                },
+            )
             assertEquals(PlaybackStartState.Failed(fixture.signature, 7L), fixture.state())
         }
     }
@@ -1908,8 +1927,32 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    private fun assertVideoInputTiming() {
+        val logs = ShadowLog.getLogsForTag(LogTags.TIS)
+
+        fun fields(event: String): Map<String, String> =
+            logs
+                .single { it.msg.startsWith("$event ") }
+                .msg
+                .split(' ')
+                .drop(1)
+                .associate { it.substringBefore('=') to it.substringAfter('=') }
+        val queued = fields("PLAYBACK_CODEC_INPUT_QUEUE")
+        val returned = fields("PLAYBACK_CODEC_INPUT_RETURN")
+        for (key in listOf("sessionId", "generation", "index", "queueStartedNs", "queueUs")) {
+            assertEquals(queued.getValue(key), returned.getValue(key), key)
+        }
+        for (key in listOf("queueUs", "pendingNs", "workerWaitNs", "ownerAfterQueueNs")) {
+            assertTrue(queued.getValue(key).toLong() >= 0L, key)
+        }
+        for (key in listOf("returnNs", "ownerWaitNs")) {
+            assertTrue(returned.getValue(key).toLong() >= 0L, key)
+        }
+    }
+
     @Test
     fun codecBlockModelCallbackReportsVideoInputOutputAndRenderedFrameSeparately() {
+        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
@@ -1930,6 +1973,7 @@ class PlaybackFilterAdmissionTest {
             // Codecが同じ入力indexを返すまではHALの共有slotを再利用させない。
             returnCodecInputAndAwaitEventRelease(codec, packet)
             fixture.drain()
+            assertVideoInputTiming()
             assertEquals(1, Shadow.extract<NativeMediaEvent>(packet).releases)
             assertEquals(
                 1,
@@ -2493,16 +2537,61 @@ class PlaybackFilterAdmissionTest {
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
-            fixture.withVideoInputWaiting(codec) {
+            fixture.withVideoInputWaiting(codec) { resume ->
                 val completed = CountDownLatch(1)
                 fixture.executor.executeControl { completed.countDown() }
                 assertTrue(completed.await(2, TimeUnit.SECONDS), "映像native入力の待機中も制御処理が進むこと")
                 val detail = fixture.executor.callControl(5_000L) { pendingInputDiagnostic(fixture) }
                 assertTrue(detail.contains("submittingSamples=1"))
-                assertTrue(detail.contains("submissionDone=false"))
+                assertInputSubmissionDiagnostic(detail, false, "CODEC_CALL", hasCallAge = true)
+                assertTrue(detail.substringAfter("submissionAgeNs=").substringBefore(' ').toLong() >= 0L)
                 assertTrue(detail.contains("sampleLimitExceeded=true"))
                 assertTrue(detail.contains("byteLimitExceeded=false"))
                 assertTrue(detail.contains("generation=7"))
+                assertTrue(detail.contains("inboundInputCallbacks=0 "))
+                assertTrue(detail.contains("callbackAgeNs=null"))
+                fixture.executor.callControl(5_000L) {
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                    val submission = ReflectionHelpers.getField<Any>(decoder, "inputSubmission")
+                    val future = ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(submission, "completed")
+                    resume.countDown()
+                    future.get(2, TimeUnit.SECONDS)
+                    assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), true, "OWNER_PENDING", hasCallAge = true)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun videoInputLossReportsTheStageBeforeReleasingTheRejectedEvent() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            fixture.withVideoInputWaiting(codec) { resume ->
+                val rejected = mappedMediaEvent()
+                val event = Shadow.extract<NativeMediaEvent>(rejected)
+                val future =
+                    fixture.executor.callControl(5_000L) {
+                        val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                        val budget = ReflectionHelpers.getField<Any>(decoder, "budget")
+                        val pending = ReflectionHelpers.getField<Any>(budget, "pending")
+                        ReflectionHelpers.setField(pending, "maxSamples", 1)
+                        val submission = ReflectionHelpers.getField<Any>(decoder, "inputSubmission")
+                        ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(submission, "completed")
+                    }
+                val released = CountDownLatch(1)
+                event.onRelease = {
+                    resume.countDown()
+                    future.get(5, TimeUnit.SECONDS)
+                    released.countDown()
+                }
+                val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "videoFilter")
+                deliver(filter, rejected)
+                assertTrue(released.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val log = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("PLAYBACK_INPUT_LOSS ") }
+                assertInputSubmissionDiagnostic(log.msg.substringAfter("detail="), false, "CODEC_CALL", hasCallAge = true)
+                assertEquals(1, event.releases)
             }
         }
     }
@@ -3346,6 +3435,9 @@ class PlaybackFilterAdmissionTest {
                 fixture.executor.callControl(5_000L) {
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
                     assertTrue(ReflectionHelpers.getField<Any?>(decoder, "inputSubmission") != null)
+                    if (!nativeStarted) {
+                        assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), false, "WORKER_PENDING", hasCallAge = false)
+                    }
                 }
                 if (nativeStarted) assertTrue(entered.await(5, TimeUnit.SECONDS))
                 fixture.executor.callControl(10_000L) { fixture.pipeline.stop() }
@@ -3422,9 +3514,25 @@ class PlaybackFilterAdmissionTest {
             .invoke(decoder, sample, budget) as String
     }
 
+    private fun assertInputSubmissionDiagnostic(
+        detail: String,
+        done: Boolean,
+        stage: String,
+        hasCallAge: Boolean,
+    ) {
+        val fields = detail.split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals(done.toString(), fields["submissionDone"])
+        assertEquals(stage, fields["submissionStage"])
+        if (hasCallAge) {
+            assertTrue((fields["codecCallAgeNs"]?.toLongOrNull() ?: -1L) >= 0L)
+        } else {
+            assertEquals("null", fields["codecCallAgeNs"])
+        }
+    }
+
     private fun Fixture.withVideoInputWaiting(
         codec: MediaCodec,
-        action: () -> Unit,
+        action: (CountDownLatch) -> Unit,
     ) {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -3437,7 +3545,7 @@ class PlaybackFilterAdmissionTest {
             deliver(avFilter(false), mappedMediaEvent())
             postCodecCallback(codec, 1, 0, null)
             assertTrue(entered.await(5, TimeUnit.SECONDS), "本番の入力経路がnative境界へ到達すること")
-            action()
+            action(resume)
         } finally {
             resume.countDown()
             drain()

@@ -63,24 +63,20 @@ class TunerSectionSourceDiagnosticTest {
 
     private fun checkDeliveryLoss(retune: Boolean) {
         Fixture(retune).use { fixture ->
-            val entered = CountDownLatch(1)
-            val resume = CountDownLatch(1)
-            fixture.executor.executeControl {
-                entered.countDown()
-                check(resume.await(5, TimeUnit.SECONDS))
-            }
+            // 診断用controlは実行できる状態で、配送用のdata枠だけを埋める。
+            val slots: Semaphore = ReflectionHelpers.getField(fixture.executor, "pendingDataSlots")
+            val permits = slots.availablePermits()
+            check(permits > 0 && slots.tryAcquire(permits))
             try {
-                check(entered.await(5, TimeUnit.SECONDS))
-                // この試験は容量値ではなく、満杯時の旧Filter/旧世代の診断隔離を検査する。
-                val slots: Semaphore = ReflectionHelpers.getField(fixture.executor, "pendingDataSlots")
-                repeat(slots.availablePermits()) { fixture.executor.executeData {} }
                 // close前に読み出し済みで、配送だけが後着するcallbackを再現する。
                 fixture.deliver(fixture.stale)
+                fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
                 check(fixture.ingest.inputDeliveryLossCount == 0)
                 fixture.deliver(fixture.current)
+                fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
                 check(fixture.ingest.inputDeliveryLossCount == 1)
             } finally {
-                resume.countDown()
+                slots.release(permits)
             }
         }
     }

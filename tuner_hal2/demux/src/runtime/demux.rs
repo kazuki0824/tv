@@ -4435,11 +4435,13 @@ impl DemuxRuntime {
             let Some(filter) = self.filters.get_mut(&filter_id) else {
                 continue;
             };
+            let pes_pts_90khz = packet.pts_90khz;
             let payloads = match filter.prepare_av_media_payloads(packet, origin) {
                 Ok(payloads) => payloads,
-                Err(super::filter::AvTimestampFailure::Video(
-                    crate::av::VideoTimestampFailure::AllocationFailed,
-                )) => {
+                Err(super::filter::AvTimestampFailure::Video(crate::av::VideoTimestampError {
+                    reason: crate::av::VideoTimestampFailure::AllocationFailed,
+                    ..
+                })) => {
                     report
                         .generated_events
                         .push(PipelineGeneratedEvent::FilterStatus {
@@ -4453,10 +4455,17 @@ impl DemuxRuntime {
                         ));
                     continue;
                 }
-                Err(_) => {
+                Err(failure) => {
+                    let video_failure = match failure {
+                        super::filter::AvTimestampFailure::Video(error) => Some(error),
+                        super::filter::AvTimestampFailure::Audio(_) => None,
+                    };
                     report.diagnostics.push(
-                        crate::packet_pipeline::PipelineDiagnostic::av_authoritative_timestamp_unavailable(
-                            pid, filter_id,
+                        PipelineDiagnostic::av_authoritative_timestamp_unavailable(
+                            pid,
+                            filter_id,
+                            video_failure,
+                            pes_pts_90khz,
                         ),
                     );
                     continue;
@@ -4641,8 +4650,9 @@ impl DemuxRuntime {
             // 同じPIDでも汎用PES filterの局所失敗でAVの時刻対応を失効させない。
             let assembly_gap = diagnostics.iter().any(|diagnostic| {
                 matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
-                    pid: diagnostic_pid, filter_id: diagnostic_filter, ..
-                } if *diagnostic_pid == pid && diagnostic_filter == filter_id)
+                    pid: diagnostic_pid, filter_id: diagnostic_filter, reason, ..
+                } if *diagnostic_pid == pid && diagnostic_filter == filter_id
+                    && reason.counts_against_delivery())
             });
             if (timeline_gap || assembly_gap)
                 && filter

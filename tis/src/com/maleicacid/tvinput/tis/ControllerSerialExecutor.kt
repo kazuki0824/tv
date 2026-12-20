@@ -46,9 +46,12 @@ internal class ControllerSerialExecutor(
         val sampledPeak = AtomicInteger()
     }
 
+    // data枠の拒否は受付時点で計上する。Filter・選局への帰属はowner側の診断と別。
+    internal fun dataCapacityRejectionCount(): Long = dataCapacityRejections.get()
+
     private fun totals(): MetricsTotals =
         MetricsTotals(
-            rejected = dataCapacityRejections.get(),
+            rejected = dataCapacityRejectionCount(),
             dataFinished = dataTasksFinished.get(),
             dataNanos = dataOwnerNanos.get(),
             controlFinished = controlTasksFinished.get(),
@@ -138,7 +141,7 @@ internal class ControllerSerialExecutor(
     // 生涯累積の診断。Semaphore残数の後読みは厳密な瞬間ピークではない。
     fun metricsSnapshot(): String =
         "scope=executorLifetime dataInFlightPeakSampled=${inFlightPeak.get()} " +
-            "dataCapacityRejections=${dataCapacityRejections.get()} dataTasksFinished=${dataTasksFinished.get()} " +
+            "dataCapacityRejections=${dataCapacityRejectionCount()} dataTasksFinished=${dataTasksFinished.get()} " +
             "dataOwnerTotalUs=${dataOwnerNanos.get() / NANOS_PER_MICROSECOND} " +
             "dataOwnerMaxUs=${dataOwnerMaxNanos.get() / NANOS_PER_MICROSECOND} " +
             "controlTasksFinished=${controlTasksFinished.get()} " +
