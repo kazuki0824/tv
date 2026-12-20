@@ -11,7 +11,6 @@ rust_library {
     crate_root: "src/core.rs",
     srcs: [
         "src/core.rs",
-        "src/core/arib_jis_x0208_table.rs",
         "src/core/arib_jis_x0213_table.rs",
         "src/core/arib_jis_x0213.bin",
         "src/core/arib_extended_graphic_table.rs",
@@ -71,7 +70,6 @@ rust_test {
     crate_root: "src/core.rs",
     srcs: [
         "src/core.rs",
-        "src/core/arib_jis_x0208_table.rs",
         "src/core/arib_jis_x0213_table.rs",
         "src/core/arib_jis_x0213.bin",
         "src/core/arib_extended_graphic_table.rs",

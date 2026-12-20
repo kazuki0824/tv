@@ -1,4 +1,3 @@
-include!("arib_jis_x0208_table.rs");
 include!("arib_jis_x0213_table.rs");
 include!("arib_extended_graphic_table.rs");
 
@@ -618,9 +617,7 @@ fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeEr
 
 fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> Option<&'static str> {
     let text = match set {
-        GraphicSet::Kanji(KanjiSet::Legacy) => map_jis_x0208(first, second),
-        GraphicSet::Kanji(KanjiSet::Plane1) => return map_jis_x0213(0, first, second),
-        GraphicSet::Kanji(KanjiSet::Plane2) => return map_jis_x0213(1, first, second),
+        GraphicSet::Kanji(set) => return map_jis_kanji(set, first, second),
         GraphicSet::AdditionalSymbols => map_arib_additional_symbol(first, second),
         _ => return None,
     };
@@ -749,8 +746,50 @@ mod tests {
     #[test]
     fn arib_string_accepts_jis_x0208_esc_dollar_paren_b() {
         let bytes = [0x1b, b'$', b'(', b'B', 0x46, 0x7c];
-        let out = decode_arib_string_lossy(&bytes).0;
-        assert!(!out.is_empty());
+        assert_eq!(decode_arib_string(&bytes).unwrap(), "日");
+    }
+
+    #[test]
+    fn legacy_kanji_shares_the_plane_one_table_only_for_legacy_code_points() {
+        for designation in [b'B', b'@', b'9'] {
+            let bytes = [
+                0x1b,
+                b'$',
+                designation,
+                0x21,
+                0x31,
+                0x21,
+                0x3d,
+                0x21,
+                0x6f,
+                0x46,
+                0x7c,
+            ];
+            assert_eq!(decode_arib_string(&bytes).unwrap(), "￣―￥日");
+        }
+        assert_eq!(
+            decode_arib_string(b"\x1b$9\x2e\x21\x2e\x22").unwrap(),
+            "俱𠀋"
+        );
+        for designation in [b'B', b'@'] {
+            // [2004] と [2000] の追加区点を旧JISの割当に含めない。
+            let bytes = [0x1b, b'$', designation, 0x2e, 0x21, 0x2e, 0x22];
+            assert_eq!(
+                decode_arib_string(&bytes),
+                Err(AribStringDecodeError::UnassignedGraphic)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(&bytes);
+            assert_eq!(decoded, "��");
+            assert_eq!(diagnostic.replacement_count, 2);
+            assert_eq!(
+                diagnostic
+                    .entries
+                    .iter()
+                    .map(|entry| entry.offset)
+                    .collect::<Vec<_>>(),
+                [3, 5]
+            );
+        }
     }
 
     #[test]

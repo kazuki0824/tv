@@ -11,6 +11,7 @@ const SIDE: usize = 94;
 const CELL_BYTES: usize = 6;
 const ROW_BYTES: usize = SIDE * CELL_BYTES;
 const PLANE_BYTES: usize = SIDE * ROW_BYTES;
+const LEGACY_MASK_BYTES: usize = (SIDE * SIDE).div_ceil(8);
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -19,6 +20,7 @@ fn main() {
     };
     let source = fs::read_to_string(source).expect("read Project X0213 mapping");
     let mut table = vec![0; 2 * PLANE_BYTES];
+    let mut legacy_mask = [0u8; LEGACY_MASK_BYTES];
     let mut count = [0; 2];
     for line in source.lines().filter(|line| !line.starts_with('#')) {
         let (key, rest) = line.split_once('\t').expect("JIS position column");
@@ -38,9 +40,16 @@ fn main() {
         let position = u16::from_str_radix(position, 16).expect("JIS position");
         let [row, column] = position.to_be_bytes();
         assert!((0x21..=0x7e).contains(&row) && (0x21..=0x7e).contains(&column));
-        let index = plane * PLANE_BYTES
-            + usize::from(row - 0x21) * ROW_BYTES
-            + usize::from(column - 0x21) * CELL_BYTES;
+        let cell = usize::from(row - 0x21) * SIDE + usize::from(column - 0x21);
+        let index = plane * PLANE_BYTES + cell * CELL_BYTES;
+        // 第1面の割当のうち、JIS X 0213で追加した区点を旧JISの割当から除く。
+        if plane == 0
+            && !rest
+                .split_ascii_whitespace()
+                .any(|note| matches!(note, "[2000]" | "[2004]"))
+        {
+            legacy_mask[cell / 8] |= 1 << (cell % 8);
+        }
         let fullwidth = rest
             .split_once("Fullwidth: U+")
             .and_then(|(_, tail)| tail.split_whitespace().next())
@@ -65,6 +74,13 @@ fn main() {
         count[plane] += 1;
     }
     assert_eq!(count, [8797, 2436]);
+    assert_eq!(
+        legacy_mask
+            .iter()
+            .map(|byte| byte.count_ones())
+            .sum::<u32>(),
+        6879
+    );
     // 第1面は全行を使い、第2面は割当済みの行だけを格納する。
     let (plane1, plane2) = table.split_at(PLANE_BYTES);
     let mut plane2_index = [u8::MAX; SIDE];
@@ -79,5 +95,6 @@ fn main() {
     let mut data = plane1.to_vec();
     data.extend_from_slice(&plane2_index);
     data.extend(rows);
+    data.extend_from_slice(&legacy_mask);
     fs::write(destination, data).expect("write binary mapping table");
 }
