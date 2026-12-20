@@ -1045,7 +1045,7 @@ class NativeAribSiParserCasDiscoveryTest {
                         0xf0,
                         0x00,
                         0x00,
-                        0x01,
+                        0x22,
                         0xc1,
                         0x00,
                         0x00,
