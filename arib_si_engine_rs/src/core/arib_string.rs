@@ -390,7 +390,7 @@ fn decode_arib_string_with_policy(
     let width_limit = limits.standard_chars.saturating_mul(2);
     let mut remaining_width = width_limit;
     let mut reset_width_at = limits.reset_width_at;
-    let mut width_exceeded = false;
+    let mut hidden_from = None;
     let mut remaining_line_breaks = limits.line_breaks;
     let mut state = InvocationState::default();
     let mut out = String::new();
@@ -398,19 +398,15 @@ fn decode_arib_string_with_policy(
     let mut index = 0usize;
     while index < input_prefix.len() {
         if let Some(boundary) = reset_width_at {
-            if width_exceeded {
-                diagnostic.limit_preview(index);
-                index = boundary;
-            }
             if index >= boundary {
+                if let Some(end) = hidden_from.take() {
+                    diagnostic.limit_preview(end);
+                }
                 remaining_width = width_limit;
                 reset_width_at = None;
-                width_exceeded = false;
             }
         }
-        if index == input_prefix.len()
-            || (reset_width_at.is_none() && (remaining_width == 0 || width_exceeded))
-        {
+        if reset_width_at.is_none() && (remaining_width == 0 || hidden_from.is_some()) {
             break;
         }
         let fragment_cut = limits
@@ -421,26 +417,30 @@ fn decode_arib_string_with_policy(
         let byte = bytes[index];
         // 図形文字・SP・置換に同じ幅を使う。正常な制御は表示幅を消費しない。
         let width = if state.middle_size { 1 } else { 2 };
+        let token_start = index;
+        let hidden = hidden_from.is_some();
+        let resume_in_next_fragment = reset_width_at.is_some();
         let mut consume_width = || {
+            if hidden_from.is_some() {
+                return false;
+            }
             let Some(remaining) = remaining_width.checked_sub(width) else {
-                width_exceeded = true;
+                hidden_from = Some(token_start);
                 return false;
             };
             remaining_width = remaining;
             true
         };
-        if matches!(byte, 0x19 | 0x1d | 0x20..=0x7e | 0xa1..=0xfe) && !consume_width() {
-            continue;
-        }
         match byte {
             0x00 => {}
-            0x0d => {
+            0x0d if !hidden => {
                 let Some(remaining) = remaining_line_breaks.checked_sub(1) else {
                     break;
                 };
                 remaining_line_breaks = remaining;
                 out.push('\n');
             }
+            0x0d => {}
             0x0e => state.gl = GraphicSlot::G1, // LS1
             0x0f => state.gl = GraphicSlot::G0, // LS0
             0x1b => {
@@ -460,7 +460,11 @@ fn decode_arib_string_with_policy(
                 };
                 if let Err(error) = result {
                     if !consume_width() {
-                        continue;
+                        if resume_in_next_fragment {
+                            index += consumed;
+                            continue;
+                        }
+                        break;
                     }
                     if error_policy == ErrorPolicy::Strict {
                         return Err(AribStringDecodeFailure {
@@ -483,7 +487,13 @@ fn decode_arib_string_with_policy(
                 }
                 index += consumed - 1;
             }
-            0x20 => out.push(' '),
+            0x20 => {
+                if consume_width() {
+                    out.push(' ');
+                } else if !resume_in_next_fragment {
+                    break;
+                }
+            }
             0x89 => state.middle_size = true,
             0x8a => state.middle_size = false,
             0x9b => {
@@ -497,8 +507,16 @@ fn decode_arib_string_with_policy(
                         continue;
                     }
                     Err(error) => {
+                        let consumed = match error {
+                            CsiError::Malformed(consumed) => consumed,
+                            CsiError::IncompleteAtEnd => bytes.len() - index,
+                        };
                         if !consume_width() {
-                            continue;
+                            if resume_in_next_fragment {
+                                index += consumed;
+                                continue;
+                            }
+                            break;
                         }
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeFailure {
@@ -506,10 +524,6 @@ fn decode_arib_string_with_policy(
                                 offset: index,
                             });
                         }
-                        let consumed = match error {
-                            CsiError::Malformed(consumed) => consumed,
-                            CsiError::IncompleteAtEnd => bytes.len() - index,
-                        };
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
                         diagnostic.record_entry(
@@ -533,6 +547,7 @@ fn decode_arib_string_with_policy(
                     _ => (state.gl, 0, false, "GL"),
                 };
                 let offset = index + shift;
+                let output_start = out.len();
                 let consumed = match decode_graphic(
                     &mut out,
                     state.graphic_set(slot),
@@ -540,9 +555,16 @@ fn decode_arib_string_with_policy(
                     right,
                     state.middle_size,
                 ) {
-                    Ok(consumed) => consumed,
+                    Ok(consumed) => {
+                        if !consume_width() {
+                            out.truncate(output_start);
+                            if !resume_in_next_fragment {
+                                break;
+                            }
+                        }
+                        consumed
+                    }
                     Err((AribStringDecodeError::TruncatedGraphic, _)) if clipped_fragment => {
-                        remaining_width += width;
                         if fragment_cut.is_none() {
                             break;
                         }
@@ -550,6 +572,13 @@ fn decode_arib_string_with_policy(
                         continue;
                     }
                     Err((error, consumed)) => {
+                        if !consume_width() {
+                            if resume_in_next_fragment {
+                                index = offset + consumed;
+                                continue;
+                            }
+                            break;
+                        }
                         let diagnostic_offset = if consumed == 0 { index } else { offset };
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeFailure {
@@ -581,7 +610,11 @@ fn decode_arib_string_with_policy(
             }
             _ => {
                 if !consume_width() {
-                    continue;
+                    if resume_in_next_fragment {
+                        index += 1;
+                        continue;
+                    }
+                    break;
                 }
                 if error_policy == ErrorPolicy::Strict {
                     return Err(AribStringDecodeFailure {
@@ -602,9 +635,10 @@ fn decode_arib_string_with_policy(
         }
         index += 1;
     }
-    if index < input_prefix.len() {
-        // 文字幅で打ち切った位置以降は、各診断の16進プレビューにも含めない。
-        diagnostic.limit_preview(index);
+    // 文字幅で打ち切った位置以降は、診断の16進プレビューにも含めない。
+    let decoded_end = hidden_from.unwrap_or(index);
+    if decoded_end < input_prefix.len() {
+        diagnostic.limit_preview(decoded_end);
     }
     Ok((out.trim_matches('\0').to_string(), diagnostic))
 }

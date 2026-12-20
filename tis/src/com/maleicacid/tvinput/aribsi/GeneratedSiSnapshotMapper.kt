@@ -333,10 +333,6 @@ private fun EventDescriptorsDto.toDomain(): AribEventDescriptors =
             shortEvents.map {
                 AribShortEventText(it.languageCode, it.title, it.text, it.parseStatus.toDomain())
             },
-        extendedTexts =
-            extendedTexts.map {
-                AribExtendedEventText(it.languageCode, it.text, it.parseStatus.toDomain())
-            },
         extendedItems =
             extendedItems.map {
                 AribExtendedItem(it.languageCode, it.description, it.text)

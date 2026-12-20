@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::arib_string::{
-    decode_arib_string_lossy_with_limits, decode_arib_string_with_limits,
+    decode_arib_string_lossy, decode_arib_string_lossy_with_limits, decode_arib_string_with_limits,
     AribStringDecodeDiagnostic, AribTextLimits,
 };
 use crate::provider_data::{DescriptorDiagnosticV1, DescriptorScopeV1, SectionScopeV1};
@@ -15,7 +15,6 @@ pub struct EventDescriptors {
     /// short_event_descriptor.text。TvProvider の SHORT_DESCRIPTION に対応する。
     pub description: String,
     pub short_events: Vec<ShortEventText>,
-    pub extended_texts: Vec<ExtendedEventText>,
     pub incomplete_extended_languages: std::collections::BTreeSet<String>,
     pub unknown_extended_language: bool,
     pub contents: Vec<ContentDescriptorItem>,
@@ -195,12 +194,6 @@ pub struct ExtendedEventItem {
 pub struct ShortEventText {
     pub language_code: String,
     pub title: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExtendedEventText {
-    pub language_code: String,
     pub text: String,
 }
 
@@ -389,7 +382,7 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
                 declared_length: len,
             }),
             0x54 => parse_content_descriptor(body, &mut out, tag, cursor, len),
-            0x50 => match parse_component_descriptor(body, &mut out, tag, cursor, len, satellite) {
+            0x50 => match parse_component_descriptor(body, &mut out, tag, cursor, len) {
                 Ok(v) => out.components.push(v),
                 Err(status) => out.diagnostics.push(descriptor_diagnostic(
                     status,
@@ -401,21 +394,18 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
                     "component_descriptorの固定欄またはISO 639言語が不正です",
                 )),
             },
-            0xc4 => {
-                match parse_audio_component_descriptor(body, &mut out, tag, cursor, len, satellite)
-                {
-                    Ok(v) => out.audio_components.push(v),
-                    Err(status) => out.diagnostics.push(descriptor_diagnostic(
-                        status,
-                        tag,
-                        cursor,
-                        len,
-                        body.len(),
-                        body,
-                        "audio_component_descriptorの固定欄またはISO 639言語が不正です",
-                    )),
-                }
-            }
+            0xc4 => match parse_audio_component_descriptor(body, &mut out, tag, cursor, len) {
+                Ok(v) => out.audio_components.push(v),
+                Err(status) => out.diagnostics.push(descriptor_diagnostic(
+                    status,
+                    tag,
+                    cursor,
+                    len,
+                    body.len(),
+                    body,
+                    "audio_component_descriptorの固定欄またはISO 639言語が不正です",
+                )),
+            },
             0x55 => {
                 let descriptor = parse_parental_rating_descriptor(body, &mut out, tag, cursor, len);
                 if descriptor.parse_status == DescriptorParseStatus::Ok {
@@ -432,7 +422,7 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
                     len,
                     body.len(),
                     body,
-                    "series_descriptorが9バイトの固定欄より短くなっています",
+                    "series_descriptorが8バイトの固定欄より短くなっています",
                 )),
             },
             0xd6 => {
@@ -496,7 +486,7 @@ pub fn parse_event_descriptors(bytes: &[u8], original_network_id: u16) -> EventD
         cursor = body_end;
     }
     parse_extended_event_fragments(&extended_event_bodies, satellite, &mut out);
-    if !satellite && !out.title.is_empty() {
+    if !out.title.is_empty() {
         for series in &mut out.series {
             if series.series_name.is_empty() {
                 series.series_name.clone_from(&out.title);
@@ -619,8 +609,15 @@ fn parse_short_event(
         ));
         return;
     }
+    let decode_short_text = |bytes, byte_count, standard_chars| {
+        if satellite {
+            decode_arib_string_lossy(bytes)
+        } else {
+            decode_event_text(bytes, byte_count, standard_chars, usize::MAX)
+        }
+    };
     let title = record_descriptor_text_replacements(
-        decode_event_text(&body[name_start..name_end], satellite, 96, 40, usize::MAX),
+        decode_short_text(&body[name_start..name_end], 96, 40),
         out,
         tag,
         offset,
@@ -634,7 +631,7 @@ fn parse_short_event(
     .trim()
     .to_string();
     let text = record_descriptor_text_replacements(
-        decode_event_text(&body[text_start..text_end], satellite, 192, 80, usize::MAX),
+        decode_short_text(&body[text_start..text_end], 192, 80),
         out,
         tag,
         offset,
@@ -1205,7 +1202,6 @@ fn parse_component_descriptor(
     tag: u8,
     offset: usize,
     declared_length: usize,
-    satellite: bool,
 ) -> Result<ComponentDescriptor, DescriptorParseStatus> {
     if body.len() < 6 {
         return Err(DescriptorParseStatus::MalformedLength);
@@ -1216,7 +1212,7 @@ fn parse_component_descriptor(
         component_tag: body[2],
         language_code: validated_language(&body[3..6])?,
         text: record_descriptor_text_replacements(
-            decode_event_text(&body[6..], satellite, 16, 8, usize::MAX),
+            decode_event_text(&body[6..], 16, 8, usize::MAX),
             out,
             tag,
             offset,
@@ -1235,7 +1231,6 @@ fn parse_audio_component_descriptor(
     tag: u8,
     offset: usize,
     declared_length: usize,
-    satellite: bool,
 ) -> Result<AudioComponentDescriptor, DescriptorParseStatus> {
     if body.len() < 9 {
         return Err(DescriptorParseStatus::MalformedLength);
@@ -1265,7 +1260,7 @@ fn parse_audio_component_descriptor(
         language_code: validated_language(&body[6..9])?,
         language_code_2: lang2,
         text: record_descriptor_text_replacements(
-            decode_event_text(&body[cursor..], satellite, 33, 16, 1),
+            decode_event_text(&body[cursor..], 33, 16, 1),
             out,
             tag,
             offset,
@@ -1357,7 +1352,7 @@ fn parse_series_descriptor(
         last_episode_number: u16_at(body, 6) & 0x0fff,
         series_name: if body.len() > 8 {
             record_descriptor_text_replacements(
-                decode_event_text(&body[8..], satellite, 48, 20, usize::MAX),
+                decode_event_text(&body[8..], if satellite { 40 } else { 48 }, 20, usize::MAX),
                 out,
                 tag,
                 offset,
@@ -1485,20 +1480,15 @@ type DescriptorTextField<'a> = (&'a str, usize);
 
 fn decode_event_text(
     bytes: &[u8],
-    satellite: bool,
     byte_count: usize,
     standard_chars: usize,
     line_breaks: usize,
 ) -> (String, AribStringDecodeDiagnostic) {
-    let limits = if satellite {
-        AribTextLimits::default()
-    } else {
-        AribTextLimits {
-            byte_count,
-            standard_chars,
-            line_breaks,
-            ..AribTextLimits::default()
-        }
+    let limits = AribTextLimits {
+        byte_count,
+        standard_chars,
+        line_breaks,
+        ..AribTextLimits::default()
     };
     decode_arib_string_lossy_with_limits(bytes, limits)
 }
@@ -1568,6 +1558,23 @@ pub struct DescriptorSectionScope {
     pub transport_stream_id: Option<u16>,
     pub service_id: Option<u16>,
     pub event_id: Option<u16>,
+}
+
+#[cfg(test)]
+pub(crate) fn extended_item(number: u8, language: &[u8; 3], name: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut body = vec![number];
+    body.extend_from_slice(language);
+    body.extend([(2 + name.len() + text.len()) as u8, name.len() as u8]);
+    body.extend_from_slice(name);
+    body.push(text.len() as u8);
+    body.extend_from_slice(text);
+    body.push(0);
+    let mut bytes = vec![
+        0x4e,
+        u8::try_from(body.len()).expect("長形式記述子長は8ビット"),
+    ];
+    bytes.extend(body);
+    bytes
 }
 
 #[cfg(test)]
@@ -1947,17 +1954,6 @@ mod mirakc_scope_extended_event_tests {
         out
     }
 
-    fn extended_item(number: u8, language: &[u8; 3], name: &[u8], text: &[u8]) -> Vec<u8> {
-        let mut body = vec![number];
-        body.extend_from_slice(language);
-        body.extend([(2 + name.len() + text.len()) as u8, name.len() as u8]);
-        body.extend_from_slice(name);
-        body.push(text.len() as u8);
-        body.extend_from_slice(text);
-        body.push(0);
-        descriptor(0x4e, &body)
-    }
-
     #[test]
     fn extended_event_ignores_text_char_without_invalidating_the_item() {
         for unused in [&b"\xf4"[..], &b"?M"[..]] {
@@ -1966,20 +1962,24 @@ mod mirakc_scope_extended_event_tests {
             input.extend_from_slice(unused);
             input[1] += unused.len() as u8;
             let parsed = parse_terrestrial_event_descriptors(&input);
-            assert!(parsed.extended_texts.is_empty());
             assert!(parsed.incomplete_extended_languages.is_empty());
             assert!(parsed.diagnostics.is_empty());
             assert_eq!(parsed.extended_items[0].item_text, "B");
 
-            let mut truncated = input;
+            let mut truncated = input.clone();
             truncated.pop();
             truncated[1] -= 1;
-            let parsed = parse_terrestrial_event_descriptors(&truncated);
-            assert_eq!(
-                parsed.diagnostics[0].parse_status,
-                DescriptorParseStatus::MalformedLength
-            );
-            assert!(parsed.extended_items.is_empty());
+            let mut excess = input;
+            let text_length_index = excess.len() - unused.len() - 1;
+            excess[text_length_index] -= 1;
+            for invalid in [truncated, excess] {
+                let parsed = parse_terrestrial_event_descriptors(&invalid);
+                assert_eq!(
+                    parsed.diagnostics[0].parse_status,
+                    DescriptorParseStatus::MalformedLength
+                );
+                assert!(parsed.extended_items.is_empty());
+            }
         }
         let parsed = parse_terrestrial_event_descriptors(&descriptor(0x4e, b"\x00jpn\x00\x02?M"));
         assert!(parsed.extended_items.is_empty());
@@ -2124,6 +2124,35 @@ mod mirakc_scope_extended_event_tests {
             assert!(diagnostic
                 .message
                 .contains(&format!("field_offset={}", offset + 9)));
+        }
+    }
+
+    #[test]
+    fn extended_event_continuation_diagnostic_can_point_to_either_descriptor() {
+        for (first_text, second_text, first_is_invalid) in [
+            (&b"\x0eB\x1b"[..], &b"\x0eC"[..], true),
+            (&b"\x0eB"[..], &b"\x1b"[..], false),
+        ] {
+            let first = extended_item(0x01, b"jpn", b"\x0eA", first_text);
+            let second = extended_item(0x11, b"jpn", b"", second_text);
+            let bytes = [first.as_slice(), &second].concat();
+            let parsed = parse_terrestrial_event_descriptors(&bytes);
+            let [diagnostic] = parsed.diagnostics.as_slice() else {
+                panic!("異常を含む記述子の診断は1件");
+            };
+            let (fragment, offset, code_offset, number) = if first_is_invalid {
+                (&first, 0, 13, 0)
+            } else {
+                (&second, first.len(), first.len() + 9, 1)
+            };
+            assert_eq!(diagnostic.offset, offset);
+            assert_eq!(&diagnostic.raw_prefix, fragment);
+            assert!(diagnostic
+                .message
+                .contains(&format!("descriptor_number={number}")));
+            assert!(diagnostic
+                .message
+                .contains(&format!("code_offset={code_offset}")));
         }
     }
 
@@ -2444,8 +2473,7 @@ mod mirakc_scope_extended_event_tests {
         let body = [0x20, 0x03, 0x08, 0x0f, 0x00, 0b0101_1111, b'j', b'p', b'n'];
         let mut diagnostics = EventDescriptors::default();
         let parsed =
-            parse_audio_component_descriptor(&body, &mut diagnostics, 0xc4, 0, body.len(), false)
-                .unwrap();
+            parse_audio_component_descriptor(&body, &mut diagnostics, 0xc4, 0, body.len()).unwrap();
         assert_eq!(parsed.quality_indicator, 1);
         assert_eq!(parsed.sampling_rate, 7);
         assert!(diagnostics.diagnostics.is_empty());
@@ -2643,58 +2671,62 @@ mod r51_descriptor_coverage_tests {
     }
 
     #[test]
-    fn terrestrial_series_name_starts_after_the_fixed_part_and_falls_back_to_the_title() {
+    fn series_name_starts_after_the_fixed_part_and_falls_back_to_the_title() {
         let fixed = b"\x12\x34\x25\xef\xd2\x00\x60\x0a";
-        for (name, expected) in [(&b"\x1b$9?M"[..], "人"), (&b""[..], "A")] {
-            let series = descriptor(0xd5, &[fixed.as_slice(), name].concat());
-            let short = descriptor(0x4d, b"jpn\x02\x0eA\x00");
-            let bytes = [series, short].concat();
-            let parsed = parse_terrestrial_event_descriptors(&bytes);
-            let [series] = parsed.series.as_slice() else {
-                panic!("シリーズ記述子は1件");
-            };
-            assert_eq!(series.series_name, expected);
-            assert_eq!(series.episode_number, 6);
-            assert_eq!(series.last_episode_number, 10);
-            assert_eq!(parsed.title, "A");
-            assert!(parsed.diagnostics.is_empty());
+        let short = descriptor(0x4d, b"jpn\x02\x0eA\x00");
+        for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
+            for (name, expected) in [(&b"\x1b$9?M"[..], "人"), (&b""[..], "A")] {
+                let series = descriptor(0xd5, &[fixed.as_slice(), name].concat());
+                for (first, second) in [(&series, &short), (&short, &series)] {
+                    let parsed =
+                        parse_event_descriptors(&[first.as_slice(), second].concat(), onid);
+                    let [series] = parsed.series.as_slice() else {
+                        panic!("シリーズ記述子は1件");
+                    };
+                    assert_eq!(series.series_name, expected);
+                    assert_eq!(series.episode_number, 6);
+                    assert_eq!(series.last_episode_number, 10);
+                    assert_eq!(parsed.title, "A");
+                    assert!(parsed.diagnostics.is_empty());
+                }
+            }
         }
     }
 
     #[test]
-    fn terrestrial_component_and_series_names_follow_their_display_limits() {
-        let mut video = b"\x01\x02\x03jpn".to_vec();
-        video.extend(b"?M".repeat(8));
-        video.push(0xf4);
-        let audio_header = b"\x02\x03\x04\x0f\x00\x40jpn";
-        let mut audio = audio_header.to_vec();
-        audio.extend(b"?M".repeat(8));
-        audio.push(0x0d);
-        audio.extend(b"?M".repeat(8));
-        audio.push(0xf4);
-        let mut series = b"\x12\x34\x25\xef\xd2\x00\x60\x0a".to_vec();
-        series.extend([0x0f; 8]);
-        series.extend(b"?M".repeat(20));
-        series.push(0xf4);
-        let bytes = [
-            descriptor(0x50, &video),
-            descriptor(0xc4, &audio),
-            descriptor(0xd5, &series),
-        ]
-        .concat();
-        let parsed = parse_terrestrial_event_descriptors(&bytes);
-        assert_eq!(parsed.components[0].text, "人".repeat(8));
-        assert_eq!(
-            parsed.audio_components[0].text,
-            format!("{}\n{}", "人".repeat(8), "人".repeat(8))
-        );
-        assert_eq!(parsed.series[0].series_name, "人".repeat(20));
-        assert!(parsed.diagnostics.is_empty());
+    fn component_and_series_names_follow_independent_byte_and_character_limits() {
+        let video = b"\x01\x02\x03jpn";
+        let audio = b"\x02\x03\x04\x0f\x00\x40jpn";
+        let series = b"\x12\x34\x25\xef\xd2\x00\x60\x0a";
+        for (onid, series_bytes) in [(0x0004, 40), (0x0006, 40), (0x0007, 40), (0x7fe0, 48)] {
+            for (tag, header, byte_count, char_count) in [
+                (0x50, video.as_slice(), 16, 8),
+                (0xc4, audio.as_slice(), 33, 16),
+                (0xd5, series.as_slice(), series_bytes, 20),
+            ] {
+                let mut char_boundary = vec![0xa2; char_count];
+                char_boundary.push(0xf4);
+                let mut byte_boundary = vec![0x0f; byte_count];
+                byte_boundary[0] = 0xa2;
+                byte_boundary.push(0xf4);
+                for (text, expected) in [(char_boundary, char_count), (byte_boundary, 1)] {
+                    let body = [header, &text].concat();
+                    let parsed = parse_event_descriptors(&descriptor(tag, &body), onid);
+                    let name = match tag {
+                        0x50 => &parsed.components[0].text,
+                        0xc4 => &parsed.audio_components[0].text,
+                        _ => &parsed.series[0].series_name,
+                    };
+                    assert_eq!(name, &"あ".repeat(expected));
+                    assert!(parsed.diagnostics.is_empty());
+                }
+            }
 
-        let audio = descriptor(0xc4, &[audio_header.as_slice(), b"\x0eA\rB\rC\rD"].concat());
-        let parsed = parse_terrestrial_event_descriptors(&audio);
-        assert_eq!(parsed.audio_components[0].text, "A\nB");
-        assert!(parsed.diagnostics.is_empty());
+            let audio = descriptor(0xc4, &[audio.as_slice(), b"\x0eA\rB\rC\rD"].concat());
+            let parsed = parse_event_descriptors(&audio, onid);
+            assert_eq!(parsed.audio_components[0].text, "A\nB");
+            assert!(parsed.diagnostics.is_empty());
+        }
     }
 
     #[test]

@@ -470,7 +470,7 @@ fn parser_diagnostics(
                     service.original_network_id,
                     service.transport_stream_id,
                     service.service_id,
-                    diagnostic,
+                    diagnostic.message,
                 )
             })
         })
@@ -478,7 +478,9 @@ fn parser_diagnostics(
             transport.text_decode_diagnostics.iter().map(|diagnostic| {
                 format!(
                     "transport={}/{} {}",
-                    transport.original_network_id, transport.transport_stream_id, diagnostic,
+                    transport.original_network_id,
+                    transport.transport_stream_id,
+                    diagnostic.message,
                 )
             })
         }))

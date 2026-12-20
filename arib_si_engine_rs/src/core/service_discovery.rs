@@ -135,7 +135,7 @@ pub struct DiscoveredService {
     pub streams: Vec<DiscoveredElementaryStream>,
     pub program_ca_descriptors: Vec<CaDescriptor>,
     pub es_ca_descriptors: Vec<EsCaMetadata>,
-    pub text_decode_diagnostics: Vec<String>,
+    pub text_decode_diagnostics: Vec<SiTextDiagnostic>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -211,7 +211,7 @@ pub struct DiscoveredTransport {
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
     pub services: BTreeSet<u16>,
-    pub text_decode_diagnostics: Vec<String>,
+    pub text_decode_diagnostics: Vec<SiTextDiagnostic>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -569,8 +569,10 @@ impl ServiceDiscoveryEngine {
             service.running_status = None;
             service.free_ca_mode = None;
             service.text_decode_diagnostics.retain(|diagnostic| {
-                !diagnostic.starts_with("field=serviceProviderName")
-                    && !diagnostic.starts_with("field=serviceName")
+                !matches!(
+                    diagnostic.field,
+                    SiTextField::ServiceName | SiTextField::ServiceProviderName
+                )
             });
         }
     }
@@ -583,7 +585,7 @@ impl ServiceDiscoveryEngine {
                 service.bouquet_name = None;
                 service
                     .text_decode_diagnostics
-                    .retain(|diagnostic| !diagnostic.starts_with("field=bouquetName"));
+                    .retain(|diagnostic| diagnostic.field != SiTextField::BouquetName);
             }
         }
     }
@@ -1102,18 +1104,26 @@ impl ServiceDiscoveryEngine {
                             let Some(name_end) = checked_end(name_start, name_len, body_end) else {
                                 break;
                             };
-                            let provider_name = decode_si_text_lossy(
-                                "serviceProviderName",
-                                &section[provider_start..provider_end],
-                            );
-                            entry.provider_name = Some(provider_name.value);
-                            retain_text_decode_diagnostic(
-                                &mut entry.text_decode_diagnostics,
-                                provider_name.diagnostic,
-                            );
-                            if is_satellite_original_network(onid) || name_len <= 20 {
+                            let satellite = is_satellite_original_network(onid);
+                            let provider_valid = if satellite {
+                                provider_len <= 20
+                            } else {
+                                provider_len == 0
+                            };
+                            if provider_valid {
+                                let provider_name = decode_si_text_lossy(
+                                    SiTextField::ServiceProviderName,
+                                    &section[provider_start..provider_end],
+                                );
+                                entry.provider_name = Some(provider_name.value);
+                                retain_text_decode_diagnostic(
+                                    &mut entry.text_decode_diagnostics,
+                                    provider_name.diagnostic,
+                                );
+                            }
+                            if name_len <= 20 {
                                 let service_name = decode_si_text_lossy(
-                                    "serviceName",
+                                    SiTextField::ServiceName,
                                     &section[name_start..name_end],
                                 );
                                 entry.service_name = Some(service_name.value);
@@ -1982,7 +1992,7 @@ fn parse_network_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x40 {
             return Some(decode_si_text_lossy(
-                "networkName",
+                SiTextField::NetworkName,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2078,7 +2088,7 @@ fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetada
         match tag {
             0x40 => {
                 metadata.network_name = Some(decode_si_text_lossy(
-                    "networkName",
+                    SiTextField::NetworkName,
                     &descriptors[body_start..body_end],
                 ))
             }
@@ -2092,7 +2102,7 @@ fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetada
                     if ts_name_len <= remaining {
                         let ts_name_end = ts_name_start + ts_name_len;
                         metadata.ts_name = Some(decode_si_text_lossy(
-                            "transportStreamName",
+                            SiTextField::TransportStreamName,
                             &descriptors[ts_name_start..ts_name_end],
                         ));
                     }
@@ -2292,7 +2302,7 @@ fn parse_bouquet_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x47 {
             return Some(decode_si_text_lossy(
-                "bouquetName",
+                SiTextField::BouquetName,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2323,27 +2333,58 @@ fn dedup_malformed_ca_diagnostics(diagnostics: &mut Vec<MalformedCaDescriptorDia
     });
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SiTextField {
+    NetworkName,
+    TransportStreamName,
+    BouquetName,
+    ServiceName,
+    ServiceProviderName,
+}
+
+impl SiTextField {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkName => "networkName",
+            Self::TransportStreamName => "transportStreamName",
+            Self::BouquetName => "bouquetName",
+            Self::ServiceName => "serviceName",
+            Self::ServiceProviderName => "serviceProviderName",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SiTextDiagnostic {
+    field: SiTextField,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DecodedSiText {
     value: String,
-    diagnostic: Option<String>,
+    diagnostic: Option<SiTextDiagnostic>,
 }
 
-fn decode_si_text_lossy(field: &str, bytes: &[u8]) -> DecodedSiText {
+fn decode_si_text_lossy(field: SiTextField, bytes: &[u8]) -> DecodedSiText {
     let (value, diagnostic) = decode_arib_string_lossy(bytes);
     DecodedSiText {
         value,
-        diagnostic: (diagnostic.replacement_count != 0).then(|| {
-            format!(
+        diagnostic: (diagnostic.replacement_count != 0).then(|| SiTextDiagnostic {
+            field,
+            message: format!(
                 "文字列を代替復号しました field={}: {}",
-                field,
+                field.as_str(),
                 diagnostic.summary(),
-            )
+            ),
         }),
     }
 }
 
-fn retain_text_decode_diagnostic(diagnostics: &mut Vec<String>, diagnostic: Option<String>) {
+fn retain_text_decode_diagnostic(
+    diagnostics: &mut Vec<SiTextDiagnostic>,
+    diagnostic: Option<SiTextDiagnostic>,
+) {
     let Some(diagnostic) = diagnostic else {
         return;
     };
@@ -2903,67 +2944,132 @@ mod tests {
         let service = snapshot.services.first().expect("SDT service");
         assert_eq!(service.service_name.as_deref(), Some("�"));
         assert!(service.text_decode_diagnostics.iter().any(|diagnostic| {
-            diagnostic.contains("field=serviceName")
-                && diagnostic.contains("replacement_count=1")
-                && diagnostic.contains("input_prefix_hex:1b2458")
+            diagnostic.message.contains("field=serviceName")
+                && diagnostic.message.contains("replacement_count=1")
+                && diagnostic.message.contains("input_prefix_hex:1b2458")
         }));
     }
 
+    fn sdt_with_service_names(onid: u16, version: u8, provider: &[u8], name: &[u8]) -> Vec<u8> {
+        let descriptor_length = (3 + provider.len() + name.len()) as u8;
+        let mut body = vec![0x42, 0xf0, 0, 0, 0x11, 0xc1 | (version << 1), 0, 0];
+        body.extend_from_slice(&onid.to_be_bytes());
+        body.extend([
+            0,
+            0,
+            1,
+            0xfc,
+            0xe0,
+            descriptor_length + 2,
+            0x48,
+            descriptor_length,
+            1,
+            provider.len() as u8,
+        ]);
+        body.extend_from_slice(provider);
+        body.push(name.len() as u8);
+        body.extend_from_slice(name);
+        body.extend_from_slice(b"\x00\x02\xfc\xe0\x07\x48\x05\x01\x00\x02?M");
+        body[2] = (body.len() + 1) as u8;
+        section_with_crc(body)
+    }
+
     #[test]
-    fn terrestrial_sdt_does_not_adopt_an_oversized_service_name() {
-        let expected_name = "人".repeat(10);
-        for oversized in [false, true] {
-            let mut name = b"?M".repeat(10);
-            if oversized {
-                name.push(0xf4);
+    fn sdt_names_follow_their_network_limits_without_losing_other_services() {
+        let valid = b"?M".repeat(10);
+        let mut oversized = valid.clone();
+        oversized.push(0xf4);
+        let expected = "人".repeat(10);
+        for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
+            for (provider, name) in [
+                (valid.as_slice(), valid.as_slice()),
+                (oversized.as_slice(), valid.as_slice()),
+                (valid.as_slice(), oversized.as_slice()),
+                (&b"\xf4"[..], valid.as_slice()),
+            ] {
+                let mut engine = ServiceDiscoveryEngine::default();
+                engine.push_section(0x0011, &sdt_with_service_names(onid, 0, provider, name));
+                let snapshot = engine.snapshot();
+                assert_eq!(snapshot.services.len(), 2);
+                let service = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.service_id == 1)
+                    .unwrap();
+                let following = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.service_id == 2)
+                    .unwrap();
+                let expected_name = (name.len() <= 20).then_some(expected.as_str());
+                let expected_provider =
+                    (onid != 0x7fe0 && provider.len() == 20).then_some(expected.as_str());
+                if provider.len() == 1 && onid != 0x7fe0 {
+                    assert_eq!(service.provider_name.as_deref(), Some("�"));
+                    assert_eq!(service.text_decode_diagnostics.len(), 1);
+                } else {
+                    assert_eq!(service.provider_name.as_deref(), expected_provider);
+                    assert!(service.text_decode_diagnostics.is_empty());
+                }
+                assert_eq!(service.service_name.as_deref(), expected_name);
+                assert_eq!(service.service_type, Some(1));
+                assert_eq!(following.service_name.as_deref(), Some("人"));
             }
-            let descriptor_length = (3 + name.len()) as u8;
-            let mut body = vec![
-                0x42,
-                0xf0,
-                0,
-                0,
-                0x11,
-                0xc1,
-                0,
-                0,
-                0x7f,
-                0xe0,
-                0,
-                0,
-                1,
-                0xfc,
-                0xe0,
-                descriptor_length + 2,
-                0x48,
-                descriptor_length,
-                1,
-                0,
-                name.len() as u8,
-            ];
-            body.extend_from_slice(&name);
-            body.extend_from_slice(b"\x00\x02\xfc\xe0\x07\x48\x05\x01\x00\x02?M");
-            body[2] = (body.len() + 1) as u8;
-            let mut engine = ServiceDiscoveryEngine::default();
-            engine.push_section(0x0011, &section_with_crc(body));
-            let snapshot = engine.snapshot();
-            assert_eq!(snapshot.services.len(), 2);
-            let service = snapshot
+        }
+    }
+
+    #[test]
+    fn sdt_version_updates_discard_only_the_sdt_name_diagnostics() {
+        let valid = b"?M".repeat(10);
+        let mut oversized = valid.clone();
+        oversized.push(0xf4);
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (version, name, expected, count) in [
+            (0, &b"\xf4"[..], Some("�"), 1),
+            (1, oversized.as_slice(), None, 0),
+            (2, &b"?M"[..], Some("人"), 0),
+        ] {
+            collector.push_section(0x0011, &sdt_with_service_names(0x7fe0, version, b"", name));
+            let state = collector.state();
+            let service = state
+                .snapshot
                 .services
                 .iter()
                 .find(|service| service.service_id == 1)
                 .unwrap();
-            let following = snapshot
-                .services
-                .iter()
-                .find(|service| service.service_id == 2)
-                .unwrap();
-            let expected = (!oversized).then_some(expected_name.as_str());
             assert_eq!(service.service_name.as_deref(), expected);
-            assert_eq!(service.service_type, Some(1));
-            assert!(service.text_decode_diagnostics.is_empty());
-            assert_eq!(following.service_name.as_deref(), Some("人"));
+            assert_eq!(
+                service
+                    .text_decode_diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.field == SiTextField::ServiceName)
+                    .count(),
+                count
+            );
+            if version == 0 {
+                let entry = collector.engine.service_entry_mut(0x11, 0x7fe0, 1);
+                let bouquet = decode_si_text_lossy(SiTextField::BouquetName, b"\xf4");
+                retain_text_decode_diagnostic(
+                    &mut entry.text_decode_diagnostics,
+                    bouquet.diagnostic,
+                );
+            } else {
+                assert_eq!(service.text_decode_diagnostics.len(), 1);
+                assert_eq!(
+                    service.text_decode_diagnostics[0].field,
+                    SiTextField::BouquetName
+                );
+            }
         }
+        collector
+            .engine
+            .invalidate_bat_transport_membership(&BTreeSet::from([(0x11, 0x7fe0)]));
+        assert!(collector
+            .state()
+            .snapshot
+            .services
+            .iter()
+            .all(|service| service.text_decode_diagnostics.is_empty()));
     }
 
     #[test]
