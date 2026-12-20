@@ -419,7 +419,8 @@ class TunerController(
     ) {
         Log.d(
             LogTags.TIS,
-            "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId sessionId=$tvInputSessionId tuneGeneration=$generation $diagnostic",
+            "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId sessionId=$tvInputSessionId " +
+                "tuneGeneration=$generation $diagnostic",
         )
     }
 

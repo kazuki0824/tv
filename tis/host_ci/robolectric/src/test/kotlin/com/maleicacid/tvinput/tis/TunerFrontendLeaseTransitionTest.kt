@@ -24,8 +24,8 @@ import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SectionTransportLossSnapshot
-import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
@@ -1183,7 +1183,10 @@ private fun actualDeliveryLossLogFields(generation: Long): Map<String, String> =
         .getLogsForTag(LogTags.TIS)
         .filter { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") }
         .map { log ->
-            log.msg.split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+            log.msg
+                .split(' ')
+                .drop(1)
+                .associate { it.substringBefore('=') to it.substringAfter('=') }
         }.single { it["tuneGeneration"]?.toLongOrNull() == generation }
 
 // NativeAribSiParserCasDiscoveryTest.PAT_BODYと同一の16-byte PAT/CRC-32/MPEG検査ベクトル。
