@@ -3020,6 +3020,9 @@ mod tests {
 
     #[test]
     fn sdt_version_updates_discard_only_the_sdt_name_diagnostics() {
+        use super::{decode_si_text_lossy, retain_text_decode_diagnostic, SiTextField};
+        use std::collections::BTreeSet;
+
         let valid = b"?M".repeat(10);
         let mut oversized = valid.clone();
         oversized.push(0xf4);
