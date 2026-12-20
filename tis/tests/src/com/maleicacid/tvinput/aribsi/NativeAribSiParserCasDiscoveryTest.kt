@@ -298,6 +298,54 @@ class NativeAribSiParserCasDiscoveryTest {
         check(item.getString("text") == "A")
     }
 
+    @Test
+    fun providerDataKeepsEnglishDetailsWhenJapaneseIsUpdatedWithAnUnknownLanguage() {
+        fun detail(
+            language: String,
+            title: Char,
+            text: Char,
+        ) = listOf(0x4e, 12, 0) + language.map(Char::code) +
+            listOf(6, 2, 0x0e, title.code, 2, 0x0e, text.code, 0)
+
+        NativeAribSiParser().use { parser ->
+            fun store(
+                version: Int,
+                descriptors: List<Int>,
+                previous: ByteArray? = null,
+            ): ProviderDataBridge.Success {
+                val body =
+                    eitWithDescriptors(descriptors).apply {
+                        this[0] = 0x58
+                        this[5] = 0xc1 or (version shl 1)
+                        this[13] = 0x58
+                    }
+                check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                val program =
+                    EventModelMapper()
+                        .toProgramRecords(snapshot.events, snapshot.discoveryProfile)
+                        .single()
+                return ProviderDataBridge.buildProgramProviderData(program, previous) as ProviderDataBridge.Success
+            }
+
+            fun texts(result: ProviderDataBridge.Success): Map<String, String> {
+                val items = JSONObject(result.json).getJSONArray("extendedItems")
+                return (0 until items.length()).associate { index ->
+                    val item = items.getJSONObject(index)
+                    item.getString("languageCode") to item.getString("text")
+                }
+            }
+
+            val original = store(0, detail("jpn", 'A', 'B') + detail("eng", 'C', 'D'))
+            check(texts(original) == mapOf("jpn" to "B", "eng" to "D"))
+            val update = detail("jpn", 'I', 'J') + detail("\u0000\u0000\u0000", 'E', 'F')
+            val mixed = store(1, update, original.bytes)
+            check(texts(mixed) == mapOf("jpn" to "J", "eng" to "D"))
+            val confirmed = store(2, detail("jpn", 'I', 'J'), mixed.bytes)
+            check(texts(confirmed) == mapOf("jpn" to "J"))
+        }
+    }
+
     @Test fun presentEmptyAuthorityIsIndependentOfFollowingAndWholeTableCompletion() {
         NativeAribSiParser().use { parser ->
             val resolver =
