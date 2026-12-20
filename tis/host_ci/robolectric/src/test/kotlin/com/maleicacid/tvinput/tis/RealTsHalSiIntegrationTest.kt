@@ -371,15 +371,18 @@ class RealTsHalSiIntegrationTest {
         eventId: Int,
     ): ByteArray {
         val reference =
-            sections.first { section ->
-                val data = ByteBuffer.wrap(section.bytes)
-                section.pid == TsPid.EIT.value && data.get(0).toInt() == 0x4e &&
-                    (data.getShort(3).toInt() and 0xffff) == service.serviceId && data.get(6).toInt() == 0
-            }.bytes
+            sections
+                .first { section ->
+                    val data = ByteBuffer.wrap(section.bytes)
+                    section.pid == TsPid.EIT.value && data.get(0).toInt() == 0x4e &&
+                        (data.getShort(3).toInt() and 0xffff) == service.serviceId && data.get(6).toInt() == 0
+                }.bytes
         // #287の再現入力を、既存の実TSで登録したサービスと時刻に合わせて合成する。
         val title =
             "1b243b7a560e370f1b24393f4dce1b24393d774a5b386e3b4e0e2336"
-                .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                .chunked(2)
+                .map { it.toInt(16).toByte() }
+                .toByteArray()
         val shortEventHeader = byteArrayOf(0x4d, (title.size + 5).toByte(), 0x6a, 0x70, 0x6e, title.size.toByte())
         val shortEvent = shortEventHeader + title + 0.toByte()
         val section = reference.copyOfRange(0, 26) + shortEvent + ByteArray(4)
