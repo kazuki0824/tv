@@ -143,7 +143,7 @@ impl AvcTiming {
                 // SEI本文を消費した境界でのみ、終端後のAnnex B詰め物を識別する。
                 if let [0x80, padding @ ..] = rest {
                     // エミュレーション防止バイトを除いた結果だけでは詰め物と見なさない。
-                    if nal.ends_with(rest) && padding.iter().all(|&byte| byte == 0) {
+                    if padding.iter().all(|&byte| byte == 0) && nal.ends_with(rest) {
                         // 旧実装は詰め物が1バイトまでの入力を受理する。
                         unsupported_padding |= padding.len() > 1;
                         break;
@@ -762,6 +762,10 @@ pub(crate) mod tests {
         sei.extend(std::iter::repeat(255).take(size / 255));
         sei.push((size % 255) as u8);
         sei.extend(std::iter::repeat(0x55).take(size));
+        // 0x80で始まる通常メッセージをRBSP終端と取り違えない。
+        for _ in 0..16_384 {
+            sei.extend_from_slice(&[0x80, 0x01, 0x11]);
+        }
         sei.push(0x80);
         nal(&mut second, 6, &sei);
         assert_eq!(timing.timestamp(&second, None, None).unwrap().pts, 96006);
