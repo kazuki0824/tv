@@ -169,6 +169,7 @@ class TunerController(
         val generation: Long,
     ) : SectionFilterHandle {
         @Volatile private var closing = false
+        val isStale: Boolean get() = closing || generation != tuneGeneration
         val isClosed: Boolean get() = artifacts.isEmpty()
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
 
@@ -299,7 +300,8 @@ class TunerController(
         override fun toString(): String = "UnavailableSectionFilterHandle(pid=$pid, reason=$reason)"
     }
 
-    // 1 FilterのFMQ容量を最大section長のslotへ分け、正常table集合を有限に受理する。
+    @Volatile private var reserveSdtActualSlot = false
+
     private val sectionExecutor =
         ControllerSerialExecutor(
             "maleicacid-tis-controller-$inputId",
@@ -336,15 +338,17 @@ class TunerController(
         }
     }
 
-    private fun postOnControllerData(block: () -> Unit) = postOnControllerData(block) {}
+    private fun postOnControllerData(block: () -> Unit) =
+        postOnControllerData(isSdtActual = false, onRejected = {}, block = block)
 
     private fun postOnControllerData(
+        isSdtActual: Boolean,
+        onRejected: () -> Unit,
         block: () -> Unit,
-        onRejected: (Throwable) -> Unit,
     ) {
         if (released) return
         runCatching {
-            sectionExecutor.executeData {
+            sectionExecutor.executeData(keepOneSlot = reserveSdtActualSlot && !isSdtActual) {
                 if (!released) {
                     runCatching(block).onFailure { error ->
                         Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
@@ -352,7 +356,7 @@ class TunerController(
                 }
             }
         }.onFailure { error ->
-            onRejected(error)
+            onRejected()
             if (!released && error !is DataCapacityExceededException) {
                 Log.w(LogTags.TIS, "drain済みsection dataの投入を拒否しました inputId=$inputId", error)
             }
@@ -1405,6 +1409,8 @@ class TunerController(
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
         tuneGeneration = generation
+        // 最初のFilter.start中にもcallbackが届くため、受付方針だけを開始前に確定する。
+        reserveSdtActualSlot = channel?.uri != null
         completeTuneInitialization(
             prepare = {
                 prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null)
@@ -1767,6 +1773,7 @@ class TunerController(
     ) {
         val pid = handle.pid
         val generation = handle.generation
+        if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
         val actual =
@@ -1774,7 +1781,10 @@ class TunerController(
                 (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
-            postOnControllerData({
+            postOnControllerData(
+                isSdtActual = pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt(),
+                onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual) },
+            ) {
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
                 when (
                     SectionFilterPolicy.readDecision(
@@ -1803,8 +1813,6 @@ class TunerController(
                         return@postOnControllerData
                     }
                 }
-            }) {
-                handle.enqueueInputDeliveryLoss(filter, tableId, actual)
             }
         }.onFailure { error ->
             if (!released) {
