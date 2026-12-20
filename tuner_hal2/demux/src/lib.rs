@@ -3725,6 +3725,53 @@ mod tests {
     }
 
     #[test]
+    fn short_buffered_pes_keeps_the_next_delivery_and_timestamp_association() {
+        let filter_id = 39;
+        let pid = 0x0101;
+        let mut demux = started_audio_filter_runtime(filter_id, pid);
+        let frame = adts_aac_lc_frame_48khz(4);
+        let anchor_payload = [frame.as_slice(), frame.as_slice()].concat();
+        let origin = TsInputOrigin::frontend(1);
+        let explicit = demux.push_ts_packet_from_origin(
+            &pes_start_packet(
+                pid as u16,
+                0,
+                &bounded_audio_pes(&anchor_payload, Some(90_000)),
+            ),
+            origin,
+        );
+        assert_eq!(av_descriptors(&explicit, filter_id).len(), 2);
+        let short = [0, 0, 1, 0xc0, 0, 2, 0x80, 0];
+        let mut short_packet = pes_start_packet(pid as u16, 1, &[]);
+        let payload_start = short_packet.len() - short.len();
+        short_packet[3] |= 0x20;
+        short_packet[4] = (payload_start - 5) as u8;
+        short_packet[5] = 0;
+        short_packet[payload_start..].copy_from_slice(&short);
+        demux.push_ts_packet_from_origin(&short_packet, origin);
+        let report = demux.push_ts_packet_from_origin(
+            &pes_start_packet(pid as u16, 2, &bounded_audio_pes(&frame, None)),
+            origin,
+        );
+        assert_eq!(report.dropped_packets, 0);
+        assert!(report.drop_reasons.is_empty());
+        assert!(report
+            .diagnostics
+            .contains(&PipelineDiagnostic::PesAssemblerDrop {
+                pid: packet_pid(pid),
+                filter_id,
+                reason: crate::PesDropReason::MalformedBufferedPes(
+                    crate::ts_core::PesHeaderError::PacketLength
+                ),
+                drop_generation: 1,
+            }));
+        assert_eq!(
+            av_metadata(&report, filter_id).and_then(|metadata| metadata.pts_90khz),
+            Some(93_840)
+        );
+    }
+
+    #[test]
     fn av_release_fails_when_marker_has_no_runtime_backing() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux

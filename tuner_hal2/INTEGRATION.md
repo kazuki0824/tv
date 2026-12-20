@@ -445,8 +445,8 @@ adb shell dumpsys android.hardware.tv.tuner.ITuner/default
 
 Tuner HALのdumpの `PacketPipelineDiagnosticRecord` をdemux世代・PID・filter IDで照合する。
 
-- `PesAssemblerDrop` の `MalformedPes` は当該ヘッダーの異常。`MalformedNextPes` は次の開始を確定できず直前の長さ未指定PESも破棄した場合で、`discarded_pts_90khz` は直前の検証済みPTSを示す。`drop_generation` はそのassembler内の破棄通番であり、再生成をまたぐ累計には使えない。
-- `AvAuthoritativeTimestampUnavailable` の `video_failure` と `pes_pts_90khz（今回入力したPES）と au_pts_90khz（時刻付けに失敗したAU）` は映像時刻の確定に失敗した理由と入力PESのPTS。AVCではPESとアクセスユニットが一対一とは限らない。
+- `PesAssemblerDrop` の `MalformedPes` は当該ヘッダーの異常。`MalformedNextPes` は次の開始を確定できず直前の長さ未指定PESも破棄した場合で、`discarded_pts_90khz` は直前の検証済みPTSを示す。`MalformedBufferedPes(PacketLength)` は次の開始時に破棄した旧PESが短い宣言長まで到達していた場合。次の配送の破棄数や時刻対応には影響しない。`drop_generation` はそのassembler内の破棄通番であり、再生成をまたぐ累計には使えない。
+- `AvAuthoritativeTimestampUnavailable` の `video_failure` と `pes_pts_90khz（今回入力したPES）と au_pts_90khz（時刻付けに失敗したAU）` は映像時刻の確定に失敗した理由と入力PESのPTS。AVCではPESとアクセスユニットが一対一とは限らない。 `UnsupportedAnnexBPadding` は、SEIの構文を確認できたもののAnnex Bの末尾ゼロで従来の時刻算出を継続できない場合。
 - 履歴は有界で、dump間で失われた記録の内訳や、個々の破棄の正確な時刻は復元できない。
 
 ## 実AVCキャプチャのAU境界・PTS回帰

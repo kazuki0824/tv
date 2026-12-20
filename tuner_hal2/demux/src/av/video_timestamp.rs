@@ -9,6 +9,7 @@ pub enum VideoTimestampFailure {
     ExplicitDtsMismatch,
     MissingParameterSet,
     MalformedAvc,
+    UnsupportedAnnexBPadding,
     AllocationFailed,
     OriginChange,
 }

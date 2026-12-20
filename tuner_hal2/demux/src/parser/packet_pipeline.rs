@@ -1389,7 +1389,7 @@ impl PacketPipeline {
                 if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
                     let mut counted_drop = None;
                     while let Some((reason, drop_generation)) = state.take_drop_diagnostic() {
-                        if !matches!(reason, PesDropReason::InterruptedPes { .. }) {
+                        if reason.counts_against_delivery() {
                             counted_drop = Some(reason);
                         }
                         report

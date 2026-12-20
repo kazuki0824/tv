@@ -307,6 +307,8 @@ fn parse_pes_header(bytes: &[u8]) -> Option<PesHeaderSummary> {
 pub enum PesDropReason {
     ContinuationWithoutStart,
     MalformedPes(PesHeaderError),
+    // 次の開始で破棄する旧バッファの診断。新しいPESの配送は継続する。
+    MalformedBufferedPes(PesHeaderError),
     // 長さ未指定の直前PESも次の開始位置を検証できなければ破棄する。
     MalformedNextPes {
         cause: PesHeaderError,
@@ -318,6 +320,15 @@ pub enum PesDropReason {
     OversizedPes,
     AllocationFailed,
     FlushDiscard,
+}
+
+impl PesDropReason {
+    pub(crate) fn counts_against_delivery(self) -> bool {
+        !matches!(
+            self,
+            Self::InterruptedPes { .. } | Self::MalformedBufferedPes(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -378,11 +389,23 @@ impl PesAssembler {
                         discarded_pts_90khz: previous.pts_90khz,
                     });
                 } else if !self.buf.is_empty() {
-                    let discarded_pts_90khz =
-                        parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
-                    self.reset_with_drop(PesDropReason::InterruptedPes {
-                        discarded_pts_90khz,
+                    // 固定欄3バイト未満の宣言でも、宣言分が届けば長さ矛盾と分かる。
+                    let length_mismatch = self.buf.get(3..6).is_some_and(|header| {
+                        let declared = u16::from_be_bytes([header[1], header[2]]) as usize;
+                        pes_stream_has_optional_header(header[0])
+                            && (1..3).contains(&declared)
+                            && self.buf.len() >= 6 + declared
                     });
+                    let reason = if length_mismatch {
+                        PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
+                    } else {
+                        let discarded_pts_90khz =
+                            parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
+                        PesDropReason::InterruptedPes {
+                            discarded_pts_90khz,
+                        }
+                    };
+                    self.reset_with_drop(reason);
                 } else {
                     self.reset_state_only();
                 }
@@ -1056,6 +1079,32 @@ mod pes_boundary_tests {
             assert!(!assembler.take_drop_generation_saturation());
             assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
             assert_eq!(assembler.take_drop_diagnostic(), None);
+        }
+    }
+
+    #[test]
+    fn short_bounded_pes_distinguishes_reached_length_from_interruption() {
+        let pid = packet_pid_for_test(0x100);
+        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        for length in [1u8, 2] {
+            let short = [0, 0, 1, 0xe0, 0, length, 0x80, 0];
+            for reached in [true, false] {
+                let mut assembler = PesAssembler::default();
+                let len = 6 + usize::from(length) - usize::from(!reached);
+                assert!(assembler.push(pid, true, &short[..len]).is_empty());
+                let packets = assembler.push(pid, true, &next);
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].raw_bytes, next);
+                let expected = if reached {
+                    PesDropReason::MalformedBufferedPes(super::PesHeaderError::PacketLength)
+                } else {
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: None,
+                    }
+                };
+                assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
+                assert_eq!(assembler.take_drop_diagnostic(), None);
+            }
         }
     }
 

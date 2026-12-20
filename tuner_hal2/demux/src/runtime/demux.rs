@@ -4652,7 +4652,7 @@ impl DemuxRuntime {
                 matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
                     pid: diagnostic_pid, filter_id: diagnostic_filter, reason, ..
                 } if *diagnostic_pid == pid && diagnostic_filter == filter_id
-                    && !matches!(reason, crate::PesDropReason::InterruptedPes { .. }))
+                    && reason.counts_against_delivery())
             });
             if (timeline_gap || assembly_gap)
                 && filter
