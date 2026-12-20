@@ -487,6 +487,13 @@ fn decode_arib_string_with_policy(
         }
         index += 1;
     }
+    if index < bytes.len() {
+        // 文字幅で打ち切った位置以降は、各診断の16進プレビューにも含めない。
+        for entry in &mut diagnostic.entries {
+            let prefix_len = index.saturating_sub(entry.offset).saturating_mul(2);
+            entry.input_prefix_hex.truncate(prefix_len);
+        }
+    }
     Ok((out.trim_matches('\0').to_string(), diagnostic))
 }
 

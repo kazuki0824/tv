@@ -474,6 +474,39 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn terrestrial_short_event_diagnostic_preview_stops_at_the_character_limit() {
+        for (is_title, limit) in [(true, 40), (false, 80)] {
+            let mut text = b"?M".repeat(limit - 1);
+            text.extend([0xf4, 0xa2]);
+            for outside in [0xa2, 0xa3] {
+                text[2 * limit - 1] = outside;
+                let (title, description) = if is_title {
+                    (text.as_slice(), b"\x0eB".as_slice())
+                } else {
+                    (b"\x0eB".as_slice(), text.as_slice())
+                };
+                let section = short_event_section(title, description, 0x7fe0);
+                let facts = parse_eit_section_facts(H_EIT_PID, &section);
+                let [event] = facts.events.as_slice() else {
+                    panic!("番組情報は1件");
+                };
+                let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                    panic!("未割当の診断は1件");
+                };
+                assert!(diagnostic.message.contains("input_prefix_hex:f4 code:GR"));
+                assert!(diagnostic.raw_prefix.starts_with(&[0x4d]));
+                let fields = event_provider_fields(&event.descriptors);
+                let decoded = if is_title {
+                    fields.title
+                } else {
+                    fields.description
+                };
+                assert_eq!(decoded, format!("{}�", "人".repeat(limit - 1)));
+            }
+        }
+    }
+
+    #[test]
     fn terrestrial_short_event_counts_standard_and_middle_size_in_arib_units() {
         let mut composed_name = b"?M".repeat(39);
         composed_name.extend_from_slice(b"\x24\x77\xf4");
