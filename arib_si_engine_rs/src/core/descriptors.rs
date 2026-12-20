@@ -757,20 +757,17 @@ fn parse_extended_event_fragments(
         .filter(|key| !key.iter().all(u8::is_ascii_alphabetic))
         .count();
     let use_fallback = fallback_count == 1 && !by_language.contains_key(b"jpn");
+    out.unknown_extended_language |= fallback_count != 0;
     for language_key in language_order {
         if !use_fallback && !language_key.iter().all(u8::is_ascii_alphabetic) {
-            out.unknown_extended_language = true;
             continue;
         }
         let mut fragments = by_language.remove(&language_key).unwrap_or_default();
         fragments.sort_by_key(|fragment| fragment.descriptor_number);
-        let recovered_language = !language_key.iter().all(u8::is_ascii_alphabetic);
         if !validate_extended_event_numbering(&fragments, out) {
-            out.unknown_extended_language |= recovered_language;
             continue;
         }
 
-        let previous_item_count = out.extended_items.len();
         let mut pending_item: Option<PendingExtendedEventItem<'_>> = None;
         for fragment in &fragments {
             match fragment.items.as_slice() {
@@ -802,12 +799,6 @@ fn parse_extended_event_fragments(
             }
         }
         finish_extended_event_item(pending_item, satellite, out);
-        if recovered_language
-            && (out.incomplete_extended_languages.contains("jpn")
-                || out.extended_items.len() == previous_item_count)
-        {
-            out.unknown_extended_language = true;
-        }
     }
 }
 

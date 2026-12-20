@@ -3320,6 +3320,16 @@ mod provider_data_tests {
                     build_schedule_fixture(&request(&new_japanese), Some(updated.json.as_bytes()));
                 assert_eq!(stored_items(withdrawn), serde_json::json!([known]));
             }
+            let input = request(&unknown);
+            let recovered = input["extendedItems"][0].clone();
+            assert_eq!(recovered["languageCode"], "jpn");
+            let updated = build_schedule_fixture(&input, Some(stored.json.as_bytes()));
+            assert_eq!(
+                stored_items(updated.clone()),
+                serde_json::json!([retained, recovered])
+            );
+            let withdrawn = build_schedule_fixture(&request(&[]), Some(updated.json.as_bytes()));
+            assert_eq!(stored_items(withdrawn), serde_json::json!([]));
         }
     }
 

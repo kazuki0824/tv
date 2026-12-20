@@ -697,14 +697,24 @@ impl ServiceDiscoveryEngine {
     }
 
     fn resolved_onid_for_pat_program(&self, tsid: u16, service_id: u16) -> Option<u16> {
-        let mut matches = self
+        let candidates = self
             .services
             .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
-            .filter(|(key, service)| {
-                service.service_id == service_id && self.has_service_membership(key, service)
-            });
-        let ((_, onid, _), _) = matches.next()?;
-        matches.next().is_none().then_some(*onid)
+            .filter(|(_, service)| service.service_id == service_id);
+        let mut actual = candidates.clone().filter(|(key, service)| {
+            service.actual_sdt_eit_flags.is_some()
+                || self
+                    .nit_members
+                    .get(&(0x40, key.1))
+                    .is_some_and(|members| members.contains(key))
+        });
+        if let Some(((_, onid, _), _)) = actual.next() {
+            return actual.next().is_none().then_some(*onid);
+        }
+        let mut supplemental =
+            candidates.filter(|(key, service)| self.has_service_membership(key, service));
+        let ((_, onid, _), _) = supplemental.next()?;
+        supplemental.next().is_none().then_some(*onid)
     }
 
     fn refresh_pat_pmt_mapping(&mut self, tsid: u16, service_id: u16) {
@@ -3270,6 +3280,104 @@ mod tests {
             collector.state().snapshot.pmt_pids_by_service[0].original_network_id,
             6
         );
+    }
+
+    #[test]
+    fn current_pat_pmt_survives_other_network_membership_in_either_order() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let sdt = |onid: u16, table, version, present| {
+            if present {
+                let mut bytes = sdt_with_service_names(onid, version, 1, b"", b"\x0eA");
+                bytes.truncate(bytes.len() - 4);
+                bytes[0] = table;
+                section_with_crc(bytes)
+            } else {
+                let [hi, lo] = onid.to_be_bytes();
+                section_with_crc(vec![
+                    table,
+                    0xf0,
+                    12,
+                    0,
+                    0x11,
+                    0xc1 | (version << 1),
+                    0,
+                    0,
+                    hi,
+                    lo,
+                    0xff,
+                ])
+            }
+        };
+        let nit = |onid, table, version, descriptors: &[u8]| {
+            let mut bytes = nit_with_transport_descriptors(onid, descriptors);
+            bytes.truncate(bytes.len() - 4);
+            bytes[0] = table;
+            bytes[5] = 0xc1 | (version << 1);
+            section_with_crc(bytes)
+        };
+        let bat = |version, sids: &[u8]| {
+            let mut bytes = bat_with_services(1, version, sids, b"");
+            bytes.truncate(bytes.len() - 4);
+            bytes[16..18].copy_from_slice(&0x7fe1u16.to_be_bytes());
+            section_with_crc(bytes)
+        };
+        let list = b"\x41\x03\x00\x01\x01";
+        let local = [
+            (0x11, sdt(0x7fe0, 0x42, 0, true)),
+            (0x10, nit(0x7fe0, 0x40, 0, list)),
+        ];
+        let supplemental = [
+            (0x11, sdt(0x7fe1, 0x46, 0, true)),
+            (0x10, nit(0x7fe1, 0x41, 0, list)),
+            (0x11, bat(0, &[1])),
+        ];
+        let verify_local = |collector: &ServiceDiscoveryCollector| {
+            let state = collector.state();
+            let mappings = &state.snapshot.pmt_pids_by_service;
+            assert_eq!(mappings.len(), 1);
+            assert_eq!(mappings[0].original_network_id, 0x7fe0);
+            assert_eq!(mappings[0].pmt_pid, 0x100);
+            let service = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|service| service.original_network_id == 0x7fe0 && service.service_id == 1)
+                .unwrap();
+            assert!(service.pmt_parsed && service.missing_components.is_empty());
+        };
+        for (other, retired) in supplemental.iter().zip([
+            (0x11, sdt(0x7fe1, 0x46, 1, false)),
+            (0x10, nit(0x7fe1, 0x41, 1, b"")),
+            (0x11, bat(1, &[2])),
+        ]) {
+            for first in [true, false] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.push_section(0, &pat);
+                collector.push_section(0x100, &pmt);
+                if first {
+                    collector.push_section(other.0, &other.1);
+                }
+                for (pid, section) in &local {
+                    collector.push_section(*pid, section);
+                }
+                verify_local(&collector);
+                if !first {
+                    collector.push_section(other.0, &other.1);
+                }
+                verify_local(&collector);
+                collector.push_section(0x11, &sdt(0x7fe1, 0x42, 0, true));
+                assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
+                collector.push_section(0x11, &sdt(0x7fe1, 0x42, 1, false));
+                verify_local(&collector);
+                collector.push_section(retired.0, &retired.1);
+                collector.push_section(0x11, &sdt(0x7fe0, 0x42, 1, false));
+                collector.push_section(0x10, &nit(0x7fe0, 0x40, 1, b""));
+                assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
+                assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x100]);
+            }
+        }
     }
 
     #[test]

@@ -733,7 +733,7 @@ mod eit_scope_contract_tests {
             for (wire, unknown_language, expected_count) in [
                 ([unknown.as_slice(), ambiguous.as_slice()].concat(), true, 0),
                 ([unknown.as_slice(), japanese.as_slice()].concat(), true, 1),
-                (unknown.clone(), false, 1),
+                (unknown.clone(), true, 1),
                 (Vec::new(), false, 0),
             ] {
                 let decoded = decode(&wire);
