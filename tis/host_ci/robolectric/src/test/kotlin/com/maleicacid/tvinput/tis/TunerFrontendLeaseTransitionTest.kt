@@ -29,6 +29,7 @@ import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.FrequencyHz
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
@@ -43,6 +44,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -616,10 +618,21 @@ class TunerFrontendLeaseTransitionTest {
                 executor.executeData { delivered.countDown() }
                 check(delivered.await(5, TimeUnit.SECONDS)) { "SDT配送後の処理が完了していません" }
             }
+            ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
             for (tableId in listOf(0x42, 0x46)) read(stale, tableId)
             check("sdtActualRead=0 sdtOtherRead=0" in ingest.sdtDeliveryDiagnostic())
             for (tableId in listOf(0x42, 0x46)) read(current, tableId)
             check("sdtActualRead=1 sdtOtherRead=1" in ingest.sdtDeliveryDiagnostic())
+            val timing = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("SI_SECTION ") }.msg
+            check("generation=$generation pid=17 tableId=66" in timing)
+            check("waitNs=" in timing && "ingestNs=" in timing && "status=${SiStatus.OK}" in timing)
+            ingest.recordInputDeliveryLoss(TsPid.NIT, 0x41)
+            check("nitPidDropped=1 nitActualDropped=0" in ingest.nitDeliveryDiagnostic())
+            ingest.recordInputDeliveryLoss(TsPid.NIT, 0x40)
+            check("nitPidDropped=2 nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
+            check("nitLastActualDropNs=null" !in ingest.nitDeliveryDiagnostic())
+            ingest.resetForTune()
+            check("nitActualDropped=0 nitLastActualDropNs=null" in ingest.nitDeliveryDiagnostic())
         } finally {
             controller.release()
             engine.close()

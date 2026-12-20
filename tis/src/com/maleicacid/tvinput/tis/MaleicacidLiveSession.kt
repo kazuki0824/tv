@@ -562,10 +562,11 @@ class MaleicacidLiveSession(
         if (decision.registrationReady) service?.let(::updateTracks)
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
+            val nitDelivery = if ("NIT" in decision.reasons) " ${sectionIngestController.nitDeliveryDiagnostic()}" else ""
             val sdtDelivery = if ("SDT" in decision.reasons) " ${sectionIngestController.sdtDeliveryDiagnostic()}" else ""
             tracePlaybackGate(
                 "SI_PENDING servicePresent=${service != null} pmtPids=$pmtPids " +
-                    "state=${decision.state} reasons=${decision.reasons}$sdtDelivery",
+                    "state=${decision.state} reasons=${decision.reasons}$nitDelivery$sdtDelivery",
             )
             tunerController.updatePmtFilters(pmtPids, currentGeneration)
             publishLiveProgramSnapshot()

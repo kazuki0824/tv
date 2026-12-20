@@ -12,6 +12,14 @@ JNI内部TRACEを詳細調査する場合は`arib_si_engine_rs/src/jni_logging.r
 
 製品build・起動後に、選局から通常視聴・停止・再選局までフィルタなしlogcatを採取し、`jni::wrapper::objects..`等のJNI VERBOSEが消え、`MaleicacidTIS`のDEBUG・停止phase診断が残ることを確認する。性能比較は受信局、vCPU、ログ収集・Perfettoの有無を一致させ、Codec入力返却・出力、画面最終フレーム、CPU時間を比較する。ログ抑制のみで音声入力飽和やCodec停滞の解消を確約しない。
 
+## BS初回選局の診断
+
+`MaleicacidTIS`のDEBUGと単調時刻・PID/TID付きのlogcatを選局前から採る。
+
+- `SI_SECTION` は NIT-actual (PID 16、tableId 64) と SDT-actual (PID 17、tableId 66) の正常長のFilter読取後から、controllerでの解析開始までを `waitNs`、解析器呼出しを `ingestNs` で示す。読取直後の `readNs` は `System.nanoTime()`。放送波到着やHAL内部の待機は含まない。
+- `SI_PENDING` の `*ActualDropped` と `*LastActualDropNs` は当該選局でのcontroller投入拒否数と最後の拒否時刻。otherやBATを含むPID合計、SDKのoverflowとは区別する。
+- `status` がOKでも再送や未完成の表を含む。Rustの `SI_TABLE_COMPLETE` は同じ版の全sectionが揃った入力で記録する。同じプロセス・スレッドで直後の `SI_SECTION` と照合する。表の完成後もサービスの登録条件やCAS判定が残り得る。
+
 ## VM音声不足とホスト音声ストリーム再生成の同時観測
 
 同じチャンネル・VMリソース・ホスト音声出力先で、通常ログ採取とTIS DEBUG採取を別試行として実施する。選局時刻、点滅開始・継続・無音になった時刻を記録する。DEBUGの採取負荷そのものを通常再生の挙動と同一視しない。

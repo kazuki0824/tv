@@ -45,6 +45,9 @@ class SectionIngestController(
         private set
 
     private val droppedByPid = linkedMapOf<TsPid, Int>()
+    private var nitActualDroppedCount = 0
+    private var nitLastActualDropNs: Long? = null
+    private var sdtLastActualDropNs: Long? = null
     private var sdtActualReadCount = 0
     private var sdtOtherReadCount = 0
     private var sdtActualDroppedCount = 0
@@ -56,6 +59,9 @@ class SectionIngestController(
         inputDeliveryLossCount = 0
         filterOverflowCount = 0
         droppedByPid.clear()
+        nitActualDroppedCount = 0
+        nitLastActualDropNs = null
+        sdtLastActualDropNs = null
         sdtActualReadCount = 0
         sdtOtherReadCount = 0
         sdtActualDroppedCount = 0
@@ -86,9 +92,17 @@ class SectionIngestController(
     ) {
         inputDeliveryLossCount++
         if (pid != null) droppedByPid[pid] = (droppedByPid[pid] ?: 0) + 1
+        if (pid == WellKnownSectionPid.NIT && tableId == 0x40) {
+            nitActualDroppedCount++
+            nitLastActualDropNs = System.nanoTime()
+        }
         if (pid == WellKnownSectionPid.SDT_BAT) {
             when (tableId) {
-                0x42 -> sdtActualDroppedCount++
+                0x42 -> {
+                    sdtActualDroppedCount++
+                    sdtLastActualDropNs = System.nanoTime()
+                }
+
                 0x46 -> sdtOtherDroppedCount++
             }
         }
@@ -105,6 +119,16 @@ class SectionIngestController(
 
     @Suppress("MagicNumber")
     @Synchronized
+    fun nitDeliveryDiagnostic(): String {
+        val pid = WellKnownSectionPid.NIT
+        val actual = counters[Triple(pid, 0x40, SiStatus.OK)]?.accepted ?: 0
+        val other = counters[Triple(pid, 0x41, SiStatus.OK)]?.accepted ?: 0
+        return "nitActualAccepted=$actual nitOtherAccepted=$other nitPidDropped=${droppedByPid[pid] ?: 0} " +
+            "nitActualDropped=$nitActualDroppedCount nitLastActualDropNs=$nitLastActualDropNs"
+    }
+
+    @Suppress("MagicNumber")
+    @Synchronized
     fun sdtDeliveryDiagnostic(): String {
         val pid = WellKnownSectionPid.SDT_BAT
         val actual =
@@ -117,7 +141,8 @@ class SectionIngestController(
                 .sumOf { it.value.accepted }
         return "sdtActualAccepted=$actual sdtOtherAccepted=$other sdtPidDropped=${droppedByPid[pid] ?: 0} " +
             "sdtActualRead=$sdtActualReadCount sdtOtherRead=$sdtOtherReadCount " +
-            "sdtActualDropped=$sdtActualDroppedCount sdtOtherDropped=$sdtOtherDroppedCount"
+            "sdtActualDropped=$sdtActualDroppedCount sdtOtherDropped=$sdtOtherDroppedCount" +
+            (sdtLastActualDropNs?.let { " sdtLastActualDropNs=$it" } ?: "")
     }
 
     private val counters = linkedMapOf<Triple<TsPid, Int, Int>, MutableCounter>()

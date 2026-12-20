@@ -235,6 +235,17 @@ impl ParserState {
                 return self.last_status;
             }
             let changed = self.collector.push_section_at(pid, section, now);
+            // 新規sectionで完成した時だけ記録する。同じ版の再送にもSTATUS_OKを返す。
+            if changed
+                && matches!(table_id, 0x40 | 0x42)
+                && self.collector.has_complete_actual_section(pid, section)
+            {
+                log::debug!(
+                    target: "MaleicacidTIS",
+                    "SI_TABLE_COMPLETE pid={pid} tableId={table_id} extension={:?} version={:?} section={:?}",
+                    header.table_id_extension, header.version, header.section_number,
+                );
+            }
             if changed && table_id == 0x42 {
                 if let Some((tsid, onid, flags)) = self.collector.confirmed_sdt_eit_flags(section) {
                     self.eit_instances.apply_sdt_eit_flags(tsid, onid, flags);

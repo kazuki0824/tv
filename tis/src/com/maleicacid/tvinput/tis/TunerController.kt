@@ -1484,6 +1484,10 @@ class TunerController(
         val generation = handle.generation
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
+        val actual =
+            (pid == TsPid.NIT && tableId == NIT_ACTUAL) ||
+                (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
+        val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData({
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
@@ -1496,7 +1500,7 @@ class TunerController(
                 ) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
-                        onSectionFromFilter(pid, section, generation, filter)
+                        onSectionFromFilter(pid, section, generation, filter, readNs)
                     }
 
                     SectionFilterPolicy.ReadDecision.SHORT_READ -> {
@@ -1809,9 +1813,10 @@ class TunerController(
         section: ByteArray,
         generation: Long,
         filter: Filter,
+        readNs: Long?,
     ) {
         if (!isCurrentSectionFilter(pid, generation, filter)) return
-        onSectionOnController(pid, section, generation)
+        onSectionOnController(pid, section, generation, readNs)
     }
 
     @Suppress("MaxLineLength")
@@ -1819,6 +1824,7 @@ class TunerController(
         pid: TsPid,
         section: ByteArray,
         generation: Long = tuneGeneration,
+        readNs: Long? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
@@ -1828,7 +1834,17 @@ class TunerController(
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
                 val receivedNanoTime = if (pid == WellKnownSectionPid.TDT) System.nanoTime() else 0L
+                val startNs = if (readNs != null) System.nanoTime() else 0L
                 val result = sectionIngestController?.onSection(pid, section)
+                if (readNs != null) {
+                    val endNs = System.nanoTime()
+                    Log.d(
+                        LogTags.TIS,
+                        "SI_SECTION sessionId=$tvInputSessionId generation=$generation pid=${pid.value} " +
+                            "tableId=${section.first().toInt()} readNs=$readNs waitNs=${startNs - readNs} " +
+                            "ingestNs=${endNs - startNs} status=${result?.status}",
+                    )
+                }
                 val accepted = result?.status == com.maleicacid.tvinput.aribsi.SiStatus.OK
                 retireCaptionInputsAfterPmt(pid, section, accepted)
                 var registrationSnapshot: ServiceRegistrationSnapshot? = null
@@ -2516,6 +2532,7 @@ class TunerController(
 
     companion object {
         private const val PMT: Byte = 0x02
+        private const val NIT_ACTUAL = 0x40
         private const val SDT_ACTUAL: Byte = 0x42
         private val eitLayerPids = setOf(TsPid.EIT, TsPid.M_EIT, TsPid.L_EIT)
         private val initialSectionPids =

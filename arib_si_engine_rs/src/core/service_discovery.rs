@@ -1246,6 +1246,26 @@ impl ServiceDiscoveryCollector {
         true
     }
 
+    /// 診断用。受理したactualが属する現行版の全sectionが揃ったかを同じtrackerで確認する。
+    pub fn has_complete_actual_section(&self, pid: u16, section: &[u8]) -> bool {
+        let Some(header) = parse_section_header(section) else {
+            return false;
+        };
+        let (Some(extension), Some(version), Some(number), Some(scope)) = (
+            header.table_id_extension,
+            header.version,
+            header.section_number,
+            tracker_scope_extension(section),
+        ) else {
+            return false;
+        };
+        matches!((pid, header.table_id), (0x10, 0x40) | (0x11, 0x42))
+            && self
+                .section_trackers
+                .get(&(pid, header.table_id, extension, scope))
+                .is_some_and(|tracker| tracker.has_complete_payload(version, number, section))
+    }
+
     /// 現在のSDT actualが完成したTSについて、宣言を持つ局だけを返す。
     pub fn confirmed_sdt_eit_flags(
         &self,
@@ -2393,6 +2413,27 @@ mod tests {
     }
 
     #[test]
+    fn actual_completion_tracks_out_of_order_sections_and_version_replacement() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        let nit = |table, version, number, last| {
+            section_with_crc(vec![
+                table, 0xf0, 0x0d, 0, 4, version, number, last, 0xf0, 0, 0xf0, 0,
+            ])
+        };
+        let other = nit(0x41, 0xc1, 0, 0);
+        let last = nit(0x40, 0xc1, 1, 1);
+        let first = nit(0x40, 0xc1, 0, 1);
+        collector.push_section(0x10, &other);
+        assert!(!collector.has_complete_actual_section(0x10, &other));
+        collector.push_section(0x10, &last);
+        assert!(!collector.has_complete_actual_section(0x10, &last));
+        collector.push_section(0x10, &first);
+        assert!(collector.has_complete_actual_section(0x10, &first));
+        collector.push_section(0x10, &nit(0x40, 0xc3, 0, 1));
+        assert!(!collector.has_complete_actual_section(0x10, &first));
+    }
+
+    #[test]
     fn sdt_completeness_is_scoped_by_onid_and_tsid() {
         let mut collector = ServiceDiscoveryCollector::default();
         let mut sdt_tracker = super::SectionTracker::default();
@@ -2465,7 +2506,10 @@ mod tests {
         assert_eq!(flags(&collector, 1), (None, None));
         collector.push_section(0x11, &section(0x42, 0xc1, 0, 1, 1, 0xe5));
         assert_eq!(flags(&collector, 1), (None, None));
-        collector.push_section(0x11, &section(0x42, 0xc1, 1, 1, 2, 0xf3));
+        let last = section(0x42, 0xc1, 1, 1, 2, 0xf3);
+        assert!(!collector.has_complete_actual_section(0x11, &last));
+        collector.push_section(0x11, &last);
+        assert!(collector.has_complete_actual_section(0x11, &last));
         assert_eq!(flags(&collector, 1), (Some(true), Some(false)));
         assert_eq!(flags(&collector, 2), (Some(true), Some(true)));
         collector.push_section(0x11, &section(0x46, 0xc3, 0, 0, 1, 0xfc));
