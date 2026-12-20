@@ -734,7 +734,7 @@ impl ServiceDiscoveryEngine {
             }
         }
         if let Some(onid) = onid {
-            self.apply_pending_pmt_to_service(tsid, onid, service_id);
+            self.apply_pmt_to_resolved_service(tsid, onid, service_id);
         }
     }
 
@@ -746,17 +746,10 @@ impl ServiceDiscoveryEngine {
         service.es_ca_descriptors.clear();
     }
 
-    fn apply_pending_pmt_to_service(&mut self, tsid: u16, onid: u16, service_id: u16) {
+    fn apply_pmt_to_resolved_service(&mut self, tsid: u16, onid: u16, service_id: u16) {
         let Some(pmt_pid) = self.pat_pmt_pid_candidate_for_service(tsid, service_id) else {
             return;
         };
-        let Some(resolved_onid) = self.resolved_onid_for_pat_program(tsid, service_id) else {
-            return;
-        };
-        if resolved_onid != onid {
-            return;
-        }
-
         // PMT PID は PMT 本文ではなく PAT で確定する。
         // PAT が SDT より先に到着した場合も、service が一意に解決できた時点で
         // filter bootstrap 用の PID を公開し、PMT 受信前の循環依存を作らない。
@@ -841,7 +834,7 @@ impl ServiceDiscoveryEngine {
                     let entry = self.service_entry_mut(tsid, onid, program_number);
                     entry.pmt_pid = Some(pid);
                     Self::clear_pmt_state(entry);
-                    self.apply_pending_pmt_to_service(tsid, onid, program_number);
+                    self.apply_pmt_to_resolved_service(tsid, onid, program_number);
                 }
             }
             cursor += 4;
@@ -991,7 +984,7 @@ impl ServiceDiscoveryEngine {
             };
             self.pending_pmts
                 .insert((onid, tsid, service_id, pid), pending.clone());
-            self.apply_pending_pmt_to_service(tsid, onid, service_id);
+            self.apply_pmt_to_resolved_service(tsid, onid, service_id);
         }
     }
 
@@ -3368,7 +3361,20 @@ mod tests {
                 }
                 verify_local(&collector);
                 collector.push_section(0x11, &sdt(0x7fe1, 0x42, 0, true));
-                assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
+                let snapshot = collector.state().snapshot;
+                assert!(snapshot.pmt_pids_by_service.is_empty());
+                assert_eq!(
+                    snapshot
+                        .services
+                        .iter()
+                        .map(|service| (
+                            service.original_network_id,
+                            service.pmt_pid,
+                            service.pmt_parsed
+                        ))
+                        .collect::<Vec<_>>(),
+                    [(0x7fe0, None, false), (0x7fe1, None, false)]
+                );
                 collector.push_section(0x11, &sdt(0x7fe1, 0x42, 1, false));
                 verify_local(&collector);
                 collector.push_section(retired.0, &retired.1);
@@ -3759,22 +3765,6 @@ mod tests {
         let state = collector.state();
         assert!(state.component_complete("PMT"));
         assert!(state.is_complete());
-    }
-
-    #[test]
-    fn pat_pmt_mapping_is_not_published_when_onid_is_ambiguous() {
-        let mut engine = ServiceDiscoveryEngine::default();
-        engine.pat_programs.insert((0x0011, 0x0001), 0x0100);
-        engine.service_entry_mut(0x0011, 0x0022, 0x0001);
-        engine.service_entry_mut(0x0011, 0x0033, 0x0001);
-        engine.apply_pending_pmt_to_service(0x0011, 0x0022, 0x0001);
-        engine.apply_pending_pmt_to_service(0x0011, 0x0033, 0x0001);
-        let snapshot = engine.snapshot();
-        assert!(snapshot.pmt_pids_by_service.is_empty());
-        assert!(snapshot
-            .services
-            .iter()
-            .all(|service| service.pmt_pid.is_none()));
     }
 }
 
