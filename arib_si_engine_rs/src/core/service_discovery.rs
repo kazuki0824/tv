@@ -130,6 +130,7 @@ pub struct DiscoveredService {
     other_sdt_member: bool,
     actual_sdt_service_type: ServiceTypeEvidence,
     other_sdt_service_type: ServiceTypeEvidence,
+    satellite_sdt_names: Option<Box<SdtNames>>,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -720,6 +721,7 @@ impl ServiceDiscoveryEngine {
             changed.push(service.service_id);
             service.provider_name = None;
             service.service_name = None;
+            service.satellite_sdt_names = None;
             if actual {
                 service.actual_sdt_eit_flags = SdtEitFlags::default();
                 service.actual_sdt_service_type = ServiceTypeEvidence::default();
@@ -763,6 +765,7 @@ impl ServiceDiscoveryEngine {
                 other_sdt_member: false,
                 actual_sdt_service_type: ServiceTypeEvidence::default(),
                 other_sdt_service_type: ServiceTypeEvidence::default(),
+                satellite_sdt_names: None,
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -794,10 +797,11 @@ impl ServiceDiscoveryEngine {
             .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
             .filter(|(_, service)| service.service_id == service_id);
         let mut actual = candidates.clone().filter(|(key, service)| {
-            service.actual_sdt_eit_flags != ObservedByte::Unspecified
-                || self.nit_members.iter().any(|(&(table, _), nit)| {
-                    table == 0x40 && nit.contains_service(key)
-                })
+            service.actual_sdt_eit_flags.is_observed()
+                || self
+                    .nit_members
+                    .iter()
+                    .any(|(&(table, _), nit)| table == 0x40 && nit.contains_service(key))
         });
         if let Some(((_, onid, _), _)) = actual.next() {
             return actual.next().is_none().then_some(*onid);
@@ -1335,6 +1339,7 @@ impl ServiceDiscoveryEngine {
                     if !entry.actual_sdt_eit_flags.is_observed() && entry.other_sdt_member {
                         entry.service_name = None;
                         entry.provider_name = None;
+                        entry.satellite_sdt_names = None;
                         entry.text_decode_diagnostics.retain(|diagnostic| {
                             !matches!(
                                 diagnostic.field,
@@ -1390,37 +1395,16 @@ impl ServiceDiscoveryEngine {
                             } else {
                                 entry.other_sdt_service_type.observe(service_type);
                             }
-                            if !metadata_applies || !valid_service_type(service_type, satellite) {
+                            if !metadata_applies {
                                 dc = body_end;
                                 continue;
                             }
-                            let provider_valid = if satellite {
-                                provider_len <= 20
-                            } else {
-                                provider_len == 0
-                            };
-                            if provider_valid {
-                                let provider_name = decode_si_text_lossy(
-                                    SiTextField::Provider,
-                                    &section[provider_start..provider_end],
-                                );
-                                entry.provider_name = Some(provider_name.value);
-                                retain_text_decode_diagnostic(
-                                    &mut entry.text_decode_diagnostics,
-                                    provider_name.diagnostic,
-                                );
-                            }
-                            if name_len <= 20 {
-                                let service_name = decode_si_text_lossy(
-                                    SiTextField::Service,
-                                    &section[name_start..body_end],
-                                );
-                                entry.service_name = Some(service_name.value);
-                                retain_text_decode_diagnostic(
-                                    &mut entry.text_decode_diagnostics,
-                                    service_name.diagnostic,
-                                );
-                            }
+                            entry.record_sdt_names(
+                                satellite,
+                                valid_service_type(service_type, false),
+                                &section[provider_start..provider_end],
+                                &section[name_start..body_end],
+                            );
                         }
                     }
                     dc = body_end;
@@ -1671,21 +1655,26 @@ impl ServiceDiscoveryCollector {
             let tsid = service.transport_stream_id;
             let onid = service.original_network_id;
             let sid = service.service_id;
-            let mut satellite = is_satellite_original_network(onid);
-            if let Some(nit) = tables.get(&(tsid, onid)) {
-                satellite |= nit.satellite_network;
-                if let Some(facts) = nit.transport_facts.get(&(tsid, onid)) {
-                    satellite |= facts.satellite_delivery;
-                    service
-                        .network_name
-                        .clone_from(&facts.metadata.network_name);
-                    service.ts_name.clone_from(&facts.metadata.ts_name);
-                    service.remote_control_key_id = facts.metadata.remote_control_key_id;
-                    service
-                        .system_management
-                        .clone_from(&facts.metadata.system_management);
-                    service.partial_reception = facts.partial_services.contains(&sid);
-                }
+            let nit = tables.get(&(tsid, onid));
+            let facts = nit.and_then(|nit| nit.transport_facts.get(&(tsid, onid)));
+            let satellite = is_satellite_original_network(onid)
+                || nit.is_some_and(|nit| nit.satellite_network)
+                || facts.is_some_and(|facts| facts.satellite_delivery);
+            if let Some(facts) = facts {
+                service
+                    .network_name
+                    .clone_from(&facts.metadata.network_name);
+                service.ts_name.clone_from(&facts.metadata.ts_name);
+                service.remote_control_key_id = facts.metadata.remote_control_key_id;
+                service
+                    .system_management
+                    .clone_from(&facts.metadata.system_management);
+                service.partial_reception = facts.partial_services.contains(&sid);
+            }
+            if let Some(names) = service.satellite_sdt_names.take().filter(|_| satellite) {
+                names.apply_to(service);
+            }
+            if let Some(nit) = nit {
                 match nit.entries.get(&(tsid, onid, sid)) {
                     Some(evidence) => {
                         service.service_type = evidence.resolved(satellite);
@@ -2786,6 +2775,66 @@ struct DecodedSiText {
     diagnostic: Option<SiTextDiagnostic>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct SdtNames {
+    provider: Option<DecodedSiText>,
+    service: Option<DecodedSiText>,
+}
+
+impl SdtNames {
+    fn apply_to(self, service: &mut DiscoveredService) {
+        if let Some(value) = self.provider {
+            service.provider_name = Some(value.value);
+            retain_text_decode_diagnostic(&mut service.text_decode_diagnostics, value.diagnostic);
+        }
+        if let Some(value) = self.service {
+            service.service_name = Some(value.value);
+            retain_text_decode_diagnostic(&mut service.text_decode_diagnostics, value.diagnostic);
+        }
+    }
+}
+
+impl DiscoveredService {
+    fn record_sdt_names(
+        &mut self,
+        known_satellite: bool,
+        common_type: bool,
+        provider: &[u8],
+        name: &[u8],
+    ) {
+        let mut names = SdtNames {
+            provider: (provider.len() <= 20)
+                .then(|| decode_si_text_lossy(SiTextField::Provider, provider)),
+            service: (name.len() <= 20).then(|| decode_si_text_lossy(SiTextField::Service, name)),
+        };
+        if !known_satellite {
+            // NITの媒体情報が後着しても、同じSDTの復号結果を公開できるようにする。
+            let satellite_provider = !common_type || !provider.is_empty();
+            if (satellite_provider && names.provider.is_some())
+                || (!common_type && names.service.is_some())
+                || self.satellite_sdt_names.is_some()
+            {
+                let candidate = self.satellite_sdt_names.get_or_insert_with(Box::default);
+                if names.provider.is_some() {
+                    candidate.provider = if satellite_provider {
+                        names.provider.take()
+                    } else {
+                        None
+                    };
+                }
+                if names.service.is_some() {
+                    candidate.service = if common_type {
+                        None
+                    } else {
+                        names.service.take()
+                    };
+                }
+            }
+        }
+        names.apply_to(self);
+    }
+}
+
 fn decode_si_text_lossy(field: SiTextField, bytes: &[u8]) -> DecodedSiText {
     let (value, diagnostic) = decode_arib_string_lossy(bytes);
     DecodedSiText {
@@ -3812,6 +3861,109 @@ mod tests {
         }
         assert_eq!(evidence.resolved(false), Some(1));
         assert_eq!(evidence.resolved(true), None);
+    }
+
+    #[test]
+    fn completed_nit_medium_releases_satellite_sdt_names_and_diagnostics() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let onid = 0x22;
+        let make_nit = |system, delivery, service_type| {
+            let mut descriptors = vec![0x41, 3, 0, 1, service_type];
+            if delivery {
+                descriptors.extend([0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            with_nit_network_descriptors(
+                nit_with_transport_descriptors(onid, &descriptors),
+                onid,
+                &[0xfe, 2, system, 0],
+            )
+        };
+        let check = |collector: &ServiceDiscoveryCollector,
+                     satellite: bool,
+                     nit_type,
+                     name,
+                     diagnostics| {
+            let state = collector.state();
+            let service = &state.snapshot.services[0];
+            assert_eq!(service.service_type, nit_type);
+            assert_eq!(service.service_name.as_deref(), name);
+            assert_eq!(service.provider_name.as_deref(), satellite.then_some("P"));
+            assert_eq!(service.text_decode_diagnostics.len(), diagnostics);
+            let semantic = &state.semantic_facts_by_service[0];
+            assert_eq!(semantic.name.as_deref(), name);
+            assert!(semantic.missing_components.is_empty());
+        };
+        for (system, delivery, satellite) in [
+            (2, true, true),
+            (4, true, true),
+            (3, true, true),
+            (2, false, true),
+            (4, false, true),
+            (3, false, false),
+        ] {
+            for (value, first_name, had_diagnostic) in
+                [(&b"\x0eA"[..], "A", false), (&b"\xf4"[..], "�", true)]
+            {
+                for nit_type in [1, 0xff] {
+                    let nit = make_nit(system, delivery, nit_type);
+                    let sdt = sdt_with_service_names(onid, 0, 0xa8, b"\x0eP", value);
+                    for tables in [[(0x10, &nit), (0x11, &sdt)], [(0x11, &sdt), (0x10, &nit)]] {
+                        let mut collector = ServiceDiscoveryCollector::default();
+                        collector.push_section(0, &pat);
+                        collector.push_section(0x100, &pmt);
+                        for (pid, section) in tables {
+                            collector.push_section(pid, section);
+                        }
+                        check(
+                            &collector,
+                            satellite,
+                            if nit_type == 1 {
+                                Some(1)
+                            } else {
+                                satellite.then_some(0xa8)
+                            },
+                            satellite.then_some(first_name),
+                            usize::from(satellite && had_diagnostic),
+                        );
+                    }
+                }
+            }
+        }
+
+        let sdt = sdt_with_service_names(onid, 0, 0xa8, b"\x0eP", b"\xf4");
+        let mut collector = ServiceDiscoveryCollector::default();
+        collector.push_section(0, &pat);
+        collector.push_section(0x100, &pmt);
+        collector.push_section(0x11, &sdt);
+        collector.push_section(0x10, &make_nit(2, true, 1));
+        check(&collector, true, Some(1), Some("�"), 1);
+        let mut terrestrial = make_nit(3, false, 1);
+        terrestrial.truncate(terrestrial.len() - 4);
+        terrestrial[5] = 0xc3;
+        collector.push_section(0x10, &section_with_crc(terrestrial));
+        check(&collector, false, Some(1), None, 0);
+        let mut satellite = make_nit(4, true, 1);
+        satellite.truncate(satellite.len() - 4);
+        satellite[5] = 0xc5;
+        collector.push_section(0x10, &section_with_crc(satellite));
+        check(&collector, true, Some(1), Some("�"), 1);
+        let next_sdt = sdt_with_service_names(onid, 1, 1, b"", b"\x0eB");
+        collector.push_section(0x11, &next_sdt);
+        let state = collector.state();
+        assert_eq!(
+            state.snapshot.services[0].service_name.as_deref(),
+            Some("B")
+        );
+        assert_eq!(
+            state.snapshot.services[0].provider_name.as_deref(),
+            Some("")
+        );
+        assert!(state.snapshot.services[0]
+            .text_decode_diagnostics
+            .is_empty());
     }
 
     #[test]
