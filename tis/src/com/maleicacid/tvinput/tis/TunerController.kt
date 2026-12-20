@@ -281,7 +281,8 @@ class TunerController(
         override fun toString(): String = "UnavailableSectionFilterHandle(pid=$pid, reason=$reason)"
     }
 
-    @Volatile private var reserveSdtActualSlot = false
+    private val sectionAdmissionLock = Any()
+    private var reserveSdtActualSlot = false
 
     private val sectionExecutor =
         ControllerSerialExecutor(
@@ -319,21 +320,21 @@ class TunerController(
         }
     }
 
-    private fun postOnControllerData(block: () -> Unit) {
-        postOnControllerData(isSdtActual = false, onRejected = {}, block = block)
-    }
-
     private fun postOnControllerData(
-        isSdtActual: Boolean,
-        onRejected: () -> Unit,
+        generation: Long,
+        isSdtActual: Boolean = false,
+        onRejected: () -> Unit = {},
         block: () -> Unit,
     ) {
         if (released) return
         runCatching {
-            sectionExecutor.executeData(keepOneSlot = reserveSdtActualSlot && !isSdtActual) {
-                if (!released) {
-                    runCatching(block).onFailure { error ->
-                        Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+            synchronized(sectionAdmissionLock) {
+                if (generation != tuneGeneration) return
+                sectionExecutor.executeData(keepOneSlot = reserveSdtActualSlot && !isSdtActual) {
+                    if (!released) {
+                        runCatching(block).onFailure { error ->
+                            Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+                        }
                     }
                 }
             }
@@ -1378,15 +1379,23 @@ class TunerController(
             { casController?.clearForResourceLoss() },
         )
 
+    private fun beginTuneSectionAdmission(
+        generation: Long,
+        reserveForLive: Boolean,
+    ) = synchronized(sectionAdmissionLock) {
+        // 最初のFilter.start前に旧世代の枠を返す。旧callbackは世代照合後に割り込めない。
+        tuneGeneration = generation
+        sectionExecutor.discardPendingSectionData()
+        reserveSdtActualSlot = reserveForLive
+    }
+
     private fun initializeAcceptedTune(
         channel: ResolvedChannel?,
         generation: Long,
         eitPfActualOnly: Boolean,
     ) {
         // 準備に失敗したgenerationも再使用しない。配送・CAS受付はcommitまでfalse。
-        tuneGeneration = generation
-        // 最初のFilter.start中にもcallbackが届くため、受付方針だけを開始前に確定する。
-        reserveSdtActualSlot = channel?.uri != null
+        beginTuneSectionAdmission(generation, reserveForLive = channel?.uri != null)
         completeTuneInitialization(
             prepare = {
                 prepareInitialSectionFiltersOnController(generation, eitPfActualOnly, forLive = channel?.uri != null)
@@ -1686,7 +1695,7 @@ class TunerController(
         when (SectionFilterPolicy.dataLengthDecision(length)) {
             SectionFilterPolicy.DataLengthDecision.MALFORMED -> {
                 runCatching {
-                    postOnControllerData {
+                    postOnControllerData(generation) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionMalformedDrop(pid, "dataLength=$length")
                     }
@@ -1696,7 +1705,7 @@ class TunerController(
             SectionFilterPolicy.DataLengthDecision.OVERSIZED -> {
                 val drained = drainSectionEventPayload(filter, length)
                 runCatching {
-                    postOnControllerData {
+                    postOnControllerData(generation) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionOversizedDrop(pid, length)
                         if (drained != length) {
@@ -1726,7 +1735,7 @@ class TunerController(
         val readResult = runCatching { filter.read(section, 0, section.size.toLong()) }
         if (readResult.isFailure) {
             runCatching {
-                postOnControllerData {
+                postOnControllerData(generation) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                     recordSectionReadError(
                         pid,
@@ -1761,6 +1770,7 @@ class TunerController(
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
+                generation = generation,
                 isSdtActual = pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt(),
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual) },
             ) {
