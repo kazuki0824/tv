@@ -851,12 +851,9 @@ fn decode_extended_event_field(
 ) -> Option<String> {
     match decode_arib_string_with_limits(bytes, limits) {
         Ok(text) => Some(text),
-        Err(error) => {
+        Err(failure) => {
             let (_, text_diagnostic) = decode_arib_string_lossy_with_limits(bytes, limits);
-            let relative_offset = text_diagnostic
-                .entries
-                .first()
-                .map_or(0, |entry| entry.offset);
+            let relative_offset = failure.offset;
             let (fragment, field_offset, code_offset) = match continuation {
                 Some((split, fragment, field_offset)) if relative_offset >= split => (
                     fragment,
@@ -881,7 +878,7 @@ fn decode_extended_event_field(
                     field_kind,
                     field_offset,
                     code_offset,
-                    error,
+                    failure.error,
                     text_diagnostic.summary(),
                 ),
             ));
@@ -2127,6 +2124,43 @@ mod mirakc_scope_extended_event_tests {
             assert!(diagnostic
                 .message
                 .contains(&format!("field_offset={}", offset + 9)));
+        }
+    }
+
+    #[test]
+    fn extended_event_strict_and_lossy_limits_agree_before_reporting_continuation_errors() {
+        let first = extended_item(0x01, b"jpn", b"\x0eA", &[0xa2; 100]);
+        for invalid in [&b"\x1b$X"[..], b"\x9b1 f", b"\x01"] {
+            for middle_size_tail in [false, true] {
+                let mut second_text = vec![0xa2; 99];
+                if middle_size_tail {
+                    second_text.extend_from_slice(b"\x89\x0eA\x8a");
+                }
+                let failure_offset = first.len() + 9 + second_text.len();
+                second_text.extend_from_slice(invalid);
+                let second = extended_item(0x11, b"jpn", b"", &second_text);
+                let parsed =
+                    parse_terrestrial_event_descriptors(&[first.as_slice(), &second].concat());
+                if middle_size_tail {
+                    assert!(parsed.incomplete_extended_languages.is_empty());
+                    assert!(parsed.diagnostics.is_empty());
+                    assert_eq!(
+                        parsed.extended_items[0].item_text,
+                        format!("{}A", "あ".repeat(199))
+                    );
+                } else {
+                    assert!(parsed.incomplete_extended_languages.contains("jpn"));
+                    assert!(parsed.extended_items.is_empty());
+                    let [diagnostic] = parsed.diagnostics.as_slice() else {
+                        panic!("継続側の診断は1件");
+                    };
+                    assert_eq!(diagnostic.offset, first.len());
+                    assert!(diagnostic.message.contains("descriptor_number=1"));
+                    assert!(diagnostic
+                        .message
+                        .contains(&format!("code_offset={failure_offset}")));
+                }
+            }
         }
     }
 

@@ -24,6 +24,11 @@ pub enum AribStringDecodeError {
     MiddleSizeGraphic,
 }
 
+pub(crate) struct AribStringDecodeFailure {
+    pub error: AribStringDecodeError,
+    pub offset: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ErrorPolicy {
     Strict,
@@ -337,12 +342,13 @@ impl Default for AribTextLimits {
 #[cfg(test)]
 pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
     decode_arib_string_with_limits(bytes, AribTextLimits::default())
+        .map_err(|failure| failure.error)
 }
 
 pub(crate) fn decode_arib_string_with_limits(
     bytes: &[u8],
     limits: AribTextLimits,
-) -> Result<String, AribStringDecodeError> {
+) -> Result<String, AribStringDecodeFailure> {
     decode_arib_string_with_policy(bytes, ErrorPolicy::Strict, limits).map(|(decoded, _)| decoded)
 }
 
@@ -357,16 +363,16 @@ pub(crate) fn decode_arib_string_lossy_with_limits(
 ) -> (String, AribStringDecodeDiagnostic) {
     match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace, limits) {
         Ok(result) => result,
-        Err(error) => {
+        Err(failure) => {
             let mut diagnostic = AribStringDecodeDiagnostic {
                 replacement_count: 1,
                 ..Default::default()
             };
             diagnostic.record_entry(
                 bytes,
-                0,
+                failure.offset,
                 "decoder",
-                &format!("replacement_policy_failure:{error:?}"),
+                &format!("replacement_policy_failure:{:?}", failure.error),
                 true,
             );
             ("�".to_string(), diagnostic)
@@ -378,7 +384,7 @@ fn decode_arib_string_with_policy(
     input: &[u8],
     error_policy: ErrorPolicy,
     limits: AribTextLimits,
-) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
+) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeFailure> {
     let input_prefix = &input[..input.len().min(limits.byte_count)];
     let clipped = input_prefix.len() < input.len() || limits.cut_at_end;
     let width_limit = limits.standard_chars.saturating_mul(2);
@@ -453,11 +459,14 @@ fn decode_arib_string_with_policy(
                     Err(consumed) => (consumed, Err(AribStringDecodeError::TruncatedEscape)),
                 };
                 if let Err(error) = result {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(error);
-                    }
                     if !consume_width() {
                         continue;
+                    }
+                    if error_policy == ErrorPolicy::Strict {
+                        return Err(AribStringDecodeFailure {
+                            error,
+                            offset: index,
+                        });
                     }
                     let reason = if error == AribStringDecodeError::TruncatedEscape {
                         diagnostic.truncated_escape_count =
@@ -488,11 +497,14 @@ fn decode_arib_string_with_policy(
                         continue;
                     }
                     Err(error) => {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::MalformedCsi);
-                        }
                         if !consume_width() {
                             continue;
+                        }
+                        if error_policy == ErrorPolicy::Strict {
+                            return Err(AribStringDecodeFailure {
+                                error: AribStringDecodeError::MalformedCsi,
+                                offset: index,
+                            });
                         }
                         let consumed = match error {
                             CsiError::Malformed(consumed) => consumed,
@@ -538,8 +550,12 @@ fn decode_arib_string_with_policy(
                         continue;
                     }
                     Err((error, consumed)) => {
+                        let diagnostic_offset = if consumed == 0 { index } else { offset };
                         if error_policy == ErrorPolicy::Strict {
-                            return Err(error);
+                            return Err(AribStringDecodeFailure {
+                                error,
+                                offset: diagnostic_offset,
+                            });
                         }
                         let reason = match error {
                             AribStringDecodeError::TruncatedGraphic => {
@@ -555,7 +571,6 @@ fn decode_arib_string_with_policy(
                         };
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
-                        let diagnostic_offset = if consumed == 0 { index } else { offset };
                         diagnostic.record_entry(bytes, diagnostic_offset, context, reason, true);
                         out.push('�');
                         consumed
@@ -565,11 +580,14 @@ fn decode_arib_string_with_policy(
                 continue;
             }
             _ => {
-                if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::UnsupportedControl);
-                }
                 if !consume_width() {
                     continue;
+                }
+                if error_policy == ErrorPolicy::Strict {
+                    return Err(AribStringDecodeFailure {
+                        error: AribStringDecodeError::UnsupportedControl,
+                        offset: index,
+                    });
                 }
                 diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
                 diagnostic.record_entry(
