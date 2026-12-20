@@ -1277,6 +1277,7 @@ class LiveProgramTuneTest {
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
     ) {
+        provider.trackProgramRows = true
         val snapshot = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
         val now = System.currentTimeMillis()
@@ -1305,6 +1306,14 @@ class LiveProgramTuneTest {
         awaitLivePublication()
         check(provider.obsoleteQueries > 0)
         val queriesBeforeVideo = provider.obsoleteQueries
+        val channelsBeforeVideo = provider.writtenChannelIds.toList()
+        val rowsBeforeVideo = provider.programRows.mapValues { ContentValues(it.value) }
+        val presentId =
+            rowsBeforeVideo.entries
+                .single {
+                    it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == present.eventId
+                }.key
+        check(rowsBeforeVideo.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == schedule.eventId })
         val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
         ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
         val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
@@ -1315,7 +1324,13 @@ class LiveProgramTuneTest {
             ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
         )
         awaitLivePublication()
-        check(provider.lastVideoWidth == 1920)
+        val updatedPresent =
+            ContentValues(rowsBeforeVideo.getValue(presentId)).apply {
+                put(TvContract.Programs.COLUMN_VIDEO_WIDTH, video.width)
+                put(TvContract.Programs.COLUMN_VIDEO_HEIGHT, video.height)
+            }
+        check(provider.writtenChannelIds == channelsBeforeVideo)
+        check(provider.programRows == rowsBeforeVideo + (presentId to updatedPresent))
         check(provider.obsoleteQueries == queriesBeforeVideo)
     }
 
@@ -1433,7 +1448,6 @@ class LiveProgramTuneTest {
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
                 beforeProgramQuery()
-                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection))
                 if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
                         ratingRow?.let { row ->
@@ -1453,6 +1467,8 @@ class LiveProgramTuneTest {
                     )
                 ) {
                     obsoleteQueries++
+                    requireNotNull(uri.getQueryParameter("start_time"))
+                    requireNotNull(uri.getQueryParameter("end_time"))
                     if (trackBatchRows) {
                         return MatrixCursor(projection.toList().toTypedArray()).apply {
                             batchRows.forEach { (id, bytes) ->
@@ -1481,6 +1497,7 @@ class LiveProgramTuneTest {
                         }
                     }
                 }
+                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection))
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
             channelReads.incrementAndGet()
@@ -1523,7 +1540,11 @@ class LiveProgramTuneTest {
             MatrixCursor(projection.toList().toTypedArray()).apply {
                 val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
                 val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
+                val channelId = uri.getQueryParameter("channel")?.toLongOrNull()
                 programRows.forEach { (id, program) ->
+                    if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
+                        return@forEach
+                    }
                     if (start >= program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ||
                         end <= program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
                     ) {
