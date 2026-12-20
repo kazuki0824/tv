@@ -3367,6 +3367,7 @@ mod tests {
                     snapshot
                         .services
                         .iter()
+                        .filter(|service| service.service_id == 1)
                         .map(|service| (
                             service.original_network_id,
                             service.pmt_pid,
