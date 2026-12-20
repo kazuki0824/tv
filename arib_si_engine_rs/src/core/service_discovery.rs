@@ -3311,7 +3311,7 @@ mod tests {
                 ])
             }
         };
-        let nit = |onid, table, version, descriptors: &[u8]| {
+        let nit = |onid, table, version: u8, descriptors: &[u8]| {
             let mut bytes = nit_with_transport_descriptors(onid, descriptors);
             bytes.truncate(bytes.len() - 4);
             bytes[0] = table;
