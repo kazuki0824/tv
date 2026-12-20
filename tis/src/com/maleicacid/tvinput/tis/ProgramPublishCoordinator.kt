@@ -43,6 +43,7 @@ class ProgramPublishCoordinator(
         val committedServiceKeys: Set<ServiceKey> = emptySet(),
         val committedActualPfServiceKeys: Set<ServiceKey> = emptySet(),
         val committedActualScheduleServiceKeys: Set<ServiceKey> = emptySet(),
+        val committedDeletionWindows: Set<EpgUpdateWindow> = emptySet(),
     ) {
         val changed: Int get() = inserted + updated + deleted
         val hasCommittedTarget: Boolean
@@ -76,6 +77,7 @@ class ProgramPublishCoordinator(
         val windows: List<EpgUpdateWindow>,
         val verifiedEmptyServiceKeys: Set<ServiceKey>,
         val pfNotBroadcast: Set<ServiceKey>,
+        val videoOnly: Boolean,
     )
 
     private var lastLivePublication: LivePublication? = null
@@ -116,6 +118,7 @@ class ProgramPublishCoordinator(
         allowedServiceKeys: Set<ServiceKey>?,
         verifiedEmptyServiceKeys: Set<ServiceKey> = emptySet(),
         pfNotBroadcast: Set<ServiceKey> = emptySet(),
+        videoOnly: Boolean = false,
     ): ProgramPublishResult {
         if (mode == ChannelScanController.PublishMode.DIAGNOSTIC_ONLY) {
             return ProgramPublishResult(0, 0, skippedUnchanged = allPrograms.size)
@@ -184,6 +187,7 @@ class ProgramPublishCoordinator(
                     windows,
                     verifiedEmptyForAllowed,
                     pfNotBroadcastForAllowed,
+                    videoOnly,
                 )
             } else {
                 null
@@ -208,7 +212,7 @@ class ProgramPublishCoordinator(
                     failures = listOf(TvProviderWriter.Diagnostic(null, "program-prepare", error.message.orEmpty())),
                 )
             }
-        val result = tvProviderWriter.upsertPreparedPrograms(publication)
+        val result = tvProviderWriter.upsertPreparedPrograms(publication, videoOnly)
         val failedServiceKeys = result.failures.mapNotNull { it.serviceKey }.toSet()
         val failedWindows =
             if (result.failures.any { it.serviceKey == null }) {
@@ -223,7 +227,7 @@ class ProgramPublishCoordinator(
             } else {
                 result.succeededActualPfServiceKeys.intersect(eligibleTargetServiceKeys) - failedServiceKeys
             }
-        val succeededWindows = authoritativeWindows.filter { it.serviceKey in committedActualPfServiceKeys }
+        val succeededWindows = result.committedDeletionWindows
         val committedEligibleServiceKeys =
             if (result.failures.any { it.serviceKey == null }) {
                 emptySet()
@@ -242,7 +246,7 @@ class ProgramPublishCoordinator(
         removeRetryWindows(succeededWindows)
         // 優先度によるLIVEの保存省略も正常評価とする。起動時取得の完了は実際に確定した対象だけを数える。
         if (live) lastLivePublication = livePublication.takeIf { result.failures.isEmpty() }
-        if (result.failures.isNotEmpty()) enqueueFailedWindows(failedWindows, result.failures)
+        if (result.failures.isNotEmpty()) enqueueFailedWindows(failedWindows - succeededWindows, result.failures)
         return ProgramPublishResult(
             inserted = result.inserted,
             updated = result.updated,
@@ -254,6 +258,7 @@ class ProgramPublishCoordinator(
             committedServiceKeys = committedEligibleServiceKeys,
             committedActualPfServiceKeys = committedActualPfServiceKeys,
             committedActualScheduleServiceKeys = committedActualScheduleServiceKeys,
+            committedDeletionWindows = result.committedDeletionWindows,
         )
     }
 
@@ -274,7 +279,7 @@ class ProgramPublishCoordinator(
         }
     }
 
-    private fun removeRetryWindows(windows: List<EpgUpdateWindow>) {
+    private fun removeRetryWindows(windows: Iterable<EpgUpdateWindow>) {
         windows.forEach { window ->
             dirtyWindows.remove(DirtyWindowKey(window.serviceKey, window.windowStartMs, window.windowEndMs))
         }
@@ -355,7 +360,7 @@ class ProgramPublishCoordinator(
 
     companion object {
         private const val RETRY_COOLDOWN_MS: Long = 60_000L
-        private const val MAX_DIRTY_WINDOWS: Int = 512
+        internal const val MAX_DIRTY_WINDOWS: Int = 512
 
         fun filterServiceKeysForMode(
             mode: ChannelScanController.PublishMode,
