@@ -100,6 +100,7 @@ impl AribStringDecodeDiagnostic {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GraphicSet {
     Alnum,
+    Ascii,
     Hiragana,
     Katakana,
     JisX0201Katakana,
@@ -197,6 +198,14 @@ fn decode_graphic(
             return Ok(2);
         }
         GraphicSet::Alnum => {
+            out.push(match first {
+                0x5c => '¥',
+                0x7e => '‾',
+                _ => char::from(first),
+            });
+            return Ok(1);
+        }
+        GraphicSet::Ascii => {
             out.push(char::from(first));
             return Ok(1);
         }
@@ -433,7 +442,7 @@ fn decode_arib_string_with_policy(
                         };
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
-                        let diagnostic_offset = if offset < bytes.len() { offset } else { index };
+                        let diagnostic_offset = if consumed == 0 { index } else { offset };
                         diagnostic.record_entry(bytes, diagnostic_offset, context, reason, true);
                         out.push('�');
                         consumed
@@ -505,8 +514,12 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
                 return Err(AribStringDecodeError::TruncatedEscape);
             }
             match (bytes[1], bytes[2]) {
-                (b'(', b'B' | b'J') => {
+                (b'(', b'J') => {
                     state.g0 = GraphicSet::Alnum;
+                    3
+                }
+                (b'(', b'B') => {
+                    state.g0 = GraphicSet::Ascii;
                     3
                 }
                 (b'(', b'1' | b'8') => {
@@ -521,8 +534,12 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
                     state.g0 = GraphicSet::Hiragana;
                     3
                 }
-                (b')', b'B' | b'J') => {
+                (b')', b'J') => {
                     state.g1 = GraphicSet::Alnum;
+                    3
+                }
+                (b')', b'B') => {
+                    state.g1 = GraphicSet::Ascii;
                     3
                 }
                 (b')', b'1' | b'8') => {
@@ -537,8 +554,12 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
                     state.g1 = GraphicSet::Hiragana;
                     3
                 }
-                (b'*', b'B' | b'J') => {
+                (b'*', b'J') => {
                     state.g2 = GraphicSet::Alnum;
+                    3
+                }
+                (b'*', b'B') => {
+                    state.g2 = GraphicSet::Ascii;
                     3
                 }
                 (b'*', b'1' | b'8') => {
@@ -553,8 +574,12 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
                     state.g2 = GraphicSet::Hiragana;
                     3
                 }
-                (b'+', b'B' | b'J') => {
+                (b'+', b'J') => {
                     state.g3 = GraphicSet::Alnum;
+                    3
+                }
+                (b'+', b'B') => {
+                    state.g3 = GraphicSet::Ascii;
                     3
                 }
                 (b'+', b'1' | b'8') => {
@@ -706,6 +731,44 @@ mod tests {
         }
         assert_eq!(decode_arib_string_lossy(&[0x1b, b'(', b'0', 0x74]).0, "�");
         assert_eq!(decode_arib_string_lossy(&[0x1b, b'(', b'0', 0x76]).0, "�");
+    }
+
+    #[test]
+    fn b24_alphanumeric_symbols_are_distinct_from_compatibility_ascii() {
+        for (bytes, expected) in [
+            (&b"\x0e\\100~"[..], "¥100‾"),
+            (&b"\x1b(J\\~"[..], "¥‾"),
+            (&b"\x1b~\xdc\xfe"[..], "¥‾"),
+            (&b"\x1b*J\x19\\\x19~"[..], "¥‾"),
+            (&b"\x89\x1b+J\x1d\\\x1d~"[..], "¥‾"),
+            (&b"\x1b(B\\~"[..], "\\~"),
+        ] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert!(diagnostic.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_single_shift_reports_the_consumed_byte() {
+        for (bytes, expected, offsets) in [
+            (&b"\x19\x19\x22"[..], "�あ", &[0][..]),
+            (&b"\x19\x19"[..], "��", &[0, 1][..]),
+            (&b"\x1d\x0d"[..], "�\n", &[0][..]),
+        ] {
+            assert!(decode_arib_string(bytes).is_err());
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(
+                diagnostic
+                    .entries
+                    .iter()
+                    .map(|entry| entry.offset)
+                    .collect::<Vec<_>>(),
+                offsets,
+            );
+        }
     }
 
     #[test]

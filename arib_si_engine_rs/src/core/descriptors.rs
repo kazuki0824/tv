@@ -745,12 +745,28 @@ fn parse_extended_event_fragments(
                 finish_extended_event_item(pending_item.take(), out);
             }
             for (item_index, item) in fragment.items.iter().enumerate() {
-                if item_index == 0 && item.description.is_empty() {
-                    if let Some(previous) = pending_item.as_mut() {
+                if item.description.is_empty() {
+                    if let (0, Some(previous)) = (item_index, pending_item.as_mut()) {
                         // ARIBではバイト単位で分割できるため、文字やESCの途中でも連結する。
                         previous.text.to_mut().extend_from_slice(&item.text);
                         continue;
                     }
+                    finish_extended_event_item(pending_item.take(), out);
+                    out.incomplete_extended_languages
+                        .insert(language_code.clone());
+                    out.diagnostics.push(descriptor_diagnostic(
+                        DescriptorParseStatus::InvalidSequence,
+                        0x4e,
+                        fragment.descriptor_offset,
+                        fragment.declared_length,
+                        fragment.raw_body.len(),
+                        &fragment.raw_body,
+                        &format!(
+                            "extended_event_descriptorの継続元がありません language={} descriptor_number={}",
+                            language_code, fragment.descriptor_number
+                        ),
+                    ));
+                    continue;
                 }
                 finish_extended_event_item(pending_item.take(), out);
                 pending_item = Some(PendingExtendedEventItem {
@@ -1936,6 +1952,41 @@ mod mirakc_scope_extended_event_tests {
         assert_eq!(parsed.extended_items.len(), 1);
         assert_eq!(parsed.extended_items[0].item_description, "ABC");
         assert_eq!(parsed.extended_items[0].item_text, "DEF");
+    }
+
+    #[test]
+    fn extended_event_does_not_publish_an_item_without_its_continuation_source() {
+        let orphan = |number| {
+            descriptor(
+                0x4e,
+                &[number, b'j', b'p', b'n', 5, 0, 3, 0x0e, b'A', b'B', 0],
+            )
+        };
+        let empty = descriptor(0x4e, b"\x01jpn\x00\x00");
+        let other_language = descriptor(0x4e, b"\x00eng\x06\x02\x0eA\x02\x0eB\x00");
+        for (mut bytes, offset) in [
+            (orphan(0), 0),
+            ([empty.as_slice(), &orphan(0x11)].concat(), empty.len()),
+        ] {
+            bytes.extend_from_slice(&other_language);
+            let parsed = parse_event_descriptors(&bytes);
+            assert!(parsed.incomplete_extended_languages.contains("jpn"));
+            assert!(!parsed.incomplete_extended_languages.contains("eng"));
+            let [item] = parsed.extended_items.as_slice() else {
+                panic!("継続元のある項目だけが残る");
+            };
+            assert_eq!(item.language_code, "eng");
+            assert_eq!(item.item_description, "A");
+            assert_eq!(item.item_text, "B");
+            let [diagnostic] = parsed.diagnostics.as_slice() else {
+                panic!("継続元のない記述子を診断する");
+            };
+            assert_eq!(
+                diagnostic.parse_status,
+                DescriptorParseStatus::InvalidSequence
+            );
+            assert_eq!(diagnostic.offset, offset);
+        }
     }
 
     #[test]
