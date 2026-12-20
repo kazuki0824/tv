@@ -29,8 +29,13 @@ class ControllerSerialExecutorReviewBoundaryTest {
         val controller = controllerForRelease(executor)
         val dataCall =
             TunerController::class.java
-                .getDeclaredMethod("postOnControllerData", Function0::class.java)
-                .apply { isAccessible = true }
+                .getDeclaredMethod(
+                    "postOnControllerData",
+                    Long::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                    Function0::class.java,
+                    Function0::class.java,
+                ).apply { isAccessible = true }
         try {
             executor.executeControl {
                 previous.set(Thread.currentThread())
@@ -42,7 +47,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, { Unit })
+                        dataCall.invoke(controller, 0L, false, { Unit }, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -97,6 +102,92 @@ class ControllerSerialExecutorReviewBoundaryTest {
             check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
         } finally {
             releaseControl.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun changingTuneRetiresFullLiveSectionQueueBeforeFirstNewSection() {
+        checkFullQueueRetirement(oldLive = true)
+    }
+
+    @Test
+    fun changingTuneRetiresFullScanSectionQueueBeforeFirstNewSection() {
+        checkFullQueueRetirement(oldLive = false)
+    }
+
+    private fun checkFullQueueRetirement(oldLive: Boolean) {
+        val executor = ControllerSerialExecutor("section-generation-boundary", maxPendingDataTasks = 16)
+        val controller = controllerForRelease(executor)
+        val started = CountDownLatch(1)
+        val retune = CountDownLatch(1)
+        val finished = CountDownLatch(16)
+        val delivered = mutableListOf<Int>()
+        val drops = AtomicLong()
+        val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+        val shared = ReflectionHelpers.getField<Semaphore>(executor, "sharedSlots")
+
+        fun begin(
+            generation: Long,
+            live: Boolean,
+        ) {
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "beginTuneSectionAdmission",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, live),
+            )
+        }
+
+        fun post(
+            generation: Long,
+            sdt: Boolean,
+            item: Int,
+        ) {
+            val rejected: () -> Unit = { drops.incrementAndGet() }
+            val consume: () -> Unit = {
+                delivered += item
+                if (item >= 0) finished.countDown()
+            }
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "postOnControllerData",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, sdt),
+                ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
+                ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
+            )
+        }
+
+        try {
+            val result =
+                executor.submitControl {
+                    begin(7L, oldLive)
+                    started.countDown()
+                    check(retune.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    begin(8L, live = true)
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+                    // 後着した旧callbackも、予約枠を含む新世代のqueueに入れない。
+                    post(7L, sdt = true, item = -2)
+                    post(8L, sdt = true, item = 0)
+                    for (item in 1..15) post(8L, sdt = false, item = item)
+                    post(8L, sdt = true, item = 16)
+                    post(8L, sdt = false, item = 17)
+                }
+            check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            repeat(16) { post(7L, sdt = oldLive && it == 15, item = -1) }
+            check(drops.get() == 0L)
+            retune.countDown()
+            result.get(WAIT_SECONDS, TimeUnit.SECONDS)
+            check(finished.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            executor
+                .submitControl {
+                    check(delivered == (0..15).toList())
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+                }.get(WAIT_SECONDS, TimeUnit.SECONDS)
+            check(drops.get() == 2L)
+        } finally {
+            retune.countDown()
             executor.shutdownNow()
         }
     }

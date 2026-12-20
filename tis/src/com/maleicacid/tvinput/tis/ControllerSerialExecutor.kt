@@ -160,6 +160,14 @@ internal class ControllerSerialExecutor(
         enqueue(CONTROL_QUEUE_CLASS, command)
     }
 
+    // 実行中の仕事には触れず、shutdownとの競合でも実際に取り除いた仕事だけを返却する。
+    fun discardPendingSectionData() {
+        check(isOwnerThread())
+        queue.filterIsInstance<QueuedTask>().forEach { task ->
+            if (task.queueClass == DATA_QUEUE_CLASS && remove(task)) task.discardBeforeRun()
+        }
+    }
+
     fun executeData(command: Runnable) = acquireDataSlotAndEnqueue(command)
 
     fun executeData(
