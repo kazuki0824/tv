@@ -1164,18 +1164,19 @@ private fun assertActualDeliveryLossOnNextScanTune(
     check("sdtActualDropped=0" in ingest.sdtDeliveryDiagnostic())
     val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
     val slots = ReflectionHelpers.getField<java.util.concurrent.Semaphore>(owner, "pendingDataSlots")
-    val permits = slots.availablePermits()
-    check(permits > 0 && slots.tryAcquire(permits))
+    val capacity = ReflectionHelpers.getField<Int>(owner, "dataSlotLimit")
+    check(slots.tryAcquire(capacity, 5, TimeUnit.SECONDS)) { "前の選局のデータ枠が解放されていません" }
     try {
         val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
         deliverSection(sources.getValue(TsPid.NIT).first(), byteArrayOf(0x40, 0, 0))
     } finally {
-        slots.release(permits)
+        slots.release(capacity)
     }
     check(ingest.inputDeliveryLossCount == baseline.inputDeliveryLoss + 1)
     val secondFacts = actualDeliveryLossLogFields(second.generation)
     check(secondFacts["nitActualDropped"] == "1" && secondFacts["nitLastActualDropNs"]?.toLongOrNull() != null)
     check(secondFacts["sdtActualDropped"] == "0" && "sdtLastActualDropNs" !in secondFacts)
+    check(secondFacts.keys.none { it.endsWith("Accepted") || it.endsWith("Read") || it.endsWith("PidDropped") })
 }
 
 private fun actualDeliveryLossLogFields(generation: Long): Map<String, String> =

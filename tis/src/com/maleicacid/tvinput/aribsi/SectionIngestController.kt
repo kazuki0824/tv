@@ -138,8 +138,18 @@ class SectionIngestController(
         val actual = counters[Triple(pid, 0x40, SiStatus.OK)]?.accepted ?: 0
         val other = counters[Triple(pid, 0x41, SiStatus.OK)]?.accepted ?: 0
         return "nitActualAccepted=$actual nitOtherAccepted=$other nitPidDropped=${droppedByPid[pid] ?: 0} " +
-            "nitActualDropped=$nitActualDroppedCount nitLastActualDropNs=$nitLastActualDropNs"
+            nitActualLossDiagnostic()
     }
+
+    private fun nitActualLossDiagnostic(): String =
+        "nitActualDropped=$nitActualDroppedCount " +
+            "nitLastActualDropNs=$nitLastActualDropNs"
+
+    private fun sdtActualLossTimestamp(): String = sdtLastActualDropNs?.let { " sdtLastActualDropNs=$it" }.orEmpty()
+
+    @Synchronized
+    internal fun actualDeliveryLossDiagnostic(): String =
+        nitActualLossDiagnostic() + " sdtActualDropped=$sdtActualDroppedCount" + sdtActualLossTimestamp()
 
     @Suppress("MagicNumber")
     @Synchronized
@@ -156,7 +166,7 @@ class SectionIngestController(
         return "sdtActualAccepted=$actual sdtOtherAccepted=$other sdtPidDropped=${droppedByPid[pid] ?: 0} " +
             "sdtActualRead=$sdtActualReadCount sdtOtherRead=$sdtOtherReadCount " +
             "sdtActualDropped=$sdtActualDroppedCount sdtOtherDropped=$sdtOtherDroppedCount" +
-            (sdtLastActualDropNs?.let { " sdtLastActualDropNs=$it" } ?: "")
+            sdtActualLossTimestamp()
     }
 
     private val counters = linkedMapOf<Triple<TsPid, Int, Int>, MutableCounter>()

@@ -1317,6 +1317,33 @@ mod tests {
         body
     }
 
+    #[test]
+    fn sdt_completion_never_uses_crc_bytes_as_network_id() {
+        for body in [
+            &b"\x42\xf0\x09\x40\x10\xc1\0\0"[..],
+            b"\x42\xf0\x0a\x40\x10\xc1\0\0\0",
+            b"\x42\xf0\x0b\x40\x10\xc1\0\0\0\x04",
+        ] {
+            let section = section_with_crc(body.to_vec());
+            let mut state = ParserState::default();
+            let mut completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x11, &section, &mut completion),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(completion.unwrap().1, None);
+            assert!(state.sdt_actual_transport_keys().is_empty());
+
+            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc1\0\0\0\x04\xff".to_vec());
+            completion = None;
+            assert_eq!(
+                state.ingest_section_with_completion(0x11, &complete, &mut completion),
+                STATUS_OK
+            );
+            assert_eq!(completion.unwrap().1, Some(4));
+        }
+    }
+
     fn minimal_event_for_related_items(group_type: u8, event_id: u16) -> EitEvent {
         EitEvent {
             pid: H_EIT_PID,

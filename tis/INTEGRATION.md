@@ -22,7 +22,7 @@ adb logcat -v threadtime -v monotonic MaleicacidTIS:D maleicacid_arib_si_en..:D 
 
 - `SI_SECTION` は NIT-actual (PID 16、tableId 64) と SDT-actual (PID 17、tableId 66) の正常長のFilter読取後から、controllerでの解析開始までを `waitNs`、解析器呼出しを `ingestNs` で示す。読取直後の `readNs` は `System.nanoTime()`。放送波到着やHAL内部の待機は含まない。
 - `SI_PENDING` の `*ActualDropped` と `*LastActualDropNs` は当該選局でのcontroller投入拒否数と最後の拒否時刻。otherやBATを含むPID合計、SDKのoverflowとは区別する。
-- `status` がOKでも再送や未完成の表を含む。Rustの `SI_TABLE_COMPLETE` は同じ版の全sectionが揃った入力で記録する。同じプロセス・スレッドで直後の `SI_SECTION` と照合する。表の完成後もサービスの登録条件やCAS判定が残り得る。最初のactual受付拒否は `SI_ACTUAL_DELIVERY_LOSS` で件数と最終時刻を確認する。初期Filter準備中の拒否は選局成立時に記録する。actualの件数・時刻は選局ごとに集計し、ライブは `sessionId` と選局世代で `SI_SECTION` と照合する。
+- `status` がOKでも再送や未完成の表を含む。Rustの `SI_TABLE_COMPLETE` は同じ版の全sectionが揃った入力で記録する。同じプロセス・スレッドで直後の `SI_SECTION` と照合する。表の完成後もサービスの登録条件やCAS判定が残り得る。最初のactual受付拒否は `SI_ACTUAL_DELIVERY_LOSS` に当該選局の拒否件数と最終時刻を記録する。走査全体の読取・受理・PID別の喪失は既存の集計で確認する。初期Filter準備中の拒否は選局成立時に記録する。actualの件数・時刻は選局ごとに集計し、ライブは `sessionId` と選局世代で `SI_SECTION` と照合する。
 
 製品のRust側 `SI_TABLE_COMPLETE` はAndroid 15の `android_logger` が短縮したモジュール名で出力する。SDTの記録には `onid` が入り、Kotlin側の `SI_SECTION` と同じ採取で照合できる。Codec入力の投入・返却は、両行が抽出された場合に4キーで結合する。遅い返却の行にも `queueUs` を含める。
 

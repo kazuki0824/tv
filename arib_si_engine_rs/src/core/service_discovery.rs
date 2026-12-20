@@ -1251,14 +1251,14 @@ impl ServiceDiscoveryCollector {
         let Some(header) = parse_section_header(section) else {
             return false;
         };
-        let (Some(extension), Some(version), Some(number), Some(scope)) = (
+        let (Some(extension), Some(version), Some(number)) = (
             header.table_id_extension,
             header.version,
             header.section_number,
-            tracker_scope_extension(section),
         ) else {
             return false;
         };
+        let scope = tracker_scope_extension(section).unwrap_or(TRACKER_GLOBAL_SCOPE);
         matches!((pid, header.table_id), (0x10, 0x40) | (0x11, 0x42))
             && self
                 .section_trackers
@@ -1887,7 +1887,8 @@ fn tracker_scope_extension(section: &[u8]) -> Option<u16> {
 pub fn sdt_transport_scope_from_section(section: &[u8]) -> Option<(u16, u16)> {
     let header = parse_section_header(section)?;
     let tsid = header.table_id_extension?;
-    if !matches!(header.table_id, 0x42 | 0x46) || section.len() < 11 {
+    // SDTの固定部は宣言範囲のCRCより前に収まる必要がある。
+    if !matches!(header.table_id, 0x42 | 0x46) || header.total_length - 4 < 11 {
         return None;
     }
     let onid = u16::from_be_bytes([section[8], section[9]]);

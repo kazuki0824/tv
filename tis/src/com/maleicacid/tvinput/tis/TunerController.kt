@@ -175,7 +175,7 @@ class TunerController(
                         }
 
                         tuneAccepted -> {
-                            if (ingest.recordInputDeliveryLoss(pid, tableId)) actualDeliveryLossDiagnostic(ingest) else null
+                            if (ingest.recordInputDeliveryLoss(pid, tableId)) ingest.actualDeliveryLossDiagnostic() else null
                         }
 
                         else -> {
@@ -409,9 +409,6 @@ class TunerController(
             preparingActualLosses[key] = ActualSectionLoss(previous + 1, System.nanoTime())
         }
     }
-
-    private fun actualDeliveryLossDiagnostic(ingest: SectionIngestController): String =
-        "${ingest.nitDeliveryDiagnostic()} ${ingest.sdtDeliveryDiagnostic()}"
 
     private fun logFirstActualDeliveryLoss(
         diagnostic: String,
@@ -1281,7 +1278,7 @@ class TunerController(
                 for ((key, loss) in preparingActualLosses) {
                     ingest?.recordInputDeliveryLoss(key.first, key.second, loss.count, loss.lastDropNs)
                 }
-                val summary = ingest?.takeIf { preparingActualLosses.isNotEmpty() }?.let(::actualDeliveryLossDiagnostic)
+                val summary = ingest?.takeIf { preparingActualLosses.isNotEmpty() }?.actualDeliveryLossDiagnostic()
                 preparingActualLosses.clear()
                 preparingSectionGeneration = null
                 tuneAccepted = true
