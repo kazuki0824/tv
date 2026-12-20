@@ -2961,7 +2961,7 @@ mod tests {
     }
 
     #[test]
-    fn short_sdt_uses_onid_for_version_tracking_without_merging_networks() {
+    fn short_sdt_does_not_complete_or_invalidate_transport_state() {
         let short = |onid, version, number, last| {
             section_with_crc(vec![
                 0x42, 0xf0, 0x0b, 0x40, 0x10, version, number, last, 0, onid,
@@ -2970,7 +2970,7 @@ mod tests {
         let mut collector = ServiceDiscoveryCollector::default();
         let now = std::time::Instant::now();
         for section in [short(4, 0xc1, 0, 1), short(5, 0xc1, 1, 1)] {
-            assert!(collector.push_section_at(0x11, &section, now));
+            assert!(!collector.push_section_at(0x11, &section, now));
             assert!(!collector.has_complete_actual_section(0x11, &section));
         }
         for number in [0, 1] {
@@ -2988,12 +2988,17 @@ mod tests {
             collector.state().semantic_facts_by_service[0].eit_layer_flags,
             Some(1)
         );
-        assert!(collector.push_section_at(0x11, &short(5, 0xc3, 0, 0), now));
-        assert_eq!(
-            collector.state().semantic_facts_by_service[0].eit_layer_flags,
-            Some(1)
-        );
-        assert!(collector.push_section_at(0x11, &short(4, 0xc3, 0, 0), now));
+        for onid in [5, 4] {
+            assert!(!collector.push_section_at(0x11, &short(onid, 0xc3, 0, 0), now));
+            assert!(collector.has_complete_actual_section(0x11, &complete));
+            assert_eq!(
+                collector.state().semantic_facts_by_service[0].eit_layer_flags,
+                Some(1)
+            );
+        }
+        let replacement =
+            section_with_crc(vec![0x42, 0xf0, 0x0c, 0x40, 0x10, 0xc3, 0, 0, 0, 4, 0xff]);
+        assert!(collector.push_section_at(0x11, &replacement, now));
         assert!(!collector.has_complete_actual_section(0x11, &complete));
         assert!(collector
             .state()
