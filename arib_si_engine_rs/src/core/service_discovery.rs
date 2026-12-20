@@ -397,7 +397,6 @@ pub struct ServiceDiscoveryCollector {
     discovery_profile: DiscoveryProfile,
     terrestrial_input: bool,
     section_trackers: BTreeMap<(u16, u8, u16, u16), SectionTracker>,
-    nit_transport_scopes: BTreeMap<(u8, u16), BTreeSet<(u16, u16)>>,
     bat_transport_scopes: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     sdt_actual_transport_scopes: BTreeSet<(u16, u16)>,
     sdt_other_transport_scopes: BTreeSet<(u16, u16)>,
@@ -424,7 +423,7 @@ impl NitServices {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct NitTransportFacts {
     metadata: DiscoveredTransport,
     partial_services: BTreeSet<u16>,
@@ -1150,8 +1149,7 @@ impl ServiceDiscoveryEngine {
                         system_management: system_management.clone(),
                         ..DiscoveredTransport::default()
                     },
-                    partial_services: BTreeSet::new(),
-                    satellite_delivery: false,
+                    ..NitTransportFacts::default()
                 });
             let transport = &mut facts.metadata;
             if !transport.system_management.descriptor_present {
@@ -1509,9 +1507,7 @@ impl ServiceDiscoveryCollector {
             return false;
         }
         match (pid, section[0]) {
-            (0x10, 0x40 | 0x41) if nit_transport_scopes_from_section(section).is_none() => {
-                return false
-            }
+            (0x10, 0x40 | 0x41) if validate_nit_transport_loop(section).is_none() => return false,
             (0x11, 0x42 | 0x46) if !sdt_service_loop_complete(section) => return false,
             _ => {}
         }
@@ -2020,10 +2016,6 @@ impl ServiceDiscoveryCollector {
         self.section_trackers
             .remove(&(pid, header.table_id, table_extension, scope_extension));
         match (pid, header.table_id) {
-            (0x0010, 0x40 | 0x41) => {
-                self.nit_transport_scopes
-                    .remove(&(header.table_id, table_extension));
-            }
             (0x0011, 0x42 | 0x46) => {
                 let tsid = table_extension;
                 let onid = scope_extension;
@@ -2117,20 +2109,6 @@ impl ServiceDiscoveryCollector {
             return;
         };
         match header.table_id {
-            0x40 | 0x41 => {
-                if let Some(scopes) =
-                    nit_transport_scopes_from_section(section, self.terrestrial_input)
-                {
-                    self.nit_transport_scopes
-                        .entry((header.table_id, table_extension))
-                        .or_default()
-                        .extend(
-                            scopes
-                                .into_iter()
-                                .filter(|(_, onid)| *onid == table_extension),
-                        );
-                }
-            }
             0x4a => {
                 if let Some(scopes) = bat_transport_scopes_from_section(section) {
                     self.bat_transport_scopes
@@ -2212,10 +2190,12 @@ impl ServiceDiscoveryCollector {
         let network_id = original_network_id;
         self.table_complete_for_extension(0x0010, table_id, network_id)
             && self
-                .nit_transport_scopes
+                .engine
+                .nit_members
                 .get(&(table_id, network_id))
-                .is_some_and(|transports| {
-                    transports.contains(&(transport_stream_id, original_network_id))
+                .is_some_and(|nit| {
+                    nit.transport_facts
+                        .contains_key(&(transport_stream_id, original_network_id))
                 })
     }
 
@@ -2317,20 +2297,13 @@ fn nit_scope_applies(subtable: (u8, u16), scope: (u16, u16), terrestrial: bool) 
     subtable.0 != 0x40 || !terrestrial || scope == (subtable.1, subtable.1)
 }
 
-fn nit_transport_scopes_from_section(
-    section: &[u8],
-    terrestrial_input: bool,
-) -> Option<BTreeSet<(u16, u16)>> {
+fn validate_nit_transport_loop(section: &[u8]) -> Option<()> {
     if section.len() < 10 {
         return None;
     }
     let body_end = section.len().checked_sub(4)?;
     let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
     let mut cursor = checked_end(10, descriptors_length, body_end)?;
-    let subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
-    let terrestrial = terrestrial_input
-        || parse_system_management_descriptor(&section[10..cursor]).broadcast_system
-            == Some(BroadcastSystem::IsdbT);
     if cursor + 2 > body_end {
         return None;
     }
@@ -2341,20 +2314,14 @@ fn nit_transport_scopes_from_section(
     if transport_end != body_end {
         return None;
     }
-    let mut scopes = BTreeSet::new();
     while cursor + 6 <= transport_end {
-        let tsid = u16::from_be_bytes([section[cursor], section[cursor + 1]]);
-        let onid = u16::from_be_bytes([section[cursor + 2], section[cursor + 3]]);
         let desc_len =
             (((section[cursor + 4] & 0x0f) as usize) << 8) | section[cursor + 5] as usize;
         let desc_start = cursor + 6;
         let desc_end = checked_end(desc_start, desc_len, transport_end)?;
-        if nit_scope_applies(subtable, (tsid, onid), terrestrial) {
-            scopes.insert((tsid, onid));
-        }
         cursor = desc_end;
     }
-    (cursor == transport_end).then_some(scopes)
+    (cursor == transport_end).then_some(())
 }
 
 fn bat_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u16)>> {
@@ -2913,10 +2880,13 @@ mod tests {
             (0x0010, 0x41, 0x0004, super::TRACKER_GLOBAL_SCOPE),
             nit_tracker,
         );
-        collector.nit_transport_scopes.insert(
-            (0x41, 0x0004),
-            std::collections::BTreeSet::from([(0x4010, 0x0004)]),
-        );
+        collector
+            .engine
+            .nit_members
+            .entry((0x41, 0x0004))
+            .or_default()
+            .transport_facts
+            .insert((0x4010, 0x0004), super::NitTransportFacts::default());
         assert!(collector.nit_complete_for_transport(0x41, 0x0004, 0x4010));
         assert!(!collector.nit_complete_for_transport(0x41, 0x0004, 0x4020));
 
@@ -4934,8 +4904,12 @@ mod semantic_facts_coverage_tests {
             complete_tracker(),
         );
         collector
-            .nit_transport_scopes
-            .insert((0x40, 0x0001), BTreeSet::from([(0x0011, 0x0022)]));
+            .engine
+            .nit_members
+            .entry((0x40, 0x0001))
+            .or_default()
+            .transport_facts
+            .insert((0x0011, 0x0022), NitTransportFacts::default());
         collector
             .state()
             .semantic_facts_by_service
