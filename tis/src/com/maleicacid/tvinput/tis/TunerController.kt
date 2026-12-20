@@ -1764,14 +1764,13 @@ class TunerController(
         if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
-        val actual =
-            (pid == TsPid.NIT && tableId == NIT_ACTUAL) ||
-                (pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt())
+        val isSdtActual = pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt()
+        val actual = isSdtActual || (pid == TsPid.NIT && tableId == NIT_ACTUAL)
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
                 generation = generation,
-                isSdtActual = pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt(),
+                isSdtActual = isSdtActual,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual) },
             ) {
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
