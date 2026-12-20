@@ -144,7 +144,7 @@ impl AvcTiming {
                 if let [0x80, padding @ ..] = rest {
                     // エミュレーション防止バイトを除いた結果だけでは詰め物と見なさない。
                     if padding.iter().all(|&byte| byte == 0) && nal.ends_with(rest) {
-                        // 旧実装は詰め物が1バイトまでの入力を受理する。
+                        // 配送互換性のためゼロは1バイトまで受理し、2バイト以上は構文不正と区別して配送しない。
                         unsupported_padding |= padding.len() > 1;
                         break;
                     }
@@ -664,6 +664,27 @@ pub(crate) mod tests {
             assert_eq!(
                 AvcTiming::default().timestamp(&escaped, Some(90000), Some(83994)),
                 Err(VideoTimestampFailure::MalformedAvc)
+            );
+        }
+        for (tail, expected) in [
+            (&[0x80][..], Ok(90000)),
+            (
+                &[0x05, 0x02, 0x11][..],
+                Err(VideoTimestampFailure::MalformedAvc),
+            ),
+        ] {
+            let mut input = input.clone();
+            input.splice(
+                next_nal..next_nal,
+                [0, 0, 0, 1, 0x06, 0x80, 0x01, 0x11]
+                    .into_iter()
+                    .chain(tail.iter().copied()),
+            );
+            assert_eq!(
+                AvcTiming::default()
+                    .timestamp(&input, Some(90000), Some(83994))
+                    .map(|timestamp| timestamp.pts),
+                expected
             );
         }
         for sei in [&[0x05, 0x01, 0x00][..], &[0x03, 0x00][..]] {

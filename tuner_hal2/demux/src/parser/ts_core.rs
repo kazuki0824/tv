@@ -338,10 +338,8 @@ pub struct PesAssembler {
     expected_len: Option<usize>,
     unbounded_summary: Option<PesHeaderSummary>,
     next_header: Option<Vec<u8>>,
-    overflow_drop_count: u64,
-    overflow_generation: u64,
-    overflow_drop_counter_saturated: bool,
-    overflow_generation_counter_saturated: bool,
+    drop_generation: u64,
+    drop_generation_saturation_reported: bool,
     drop_diagnostics: [Option<(PesDropReason, u64)>; 2],
 }
 
@@ -513,13 +511,9 @@ impl PesAssembler {
             || self.expected_len.is_some()
             || self.unbounded_summary.is_some()
         {
-            match self.overflow_drop_count.checked_add(1) {
-                Some(next) => self.overflow_drop_count = next,
-                None => self.overflow_drop_counter_saturated = true,
-            }
-            self.overflow_generation = self.overflow_generation.saturating_add(1);
+            self.drop_generation = self.drop_generation.saturating_add(1);
             // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
-            let diagnostic = Some((reason, self.overflow_generation));
+            let diagnostic = Some((reason, self.drop_generation));
             if self.drop_diagnostics[0].is_none() {
                 self.drop_diagnostics[0] = diagnostic;
             } else {
@@ -539,14 +533,9 @@ impl PesAssembler {
 
     pub fn take_drop_generation_saturation(&mut self) -> bool {
         let reached_limit =
-            self.overflow_generation == u64::MAX && !self.overflow_generation_counter_saturated;
-        self.overflow_generation_counter_saturated |= reached_limit;
+            self.drop_generation == u64::MAX && !self.drop_generation_saturation_reported;
+        self.drop_generation_saturation_reported |= reached_limit;
         reached_limit
-    }
-
-    #[cfg(test)]
-    fn overflow_drop_count(&self) -> u64 {
-        self.overflow_drop_count
     }
 
     fn take_completed(&mut self) -> Option<PesPacket> {
@@ -1070,7 +1059,7 @@ mod pes_boundary_tests {
         let bounded = [0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xaa];
         for (bytes, pts) in [(&bounded[..5], None), (&bounded[..14], Some(1))] {
             let mut assembler = PesAssembler {
-                overflow_generation: u64::MAX - 1,
+                drop_generation: u64::MAX - 1,
                 ..Default::default()
             };
             assert!(assembler.push(pid, true, bytes).is_empty());
@@ -1221,7 +1210,6 @@ mod pes_oversized_tests {
         assert!(assembler
             .push(packet_pid_for_test(0x0100), true, &oversized)
             .is_empty());
-        assert_eq!(assembler.overflow_drop_count(), 1);
         assert_eq!(
             assembler.take_drop_diagnostic(),
             Some((PesDropReason::OversizedPes, 1))
