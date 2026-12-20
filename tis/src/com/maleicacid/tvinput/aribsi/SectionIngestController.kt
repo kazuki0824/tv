@@ -59,14 +59,20 @@ class SectionIngestController(
         inputDeliveryLossCount = 0
         filterOverflowCount = 0
         droppedByPid.clear()
-        nitActualDroppedCount = 0
-        nitLastActualDropNs = null
-        sdtLastActualDropNs = null
+        resetActualDeliveryDiagnostics()
         sdtActualReadCount = 0
         sdtOtherReadCount = 0
-        sdtActualDroppedCount = 0
         sdtOtherDroppedCount = 0
         counters.clear()
+    }
+
+    // スキャン中も選局ごとにactualの受付拒否を測り、走査全体の喪失数は差分集計に残す。
+    @Synchronized
+    fun resetActualDeliveryDiagnostics() {
+        nitActualDroppedCount = 0
+        nitLastActualDropNs = null
+        sdtActualDroppedCount = 0
+        sdtLastActualDropNs = null
     }
 
     // 正常長のSDTを既存controller所有者がFilter実体・世代照合後、解析前に観測する。

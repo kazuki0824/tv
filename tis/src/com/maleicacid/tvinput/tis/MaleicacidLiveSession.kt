@@ -1426,8 +1426,9 @@ class MaleicacidLiveSession(
             PlaybackRetryTask(diagnostic) { reservation ->
                 val firedMs = android.os.SystemClock.uptimeMillis()
                 android.util.Log.d(tag, "$diagnostic stage=timer elapsedMs=${firedMs - scheduledMs}")
+                val dispatchedMs = android.os.SystemClock.uptimeMillis()
                 enqueueSessionAction {
-                    val ownerWaitMs = android.os.SystemClock.uptimeMillis() - firedMs
+                    val ownerWaitMs = android.os.SystemClock.uptimeMillis() - dispatchedMs
                     android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
                     if (playbackRetryTask !== reservation) return@enqueueSessionAction
                     playbackRetryTask = null

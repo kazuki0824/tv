@@ -417,7 +417,10 @@ class TunerController(
         diagnostic: String,
         generation: Long,
     ) {
-        Log.d(LogTags.TIS, "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId tuneGeneration=$generation $diagnostic")
+        Log.d(
+            LogTags.TIS,
+            "SI_ACTUAL_DELIVERY_LOSS inputId=$inputId sessionId=$tvInputSessionId tuneGeneration=$generation $diagnostic",
+        )
     }
 
     @Volatile private var tuneGeneration: Long = 0L
@@ -1273,6 +1276,7 @@ class TunerController(
         val ingest = sectionIngestController
         val diagnostic =
             synchronized(sectionDeliveryDiagnosticsLock) {
+                ingest?.resetActualDeliveryDiagnostics()
                 for ((key, loss) in preparingActualLosses) {
                     ingest?.recordInputDeliveryLoss(key.first, key.second, loss.count, loss.lastDropNs)
                 }

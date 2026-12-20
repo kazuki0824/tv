@@ -1887,7 +1887,7 @@ fn tracker_scope_extension(section: &[u8]) -> Option<u16> {
 pub fn sdt_transport_scope_from_section(section: &[u8]) -> Option<(u16, u16)> {
     let header = parse_section_header(section)?;
     let tsid = header.table_id_extension?;
-    if section.len() < 11 {
+    if !matches!(header.table_id, 0x42 | 0x46) || section.len() < 11 {
         return None;
     }
     let onid = u16::from_be_bytes([section[8], section[9]]);
@@ -2431,6 +2431,12 @@ mod tests {
         assert!(collector.has_complete_actual_section(0x10, &first));
         collector.push_section(0x10, &nit(0x40, 0xc3, 0, 1));
         assert!(!collector.has_complete_actual_section(0x10, &first));
+    }
+
+    #[test]
+    fn sdt_scope_rejects_a_crc_valid_nit() {
+        let nit = section_with_crc(vec![0x40, 0xf0, 0x0d, 0, 4, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0]);
+        assert_eq!(super::sdt_transport_scope_from_section(&nit), None);
     }
 
     #[test]
