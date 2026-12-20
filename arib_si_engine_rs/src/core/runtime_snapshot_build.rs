@@ -781,7 +781,6 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
         duration_millis: value.duration_millis,
         title: provider.title,
         description: provider.description,
-        extended_description: provider.extended_description,
         event_scope: value.scope.as_str().to_string(),
         source: ProgramSourceDto {
             pid: i32::from(value.pid),

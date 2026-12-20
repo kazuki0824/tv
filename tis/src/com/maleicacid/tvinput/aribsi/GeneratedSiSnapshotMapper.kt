@@ -394,7 +394,6 @@ private fun EventDto.toDomain(): AribEvent =
         durationMillis = durationMillis,
         title = title,
         description = description,
-        extendedDescription = extendedDescription,
         eventScope = eventScope,
         source =
             AribProgramSource(

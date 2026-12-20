@@ -303,26 +303,50 @@ fn consume_csi_or_xcs(bytes: &[u8]) -> Result<usize, CsiError> {
     Err(CsiError::IncompleteAtEnd)
 }
 
-/// 字幕以外の ARIB SI/EPG 文字列を復号する。
-/// サービス名、番組名、短形式イベント、長形式イベント用であり、字幕描画器ではない。
-pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict, bytes.len(), usize::MAX)
-        .map(|(decoded, _)| decoded)
+#[derive(Clone, Copy)]
+pub(crate) struct AribTextLimits {
+    pub byte_count: usize,
+    pub standard_chars: usize,
+    pub line_breaks: usize,
+    pub cut_between_fragments: Option<usize>,
+    pub cut_at_end: bool,
 }
 
-/// 字幕以外の SI/EPG 文字列向けの劣化許容復号を行う。
-/// 不正な放送データで設定処理や EPG スキャンを停止させないため、未対応バイトは置換文字にする。
+impl Default for AribTextLimits {
+    fn default() -> Self {
+        Self {
+            byte_count: usize::MAX,
+            standard_chars: usize::MAX,
+            line_breaks: usize::MAX,
+            cut_between_fragments: None,
+            cut_at_end: false,
+        }
+    }
+}
+
+/// 字幕以外の ARIB SI/EPG 文字列を復号する。
+#[cfg(test)]
+pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
+    decode_arib_string_with_limits(bytes, AribTextLimits::default())
+}
+
+pub(crate) fn decode_arib_string_with_limits(
+    bytes: &[u8],
+    limits: AribTextLimits,
+) -> Result<String, AribStringDecodeError> {
+    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict, limits).map(|(decoded, _)| decoded)
+}
+
+/// 字幕以外の SI/EPG 文字列を復号し、未対応の符号は置換して診断を残す。
 pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagnostic) {
-    decode_arib_string_lossy_with_limits(bytes, bytes.len(), usize::MAX)
+    decode_arib_string_lossy_with_limits(bytes, AribTextLimits::default())
 }
 
 pub(crate) fn decode_arib_string_lossy_with_limits(
     bytes: &[u8],
-    byte_limit: usize,
-    standard_size_limit: usize,
+    limits: AribTextLimits,
 ) -> (String, AribStringDecodeDiagnostic) {
-    let width_limit = standard_size_limit.saturating_mul(2);
-    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace, byte_limit, width_limit) {
+    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace, limits) {
         Ok(result) => result,
         Err(error) => {
             let mut diagnostic = AribStringDecodeDiagnostic {
@@ -344,16 +368,22 @@ pub(crate) fn decode_arib_string_lossy_with_limits(
 fn decode_arib_string_with_policy(
     input: &[u8],
     error_policy: ErrorPolicy,
-    byte_limit: usize,
-    mut remaining_width: usize,
+    limits: AribTextLimits,
 ) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
-    let bytes = &input[..input.len().min(byte_limit)];
-    let clipped = bytes.len() < input.len();
+    let input_prefix = &input[..input.len().min(limits.byte_count)];
+    let clipped = input_prefix.len() < input.len() || limits.cut_at_end;
+    let mut remaining_width = limits.standard_chars.saturating_mul(2);
+    let mut remaining_line_breaks = limits.line_breaks;
     let mut state = InvocationState::default();
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
-    while index < bytes.len() && remaining_width != 0 {
+    while index < input_prefix.len() && remaining_width != 0 {
+        let fragment_cut = limits
+            .cut_between_fragments
+            .filter(|cut| index < *cut && *cut < input_prefix.len());
+        let bytes = &input_prefix[..fragment_cut.unwrap_or(input_prefix.len())];
+        let clipped_fragment = fragment_cut.is_some() || clipped;
         let byte = bytes[index];
         // 図形文字・SP・置換に同じ幅を使う。正常な制御は表示幅を消費しない。
         let width = if state.middle_size { 1 } else { 2 };
@@ -369,7 +399,13 @@ fn decode_arib_string_with_policy(
         }
         match byte {
             0x00 => {}
-            0x0d => out.push('\n'),             // APR
+            0x0d => {
+                let Some(remaining) = remaining_line_breaks.checked_sub(1) else {
+                    break;
+                };
+                remaining_line_breaks = remaining;
+                out.push('\n');
+            }
             0x0e => state.gl = GraphicSlot::G1, // LS1
             0x0f => state.gl = GraphicSlot::G0, // LS0
             0x1b => {
@@ -378,7 +414,13 @@ fn decode_arib_string_with_policy(
                         consumed,
                         apply_escape(&mut state, &bytes[index..index + consumed]),
                     ),
-                    Err(consumed) if clipped && index + consumed == bytes.len() => break,
+                    Err(consumed) if clipped_fragment && index + consumed == bytes.len() => {
+                        if fragment_cut.is_none() {
+                            break;
+                        }
+                        index = bytes.len();
+                        continue;
+                    }
                     Err(consumed) => (consumed, Err(AribStringDecodeError::TruncatedEscape)),
                 };
                 if let Err(error) = result {
@@ -409,7 +451,13 @@ fn decode_arib_string_with_policy(
             0x9b => {
                 let consumed = match consume_csi_or_xcs(&bytes[index..]) {
                     Ok(consumed) => consumed,
-                    Err(CsiError::IncompleteAtEnd) if clipped => break,
+                    Err(CsiError::IncompleteAtEnd) if clipped_fragment => {
+                        if fragment_cut.is_none() {
+                            break;
+                        }
+                        index = bytes.len();
+                        continue;
+                    }
                     Err(error) => {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(AribStringDecodeError::MalformedCsi);
@@ -452,7 +500,14 @@ fn decode_arib_string_with_policy(
                     state.middle_size,
                 ) {
                     Ok(consumed) => consumed,
-                    Err((AribStringDecodeError::TruncatedGraphic, _)) if clipped => break,
+                    Err((AribStringDecodeError::TruncatedGraphic, _)) if clipped_fragment => {
+                        remaining_width += width;
+                        if fragment_cut.is_none() {
+                            break;
+                        }
+                        index = bytes.len();
+                        continue;
+                    }
                     Err((error, consumed)) => {
                         if error_policy == ErrorPolicy::Strict {
                             return Err(error);
@@ -500,7 +555,7 @@ fn decode_arib_string_with_policy(
         }
         index += 1;
     }
-    if index < bytes.len() {
+    if index < input_prefix.len() {
         // 文字幅で打ち切った位置以降は、各診断の16進プレビューにも含めない。
         for entry in &mut diagnostic.entries {
             let prefix_len = index.saturating_sub(entry.offset).saturating_mul(2);

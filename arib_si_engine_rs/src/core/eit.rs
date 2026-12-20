@@ -644,7 +644,7 @@ mod eit_scope_contract_tests {
                 } else {
                     assert_eq!(
                         descriptors.extended_items[0].item_description,
-                        "A".repeat(15)
+                        "A".repeat(8)
                     );
                     assert_eq!(descriptors.extended_items[0].item_text, "人");
                     assert!(descriptors.incomplete_extended_languages.is_empty());

@@ -2071,7 +2071,6 @@ class TisR51FixedPlanAcceptanceTest {
         val detail =
             basic.copy(
                 source = basic.source.copy(tableId = 0x58),
-                extendedDescription = "English",
                 descriptors =
                     basic.descriptors.copy(
                         shortEvents = emptyList(),
@@ -2145,7 +2144,6 @@ class TisR51FixedPlanAcceptanceTest {
         val extended =
             duplicate.copy(
                 title = "",
-                extendedDescription = "詳細",
                 source = detailSource,
                 descriptors = duplicate.descriptors.copy(extendedTexts = details),
             )

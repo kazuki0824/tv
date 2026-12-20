@@ -1633,14 +1633,13 @@ fn build_event<'local>(
     let raw_duration_hex = string_object(env, &value.raw_duration_hex)?;
     let title = string_object(env, &value.title)?;
     let description = string_object(env, &value.description)?;
-    let extended_description = string_object(env, &value.extended_description)?;
     let event_scope = string_object(env, &value.event_scope)?;
     let source = build_program_source(env, &value.source)?;
     let descriptors = build_event_descriptors(env, &value.descriptors)?;
     let result = new_generated(
         env,
         "EventDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/ServiceKeyDto;Ljava/lang/String;ILcom/maleicacid/tvinput/aribsi/generated/EitTimingStateDto;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/ProgramSourceDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDescriptorsDto;)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/ServiceKeyDto;Ljava/lang/String;ILcom/maleicacid/tvinput/aribsi/generated/EitTimingStateDto;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/ProgramSourceDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDescriptorsDto;)V",
         &[
             JValue::Object(&service_key),
             JValue::Object(&stable_identity),
@@ -1652,7 +1651,6 @@ fn build_event<'local>(
             JValue::Long(value.duration_millis),
             JValue::Object(&title),
             JValue::Object(&description),
-            JValue::Object(&extended_description),
             JValue::Object(&event_scope),
             JValue::Object(&source),
             JValue::Object(&descriptors),
@@ -1666,7 +1664,6 @@ fn build_event<'local>(
         raw_duration_hex,
         title,
         description,
-        extended_description,
         event_scope,
         source,
         descriptors,

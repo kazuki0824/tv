@@ -84,6 +84,10 @@ pub enum BroadcastSystem {
     IsdbS110Cs,
 }
 
+pub(crate) fn is_satellite_original_network(original_network_id: u16) -> bool {
+    matches!(original_network_id, 0x0004 | 0x0006 | 0x0007)
+}
+
 impl BroadcastSystem {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1102,18 +1106,22 @@ impl ServiceDiscoveryEngine {
                                 "serviceProviderName",
                                 &section[provider_start..provider_end],
                             );
-                            let service_name =
-                                decode_si_text_lossy("serviceName", &section[name_start..name_end]);
                             entry.provider_name = Some(provider_name.value);
-                            entry.service_name = Some(service_name.value);
                             retain_text_decode_diagnostic(
                                 &mut entry.text_decode_diagnostics,
                                 provider_name.diagnostic,
                             );
-                            retain_text_decode_diagnostic(
-                                &mut entry.text_decode_diagnostics,
-                                service_name.diagnostic,
-                            );
+                            if is_satellite_original_network(onid) || name_len <= 20 {
+                                let service_name = decode_si_text_lossy(
+                                    "serviceName",
+                                    &section[name_start..name_end],
+                                );
+                                entry.service_name = Some(service_name.value);
+                                retain_text_decode_diagnostic(
+                                    &mut entry.text_decode_diagnostics,
+                                    service_name.diagnostic,
+                                );
+                            }
                         }
                     }
                     dc = body_end;
@@ -2899,6 +2907,63 @@ mod tests {
                 && diagnostic.contains("replacement_count=1")
                 && diagnostic.contains("input_prefix_hex:1b2458")
         }));
+    }
+
+    #[test]
+    fn terrestrial_sdt_does_not_adopt_an_oversized_service_name() {
+        let expected_name = "人".repeat(10);
+        for oversized in [false, true] {
+            let mut name = b"?M".repeat(10);
+            if oversized {
+                name.push(0xf4);
+            }
+            let descriptor_length = (3 + name.len()) as u8;
+            let mut body = vec![
+                0x42,
+                0xf0,
+                0,
+                0,
+                0x11,
+                0xc1,
+                0,
+                0,
+                0x7f,
+                0xe0,
+                0,
+                0,
+                1,
+                0xfc,
+                0xe0,
+                descriptor_length + 2,
+                0x48,
+                descriptor_length,
+                1,
+                0,
+                name.len() as u8,
+            ];
+            body.extend_from_slice(&name);
+            body.extend_from_slice(b"\x00\x02\xfc\xe0\x07\x48\x05\x01\x00\x02?M");
+            body[2] = (body.len() + 1) as u8;
+            let mut engine = ServiceDiscoveryEngine::default();
+            engine.push_section(0x0011, &section_with_crc(body));
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.services.len(), 2);
+            let service = snapshot
+                .services
+                .iter()
+                .find(|service| service.service_id == 1)
+                .unwrap();
+            let following = snapshot
+                .services
+                .iter()
+                .find(|service| service.service_id == 2)
+                .unwrap();
+            let expected = (!oversized).then_some(expected_name.as_str());
+            assert_eq!(service.service_name.as_deref(), expected);
+            assert_eq!(service.service_type, Some(1));
+            assert!(service.text_decode_diagnostics.is_empty());
+            assert_eq!(following.service_name.as_deref(), Some("人"));
+        }
     }
 
     #[test]

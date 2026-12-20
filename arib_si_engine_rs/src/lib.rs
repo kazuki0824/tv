@@ -1404,7 +1404,7 @@ mod tests {
     fn multiple_series_keeps_every_fact_without_selecting_a_primary() {
         let mut event = minimal_event_for_related_items(1, 0x100);
         let bytes = [
-            0xd5, 9, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0xd5, 9, 0, 2, 0, 0, 0, 0, 3, 0, 4,
+            0xd5, 8, 0, 1, 0, 0, 0, 0, 0x10, 2, 0xd5, 8, 0, 2, 0, 0, 0, 0, 0x30, 4,
         ];
         event.descriptors =
             crate::descriptors::parse_event_descriptors(&bytes, event.original_network_id);

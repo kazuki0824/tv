@@ -529,7 +529,6 @@ pub struct EventDto {
     pub duration_millis: i64,
     pub title: String,
     pub description: String,
-    pub extended_description: String,
     pub event_scope: String,
     pub source: ProgramSourceDto,
     pub descriptors: EventDescriptorsDto,
