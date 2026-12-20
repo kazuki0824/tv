@@ -2048,19 +2048,24 @@ mod mirakc_scope_extended_event_tests {
 
     #[test]
     fn extended_event_strict_decode_failure_is_not_promoted() {
-        let malformed_text = [0x1b, b'('];
-        let mut body = vec![0x00, b'j', b'p', b'n', 0, malformed_text.len() as u8];
-        body.extend_from_slice(&malformed_text);
-        let parsed = parse_event_descriptors(&descriptor(0x4e, &body));
-        assert!(parsed.incomplete_extended_languages.contains("jpn"));
-        assert!(!parsed.unknown_extended_language);
-        assert!(parsed.extended_description.is_empty());
-        assert!(parsed.diagnostics.iter().any(|diagnostic| {
-            diagnostic.parse_status == DescriptorParseStatus::UnsupportedValue
-                && diagnostic.message.contains("language=jpn")
-                && diagnostic.message.contains("field=text")
-                && diagnostic.message.contains("field_offset=")
-        }));
+        for (malformed_text, reason) in [
+            (&b"\x1b("[..], "truncated_escape"),
+            (&b"\x1b$:\x22\x21"[..], "unassigned_graphic"),
+        ] {
+            let mut body = vec![0x00, b'j', b'p', b'n', 0, malformed_text.len() as u8];
+            body.extend_from_slice(malformed_text);
+            let parsed = parse_event_descriptors(&descriptor(0x4e, &body));
+            assert!(parsed.incomplete_extended_languages.contains("jpn"));
+            assert!(!parsed.unknown_extended_language);
+            assert!(parsed.extended_description.is_empty());
+            assert!(parsed.diagnostics.iter().any(|diagnostic| {
+                diagnostic.parse_status == DescriptorParseStatus::UnsupportedValue
+                    && diagnostic.message.contains("language=jpn")
+                    && diagnostic.message.contains("field=text")
+                    && diagnostic.message.contains("field_offset=")
+                    && diagnostic.message.contains(reason)
+            }));
+        }
     }
 
     #[test]

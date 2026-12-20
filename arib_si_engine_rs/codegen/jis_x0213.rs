@@ -1,6 +1,6 @@
-// Offline generator for src/core/arib_jis_x0213.bin.
-// Input: https://x0213.org/codetable/jisx0213-2004-std.txt (2009-05-03).
-// The mapping table is freely usable, modifiable and distributable.
+// src/core/arib_jis_x0213.bin をオフラインで生成する。
+// 出典: https://x0213.org/codetable/jisx0213-2004-std.txt（2009-05-03）。
+// この対応表は自由に使用、変更、配布できる。
 // Copyright (C) 2001 earthian@tama.or.jp
 // Copyright (C) 2001 I'O
 // Copyright (C) 2006, 2009 Project X0213
@@ -27,7 +27,7 @@ fn main() {
             .next()
             .and_then(|s| s.strip_prefix("U+"))
         else {
-            continue; // Unassigned position.
+            continue; // 未割当の符号位置。
         };
         let (plane, position) = key.split_once('-').expect("plane and GL position");
         let plane = match plane {
@@ -45,7 +45,7 @@ fn main() {
             .split_once("Fullwidth: U+")
             .and_then(|(_, tail)| tail.split_whitespace().next())
             .unwrap_or(mapping);
-        // Preserve the existing SI presentation of these three shared JIS X 0208 symbols.
+        // JIS X 0208 と共通するこの3記号は、SIでの既存の表示を維持する。
         let scalars = match (plane, position) {
             (0, 0x2131) => "FFE3",
             (0, 0x213d) => "2015",
@@ -65,7 +65,7 @@ fn main() {
         count[plane] += 1;
     }
     assert_eq!(count, [8797, 2436]);
-    // Plane 1 uses every row. Store only the occupied rows of plane 2.
+    // 第1面は全行を使い、第2面は割当済みの行だけを格納する。
     let (plane1, plane2) = table.split_at(PLANE_BYTES);
     let mut plane2_index = [u8::MAX; SIDE];
     let mut rows = Vec::new();

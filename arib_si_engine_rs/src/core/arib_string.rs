@@ -18,6 +18,7 @@ fn bytes_hex_lower(bytes: &[u8]) -> String {
 pub enum AribStringDecodeError {
     TruncatedEscape,
     TruncatedGraphic,
+    UnassignedGraphic,
     UnsupportedEscape,
     UnsupportedControl,
     MalformedCsi,
@@ -160,28 +161,49 @@ impl Default for InvocationState {
     }
 }
 
-fn decode_single_shift(
+// エラー時の消費数には、次の制御や文字の先頭となる可能性があるバイトを含めない。
+fn decode_graphic(
+    out: &mut String,
     set: GraphicSet,
     bytes: &[u8],
-    index: usize,
-) -> Result<(String, usize), AribStringDecodeError> {
+    right: bool,
+    middle_size: bool,
+) -> Result<usize, (AribStringDecodeError, usize)> {
+    let area = if right { 0xa1..=0xfe } else { 0x21..=0x7e };
     let first = *bytes
-        .get(index + 1)
-        .ok_or(AribStringDecodeError::TruncatedGraphic)?;
-    let value = match set {
-        GraphicSet::Alnum => (first as char).to_string(),
-        GraphicSet::Hiragana => map_hiragana(first).to_string(),
-        GraphicSet::Katakana => map_katakana(first).to_string(),
-        GraphicSet::JisX0201Katakana => map_jis_x0201_katakana(first).to_string(),
+        .first()
+        .ok_or((AribStringDecodeError::TruncatedGraphic, 0))?;
+    if !area.contains(&first) {
+        return Err((AribStringDecodeError::UnsupportedControl, 0));
+    }
+    let first = first & 0x7f;
+    match set {
         GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
             let second = *bytes
-                .get(index + 2)
-                .ok_or(AribStringDecodeError::TruncatedGraphic)?;
-            map_two_byte_graphic(set, first, second).to_string()
+                .get(1)
+                .ok_or((AribStringDecodeError::TruncatedGraphic, 1))?;
+            if !area.contains(&second) {
+                return Err((AribStringDecodeError::UnsupportedControl, 1));
+            }
+            let second = second & 0x7f;
+            let text = map_two_byte_graphic(set, first, second)
+                .ok_or((AribStringDecodeError::UnassignedGraphic, 2))?;
+            if middle_size {
+                let character = middle_size_kanji(set, first, second)
+                    .ok_or((AribStringDecodeError::MiddleSizeGraphic, 2))?;
+                out.push(character);
+            } else {
+                out.push_str(text);
+            }
+            return Ok(2);
         }
-    };
-    let consumed_after_control = if is_two_byte_graphic(set) { 2 } else { 1 };
-    Ok((value, consumed_after_control))
+        GraphicSet::Alnum => out.push(char::from(first)),
+        _ if middle_size => return Err((AribStringDecodeError::MiddleSizeGraphic, 1)),
+        GraphicSet::Hiragana => out.push_str(map_hiragana(first)),
+        GraphicSet::Katakana => out.push_str(map_katakana(first)),
+        GraphicSet::JisX0201Katakana => out.push_str(map_jis_x0201_katakana(first)),
+    }
+    Ok(1)
 }
 
 fn consume_csi(bytes: &[u8]) -> Result<usize, AribStringDecodeError> {
@@ -283,64 +305,6 @@ fn decode_arib_string_with_policy(
             0x0d => out.push('\n'),             // APR
             0x0e => state.gl = GraphicSlot::G1, // LS1
             0x0f => state.gl = GraphicSlot::G0, // LS0
-            0x19 | 0x1d => {
-                let set = if byte == 0x19 { state.g2 } else { state.g3 };
-                if state.middle_size && set != GraphicSet::Alnum {
-                    if let Some(character) = middle_size_kanji(set, &bytes[index + 1..], 0x21) {
-                        out.push(character);
-                        index += 3;
-                        continue;
-                    }
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(AribStringDecodeError::MiddleSizeGraphic);
-                    }
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(
-                        bytes,
-                        index,
-                        "MSZ/single_shift",
-                        "middle_size_non_alphanumeric",
-                        true,
-                    );
-                    out.push('�');
-                    index += if is_two_byte_graphic(set) { 3 } else { 2 };
-                    continue;
-                }
-                match decode_single_shift(set, bytes, index) {
-                    Ok((value, consumed)) => {
-                        out.push_str(&value);
-                        index += consumed;
-                    }
-                    Err(AribStringDecodeError::TruncatedGraphic) => {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::TruncatedGraphic);
-                        }
-                        diagnostic.truncated_graphic_count =
-                            diagnostic.truncated_graphic_count.saturating_add(1);
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(bytes, index, "graphic", "truncated_graphic", true);
-                        out.push('�');
-                        break;
-                    }
-                    Err(error) => {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(error);
-                        }
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(
-                            bytes,
-                            index,
-                            "single_shift",
-                            "unsupported_or_truncated_single_shift",
-                            true,
-                        );
-                        out.push('�');
-                        break;
-                    }
-                }
-            }
             0x1b => match apply_escape(&mut state, &bytes[index..]) {
                 Ok(consumed) => index += consumed.saturating_sub(1),
                 Err(AribStringDecodeError::TruncatedEscape) => {
@@ -432,154 +396,48 @@ fn decode_arib_string_with_policy(
                     break;
                 }
             },
-            0x21..=0x7e
-                if state.middle_size && state.graphic_set(state.gl) != GraphicSet::Alnum =>
-            {
-                if let Some(character) =
-                    middle_size_kanji(state.graphic_set(state.gl), &bytes[index..], 0x21)
-                {
-                    out.push(character);
-                    index += 2;
-                    continue;
-                }
-                if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::MiddleSizeGraphic);
-                }
-                diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                diagnostic.record_entry(
-                    bytes,
-                    index,
-                    "MSZ/GL",
-                    "middle_size_non_alphanumeric",
-                    true,
-                );
-                out.push('�');
-                if is_two_byte_graphic(state.graphic_set(state.gl))
-                    && bytes.get(index + 1).is_some()
-                {
-                    index += 1;
-                }
-            }
-            0x21..=0x7e => match state.graphic_set(state.gl) {
-                GraphicSet::Alnum => out.push(byte as char),
-                GraphicSet::Hiragana => out.push_str(map_hiragana(byte)),
-                GraphicSet::Katakana => out.push_str(map_katakana(byte)),
-                GraphicSet::JisX0201Katakana => out.push_str(map_jis_x0201_katakana(byte)),
-                GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
-                    let Some(next) = bytes.get(index + 1).copied() else {
+            0x19 | 0x1d | 0x21..=0x7e | 0xa1..=0xfe => {
+                let (slot, shift, right, context) = match byte {
+                    0x19 => (GraphicSlot::G2, 1, false, "SS2"),
+                    0x1d => (GraphicSlot::G3, 1, false, "SS3"),
+                    0xa1..=0xfe => (state.gr, 0, true, "GR"),
+                    _ => (state.gl, 0, false, "GL"),
+                };
+                let offset = index + shift;
+                let consumed = match decode_graphic(
+                    &mut out,
+                    state.graphic_set(slot),
+                    &bytes[offset..],
+                    right,
+                    state.middle_size,
+                ) {
+                    Ok(consumed) => consumed,
+                    Err((error, consumed)) => {
                         if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::TruncatedGraphic);
+                            return Err(error);
                         }
-                        diagnostic.truncated_graphic_count =
-                            diagnostic.truncated_graphic_count.saturating_add(1);
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(
-                            bytes,
-                            index,
-                            "GL/Kanji",
-                            "truncated_graphic",
-                            true,
-                        );
-                        out.push('�');
-                        break;
-                    };
-                    if !(0x21..=0x7e).contains(&next) {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::UnsupportedControl);
-                        }
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(bytes, index, "GL/Kanji", "不正な2バイト目", true);
-                        out.push('�');
-                    } else {
-                        let mapped = map_two_byte_graphic(state.graphic_set(state.gl), byte, next);
-                        out.push_str(mapped);
-                        index += 1;
-                    }
-                }
-            },
-            0xa1..=0xfe
-                if state.middle_size && state.graphic_set(state.gr) != GraphicSet::Alnum =>
-            {
-                if let Some(character) =
-                    middle_size_kanji(state.graphic_set(state.gr), &bytes[index..], 0xa1)
-                {
-                    out.push(character);
-                    index += 2;
-                    continue;
-                }
-                if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::MiddleSizeGraphic);
-                }
-                diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                diagnostic.record_entry(
-                    bytes,
-                    index,
-                    "MSZ/GR",
-                    "middle_size_non_alphanumeric",
-                    true,
-                );
-                out.push('�');
-                if is_two_byte_graphic(state.graphic_set(state.gr))
-                    && bytes.get(index + 1).is_some()
-                {
-                    index += 1;
-                }
-            }
-            0xa1..=0xfe => {
-                let normalized = byte & 0x7f;
-                match state.graphic_set(state.gr) {
-                    GraphicSet::Alnum => out.push(normalized as char),
-                    GraphicSet::Hiragana => out.push_str(map_hiragana(normalized)),
-                    GraphicSet::Katakana => out.push_str(map_katakana(normalized)),
-                    GraphicSet::JisX0201Katakana => {
-                        out.push_str(map_jis_x0201_katakana(normalized))
-                    }
-                    GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
-                        let Some(next) = bytes.get(index + 1).copied() else {
-                            if error_policy == ErrorPolicy::Strict {
-                                return Err(AribStringDecodeError::TruncatedGraphic);
+                        let reason = match error {
+                            AribStringDecodeError::TruncatedGraphic => {
+                                diagnostic.truncated_graphic_count =
+                                    diagnostic.truncated_graphic_count.saturating_add(1);
+                                "truncated_graphic"
                             }
-                            diagnostic.truncated_graphic_count =
-                                diagnostic.truncated_graphic_count.saturating_add(1);
-                            diagnostic.replacement_count =
-                                diagnostic.replacement_count.saturating_add(1);
-                            diagnostic.record_entry(
-                                bytes,
-                                index,
-                                "GR/Kanji",
-                                "truncated_graphic",
-                                true,
-                            );
-                            out.push('�');
-                            break;
+                            AribStringDecodeError::UnassignedGraphic => "unassigned_graphic",
+                            AribStringDecodeError::MiddleSizeGraphic => {
+                                "middle_size_non_alphanumeric"
+                            }
+                            _ => "graphic_byte_outside_area",
                         };
-                        if !(0xa1..=0xfe).contains(&next) && !(0x21..=0x7e).contains(&next) {
-                            if error_policy == ErrorPolicy::Strict {
-                                return Err(AribStringDecodeError::UnsupportedControl);
-                            }
-                            diagnostic.replacement_count =
-                                diagnostic.replacement_count.saturating_add(1);
-                            diagnostic.record_entry(
-                                bytes,
-                                index,
-                                "GR/Kanji",
-                                "不正な2バイト目",
-                                true,
-                            );
-                            out.push('�');
-                        } else {
-                            let mapped = map_two_byte_graphic(
-                                state.graphic_set(state.gr),
-                                normalized,
-                                next & 0x7f,
-                            );
-                            out.push_str(mapped);
-                            index += 1;
-                        }
+                        diagnostic.replacement_count =
+                            diagnostic.replacement_count.saturating_add(1);
+                        let diagnostic_offset = if offset < bytes.len() { offset } else { index };
+                        diagnostic.record_entry(bytes, diagnostic_offset, context, reason, true);
+                        out.push('�');
+                        consumed
                     }
-                }
+                };
+                index = offset + consumed;
+                continue;
             }
             _ => {
                 if error_policy == ErrorPolicy::Strict {
@@ -735,28 +593,11 @@ fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, Arib
     Ok(consumed)
 }
 
-fn is_two_byte_graphic(set: GraphicSet) -> bool {
-    matches!(set, GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols)
-}
-
-fn middle_size_kanji(set: GraphicSet, bytes: &[u8], first_graphic: u8) -> Option<char> {
+fn middle_size_kanji(set: GraphicSet, first: u8, second: u8) -> Option<char> {
     if !matches!(set, GraphicSet::Kanji(KanjiSet::Legacy | KanjiSet::Plane1)) {
         return None;
     }
-    let &[first, second, ..] = bytes else {
-        return None;
-    };
-    if !(first_graphic..=first_graphic + 93).contains(&first) {
-        return None;
-    }
-    // The legacy GR path can use a low or high second graphic byte.
-    // GL and single shifts use low graphic bytes only.
-    let second = if first_graphic == 0xa1 {
-        second & 0x7f
-    } else {
-        second
-    };
-    match (first & 0x7f, second) {
+    match (first, second) {
         (0x21, 0x21) => Some(' '),
         (0x23, alphanumeric) if alphanumeric.is_ascii_alphanumeric() => {
             Some(char::from(alphanumeric))
@@ -775,14 +616,15 @@ fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeEr
     }
 }
 
-fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> &'static str {
-    match set {
+fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> Option<&'static str> {
+    let text = match set {
         GraphicSet::Kanji(KanjiSet::Legacy) => map_jis_x0208(first, second),
-        GraphicSet::Kanji(KanjiSet::Plane1) => map_jis_x0213(0, first, second),
-        GraphicSet::Kanji(KanjiSet::Plane2) => map_jis_x0213(1, first, second),
+        GraphicSet::Kanji(KanjiSet::Plane1) => return map_jis_x0213(0, first, second),
+        GraphicSet::Kanji(KanjiSet::Plane2) => return map_jis_x0213(1, first, second),
         GraphicSet::AdditionalSymbols => map_arib_additional_symbol(first, second),
-        _ => "�",
-    }
+        _ => return None,
+    };
+    (text != "�").then_some(text)
 }
 
 fn map_hiragana(byte: u8) -> &'static str {
@@ -933,9 +775,71 @@ mod tests {
 
     #[test]
     fn jis_x0213_plane_two_omits_empty_rows_without_shifting_later_rows() {
-        assert_eq!(decode_arib_string_lossy(b"\x1b$:\x22\x21").0, "�");
         assert_eq!(decode_arib_string(b"\x1b$:\x7e\x76").unwrap(), "𪚲");
-        assert_eq!(decode_arib_string_lossy(b"\x1b$:\x7e\x7e").0, "�");
+        for (bytes, offset) in [
+            (&b"\x1b$9\x24\x7c"[..], 3), // 第1面の未割当セル
+            (&b"\x1b$:\x22\x21"[..], 3), // 第2面の空行
+            (&b"\x1b$:\x7e\x7e"[..], 3), // 第2面の割当済み行内の空きセル
+            (&b"\x1b$*:\xa2\xa1"[..], 4),
+            (&b"\x1b$*:\x19\x22\x21"[..], 5),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::UnassignedGraphic)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, "�");
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件")
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, "unassigned_graphic");
+        }
+    }
+
+    #[test]
+    fn two_byte_graphics_stay_in_the_invoked_area_and_preserve_following_controls() {
+        for (bytes, expected, error, reason, offset) in [
+            (
+                &b"\x1b$*9\x19\x21\x0d\x0eA"[..],
+                "�\nA",
+                AribStringDecodeError::UnsupportedControl,
+                "graphic_byte_outside_area",
+                5,
+            ),
+            (
+                &b"\x1b$*:\xa1\x21\x21"[..],
+                "�　",
+                AribStringDecodeError::UnsupportedControl,
+                "graphic_byte_outside_area",
+                4,
+            ),
+            (
+                &b"\x1b$+9\x1d\x21"[..],
+                "�",
+                AribStringDecodeError::TruncatedGraphic,
+                "truncated_graphic",
+                5,
+            ),
+            (
+                &b"\x1b$*:\xa1"[..],
+                "�",
+                AribStringDecodeError::TruncatedGraphic,
+                "truncated_graphic",
+                4,
+            ),
+        ] {
+            assert_eq!(decode_arib_string(bytes), Err(error));
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件")
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, reason);
+        }
     }
 
     #[test]
@@ -1061,6 +965,8 @@ mod tests {
     #[test]
     fn middle_size_uses_the_invoked_set_for_two_byte_graphics() {
         for (bytes, expected) in [
+            (&b"\x89\x21\x21\x8a\x3f\x4d"[..], " 人"),
+            (&b"\x1b$9\x89\x23\x41\x8a\x3f\x4d"[..], "A人"),
             (&b"\x1b$B\x89\x23\x61\x8a\x23\x61"[..], "aａ"),
             (&b"\x1b$*9\x89\xa3\xc1\xa1\xa1\x8a\xa3\xc2"[..], "A Ｂ"),
             (
@@ -1078,6 +984,12 @@ mod tests {
             decode_arib_string(b"\x1b$:\x89\x21\x21"),
             Err(AribStringDecodeError::MiddleSizeGraphic)
         );
+        let normal_kanji = b"\x89\x3f\x4d\x8a\x3f\x4d";
+        assert_eq!(
+            decode_arib_string(normal_kanji),
+            Err(AribStringDecodeError::MiddleSizeGraphic)
+        );
+        assert_eq!(decode_arib_string_lossy(normal_kanji).0, "�人");
     }
 
     #[test]

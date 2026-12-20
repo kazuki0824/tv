@@ -1,6 +1,6 @@
-// Generated mapping source and attribution: ../../codegen/jis_x0213.rs.
-// Zero-padded UTF-8 cells: plane 1, a plane 2 row index, then the occupied rows of plane 2.
-fn map_jis_x0213(plane: usize, first: u8, second: u8) -> &'static str {
+// 対応表の出典と著作権表記は ../../codegen/jis_x0213.rs を参照する。
+// ゼロ詰めしたUTF-8セルを、第1面、第2面の行索引、第2面の割当済み行の順に格納する。
+fn map_jis_x0213(plane: usize, first: u8, second: u8) -> Option<&'static str> {
     const SIDE: usize = 94;
     const CELL_BYTES: usize = 6;
     const ROW_BYTES: usize = SIDE * CELL_BYTES;
@@ -9,7 +9,7 @@ fn map_jis_x0213(plane: usize, first: u8, second: u8) -> &'static str {
     const TABLE: &[u8; PLANE2_START + 26 * ROW_BYTES] = include_bytes!("arib_jis_x0213.bin");
 
     if !(0x21..=0x7e).contains(&first) || !(0x21..=0x7e).contains(&second) {
-        return "�";
+        return None;
     }
     let row = usize::from(first - 0x21);
     let row_start = if plane == 0 {
@@ -17,7 +17,7 @@ fn map_jis_x0213(plane: usize, first: u8, second: u8) -> &'static str {
     } else {
         let index = TABLE[PLANE1_BYTES + row];
         if index == u8::MAX {
-            return "�";
+            return None;
         }
         PLANE2_START + usize::from(index) * ROW_BYTES
     };
@@ -28,7 +28,7 @@ fn map_jis_x0213(plane: usize, first: u8, second: u8) -> &'static str {
         .position(|&byte| byte == 0)
         .unwrap_or(CELL_BYTES);
     if end == 0 {
-        return "�";
+        return None;
     }
-    std::str::from_utf8(&cell[..end]).unwrap_or("�")
+    std::str::from_utf8(&cell[..end]).ok()
 }
