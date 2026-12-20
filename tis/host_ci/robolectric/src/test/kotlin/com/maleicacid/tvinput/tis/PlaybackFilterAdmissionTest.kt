@@ -2585,7 +2585,8 @@ class PlaybackFilterAdmissionTest {
                     future.get(5, TimeUnit.SECONDS)
                     released.countDown()
                 }
-                deliver(fixture.avFilter(false), rejected)
+                val filter = ReflectionHelpers.getField<Filter>(fixture.pipeline, "videoFilter")
+                deliver(filter, rejected)
                 assertTrue(released.await(5, TimeUnit.SECONDS))
                 fixture.drain()
                 val log = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("PLAYBACK_INPUT_LOSS ") }
