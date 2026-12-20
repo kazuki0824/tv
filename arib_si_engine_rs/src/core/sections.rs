@@ -604,7 +604,7 @@ pub fn section_has_malformed_descriptor_loop(
             let Some(transport_end) = cursor.checked_add(transport_loop_length) else {
                 return true;
             };
-            if transport_end > body_end {
+            if transport_end != body_end {
                 return true;
             }
             while cursor < transport_end {
