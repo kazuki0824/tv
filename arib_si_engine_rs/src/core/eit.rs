@@ -652,6 +652,61 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn missing_audio_language_is_structural_even_with_an_invalid_stream() {
+        use crate::eit_instances::EitInstances;
+        use std::time::Instant;
+
+        let title = b"\x4d\x07jpn\x02\x0eA\x00";
+        for onid in [0x0004, 0x7fe0] {
+            for (content, stream_type) in [(0x22, 0x0f), (0x20, 0x0f), (0x22, 0xff)] {
+                let body = [
+                    content,
+                    3,
+                    8,
+                    stream_type,
+                    0,
+                    0x80,
+                    b'j',
+                    b'p',
+                    b'n',
+                    b'e',
+                    b'n',
+                    b'g',
+                ];
+                for len in 8..=12 {
+                    let descriptors = [title.as_slice(), &[0xc4, len as u8], &body[..len]].concat();
+                    let first = extended_event_section(onid, &descriptors);
+                    let mut second = first[..14].to_vec();
+                    second[2] = 15;
+                    second[6] = 1;
+                    second.extend(crc32_mpeg(&second).to_be_bytes());
+                    let facts = parse_eit_section_facts(H_EIT_PID, &first);
+                    let expected_status = if len < 12 {
+                        Some(DescriptorParseStatus::MalformedLength)
+                    } else if content == 0x22 && stream_type == 0x0f {
+                        None
+                    } else {
+                        Some(DescriptorParseStatus::UnsupportedValue)
+                    };
+                    assert_eq!(
+                        facts.events[0].diagnostics.first().map(|d| d.parse_status),
+                        expected_status
+                    );
+
+                    let now = Instant::now();
+                    let mut store = EitInstances::default();
+                    store.ingest_at(H_EIT_PID, &first, now, 0);
+                    store.ingest_at(H_EIT_PID, &second, now, 1);
+                    let states = store.states();
+                    assert!(states[0].complete);
+                    let safe = if len < 12 { &[1][..] } else { &[0, 1][..] };
+                    assert_eq!(states[0].safe_sections, safe);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn extended_item_limits_follow_the_originating_network() {
         use crate::descriptors::extended_item;
         for (onid, limit) in [
