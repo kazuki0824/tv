@@ -1095,10 +1095,9 @@ impl ServiceDiscoveryEngine {
             .name
             .as_ref()
             .map_or(true, |name| name.value.is_empty())
+            && bouquet_name.is_some()
         {
-            if bouquet_name.is_some() {
-                bouquet.name = bouquet_name;
-            }
+            bouquet.name = bouquet_name;
         }
         while cursor + 6 <= transport_end {
             let tsid = u16::from_be_bytes([section[cursor], section[cursor + 1]]);

@@ -718,7 +718,7 @@ fn parse_extended_event_fragments(
         if let Some(fragment) = parse_extended_event_fragment(raw, item_limit, out) {
             fragments.push(fragment);
         } else {
-            record_incomplete_extended(&raw.body, out);
+            record_incomplete_extended(raw.body, out);
         }
     }
     if fragments.is_empty() {
