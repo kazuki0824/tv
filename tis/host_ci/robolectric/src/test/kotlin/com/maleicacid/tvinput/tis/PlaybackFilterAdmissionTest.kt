@@ -319,6 +319,19 @@ class PlaybackFilterAdmissionTest {
                 val expected =
                     if (surfaceReady) TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING else TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN
                 assertEquals(listOf(expected), reasons)
+                if (surfaceReady) {
+                    fixture.runReservation()
+                    val retry =
+                        ShadowLog.getLogsForTag(LogTags.TIS).map { it.msg }.filter {
+                            it.startsWith("PLAYBACK_RETRY ") && "generation=7 reason=COMPRESSED_INPUT_LOSS" in it
+                        }
+                    assertEquals(
+                        listOf("scheduled", "timer", "owner", "eligible"),
+                        retry.map { it.substringAfter("stage=").substringBefore(' ') },
+                    )
+                    assertTrue("delayMs=300" in retry.first())
+                    assertTrue("ownerWaitMs=" in retry[2])
+                }
             }
         }
     }
@@ -1910,6 +1923,7 @@ class PlaybackFilterAdmissionTest {
 
     @Test
     fun codecBlockModelCallbackReportsVideoInputOutputAndRenderedFrameSeparately() {
+        ShadowLog.setLoggable(LogTags.TIS, android.util.Log.DEBUG)
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
@@ -1930,6 +1944,13 @@ class PlaybackFilterAdmissionTest {
             // Codecが同じ入力indexを返すまではHALの共有slotを再利用させない。
             returnCodecInputAndAwaitEventRelease(codec, packet)
             fixture.drain()
+            val logs = ShadowLog.getLogsForTag(LogTags.TIS)
+            val queued = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_QUEUE ") }.msg
+            val returned = logs.single { it.msg.startsWith("PLAYBACK_CODEC_INPUT_RETURN ") }.msg
+            val started = queued.substringAfter("queueStartedNs=").substringBefore(' ').toLong()
+            assertTrue("pendingNs=" in queued && "workerWaitNs=" in queued)
+            assertTrue("queueStartedNs=$started " in returned)
+            assertTrue("returnNs=" in returned && "ownerWaitNs=" in returned)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(packet).releases)
             assertEquals(
                 1,
@@ -2500,6 +2521,7 @@ class PlaybackFilterAdmissionTest {
                 val detail = fixture.executor.callControl(5_000L) { pendingInputDiagnostic(fixture) }
                 assertTrue(detail.contains("submittingSamples=1"))
                 assertTrue(detail.contains("submissionDone=false"))
+                assertTrue(detail.substringAfter("submissionAgeNs=").substringBefore(' ').toLong() >= 0L)
                 assertTrue(detail.contains("sampleLimitExceeded=true"))
                 assertTrue(detail.contains("byteLimitExceeded=false"))
                 assertTrue(detail.contains("generation=7"))

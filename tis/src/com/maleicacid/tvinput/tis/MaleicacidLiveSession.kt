@@ -1386,7 +1386,13 @@ class MaleicacidLiveSession(
     }
 
     private fun cancelPlaybackRetry() {
-        playbackRetryTask?.let(unblockTimerHandler::removeCallbacks)
+        playbackRetryTask?.let {
+            unblockTimerHandler.removeCallbacks(it)
+            android.util.Log.d(
+                com.maleicacid.tvinput.common.LogTags.TIS,
+                "PLAYBACK_RETRY sessionId=$sessionId tuneGeneration=$currentGeneration stage=cancelled",
+            )
+        }
         playbackRetryTask = null
     }
 
@@ -1402,11 +1408,21 @@ class MaleicacidLiveSession(
         }
         if (failed.pipelineGeneration != reason.generation || playbackRetryTask != null) return false
         val tuneGeneration = currentGeneration
+        val diagnostic =
+            "PLAYBACK_RETRY sessionId=$sessionId tuneGeneration=$tuneGeneration " +
+                "generation=${reason.generation} reason=${reason.reason}"
+        val tag = com.maleicacid.tvinput.common.LogTags.TIS
+        // Handlerの遅延と同じuptimeでtimer発火とsession ownerへの配送を分ける。
+        val scheduledMs = android.os.SystemClock.uptimeMillis()
         // 予約を消費してから通常の開始入口へ戻る。過去の復旧回数は開始条件にしない。
         val task =
             object : Runnable {
                 override fun run() {
+                    val firedMs = android.os.SystemClock.uptimeMillis()
+                    android.util.Log.d(tag, "$diagnostic stage=timer elapsedMs=${firedMs - scheduledMs}")
                     enqueueSessionAction {
+                        val ownerWaitMs = android.os.SystemClock.uptimeMillis() - firedMs
+                        android.util.Log.d(tag, "$diagnostic stage=owner ownerWaitMs=$ownerWaitMs")
                         if (playbackRetryTask !== this) return@enqueueSessionAction
                         playbackRetryTask = null
                         val current = playbackState as? PlaybackStartState.Failed ?: return@enqueueSessionAction
@@ -1417,6 +1433,7 @@ class MaleicacidLiveSession(
                             return@enqueueSessionAction
                         }
                         playbackState = PlaybackStartState.Idle
+                        android.util.Log.d(tag, "$diagnostic stage=eligible servicePresent=${latestService != null}")
                         latestService?.let(::maybeStartPlayback)
                     }
                 }
@@ -1427,6 +1444,7 @@ class MaleicacidLiveSession(
             android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "再生再試行timerの投入に失敗しました")
             return false
         }
+        android.util.Log.d(tag, "$diagnostic stage=scheduled delayMs=$RECOVERABLE_PLAYBACK_RETRY_DELAY_MS")
         return true
     }
 

@@ -178,6 +178,12 @@ class PlaybackPipeline(
         var deferredFatal: MediaCodec.CodecException? = null,
     )
 
+    private data class CodecInputCallback(
+        val codec: MediaCodec,
+        val index: Int,
+        val receivedNs: Long,
+    )
+
     private data class InputSubmission(
         val codec: MediaCodec,
         val index: Int,
@@ -187,7 +193,9 @@ class PlaybackPipeline(
         // workerが完了通知前に設定し、ownerはFuture完了後にだけ読む。
         var queued: Boolean = false,
         var queueDurationNs: Long = 0L,
-    )
+    ) {
+        val dispatchedNs = if (sample.isAudio) 0L else System.nanoTime()
+    }
 
     private enum class VideoAvailabilityMode {
         MEDIA_SYNC_FINAL_OUTPUT_EXACT,
@@ -303,7 +311,11 @@ class PlaybackPipeline(
         val size: Int,
         val presentationTimeUs: Long,
         val isAudio: Boolean,
-    )
+    ) {
+        // キューの寿命に閉じた映像診断。workerが設定するqueueStartedNsはFuture完了後だけ読む。
+        var pendingSinceNs = 0L
+        var queueStartedNs = 0L
+    }
 
     private data class AvailabilityArm(
         val generation: Long,
@@ -2020,7 +2032,7 @@ class PlaybackPipeline(
         private val availableInputIndexes = java.util.ArrayDeque<Int>()
 
         // Codec callbackがowner実行中に到着しても既存の入力index返却を先に消費する。
-        private val inboundCodecInputIndexes = java.util.concurrent.ConcurrentLinkedQueue<Pair<MediaCodec, Int>>()
+        private val inboundCodecInputIndexes = java.util.concurrent.ConcurrentLinkedQueue<CodecInputCallback>()
 
         // FrameworkのC2Buffer複製は元MediaEventの寿命を継承しない。入力返却まで同じdecoderが保持する。
         private val queuedSamples = mutableMapOf<Int, MediaSample>()
@@ -2118,6 +2130,7 @@ class PlaybackPipeline(
                     }
                     return
                 }
+                if (!sample.isAudio) sample.pendingSinceNs = System.nanoTime()
                 pendingSamples.addLast(sample)
                 onInputAccepted()
                 queueInternal(sample)
@@ -2161,7 +2174,17 @@ class PlaybackPipeline(
                 "byteLimitExceeded=${heldBytes + sample.size > queueBudget.maxBytes} " +
                 "maxSamples=${queueBudget.maxSamples} maxBytes=${queueBudget.maxBytes} " +
                 "availableInputs=${availableInputIndexes.size} queuedInputs=${queuedSamples.size} " +
-                "inboundInputCallbacks=${inboundCodecInputIndexes.size}"
+                "inboundInputCallbacks=${inboundCodecInputIndexes.size}" +
+                if (sample.isAudio) "" else videoInputAgeDiagnostic()
+        }
+
+        private fun videoInputAgeDiagnostic(): String {
+            val firstCallback = inboundCodecInputIndexes.peek()
+            val nowNs = System.nanoTime()
+            return " oldestPendingNs=${pendingSamples.peekFirst()?.let { nowNs - it.pendingSinceNs }}" +
+                " submissionAgeNs=${inputSubmission?.let { nowNs - it.dispatchedNs }}" +
+                " oldestQueuedNs=${queuedSamples.values.maxOfOrNull { nowNs - it.queueStartedNs }}" +
+                " callbackAgeNs=${firstCallback?.let { nowNs - it.receivedNs }}"
         }
 
         // 単一ownerのみがCodecの入力所有を変更する。callback threadはindexを引き渡すだけ。
@@ -2170,17 +2193,37 @@ class PlaybackPipeline(
             consumeInputSubmission(stopping = false)
             // native呼出し完了前にindexが返っても、借用中のMediaEventを解放しない。
             while (inputSubmission == null && !inputStopping.get()) {
-                val (callbackCodec, index) = inboundCodecInputIndexes.poll() ?: return
-                if (generation != playbackGeneration || codec !== callbackCodec) continue
+                val callback = inboundCodecInputIndexes.poll() ?: return
+                if (generation != playbackGeneration || codec !== callback.codec) continue
+                val index = callback.index
                 val isAudio = this is AudioDecoderPipeline
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT_AVAILABLE, isAudio)
                 queuedSamples.remove(index)?.let { sample ->
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT_RETURNED, isAudio)
+                    if (!isAudio && Log.isLoggable(LogTags.TIS, Log.DEBUG)) traceVideoInputReturn(sample, callback)
                     releaseMediaSample(sample)
                 }
                 availableInputIndexes.addLast(index)
                 drainPendingInput()
             }
+        }
+
+        // callbackはqueue()の終了前にも届く。開始時刻を基点にし、owner待ちを分ける。
+        @Suppress("MagicNumber")
+        private fun traceVideoInputReturn(
+            sample: MediaSample,
+            callback: CodecInputCallback,
+        ) {
+            val count = dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT_RETURNED, false)
+            val returnNs = callback.receivedNs - sample.queueStartedNs
+            val ownerWaitNs = System.nanoTime() - callback.receivedNs
+            if (count != 1L && count % 32L != 0L && maxOf(returnNs, ownerWaitNs) < 100_000_000L) return
+            Log.d(
+                LogTags.TIS,
+                "PLAYBACK_CODEC_INPUT_RETURN sessionId=$sessionId generation=$generation index=${callback.index} " +
+                    "ptsUs=${sample.presentationTimeUs} queueStartedNs=${sample.queueStartedNs} " +
+                    "returnNs=$returnNs ownerWaitNs=$ownerWaitNs returnedCount=$count",
+            )
         }
 
         private fun queueInternal(sample: MediaSample) {
@@ -2262,7 +2305,8 @@ class PlaybackPipeline(
                             codec: MediaCodec,
                             index: Int,
                         ) {
-                            inboundCodecInputIndexes.offer(codec to index)
+                            val receivedNs = if (this@DecoderPipeline is VideoDecoderPipeline) System.nanoTime() else 0L
+                            inboundCodecInputIndexes.offer(CodecInputCallback(codec, index, receivedNs))
                             enqueuePlaybackAction { finishCodecInput() }
                         }
 
@@ -2401,6 +2445,7 @@ class PlaybackPipeline(
                     if (!inputStopping.get() && !hasReclaimedCodec()) {
                         val startedAtNs = System.nanoTime()
                         val sample = submission.sample
+                        if (!sample.isAudio) sample.queueStartedNs = startedAtNs
                         submission.codec
                             .getQueueRequest(submission.index)
                             .setLinearBlock(sample.block, sample.offset, sample.size)
@@ -2440,10 +2485,9 @@ class PlaybackPipeline(
                 if (!stopping) {
                     backpressureStartedAtMs = null
                     dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT, sample.isAudio)
-                    if (Log.isLoggable(LogTags.TIS, Log.DEBUG) &&
-                        dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT, sample.isAudio) % 32L == 0L
-                    ) {
-                        val inputCount = dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT, sample.isAudio)
+                    val inputCount = dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT, sample.isAudio)
+                    val firstVideoInput = !sample.isAudio && inputCount == 1L
+                    if (Log.isLoggable(LogTags.TIS, Log.DEBUG) && (inputCount % 32L == 0L || firstVideoInput)) {
                         val returnedCount =
                             dataPathProgress.count(PlaybackDataPathProgress.Stage.CODEC_INPUT_RETURNED, sample.isAudio)
                         Log.d(
@@ -2452,7 +2496,8 @@ class PlaybackPipeline(
                                 "index=${submission.index} bytes=${sample.size} ptsUs=${sample.presentationTimeUs} " +
                                 "queueUs=${submission.queueDurationNs / 1_000L} " +
                                 "pending=${pendingSamples.size} queued=${queuedSamples.size} " +
-                                "inputCount=$inputCount returnedCount=$returnedCount",
+                                "inputCount=$inputCount returnedCount=$returnedCount" +
+                                if (sample.isAudio) "" else videoInputTiming(submission),
                         )
                     }
                     onCompressedInputQueued(sample)
@@ -2464,6 +2509,15 @@ class PlaybackPipeline(
                 if (!stopping) throw failure
                 Log.w(LogTags.TIS, "停止中のCodec入力に失敗しました index=${submission.index}", failure)
             }
+        }
+
+        private fun videoInputTiming(submission: InputSubmission): String {
+            val sample = submission.sample
+            val queuedNs = sample.queueStartedNs + submission.queueDurationNs
+            return " queueStartedNs=${sample.queueStartedNs}" +
+                " pendingNs=${submission.dispatchedNs - sample.pendingSinceNs}" +
+                " workerWaitNs=${sample.queueStartedNs - submission.dispatchedNs}" +
+                " ownerAfterQueueNs=${System.nanoTime() - queuedNs}"
         }
 
         protected fun stopInputSubmissions() {

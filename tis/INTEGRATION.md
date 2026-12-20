@@ -20,6 +20,13 @@ JNI内部TRACEを詳細調査する場合は`arib_si_engine_rs/src/jni_logging.r
 - `SI_PENDING` の `*ActualDropped` と `*LastActualDropNs` は当該選局でのcontroller投入拒否数と最後の拒否時刻。otherやBATを含むPID合計、SDKのoverflowとは区別する。
 - `status` がOKでも再送や未完成の表を含む。Rustの `SI_TABLE_COMPLETE` は同じ版の全sectionが揃った入力で記録する。同じプロセス・スレッドで直後の `SI_SECTION` と照合する。表の完成後もサービスの登録条件やCAS判定が残り得る。
 
+### 映像入力と再試行
+
+- `PLAYBACK_CODEC_INPUT_QUEUE` では、映像の先頭と以後32件ごとに、入力待ち `pendingNs`、worker待ち `workerWaitNs`、Codec投入 `queueUs`、投入完了後のowner待ち `ownerAfterQueueNs` を見る。`queueUs` の単位はµs。
+- `PLAYBACK_CODEC_INPUT_RETURN` は初回・32件ごと、または返却かowner待ちが100ms以上のときに出力する。同一session・再生世代・入力index・`queueStartedNs` で対応付ける。`returnNs` はCodec投入開始から同じindexの再通知まで、`ownerWaitNs` は通知からowner処理まで。投入処理と重なり得る。映像表示の完了時刻には使わない。
+- `PENDING_QUEUE_FULL` の `oldestPendingNs`、`submissionAgeNs`、`oldestQueuedNs`、`callbackAgeNs` は順に、最古の入力待ち、投入依頼中、投入開始後にownerで未回収の最古の入力、未処理の先頭callbackの経過時間。該当なしは `null`。
+- `PLAYBACK_RETRY` は予約、timer発火、session owner実行、再試行条件の成立、取消を記録する。`elapsedMs` は設定した遅延を含むuptimeの差。条件成立後の開始可否は同じ選局の再生判定ログ、初画は既存の表示判定で確認する。
+
 ## VM音声不足とホスト音声ストリーム再生成の同時観測
 
 同じチャンネル・VMリソース・ホスト音声出力先で、通常ログ採取とTIS DEBUG採取を別試行として実施する。選局時刻、点滅開始・継続・無音になった時刻を記録する。DEBUGの採取負荷そのものを通常再生の挙動と同一視しない。
