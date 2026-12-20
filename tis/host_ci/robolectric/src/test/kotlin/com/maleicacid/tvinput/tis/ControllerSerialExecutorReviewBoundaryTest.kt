@@ -176,7 +176,8 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 }
             check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
             repeat(16) { post(7L, sdt = oldLive && it == 15, item = -1) }
-            check(drops.get() == 0L)
+            check(drops.get() == 0L && slots.availablePermits() == 0)
+            check(shared.availablePermits() == if (oldLive) 0 else 15)
             retune.countDown()
             result.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(finished.await(WAIT_SECONDS, TimeUnit.SECONDS))
