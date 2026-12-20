@@ -2524,17 +2524,25 @@ class PlaybackFilterAdmissionTest {
         Fixture().use { fixture ->
             fixture.decoder()
             val codec = fixture.attachCodec()
-            fixture.withVideoInputWaiting(codec) {
+            fixture.withVideoInputWaiting(codec) { resume ->
                 val completed = CountDownLatch(1)
                 fixture.executor.executeControl { completed.countDown() }
                 assertTrue(completed.await(2, TimeUnit.SECONDS), "映像native入力の待機中も制御処理が進むこと")
                 val detail = fixture.executor.callControl(5_000L) { pendingInputDiagnostic(fixture) }
                 assertTrue(detail.contains("submittingSamples=1"))
-                assertTrue(detail.contains("submissionDone=false"))
+                assertInputSubmissionDiagnostic(detail, false, "CODEC_CALL", hasCallAge = true)
                 assertTrue(detail.substringAfter("submissionAgeNs=").substringBefore(' ').toLong() >= 0L)
                 assertTrue(detail.contains("sampleLimitExceeded=true"))
                 assertTrue(detail.contains("byteLimitExceeded=false"))
                 assertTrue(detail.contains("generation=7"))
+                fixture.executor.callControl(5_000L) {
+                    val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                    val submission = ReflectionHelpers.getField<Any>(decoder, "inputSubmission")
+                    val future = ReflectionHelpers.getField<java.util.concurrent.CompletableFuture<*>>(submission, "completed")
+                    resume.countDown()
+                    future.get(2, TimeUnit.SECONDS)
+                    assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), true, "OWNER_PENDING", hasCallAge = true)
+                }
             }
         }
     }
@@ -3378,6 +3386,9 @@ class PlaybackFilterAdmissionTest {
                 fixture.executor.callControl(5_000L) {
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
                     assertTrue(ReflectionHelpers.getField<Any?>(decoder, "inputSubmission") != null)
+                    if (!nativeStarted) {
+                        assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), false, "WORKER_PENDING", hasCallAge = false)
+                    }
                 }
                 if (nativeStarted) assertTrue(entered.await(5, TimeUnit.SECONDS))
                 fixture.executor.callControl(10_000L) { fixture.pipeline.stop() }
@@ -3454,9 +3465,25 @@ class PlaybackFilterAdmissionTest {
             .invoke(decoder, sample, budget) as String
     }
 
+    private fun assertInputSubmissionDiagnostic(
+        detail: String,
+        done: Boolean,
+        stage: String,
+        hasCallAge: Boolean,
+    ) {
+        val fields = detail.split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+        assertEquals(done.toString(), fields["submissionDone"])
+        assertEquals(stage, fields["submissionStage"])
+        if (hasCallAge) {
+            assertTrue((fields["codecCallAgeNs"]?.toLongOrNull() ?: -1L) >= 0L)
+        } else {
+            assertEquals("null", fields["codecCallAgeNs"])
+        }
+    }
+
     private fun Fixture.withVideoInputWaiting(
         codec: MediaCodec,
-        action: () -> Unit,
+        action: (CountDownLatch) -> Unit,
     ) {
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
@@ -3469,7 +3496,7 @@ class PlaybackFilterAdmissionTest {
             deliver(avFilter(false), mappedMediaEvent())
             postCodecCallback(codec, 1, 0, null)
             assertTrue(entered.await(5, TimeUnit.SECONDS), "本番の入力経路がnative境界へ到達すること")
-            action()
+            action(resume)
         } finally {
             resume.countDown()
             drain()

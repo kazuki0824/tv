@@ -45,7 +45,7 @@ pub use av::{
     AvDataId, AvDataIdAllocator, AvFileIdentity, AvFlowDiagnosticSnapshot,
     AvHandleReleaseDescriptor, AvHandleReleaseOutcome, AvMediaEventDescriptor,
     AvMediaEventMetadata, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedBackingError,
-    AvSharedHandleExport, VideoTimestampFailure,
+    AvSharedHandleExport, VideoTimestampError, VideoTimestampFailure,
 };
 pub use config::{
     AvSettings, AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterConfigKind, FilterDelayHint,
@@ -3657,9 +3657,8 @@ mod tests {
             &PipelineDiagnostic::AvAuthoritativeTimestampUnavailable {
                 pid: packet_pid(pid),
                 filter_id,
-                video_failure: Some(crate::VideoTimestampFailure::MissingAnchor),
+                video_failure: Some(crate::VideoTimestampFailure::MissingAnchor.into()),
                 pes_pts_90khz: None,
-                au_pts_90khz: None,
             }
         ));
         assert!(!report.generated_events.iter().any(is_media_or_overflow));
@@ -3697,7 +3696,6 @@ mod tests {
                 filter_id,
                 video_failure: None,
                 pes_pts_90khz: None,
-                au_pts_90khz: None,
             }
         ));
 
@@ -3722,7 +3720,6 @@ mod tests {
                 filter_id,
                 video_failure: None,
                 pes_pts_90khz: None,
-                au_pts_90khz: None,
             }
         ));
     }

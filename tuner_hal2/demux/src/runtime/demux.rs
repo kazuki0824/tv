@@ -4456,11 +4456,9 @@ impl DemuxRuntime {
                     continue;
                 }
                 Err(failure) => {
-                    let (video_failure, au_pts_90khz) = match failure {
-                        super::filter::AvTimestampFailure::Video(error) => {
-                            (Some(error.reason), error.au_pts_90khz)
-                        }
-                        super::filter::AvTimestampFailure::Audio(_) => (None, None),
+                    let video_failure = match failure {
+                        super::filter::AvTimestampFailure::Video(error) => Some(error),
+                        super::filter::AvTimestampFailure::Audio(_) => None,
                     };
                     report.diagnostics.push(
                         PipelineDiagnostic::av_authoritative_timestamp_unavailable(
@@ -4468,7 +4466,6 @@ impl DemuxRuntime {
                             filter_id,
                             video_failure,
                             pes_pts_90khz,
-                            au_pts_90khz,
                         ),
                     );
                     continue;

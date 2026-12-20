@@ -14,7 +14,7 @@ JNI内部TRACEを詳細調査する場合は`arib_si_engine_rs/src/jni_logging.r
 
 ## BS初回選局の診断
 
-KotlinとRustの両タグを含め、単調時刻とPID/TID付きのlogcatを選局前から採る。
+[採取操作](#採取操作)の環境と手順に従い、選局前に `bash tis/diagnostics/capture_playback.sh "$PWD/playback-capture"` で採取を始める。既存スクリプトが `log.tag.MaleicacidTIS` を退避し、DEBUGを有効にして採取終了時に復元する。採取中に別端末で絞り込んで見る場合は、次のコマンドでKotlinとRustの両タグを選ぶ。
 
 ```sh
 adb logcat -v threadtime -v monotonic MaleicacidTIS:D maleicacid_arib_si_en..:D '*:S'

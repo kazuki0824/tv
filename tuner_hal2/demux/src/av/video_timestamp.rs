@@ -6,6 +6,7 @@ use crate::TsInputOrigin;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VideoTimestampFailure {
     MissingAnchor,
+    ExplicitDtsMismatch,
     MissingParameterSet,
     MalformedAvc,
     AllocationFailed,
@@ -13,7 +14,7 @@ pub enum VideoTimestampFailure {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct VideoTimestampError {
+pub struct VideoTimestampError {
     pub reason: VideoTimestampFailure,
     pub au_pts_90khz: Option<u64>,
 }

@@ -106,6 +106,9 @@ impl AvcTiming {
                         return Err(VideoTimestampFailure::MalformedAvc);
                     }
                     let pps = bits.read_ue().ok_or(VideoTimestampFailure::MalformedAvc)?;
+                    if pps > 255 {
+                        return Err(VideoTimestampFailure::MalformedAvc);
+                    }
                     let sps_id = self
                         .pps
                         .get(pps as usize)
@@ -205,7 +208,7 @@ impl AvcTiming {
             let decode = output - i128::from(dpb) * tick;
             if let Some(dts) = dts {
                 if (decode.div_euclid(scale)).rem_euclid(PTS_MODULUS) != i128::from(dts) {
-                    return Err(VideoTimestampFailure::MissingAnchor);
+                    return Err(VideoTimestampFailure::ExplicitDtsMismatch);
                 }
             }
             (decode, output, decode - i128::from(elapsed) * tick)
@@ -612,6 +615,36 @@ pub(crate) mod tests {
                 .pts,
             126036
         );
+    }
+
+    #[test]
+    fn explicit_dts_mismatch_is_distinct_from_an_absent_anchor() {
+        let au = au(true, true, 60, 2, 1001, 30000);
+        let mut timing = AvcTiming::default();
+        assert_eq!(
+            timing.timestamp(&au, Some(90000), Some(83995)),
+            Err(VideoTimestampFailure::ExplicitDtsMismatch)
+        );
+        assert!(timing.timestamp(&au, Some(90000), Some(83994)).is_ok());
+    }
+
+    #[test]
+    fn slice_pps_id_distinguishes_an_unreceived_set_from_invalid_syntax() {
+        for (pps_id, error) in [
+            (255, VideoTimestampFailure::MissingParameterSet),
+            (256, VideoTimestampFailure::MalformedAvc),
+        ] {
+            let mut bits = Bits(Vec::new());
+            bits.ue(0);
+            bits.ue(2);
+            bits.ue(pps_id);
+            let mut au = vec![0, 0, 1, 9, 0x10];
+            nal(&mut au, 0x65, &bits.finish());
+            assert_eq!(
+                AvcTiming::default().timestamp(&au, Some(90000), None),
+                Err(error)
+            );
+        }
     }
 
     #[test]

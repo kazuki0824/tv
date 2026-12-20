@@ -652,9 +652,8 @@ pub enum PipelineDiagnostic {
     AvAuthoritativeTimestampUnavailable {
         pid: PacketPid,
         filter_id: i32,
-        video_failure: Option<crate::VideoTimestampFailure>,
+        video_failure: Option<crate::VideoTimestampError>,
         pes_pts_90khz: Option<u64>,
-        au_pts_90khz: Option<u64>,
     },
     AvPayloadEmpty {
         pid: PacketPid,
@@ -795,16 +794,14 @@ impl PipelineDiagnostic {
     pub fn av_authoritative_timestamp_unavailable(
         pid: PacketPid,
         filter_id: i32,
-        video_failure: Option<crate::VideoTimestampFailure>,
+        video_failure: Option<crate::VideoTimestampError>,
         pes_pts_90khz: Option<u64>,
-        au_pts_90khz: Option<u64>,
     ) -> Self {
         Self::AvAuthoritativeTimestampUnavailable {
             pid,
             filter_id,
             video_failure,
             pes_pts_90khz,
-            au_pts_90khz,
         }
     }
 

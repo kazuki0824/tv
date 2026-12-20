@@ -2167,7 +2167,9 @@ class PlaybackPipeline(
             sample: MediaSample,
             queueBudget: QueueBudget,
         ): String {
-            val submitting = inputSubmission?.sample
+            val submission = inputSubmission
+            val submissionDone = submission?.completed?.isDone
+            val submitting = submission?.sample
             val submittingCount = if (submitting == null) 0 else 1
             val pendingBytes = pendingSamples.sumOf { it.size.toLong() }
             val heldSamples = pendingSamples.size + submittingCount
@@ -2175,24 +2177,26 @@ class PlaybackPipeline(
             return "PENDING_QUEUE_FULL generation=$generation isAudio=${sample.isAudio} " +
                 "pendingSamples=${pendingSamples.size} pendingBytes=$pendingBytes " +
                 "submittingSamples=$submittingCount submittingBytes=${submitting?.size ?: 0} " +
-                "submissionDone=${inputSubmission?.completed?.isDone} " +
+                "submissionDone=$submissionDone " +
                 "incomingBytes=${sample.size} incomingPtsUs=${sample.presentationTimeUs} " +
                 "sampleLimitExceeded=${heldSamples + 1 > queueBudget.maxSamples} " +
                 "byteLimitExceeded=${heldBytes + sample.size > queueBudget.maxBytes} " +
                 "maxSamples=${queueBudget.maxSamples} maxBytes=${queueBudget.maxBytes} " +
                 "availableInputs=${availableInputIndexes.size} queuedInputs=${queuedSamples.size} " +
                 "inboundInputCallbacks=${inboundCodecInputIndexes.size}" +
-                if (sample.isAudio) "" else videoInputAgeDiagnostic()
+                if (sample.isAudio) "" else videoInputAgeDiagnostic(submission, submissionDone)
         }
 
-        private fun videoInputAgeDiagnostic(): String {
+        private fun videoInputAgeDiagnostic(
+            submission: InputSubmission?,
+            submissionDone: Boolean?,
+        ): String {
             val firstCallback = inboundCodecInputIndexes.peek()
-            val submission = inputSubmission
             val startedNs = submission?.sample?.queueStartedNs?.takeUnless { it == 0L }
             val stage =
                 when {
                     submission == null -> null
-                    submission.completed.isDone -> "OWNER_PENDING"
+                    submissionDone == true -> "OWNER_PENDING"
                     startedNs == null -> "WORKER_PENDING"
                     else -> "CODEC_CALL"
                 }

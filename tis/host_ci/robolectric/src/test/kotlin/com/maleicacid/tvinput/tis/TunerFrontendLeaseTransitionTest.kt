@@ -1134,7 +1134,12 @@ private fun assertActualDeliveryLossDuringFilterStartup(
         check("nitActualDropped=1" in ingest.nitDeliveryDiagnostic())
         check("sdtActualDropped=1" in ingest.sdtDeliveryDiagnostic())
         val logged = ShadowLog.getLogsForTag(LogTags.TIS).single { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") }.msg
-        check("tuneGeneration=${first.generation}" in logged && "nitLastActualDropNs=null" !in logged)
+        val facts = logged.split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+        check(facts["tuneGeneration"]?.toLongOrNull() == first.generation)
+        for (table in listOf("nit", "sdt")) {
+            check(facts["${table}ActualDropped"]?.toIntOrNull() == 1)
+            check(facts["${table}LastActualDropNs"]?.toLongOrNull() != null)
+        }
         TunerFrontendLeaseTransitionTest.NativeFilter.onStart = null
         check(controller.tuneForScan(terrestrialChannel, afterOldSectionFiltersClosed = ingest::resetForTune).success)
         check("nitActualDropped=0" in ingest.nitDeliveryDiagnostic())
