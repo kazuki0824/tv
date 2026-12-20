@@ -1278,6 +1278,7 @@ class LiveProgramTuneTest {
         provider: ChannelOnlyProvider,
     ) {
         provider.trackProgramRows = true
+        val queriesBeforeFull = provider.obsoleteQueries
         val snapshot = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
         val now = System.currentTimeMillis()
@@ -1296,7 +1297,7 @@ class LiveProgramTuneTest {
             AribEpgUpdateWindow(
                 serviceKey = key,
                 windowStartMillis = present.startTimeMillis,
-                windowEndMillis = schedule.startTimeMillis + schedule.durationMillis,
+                windowEndMillis = present.startTimeMillis + present.durationMillis,
                 validProgramStableIdentities = listOf(checkNotNull(present.stableIdentity)),
                 deletionAuthoritative = true,
             )
@@ -1304,7 +1305,7 @@ class LiveProgramTuneTest {
         ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = programs))
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
         awaitLivePublication()
-        check(provider.obsoleteQueries > 0)
+        check(provider.obsoleteQueries > queriesBeforeFull)
         val queriesBeforeVideo = provider.obsoleteQueries
         val channelsBeforeVideo = provider.writtenChannelIds.toList()
         val rowsBeforeVideo = provider.programRows.mapValues { ContentValues(it.value) }
