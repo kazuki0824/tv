@@ -319,8 +319,9 @@ class TunerController(
         }
     }
 
-    private fun postOnControllerData(block: () -> Unit) =
+    private fun postOnControllerData(block: () -> Unit) {
         postOnControllerData(isSdtActual = false, onRejected = {}, block = block)
+    }
 
     private fun postOnControllerData(
         isSdtActual: Boolean,
