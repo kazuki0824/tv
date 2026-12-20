@@ -70,7 +70,7 @@ class TunerFrontendLeaseTransitionTest {
     @Suppress("LongMethod")
     @Test
     fun actualDeliveryLossDuringFilterStartupIsReportedForTheAcceptedTune() =
-        assertActualDeliveryLossDuringFilterStartup(controller(), satellite(), terrestrial(), VALID_PAT, ::deliverPat)
+        assertActualDeliveryLossDuringFilterStartup(controller(), satellite(), terrestrial())
 
     @Test
     fun captionManagementAloneDeterminesAdvertisedLanguages() {
@@ -415,7 +415,7 @@ class TunerFrontendLeaseTransitionTest {
                     candidateBaseline = ingest.transportLossSnapshot()
                     // parser resetと次tuneの間に入った旧世代callbackを再現する。
                     staleCallback.onFilterStatusChanged(stalePat, Filter.STATUS_OVERFLOW)
-                    deliverPat(stalePat)
+                    deliverSection(stalePat)
                 }
             check(retune.success)
             controller.currentGeneration()
@@ -496,11 +496,11 @@ class TunerFrontendLeaseTransitionTest {
                 // 旧generationのFilter callbackは実Filter identity照合で棄却される。
                 previous?.let { stale ->
                     check(Shadow.extract<NativeFilter>(stale).closes == 1)
-                    deliverPat(stale)
+                    deliverSection(stale)
                     check(received.poll(100, TimeUnit.MILLISECONDS) == null)
                 }
                 val filter = sdk.filters.first { Shadow.extract<NativeFilter>(it).closes == 0 }
-                deliverPat(filter)
+                deliverSection(filter)
                 check(received.poll(5, TimeUnit.SECONDS) == WellKnownSectionPid.PAT)
                 receivedCount++
                 check(ingest.diagnostics().single { it.pid == WellKnownSectionPid.PAT }.acceptedCount == receivedCount)
@@ -641,26 +641,6 @@ class TunerFrontendLeaseTransitionTest {
             controller.release()
             engine.close()
         }
-    }
-
-    private fun deliverPat(
-        filter: Filter,
-        payload: ByteArray = VALID_PAT,
-    ) {
-        Shadow.extract<NativeFilter>(filter).offer(payload)
-        val event =
-            ReflectionHelpers.callConstructor(
-                SectionEvent::class.java,
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, payload.size.toLong()),
-            )
-        ReflectionHelpers.callInstanceMethod<Unit>(
-            filter,
-            "onFilterEvent",
-            ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
-        )
     }
 
     @Test
@@ -1123,27 +1103,6 @@ class TunerFrontendLeaseTransitionTest {
             )
 
         internal fun satellite(): ScanCandidate = JapanIsdbScanPlan.isdbs110CsBands().first()
-
-        // NativeAribSiParserCasDiscoveryTest.PAT_BODYと同一の16-byte PAT/CRC-32/MPEG検査ベクトル。
-        private val VALID_PAT =
-            byteArrayOf(
-                0x00,
-                0xb0.toByte(),
-                0x0d,
-                0x00,
-                0x11,
-                0xc1.toByte(),
-                0x00,
-                0x00,
-                0x00,
-                0x01,
-                0xe1.toByte(),
-                0x00,
-                0x45,
-                0x21,
-                0xf9.toByte(),
-                0xb6.toByte(),
-            )
     }
 }
 
@@ -1151,8 +1110,6 @@ private fun assertActualDeliveryLossDuringFilterStartup(
     controller: TunerController,
     satelliteChannel: ScanCandidate,
     terrestrialChannel: ScanCandidate,
-    patSection: ByteArray,
-    deliverSection: (Filter, ByteArray) -> Unit,
 ) {
     val engine = AribSiEngine(RuntimeEnvironment.getApplication())
     val ingest = SectionIngestController(engine)
@@ -1166,7 +1123,7 @@ private fun assertActualDeliveryLossDuringFilterStartup(
             val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
             if (!sent && sources.containsKey(WellKnownSectionPid.EIT)) {
                 sent = true
-                repeat(16) { deliverSection(sources.getValue(WellKnownSectionPid.PAT).first(), patSection) }
+                repeat(16) { deliverSection(sources.getValue(WellKnownSectionPid.PAT).first()) }
                 deliverSection(sources.getValue(WellKnownSectionPid.NIT).first(), byteArrayOf(0x40, 0, 0))
                 deliverSection(sources.getValue(WellKnownSectionPid.SDT_BAT).first(), byteArrayOf(0x42, 0, 0))
             }
@@ -1187,4 +1144,45 @@ private fun assertActualDeliveryLossDuringFilterStartup(
         controller.release()
         engine.close()
     }
+}
+
+// NativeAribSiParserCasDiscoveryTest.PAT_BODYと同一の16-byte PAT/CRC-32/MPEG検査ベクトル。
+private val VALID_PAT =
+    byteArrayOf(
+        0x00,
+        0xb0.toByte(),
+        0x0d,
+        0x00,
+        0x11,
+        0xc1.toByte(),
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0xe1.toByte(),
+        0x00,
+        0x45,
+        0x21,
+        0xf9.toByte(),
+        0xb6.toByte(),
+    )
+
+private fun deliverSection(
+    filter: Filter,
+    payload: ByteArray = VALID_PAT,
+) {
+    Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(payload)
+    val event =
+        ReflectionHelpers.callConstructor(
+            SectionEvent::class.java,
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, payload.size.toLong()),
+        )
+    ReflectionHelpers.callInstanceMethod<Unit>(
+        filter,
+        "onFilterEvent",
+        ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+    )
 }
