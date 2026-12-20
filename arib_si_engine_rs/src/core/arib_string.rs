@@ -240,45 +240,16 @@ fn consume_xcs_block(bytes: &[u8]) -> Result<Option<usize>, AribStringDecodeErro
     Err(AribStringDecodeError::MalformedCsi)
 }
 
-#[derive(Default)]
-pub(crate) struct AribStringDecoder {
-    state: InvocationState,
-}
-
-impl AribStringDecoder {
-    pub(crate) fn decode(&mut self, bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-        let mut next_state = self.state;
-        let (decoded, _) =
-            decode_arib_string_with_policy(bytes, &mut next_state, ErrorPolicy::Strict)?;
-        self.state = next_state;
-        Ok(decoded)
-    }
-
-    pub(crate) fn lossy_diagnostic(&self, bytes: &[u8]) -> AribStringDecodeDiagnostic {
-        let mut state = self.state;
-        decode_arib_string_replacing(bytes, &mut state).1
-    }
-}
-
 /// 字幕以外の ARIB SI/EPG 文字列を復号する。
 /// サービス名、番組名、短形式イベント、長形式イベント用であり、字幕描画器ではない。
-#[cfg(test)]
-fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-    AribStringDecoder::default().decode(bytes)
+pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
+    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict).map(|(decoded, _)| decoded)
 }
 
 /// 字幕以外の SI/EPG 文字列向けの劣化許容復号を行う。
 /// 不正な放送データで設定処理や EPG スキャンを停止させないため、未対応バイトは置換文字にする。
 pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagnostic) {
-    let mut state = InvocationState::default();
-    decode_arib_string_replacing(bytes, &mut state)
-}
-
-fn decode_arib_string_replacing(
-    bytes: &[u8],
-    state: &mut InvocationState,
-) -> (String, AribStringDecodeDiagnostic) {
-    match decode_arib_string_with_policy(bytes, state, ErrorPolicy::Replace) {
+    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace) {
         Ok(result) => result,
         Err(error) => {
             let mut diagnostic = AribStringDecodeDiagnostic {
@@ -299,9 +270,9 @@ fn decode_arib_string_replacing(
 
 fn decode_arib_string_with_policy(
     bytes: &[u8],
-    state: &mut InvocationState,
     error_policy: ErrorPolicy,
 ) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
+    let mut state = InvocationState::default();
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
@@ -315,6 +286,11 @@ fn decode_arib_string_with_policy(
             0x19 | 0x1d => {
                 let set = if byte == 0x19 { state.g2 } else { state.g3 };
                 if state.middle_size && set != GraphicSet::Alnum {
+                    if let Some(character) = middle_size_kanji(set, &bytes[index + 1..], 0x21) {
+                        out.push(character);
+                        index += 3;
+                        continue;
+                    }
                     if error_policy == ErrorPolicy::Strict {
                         return Err(AribStringDecodeError::MiddleSizeGraphic);
                     }
@@ -365,7 +341,7 @@ fn decode_arib_string_with_policy(
                     }
                 }
             }
-            0x1b => match apply_escape(state, &bytes[index..]) {
+            0x1b => match apply_escape(&mut state, &bytes[index..]) {
                 Ok(consumed) => index += consumed.saturating_sub(1),
                 Err(AribStringDecodeError::TruncatedEscape) => {
                     if error_policy == ErrorPolicy::Strict {
@@ -459,6 +435,13 @@ fn decode_arib_string_with_policy(
             0x21..=0x7e
                 if state.middle_size && state.graphic_set(state.gl) != GraphicSet::Alnum =>
             {
+                if let Some(character) =
+                    middle_size_kanji(state.graphic_set(state.gl), &bytes[index..], 0x21)
+                {
+                    out.push(character);
+                    index += 2;
+                    continue;
+                }
                 if error_policy == ErrorPolicy::Strict {
                     return Err(AribStringDecodeError::MiddleSizeGraphic);
                 }
@@ -519,6 +502,13 @@ fn decode_arib_string_with_policy(
             0xa1..=0xfe
                 if state.middle_size && state.graphic_set(state.gr) != GraphicSet::Alnum =>
             {
+                if let Some(character) =
+                    middle_size_kanji(state.graphic_set(state.gr), &bytes[index..], 0xa1)
+                {
+                    out.push(character);
+                    index += 2;
+                    continue;
+                }
                 if error_policy == ErrorPolicy::Strict {
                     return Err(AribStringDecodeError::MiddleSizeGraphic);
                 }
@@ -749,6 +739,32 @@ fn is_two_byte_graphic(set: GraphicSet) -> bool {
     matches!(set, GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols)
 }
 
+fn middle_size_kanji(set: GraphicSet, bytes: &[u8], first_graphic: u8) -> Option<char> {
+    if !matches!(set, GraphicSet::Kanji(KanjiSet::Legacy | KanjiSet::Plane1)) {
+        return None;
+    }
+    let &[first, second, ..] = bytes else {
+        return None;
+    };
+    if !(first_graphic..=first_graphic + 93).contains(&first) {
+        return None;
+    }
+    // The legacy GR path can use a low or high second graphic byte.
+    // GL and single shifts use low graphic bytes only.
+    let second = if first_graphic == 0xa1 {
+        second & 0x7f
+    } else {
+        second
+    };
+    match (first & 0x7f, second) {
+        (0x21, 0x21) => Some(' '),
+        (0x23, alphanumeric) if alphanumeric.is_ascii_alphanumeric() => {
+            Some(char::from(alphanumeric))
+        }
+        _ => None,
+    }
+}
+
 fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeError> {
     match final_byte {
         b'B' | b'@' => Ok(GraphicSet::Kanji(KanjiSet::Legacy)),
@@ -916,6 +932,13 @@ mod tests {
     }
 
     #[test]
+    fn jis_x0213_plane_two_omits_empty_rows_without_shifting_later_rows() {
+        assert_eq!(decode_arib_string_lossy(b"\x1b$:\x22\x21").0, "�");
+        assert_eq!(decode_arib_string(b"\x1b$:\x7e\x76").unwrap(), "𪚲");
+        assert_eq!(decode_arib_string_lossy(b"\x1b$:\x7e\x7e").0, "�");
+    }
+
+    #[test]
     fn arib_string_decodes_additional_symbol_without_replacement() {
         let bytes = [0x1b, b'$', b'(', b';', 0x75, 0x21];
         let (decoded, diagnostic) = decode_arib_string_lossy(&bytes);
@@ -1033,6 +1056,28 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.reason == "middle_size_non_alphanumeric"));
+    }
+
+    #[test]
+    fn middle_size_uses_the_invoked_set_for_two_byte_graphics() {
+        for (bytes, expected) in [
+            (&b"\x1b$B\x89\x23\x61\x8a\x23\x61"[..], "aａ"),
+            (&b"\x1b$*9\x89\xa3\xc1\xa1\xa1\x8a\xa3\xc2"[..], "A Ｂ"),
+            (
+                &b"\x1b$+9\x89\x1d\x23\x30\x1d\x21\x21\x8a\x1d\x23\x42"[..],
+                "0 Ｂ",
+            ),
+        ] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic, Default::default());
+        }
+        // Plane 2 at the same code point contains a kanji, not the 2-byte space.
+        assert_eq!(
+            decode_arib_string(b"\x1b$:\x89\x21\x21"),
+            Err(AribStringDecodeError::MiddleSizeGraphic)
+        );
     }
 
     #[test]

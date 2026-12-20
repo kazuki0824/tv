@@ -337,10 +337,7 @@ mod eit_scope_contract_tests {
         assert_eq!(classify_table_id(0x70), EitScope::Unknown);
     }
 
-    #[test]
-    fn decodes_kanji_plane_designations_in_short_event_title() {
-        let title = b"\x1b$;\x7a\x56\x0e7\x0f\x1b$9\x3f\x4d\xce\x1b$9\x3d\x77\x4a\x5b\x38\x6e\x3b\x4e\x0e#6";
-        let description = b"\x0eEPG summary";
+    fn short_event_section(title: &[u8], description: &[u8]) -> Vec<u8> {
         let short_event_length = 5 + title.len() + description.len();
         let section_length = 11 + 12 + 2 + short_event_length + 4;
         let mut section = vec![0x4e, 0xf0, section_length as u8];
@@ -357,7 +354,13 @@ mod eit_scope_contract_tests {
         section.push(description.len() as u8);
         section.extend_from_slice(description);
         section.extend(crc32_mpeg(&section).to_be_bytes());
+        section
+    }
 
+    #[test]
+    fn decodes_kanji_plane_designations_in_short_event_title() {
+        let title = b"\x1b$;\x7a\x56\x0e7\x0f\x1b$9\x3f\x4d\xce\x1b$9\x3d\x77\x4a\x5b\x38\x6e\x3b\x4e\x0e#6";
+        let section = short_event_section(title, b"\x0eEPG summary");
         assert!(section_crc_valid(&section));
         let facts = parse_eit_section_facts(H_EIT_PID, &section);
         assert!(facts.event_loop_complete);
@@ -366,6 +369,22 @@ mod eit_scope_contract_tests {
         };
         let fields = event_provider_fields(&event.descriptors);
         assert_eq!(fields.title, "🈑7人の女弁護士#6");
+        assert_eq!(fields.description, "EPG summary");
+        assert!(event.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn decodes_middle_size_two_byte_alphanumerics_and_space_in_eit() {
+        let title = b"\x0eX\x0f\x89\x23\x41\x21\x21\x23\x32\x8a\x23\x42";
+        let section = short_event_section(title, b"\x0eEPG summary");
+        assert!(section_crc_valid(&section));
+        let facts = parse_eit_section_facts(H_EIT_PID, &section);
+        assert!(facts.event_loop_complete);
+        let [event] = facts.events.as_slice() else {
+            panic!("expected one event");
+        };
+        let fields = event_provider_fields(&event.descriptors);
+        assert_eq!(fields.title, "XA 2Ｂ");
         assert_eq!(fields.description, "EPG summary");
         assert!(event.diagnostics.is_empty());
     }

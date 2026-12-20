@@ -1,4 +1,6 @@
-use crate::arib_string::{decode_arib_string_lossy, AribStringDecoder};
+use std::borrow::Cow;
+
+use crate::arib_string::{decode_arib_string, decode_arib_string_lossy};
 use crate::provider_data::{DescriptorDiagnosticV1, DescriptorScopeV1, SectionScopeV1};
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -660,6 +662,12 @@ struct ExtendedEventItemFragment {
     text_offset: usize,
 }
 
+struct PendingExtendedEventItem<'a> {
+    first_fragment: &'a ExtendedEventFragment,
+    first_item: &'a ExtendedEventItemFragment,
+    text: Cow<'a, [u8]>,
+}
+
 fn parse_extended_event_fragments(
     bodies: &[RawExtendedEventDescriptor],
     out: &mut EventDescriptors,
@@ -717,36 +725,11 @@ fn parse_extended_event_fragments(
             continue;
         }
 
-        let mut current_item_description = String::new();
-        let mut current_item_text = String::new();
-        let mut current_item_decoder: Option<AribStringDecoder> = None;
-        let mut current_item_valid = true;
-        let flush_item = |out: &mut EventDescriptors,
-                          description: &mut String,
-                          item_text: &mut String,
-                          decoder: &mut Option<AribStringDecoder>,
-                          valid: &mut bool| {
-            if *valid && (!description.is_empty() || !item_text.is_empty()) {
-                out.extended_items.push(ExtendedEventItem {
-                    language_code: language_code.clone(),
-                    item_description: description.trim().to_string(),
-                    item_text: item_text.trim().to_string(),
-                });
-            }
-            description.clear();
-            item_text.clear();
-            *decoder = None;
-            *valid = true;
-        };
+        let mut pending_item: Option<PendingExtendedEventItem<'_>> = None;
         let mut decoded_text_fragments = Vec::new();
-        let mut previous_descriptor_number = None;
-        let mut previous_fragment_had_item = false;
         for fragment in &fragments {
-            let mut text_decoder = AribStringDecoder::default();
             if let Some(text) = decode_extended_event_field(
-                &mut text_decoder,
                 &fragment.text,
-                &language_code,
                 fragment,
                 "text",
                 fragment.text_offset,
@@ -757,63 +740,27 @@ fn parse_extended_event_fragments(
                     decoded_text_fragments.push(text);
                 }
             }
-            for (item_index, item) in fragment.items.iter().enumerate() {
-                let continues_previous = item_index == 0
-                    && item.description.is_empty()
-                    && previous_fragment_had_item
-                    && previous_descriptor_number.and_then(|number: u8| number.checked_add(1))
-                        == Some(fragment.descriptor_number)
-                    && current_item_decoder.is_some();
-                if !continues_previous {
-                    flush_item(
-                        out,
-                        &mut current_item_description,
-                        &mut current_item_text,
-                        &mut current_item_decoder,
-                        &mut current_item_valid,
-                    );
-                    current_item_decoder = Some(AribStringDecoder::default());
-                    if !item.description.is_empty() {
-                        let mut description_decoder = AribStringDecoder::default();
-                        match decode_extended_event_field(
-                            &mut description_decoder,
-                            &item.description,
-                            &language_code,
-                            fragment,
-                            "itemDescription",
-                            item.description_offset,
-                            out,
-                        ) {
-                            Some(description) => current_item_description = description,
-                            None => current_item_valid = false,
-                        }
-                    }
-                }
-                if let Some(decoder) = current_item_decoder.as_mut() {
-                    match decode_extended_event_field(
-                        decoder,
-                        &item.text,
-                        &language_code,
-                        fragment,
-                        "itemText",
-                        item.text_offset,
-                        out,
-                    ) {
-                        Some(text) => current_item_text.push_str(&text),
-                        None => current_item_valid = false,
-                    }
-                }
+            // The descriptor sequence is complete and ordered. An empty item loop breaks continuity.
+            if fragment.items.is_empty() {
+                finish_extended_event_item(pending_item.take(), out);
             }
-            previous_descriptor_number = Some(fragment.descriptor_number);
-            previous_fragment_had_item = !fragment.items.is_empty();
+            for (item_index, item) in fragment.items.iter().enumerate() {
+                if item_index == 0 && item.description.is_empty() {
+                    if let Some(previous) = pending_item.as_mut() {
+                        // ARIB permits a split at any byte, including inside a character or ESC.
+                        previous.text.to_mut().extend_from_slice(&item.text);
+                        continue;
+                    }
+                }
+                finish_extended_event_item(pending_item.take(), out);
+                pending_item = Some(PendingExtendedEventItem {
+                    first_fragment: fragment,
+                    first_item: item,
+                    text: Cow::Borrowed(&item.text),
+                });
+            }
         }
-        flush_item(
-            out,
-            &mut current_item_description,
-            &mut current_item_text,
-            &mut current_item_decoder,
-            &mut current_item_valid,
-        );
+        finish_extended_event_item(pending_item, out);
         let text = decoded_text_fragments.join("");
         if !text.is_empty() {
             out.extended_texts.push(ExtendedEventText {
@@ -842,21 +789,56 @@ fn parse_extended_event_fragments(
     };
 }
 
+fn finish_extended_event_item(
+    item: Option<PendingExtendedEventItem<'_>>,
+    out: &mut EventDescriptors,
+) {
+    let Some(PendingExtendedEventItem {
+        first_fragment,
+        first_item,
+        text,
+    }) = item
+    else {
+        return;
+    };
+    let description = decode_extended_event_field(
+        &first_item.description,
+        first_fragment,
+        "itemDescription",
+        first_item.description_offset,
+        out,
+    );
+    let text = decode_extended_event_field(
+        &text,
+        first_fragment,
+        "itemText",
+        first_item.text_offset,
+        out,
+    );
+    if let (Some(description), Some(text)) = (description, text) {
+        if !description.is_empty() || !text.is_empty() {
+            out.extended_items.push(ExtendedEventItem {
+                language_code: first_fragment.language_code.clone(),
+                item_description: description.trim().to_string(),
+                item_text: text.trim().to_string(),
+            });
+        }
+    }
+}
+
 fn decode_extended_event_field(
-    decoder: &mut AribStringDecoder,
     bytes: &[u8],
-    language_code: &str,
     fragment: &ExtendedEventFragment,
     field_kind: &str,
     field_offset: usize,
     out: &mut EventDescriptors,
 ) -> Option<String> {
-    match decoder.decode(bytes) {
+    match decode_arib_string(bytes) {
         Ok(text) => Some(text),
         Err(error) => {
             out.incomplete_extended_languages
-                .insert(language_code.to_owned());
-            let text_diagnostic = decoder.lossy_diagnostic(bytes);
+                .insert(fragment.language_code.clone());
+            let (_, text_diagnostic) = decode_arib_string_lossy(bytes);
             out.diagnostics.push(descriptor_diagnostic(
                 DescriptorParseStatus::UnsupportedValue,
                 0x4e,
@@ -866,7 +848,7 @@ fn decode_extended_event_field(
                 &fragment.raw_body,
                 &format!(
                     "extended_event_descriptorの厳密な文字復号に失敗しました language={} descriptor_number={} field={} field_offset={}: {:?}; {}",
-                    language_code,
+                    fragment.language_code,
                     fragment.descriptor_number,
                     field_kind,
                     field_offset,
@@ -1954,6 +1936,40 @@ mod mirakc_scope_extended_event_tests {
         assert_eq!(parsed.extended_items.len(), 1);
         assert_eq!(parsed.extended_items[0].item_description, "ABC");
         assert_eq!(parsed.extended_items[0].item_text, "DEF");
+    }
+
+    #[test]
+    fn extended_event_item_can_split_inside_a_kanji_or_escape() {
+        let item_descriptor = |number: u8, label: &[u8], text: &[u8]| {
+            let mut body = vec![
+                (number << 4) | 1,
+                b'j',
+                b'p',
+                b'n',
+                (2 + label.len() + text.len()) as u8,
+                label.len() as u8,
+            ];
+            body.extend_from_slice(label);
+            body.push(text.len() as u8);
+            body.extend_from_slice(text);
+            body.push(0);
+            descriptor(0x4e, &body)
+        };
+        for (left, right, expected) in [
+            (&b"\x1b$9\x4d"[..], &b"\x51"[..], "用"),
+            (&b"\x1b$"[..], &b"9\x4d\x51"[..], "用"),
+        ] {
+            let mut bytes = item_descriptor(1, b"", right);
+            bytes.extend(item_descriptor(0, b"\x0eA", left));
+            let parsed = parse_event_descriptors(&bytes);
+            assert!(parsed.diagnostics.is_empty());
+            assert!(parsed.incomplete_extended_languages.is_empty());
+            let [item] = parsed.extended_items.as_slice() else {
+                panic!("expected one continued item");
+            };
+            assert_eq!(item.item_description, "A");
+            assert_eq!(item.item_text, expected);
+        }
     }
 
     #[test]
