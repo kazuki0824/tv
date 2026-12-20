@@ -93,6 +93,7 @@
 - 解放中でSection Filterを保有または取得中のSessionを待機候補とし、今回の取得開始以降のFilter返却とTuner解放成功が確認できた場合だけ再試行する。待機終了時は相手Sessionから登録を外し、置換済み要求を保持しない。再試行でTunerが失敗結果を返した場合も、置換先がなければ終端解放へ進む。
 - SDK 35で初期拒否、置換・期限・再拒否、初期EIT拒否、未選局Sessionの除外、receiver失敗中のTuner返却、SDK応答待ちでの未取得、選局置換の反復、再試行時のTuner失敗結果、必須Filterのconfigure/start失敗後に巻き戻し済みの場合だけ受理済みの置換先を維持することを検査する。LiveProgramTuneTestの本PR追加分は2件（親PR10件から12件へ）。
 - 個別Filterのstop失敗を診断に残しても、そのFilterのcloseと初期化全体の巻き戻しが成功すれば、受理済みの次の選局を維持する。
+- configure/start時にSDKが投げる回収済みFilterの例外も初期設定失敗へ分類する。他PIDのstop失敗と、再試行拒否の終端通知1回・置換時0回を検査する。
 - Android製品ビルド・実機確認は未実施。
 
 # 2026-12-17 ライブ番組表の公開を視聴制御から分離

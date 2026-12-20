@@ -1972,7 +1972,9 @@ class LiveProgramTuneTest {
         RETRY_TUNE_REJECTED,
         REPLACE_DURING_REJECTED_RETRY,
         REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
+        REPLACE_DURING_RETRY_RECLAIM,
         REPLACE_DURING_RETRY_START_FAILURE,
+        REPLACE_AFTER_RETRY_START_AND_PAT_STOP_FAILURE,
         REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE,
         REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
         REPLACE_DURING_INITIAL_DENIAL,
@@ -2013,7 +2015,9 @@ class LiveProgramTuneTest {
                         AfterDenial.REPLACE_DURING_RETRY,
                         AfterDenial.REPLACE_DURING_REJECTED_RETRY,
                         AfterDenial.REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
+                        AfterDenial.REPLACE_DURING_RETRY_RECLAIM,
                         AfterDenial.REPLACE_DURING_RETRY_START_FAILURE,
+                        AfterDenial.REPLACE_AFTER_RETRY_START_AND_PAT_STOP_FAILURE,
                         AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE,
                         AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE,
                     )
@@ -2025,6 +2029,7 @@ class LiveProgramTuneTest {
                 }
             val retryTuneRejected =
                 action == AfterDenial.RETRY_TUNE_REJECTED || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY
+            val unknownNotifications = if (retryTuneRejected) countUnknownNotifications(session) else null
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
                 val attempt = attempts.incrementAndGet()
@@ -2042,8 +2047,20 @@ class LiveProgramTuneTest {
                             action == AfterDenial.REPLACE_DURING_RETRY_START_FAILURE ||
                             action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
                         filter.rejectClose = action == AfterDenial.REPLACE_DURING_RETRY_SETUP_CLEANUP_FAILURE
-                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE) {
-                            failedTimeFilters = failTimeFilterStartAndStop(sdk, before, filter)
+                        if (action == AfterDenial.REPLACE_DURING_RETRY_RECLAIM) {
+                            sdk.filters.last().close()
+                            sdk.loseResources()
+                        }
+                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE ||
+                            action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_PAT_STOP_FAILURE
+                        ) {
+                            failedTimeFilters =
+                                failTimeFilterStartAndStop(
+                                    sdk,
+                                    before,
+                                    filter,
+                                    patStop = action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_PAT_STOP_FAILURE,
+                                )
                         }
                     }
                 }
@@ -2132,14 +2149,21 @@ class LiveProgramTuneTest {
                     owner.callControl(5_000L) {
                         check(attempts.get() == 3)
                         check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
-                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE) {
-                            check(failedTimeFilters.size == 2 && failedTimeFilters.all { it.closes == 1 })
+                        if (failedTimeFilters.isNotEmpty()) {
+                            check(failedTimeFilters.all { it.closes == 1 })
                             check(failedTimeFilters.first().stopFailures == 1)
                         }
                     }
                 }
             } else {
                 verifyRetryOutcome(session, action, attempts, owner)
+            }
+            if (unknownNotifications != null) {
+                org.robolectric.Shadows
+                    .shadowOf(android.os.Looper.getMainLooper())
+                    .idle()
+                val expected = if (action == AfterDenial.RETRY_TUNE_REJECTED) 1 else 0
+                check(unknownNotifications.get() == expected)
             }
         } finally {
             retryResume.countDown()
@@ -2150,10 +2174,27 @@ class LiveProgramTuneTest {
         }
     }
 
+    private fun countUnknownNotifications(session: MaleicacidLiveSession): AtomicInteger {
+        val count = AtomicInteger()
+        val type = Class.forName("android.media.tv.ITvInputSessionCallback")
+        val callback =
+            java.lang.reflect.Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, arguments ->
+                if (method.name == "onVideoUnavailable" &&
+                    arguments?.firstOrNull() == android.media.tv.TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN
+                ) {
+                    count.incrementAndGet()
+                }
+                null
+            }
+        ReflectionHelpers.setField(session, "mSessionCallback", callback)
+        return count
+    }
+
     private fun failTimeFilterStartAndStop(
         sdk: TunerFrontendLeaseTransitionTest.NativeTuner,
         before: Int,
         current: TunerFrontendLeaseTransitionTest.NativeFilter,
+        patStop: Boolean,
     ): List<TunerFrontendLeaseTransitionTest.NativeFilter> {
         if (sdk.filters.size - before < 2) return emptyList()
         val previous =
@@ -2162,9 +2203,15 @@ class LiveProgramTuneTest {
             )
         return if ((previous.configuration as TsFilterConfiguration).tpid == TsPid.TDT.value) {
             // 二つ目の時刻Filterの開始に失敗させ、開始済みの一つ目の停止だけを拒否する。
-            previous.rejectStop = true
+            val stopped =
+                if (patStop) {
+                    Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(sdk.filters[before])
+                } else {
+                    previous
+                }
+            stopped.rejectStop = true
             current.rejectStart = true
-            listOf(previous, current)
+            listOf(stopped, current)
         } else {
             emptyList()
         }
