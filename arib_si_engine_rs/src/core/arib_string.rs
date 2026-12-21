@@ -605,7 +605,7 @@ fn decode_arib_string_from_state(
                             && !hidden
                             && remaining_width > 0
                         {
-                            let limits = AribTextLimits {
+                            let alternative_limits = AribTextLimits {
                                 line_breaks: remaining_line_breaks,
                                 cut_between_fragments: fragment_cut
                                     .filter(|cut| graphic_end < *cut)
@@ -614,7 +614,7 @@ fn decode_arib_string_from_state(
                             };
                             if let Some((length, text, budget)) = decode_xcs_alternative(
                                 &input_prefix[graphic_end..],
-                                limits,
+                                alternative_limits,
                                 state,
                                 remaining_width,
                             ) {
