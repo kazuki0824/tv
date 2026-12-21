@@ -1620,11 +1620,19 @@ class MaleicacidLiveSession(
                     ratingSet,
                     programs.events,
                     currentRatingProfile,
-                    programs.updateWindows,
                 )
             } else {
                 null
             }
+        // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。
+        // 異なる放送回では旧回の一時解除を使用しない。
+        if (pending != null && ratingSet.hasCurrentRowSelection() && !ratingSet.sameOccurrence(pending) &&
+            pending.ratingsForBlocking().none(manager::isRatingBlocked) &&
+            ratingSet.ratingsForBlocking().none(manager::isRatingBlocked)
+        ) {
+            lastAllowedProgram = ratingSet
+            return ContentAccessDecision.Allow
+        }
         val hold = ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
         return when {
             pending != null && lastParentalAccessState == ParentalAccessState.ALLOWED &&
