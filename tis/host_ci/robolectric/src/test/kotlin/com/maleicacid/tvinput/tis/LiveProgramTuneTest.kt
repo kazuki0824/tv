@@ -149,21 +149,19 @@ class LiveProgramTuneTest {
     ) {
         ShadowLog.clear()
         ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
-        val heldNs =
-            executor.callControl(5_000L) {
-                // 先行更新が実行中で、後続要求が通常キューにまだ入れない状態を固定する。
-                val queued = ReflectionHelpers.getField<AtomicBoolean>(session, "siRefreshQueued")
-                check(queued.compareAndSet(false, true))
-                enqueueSiSection(controller, 9L, pat)
-                val waitingSince = System.nanoTime()
-                ShadowSystemClock.advanceBy(100L, TimeUnit.MILLISECONDS)
-                enqueueSiSection(controller, 9L, pat)
-                val elapsedNs = System.nanoTime() - waitingSince
-                queued.set(false)
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "enqueuePendingSiRefresh")
-                elapsedNs
-            }
-        check(heldNs >= TimeUnit.MILLISECONDS.toNanos(100L))
+        val backlogMs = 100L
+        executor.callControl(5_000L) {
+            // 先行更新が実行中で、後続要求が通常キューにまだ入れない状態を固定する。
+            val queued = ReflectionHelpers.getField<AtomicBoolean>(session, "siRefreshQueued")
+            check(queued.compareAndSet(false, true))
+            enqueueSiSection(controller, 9L, pat)
+            // JVMの単調時計とRobolectricの仮想時計は独立なので、双方で待ち時間を作る。
+            Thread.sleep(backlogMs)
+            ShadowSystemClock.advanceBy(backlogMs, TimeUnit.MILLISECONDS)
+            enqueueSiSection(controller, 9L, pat)
+            queued.set(false)
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "enqueuePendingSiRefresh")
+        }
         // 制御の結果は後処理より先に返り得る。次の制御まで待って再投入を確定する。
         executor.callControl(5_000L) { Unit }
         val drained = CountDownLatch(1)
@@ -175,7 +173,8 @@ class LiveProgramTuneTest {
                 .single { it.msg.startsWith("SESSION_SI_REFRESH sessionId=si-refresh-generation-test ") }
                 .msg
         check(message.contains("tuneGeneration=9 requestGeneration=9 "))
-        check(message.substringAfter("ownerWaitNs=").substringBefore(' ').toLong() >= heldNs) { message }
+        val waitNs = message.substringAfter("ownerWaitNs=").substringBefore(' ').toLong()
+        check(waitNs >= TimeUnit.MILLISECONDS.toNanos(backlogMs)) { message }
     }
 
     private fun enqueueSiSection(
