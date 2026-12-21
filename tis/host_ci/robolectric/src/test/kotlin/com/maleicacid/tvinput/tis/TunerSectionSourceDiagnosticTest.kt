@@ -75,9 +75,17 @@ class TunerSectionSourceDiagnosticTest {
                 fixture.deliver(fixture.current)
                 fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
                 check(fixture.ingest.inputDeliveryLossCount == 1)
+                for (read in listOf(-1, 0, 20)) fixture.deliver(fixture.current, read, expected = 40)
+                fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
+                check(fixture.ingest.inputDeliveryLossCount == 4)
+                fixture.checkReadCounts(errors = 2, short = 1)
             } finally {
                 slots.release(permits)
             }
+            for (read in listOf(-1, 0, 20)) fixture.deliver(fixture.current, read, expected = 40)
+            fixture.awaitData()
+            check(fixture.ingest.inputDeliveryLossCount == 4)
+            fixture.checkReadCounts(errors = 4, short = 2)
         }
     }
 
@@ -147,8 +155,23 @@ class TunerSectionSourceDiagnosticTest {
             invoke("handleSectionFilterEvent", source.filter, event, source.handle)
         }
 
-        fun deliver(source: Source) {
-            invoke("deliverSectionRead", source.filter, byteArrayOf(0x42), 1, source.handle)
+        fun deliver(
+            source: Source,
+            read: Int = 1,
+            expected: Int = 1,
+        ) {
+            val data = ByteArray(expected).apply { this[0] = 0x42 }
+            invoke("deliverSectionRead", source.filter, data, read, source.handle)
+        }
+
+        fun checkReadCounts(
+            errors: Int,
+            short: Int,
+        ) {
+            val errorCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
+            val shortCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionShortReadCounters")
+            check(errorCounts[pid] == errors)
+            check(shortCounts[pid] == short)
         }
 
         private fun invoke(
