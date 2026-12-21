@@ -36,6 +36,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowLog
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
@@ -155,13 +156,16 @@ class LiveProgramTuneTest {
                 check(queued.compareAndSet(false, true))
                 enqueueSiSection(controller, 9L, pat)
                 val waitingSince = System.nanoTime()
-                Thread.sleep(100L)
+                ShadowSystemClock.advanceBy(100L, TimeUnit.MILLISECONDS)
                 enqueueSiSection(controller, 9L, pat)
                 val elapsedNs = System.nanoTime() - waitingSince
                 queued.set(false)
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "enqueuePendingSiRefresh")
                 elapsedNs
             }
+        check(heldNs >= TimeUnit.MILLISECONDS.toNanos(100L))
+        // 制御の結果は後処理より先に返り得る。次の制御まで待って再投入を確定する。
+        executor.callControl(5_000L) { Unit }
         val drained = CountDownLatch(1)
         executor.executeData { drained.countDown() }
         check(drained.await(5, TimeUnit.SECONDS))
