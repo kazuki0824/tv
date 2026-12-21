@@ -38,7 +38,7 @@ internal class LiveProgramPublisher(
     private var pending: Input? = null
     private var queued: Runnable? = null
 
-    private data class DeletionCoverage(
+    private class DeletionCoverage(
         val profile: Int,
         val acquisitions: Map<TsPid, Long>,
         val window: AribEpgUpdateWindow,
@@ -46,6 +46,7 @@ internal class LiveProgramPublisher(
 
     // 未確定範囲はCoordinatorの失敗履歴と同じ上限。空白を結合せず、超過時は古い提出から破棄する。
     private val deletionCoverage = linkedSetOf<DeletionCoverage>()
+    private var writingDeletionCoverage = emptySet<DeletionCoverage>()
 
     // 以下は公開スレッドだけが参照・更新する。
     private var active: Any? = null
@@ -59,6 +60,7 @@ internal class LiveProgramPublisher(
         generation = Any()
         pending = null
         deletionCoverage.clear()
+        writingDeletionCoverage = emptySet()
         queued?.let(worker::remove)
         queued = null
     }
@@ -110,7 +112,7 @@ internal class LiveProgramPublisher(
             val overlaps =
                 deletionCoverage.filter { prior ->
                     val window = prior.window
-                    window.serviceKey == incoming.serviceKey &&
+                    prior !in writingDeletionCoverage && window.serviceKey == incoming.serviceKey &&
                         window.windowStartMillis <= incoming.windowEndMillis &&
                         incoming.windowStartMillis <= window.windowEndMillis
                 }
@@ -130,7 +132,7 @@ internal class LiveProgramPublisher(
                     validProgramStableIdentities = emptyList(),
                 )
             val coverage = DeletionCoverage(latest.discoveryProfile, sources, merged)
-            deletionCoverage.add(overlaps.firstOrNull { it == coverage } ?: coverage)
+            deletionCoverage.add(coverage)
             if (deletionCoverage.size > ProgramPublishCoordinator.MAX_DIRTY_WINDOWS) {
                 deletionCoverage.remove(deletionCoverage.first())
             }
@@ -161,19 +163,14 @@ internal class LiveProgramPublisher(
         result: ProgramPublishCoordinator.ProgramPublishResult,
     ) {
         if (result.committedDeletionWindows.isEmpty()) return
-        val byRange = attempted.associateBy { ProgramPublishCoordinator.EpgUpdateWindow(it.window) }
-        val committed = java.util.IdentityHashMap<DeletionCoverage, Set<String>>()
-        result.committedDeletionWindows.forEach { window ->
-            byRange[window.copy(validProgramKeys = emptySet())]?.let { committed[it] = window.validProgramKeys }
-        }
+        val byRange = attempted.groupBy { ProgramPublishCoordinator.EpgUpdateWindow(it.window) }
+        val committed =
+            result.committedDeletionWindows
+                .flatMap { window ->
+                    byRange[window.copy(validProgramKeys = emptySet())].orEmpty()
+                }.toSet()
         synchronized(this) {
-            if (!canWrite()) return
-            val next = pending?.takeIf { it.videoKeys == null }?.snapshot
-            deletionCoverage.removeAll { remembered ->
-                val keys = committed[remembered]
-                val service = remembered.window.serviceKey
-                keys != null && (next == null || next.authoritativeProgramKeysByService[service] == keys)
-            }
+            if (canWrite()) deletionCoverage.removeAll(committed)
         }
     }
 
@@ -196,18 +193,23 @@ internal class LiveProgramPublisher(
                     } else {
                         emptyList()
                     }
+                writingDeletionCoverage = coverage.toSet()
                 next to coverage
             }
-        if (!canWrite()) return
-        runCatching {
-            if (providerDirty.getAndSet(false)) coordinator.invalidateProviderState()
-            val effective = if (attempted.isNotEmpty()) withRetainedWindows(input, attempted) else input
-            publish(effective)?.let { result ->
-                if (attempted.isNotEmpty()) retireCommittedWindows(attempted, result)
+        try {
+            if (!canWrite()) return
+            runCatching {
+                if (providerDirty.getAndSet(false)) coordinator.invalidateProviderState()
+                val effective = if (attempted.isNotEmpty()) withRetainedWindows(input, attempted) else input
+                publish(effective)?.let { result ->
+                    if (attempted.isNotEmpty()) retireCommittedWindows(attempted, result)
+                }
+            }.onFailure {
+                coordinator.invalidateProviderState()
+                Log.w(LogTags.TIS, "ライブ番組表を更新できません", it)
             }
-        }.onFailure {
-            coordinator.invalidateProviderState()
-            Log.w(LogTags.TIS, "ライブ番組表を更新できません", it)
+        } finally {
+            synchronized(this) { writingDeletionCoverage = emptySet() }
         }
     }
 

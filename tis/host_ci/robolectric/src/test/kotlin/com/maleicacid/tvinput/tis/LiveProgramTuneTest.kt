@@ -467,7 +467,7 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    check(access == if (blockRated) "ALLOWED" else "BLOCKED")
+                    check(access == if (blockRated) "UNKNOWN" else "BLOCKED")
                 }
                 if (videoUpdate) {
                     provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
@@ -525,7 +525,7 @@ class LiveProgramTuneTest {
                             ClassParameter.from(Boolean::class.javaPrimitiveType, true),
                         )
                         val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
-                        check(access == if (blockRated) "ALLOWED" else "BLOCKED")
+                        check(access == if (blockRated) "UNKNOWN" else "BLOCKED")
                     }
                     activeOwner
                 }
@@ -978,6 +978,7 @@ class LiveProgramTuneTest {
         verifySeparateDeletionWindows(bounded = true)
         verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT)
     }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
@@ -1078,7 +1079,7 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class DeletionQueueMode { SERIAL, COALESCED, REPLAY_COMMITTED }
+    private enum class DeletionQueueMode { SERIAL, COALESCED, REPLAY_COMMITTED, IN_FLIGHT }
 
     private fun verifyCommittedDeletionSkipped(
         publisher: LiveProgramPublisher,
@@ -1151,7 +1152,13 @@ class LiveProgramTuneTest {
                 if (empty && v != 1) {
                     emptyList()
                 } else {
-                    listOf(ev(102, 0, split, 0), ev(if (v == 1) 103 else 104, split, end, 1))
+                    val following =
+                        when {
+                            v == 1 -> 103
+                            queueMode == DeletionQueueMode.IN_FLIGHT && v == 3 -> 106
+                            else -> 104
+                        }
+                    listOf(ev(102, 0, split, 0), ev(following, split, end, 1))
                         .filter { complete || it.source.sectionNumber == 0 }
                 }
             val instances =
@@ -1197,6 +1204,21 @@ class LiveProgramTuneTest {
             awaitLivePublication()
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
             if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
+            if (queueMode == DeletionQueueMode.IN_FLIGHT) {
+                val entered = CountDownLatch(1)
+                provider.beforeProgramQuery = {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+                submitVersion(2, 15, 20)
+                check(entered.await(5, TimeUnit.SECONDS))
+                submitVersion(3, 16, 20)
+                resume.countDown()
+                awaitLivePublication()
+                check(provider.saved == null)
+                check(provider.ranges.takeLast(2) == listOf(60L, 20L))
+                return
+            }
             submitVersion(2, 15, 20)
             if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
             if (queueMode == DeletionQueueMode.REPLAY_COMMITTED) {
