@@ -102,7 +102,6 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 60_000)
     fun siRefreshWaitUsesTheFirstControllerGeneration() {
-        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
         val context = RuntimeEnvironment.getApplication()
         val sessionId = "si-refresh-generation-test"
         val session = MaleicacidLiveSession(context, context, sessionId, sessionId)
@@ -112,6 +111,7 @@ class LiveProgramTuneTest {
             val pat = "00b00d0011c100000001e10141e0e401".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             for ((pendingSessionGeneration, firstControllerGeneration) in listOf(0L to 9L, 8L to 8L)) {
                 ShadowLog.clear()
+                ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
                 executor.callControl(5_000L) {
                     ReflectionHelpers.setField(session, "currentGeneration", pendingSessionGeneration)
                     enqueueSiSection(controller, firstControllerGeneration, pat)
