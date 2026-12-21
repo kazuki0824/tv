@@ -468,7 +468,7 @@ class LiveProgramTuneTest {
                         session,
                         "reevaluateParentalControls",
                         ClassParameter.from(Boolean::class.javaPrimitiveType, false),
-                        ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate || newProgram),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
                     val expected =
