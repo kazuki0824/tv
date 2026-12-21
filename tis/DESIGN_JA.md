@@ -515,6 +515,8 @@ ARIB `parental_rating_descriptor` からAndroid `TvContentRating`および`Progr
 
 ライブセッションは、現在番組のレーティングとsystem視聴制限設定を同期して扱う。`TvInputManager.isParentalControlsEnabled()` が true の場合、TIS は現在番組の `TvContentRating`、またはレーティング未取得時の `TvContentRating.UNRATED` を `TvInputManager.isRatingBlocked(...)` に渡して判定する。blocked の場合は video frame を表示する前に再生を停止または抑止し、`notifyContentBlocked(rating)` を呼ぶ。許可された場合は、同じ選局の初回許可と遮断から許可への遷移で `notifyContentAllowed()` を呼ぶ。同じ許可状態を維持するSI更新、視聴制限の再評価、最初の映像出力では許可通知を重複させない。選局準備で状態を未判定へ戻し、新しい選局の初回通知を抑止しない。有効な `onUnblockContent()` は指定レーティングだけを一時解除して現在番組の視聴制限を再評価する。番組全体の許可が確定した場合に許可状態を記録して通知し、遮断対象が残る場合はそのレーティングを通知して再生を抑止する。照会が失敗した場合は従前の状態を維持する。映像の利用可能通知は視聴許可通知とは独立に、既存の出力確認条件に従う。
 
+現在のp/fが未確定で、保存行と受信した基本scheduleが異なる現在番組を示す場合、両方のレーティングをシステム設定が許可していれば、保存や再照会で選択行が変わるのを待たずに視聴を許可する。この判定には旧番組の一時解除を使わない。
+
 TIS は `TvInputManager.ACTION_BLOCKED_RATINGS_CHANGED` と `TvInputManager.ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED` を監視し、設定変更時に現在番組の視聴制限判定を即時再評価する。
 
 ## TIS/arib_si_engine_rs 固定事項
