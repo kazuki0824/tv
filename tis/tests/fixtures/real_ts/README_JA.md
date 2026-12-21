@@ -40,7 +40,7 @@ PID 0x0011のSDT actualでservice_id直後の1バイトは、1048・1049が0xf3�
 
 `realTsBurstLossAndRetransmissionStayWithinCandidate`は同じSHA-256のTSを実HAL実行器へ入力し、固定したsection参照値を照合してから既存SDK Filter Shadowのread/callbackへ接続する。製品Controller/SectionIngestController/実SI JNI/SiCollectionRequirements/collectionOutcomeを実行する。16件のEIT先行入力とowner control占有に続けてPID別callbackを並行実行し、ピーク16件、拒否件数、未完成→再送後完成、同候補の喪失保持、Filter交換と候補切替での旧入力拒否を検査する。
 
-ライブ選局では、実TSのEIT 14件に続いて、SDT-actualのtable IDとTSIDを変更しCRCを再計算したSDT-otherを2件送る。2件目の拒否後、元TSの最初のSDT-actualが16件目として解析されることを確認する。満杯中の重複SDT-actualは拒否し、PAT・PMTは元TSでの再送後に受理してSI収集が完了する。
+ライブ選局では、実TSのEIT 13件に続き、SDT-actualのtable IDとTSIDを変更しCRCを再計算したSDT-otherを2件送る。2件目の拒否後、元TSのNIT-actualを15件目、SDT-actualを16件目として受け付ける。両方の重複は拒否し、PAT・PMTは元TSでの再送後に受理してSI収集が完了する。
 
 `section-burst.txt`では、入力hash・section数・PID数とhostの経過時間を、assert済みの固定期待値から区別する。`assertedExpectations`のピーク16、拒否数、overflow 0、完成状態は試験assertが検証した期待値であり、連続観測による実測レポートではない。`observedHostWallTime`だけがSystem.nanoTimeによる当該host試験の経過時間で、意図的なowner占有と逐次再投入を含む。再送は各入力の完了を待つ決定的試験であり、放送の実到着率・RF受信・実機処理性能を再現する負荷試験ではない。この成功だけで16件の必要十分性、元の15,409件の再現、全環境でのSI収集成功を宣言しない。入力率、各control操作の占有時間、機種/buildと候補別診断を揃えた実機測定は未実施条件として残す。
 
