@@ -176,8 +176,8 @@ mod tests {
     };
     use maleicacid_tuner_hal2_demux::{
         FilterConfig, FilterConfigKind, FilterOpenType, OpenFilterRequest, PacketPid, PesSettings,
-        PipelineAssemblySuppressionReason, PipelineDeliveryAction, QueueRuntimeError,
-        QueueRuntimeErrorKind,
+        PipelineAssemblySuppressionReason, PipelineDeliveryAction, PipelineDiagnostic,
+        QueueRuntimeError, QueueRuntimeErrorKind,
     };
     use maleicacid_tuner_hal2_descrambler::{
         multi2_encrypt_payload, CasKeyReference, CasKeyResolveError, DescramblerKeySlot,
@@ -2983,6 +2983,27 @@ mod tests {
                 DescramblerDiagnosticKind::PacketDescrambled,
             )
         }));
+
+        let mut packet = encrypted_scrambled_payload_packet(200, &key_slot);
+        packet[3] = (packet[3] & 0xf0) | 2;
+        runtime
+            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
+            .unwrap();
+        let history = runtime.packet_pipeline_diagnostics();
+        let record = history
+            .records()
+            .iter()
+            .find(|record| {
+                record.demux_id == demux.id.0
+                    && matches!(
+                        record.diagnostic,
+                        PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { .. }
+                    )
+            })
+            .expect("復号して配送した入力の連続性診断");
+        let input = record.frontend_input.expect("復号前の入力ヘッダー");
+        assert_eq!(input.pid.to_i32_for_aidl_boundary(), 200);
+        assert_eq!((input.cc, input.tei, input.tsc), (2, false, 2));
     }
 
     #[test]
