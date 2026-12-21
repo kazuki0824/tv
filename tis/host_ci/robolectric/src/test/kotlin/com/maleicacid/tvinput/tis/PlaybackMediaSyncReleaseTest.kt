@@ -214,6 +214,7 @@ class PlaybackMediaSyncReleaseTest {
                 assertTrue(summary.contains("mediaSyncStarted=true"))
                 assertTrue(summary.contains("renderSubmissions=1"))
                 assertTrue(summary.contains("nativeRenderPending=1"))
+                assertTrue(summary.contains("firstRenderStage=WORKER_RUNNING"))
                 assertTrue(summary.contains("pendingVideoOutputs=0"))
             } finally {
                 native.resumeRender.countDown()

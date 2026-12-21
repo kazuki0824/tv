@@ -176,7 +176,12 @@ class PlaybackPipeline(
         val index: Int,
         val completed: java.util.concurrent.CompletableFuture<RuntimeException?>,
         var deferredFatal: MediaCodec.CodecException? = null,
-    )
+    ) {
+        val dispatchedNs: Long = System.nanoTime()
+
+        @Volatile
+        var startedNs: Long? = null
+    }
 
     private data class CodecInputCallback(
         val codec: MediaCodec,
@@ -2702,7 +2707,18 @@ class PlaybackPipeline(
         override fun flowSummary(): String =
             "${super.flowSummary()} pendingVideoOutputs=${pendingOutputs.size} " +
                 "renderSubmissions=${renderSubmissions.size} " +
-                "nativeRenderPending=${renderSubmissions.count { !it.completed.isDone }}"
+                "nativeRenderPending=${renderSubmissions.count { !it.completed.isDone }} " +
+                "firstRenderStage=${firstRenderStage()}"
+
+        private fun firstRenderStage(): String {
+            val first = renderSubmissions.firstOrNull() ?: return "NONE"
+            val started = first.startedNs
+            return when {
+                first.completed.isDone -> "OWNER_PENDING"
+                started == null -> "WORKER_PENDING"
+                else -> "WORKER_RUNNING"
+            }
+        }
 
         // Codec2は無効なSurfaceでUNKNOWN_ERRORの通知を先に送る。進行中の描画の結果と合わせて判定する。
         fun deferObsoleteSurfaceCallback(error: MediaCodec.CodecException): Boolean {
@@ -2932,6 +2948,8 @@ class PlaybackPipeline(
             renderSubmissions += submission
             val posted =
                 videoRenderHandler.post {
+                    val startedNs = System.nanoTime()
+                    submission.startedNs = startedNs
                     if (sync != null) blockedVideoOutputSync.set(sync)
                     val failure =
                         try {
@@ -2949,14 +2967,18 @@ class PlaybackPipeline(
                         } finally {
                             if (sync != null) blockedVideoOutputSync.compareAndSet(sync, null)
                         }
+                    val finishedNs = System.nanoTime()
                     submission.completed.complete(failure)
                     enqueuePlaybackAction {
+                        val ownerNs = System.nanoTime()
                         consumeRenderSubmission(submission, stopping = false)
                         if (Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
                             Log.d(
                                 LogTags.TIS,
                                 "PLAYBACK_VIDEO_RETURN sessionId=$sessionId generation=$generation " +
-                                    "index=$index ptsUs=$presentationTimeUs",
+                                    "index=$index ptsUs=$presentationTimeUs dispatchedNs=${submission.dispatchedNs} " +
+                                    "workerWaitNs=${startedNs - submission.dispatchedNs} " +
+                                    "workerRunNs=${finishedNs - startedNs} ownerWaitNs=${ownerNs - finishedNs}",
                             )
                         }
                     }

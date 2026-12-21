@@ -16,7 +16,16 @@ class CurrentProgramRatingResolver internal constructor(
     private val queryPrograms: (Uri, Array<String>, String?, Array<String>?, String?) -> android.database.Cursor?,
 ) {
     constructor(context: Context) : this({ uri, projection, selection, args, order ->
-        context.contentResolver.query(uri, projection, selection, args, order)
+        val startedNs = System.nanoTime()
+        try {
+            context.contentResolver.query(uri, projection, selection, args, order)
+        } finally {
+            val elapsedNs = System.nanoTime() - startedNs
+            val tag = com.maleicacid.tvinput.common.LogTags.TIS
+            if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                android.util.Log.d(tag, "RATING_PROVIDER_QUERY queryNs=$elapsedNs")
+            }
+        }
     })
 
     enum class Source { TV_PROVIDER_CURRENT_PROGRAM, LATEST_EIT_CACHE, UNRATED_FALLBACK }

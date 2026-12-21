@@ -125,7 +125,12 @@ impl TunerServiceRuntime {
                 DescramblePacketFlow::Drop | DescramblePacketFlow::DiagnoseOnly => {
                     let mut report = PipelineReport::default();
                     report.diagnostics.extend(decision.diagnostics);
-                    self.record_packet_pipeline_diagnostics(demux_id.0, generation, &report);
+                    self.record_packet_diagnostics_with_input(
+                        demux_id.0,
+                        generation,
+                        &report,
+                        Some(packet),
+                    );
                     reports.push(report);
                     continue;
                 }
@@ -161,7 +166,12 @@ impl TunerServiceRuntime {
                 (demux_generation, report)
             };
             report.diagnostics.extend(pending_descrambler_diagnostics);
-            self.record_packet_pipeline_diagnostics(demux_id.0, demux_generation, &report);
+            self.record_packet_diagnostics_with_input(
+                demux_id.0,
+                demux_generation,
+                &report,
+                Some(packet),
+            );
             reports.push(report);
         }
         Ok(reports)
@@ -290,6 +300,26 @@ impl TunerServiceRuntime {
         demux_generation: u64,
         report: &PipelineReport,
     ) {
+        self.record_packet_diagnostics_with_input(demux_id, demux_generation, report, None);
+    }
+
+    pub(super) fn record_packet_diagnostics_with_input(
+        &mut self,
+        demux_id: i32,
+        demux_generation: u64,
+        report: &PipelineReport,
+        packet: Option<&[u8; TS_PACKET_SIZE]>,
+    ) {
+        // 診断のある入力だけで原TSを参照する。DVRの一括入力には単一のヘッダーを帰属させない。
+        let (recorded_unix_us, frontend_input) = if report.diagnostics.is_empty() {
+            (None, None)
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
+            (now, packet.and_then(|p| crate::FrontendPacketHeader::parse(p)))
+        };
         #[cfg(target_os = "android")]
         if let Some(demux) = self.registry.demux_runtime_mut(DemuxRuntimeId(demux_id)) {
             for (filter_id, previous, threshold, snapshot) in demux.take_av_flow_delivery_samples()
@@ -368,6 +398,8 @@ impl TunerServiceRuntime {
                     demux_id,
                     demux_generation,
                     diagnostic: diagnostic.clone(),
+                    recorded_unix_us,
+                    frontend_input,
                 },
             );
         }

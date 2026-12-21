@@ -29,6 +29,9 @@ adb logcat -v threadtime -v monotonic MaleicacidTIS:D maleicacid_arib_si_en..:D 
 
 ### 映像入力と再試行
 
+- `SESSION_VIDEO_CALLBACK` の `ownerWaitNs` は映像通知がセッションで実行を開始するまでの待ち時間。セッションと再生世代を照合する。受理・表示の確定は既存の初画ログで別途確認する。
+- `SESSION_SI_REFRESH` は選局世代ごとの集約済み更新の待ち時間と実行時間。同期処理中の同じスレッドで `RATING_PROVIDER_QUERY` の `queryNs` を照合する。queryの呼出し時間には返却後のカーソル走査は含めない。
+- `PLAYBACK_VIDEO_RETURN` は描画workerへの投入時刻と、着手待ち・worker実行・完了後のowner待ちをnsで示す。実行時間には停止時の非描画返却等も含む。`firstRenderStage` は未回収の先頭出力の状態で、描画完了の証拠には使わない。
 - `PLAYBACK_CODEC_INPUT_QUEUE` では、映像の先頭と以後32件ごとに、入力待ち `pendingNs`、worker待ち `workerWaitNs`、Codec投入 `queueUs`、投入完了後のowner待ち `ownerAfterQueueNs` を見る。`queueUs` の単位はµs。
 - `PLAYBACK_CODEC_INPUT_RETURN` は初回・32件ごと、または返却かowner待ちが100ms以上のときに出力する。同一session・再生世代・入力index・`queueStartedNs` で対応付ける。`returnNs` はCodec投入開始から同じindexの再通知まで、`ownerWaitNs` は通知からowner処理まで。投入処理と重なり得る。映像表示の完了時刻には使わない。
 - `PENDING_QUEUE_FULL` の `oldestPendingNs`、`submissionAgeNs`、`oldestQueuedNs`、`callbackAgeNs` は順に、最古の入力待ち、投入依頼中、投入開始後にownerで未回収の最古の入力、未処理の先頭callbackの経過時間。該当なしは `null`。拒否を決めた時点の情報を入力解放後に出す。callback件数が0の記録では `callbackAgeNs` も `null`。

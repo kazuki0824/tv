@@ -1752,13 +1752,24 @@ mod raw_filter_event_projection_tests {
             diagnostics: vec![PipelineDiagnostic::ResidualBytesDrop],
             ..PipelineReport::default()
         };
-        for generation in 1..=3 {
-            runtime.record_packet_pipeline_diagnostics(7, generation, &report);
-        }
+        let mut packet = packet_with_payload(0x123, true, &[0, 0, 1]);
+        packet[1] |= 0x80;
+        packet[3] |= 0x8a;
+        packet[5] |= 0x80;
+        runtime.record_packet_pipeline_diagnostics(7, 1, &report);
+        runtime.record_packet_diagnostics_with_input(7, 2, &report, Some(&packet));
+        runtime.record_packet_pipeline_diagnostics(7, 3, &report);
         let snapshot = runtime.packet_pipeline_diagnostics();
         assert_eq!(snapshot.dropped_count(), 1);
         assert_eq!(snapshot.records().len(), 2);
         assert_eq!(snapshot.records()[0].demux_generation, 2);
+        let input = snapshot.records()[0].frontend_input.expect("input header");
+        assert_eq!(input.pid.to_i32_for_aidl_boundary(), 0x123);
+        assert_eq!((input.cc, input.tsc), (10, 2));
+        assert!(input.tei && input.pusi && input.discontinuity);
+        assert!(snapshot.records()[0].recorded_unix_us.is_some());
+        assert!(snapshot.records()[1].frontend_input.is_none());
+        assert!(crate::FrontendPacketHeader::parse(&[0; TS_PACKET_SIZE]).is_none());
         assert_eq!(snapshot.records()[1].demux_id, 7);
         assert_eq!(
             snapshot.records()[1].diagnostic,

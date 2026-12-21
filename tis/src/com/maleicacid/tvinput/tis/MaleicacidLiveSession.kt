@@ -163,8 +163,12 @@ class MaleicacidLiveSession(
         tunerController.setCasController(casController)
         tunerController.setOnSectionIngestedCallback { _, _ -> requestSiRefresh() }
         tunerController.setPlaybackCallbacks(
-            onVideoAvailable = { generation -> enqueueSessionAction { handleFirstFrameAvailable(generation) } },
-            onVideoUnavailable = { reason -> enqueueSessionAction { handlePlaybackUnavailable(reason) } },
+            onVideoAvailable = { generation ->
+                enqueueVideoCallback("AVAILABLE", generation) { handleFirstFrameAvailable(generation) }
+            },
+            onVideoUnavailable = { reason ->
+                enqueueVideoCallback("UNAVAILABLE", reason.generation) { handlePlaybackUnavailable(reason) }
+            },
         )
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
@@ -290,10 +294,31 @@ class MaleicacidLiveSession(
         }
     }
 
+    private fun enqueueVideoCallback(
+        event: String,
+        generation: Long,
+        action: () -> Unit,
+    ) {
+        val queuedNs = System.nanoTime()
+        enqueueSessionAction {
+            val waitNs = System.nanoTime() - queuedNs
+            val tag = com.maleicacid.tvinput.common.LogTags.TIS
+            if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                android.util.Log.d(
+                    tag,
+                    "SESSION_VIDEO_CALLBACK sessionId=$sessionId generation=$generation " +
+                        "event=$event ownerWaitNs=$waitNs",
+                )
+            }
+            action()
+        }
+    }
+
     private fun requestSiRefresh() {
         if (releaseOnce.get()) return
         siRefreshDirty.set(true)
         if (!siRefreshQueued.compareAndSet(false, true)) return
+        val queuedNs = System.nanoTime()
         sessionExecutor.executeCallback(
             isReleased = releaseOnce::get,
             onFailure = { error ->
@@ -301,12 +326,22 @@ class MaleicacidLiveSession(
                 handleSubmissionFailure(error)
             },
         ) {
+            val startedNs = System.nanoTime()
             try {
                 siRefreshDirty.set(false)
                 refreshDynamicSiAndCasFilters()
             } finally {
                 siRefreshQueued.set(false)
                 if (siRefreshDirty.get() && !releaseOnce.get()) requestSiRefresh()
+            }
+            val elapsedNs = System.nanoTime() - startedNs
+            val tag = com.maleicacid.tvinput.common.LogTags.TIS
+            if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                android.util.Log.d(
+                    tag,
+                    "SESSION_SI_REFRESH sessionId=$sessionId tuneGeneration=$currentGeneration " +
+                        "ownerWaitNs=${startedNs - queuedNs} runNs=$elapsedNs",
+                )
             }
         }
     }

@@ -128,6 +128,33 @@ pub struct PacketPipelineDiagnosticRecord {
     pub demux_id: i32,
     pub demux_generation: u64,
     pub diagnostic: maleicacid_tuner_hal2_demux::PipelineDiagnostic,
+    pub recorded_unix_us: Option<u64>,
+    pub frontend_input: Option<FrontendPacketHeader>,
+}
+
+/// 破棄を検出した入力のヘッダー。破棄されたPESの先頭とは限らない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrontendPacketHeader {
+    pub pid: maleicacid_tuner_hal2_demux::PacketPid,
+    pub cc: u8,
+    pub tei: bool,
+    pub pusi: bool,
+    pub discontinuity: bool,
+    pub tsc: u8,
+}
+
+impl FrontendPacketHeader {
+    pub(crate) fn parse(packet: &[u8]) -> Option<Self> {
+        let input = maleicacid_tuner_hal2_demux::ValidatedTsPacket::validate(packet).ok()?;
+        Some(Self {
+            pid: input.pid(),
+            cc: input.continuity_counter(),
+            tei: input.transport_error_indicator(),
+            pusi: input.payload_unit_start(),
+            discontinuity: input.discontinuity_indicator(),
+            tsc: input.scrambling_control(),
+        })
+    }
 }
 
 /// 有界パケット診断履歴の古い記録が脱落しても、配送失敗の累積件数を保持する。

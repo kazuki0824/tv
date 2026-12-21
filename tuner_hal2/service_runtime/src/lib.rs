@@ -75,12 +75,13 @@ pub use diagnostics::{
     FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
     FilterCallbackDeliveryDiagnosticSnapshot, FrontendBackendDiagnosticSnapshot,
     FrontendCallbackDeliveryDiagnosticPhase, FrontendCallbackDeliveryDiagnosticRecord,
-    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, LnbBackendFailureClass,
-    LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals, PacketPipelineDiagnosticRecord,
-    QueueDescriptorQueryDiagnosticRecord, QueueDescriptorQueryDiagnosticSnapshot,
-    SharedCallbackArtifactRuntimeSplitDiagnostics, SharedDvrPostCommitNotificationDiagnostics,
-    SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticKind, StartupDiagnosticPhase,
-    StartupDiagnosticRecord, StartupDiagnosticSnapshot, WorkerFailureCategory,
+    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, FrontendPacketHeader,
+    LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals,
+    PacketPipelineDiagnosticRecord, QueueDescriptorQueryDiagnosticRecord,
+    QueueDescriptorQueryDiagnosticSnapshot, SharedCallbackArtifactRuntimeSplitDiagnostics,
+    SharedDvrPostCommitNotificationDiagnostics, SharedDvrStatusNotifierCleanupDiagnostics,
+    StartupDiagnosticKind, StartupDiagnosticPhase, StartupDiagnosticRecord,
+    StartupDiagnosticSnapshot, WorkerFailureCategory,
 };
 pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
