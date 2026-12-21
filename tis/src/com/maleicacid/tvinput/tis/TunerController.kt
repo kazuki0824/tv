@@ -215,7 +215,10 @@ class TunerController(
                 val ingest = sectionIngestController
                 if (loss.fault != null) {
                     recordRejectedRead(pid, loss.fault, loss.count)
-                } else if (ingest?.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs) == true) {
+                }
+                val deliveryRejected =
+                    loss.fault == null || loss.fault == SectionReadFault.READ_ERROR || loss.fault == SectionReadFault.SHORT_READ
+                if (deliveryRejected && ingest?.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs) == true) {
                     logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
                 }
             }
@@ -1798,13 +1801,12 @@ class TunerController(
         val input = liveSection(pid, tableId)
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val decision = SectionFilterPolicy.readDecision(expected = section.size, actual = read, sourceIsCurrent = true)
-        val fault = sectionReadFault(decision)
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
                 generation = generation,
                 section = input,
-                onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, fault) },
+                onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, sectionReadFault(decision)) },
             ) {
                 if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                 when (decision) {
