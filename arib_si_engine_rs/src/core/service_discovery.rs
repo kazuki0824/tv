@@ -3757,7 +3757,7 @@ mod tests {
             for (network_descriptors, system) in [
                 (
                     b"\x40\x02\x0eN\xfe\x02\x03\x00".as_slice(),
-                    Some(BroadcastSystem::IsdbT),
+                    Some(super::BroadcastSystem::IsdbT),
                 ),
                 (b"\x40\x02\x0eN".as_slice(), None),
                 (b"\x40\x02\x0eN\xfe\x01\x03".as_slice(), None),
