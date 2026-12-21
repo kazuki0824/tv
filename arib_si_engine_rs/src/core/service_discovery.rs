@@ -1693,8 +1693,9 @@ impl ServiceDiscoveryCollector {
                             continue;
                         }
                     }
-                    None if service.system_management.broadcast_system
-                        == Some(BroadcastSystem::IsdbT)
+                    None if self.terrestrial_input
+                        || service.system_management.broadcast_system
+                            == Some(BroadcastSystem::IsdbT)
                         || nit.listed_transports.contains(&(tsid, onid)) =>
                     {
                         continue;
@@ -3753,26 +3754,36 @@ mod tests {
             .concat();
             let mut ts = nit_with_transport_descriptors(onid, &descriptors);
             ts[12..14].copy_from_slice(&onid.to_be_bytes());
-            let correct = with_nit_network_descriptors(ts, onid, b"\x40\x02\x0eN\xfe\x02\x03\x00");
-            for inputs in [
-                [(0x10, &wrong), (0x10, &correct), (0x11, &sdt)],
-                [(0x11, &sdt), (0x10, &correct), (0x10, &wrong)],
+            for (network_descriptors, system) in [
+                (
+                    b"\x40\x02\x0eN\xfe\x02\x03\x00".as_slice(),
+                    Some(BroadcastSystem::IsdbT),
+                ),
+                (b"\x40\x02\x0eN".as_slice(), None),
+                (b"\x40\x02\x0eN\xfe\x01\x03".as_slice(), None),
+                (b"\x40\x02\x0eN\xfe\x02\x3f\x00".as_slice(), None),
             ] {
-                let mut collector = ServiceDiscoveryCollector::default();
-                for (pid, section) in inputs {
-                    collector.push_section(pid, section);
+                let correct = with_nit_network_descriptors(ts.clone(), onid, network_descriptors);
+                for inputs in [
+                    [(0x10, &wrong), (0x10, &correct), (0x11, &sdt)],
+                    [(0x11, &sdt), (0x10, &correct), (0x10, &wrong)],
+                ] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    if system.is_none() {
+                        collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                    }
+                    for (pid, section) in inputs {
+                        collector.push_section(pid, section);
+                    }
+                    let state = collector.state();
+                    let service = &state.snapshot.services[0];
+                    assert_eq!(service.service_type, expected);
+                    assert_eq!(service.system_management.broadcast_system, system);
+                    assert_eq!(service.network_name.as_deref(), Some("N"));
+                    assert_eq!(service.ts_name.as_deref(), Some("A"));
+                    assert_eq!(service.remote_control_key_id, Some(1));
+                    assert!(service.partial_reception);
                 }
-                let state = collector.state();
-                let service = &state.snapshot.services[0];
-                assert_eq!(service.service_type, expected);
-                assert_eq!(
-                    service.system_management.broadcast_system,
-                    Some(super::BroadcastSystem::IsdbT)
-                );
-                assert_eq!(service.network_name.as_deref(), Some("N"));
-                assert_eq!(service.ts_name.as_deref(), Some("A"));
-                assert_eq!(service.remote_control_key_id, Some(1));
-                assert!(service.partial_reception);
             }
         }
     }
