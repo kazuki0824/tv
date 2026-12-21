@@ -991,11 +991,7 @@ impl TunerServiceRuntime {
                 &packet_keys,
             );
             let output = match decision.flow {
-                _ if maleicacid_tuner_hal2_demux::ValidatedTsPacket::validate(packet.bytes())
-                    .is_err() =>
-                {
-                    None
-                }
+                _ if decision.validated_input.is_none() => None,
                 super::DescramblePacketFlow::Drop | super::DescramblePacketFlow::DiagnoseOnly => {
                     None
                 }
@@ -1009,13 +1005,19 @@ impl TunerServiceRuntime {
                         })?,
                 ),
             };
+            let diagnostics = decision.diagnostics;
             let mut consumed =
                 runtime.with_playback_consume_for_object(object_id, generation, |txn, demux| {
                     txn.consume(demux, packet, output.as_ref())
                 })?;
             for report in &mut consumed.packet_reports {
-                report.diagnostics.extend(decision.diagnostics.clone());
-                runtime.record_packet_pipeline_diagnostics(demux_id, demux_generation, report);
+                report.diagnostics.extend(diagnostics.clone());
+                runtime.record_packet_pipeline_diagnostics(
+                    demux_id,
+                    demux_generation,
+                    report,
+                    None,
+                );
             }
             events.extend(runtime.filter_event_delivery_snapshots_for_playback_report(&consumed)?);
         }

@@ -2815,6 +2815,38 @@ mod tests {
     }
 
     #[test]
+    fn frontend_drop_history_uses_the_original_validated_header() {
+        let mut runtime = TunerServiceRuntime::new();
+        runtime.boot_from_probe_results([available(
+            1_000_000,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendSystem::IsdbT,
+            "/dev/px4video0",
+            None,
+        )]);
+        let demux = runtime.allocate_demux_runtime().unwrap();
+        runtime
+            .set_demux_frontend_data_source(demux.id.0, 1_000_000)
+            .unwrap();
+        let mut packet = scrambled_payload_packet(200);
+        packet[1] |= 0x80;
+        runtime
+            .push_frontend_ts_packet_to_bound_demuxes(
+                1_000_000,
+                &packet,
+                &crate::descrambler_key_table::DescramblerPacketKeys::default(),
+            )
+            .unwrap();
+        let history = runtime.packet_pipeline_diagnostics();
+        assert!(history
+            .records()
+            .iter()
+            .any(|record| record.frontend_input.is_some_and(|header| {
+                header.tei && header.tsc == packet[3] >> 6 && header.tsc != 0
+            })));
+    }
+
+    #[test]
     fn descrambler_packet_path_records_source_filter_validation_failure() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.boot_from_probe_results([available(

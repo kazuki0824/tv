@@ -81,7 +81,8 @@ class MaleicacidLiveSession(
     private var currentChannelUri: Uri? = null
     private var currentService: ServiceKey? = null
     private var currentRatingProfile: AribRatingMapper.BroadcastProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED
-    private var currentGeneration: Long = 0L
+
+    @Volatile private var currentGeneration: Long = 0L
     private var captionEnabled: Boolean = false
     private var streamVolume: Float = 1.0f
     private var playbackState: PlaybackStartState = PlaybackStartState.Idle
@@ -318,6 +319,7 @@ class MaleicacidLiveSession(
         if (releaseOnce.get()) return
         siRefreshDirty.set(true)
         if (!siRefreshQueued.compareAndSet(false, true)) return
+        val requestGeneration = currentGeneration
         val queuedNs = System.nanoTime()
         sessionExecutor.executeCallback(
             isReleased = releaseOnce::get,
@@ -327,21 +329,23 @@ class MaleicacidLiveSession(
             },
         ) {
             val startedNs = System.nanoTime()
+            val executionGeneration = currentGeneration
             try {
                 siRefreshDirty.set(false)
                 refreshDynamicSiAndCasFilters()
             } finally {
+                val elapsedNs = System.nanoTime() - startedNs
                 siRefreshQueued.set(false)
+                val tag = com.maleicacid.tvinput.common.LogTags.TIS
+                if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                    val ownerWaitNs = if (requestGeneration == executionGeneration) startedNs - queuedNs else null
+                    android.util.Log.d(
+                        tag,
+                        "SESSION_SI_REFRESH sessionId=$sessionId tuneGeneration=$executionGeneration " +
+                            "requestGeneration=$requestGeneration ownerWaitNs=$ownerWaitNs runNs=$elapsedNs",
+                    )
+                }
                 if (siRefreshDirty.get() && !releaseOnce.get()) requestSiRefresh()
-            }
-            val elapsedNs = System.nanoTime() - startedNs
-            val tag = com.maleicacid.tvinput.common.LogTags.TIS
-            if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
-                android.util.Log.d(
-                    tag,
-                    "SESSION_SI_REFRESH sessionId=$sessionId tuneGeneration=$currentGeneration " +
-                        "ownerWaitNs=${startedNs - queuedNs} runNs=$elapsedNs",
-                )
             }
         }
     }

@@ -144,16 +144,17 @@ pub struct FrontendPacketHeader {
 }
 
 impl FrontendPacketHeader {
-    pub(crate) fn parse(packet: &[u8]) -> Option<Self> {
-        let input = maleicacid_tuner_hal2_demux::ValidatedTsPacket::validate(packet).ok()?;
-        Some(Self {
+    pub(crate) fn from_validated(
+        input: maleicacid_tuner_hal2_demux::ValidatedTsPacket<'_>,
+    ) -> Self {
+        Self {
             pid: input.pid(),
             cc: input.continuity_counter(),
             tei: input.transport_error_indicator(),
             pusi: input.payload_unit_start(),
             discontinuity: input.discontinuity_indicator(),
             tsc: input.scrambling_control(),
-        })
+        }
     }
 }
 
