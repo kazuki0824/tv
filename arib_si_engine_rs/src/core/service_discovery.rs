@@ -1337,6 +1337,7 @@ impl ServiceDiscoveryCollector {
     pub fn reset_collection(&mut self) {
         *self = Self {
             discovery_profile: self.discovery_profile,
+            terrestrial_input: self.terrestrial_input,
             ..Self::default()
         };
     }
@@ -3336,32 +3337,37 @@ mod tests {
                     sections[1],
                 ],
             ] {
-                let mut collector = ServiceDiscoveryCollector::default();
-                collector.set_discovery_profile(DiscoveryProfile::IsdbT);
-                for (pid, section) in order {
-                    collector.push_section(pid, section);
+                for reset in [false, true] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                    if reset {
+                        collector.reset_collection();
+                    }
+                    for (pid, section) in order {
+                        collector.push_section(pid, section);
+                    }
+                    for version in [0xc1, 0xc3] {
+                        // 別網を称しながら現TSへの所属を記述する改版でも、採用済みのSMDを消さない。
+                        let same_transport = nit(0x7fe0, 0x7fe2, version, smd);
+                        collector.push_section(0x10, &same_transport);
+                    }
+                    let state = collector.state();
+                    assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
+                    assert_eq!(
+                        state.snapshot.pmt_pids_by_service[0].original_network_id,
+                        0x7fe0
+                    );
+                    let service = state
+                        .semantic_facts_by_service
+                        .iter()
+                        .find(|service| service.service_id == 1)
+                        .unwrap();
+                    assert!(service.pmt_parsed && service.missing_components.is_empty());
+                    assert_eq!(
+                        service.system_management.broadcast_system,
+                        Some(super::BroadcastSystem::IsdbT)
+                    );
                 }
-                for version in [0xc1, 0xc3] {
-                    // 別網を称しながら現TSへの所属を記述する改版でも、採用済みのSMDを消さない。
-                    let same_transport = nit(0x7fe0, 0x7fe2, version, smd);
-                    collector.push_section(0x10, &same_transport);
-                }
-                let state = collector.state();
-                assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
-                assert_eq!(
-                    state.snapshot.pmt_pids_by_service[0].original_network_id,
-                    0x7fe0
-                );
-                let service = state
-                    .semantic_facts_by_service
-                    .iter()
-                    .find(|service| service.service_id == 1)
-                    .unwrap();
-                assert!(service.pmt_parsed && service.missing_components.is_empty());
-                assert_eq!(
-                    service.system_management.broadcast_system,
-                    Some(super::BroadcastSystem::IsdbT)
-                );
             }
         }
     }

@@ -332,6 +332,7 @@ pub(crate) struct AribTextLimits {
     pub line_breaks: usize,
     pub cut_between_fragments: Option<usize>,
     pub reset_width_at: Option<usize>,
+    pub omit_width_clipped_xcs_diagnostic: bool,
     pub cut_at_end: bool,
 }
 
@@ -343,6 +344,7 @@ impl Default for AribTextLimits {
             line_breaks: usize::MAX,
             cut_between_fragments: None,
             reset_width_at: None,
+            omit_width_clipped_xcs_diagnostic: false,
             cut_at_end: false,
         }
     }
@@ -620,7 +622,7 @@ fn decode_arib_string_from_state(
                             ) {
                                 let clipped_at_boundary = budget.width_exceeded
                                     && text.is_empty()
-                                    && limits.reset_width_at.is_some();
+                                    && limits.omit_width_clipped_xcs_diagnostic;
                                 if !clipped_at_boundary {
                                     diagnostic.record_entry(
                                         bytes,
@@ -1476,6 +1478,7 @@ mod tests {
                     let limits = AribTextLimits {
                         standard_chars: 100,
                         reset_width_at: Some(reset),
+                        omit_width_clipped_xcs_diagnostic: true,
                         ..AribTextLimits::default()
                     };
                     let (text, diagnostic) = decode_arib_string_lossy_with_limits(&bytes, limits);

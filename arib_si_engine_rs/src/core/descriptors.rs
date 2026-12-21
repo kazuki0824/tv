@@ -926,6 +926,7 @@ fn finish_extended_event_item(
     let text_limits = AribTextLimits {
         standard_chars: if satellite { 100 } else { 200 },
         reset_width_at: (satellite && continuation.is_some()).then_some(first_len),
+        omit_width_clipped_xcs_diagnostic: satellite,
         cut_between_fragments: (first_item.text_truncated && first_len < text.len())
             .then_some(first_len),
         cut_at_end: continuation.map_or(first_item.text_truncated, |(_, second)| {
@@ -2296,6 +2297,41 @@ mod mirakc_scope_extended_event_tests {
             parsed.extended_items[0].item_text,
             format!("{}B", "あ".repeat(100))
         );
+    }
+
+    #[test]
+    fn satellite_extended_event_limits_xcs_diagnostics_with_or_without_continuation() {
+        for onid in [4, 6, 7] {
+            for graphic in [b"\xf4".as_slice(), b"$|", b"\x19\x74"] {
+                for (alternative, expected) in [(b"\xa2".as_slice(), 1), (b"\x89\x0eA\x8a", 2)] {
+                    let mut body = vec![0xf4];
+                    body.extend([0xa2; 98]);
+                    body.extend(b"\x89 \x8a");
+                    body.extend(graphic);
+                    body.extend(b"\x9b0 f");
+                    body.extend(alternative);
+                    body.extend(b"\x9b1 f");
+                    let single =
+                        extended_item(0, b"jpn", b"\x0eA", &[body.as_slice(), b"\x0f"].concat());
+                    let continued = [
+                        extended_item(1, b"jpn", b"\x0eA", &body),
+                        extended_item(0x11, b"jpn", b"", b"\x0f"),
+                    ]
+                    .concat();
+                    for bytes in [&single, &continued] {
+                        let parsed = parse_event_descriptors(bytes, onid);
+                        assert_eq!(
+                            parsed
+                                .diagnostics
+                                .iter()
+                                .map(|d| d.message.matches("reason:unassigned_graphic").count())
+                                .sum::<usize>(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

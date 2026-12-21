@@ -44,6 +44,8 @@
 - 未確認。報告回の生EIT、製品Soongビルド、実機のLive TV表示。
 - 長形式の不明言語が併存しても、有効な言語の詳細を保存する。JNI要求で言語一覧の未確定を渡し、未掲載の言語は従来どおり保存値を維持する。製品Soongビルド、端末上のatest、実機は未確認。
 - #300の言語別更新条件を設計書に追記。ProviderDataBridge経由の `providerDataKeepsEnglishDetailsWhenJapaneseIsUpdatedWithAnUnknownLanguage` で日本語更新・英語保持と正常な完全表での英語削除を検査し、ホストCIの期待件数を386件から387件に更新する。
+- 地上の正常系に使うSDT・NITのTSID、ONID・網IDと局キーを揃え、CRCを再計算した。バーストは正規のPAT 0/0を2回配送し、配送件数の対照を維持する。
+
 
 # 2026-12-20 初回選局、映像入力、再試行を診断
 
