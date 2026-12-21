@@ -123,9 +123,11 @@ class LiveProgramTuneTest {
                 executor.executeData { drained.countDown() }
                 check(drained.await(5, TimeUnit.SECONDS))
                 val message =
-                    ShadowLog.getLogsForTag(LogTags.TIS).single {
-                        it.msg.startsWith("SESSION_SI_REFRESH sessionId=$sessionId ")
-                    }.msg
+                    ShadowLog
+                        .getLogsForTag(LogTags.TIS)
+                        .single {
+                            it.msg.startsWith("SESSION_SI_REFRESH sessionId=$sessionId ")
+                        }.msg
                 check(message.contains("tuneGeneration=9 requestGeneration=$firstControllerGeneration "))
                 check(message.contains("ownerWaitNs=null") == (firstControllerGeneration != 9L))
                 if (firstControllerGeneration == 9L) {
