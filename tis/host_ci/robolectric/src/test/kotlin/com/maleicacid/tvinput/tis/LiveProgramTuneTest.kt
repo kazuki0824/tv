@@ -480,8 +480,11 @@ class LiveProgramTuneTest {
                     check(access == expected)
                     if (newProgram) {
                         val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
-                        val matches = if (blockRated) state == PlaybackStartState.Stopped else state is PlaybackStartState.Started
-                        check(matches)
+                        if (blockRated) {
+                            check(state == PlaybackStartState.Stopped)
+                        } else {
+                            check(state is PlaybackStartState.Started)
+                        }
                     }
                 }
                 if (videoUpdate) {
