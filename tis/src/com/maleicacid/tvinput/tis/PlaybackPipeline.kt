@@ -2717,8 +2717,13 @@ class PlaybackPipeline(
                     else -> "WORKER_RUNNING"
                 }
             val nativePending =
-                renderSubmissions.count {
-                    if (it === first) firstDone == false else !it.completed.isDone
+                if (firstDone == false) {
+                    // 単一workerでは先頭が未完了の時点で後続も未完了。
+                    renderSubmissions.size
+                } else {
+                    val firstPending =
+                        (1 until renderSubmissions.size).firstOrNull { !renderSubmissions[it].completed.isDone }
+                    renderSubmissions.size - (firstPending ?: renderSubmissions.size)
                 }
             return "${super.flowSummary()} pendingVideoOutputs=${pendingOutputs.size} " +
                 "renderSubmissions=${renderSubmissions.size} nativeRenderPending=$nativePending firstRenderStage=$stage"
