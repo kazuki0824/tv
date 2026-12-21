@@ -212,7 +212,6 @@ fn decode_graphic(
         GraphicSet::Alnum => {
             out.push(match first {
                 0x5c => '¥',
-                0x7e => '‾',
                 _ => char::from(first),
             });
             return Ok(1);
@@ -604,14 +603,8 @@ fn decode_arib_string_from_state(
                         if error == AribStringDecodeError::UnassignedGraphic
                             && error_policy == ErrorPolicy::Replace
                             && !hidden
+                            && remaining_width > 0
                         {
-                            let reset_before_xcs =
-                                reset_width_at.is_some_and(|boundary| graphic_end >= boundary);
-                            let width = if reset_before_xcs {
-                                width_limit
-                            } else {
-                                remaining_width
-                            };
                             let limits = AribTextLimits {
                                 line_breaks: remaining_line_breaks,
                                 cut_between_fragments: fragment_cut
@@ -623,27 +616,26 @@ fn decode_arib_string_from_state(
                                 &input_prefix[graphic_end..],
                                 limits,
                                 state,
-                                width,
+                                remaining_width,
                             ) {
-                                diagnostic.record_entry(
-                                    bytes,
-                                    diagnostic_offset,
-                                    context,
-                                    "unassigned_graphic",
-                                    false,
-                                );
-                                if let Some(cut) = budget.preview_cut {
-                                    diagnostic.limit_preview(graphic_end + cut);
+                                if !text.is_empty() {
+                                    diagnostic.record_entry(
+                                        bytes,
+                                        diagnostic_offset,
+                                        context,
+                                        "unassigned_graphic",
+                                        false,
+                                    );
+                                    if let Some(cut) = budget.preview_cut {
+                                        diagnostic.limit_preview(graphic_end + cut);
+                                    }
                                 }
                                 out.push_str(&text);
                                 remaining_width = budget.width;
                                 remaining_line_breaks = budget.line_breaks;
-                                if reset_before_xcs {
-                                    reset_width_at = None;
-                                }
                                 index = graphic_end + length;
                                 if budget.width_exceeded {
-                                    hidden_from = Some(index);
+                                    hidden_from = Some(if text.is_empty() { token_start } else { index });
                                 }
                                 if budget.line_breaks_exceeded {
                                     line_breaks_exceeded = true;
@@ -912,11 +904,11 @@ mod tests {
     #[test]
     fn b24_alphanumeric_symbols_are_distinct_from_compatibility_ascii() {
         for (bytes, expected) in [
-            (&b"\x0e\\100~"[..], "¥100‾"),
-            (&b"\x1b(J\\~"[..], "¥‾"),
-            (&b"\x1b~\xdc\xfe"[..], "¥‾"),
-            (&b"\x1b*J\x19\\\x19~"[..], "¥‾"),
-            (&b"\x89\x1b+J\x1d\\\x1d~"[..], "¥‾"),
+            (&b"\x0e\\100~"[..], "¥100~"),
+            (&b"\x1b(J\\~"[..], "¥~"),
+            (&b"\x1b~\xdc\xfe"[..], "¥~"),
+            (&b"\x1b*J\x19\\\x19~"[..], "¥~"),
+            (&b"\x89\x1b+J\x1d\\\x1d~"[..], "¥~"),
             (&b"\x1b(B\\~"[..], "\\~"),
         ] {
             assert_eq!(decode_arib_string(bytes).unwrap(), expected);
@@ -1427,6 +1419,26 @@ mod tests {
                 decoded(alternate)
             );
             assert_eq!(decoded(alternate), decoded(inline));
+        }
+    }
+
+    #[test]
+    fn xcs_keeps_the_width_of_the_fragment_where_the_graphic_starts() {
+        let continuation = [b"\x9b0 f\xa2\x9b1 f".as_slice(), &vec![0xa2; 99], b"\xf4"].concat();
+        for (last, printed) in [(b"\xf4".as_slice(), 100), (b"\x89 \x8a\xf4", 99)] {
+            let mut prefix = vec![0xa2; printed];
+            prefix.extend_from_slice(last);
+            let limits = AribTextLimits {
+                standard_chars: 100,
+                reset_width_at: Some(prefix.len()),
+                ..AribTextLimits::default()
+            };
+            let (text, diagnostic) =
+                decode_arib_string_lossy_with_limits(&[&prefix, continuation.as_slice()].concat(), limits);
+            assert_eq!(text, format!("{}{}{}�", "あ".repeat(printed), if printed == 99 { " " } else { "" }, "あ".repeat(99)));
+            assert_eq!(diagnostic.replacement_count, 1);
+            assert_eq!(diagnostic.entries.len(), 1);
+            assert_eq!(diagnostic.entries[0].offset, prefix.len() + 108);
         }
     }
 

@@ -51,7 +51,7 @@ CSIはパラメーター、中間バイト、終端の順に読んで通常列�
 | 項目 | 対応境界 |
 |---|---|
 | 初期状態 | 対象放送方式のSI運用profileに従い、従来8単位符号では G0=JIS互換漢字第1面、G1=Alphanumeric、G2=Hiragana、G3=Katakana、GL=LS0(G0)、GR=LS2R(G2)、NSZ |
-| 文字集合 | [TR-B15 第4編 表4-5](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=32) が定めるJIS互換漢字第1面・第2面、Alphanumeric、Hiragana、Katakana、追加記号を扱う。Alphanumericの `0x5c` と `0x7e` は [STD-B24 第1編 表7-5](https://www.arib.or.jp/english/html/overview/doc/6-STD-B24v5_1-1p3-E2.pdf#page=65) に従い円記号とオーバーラインに復号する |
+| 文字集合 | [TR-B15 第4編 表4-5](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=32) が定めるJIS互換漢字第1面・第2面、Alphanumeric、Hiragana、Katakana、追加記号を扱う。Alphanumericの `0x5c` と `0x7e` は [STD-B24 第1編 附属書E.4](https://www.arib.or.jp/english/html/overview/doc/6-STD-B24v6_4-1p3-E1.pdf#page=154) に従い円記号（U+00A5）とチルダ（U+007E）に復号する |
 | designation / invocation | SI運用profileで規定されたESC designation、LS/SS invocationを扱う |
 | 受信互換 | 既存入力を引き続き復号できるよう、2バイト終端 `0x40`・`0x42` を旧JIS漢字として扱う。1バイト終端 `0x42` はASCII、`0x49` はJIS X 0201片仮名、`0x37`・`0x38` はプロポーショナル平仮名・片仮名の文字として扱う。これらは表4-5に列挙された送出指定とは区別する |
 | SI control (APR / SP / MSZ / NSZ) | APR、SP、MSZ、NSZを正常なSI controlとして受理する。APRは改行、SPは空白、MSZはmiddle size（半角）、NSZはstandard size（全角）として扱う。MSZの適用対象はSI運用profileで許可されたalphanumeric characterとspaceに限定する |

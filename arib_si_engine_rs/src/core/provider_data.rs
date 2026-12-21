@@ -92,6 +92,8 @@ struct ScheduleDetailSourceV1 {
     languages_not_withdrawn: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     undecoded_languages: BTreeMap<String, Option<ScheduleLanguageObservationV1>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    present_language_cycles: BTreeMap<String, i64>,
 }
 
 impl ScheduleDetailSourceV1 {
@@ -135,6 +137,16 @@ impl ScheduleDetailSourceV1 {
     }
 
     fn confirmed_language(&self, language: &str) -> Option<ScheduleLanguageObservationV1> {
+        let complete = self.confirmed_complete_language(language);
+        match self.present_language_cycles.get(language) {
+            Some(&cycle) if complete.map_or(true, |fact| cycle >= fact.cycle) => {
+                Some(ScheduleLanguageObservationV1 { cycle, present: true })
+            }
+            _ => complete,
+        }
+    }
+
+    fn confirmed_complete_language(&self, language: &str) -> Option<ScheduleLanguageObservationV1> {
         if let Some(last_confirmed) = self.undecoded_languages.get(language) {
             return *last_confirmed;
         }
@@ -147,7 +159,7 @@ impl ScheduleDetailSourceV1 {
     fn fill_undecoded_languages(&mut self, other: &Self) {
         // 破損した言語だけは、その言語を最後に判定できた完全表までさかのぼる。
         for (language, confirmed) in &mut self.undecoded_languages {
-            if let Some(candidate) = other.confirmed_language(language) {
+            if let Some(candidate) = other.confirmed_complete_language(language) {
                 if confirmed.map_or(true, |current| candidate.cycle >= current.cycle) {
                     *confirmed = Some(candidate);
                 }
@@ -156,30 +168,56 @@ impl ScheduleDetailSourceV1 {
     }
 
     fn merge_coverage(&mut self, incoming: &Self) {
-        if incoming.may_update(self, true) {
+        // 一覧の欠落を確定できない観測からは、掲載を確認した言語だけ引き継ぐ。
+        let mut present_cycles = std::mem::take(&mut self.present_language_cycles);
+        present_cycles.retain(|language, cycle| {
+            incoming
+                .confirmed_complete_language(language)
+                .map_or(true, |fact| fact.cycle < *cycle)
+        });
+        for (language, cycle) in &incoming.present_language_cycles {
+            let confirmed = present_cycles.entry(language.clone()).or_insert(*cycle);
+            *confirmed = (*confirmed).max(*cycle);
+        }
+        if incoming.cycle().is_some_and(|cycle| {
+            self.cycle().map_or(true, |current| cycle >= current)
+        }) {
             let mut newer = incoming.clone();
             newer.fill_undecoded_languages(self);
             *self = newer;
         } else {
             self.fill_undecoded_languages(incoming);
         }
+        present_cycles.retain(|language, cycle| {
+            self.confirmed_complete_language(language)
+                .map_or(true, |fact| fact.cycle <= *cycle)
+        });
+        self.present_language_cycles = present_cycles;
     }
 
     fn valid_coverage(&self) -> bool {
-        self.cycle().is_some_and(|cycle| {
-            self.languages_not_withdrawn
+        if !self.present_language_cycles.iter().all(|(language, cycle)| {
+            valid_iso639(language) && (-31..=0).contains(cycle)
+        }) {
+            return false;
+        }
+        let Some(cycle) = self.cycle() else {
+            return !self.present_language_cycles.is_empty()
+                && self.languages_not_withdrawn.is_empty()
+                && self.undecoded_languages.is_empty();
+        };
+        self.languages_not_withdrawn
+            .iter()
+            .all(|language| valid_iso639(language))
+            && self
+                .undecoded_languages
                 .iter()
-                .all(|language| valid_iso639(language))
-                && self
-                    .undecoded_languages
-                    .iter()
-                    .all(|(language, confirmed)| {
-                        self.languages_not_withdrawn.contains(language)
-                            && confirmed.map_or(true, |observation| {
-                                (-31..=cycle).contains(&observation.cycle)
-                            })
-                    })
-        })
+                .all(|(language, confirmed)| {
+                    self.languages_not_withdrawn.contains(language)
+                        && confirmed.map_or(true, |observation| {
+                            (-31..=cycle).contains(&observation.cycle)
+                        })
+                })
     }
 }
 
@@ -191,6 +229,7 @@ impl From<&SourceV1> for ScheduleDetailSourceV1 {
             section_number: Some(source.section_number),
             languages_not_withdrawn: BTreeSet::new(),
             undecoded_languages: BTreeMap::new(),
+            present_language_cycles: BTreeMap::new(),
         }
     }
 }
@@ -230,6 +269,7 @@ impl ScheduleDetailObservationV1 {
             section_number: self.section_number,
             languages_not_withdrawn: BTreeSet::new(),
             undecoded_languages: BTreeMap::new(),
+            present_language_cycles: BTreeMap::new(),
         }
     }
 
@@ -1231,21 +1271,39 @@ fn schedule_coverage(
     for observation in observed {
         let source = observation.source();
         let present = &observation.present_languages;
-        if !source.is_valid() || !observation.can_confirm_absence() || source.cycle().is_none() {
+        if !source.is_valid() || !observation.table_complete || !observation.complete {
             continue;
         }
-        let coverage = ScheduleDetailSourceV1 {
-            languages_not_withdrawn: present
-                .union(&observation.incomplete_languages)
-                .cloned()
-                .collect(),
-            undecoded_languages: observation
-                .incomplete_languages
-                .iter()
-                .cloned()
-                .map(|language| (language, None))
-                .collect(),
-            ..source
+        let Some(cycle) = source.cycle() else {
+            continue;
+        };
+        let coverage = if observation.can_confirm_absence() {
+            ScheduleDetailSourceV1 {
+                languages_not_withdrawn: present
+                    .union(&observation.incomplete_languages)
+                    .cloned()
+                    .collect(),
+                undecoded_languages: observation
+                    .incomplete_languages
+                    .iter()
+                    .cloned()
+                    .map(|language| (language, None))
+                    .collect(),
+                ..source
+            }
+        } else {
+            let present_language_cycles: BTreeMap<_, _> = present
+                .difference(&observation.incomplete_languages)
+                .map(|language| (language.clone(), cycle))
+                .collect();
+            if present_language_cycles.is_empty() {
+                continue;
+            }
+            ScheduleDetailSourceV1 {
+                section_number: None,
+                present_language_cycles,
+                ..source
+            }
         };
         result
             .entry(coverage.coverage_key())
@@ -2013,6 +2071,7 @@ fn validate_program_provider_data(data: &ProgramProviderDataV1) -> Result<(), &'
                         valid_iso639(key)
                             && source.languages_not_withdrawn.is_empty()
                             && source.undecoded_languages.is_empty()
+                            && source.present_language_cycles.is_empty()
                     }
             }),
         "scheduleDetailSources.invalid",
@@ -3319,6 +3378,22 @@ mod provider_data_tests {
                 let withdrawn =
                     build_schedule_fixture(&request(&new_japanese), Some(updated.json.as_bytes()));
                 assert_eq!(stored_items(withdrawn), serde_json::json!([known]));
+            }
+            for (family, other) in [(0x58, 0x68), (0x68, 0x58)] {
+                let at = |mut request: serde_json::Value, table, section| {
+                    request["observedScheduleDetails"][0]["tableId"] = serde_json::json!(table);
+                    request["observedScheduleDetails"][0]["sectionNumber"] = serde_json::json!(section);
+                    request
+                };
+                let old = at(request(&old_japanese), family + 1, 0);
+                let mixed = at(request(&[new_japanese.as_slice(), &unknown].concat()), family, 192);
+                let same_detail = at(request(&new_japanese), other, 192);
+                let mut saved = build_schedule_fixture(&old, None);
+                assert!(saved.success, "{saved:?}");
+                for observation in [&mixed, &same_detail, &old] {
+                    saved = build_schedule_fixture(observation, Some(saved.json.as_bytes()));
+                    assert_eq!(stored_items(saved.clone()), serde_json::json!([known]));
+                }
             }
             let input = request(&unknown);
             let recovered = input["extendedItems"][0].clone();

@@ -1000,6 +1000,7 @@ impl ServiceDiscoveryEngine {
         };
         let network_descriptors = &section[10..network_desc_end];
         let network_name = parse_network_name(network_descriptors);
+        let system_management = parse_system_management_descriptor(network_descriptors);
         let mut cursor = 10usize + descriptors_length;
         if cursor + 2 > body_end {
             return;
@@ -1019,9 +1020,14 @@ impl ServiceDiscoveryEngine {
             let Some(desc_end) = checked_end(desc_start, desc_len, transport_end) else {
                 break;
             };
-            self.transport_entry_mut(tsid, onid);
-            self.transport_entry_mut(tsid, onid).system_management =
-                parse_system_management_descriptor(network_descriptors);
+            if subtable.0 == 0x40
+                && system_management.broadcast_system == Some(BroadcastSystem::IsdbT)
+                && (subtable.1 != tsid || onid != tsid)
+            {
+                cursor = desc_end;
+                continue;
+            }
+            self.transport_entry_mut(tsid, onid).system_management = system_management.clone();
             let metadata = parse_nit_transport_metadata(
                 &section[desc_start..desc_end],
                 is_satellite_original_network(onid),
@@ -1347,12 +1353,6 @@ impl ServiceDiscoveryCollector {
     /// サービス の公開可否や視聴可否に依存せず、PAT 由来の PMT PID を返す。
     pub fn pmt_pids_for_section_filters(&self) -> Vec<u16> {
         let mut pids: Vec<u16> = self.engine.pat_programs.values().copied().collect();
-        pids.extend(
-            self.engine
-                .services
-                .values()
-                .filter_map(|service| service.pmt_pid),
-        );
         pids.sort_unstable();
         pids.dedup();
         pids
@@ -3273,6 +3273,42 @@ mod tests {
             collector.state().snapshot.pmt_pids_by_service[0].original_network_id,
             6
         );
+    }
+
+    #[test]
+    fn terrestrial_nit_actual_for_another_network_cannot_claim_the_current_pmt() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let mut sdt = sdt_with_service_names(0x7fe0, 0, 1, b"", b"\x0eA");
+        sdt.truncate(sdt.len() - 4);
+        sdt[3..5].copy_from_slice(&0x7fe0u16.to_be_bytes());
+        let sdt = section_with_crc(sdt);
+        let nit = |onid| {
+            let mut bytes = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
+            bytes.truncate(bytes.len() - 4);
+            bytes[12..14].copy_from_slice(&0x7fe0u16.to_be_bytes());
+            bytes[9] = 4;
+            bytes.splice(10..10, b"\xfe\x02\x03\x01".iter().copied());
+            bytes[2] = (bytes.len() + 1) as u8;
+            section_with_crc(bytes)
+        };
+        let local = nit(0x7fe0);
+        let conflicting = nit(0x7fe1);
+        let sections = [(0, &pat), (0x100, &pmt), (0x11, &sdt), (0x10, &local), (0x10, &conflicting)];
+        for order in [sections, [sections[4], sections[3], sections[2], sections[0], sections[1]]] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            for (pid, section) in order {
+                collector.push_section(pid, section);
+            }
+            let state = collector.state();
+            assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
+            assert_eq!(state.snapshot.pmt_pids_by_service[0].original_network_id, 0x7fe0);
+            let service = state.semantic_facts_by_service.iter()
+                .find(|service| service.service_id == 1).unwrap();
+            assert!(service.pmt_parsed && service.missing_components.is_empty());
+        }
     }
 
     #[test]
