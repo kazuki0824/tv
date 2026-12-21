@@ -1440,6 +1440,7 @@ mod tests {
             let limits = AribTextLimits {
                 standard_chars: 100,
                 reset_width_at: Some(prefix.len()),
+                omit_width_clipped_xcs_diagnostic: true,
                 ..AribTextLimits::default()
             };
             let (text, diagnostic) = decode_arib_string_lossy_with_limits(
