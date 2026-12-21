@@ -1180,6 +1180,7 @@ private fun assertSdtLossBatches(
             val stale = sources.getValue(pid).single()
             // 拒否の計上が動く前に同じ世代のFilterを交換する。
             rejectSdtBurst(owner, stale, actual)
+            rejectReadFaults(stale)
             controller.closeSectionFilter(pid)
             check(controller.openSectionFilter(pid).isOpen)
             check(sources.getValue(pid).single() !== stale)
@@ -1197,16 +1198,36 @@ private fun assertSdtLossBatches(
             check(ingest.inputDeliveryLossCount == 1)
             val fields = actualDeliveryLossLogFields(generation, "sdt")
             check(fields["sdtLastActualDropNs"]?.toLongOrNull() != null)
-            rejectSdtBurst(owner, sources.getValue(pid).single(), actual, other)
+            val current = sources.getValue(pid).single()
+            rejectSdtBurst(owner, current, actual, other)
+            rejectReadFaults(current)
+            check(owner.queue.size == 1)
         }
     currentBurst.get(5, TimeUnit.SECONDS)
 
     check(controller.currentGeneration() == generation)
+    // 交換済みFilterの異常は含めない。過大payloadの排出不足は読取失敗も1件増やす。
+    fun count(field: String) = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, field)[pid]
+    check(count("sectionMalformedCounters") == 1)
+    check(count("sectionOversizedCounters") == 1)
+    check(count("sectionReadErrorCounters") == 2)
     check(ingest.inputDeliveryLossCount == 513)
     val diagnostic = ingest.sdtDeliveryDiagnostic()
     check("sdtPidDropped=513" in diagnostic)
     check("sdtActualDropped=257 sdtOtherDropped=256" in diagnostic)
     check(ShadowLog.getLogsForTag(LogTags.TIS).count { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") } == 1)
+}
+
+private fun rejectReadFaults(filter: Filter) {
+    deliverSection(filter, byteArrayOf())
+    deliverSection(filter, byteArrayOf(), length = 4097L)
+    val sdk = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter)
+    sdk.afterRead = { _, _ -> error("読取異常の試験") }
+    try {
+        deliverSection(filter, byteArrayOf(0x42))
+    } finally {
+        sdk.afterRead = null
+    }
 }
 
 private fun rejectSdtBurst(
@@ -1353,6 +1374,7 @@ private val VALID_PAT =
 private fun deliverSection(
     filter: Filter,
     payload: ByteArray = VALID_PAT,
+    length: Long = payload.size.toLong(),
 ) {
     Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filter).offer(payload)
     val event =
@@ -1361,7 +1383,7 @@ private fun deliverSection(
             ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
             ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
             ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
-            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, payload.size.toLong()),
+            ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, length),
         )
     ReflectionHelpers.callInstanceMethod<Unit>(
         filter,

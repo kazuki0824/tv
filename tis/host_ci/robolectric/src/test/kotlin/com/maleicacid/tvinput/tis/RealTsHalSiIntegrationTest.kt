@@ -1606,10 +1606,11 @@ class RealTsHalSiIntegrationTest {
             other[0] = 0x46
             ByteBuffer.wrap(other).putShort(3, 0x1234)
             writeSectionCrc(other)
-            schedule.take(14).forEach { deliver(tuner, it) }
+            schedule.take(13).forEach { deliver(tuner, it) }
             repeat(2) { deliver(tuner, sdt.copy(bytes = other)) }
             // data枠と即時拒否を確認する。診断controlはdata許可枠を消費しない。
-            assertEquals(1, slots.availablePermits())
+            assertEquals(2, slots.availablePermits())
+            val nit = sections.first { it.pid == 16 && it.bytes[0].toInt() == 0x40 }
             assertEquals(1L, owner.dataCapacityRejectionCount() - initialRejections)
             assertEquals(initialLoss, ingest.inputDeliveryLossCount)
             for (section in sections) {
@@ -1617,6 +1618,12 @@ class RealTsHalSiIntegrationTest {
                 TimeUnit.NANOSECONDS.sleep(started + section.packet * 87_355L - System.nanoTime())
                 val before = owner.dataCapacityRejectionCount()
                 deliver(tuner, section)
+                if (section === nit) {
+                    assertEquals(before, owner.dataCapacityRejectionCount())
+                    assertEquals(1, slots.availablePermits())
+                    deliver(tuner, nit)
+                    assertEquals(before + 1, owner.dataCapacityRejectionCount())
+                }
                 if (section === sdt) {
                     assertEquals(before, owner.dataCapacityRejectionCount())
                     assertEquals(0, slots.availablePermits())
@@ -1632,6 +1639,8 @@ class RealTsHalSiIntegrationTest {
                     // 現行Filterへの診断帰属はowner再開後に検査する。
                     assertEquals(expectedLoss, (ingest.inputDeliveryLossCount - initialLoss).toLong())
                     assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
+                    val network = ingest.diagnostics().single { it.tableId == 0x40 && it.status == SiStatus.OK }
+                    assertEquals(1, network.acceptedCount)
                     val actual = ingest.diagnostics().single { it.tableId == 0x42 && it.status == SiStatus.OK }
                     assertEquals(1, actual.acceptedCount)
                     check(!collectionComplete(engine))

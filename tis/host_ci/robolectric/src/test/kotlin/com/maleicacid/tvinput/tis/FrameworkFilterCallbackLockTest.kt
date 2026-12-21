@@ -30,7 +30,7 @@ class FrameworkFilterCallbackLockTest {
                 .getDeclaredMethod(
                     "postOnControllerData",
                     Long::class.javaPrimitiveType,
-                    Boolean::class.javaPrimitiveType,
+                    ControllerSerialExecutor.LiveSection::class.java,
                     Function0::class.java,
                     Function0::class.java,
                 ).apply { isAccessible = true }
@@ -46,7 +46,7 @@ class FrameworkFilterCallbackLockTest {
                         events: Array<FilterEvent>,
                     ) {
                         callbackStarted.countDown()
-                        post.invoke(controller, 0L, false, { Unit }, { Unit })
+                        post.invoke(controller, 0L, ControllerSerialExecutor.LiveSection.OTHER, { Unit }, { Unit })
                     }
 
                     override fun onFilterStatusChanged(

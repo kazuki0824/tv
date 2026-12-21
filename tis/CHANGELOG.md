@@ -66,6 +66,12 @@
 - #300の言語別更新条件を設計書に追記。ProviderDataBridge経由の `providerDataKeepsEnglishDetailsWhenJapaneseIsUpdatedWithAnUnknownLanguage` で日本語更新・英語保持と正常な完全表での英語削除を検査し、ホストCIの期待件数を386件から387件に更新する。
 - 地上の正常系に使うSDT・NITのTSID、ONID・網IDと局キーを揃え、CRCを再計算した。バーストは正規のPAT 0/0を2回配送し、配送件数の対照を維持する。
 
+# 2026-12-21 ライブ選局でNIT-actualとSDT-actualの受付枠を確保
+
+- 未処理16件を共有14件と各actual専用1件に分け、実行終了・未実行破棄・投入失敗で返却する。スキャンとバックグラウンドEPGの共有16件を維持する。
+- 選局世代の切り替えでは旧世代の未実行sectionを取り除き、旧Filterの後着を抑止する。通常枠の満杯時も読取異常を原因別にまとめ、現行FilterのPID別診断を維持する。
+- 設計書と固定TSの説明を更新した。実TSの再送試験に両actualの受付と重複拒否を追加し、ControllerSerialExecutorReviewBoundaryTestのCI期待数を11件から13件に更新した。ライブとスキャンからの世代交代、終了時の破棄、投入失敗後の枠返却、読取異常と交換済みFilterの除外を検査する。
+- Android製品ビルドと実機での初画短縮効果は未確認。
 
 # 2026-12-20 初回選局、映像入力、再試行を診断
 
@@ -79,11 +85,6 @@
 - 拒否の計上をFilter実体・診断区分ごとに集約し、既存handleごとに待機中のcontrolを最大1件にする。連続512件で待機タスクが1件に収まり、旧Filterを除外しながらactual・otherの件数と初回ログを維持することをRobolectricの交換試験で検査する。
 - Codec投入所要時間は開始時刻と同じsampleだけに保持し、完了後の投入・返却ログとowner待ち算出で共用する。
 - 固定TSの容量拒否はexecutorの既存カウンターでその場で確認する。候補に帰属する喪失はownerの現行性照合後に検査し、同じ候補でPAT・PMT・SDTを再受信して登録できる対照を維持する。
-
-# 2026-12-20 ライブ選局でSDT-actualの受付枠を確保
-
-- SDT-otherやEITが先に届いても、合計16件のうち1件はSDT-actualを受け付けられるようにした。スキャンとバックグラウンドEPGの受付上限は変更しない。
-- 実TSのライブ再送試験で、同一PIDのSDT-otherとSDT-actualの受付、満杯時の拒否、PAT・PMTの再送による回復を検査する。
 
 # 2026-12-19 登録済み局のライブ開始でSDTを待たない
 

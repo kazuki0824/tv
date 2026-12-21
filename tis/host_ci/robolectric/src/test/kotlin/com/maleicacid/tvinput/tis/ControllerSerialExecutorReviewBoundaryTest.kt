@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.ControllerSerialExecutor.LiveSection
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -32,7 +33,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 .getDeclaredMethod(
                     "postOnControllerData",
                     Long::class.javaPrimitiveType,
-                    Boolean::class.javaPrimitiveType,
+                    LiveSection::class.java,
                     Function0::class.java,
                     Function0::class.java,
                 ).apply { isAccessible = true }
@@ -47,7 +48,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, 0L, false, { Unit }, { Unit })
+                        dataCall.invoke(controller, 0L, LiveSection.OTHER, { Unit }, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -88,18 +89,20 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 runCatching { releaseControl.await() }
             }
             check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
-            repeat(15) { executor.executeData(keepOneSlot = true) { error("通常入力が実行されました") } }
-            val rejected = runCatching { executor.executeData(keepOneSlot = true) {} }
+            repeat(14) { executor.executeData(LiveSection.OTHER) { error("通常入力が実行されました") } }
+            val rejected = runCatching { executor.executeData(LiveSection.OTHER) {} }
             check(rejected.exceptionOrNull() is DataCapacityExceededException)
-            check(slots.availablePermits() == 1 && shared.availablePermits() == 0)
-            executor.executeData(keepOneSlot = false) { error("予約入力が実行されました") }
+            check(slots.availablePermits() == 2 && shared.availablePermits() == 0)
+            executor.executeData(LiveSection.NIT_ACTUAL) { error("NITが実行されました") }
+            check(runCatching { executor.executeData(LiveSection.NIT_ACTUAL) {} }.exceptionOrNull() is DataCapacityExceededException)
+            executor.executeData(LiveSection.SDT_ACTUAL) { error("予約入力が実行されました") }
             check(slots.availablePermits() == 0)
             check(runCatching { executor.executeData {} }.exceptionOrNull() is DataCapacityExceededException)
             check(executor.shutdownNow().size == 16)
-            check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
             // shutdown後は投入自体に失敗する。この場合もどちらの枠も消費しない。
-            check(runCatching { executor.executeData(keepOneSlot = true) {} }.isFailure)
-            check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+            check(runCatching { executor.executeData(LiveSection.OTHER) {} }.isFailure)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
         } finally {
             releaseControl.countDown()
             executor.shutdownNow()
@@ -141,7 +144,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
 
         fun post(
             generation: Long,
-            sdt: Boolean,
+            section: LiveSection,
             item: Int,
         ) {
             val rejected: () -> Unit = { drops.incrementAndGet() }
@@ -153,7 +156,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 controller,
                 "postOnControllerData",
                 ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
-                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, sdt),
+                ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
             )
@@ -166,25 +169,28 @@ class ControllerSerialExecutorReviewBoundaryTest {
                     started.countDown()
                     check(retune.await(WAIT_SECONDS, TimeUnit.SECONDS))
                     begin(8L, live = true)
-                    check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
                     // 後着した旧callbackも、予約枠を含む新世代のqueueに入れない。
-                    post(7L, sdt = true, item = -2)
-                    post(8L, sdt = true, item = 0)
-                    for (item in 1..15) post(8L, sdt = false, item = item)
-                    post(8L, sdt = true, item = 16)
-                    post(8L, sdt = false, item = 17)
+                    post(7L, LiveSection.SDT_ACTUAL, item = -2)
+                    post(8L, LiveSection.SDT_ACTUAL, item = 0)
+                    for (item in 1..14) post(8L, LiveSection.OTHER, item = item)
+                    post(8L, LiveSection.NIT_ACTUAL, item = 15)
+                    post(8L, LiveSection.SDT_ACTUAL, item = 16)
+                    post(8L, LiveSection.OTHER, item = 17)
                 }
             check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
-            repeat(16) { post(7L, sdt = oldLive && it == 15, item = -1) }
+            repeat(14) { post(7L, LiveSection.OTHER, item = -1) }
+            post(7L, LiveSection.SDT_ACTUAL, item = -1)
+            post(7L, LiveSection.NIT_ACTUAL, item = -1)
             check(drops.get() == 0L && slots.availablePermits() == 0)
-            check(shared.availablePermits() == if (oldLive) 0 else 15)
+            check(shared.availablePermits() == if (oldLive) 0 else 14)
             retune.countDown()
             result.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(finished.await(WAIT_SECONDS, TimeUnit.SECONDS))
             executor
                 .submitControl {
                     check(delivered == (0..15).toList())
-                    check(slots.availablePermits() == 16 && shared.availablePermits() == 15)
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
                 }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(drops.get() == 2L)
         } finally {

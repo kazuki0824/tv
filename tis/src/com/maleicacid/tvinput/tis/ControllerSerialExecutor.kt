@@ -18,8 +18,16 @@ internal class ControllerSerialExecutor(
     threadName: String,
     private val maxPendingDataTasks: Int = DEFAULT_MAX_PENDING_DATA_TASKS,
 ) : PrioritySerialExecutor(threadName, maxPendingDataTasks) {
-    // 残数の照会と取得を分けると、並行する通常入力が最後の1枠まで使える。
-    private val sharedSlots = Semaphore(maxPendingDataTasks - 1)
+    enum class LiveSection {
+        NIT_ACTUAL,
+        SDT_ACTUAL,
+        OTHER,
+    }
+
+    // それぞれのactualは専用枠を先に使う。重複や後続sectionは他方の専用枠を使わない。
+    private val sharedSlots = Semaphore((maxPendingDataTasks - RESERVED_ACTUAL_SLOTS).coerceAtLeast(0))
+    private val nitSlot = Semaphore(1)
+    private val sdtSlot = Semaphore(1)
     private val inFlightPeak = AtomicInteger()
     private val dataCapacityRejections = AtomicLong()
     private val dataTasksFinished = AtomicLong()
@@ -171,22 +179,29 @@ internal class ControllerSerialExecutor(
     fun executeData(command: Runnable) = acquireDataSlotAndEnqueue(command)
 
     fun executeData(
-        keepOneSlot: Boolean,
+        live: LiveSection?,
         command: Runnable,
     ) {
-        if (!keepOneSlot) return executeData(command)
-        if (!sharedSlots.tryAcquire()) {
+        val dedicated =
+            when (live) {
+                null -> return executeData(command)
+                LiveSection.OTHER -> null
+                LiveSection.NIT_ACTUAL -> nitSlot
+                LiveSection.SDT_ACTUAL -> sdtSlot
+            }
+        val acquired = dedicated?.takeIf { it.tryAcquire() } ?: sharedSlots.takeIf { it.tryAcquire() }
+        if (acquired == null) {
             onDataSlotsRejected(maxPendingDataTasks - pendingDataSlots.availablePermits())
             throw DataCapacityExceededException("予約分を除いたdata受付上限に達しました")
         }
         val release = {
             pendingDataSlots.release()
-            sharedSlots.release()
+            acquired.release()
         }
         // 投入失敗時の総枠は共通処理が返す。受理後は終了と未実行破棄の双方で両枠を返す。
         runCatching {
             acquireDataSlotAndEnqueue(command, onFinished = release, onDiscarded = release)
-        }.onFailure { sharedSlots.release() }.getOrThrow()
+        }.onFailure { acquired.release() }.getOrThrow()
     }
 
     fun <T> submitControl(
@@ -205,6 +220,7 @@ internal class ControllerSerialExecutor(
 
     private companion object {
         const val NANOS_PER_MICROSECOND = 1_000L
+        const val RESERVED_ACTUAL_SLOTS = 2
         const val DEFAULT_MAX_PENDING_DATA_TASKS = 1
     }
 }

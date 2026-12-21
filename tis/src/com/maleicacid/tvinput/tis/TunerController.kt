@@ -152,9 +152,17 @@ class TunerController(
         var started: Boolean = false,
     )
 
+    private enum class SectionReadFault {
+        MALFORMED,
+        OVERSIZED,
+        INCOMPLETE_DRAIN,
+        READ_ERROR,
+    }
+
     private class PendingSectionLoss(
         val filter: Filter,
         val tableId: Int?,
+        val fault: SectionReadFault?,
         var count: Int = 0,
         var lastDropNs: Long? = null,
     )
@@ -174,8 +182,9 @@ class TunerController(
 
         fun enqueueInputDeliveryLoss(
             filter: Filter,
-            tableId: Int?,
-            actual: Boolean,
+            tableId: Int? = null,
+            actual: Boolean = false,
+            fault: SectionReadFault? = null,
         ) {
             // transport診断が区別する表だけを別扱いし、同じFilterの他の拒否はまとめる。
             val diagnosticTable = if (actual || (pid == TsPid.SDT_BAT && tableId == SDT_OTHER)) tableId else null
@@ -183,8 +192,8 @@ class TunerController(
                 if (released || closing) return
                 val schedule = pendingLosses.isEmpty()
                 val loss =
-                    pendingLosses.firstOrNull { it.filter === filter && it.tableId == diagnosticTable }
-                        ?: PendingSectionLoss(filter, diagnosticTable).also { pendingLosses.add(it) }
+                    pendingLosses.firstOrNull { it.filter === filter && it.tableId == diagnosticTable && it.fault == fault }
+                        ?: PendingSectionLoss(filter, diagnosticTable, fault).also { pendingLosses.add(it) }
                 loss.count++
                 if (actual) loss.lastDropNs = System.nanoTime()
                 if (schedule) {
@@ -200,12 +209,15 @@ class TunerController(
 
         private fun recordPendingInputDeliveryLosses() {
             val losses = synchronized(pendingLosses) { pendingLosses.toList().also { pendingLosses.clear() } }
-            val ingest = sectionIngestController ?: return
             for (loss in losses) {
-                if (!released && isCurrentSectionFilter(pid, generation, loss.filter)) {
-                    if (ingest.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs)) {
-                        logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
-                    }
+                if (released || !isCurrentSectionFilter(pid, generation, loss.filter)) continue
+                if (loss.fault != null) {
+                    recordRejectedRead(pid, loss.fault, loss.count)
+                    continue
+                }
+                val ingest = sectionIngestController ?: continue
+                if (ingest.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs)) {
+                    logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
                 }
             }
         }
@@ -282,7 +294,7 @@ class TunerController(
     }
 
     private val sectionAdmissionLock = Any()
-    private var reserveSdtActualSlot = false
+    private var reserveActualSlots = false
 
     private val sectionExecutor =
         ControllerSerialExecutor(
@@ -322,15 +334,15 @@ class TunerController(
 
     private fun postOnControllerData(
         generation: Long,
-        isSdtActual: Boolean = false,
-        onRejected: () -> Unit = {},
+        section: ControllerSerialExecutor.LiveSection = ControllerSerialExecutor.LiveSection.OTHER,
+        onRejected: () -> Unit,
         block: () -> Unit,
     ) {
         if (released) return
         runCatching {
             synchronized(sectionAdmissionLock) {
                 if (generation != tuneGeneration) return
-                sectionExecutor.executeData(keepOneSlot = reserveSdtActualSlot && !isSdtActual) {
+                sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
                     if (!released) {
                         runCatching(block).onFailure { error ->
                             Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
@@ -1386,7 +1398,7 @@ class TunerController(
         // 最初のFilter.start前に旧世代の枠を返す。旧callbackは世代照合後に割り込めない。
         tuneGeneration = generation
         sectionExecutor.discardPendingSectionData()
-        reserveSdtActualSlot = reserveForLive
+        reserveActualSlots = reserveForLive
     }
 
     private fun initializeAcceptedTune(
@@ -1695,7 +1707,10 @@ class TunerController(
         when (SectionFilterPolicy.dataLengthDecision(length)) {
             SectionFilterPolicy.DataLengthDecision.MALFORMED -> {
                 runCatching {
-                    postOnControllerData(generation) {
+                    postOnControllerData(
+                        generation,
+                        onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.MALFORMED) },
+                    ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionMalformedDrop(pid, "dataLength=$length")
                     }
@@ -1705,7 +1720,11 @@ class TunerController(
             SectionFilterPolicy.DataLengthDecision.OVERSIZED -> {
                 val drained = drainSectionEventPayload(filter, length)
                 runCatching {
-                    postOnControllerData(generation) {
+                    val fault = if (drained == length) SectionReadFault.OVERSIZED else SectionReadFault.INCOMPLETE_DRAIN
+                    postOnControllerData(
+                        generation,
+                        onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = fault) },
+                    ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionOversizedDrop(pid, length)
                         if (drained != length) {
@@ -1735,7 +1754,10 @@ class TunerController(
         val readResult = runCatching { filter.read(section, 0, section.size.toLong()) }
         if (readResult.isFailure) {
             runCatching {
-                postOnControllerData(generation) {
+                postOnControllerData(
+                    generation,
+                    onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.READ_ERROR) },
+                ) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                     recordSectionReadError(
                         pid,
@@ -1764,13 +1786,18 @@ class TunerController(
         if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
-        val isSdtActual = pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt()
-        val actual = isSdtActual || (pid == TsPid.NIT && tableId == NIT_ACTUAL)
+        val input =
+            when {
+                pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt() -> ControllerSerialExecutor.LiveSection.SDT_ACTUAL
+                pid == TsPid.NIT && tableId == NIT_ACTUAL -> ControllerSerialExecutor.LiveSection.NIT_ACTUAL
+                else -> ControllerSerialExecutor.LiveSection.OTHER
+            }
+        val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
                 generation = generation,
-                isSdtActual = isSdtActual,
+                section = input,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual) },
             ) {
                 val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
@@ -1839,6 +1866,25 @@ class TunerController(
             }
         }
         return drained
+    }
+
+    // 不正な入力は解析対象外。通常枠が満杯でも原因別の件数を同一Filter内で集約して残す。
+    private fun recordRejectedRead(
+        pid: TsPid,
+        fault: SectionReadFault,
+        count: Int,
+    ) {
+        when (fault) {
+            SectionReadFault.MALFORMED -> sectionMalformedCounters[pid] = (sectionMalformedCounters[pid] ?: 0) + count
+            SectionReadFault.READ_ERROR -> sectionReadErrorCounters[pid] = (sectionReadErrorCounters[pid] ?: 0) + count
+            SectionReadFault.OVERSIZED, SectionReadFault.INCOMPLETE_DRAIN -> {
+                sectionOversizedCounters[pid] = (sectionOversizedCounters[pid] ?: 0) + count
+                if (fault == SectionReadFault.INCOMPLETE_DRAIN) {
+                    sectionReadErrorCounters[pid] = (sectionReadErrorCounters[pid] ?: 0) + count
+                }
+            }
+        }
+        Log.w(LogTags.TIS, "section 読取異常の診断を集約しました inputId=$inputId pid=$pid fault=$fault count=$count")
     }
 
     @Suppress("MaxLineLength")
