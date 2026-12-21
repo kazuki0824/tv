@@ -1,7 +1,9 @@
 package com.maleicacid.tvinput.tis
 
 import android.database.MatrixCursor
+import android.media.tv.TvContentRating
 import android.media.tv.TvContract
+import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribEventDescriptors
 import com.maleicacid.tvinput.aribsi.AribParentalRating
@@ -222,8 +224,36 @@ class CurrentProgramRatingResolverTest {
                 resolver.resolveDetailed(TvContract.buildChannelUri(7L), key, listOf(event), profile, now) as
                     CurrentProgramRatingResolver.ResolveResult.Ratings
             assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, result.ratingSet.source)
-            assertEquals(pending, resolver.hasUnpublishedScheduleRating(result.ratingSet, listOf(event), profile))
+            assertEquals(pending, resolver.unpublishedScheduleRating(result.ratingSet, listOf(event), profile) != null)
+            val savedPresent = result.ratingSet.copy(providerTableId = 0x4e)
+            assertEquals(null, resolver.unpublishedScheduleRating(savedPresent, listOf(event), profile))
+            if (storedRating == "ISDB_6") verifyUnratedReplacement(resolver, result.ratingSet, event)
         }
+    }
+
+    private fun verifyUnratedReplacement(
+        resolver: CurrentProgramRatingResolver,
+        stored: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+        event: AribEvent,
+    ) {
+        val profile = AribRatingMapper.BroadcastProfile.BS_CS
+        val unrated = event.copy(descriptors = AribEventDescriptors())
+        val replacement = unrated.copy(eventId = event.eventId + 1, startTimeMillis = event.startTimeMillis + 1_000L)
+        val next = resolver.unpublishedScheduleRating(stored, listOf(replacement), profile)
+        assertEquals(replacement.eventId, next?.eventId)
+        assertEquals(listOf(TvContentRating.UNRATED), next?.ratingsForBlocking())
+        assertEquals(null, resolver.unpublishedScheduleRating(stored, listOf(unrated), profile))
+        val programKey = ProviderDataBridge.buildProgramKey(event.serviceKey, event.eventId)
+        val window =
+            AribEpgUpdateWindow(
+                serviceKey = event.serviceKey,
+                windowStartMillis = event.startTimeMillis,
+                windowEndMillis = event.startTimeMillis + event.durationMillis,
+                validProgramStableIdentities = listOf(programKey),
+                deletionAuthoritative = true,
+            )
+        val cleared = resolver.unpublishedScheduleRating(stored, listOf(unrated), profile, listOf(window))
+        assertEquals(listOf(TvContentRating.UNRATED), cleared?.ratingsForBlocking())
     }
 
     @Test

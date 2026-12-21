@@ -992,10 +992,7 @@ class TvProviderWriter private constructor(
     ): Boolean {
         val programEnd = checkedProgramEndTimeMillis(program) ?: return false
         val key = programIdentity(program)
-        return windows.any { window ->
-            window.deletionAuthoritative && key in window.validProgramKeys &&
-                program.startTimeMillis < window.windowEndMs && programEnd > window.windowStartMs
-        }
+        return windows.any { it.authorizesProgram(key, program.startTimeMillis, programEnd) }
     }
 
     private fun programIdentity(program: ProgramRecord): String = ProviderDataBridge.buildProgramKey(program)
