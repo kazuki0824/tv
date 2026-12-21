@@ -1345,7 +1345,8 @@ class TunerController(
         if (canYield && releaseLowerPriorityEit(pid, currentSectionFilterObjectCount() - 1)) {
             filter = open()
         }
-        if (tuneAccepted && frontendLeaseType == FrontendSettings.TYPE_ISDBT && !isSetupCancelled()) {
+        // 必須PMTの再評価は媒体に依存しない。地上EITへの適用はSDT側で絞る。
+        if (tuneAccepted && !isSetupCancelled()) {
             if (filter == null) sectionPidsDeniedByTuner += pid else sectionPidsDeniedByTuner -= pid
         }
         return filter

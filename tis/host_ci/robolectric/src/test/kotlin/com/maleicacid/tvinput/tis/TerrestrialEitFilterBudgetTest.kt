@@ -8,6 +8,7 @@ import android.media.tv.tuner.filter.SectionEvent
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.satellite
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.Companion.terrestrial
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeFilter
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTrm
@@ -154,23 +155,55 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun scanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
-            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
-            val sdk = checkNotNull(NativeTuner.current)
-            sdk.sectionFilterCount = 16
-            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
-            var otherDemux = 9
-            sdk.sectionFilterCapacityReached = {
-                otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+        for (candidate in listOf(terrestrial(), satellite())) {
+            withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
+                check(tuner.tuneForScan(candidate, eitPfActualOnly = true) { engine.reset() }.success)
+                val sdk = checkNotNull(NativeTuner.current)
+                sdk.sectionFilterCount = 16
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                var otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size } - 1
+                var openAttempts = 0
+                sdk.sectionFilterCapacityReached = {
+                    openAttempts++
+                    otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+                }
+                val pat = filters.getValue(TsPid.PAT).single()
+                deliver(tuner, pat, PAT_TWO)
+                val first = filters.getValue(TsPid(0x101)).single()
+                check(TsPid(0x102) !in filters)
+                val attemptsBeforeRecovery = openAttempts
+                otherDemux = 0
+                deliver(tuner, pat, PAT_TWO)
+                check(openAttempts == attemptsBeforeRecovery + 1)
+                check(filters.getValue(TsPid(0x101)).single() === first)
+                val second = filters.getValue(TsPid(0x102)).single()
+                val attemptsAfterRecovery = openAttempts
+                deliver(tuner, pat, PAT_TWO)
+                check(filters.getValue(TsPid(0x102)).single() === second)
+                check(openAttempts == attemptsAfterRecovery)
             }
+        }
+    }
+
+    @Test
+    fun satellitePmtStartFailureDoesNotRetryOnPat() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
+            check(tuner.tuneForScan(satellite(), eitPfActualOnly = true) { engine.reset() }.success)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             val pat = filters.getValue(TsPid.PAT).single()
-            deliver(tuner, pat, PAT_TWO)
-            val first = filters.getValue(TsPid(0x101)).single()
-            check(TsPid(0x102) !in filters)
-            otherDemux = 0
-            deliver(tuner, pat, PAT_TWO)
-            check(filters.getValue(TsPid(0x101)).single() === first)
-            check(TsPid(0x102) in filters)
+            var starts = 0
+            NativeFilter.onStart = {
+                starts++
+                error("PMTの開始失敗")
+            }
+            try {
+                deliver(tuner, pat, PAT_ONE)
+                check(starts == 1 && TsPid(0x101) !in filters)
+                deliver(tuner, pat, PAT_ONE)
+                check(starts == 1 && TsPid(0x101) !in filters)
+            } finally {
+                NativeFilter.onStart = null
+            }
         }
     }
 
