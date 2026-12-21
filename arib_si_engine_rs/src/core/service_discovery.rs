@@ -3296,17 +3296,38 @@ mod tests {
         };
         let local = nit(0x7fe0);
         let conflicting = nit(0x7fe1);
-        let sections = [(0, &pat), (0x100, &pmt), (0x11, &sdt), (0x10, &local), (0x10, &conflicting)];
-        for order in [sections, [sections[4], sections[3], sections[2], sections[0], sections[1]]] {
+        let sections = [
+            (0, &pat),
+            (0x100, &pmt),
+            (0x11, &sdt),
+            (0x10, &local),
+            (0x10, &conflicting),
+        ];
+        for order in [
+            sections,
+            [
+                sections[4],
+                sections[3],
+                sections[2],
+                sections[0],
+                sections[1],
+            ],
+        ] {
             let mut collector = ServiceDiscoveryCollector::default();
             for (pid, section) in order {
                 collector.push_section(pid, section);
             }
             let state = collector.state();
             assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
-            assert_eq!(state.snapshot.pmt_pids_by_service[0].original_network_id, 0x7fe0);
-            let service = state.semantic_facts_by_service.iter()
-                .find(|service| service.service_id == 1).unwrap();
+            assert_eq!(
+                state.snapshot.pmt_pids_by_service[0].original_network_id,
+                0x7fe0
+            );
+            let service = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|service| service.service_id == 1)
+                .unwrap();
             assert!(service.pmt_parsed && service.missing_components.is_empty());
         }
     }

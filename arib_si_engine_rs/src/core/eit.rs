@@ -784,6 +784,40 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn satellite_item_xcs_overflow_leaves_the_continuation_diagnostic() {
+        use crate::descriptors::extended_item;
+        let tail = [b"\x9b0 f\xa2\x9b1 f".as_slice(), &[0xa2; 99], b"\xf4"].concat();
+        for onid in [4, 6, 7] {
+            for last in [0xa2, 0xf4] {
+                let mut head = vec![0xa2; 100];
+                head.push(last);
+                let bytes = extended_event_section(
+                    onid,
+                    &[
+                        extended_item(0x01, b"jpn", b"\x0eA", &head),
+                        extended_item(0x11, b"jpn", b"", &tail),
+                    ]
+                    .concat(),
+                );
+                assert!(section_crc_valid(&bytes));
+                let facts = parse_eit_section_facts(H_EIT_PID, &bytes);
+                let decoded = &facts.events[0].descriptors;
+                assert!(decoded.incomplete_extended_languages.contains("jpn"));
+                assert!(decoded.extended_items.is_empty());
+                assert!(
+                    decoded.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.message.contains("offset:209")
+                            && diagnostic.message.contains("replacement_count=1")
+                            && !diagnostic.message.contains("offset:100 ")
+                    }),
+                    "{:?}",
+                    decoded.diagnostics
+                );
+            }
+        }
+    }
+
+    #[test]
     fn satellite_item_suppresses_overflow_without_losing_symbol_boundaries_or_state() {
         use crate::descriptors::extended_item;
         let hundredth = [b"?M".repeat(99).as_slice(), &[0xa2]].concat();

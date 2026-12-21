@@ -140,7 +140,10 @@ impl ScheduleDetailSourceV1 {
         let complete = self.confirmed_complete_language(language);
         match self.present_language_cycles.get(language) {
             Some(&cycle) if complete.map_or(true, |fact| cycle >= fact.cycle) => {
-                Some(ScheduleLanguageObservationV1 { cycle, present: true })
+                Some(ScheduleLanguageObservationV1 {
+                    cycle,
+                    present: true,
+                })
             }
             _ => complete,
         }
@@ -179,9 +182,10 @@ impl ScheduleDetailSourceV1 {
             let confirmed = present_cycles.entry(language.clone()).or_insert(*cycle);
             *confirmed = (*confirmed).max(*cycle);
         }
-        if incoming.cycle().is_some_and(|cycle| {
-            self.cycle().map_or(true, |current| cycle >= current)
-        }) {
+        if incoming
+            .cycle()
+            .is_some_and(|cycle| self.cycle().map_or(true, |current| cycle >= current))
+        {
             let mut newer = incoming.clone();
             newer.fill_undecoded_languages(self);
             *self = newer;
@@ -196,9 +200,11 @@ impl ScheduleDetailSourceV1 {
     }
 
     fn valid_coverage(&self) -> bool {
-        if !self.present_language_cycles.iter().all(|(language, cycle)| {
-            valid_iso639(language) && (-31..=0).contains(cycle)
-        }) {
+        if !self
+            .present_language_cycles
+            .iter()
+            .all(|(language, cycle)| valid_iso639(language) && (-31..=0).contains(cycle))
+        {
             return false;
         }
         let Some(cycle) = self.cycle() else {
@@ -3382,11 +3388,16 @@ mod provider_data_tests {
             for (family, other) in [(0x58, 0x68), (0x68, 0x58)] {
                 let at = |mut request: serde_json::Value, table, section| {
                     request["observedScheduleDetails"][0]["tableId"] = serde_json::json!(table);
-                    request["observedScheduleDetails"][0]["sectionNumber"] = serde_json::json!(section);
+                    request["observedScheduleDetails"][0]["sectionNumber"] =
+                        serde_json::json!(section);
                     request
                 };
                 let old = at(request(&old_japanese), family + 1, 0);
-                let mixed = at(request(&[new_japanese.as_slice(), &unknown].concat()), family, 192);
+                let mixed = at(
+                    request(&[new_japanese.as_slice(), &unknown].concat()),
+                    family,
+                    192,
+                );
                 let same_detail = at(request(&new_japanese), other, 192);
                 let mut saved = build_schedule_fixture(&old, None);
                 assert!(saved.success, "{saved:?}");

@@ -639,7 +639,11 @@ fn decode_arib_string_from_state(
                                 remaining_line_breaks = budget.line_breaks;
                                 index = graphic_end + length;
                                 if budget.width_exceeded {
-                                    hidden_from = Some(if clipped_at_boundary { token_start } else { index });
+                                    hidden_from = Some(if clipped_at_boundary {
+                                        token_start
+                                    } else {
+                                        index
+                                    });
                                 }
                                 if budget.line_breaks_exceeded {
                                     line_breaks_exceeded = true;
@@ -1437,9 +1441,19 @@ mod tests {
                 reset_width_at: Some(prefix.len()),
                 ..AribTextLimits::default()
             };
-            let (text, diagnostic) =
-                decode_arib_string_lossy_with_limits(&[&prefix, continuation.as_slice()].concat(), limits);
-            assert_eq!(text, format!("{}{}{}�", "あ".repeat(printed), if printed == 99 { " " } else { "" }, "あ".repeat(99)));
+            let (text, diagnostic) = decode_arib_string_lossy_with_limits(
+                &[&prefix, continuation.as_slice()].concat(),
+                limits,
+            );
+            assert_eq!(
+                text,
+                format!(
+                    "{}{}{}�",
+                    "あ".repeat(printed),
+                    if printed == 99 { " " } else { "" },
+                    "あ".repeat(99)
+                )
+            );
             assert_eq!(diagnostic.replacement_count, 1);
             assert_eq!(diagnostic.entries.len(), 1);
             assert_eq!(diagnostic.entries[0].offset, prefix.len() + 108);
