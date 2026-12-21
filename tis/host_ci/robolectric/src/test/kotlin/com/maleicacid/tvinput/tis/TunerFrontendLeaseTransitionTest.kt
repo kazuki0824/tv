@@ -1212,9 +1212,11 @@ private fun assertSdtLossBatches(
     check(count("sectionMalformedCounters") == 1)
     check(count("sectionOversizedCounters") == 1)
     check(count("sectionReadErrorCounters") == 2)
-    check(ingest.inputDeliveryLossCount == 513)
+    // 最初の1件と512件のバーストに、通常長で読取例外と受付拒否が重なる1件を加える。
+    check(ingest.inputDeliveryLossCount == 514)
     val diagnostic = ingest.sdtDeliveryDiagnostic()
-    check("sdtPidDropped=513" in diagnostic)
+    check("sdtPidDropped=514" in diagnostic)
+    // 読取結果が得られていない例外は表種別へ帰属させない。
     check("sdtActualDropped=257 sdtOtherDropped=256" in diagnostic)
     check(ShadowLog.getLogsForTag(LogTags.TIS).count { it.msg.startsWith("SI_ACTUAL_DELIVERY_LOSS ") } == 1)
 }
