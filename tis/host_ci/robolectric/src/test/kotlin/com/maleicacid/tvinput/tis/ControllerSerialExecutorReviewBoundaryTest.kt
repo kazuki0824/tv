@@ -94,7 +94,8 @@ class ControllerSerialExecutorReviewBoundaryTest {
             check(rejected.exceptionOrNull() is DataCapacityExceededException)
             check(slots.availablePermits() == 2 && shared.availablePermits() == 0)
             executor.executeData(LiveSection.NIT_ACTUAL) { error("NITが実行されました") }
-            check(runCatching { executor.executeData(LiveSection.NIT_ACTUAL) {} }.exceptionOrNull() is DataCapacityExceededException)
+            val duplicate = runCatching { executor.executeData(LiveSection.NIT_ACTUAL) {} }
+            check(duplicate.exceptionOrNull() is DataCapacityExceededException)
             executor.executeData(LiveSection.SDT_ACTUAL) { error("予約入力が実行されました") }
             check(slots.availablePermits() == 0)
             check(runCatching { executor.executeData {} }.exceptionOrNull() is DataCapacityExceededException)

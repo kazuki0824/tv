@@ -1638,11 +1638,7 @@ class RealTsHalSiIntegrationTest {
                     awaitIdle(owner)
                     // 現行Filterへの診断帰属はowner再開後に検査する。
                     assertEquals(expectedLoss, (ingest.inputDeliveryLossCount - initialLoss).toLong())
-                    assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
-                    val network = ingest.diagnostics().single { it.tableId == 0x40 && it.status == SiStatus.OK }
-                    assertEquals(1, network.acceptedCount)
-                    val actual = ingest.diagnostics().single { it.tableId == 0x42 && it.status == SiStatus.OK }
-                    assertEquals(1, actual.acceptedCount)
+                    verifyActualAdmission(ingest)
                     check(!collectionComplete(engine))
                 }
                 if (section.pid !in required) continue
@@ -1673,6 +1669,15 @@ class RealTsHalSiIntegrationTest {
                 "live generation=${tune.generation} pid=$pid version=$version section=${section.bytes[6]} " +
                     "rejectedMs=$rejectedMs acceptedMs=$acceptedMs\n",
             )
+        }
+    }
+
+    private fun verifyActualAdmission(ingest: SectionIngestController) {
+        assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
+        assertTrue(ingest.nitDeliveryDiagnostic().contains("nitActualDropped=1"))
+        for (table in listOf(0x40, 0x42)) {
+            val actual = ingest.diagnostics().single { it.tableId == table && it.status == SiStatus.OK }
+            assertEquals(1, actual.acceptedCount)
         }
     }
 

@@ -1206,6 +1206,7 @@ private fun assertSdtLossBatches(
     currentBurst.get(5, TimeUnit.SECONDS)
 
     check(controller.currentGeneration() == generation)
+
     // 交換済みFilterの異常は含めない。過大payloadの排出不足は読取失敗も1件増やす。
     fun count(field: String) = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, field)[pid]
     check(count("sectionMalformedCounters") == 1)

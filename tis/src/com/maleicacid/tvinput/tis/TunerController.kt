@@ -211,12 +211,10 @@ class TunerController(
             val losses = synchronized(pendingLosses) { pendingLosses.toList().also { pendingLosses.clear() } }
             for (loss in losses) {
                 if (released || !isCurrentSectionFilter(pid, generation, loss.filter)) continue
+                val ingest = sectionIngestController
                 if (loss.fault != null) {
                     recordRejectedRead(pid, loss.fault, loss.count)
-                    continue
-                }
-                val ingest = sectionIngestController ?: continue
-                if (ingest.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs)) {
+                } else if (ingest?.recordInputDeliveryLoss(pid, loss.tableId, loss.count, loss.lastDropNs) == true) {
                     logFirstActualDeliveryLoss(ingest.actualDeliveryLossDiagnostic(), generation)
                 }
             }
@@ -1775,6 +1773,16 @@ class TunerController(
         )
     }
 
+    private fun liveSection(
+        pid: TsPid,
+        tableId: Int?,
+    ): ControllerSerialExecutor.LiveSection =
+        when {
+            pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt() -> ControllerSerialExecutor.LiveSection.SDT_ACTUAL
+            pid == TsPid.NIT && tableId == NIT_ACTUAL -> ControllerSerialExecutor.LiveSection.NIT_ACTUAL
+            else -> ControllerSerialExecutor.LiveSection.OTHER
+        }
+
     private fun deliverSectionRead(
         filter: Filter,
         section: ByteArray,
@@ -1786,12 +1794,7 @@ class TunerController(
         if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
-        val input =
-            when {
-                pid == TsPid.SDT_BAT && tableId == SDT_ACTUAL.toInt() -> ControllerSerialExecutor.LiveSection.SDT_ACTUAL
-                pid == TsPid.NIT && tableId == NIT_ACTUAL -> ControllerSerialExecutor.LiveSection.NIT_ACTUAL
-                else -> ControllerSerialExecutor.LiveSection.OTHER
-            }
+        val input = liveSection(pid, tableId)
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
@@ -1875,8 +1878,14 @@ class TunerController(
         count: Int,
     ) {
         when (fault) {
-            SectionReadFault.MALFORMED -> sectionMalformedCounters[pid] = (sectionMalformedCounters[pid] ?: 0) + count
-            SectionReadFault.READ_ERROR -> sectionReadErrorCounters[pid] = (sectionReadErrorCounters[pid] ?: 0) + count
+            SectionReadFault.MALFORMED -> {
+                sectionMalformedCounters[pid] = (sectionMalformedCounters[pid] ?: 0) + count
+            }
+
+            SectionReadFault.READ_ERROR -> {
+                sectionReadErrorCounters[pid] = (sectionReadErrorCounters[pid] ?: 0) + count
+            }
+
             SectionReadFault.OVERSIZED, SectionReadFault.INCOMPLETE_DRAIN -> {
                 sectionOversizedCounters[pid] = (sectionOversizedCounters[pid] ?: 0) + count
                 if (fault == SectionReadFault.INCOMPLETE_DRAIN) {
