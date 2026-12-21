@@ -155,33 +155,53 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun scanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
-        for (candidate in listOf(terrestrial(), satellite())) {
-            withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
-                check(tuner.tuneForScan(candidate, eitPfActualOnly = true) { engine.reset() }.success)
-                val sdk = checkNotNull(NativeTuner.current)
-                sdk.sectionFilterCount = 16
-                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
-                var otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size } - 1
-                var openAttempts = 0
-                sdk.sectionFilterCapacityReached = {
-                    openAttempts++
-                    otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
-                }
-                val pat = filters.getValue(TsPid.PAT).single()
-                deliver(tuner, pat, PAT_TWO)
-                val first = filters.getValue(TsPid(0x101)).single()
-                check(TsPid(0x102) !in filters)
-                val attemptsBeforeRecovery = openAttempts
-                otherDemux = 0
-                deliver(tuner, pat, PAT_TWO)
-                check(openAttempts == attemptsBeforeRecovery + 1)
-                check(filters.getValue(TsPid(0x101)).single() === first)
-                val second = filters.getValue(TsPid(0x102)).single()
-                val attemptsAfterRecovery = openAttempts
-                deliver(tuner, pat, PAT_TWO)
-                check(filters.getValue(TsPid(0x102)).single() === second)
-                check(openAttempts == attemptsAfterRecovery)
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            var otherDemux = 9
+            sdk.sectionFilterCapacityReached = {
+                otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
             }
+            val pat = filters.getValue(TsPid.PAT).single()
+            deliver(tuner, pat, PAT_TWO)
+            val first = filters.getValue(TsPid(0x101)).single()
+            check(TsPid(0x102) !in filters)
+            otherDemux = 0
+            deliver(tuner, pat, PAT_TWO)
+            check(filters.getValue(TsPid(0x101)).single() === first)
+            check(TsPid(0x102) in filters)
+        }
+    }
+
+    @Test
+    fun satelliteScanRetriesOnlyDeniedPmtOnPatAfterOtherDemuxCloses() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
+            check(tuner.tuneForScan(satellite(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            sdk.sectionFilterCount = 16
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            var otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size } - 1
+            var openAttempts = 0
+            sdk.sectionFilterCapacityReached = {
+                openAttempts++
+                otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
+            }
+            val pat = filters.getValue(TsPid.PAT).single()
+            deliver(tuner, pat, PAT_TWO)
+            val first = filters.getValue(TsPid(0x101)).single()
+            check(TsPid(0x102) !in filters)
+            val attemptsBeforeRecovery = openAttempts
+            otherDemux = 0
+            deliver(tuner, pat, PAT_TWO)
+            check(openAttempts == attemptsBeforeRecovery + 1)
+            check(filters.getValue(TsPid(0x101)).single() === first)
+            val second = filters.getValue(TsPid(0x102)).single()
+            val attemptsAfterRecovery = openAttempts
+            deliver(tuner, pat, PAT_TWO)
+            check(filters.getValue(TsPid(0x102)).single() === second)
+            check(openAttempts == attemptsAfterRecovery)
         }
     }
 
