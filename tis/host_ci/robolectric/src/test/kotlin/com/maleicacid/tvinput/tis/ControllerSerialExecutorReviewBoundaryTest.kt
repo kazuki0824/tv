@@ -77,6 +77,30 @@ class ControllerSerialExecutorReviewBoundaryTest {
     }
 
     @Test
+    fun aSecondActualCanUseSharedCapacityInEitherOrder() {
+        for ((first, other) in listOf(LiveSection.NIT_ACTUAL to LiveSection.SDT_ACTUAL, LiveSection.SDT_ACTUAL to LiveSection.NIT_ACTUAL)) {
+            val executor = ControllerSerialExecutor("actual-shared-boundary", maxPendingDataTasks = 16)
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            try {
+                executor.executeControl {
+                    started.countDown()
+                    runCatching { release.await() }
+                }
+                check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                repeat(2) { executor.executeData(first) {} }
+                repeat(13) { executor.executeData(LiveSection.OTHER) {} }
+                check(runCatching { executor.executeData(first) {} }.exceptionOrNull() is DataCapacityExceededException)
+                executor.executeData(other) {}
+                check(executor.shutdownNow().size == 16)
+            } finally {
+                executor.shutdownNow()
+                release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun controllerSectionBurstAdmissionRemainsBoundedWithoutHardwareCapacityHeuristic() {
         val executor = ControllerSerialExecutor("section-admission-boundary", maxPendingDataTasks = 16)
         val started = CountDownLatch(1)
