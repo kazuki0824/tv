@@ -307,8 +307,13 @@ class CurrentProgramRatingResolver internal constructor(
         ratingProfile: AribRatingMapper.BroadcastProfile,
     ): Boolean {
         val scheduled =
-            fromLatestEit(current.serviceKey, latestEvents, ratingProfile, System.currentTimeMillis(), pfNotBroadcast = true)
-                ?: return false
+            fromLatestEit(
+                current.serviceKey,
+                latestEvents,
+                ratingProfile,
+                System.currentTimeMillis(),
+                pfNotBroadcast = true,
+            ) ?: return false
         val ratings = scheduled.ratingsForBlocking()
         return ratings.any { it != TvContentRating.UNRATED } && ratings.toSet() != current.ratingsForBlocking().toSet()
     }
