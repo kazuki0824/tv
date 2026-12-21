@@ -442,6 +442,10 @@ fn decode_arib_string_from_state(
                 reset_width_at = None;
             }
         }
+        if remaining_width == 0 && reset_width_at.is_some() {
+            // 継続へ呼出状態は渡すが、残幅を使い切った後の制御を先頭記述子の診断へ含めない。
+            hidden_from.get_or_insert(index);
+        }
         if reset_width_at.is_none() && (remaining_width == 0 || hidden_from.is_some()) {
             break;
         }
@@ -1459,6 +1463,33 @@ mod tests {
             assert_eq!(diagnostic.replacement_count, 1);
             assert_eq!(diagnostic.entries.len(), 1);
             assert_eq!(diagnostic.entries[0].offset, prefix.len() + 108);
+        }
+    }
+
+    #[test]
+    fn width_exhaustion_clips_diagnostics_before_continuation_controls() {
+        for graphic in [b"\xf4".as_slice(), b"$|", b"\x19\x74"] {
+            for controls in [b"\x9b1 X".as_slice(), b"\x9b2 X", b"\xa3"] {
+                let mut bytes = vec![0xa2; 99];
+                bytes.extend(graphic);
+                bytes.extend(controls);
+                let boundary = bytes.len();
+                bytes.push(0x0f);
+                let limits = AribTextLimits {
+                    standard_chars: 100,
+                    ..AribTextLimits::default()
+                };
+                let (_, standalone) = decode_arib_string_lossy_with_limits(&bytes, limits);
+                let (_, continued) = decode_arib_string_lossy_with_limits(
+                    &bytes,
+                    AribTextLimits {
+                        reset_width_at: Some(boundary),
+                        ..limits
+                    },
+                );
+                assert_eq!(standalone.entries.len(), 1);
+                assert_eq!(continued.entries, standalone.entries);
+            }
         }
     }
 
