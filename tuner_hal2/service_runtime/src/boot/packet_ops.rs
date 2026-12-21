@@ -318,7 +318,10 @@ impl TunerServiceRuntime {
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
                 .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
-            (now, packet.and_then(|p| crate::FrontendPacketHeader::parse(p)))
+            (
+                now,
+                packet.and_then(|p| crate::FrontendPacketHeader::parse(p)),
+            )
         };
         #[cfg(target_os = "android")]
         if let Some(demux) = self.registry.demux_runtime_mut(DemuxRuntimeId(demux_id)) {
