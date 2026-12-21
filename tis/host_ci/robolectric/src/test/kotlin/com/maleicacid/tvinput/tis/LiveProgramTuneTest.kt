@@ -51,6 +51,7 @@ import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -1526,6 +1527,7 @@ class LiveProgramTuneTest {
     @Test(timeout = 60_000)
     fun initialSectionDenialRollsBackAndOnlyCurrentTuneRetriesOnce() {
         for (action in AfterDenial.entries) verifyInitialDenial(action)
+        for (returned in listOf(false, true)) verifyReleaseWhileRetryWaitsForAdmission(returned)
     }
 
     @Test(timeout = 60_000)
@@ -1960,6 +1962,54 @@ class LiveProgramTuneTest {
         }
     }
 
+    private fun verifyReleaseWhileRetryWaitsForAdmission(returned: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("overlap")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, "overlap", "release-during-admission")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val lock = ReflectionHelpers.getField<Any>(session, "tuneRequestLock")
+        val entered = CompletableFuture<Thread>()
+        val unknown = countUnknownNotifications(session)
+        val denied = TunerController.SectionOpenDenied(TsPid.TDT, System.nanoTime())
+        val timeout = if (returned) null else java.util.concurrent.TimeoutException()
+        val attempts = AtomicInteger()
+        TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = { attempts.incrementAndGet() }
+        try {
+            synchronized(lock) {
+                owner.executeControl {
+                    entered.complete(Thread.currentThread())
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "completeFilterRetry",
+                        ClassParameter.from(Uri::class.java, TvContract.buildChannelUri(2L)),
+                        ClassParameter.from(TunerController.SectionOpenDenied::class.java, denied),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, returned),
+                        ClassParameter.from(Throwable::class.java, timeout),
+                    )
+                }
+                val thread = entered.get(5, TimeUnit.SECONDS)
+                val start = System.nanoTime()
+                while (thread.state != Thread.State.BLOCKED && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+                    Thread.yield()
+                }
+                check(thread.state == Thread.State.BLOCKED)
+                session.onRelease()
+            }
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+            org.robolectric.Shadows
+                .shadowOf(android.os.Looper.getMainLooper())
+                .idle()
+            check(attempts.get() == 0)
+            check(unknown.get() == 0)
+            check(denied.suppressed.isEmpty())
+        } finally {
+            TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
+            session.releaseAndAwait()
+        }
+    }
+
     private enum class AfterDenial {
         RETRY,
         REPLACE,
@@ -1971,6 +2021,7 @@ class LiveProgramTuneTest {
         REPLACE_DURING_RETRY,
         RETRY_TUNE_REJECTED,
         REPLACE_DURING_REJECTED_RETRY,
+        RELEASE_DURING_REJECTED_RETRY,
         REPLACE_DURING_RETRY_CONFIGURE_FAILURE,
         REPLACE_DURING_RETRY_RECLAIM,
         REPLACE_DURING_RETRY_START_FAILURE,
@@ -2024,11 +2075,12 @@ class LiveProgramTuneTest {
             val heldAttempt =
                 when {
                     action == AfterDenial.REPLACE_DURING_INITIAL_DENIAL -> 1
-                    replaceDuringRetry -> 2
+                    replaceDuringRetry || action == AfterDenial.RELEASE_DURING_REJECTED_RETRY -> 2
                     else -> null
                 }
             val retryTuneRejected =
-                action == AfterDenial.RETRY_TUNE_REJECTED || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY
+                action == AfterDenial.RETRY_TUNE_REJECTED || action == AfterDenial.REPLACE_DURING_REJECTED_RETRY ||
+                    action == AfterDenial.RELEASE_DURING_REJECTED_RETRY
             val unknownNotifications = if (retryTuneRejected) countUnknownNotifications(session) else null
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = {
                 val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
@@ -2133,7 +2185,13 @@ class LiveProgramTuneTest {
             if (action == AfterDenial.REPLACE_AFTER_TIMEOUT) replaceAfterQueuedTimeout(session, owner)
             resume.countDown()
             check(oldOwner.awaitTermination(5, TimeUnit.SECONDS))
-            if (replaceDuringRetry) {
+            if (action == AfterDenial.RELEASE_DURING_REJECTED_RETRY) {
+                check(retryEntered.await(5, TimeUnit.SECONDS))
+                session.onRelease()
+                retryResume.countDown()
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                check(attempts.get() == 2)
+            } else if (replaceDuringRetry) {
                 check(retryEntered.await(5, TimeUnit.SECONDS))
                 check(session.onTune(TvContract.buildChannelUri(1L)))
                 retryResume.countDown()
