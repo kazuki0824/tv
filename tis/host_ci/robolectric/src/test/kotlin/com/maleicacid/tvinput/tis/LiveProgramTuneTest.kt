@@ -38,6 +38,7 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.db.ProgramRecord
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -312,6 +313,7 @@ class LiveProgramTuneTest {
     @Test(timeout = 60_000)
     fun publicationCompletionReevaluatesBlockedUnratedProgram() {
         for (publication in RatingPublication.entries) verifyPublicationRating(publication)
+        verifyPublicationRating(RatingPublication.NEW_PROGRAM, blockRated = true)
         verifyUnrelatedProviderNotificationWithParentalControlsDisabled()
         for (replacement in RatingReplacement.entries) {
             for (blockRated in listOf(false, true)) {
@@ -320,7 +322,7 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE }
+    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE, NEW_PROGRAM }
 
     private enum class RatingReplacement { RETUNE, NEW_SESSION }
 
@@ -335,6 +337,7 @@ class LiveProgramTuneTest {
         val fromUnknown = publication == RatingPublication.UNKNOWN
         val videoUpdate = publication == RatingPublication.VIDEO
         val fillDataQueue = publication == RatingPublication.FULL_QUEUE
+        val newProgram = publication == RatingPublication.NEW_PROGRAM
         val application = RuntimeEnvironment.getApplication()
         val provider =
             ChannelOnlyProvider("rating").apply {
@@ -433,6 +436,7 @@ class LiveProgramTuneTest {
                         semanticFactsByServiceKey = mapOf(key to facts),
                     )
                 ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+                if (newProgram) allowPreviousProgramWhileWaitingForReplacement(session, provider, event, surface)
                 ReflectionHelpers.setField(
                     session,
                     "latestLiveSnapshot",
@@ -467,7 +471,11 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    check(access == if (blockRated) "UNKNOWN" else "BLOCKED")
+                    check(access == if (blockRated || newProgram) "UNKNOWN" else "BLOCKED")
+                    if (newProgram) {
+                        val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                        check(state == PlaybackStartState.Stopped)
+                    }
                 }
                 if (videoUpdate) {
                     provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
@@ -498,6 +506,18 @@ class LiveProgramTuneTest {
                 }
             }
             check(blocked.await(5, TimeUnit.SECONDS))
+            if (newProgram) {
+                owner.callControl(5_000L) {
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                    )
+                    check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "UNKNOWN")
+                    provider.ratingRow = null
+                }
+            }
             val currentOwner =
                 if (replacement == null) {
                     owner
@@ -554,7 +574,7 @@ class LiveProgramTuneTest {
                     val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
                     check(state == PlaybackStartState.Stopped)
                 }
-                if (fromUnknown) {
+                if (fromUnknown || (newProgram && !blockRated)) {
                     val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
                     check("START_RESULT" in diagnostic) { diagnostic }
                 }
@@ -571,6 +591,49 @@ class LiveProgramTuneTest {
             surface.release()
             texture.release()
         }
+    }
+
+    private fun allowPreviousProgramWhileWaitingForReplacement(
+        session: MaleicacidLiveSession,
+        provider: ChannelOnlyProvider,
+        replacement: AribEvent,
+        surface: android.view.Surface,
+    ) {
+        val key = replacement.serviceKey
+        val priorId = replacement.eventId + 1
+        val priorStart = replacement.startTimeMillis - 60_000L
+        val priorEnd = replacement.startTimeMillis + replacement.durationMillis
+        val record =
+            ProgramRecord(
+                key,
+                priorId,
+                ProviderDataBridge.buildProgramKey(key, priorId),
+                priorStart,
+                priorEnd - priorStart,
+                "前の番組",
+                "",
+                source = replacement.source,
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val encoded = ProviderDataBridge.buildProgramProviderData(record) as ProviderDataBridge.Success
+        provider.ratingRow =
+            ContentValues().apply {
+                put(TvContract.Programs.COLUMN_EVENT_ID, priorId)
+                put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, priorStart)
+                put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, priorEnd)
+                put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/ISDB_6")
+                put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
+            }
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "reevaluateParentalControls",
+            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+        )
+        check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
+        ReflectionHelpers.setField(session, "surface", surface)
+        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
     }
 
     private fun verifyUnrelatedProviderNotificationWithParentalControlsDisabled() {

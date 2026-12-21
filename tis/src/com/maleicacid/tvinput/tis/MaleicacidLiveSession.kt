@@ -148,6 +148,7 @@ class MaleicacidLiveSession(
     private var unblockExpiryTask: Runnable? = null
     private var lastParentalAccessState: ParentalAccessState = ParentalAccessState.UNKNOWN
     private var lastBlockedRating: TvContentRating? = null
+    private var lastAllowedProgram: CurrentProgramRatingResolver.CurrentProgramRatingSet? = null
 
     private enum class ParentalAccessState { UNKNOWN, ALLOWED, BLOCKED }
 
@@ -157,6 +158,8 @@ class MaleicacidLiveSession(
         ) : ContentAccessDecision()
 
         object Allow : ContentAccessDecision()
+
+        object AwaitCurrentRating : ContentAccessDecision()
 
         data class HoldPrevious(
             val reason: String,
@@ -582,6 +585,7 @@ class MaleicacidLiveSession(
         clearTemporaryUnblocks()
         lastParentalAccessState = ParentalAccessState.UNKNOWN
         lastBlockedRating = null
+        lastAllowedProgram = null
         registerProgramProviderObserver()
         preferredAudioTrackId = null
         audioFallbackDisabled = false
@@ -758,6 +762,11 @@ class MaleicacidLiveSession(
 
             ContentAccessDecision.Allow -> {
                 notifyAllowedContent()
+            }
+
+            ContentAccessDecision.AwaitCurrentRating -> {
+                pauseForCurrentRating()
+                return false
             }
 
             is ContentAccessDecision.HoldPrevious -> {
@@ -1324,6 +1333,10 @@ class MaleicacidLiveSession(
                 notifyVideoAvailable()
             }
 
+            ContentAccessDecision.AwaitCurrentRating -> {
+                pauseForCurrentRating()
+            }
+
             is ContentAccessDecision.HoldPrevious -> {
                 holdPreviousParentalAccessState(decision.reason)
                 if (lastParentalAccessState == ParentalAccessState.ALLOWED) notifyVideoAvailable()
@@ -1530,6 +1543,28 @@ class MaleicacidLiveSession(
 
     private fun stopPlaybackForBlockedContent(rating: TvContentRating) {
         notifyContentBlocked(rating)
+        stopPlaybackForContentAccess()
+    }
+
+    private fun pauseForCurrentRating() {
+        val active =
+            when (playbackState) {
+                is PlaybackStartState.Started,
+                is PlaybackStartState.WaitingFirstOutput,
+                is PlaybackStartState.Starting,
+                -> true
+
+                else -> false
+            }
+        if (active || playbackRetryTask != null) stopPlaybackForContentAccess()
+        notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING)
+        lastParentalAccessState = ParentalAccessState.UNKNOWN
+        lastBlockedRating = null
+        lastAllowedProgram = null
+        clearTemporaryUnblocks()
+    }
+
+    private fun stopPlaybackForContentAccess() {
         cancelPlaybackRetry()
         playbackState = PlaybackStartState.Stopped
         tunerController.stopPlayback()
@@ -1540,8 +1575,11 @@ class MaleicacidLiveSession(
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("MaxLineLength", "ReturnCount")
     private fun contentAccessDecision(): ContentAccessDecision {
-        val manager = tvInputManager ?: return ContentAccessDecision.Allow
-        if (!manager.isParentalControlsEnabled) return ContentAccessDecision.Allow
+        val manager = tvInputManager
+        if (manager?.isParentalControlsEnabled != true) {
+            lastAllowedProgram = null
+            return ContentAccessDecision.Allow
+        }
         val programs = latestLiveSnapshot?.programs
         val authority = currentProgramRatingResolver.eitAuthority(programs, currentService)
         return when (
@@ -1557,30 +1595,7 @@ class MaleicacidLiveSession(
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
                 val ratingSet = result.ratingSet
                 clearUnblocksIfCurrentProgramChanged(ratingSet)
-                val blocked =
-                    ratingSet
-                        .ratingsForBlocking()
-                        .firstNotNullOfOrNull { rating ->
-                            if (!temporaryUnblocks.contains(rating, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) &&
-                                manager.isRatingBlocked(rating)
-                            ) {
-                                rating
-                            } else {
-                                null
-                            }
-                        }
-                when {
-                    blocked != null -> ContentAccessDecision.Block(blocked)
-
-                    authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed &&
-                        currentProgramRatingResolver.hasUnpublishedScheduleRating(
-                            ratingSet,
-                            programs?.events.orEmpty(),
-                            currentRatingProfile,
-                        ) -> ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
-
-                    else -> ContentAccessDecision.Allow
-                }
+                decideCurrentRating(manager, ratingSet, authority, programs)
             }
 
             is CurrentProgramRatingResolver.ResolveResult.ProviderQueryFailed -> {
@@ -1590,6 +1605,65 @@ class MaleicacidLiveSession(
                 )
                 ContentAccessDecision.HoldPrevious(result.reason)
             }
+        }
+    }
+
+    private fun decideCurrentRating(
+        manager: TvInputManager,
+        ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+        authority: CurrentProgramRatingResolver.EitAuthority,
+        programs: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
+    ): ContentAccessDecision {
+        val pending =
+            if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed && programs != null) {
+                currentProgramRatingResolver.unpublishedScheduleRating(
+                    ratingSet,
+                    programs.events,
+                    currentRatingProfile,
+                    programs.updateWindows,
+                )
+            } else {
+                null
+            }
+        val hold = ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
+        return when {
+            pending != null && lastParentalAccessState == ParentalAccessState.ALLOWED &&
+                lastAllowedProgram?.sameOccurrence(pending) != true -> {
+                ContentAccessDecision.AwaitCurrentRating
+            }
+
+            pending != null && ratingSet.hasCurrentRowSelection() && !ratingSet.sameOccurrence(pending) -> {
+                hold
+            }
+
+            else -> {
+                val blocked = blockedCurrentRating(manager, ratingSet)
+                when {
+                    blocked != null -> {
+                        ContentAccessDecision.Block(blocked)
+                    }
+
+                    pending != null -> {
+                        hold
+                    }
+
+                    else -> {
+                        lastAllowedProgram = ratingSet
+                        ContentAccessDecision.Allow
+                    }
+                }
+            }
+        }
+    }
+
+    private fun blockedCurrentRating(
+        manager: TvInputManager,
+        ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+    ): TvContentRating? {
+        val now = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        return ratingSet.ratingsForBlocking().firstOrNull { rating ->
+            !temporaryUnblocks.contains(rating, now, elapsed) && manager.isRatingBlocked(rating)
         }
     }
 
@@ -1714,6 +1788,10 @@ class MaleicacidLiveSession(
                         maybeStartPlayback(service)
                     }
                 }
+            }
+
+            ContentAccessDecision.AwaitCurrentRating -> {
+                pauseForCurrentRating()
             }
 
             is ContentAccessDecision.HoldPrevious -> {

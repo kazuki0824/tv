@@ -22,6 +22,12 @@ class ProgramPublishCoordinator(
         val validProgramKeys: Set<String>,
         val deletionAuthoritative: Boolean = false,
     ) {
+        internal fun authorizesProgram(
+            key: String,
+            start: Long,
+            end: Long,
+        ): Boolean = deletionAuthoritative && key in validProgramKeys && start < windowEndMs && end > windowStartMs
+
         constructor(window: com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow) : this(
             window.serviceKey,
             window.windowStartMillis,

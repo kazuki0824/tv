@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.net.Uri
+import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
@@ -67,7 +68,44 @@ class CurrentProgramRatingResolver internal constructor(
         val eventId: Int?,
         val startTimeMillis: Long?,
         val endTimeMillis: Long?,
+        val providerTableId: Int? = null,
     ) {
+        fun sameOccurrence(other: CurrentProgramRatingSet): Boolean =
+            hasCurrentRowSelection() &&
+                serviceKey == other.serviceKey && eventId == other.eventId && startTimeMillis == other.startTimeMillis
+
+        internal fun takesPrecedenceOverSchedule(scheduled: CurrentProgramRatingSet): Boolean {
+            val oldStart = startTimeMillis ?: return false
+            val newStart = checkNotNull(scheduled.startTimeMillis)
+            return when {
+                providerTableId?.let { it in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER } == true -> true
+                eventId == scheduled.eventId -> false
+                oldStart != newStart -> oldStart > newStart
+                else -> checkNotNull(endTimeMillis) < checkNotNull(scheduled.endTimeMillis)
+            }
+        }
+
+        internal fun needsSchedulePublication(
+            scheduled: CurrentProgramRatingSet,
+            windows: List<AribEpgUpdateWindow>,
+        ): Boolean {
+            val changedRating = scheduled.ratingsForBlocking().toSet() != ratingsForBlocking().toSet()
+            if (!sameOccurrence(scheduled)) return hasCurrentRowSelection() || changedRating
+            return changedRating && (scheduled.ratings.isNotEmpty() || scheduled.publicationClearsRating(windows))
+        }
+
+        private fun publicationClearsRating(windows: List<AribEpgUpdateWindow>): Boolean {
+            if (windows.isEmpty()) return false
+            val key = checkNotNull(serviceKey)
+            val start = checkNotNull(startTimeMillis)
+            val end = checkNotNull(endTimeMillis)
+            val programKey = ProviderDataBridge.buildProgramKey(key, checkNotNull(eventId))
+            return windows.any { window ->
+                window.serviceKey == key &&
+                    ProgramPublishCoordinator.EpgUpdateWindow(window).authorizesProgram(programKey, start, end)
+            }
+        }
+
         fun ratingsForBlocking(): List<TvContentRating> = ratings.ifEmpty { listOf(AribRatingMapper.unrated()) }
 
         fun hasCurrentRowSelection(): Boolean = eventId != null && startTimeMillis != null && endTimeMillis != null
@@ -250,6 +288,7 @@ class CurrentProgramRatingResolver internal constructor(
                 eventId = selected.eventId,
                 startTimeMillis = selected.start,
                 endTimeMillis = selected.end,
+                providerTableId = selected.sourceTableId,
             )
         return TvProviderLookupResult.Success(ratingSet)
     }
@@ -301,22 +340,21 @@ class CurrentProgramRatingResolver internal constructor(
         return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN), key.tableId)
     }
 
-    internal fun hasUnpublishedScheduleRating(
+    internal fun unpublishedScheduleRating(
         current: CurrentProgramRatingSet,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
-    ): Boolean {
-        val scheduled =
-            fromLatestEit(
-                current.serviceKey,
-                latestEvents,
-                ratingProfile,
-                System.currentTimeMillis(),
-                pfNotBroadcast = true,
-            ) ?: return false
-        val ratings = scheduled.ratingsForBlocking()
-        return ratings.any { it != TvContentRating.UNRATED } && ratings.toSet() != current.ratingsForBlocking().toSet()
-    }
+        windows: List<AribEpgUpdateWindow> = emptyList(),
+    ): CurrentProgramRatingSet? =
+        fromLatestEit(
+            current.serviceKey,
+            latestEvents,
+            ratingProfile,
+            System.currentTimeMillis(),
+            pfNotBroadcast = true,
+        )?.takeIf { scheduled ->
+            !current.takesPrecedenceOverSchedule(scheduled) && current.needsSchedulePublication(scheduled, windows)
+        }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
@@ -375,6 +413,8 @@ class CurrentProgramRatingResolver internal constructor(
     }
 
     companion object {
+        private const val EIT_PF_ACTUAL = 0x4e
+
         private const val EVENT_ID_COLUMN = 1
         private const val START_TIME_COLUMN = 2
         private const val END_TIME_COLUMN = 3
