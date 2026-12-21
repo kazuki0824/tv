@@ -134,9 +134,44 @@ class LiveProgramTuneTest {
                     check(message.substringAfter("ownerWaitNs=").substringBefore(' ').toLong() >= 0L)
                 }
             }
+            verifySiRefreshWaitIncludesBacklog(session, controller, executor, pat)
         } finally {
             session.onRelease()
         }
+    }
+
+    private fun verifySiRefreshWaitIncludesBacklog(
+        session: MaleicacidLiveSession,
+        controller: TunerController,
+        executor: LifecycleSerialExecutor,
+        pat: ByteArray,
+    ) {
+        ShadowLog.clear()
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+        val heldNs =
+            executor.callControl(5_000L) {
+                // 先行更新が実行中で、後続要求が通常キューにまだ入れない状態を固定する。
+                val queued = ReflectionHelpers.getField<AtomicBoolean>(session, "siRefreshQueued")
+                check(queued.compareAndSet(false, true))
+                enqueueSiSection(controller, 9L, pat)
+                val waitingSince = System.nanoTime()
+                Thread.sleep(100L)
+                enqueueSiSection(controller, 9L, pat)
+                val elapsedNs = System.nanoTime() - waitingSince
+                queued.set(false)
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "enqueuePendingSiRefresh")
+                elapsedNs
+            }
+        val drained = CountDownLatch(1)
+        executor.executeData { drained.countDown() }
+        check(drained.await(5, TimeUnit.SECONDS))
+        val message =
+            ShadowLog
+                .getLogsForTag(LogTags.TIS)
+                .single { it.msg.startsWith("SESSION_SI_REFRESH sessionId=si-refresh-generation-test ") }
+                .msg
+        check(message.contains("tuneGeneration=9 requestGeneration=9 "))
+        check(message.substringAfter("ownerWaitNs=").substringBefore(' ').toLong() >= heldNs) { message }
     }
 
     private fun enqueueSiSection(

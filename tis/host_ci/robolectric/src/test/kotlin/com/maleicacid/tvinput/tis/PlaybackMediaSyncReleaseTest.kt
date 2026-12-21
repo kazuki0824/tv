@@ -42,6 +42,7 @@ class PlaybackMediaSyncReleaseTest {
 
     @Before
     fun reset() {
+        ShadowLog.clear()
         NativeMediaSync.owners.clear()
         NativeCodec.sync = null
     }

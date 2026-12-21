@@ -73,7 +73,13 @@ class MaleicacidLiveSession(
             maxPendingDataTasks = SESSION_MAX_PENDING_DATA_TASKS,
         )
     private val siRefreshQueued = AtomicBoolean(false)
-    private val siRefreshPendingGeneration = AtomicReference<Long?>(null)
+    private val siRefreshPending = AtomicReference<SiRefreshRequest?>(null)
+
+    private data class SiRefreshRequest(
+        val generation: Long,
+        val requestedNs: Long,
+    )
+
     private val tuneRequestLock = Any()
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
@@ -317,14 +323,15 @@ class MaleicacidLiveSession(
 
     private fun requestSiRefresh(generation: Long) {
         if (releaseOnce.get()) return
-        siRefreshPendingGeneration.compareAndSet(null, generation)
+        if (siRefreshPending.get() == null) {
+            siRefreshPending.compareAndSet(null, SiRefreshRequest(generation, System.nanoTime()))
+        }
         enqueuePendingSiRefresh()
     }
 
     private fun enqueuePendingSiRefresh() {
-        if (releaseOnce.get() || siRefreshPendingGeneration.get() == null) return
+        if (releaseOnce.get() || siRefreshPending.get() == null) return
         if (!siRefreshQueued.compareAndSet(false, true)) return
-        val queuedNs = System.nanoTime()
         sessionExecutor.executeCallback(
             isReleased = releaseOnce::get,
             onFailure = { error ->
@@ -332,21 +339,22 @@ class MaleicacidLiveSession(
                 handleSubmissionFailure(error)
             },
         ) {
-            val requestGeneration = siRefreshPendingGeneration.getAndSet(null)
+            val request = siRefreshPending.getAndSet(null)
             val startedNs = System.nanoTime()
             val executionGeneration = currentGeneration
             try {
-                if (requestGeneration != null) refreshDynamicSiAndCasFilters()
+                if (request != null) refreshDynamicSiAndCasFilters()
             } finally {
                 val elapsedNs = System.nanoTime() - startedNs
                 siRefreshQueued.set(false)
                 val tag = com.maleicacid.tvinput.common.LogTags.TIS
-                if (requestGeneration != null && android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
-                    val ownerWaitNs = if (requestGeneration == executionGeneration) startedNs - queuedNs else null
+                if (request != null && android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                    val ownerWaitNs =
+                        if (request.generation == executionGeneration) startedNs - request.requestedNs else null
                     android.util.Log.d(
                         tag,
                         "SESSION_SI_REFRESH sessionId=$sessionId tuneGeneration=$executionGeneration " +
-                            "requestGeneration=$requestGeneration ownerWaitNs=$ownerWaitNs runNs=$elapsedNs",
+                            "requestGeneration=${request.generation} ownerWaitNs=$ownerWaitNs runNs=$elapsedNs",
                     )
                 }
                 enqueuePendingSiRefresh()
