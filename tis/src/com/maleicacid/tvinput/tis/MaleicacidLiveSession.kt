@@ -1542,30 +1542,46 @@ class MaleicacidLiveSession(
     private fun contentAccessDecision(): ContentAccessDecision {
         val manager = tvInputManager ?: return ContentAccessDecision.Allow
         if (!manager.isParentalControlsEnabled) return ContentAccessDecision.Allow
+        val programs = latestLiveSnapshot?.programs
+        val authority = currentProgramRatingResolver.eitAuthority(programs, currentService)
         return when (
             val result =
                 currentProgramRatingResolver.resolveDetailed(
                     channelUri = currentChannelUri,
                     serviceKey = currentService,
-                    latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
-                    eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
+                    latestEvents = programs?.events.orEmpty(),
+                    eitAuthority = authority,
                     ratingProfile = currentRatingProfile,
                 )
         ) {
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
                 val ratingSet = result.ratingSet
                 clearUnblocksIfCurrentProgramChanged(ratingSet)
-                ratingSet
-                    .ratingsForBlocking()
-                    .firstNotNullOfOrNull { rating ->
-                        if (!temporaryUnblocks.contains(rating, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) &&
-                            manager.isRatingBlocked(rating)
-                        ) {
-                            rating
-                        } else {
-                            null
+                val blocked =
+                    ratingSet
+                        .ratingsForBlocking()
+                        .firstNotNullOfOrNull { rating ->
+                            if (!temporaryUnblocks.contains(rating, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime()) &&
+                                manager.isRatingBlocked(rating)
+                            ) {
+                                rating
+                            } else {
+                                null
+                            }
                         }
-                    }?.let { ContentAccessDecision.Block(it) } ?: ContentAccessDecision.Allow
+                when {
+                    blocked != null -> ContentAccessDecision.Block(blocked)
+
+                    authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed &&
+                        ratingSet.source == CurrentProgramRatingResolver.Source.UNRATED_FALLBACK &&
+                        currentProgramRatingResolver.hasCurrentRatedSchedule(
+                            currentService,
+                            programs?.events.orEmpty(),
+                            currentRatingProfile,
+                        ) -> ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
+
+                    else -> ContentAccessDecision.Allow
+                }
             }
 
             is CurrentProgramRatingResolver.ResolveResult.ProviderQueryFailed -> {
@@ -1595,7 +1611,7 @@ class MaleicacidLiveSession(
             ParentalAccessState.ALLOWED -> {
                 android.util.Log.w(
                     com.maleicacid.tvinput.common.LogTags.TIS,
-                    "TvProvider rating query failure中のため、直前の許可状態を維持します reason=$reason",
+                    "現在番組の評価を保留し、直前の許可状態を維持します reason=$reason",
                 )
             }
 
@@ -1603,7 +1619,7 @@ class MaleicacidLiveSession(
                 val blocked = lastBlockedRating
                 android.util.Log.w(
                     com.maleicacid.tvinput.common.LogTags.TIS,
-                    "TvProvider rating query failure中のため、直前の遮断状態を維持します reason=$reason",
+                    "現在番組の評価を保留し、直前の遮断状態を維持します reason=$reason",
                 )
                 if (blocked !=
                     null
@@ -1617,7 +1633,7 @@ class MaleicacidLiveSession(
             ParentalAccessState.UNKNOWN -> {
                 android.util.Log.w(
                     com.maleicacid.tvinput.common.LogTags.TIS,
-                    "TvProvider rating query failure中で直前状態が無いため、許可通知を出さず映像不可にします reason=$reason",
+                    "現在番組の評価を保留し、初回の許可通知を出しません reason=$reason",
                 )
                 notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN)
             }

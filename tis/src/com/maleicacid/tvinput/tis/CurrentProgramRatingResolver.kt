@@ -304,6 +304,15 @@ class CurrentProgramRatingResolver internal constructor(
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
+    internal fun hasCurrentRatedSchedule(
+        serviceKey: ServiceKey?,
+        latestEvents: List<AribEvent>,
+        ratingProfile: AribRatingMapper.BroadcastProfile,
+    ): Boolean =
+        fromLatestEit(serviceKey, latestEvents, ratingProfile, System.currentTimeMillis(), pfNotBroadcast = true)
+            ?.ratingsForBlocking()
+            ?.any { it != TvContentRating.UNRATED } == true
+
     private fun fromLatestEit(
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
