@@ -672,8 +672,12 @@ impl FrontendWorkerContext {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    /// 状態ロック内では停止フラグだけを読み、停止観測の診断出力を行わない。
+    pub fn cancel_pending(&self) -> bool {
+        self.control.stop_requested()
+    }
     pub fn cancel_requested(&self) -> bool {
-        let requested = self.control.stop_requested();
+        let requested = self.cancel_pending();
         if requested
             && self
                 .stop_phase

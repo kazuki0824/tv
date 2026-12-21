@@ -2469,7 +2469,7 @@ fn record_frontend_signal_observation(
     #[cfg(test)]
     if let Some(ready) = SIGNAL_BEFORE_LOCK.take() {
         ready.send(()).unwrap();
-        while !ctx.cancel_requested() {
+        while !ctx.cancel_pending() {
             ctx.wait_until(None);
         }
     }
@@ -2478,7 +2478,9 @@ fn record_frontend_signal_observation(
         "service runtime lock poisoned while recording frontend signal state",
     )?;
     // ロック待ちの間にcloseや再選局が世代を進め、旧workerに停止を要求し得る。
-    if ctx.cancel_requested() {
+    if ctx.cancel_pending() {
+        drop(guard);
+        ctx.cancel_requested();
         return Ok(());
     }
     guard
@@ -4939,7 +4941,9 @@ fn run_frontend_backend_scan_session_worker(
             &runtime,
             "service runtime lock poisoned while advancing scan session",
         )?;
-        if ctx.cancel_requested() {
+        if ctx.cancel_pending() {
+            drop(guard);
+            ctx.cancel_requested();
             return Ok(());
         }
         let has_next = guard
@@ -6523,6 +6527,24 @@ mod scan_contract_tests {
                 .frontend_txn()
                 .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
                     assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                    record_frontend_signal_observation(
+                        &runtime_for_worker,
+                        &ctx,
+                        frontend_id,
+                        generation,
+                        FrontendSignalState::Locked,
+                    )?;
+                    assert_eq!(
+                        runtime_for_worker
+                            .lock()
+                            .unwrap()
+                            .query()
+                            .frontend_runtime_snapshot(frontend_id)
+                            .unwrap()
+                            .signal_state,
+                        FrontendSignalState::Locked,
+                    );
+
                     // 観測後からロック取得前までにcloseが世代を更新し、停止を要求する。
                     SIGNAL_BEFORE_LOCK.set(Some(started_tx));
                     let observation = record_frontend_signal_observation(
@@ -8401,6 +8423,8 @@ mod scan_contract_tests {
 
     #[test]
     fn locked_phase_is_committed_before_the_callback_can_reenter() {
+        use maleicacid_tuner_hal2_device::FrontendRuntimeState;
+
         let frontend_id = 1_000_001;
         let mut service = TunerServiceRuntime::new();
         assert_eq!(
@@ -8450,7 +8474,7 @@ mod scan_contract_tests {
                 frontend_id,
                 generation,
                 (FrontendScanMode::Auto, request.clone()),
-                vec![request],
+                vec![request.clone()],
             )
             .unwrap();
 
@@ -8478,7 +8502,7 @@ mod scan_contract_tests {
             Some(FrontendScanPhase::LockedReported),
         );
 
-        let newer = {
+        let next_scan_generation = {
             let mut guard = runtime.lock().unwrap();
             let mut txn = guard.frontend_txn();
             let newer = txn
@@ -8489,15 +8513,94 @@ mod scan_contract_tests {
                 .unwrap();
             txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
                 .unwrap();
+            txn.commit_frontend_scan_after_fence(
+                frontend_id,
+                newer,
+                (FrontendScanMode::Auto, request.clone()),
+                vec![request.clone()],
+            )
+            .unwrap();
             assert!(!txn
                 .advance_frontend_scan_session_after_candidate(frontend_id, generation)
                 .unwrap());
             newer
         };
-        commit_and_deliver_frontend_scan_lock(&runtime, &notifier, frontend_id, generation, None)
+        let stale_scan_notifier: FrontendScanNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
+        commit_and_deliver_frontend_scan_lock(
+            &runtime,
+            &stale_scan_notifier,
+            frontend_id,
+            generation,
+            Some(vec![1]),
+        )
+        .unwrap();
+        let tune_generation = {
+            let mut guard = runtime.lock().unwrap();
+            let snapshot = guard
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert_eq!(snapshot.generation, next_scan_generation);
+            assert_eq!(
+                snapshot.scan_session.unwrap().phase(),
+                FrontendScanPhase::Running,
+            );
+
+            assert!(!guard
+                .frontend_txn()
+                .advance_frontend_scan_session_after_candidate(frontend_id, next_scan_generation)
+                .unwrap());
+            let snapshot = guard
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert_eq!(snapshot.state, FrontendRuntimeState::Idle);
+            assert_eq!(
+                snapshot.scan_session.unwrap().phase(),
+                FrontendScanPhase::Completed,
+            );
+
+            let mut txn = guard.frontend_txn();
+            let newer = txn
+                .prepare_frontend_worker_replacement_generation(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                )
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
+                .unwrap();
+            txn.commit_frontend_tune_after_fence(frontend_id, newer, request)
+                .unwrap();
+            newer
+        };
+        let stale_tune_notifier: FrontendTuneNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
+        record_frontend_tune_no_signal(&runtime, frontend_id, generation, &stale_tune_notifier)
             .unwrap();
-        let tune_notifier: FrontendTuneNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
-        record_frontend_tune_no_signal(&runtime, frontend_id, generation, &tune_notifier).unwrap();
-        assert!(newer > generation);
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap()
+                .state,
+            FrontendRuntimeState::Tuning {
+                generation: tune_generation,
+            },
+        );
+        let tune_notifier: FrontendTuneNotifier = Arc::new(|_, _, notification| {
+            assert_eq!(notification, FrontendTuneNotification::NoSignal);
+            Ok(())
+        });
+        record_frontend_tune_no_signal(&runtime, frontend_id, tune_generation, &tune_notifier)
+            .unwrap();
+        let snapshot = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .frontend_runtime_snapshot(frontend_id)
+            .unwrap();
+        assert_eq!(snapshot.state, FrontendRuntimeState::Idle);
+        assert_eq!(snapshot.signal_state, FrontendSignalState::NoSignal);
     }
 }
