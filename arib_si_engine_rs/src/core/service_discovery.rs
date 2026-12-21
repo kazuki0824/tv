@@ -1131,7 +1131,13 @@ impl ServiceDiscoveryEngine {
             let Some(desc_end) = checked_end(desc_start, desc_len, transport_end) else {
                 break;
             };
-            if onid != subtable.1 || !nit_scope_applies(subtable, (tsid, onid), terrestrial) {
+            if !nit_scope_applies(subtable, (tsid, onid), terrestrial) {
+                break;
+            }
+            if onid != subtable.1 {
+                if terrestrial {
+                    break;
+                }
                 cursor = desc_end;
                 continue;
             }
@@ -1225,6 +1231,10 @@ impl ServiceDiscoveryEngine {
                         .filter(|(t, o, _)| *t == tsid && *o == onid)
                         .map(|(_, _, sid)| *sid),
                 );
+            }
+            // 地上NITは先頭TS項だけを採用する。
+            if terrestrial {
+                break;
             }
             cursor = desc_end;
         }
@@ -1683,7 +1693,12 @@ impl ServiceDiscoveryCollector {
                             continue;
                         }
                     }
-                    None if nit.listed_transports.contains(&(tsid, onid)) => continue,
+                    None if service.system_management.broadcast_system
+                        == Some(BroadcastSystem::IsdbT)
+                        || nit.listed_transports.contains(&(tsid, onid)) =>
+                    {
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -3623,7 +3638,7 @@ mod tests {
             if delivery {
                 descriptors.extend([0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             }
-            let mut nit = nit_with_transport_descriptors(0x22, &descriptors);
+            let mut nit = nit_with_transport_descriptors(0x11, &descriptors);
             if let Some(identifier) = identifier {
                 nit.truncate(nit.len() - 4);
                 nit[9] = 4;
@@ -3657,7 +3672,7 @@ mod tests {
 
     #[test]
     fn satellite_evidence_suppresses_partial_services_across_nit_sections() {
-        let onid = 0x22;
+        let onid = 0x11;
         let with_numbers = |mut section: Vec<u8>, number, last, version: u8| {
             section.truncate(section.len() - 4);
             section[5] = 0xc1 | (version << 1);
@@ -3713,42 +3728,106 @@ mod tests {
     }
 
     #[test]
-    fn current_complete_nit_metadata_is_order_independent_and_scoped() {
+    fn terrestrial_nit_metadata_does_not_confirm_unlisted_services() {
         let onid = 0x7fe0;
-        let sdt = sdt_with_service_names(onid, 0, 1, b"", b"?M");
-        let correct = with_nit_network_descriptors(
-            nit_with_transport_descriptors(
-                onid,
-                b"\xcd\x08\x01\x09\x0eA\x0f\x01\x00\x01\x41\x04\x00\x01\x01\x00",
-            ),
-            onid,
-            b"\x40\x02\x0eN\xfe\x02\x03\x00",
-        );
+        let mut sdt = sdt_with_service_names(onid, 0, 1, b"", b"?M");
+        sdt.truncate(sdt.len() - 4);
+        sdt[3..5].copy_from_slice(&onid.to_be_bytes());
+        let sdt = section_with_crc(sdt);
         let wrong = with_nit_network_descriptors(
             nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\xc0\xfb\x02\x00\x01"),
             0x7ff0,
             b"\x40\x02\x0eX\xfe\x02\x02\x00",
         );
-        for inputs in [
-            [(0x10, &wrong), (0x10, &correct), (0x11, &sdt)],
-            [(0x11, &sdt), (0x10, &correct), (0x10, &wrong)],
+        for (list, expected) in [
+            (b"".as_slice(), None),
+            (b"\x41\x04\x00\x01\xc0\x00", None),
+            (b"\x41\x05\x00\x01\xc0\x00\x00", None),
+            (b"\x41\x03\x00\x02\x01", None),
+            (b"\x41\x03\x00\x01\xff", Some(1)),
         ] {
-            let mut collector = ServiceDiscoveryCollector::default();
-            for (pid, section) in inputs {
-                collector.push_section(pid, section);
+            let descriptors = [
+                b"\xcd\x08\x01\x09\x0eA\x0f\x01\x00\x01\xfb\x02\x00\x01".as_slice(),
+                list,
+            ]
+            .concat();
+            let mut ts = nit_with_transport_descriptors(onid, &descriptors);
+            ts[12..14].copy_from_slice(&onid.to_be_bytes());
+            let correct = with_nit_network_descriptors(ts, onid, b"\x40\x02\x0eN\xfe\x02\x03\x00");
+            for inputs in [
+                [(0x10, &wrong), (0x10, &correct), (0x11, &sdt)],
+                [(0x11, &sdt), (0x10, &correct), (0x10, &wrong)],
+            ] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for (pid, section) in inputs {
+                    collector.push_section(pid, section);
+                }
+                let state = collector.state();
+                let service = &state.snapshot.services[0];
+                assert_eq!(service.service_type, expected);
+                assert_eq!(
+                    service.system_management.broadcast_system,
+                    Some(super::BroadcastSystem::IsdbT)
+                );
+                assert_eq!(service.network_name.as_deref(), Some("N"));
+                assert_eq!(service.ts_name.as_deref(), Some("A"));
+                assert_eq!(service.remote_control_key_id, Some(1));
+                assert!(service.partial_reception);
             }
-            let state = collector.state();
-            let service = &state.snapshot.services[0];
-            assert_eq!(service.service_type, Some(1));
-            assert_eq!(
-                service.system_management.broadcast_system,
-                Some(super::BroadcastSystem::IsdbT)
-            );
-            assert_eq!(service.network_name.as_deref(), Some("N"));
-            assert_eq!(service.ts_name.as_deref(), Some("A"));
-            assert_eq!(service.remote_control_key_id, Some(1));
-            assert!(!service.partial_reception);
         }
+    }
+
+    #[test]
+    fn terrestrial_nit_uses_the_first_ts_entry_and_satellite_keeps_multiple_ts() {
+        let nit = |onid, identifier, entries: &[(u16, &[u8])]| {
+            let mut bytes = nit_with_transport_descriptors(onid, b"");
+            bytes.truncate(12);
+            for &(tsid, descriptors) in entries {
+                bytes.extend(tsid.to_be_bytes());
+                bytes.extend(onid.to_be_bytes());
+                bytes.extend([0xf0, descriptors.len() as u8]);
+                bytes.extend(descriptors);
+            }
+            bytes[11] = (bytes.len() - 12) as u8;
+            with_nit_network_descriptors(section_with_crc(bytes), onid, &[0xfe, 2, identifier, 0])
+        };
+        let onid = 0x7fe0;
+        let mut sdt = sdt_with_service_names(onid, 0, 0xc0, b"", b"?M");
+        sdt.truncate(sdt.len() - 4);
+        sdt[3..5].copy_from_slice(&onid.to_be_bytes());
+        let sdt = section_with_crc(sdt);
+        let first = b"\x41\x03\x00\x01\x01\xfb\x02\x00\x01";
+        let later = b"\x41\x03\x00\x01\xc0\x43\x0b\0\0\0\0\0\0\0\0\0\0\0";
+        let clean = nit(onid, 3, &[(onid, first)]);
+        let extra = nit(onid, 3, &[(onid, first), (onid, later), (onid, first)]);
+        for input in [&clean, &extra] {
+            for order in [[(0x10, input), (0x11, &sdt)], [(0x11, &sdt), (0x10, input)]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for (pid, section) in order {
+                    collector.push_section(pid, section);
+                }
+                let state = collector.state();
+                let service = &state.snapshot.services[0];
+                assert_eq!(service.service_type, Some(1));
+                assert!(service.partial_reception);
+            }
+        }
+        let mut satellite = ServiceDiscoveryCollector::default();
+        satellite.push_section(0x10, &nit(4, 2, &[(0x11, first), (0x12, later)]));
+        let state = satellite.state();
+        assert_eq!(
+            state
+                .snapshot
+                .services
+                .iter()
+                .map(|service| (
+                    service.transport_stream_id,
+                    service.service_type,
+                    service.partial_reception,
+                ))
+                .collect::<Vec<_>>(),
+            [(0x11, Some(1), false), (0x12, Some(0xc0), false)]
+        );
     }
 
     #[test]
@@ -3802,7 +3881,7 @@ mod tests {
 
     #[test]
     fn completed_nit_medium_controls_type_selection_for_nit_and_sdt() {
-        let onid = 0x22;
+        let onid = 0x11;
         for (system, delivery, satellite) in [
             (2, false, true),
             (4, false, true),
@@ -3849,7 +3928,7 @@ mod tests {
         let pmt = section_with_crc(vec![
             0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
         ]);
-        let onid = 0x22;
+        let onid = 0x11;
         let make_nit = |system, delivery, service_type| {
             let mut descriptors = vec![0x41, 3, 0, 1, service_type];
             if delivery {
