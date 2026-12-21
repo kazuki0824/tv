@@ -195,6 +195,61 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Test
+    @Config(shadows = [CurrentProgramIdentity::class])
+    fun siRefreshSkipsRatingQueryOnlyWhenParentalControlsAreOffAndNoGrantRemains() {
+        var controlsEnabled = false
+        RetryFixture(context = parentalControlsContext { controlsEnabled }).use { fixture ->
+            val session = fixture.session
+            val rating = TvContentRating.createRating("test", "test", "blocked")
+            val notifications = mutableListOf<String>()
+            captureSessionNotifications(session, notifications)
+            fixture.executor.callControl(5_000L) {
+                var queries = 0
+                val now = System.currentTimeMillis()
+                var programEnd = now + 60_000L
+                val resolver =
+                    CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                        queries++
+                        MatrixCursor(projection).apply {
+                            addRow(arrayOf(1L, 1, now - 1_000L, programEnd, rating.flattenToString(), byteArrayOf(1)))
+                        }
+                    }
+                ReflectionHelpers.setField(session, "currentProgramRatingResolver", resolver)
+                ReflectionHelpers.setField(session, "currentChannelUri", TvContract.buildChannelUri(1L))
+                ReflectionHelpers.setField(session, "currentService", fixture.signature.serviceKey)
+                val temporaryUnblocks = ReflectionHelpers.getField<TemporaryContentUnblocks>(session, "temporaryUnblocks")
+
+                fun refresh() = ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshCurrentProgramRatingState")
+
+                refresh()
+                assertEquals(0, queries)
+                controlsEnabled = true
+                refresh()
+                assertEquals(1, queries)
+                reevaluateParentalControls(session)
+                assertEquals(2, queries)
+                assertEquals("BLOCKED", ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString())
+                unblockOnOwner(session, rating)
+                assertTrue(temporaryUnblocks.hasGrants)
+                val queriesAfterGrant = queries
+
+                controlsEnabled = false
+                val shortenedEnd = now + 30_000L
+                programEnd = shortenedEnd
+                refresh()
+                assertEquals(queriesAfterGrant + 1, queries)
+                val elapsed = android.os.SystemClock.elapsedRealtime()
+                assertTrue(temporaryUnblocks.contains(rating, shortenedEnd - 1L, elapsed))
+                assertFalse(temporaryUnblocks.contains(rating, shortenedEnd, elapsed))
+                refresh()
+                assertEquals(queriesAfterGrant + 1, queries)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, notifications.count { it == "onContentBlocked" })
+        }
+    }
+
     private fun reevaluateParentalControls(session: MaleicacidLiveSession) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
@@ -214,12 +269,12 @@ class PlaybackFilterAdmissionTest {
         )
     }
 
-    private fun parentalControlsContext(): Context {
+    private fun parentalControlsContext(isEnabled: () -> Boolean = { true }): Context {
         val service =
             object : ITvInputManager.Default() {
                 override fun getTvInputList(userId: Int): List<TvInputInfo> = emptyList()
 
-                override fun isParentalControlsEnabled(userId: Int): Boolean = userId == 0
+                override fun isParentalControlsEnabled(userId: Int): Boolean = userId == 0 && isEnabled()
 
                 override fun isRatingBlocked(
                     rating: String,
