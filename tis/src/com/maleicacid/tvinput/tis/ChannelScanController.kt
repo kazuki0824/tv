@@ -171,7 +171,7 @@ class ChannelScanController(
 
     init {
         tunerController.setSectionIngestController(ingestController)
-        tunerController.setOnSectionIngestedCallback(::refreshDynamicSectionFilters)
+        tunerController.setOnSectionIngestedCallback { pid, snapshot, _ -> refreshDynamicSectionFilters(pid, snapshot) }
         tunerController.setOnTunerResourceLostCallback { lostGeneration ->
             scanGenerationFence.onLost(lostGeneration)
         }

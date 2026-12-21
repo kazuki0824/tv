@@ -125,7 +125,12 @@ impl TunerServiceRuntime {
                 DescramblePacketFlow::Drop | DescramblePacketFlow::DiagnoseOnly => {
                     let mut report = PipelineReport::default();
                     report.diagnostics.extend(decision.diagnostics);
-                    self.record_packet_pipeline_diagnostics(demux_id.0, generation, &report);
+                    self.record_packet_pipeline_diagnostics(
+                        demux_id.0,
+                        generation,
+                        &report,
+                        decision.validated_input,
+                    );
                     reports.push(report);
                     continue;
                 }
@@ -161,7 +166,12 @@ impl TunerServiceRuntime {
                 (demux_generation, report)
             };
             report.diagnostics.extend(pending_descrambler_diagnostics);
-            self.record_packet_pipeline_diagnostics(demux_id.0, demux_generation, &report);
+            self.record_packet_pipeline_diagnostics(
+                demux_id.0,
+                demux_generation,
+                &report,
+                decision.validated_input,
+            );
             reports.push(report);
         }
         Ok(reports)
@@ -212,13 +222,13 @@ impl TunerServiceRuntime {
         self.filter_event_delivery_snapshots(&report.packet_reports)
     }
 
-    pub(super) fn decide_descrambled_packet(
+    pub(super) fn decide_descrambled_packet<'packet>(
         &mut self,
         demux_id: i32,
         demux_generation: u64,
-        packet: &[u8; TS_PACKET_SIZE],
+        packet: &'packet [u8; TS_PACKET_SIZE],
         packet_keys: &DescramblerPacketKeys,
-    ) -> DescramblePacketDecision {
+    ) -> DescramblePacketDecision<'packet> {
         let validated_packet = match ValidatedTsPacket::validate(packet) {
             Ok(packet) => packet,
             Err(failure) => {
@@ -230,6 +240,7 @@ impl TunerServiceRuntime {
                     self.record_descrambler_diagnostic(record);
                 }
                 return DescramblePacketDecision {
+                    validated_input: None,
                     packet: *packet,
                     flow: match decision.flow {
                         ResolvedDescramblerPacketFlow::Clear => DescramblePacketFlow::Clear,
@@ -251,6 +262,7 @@ impl TunerServiceRuntime {
         let packet_pid = validated_packet.pid();
         if validated_packet.scrambling_control() == 0 {
             return DescramblePacketDecision {
+                validated_input: Some(validated_packet),
                 packet: *packet,
                 flow: DescramblePacketFlow::Clear,
                 diagnostics: Vec::new(),
@@ -270,6 +282,7 @@ impl TunerServiceRuntime {
             self.record_descrambler_diagnostic(record);
         }
         DescramblePacketDecision {
+            validated_input: Some(validated_packet),
             packet: decision.packet,
             flow: match decision.flow {
                 ResolvedDescramblerPacketFlow::Clear => DescramblePacketFlow::Clear,
@@ -289,7 +302,9 @@ impl TunerServiceRuntime {
         demux_id: i32,
         demux_generation: u64,
         report: &PipelineReport,
+        packet: Option<ValidatedTsPacket<'_>>,
     ) {
+        let mut input_sample = None;
         #[cfg(target_os = "android")]
         if let Some(demux) = self.registry.demux_runtime_mut(DemuxRuntimeId(demux_id)) {
             for (filter_id, previous, threshold, snapshot) in demux.take_av_flow_delivery_samples()
@@ -363,11 +378,20 @@ impl TunerServiceRuntime {
             if is_filter_fmq_payload {
                 self.packet_delivery_failure_totals.record(diagnostic);
             }
+            let (recorded_unix_us, frontend_input) = *input_sample.get_or_insert_with(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
+                (now, packet.map(crate::FrontendPacketHeader::from_validated))
+            });
             self.packet_pipeline_diagnostics.push(
                 crate::diagnostics::PacketPipelineDiagnosticRecord {
                     demux_id,
                     demux_generation,
                     diagnostic: diagnostic.clone(),
+                    recorded_unix_us,
+                    frontend_input,
                 },
             );
         }

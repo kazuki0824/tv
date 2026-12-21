@@ -146,6 +146,22 @@ impl<'a> ValidatedTsPacket<'a> {
     pub const fn scrambling_control(&self) -> u8 {
         self.view.scrambling_control
     }
+
+    pub const fn continuity_counter(&self) -> u8 {
+        self.view.continuity_counter
+    }
+
+    pub const fn transport_error_indicator(&self) -> bool {
+        self.view.transport_error_indicator
+    }
+
+    pub const fn payload_unit_start(&self) -> bool {
+        self.view.payload_unit_start
+    }
+
+    pub const fn discontinuity_indicator(&self) -> bool {
+        self.view.discontinuity_indicator
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

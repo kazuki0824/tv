@@ -75,12 +75,13 @@ pub use diagnostics::{
     FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
     FilterCallbackDeliveryDiagnosticSnapshot, FrontendBackendDiagnosticSnapshot,
     FrontendCallbackDeliveryDiagnosticPhase, FrontendCallbackDeliveryDiagnosticRecord,
-    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, LnbBackendFailureClass,
-    LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals, PacketPipelineDiagnosticRecord,
-    QueueDescriptorQueryDiagnosticRecord, QueueDescriptorQueryDiagnosticSnapshot,
-    SharedCallbackArtifactRuntimeSplitDiagnostics, SharedDvrPostCommitNotificationDiagnostics,
-    SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticKind, StartupDiagnosticPhase,
-    StartupDiagnosticRecord, StartupDiagnosticSnapshot, WorkerFailureCategory,
+    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, FrontendPacketHeader,
+    LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals,
+    PacketPipelineDiagnosticRecord, QueueDescriptorQueryDiagnosticRecord,
+    QueueDescriptorQueryDiagnosticSnapshot, SharedCallbackArtifactRuntimeSplitDiagnostics,
+    SharedDvrPostCommitNotificationDiagnostics, SharedDvrStatusNotifierCleanupDiagnostics,
+    StartupDiagnosticKind, StartupDiagnosticPhase, StartupDiagnosticRecord,
+    StartupDiagnosticSnapshot, WorkerFailureCategory,
 };
 pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
@@ -175,8 +176,8 @@ mod tests {
     };
     use maleicacid_tuner_hal2_demux::{
         FilterConfig, FilterConfigKind, FilterOpenType, OpenFilterRequest, PacketPid, PesSettings,
-        PipelineAssemblySuppressionReason, PipelineDeliveryAction, QueueRuntimeError,
-        QueueRuntimeErrorKind,
+        PipelineAssemblySuppressionReason, PipelineDeliveryAction, PipelineDiagnostic,
+        QueueRuntimeError, QueueRuntimeErrorKind,
     };
     use maleicacid_tuner_hal2_descrambler::{
         multi2_encrypt_payload, CasKeyReference, CasKeyResolveError, DescramblerKeySlot,
@@ -2814,6 +2815,38 @@ mod tests {
     }
 
     #[test]
+    fn frontend_drop_history_uses_the_original_validated_header() {
+        let mut runtime = TunerServiceRuntime::new();
+        runtime.boot_from_probe_results([available(
+            1_000_000,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendSystem::IsdbT,
+            "/dev/px4video0",
+            None,
+        )]);
+        let demux = runtime.allocate_demux_runtime().unwrap();
+        runtime
+            .set_demux_frontend_data_source(demux.id.0, 1_000_000)
+            .unwrap();
+        let mut packet = scrambled_payload_packet(200);
+        packet[1] |= 0x80;
+        runtime
+            .push_frontend_ts_packet_to_bound_demuxes(
+                1_000_000,
+                &packet,
+                &crate::descrambler_key_table::DescramblerPacketKeys::default(),
+            )
+            .unwrap();
+        let history = runtime.packet_pipeline_diagnostics();
+        assert!(history
+            .records()
+            .iter()
+            .any(|record| record.frontend_input.is_some_and(|header| {
+                header.tei && header.tsc == packet[3] >> 6 && header.tsc != 0
+            })));
+    }
+
+    #[test]
     fn descrambler_packet_path_records_source_filter_validation_failure() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.boot_from_probe_results([available(
@@ -2950,6 +2983,27 @@ mod tests {
                 DescramblerDiagnosticKind::PacketDescrambled,
             )
         }));
+
+        let mut packet = encrypted_scrambled_payload_packet(200, &key_slot);
+        packet[3] = (packet[3] & 0xf0) | 2;
+        runtime
+            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
+            .unwrap();
+        let history = runtime.packet_pipeline_diagnostics();
+        let record = history
+            .records()
+            .iter()
+            .find(|record| {
+                record.demux_id == demux.id.0
+                    && matches!(
+                        record.diagnostic,
+                        PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { .. }
+                    )
+            })
+            .expect("復号して配送した入力の連続性診断");
+        let input = record.frontend_input.expect("復号前の入力ヘッダー");
+        assert_eq!(input.pid.to_i32_for_aidl_boundary(), 200);
+        assert_eq!((input.cc, input.tei, input.tsc), (2, false, 2));
     }
 
     #[test]

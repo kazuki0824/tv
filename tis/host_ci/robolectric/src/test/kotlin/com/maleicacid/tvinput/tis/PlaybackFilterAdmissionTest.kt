@@ -64,6 +64,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -1948,6 +1949,57 @@ class PlaybackFilterAdmissionTest {
         for (key in listOf("returnNs", "ownerWaitNs")) {
             assertTrue(returned.getValue(key).toLong() >= 0L, key)
         }
+    }
+
+    @Test
+    fun renderSummaryKeepsTheFirstObservedWorkerState() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val queue = ReflectionHelpers.getField<MutableList<Any>>(decoder, "renderSubmissions")
+            val ctor =
+                Class
+                    .forName("com.maleicacid.tvinput.tis.PlaybackPipeline\$RenderSubmission")
+                    .declaredConstructors
+                    .single { it.parameterCount == 5 }
+                    .apply { isAccessible = true }
+            try {
+                val codec = fixture.attachCodec()
+                val later = CompletableFuture<RuntimeException?>()
+                val first =
+                    object : CompletableFuture<RuntimeException?>() {
+                        override fun isDone(): Boolean {
+                            val done = super.isDone()
+                            if (!done) {
+                                complete(null)
+                                later.complete(null)
+                            }
+                            return done
+                        }
+                    }
+                val firstSubmission = ctor.newInstance(codec, 1, 1L, first, null)
+                ReflectionHelpers.setField(firstSubmission, "startedNs", 1L)
+                queue += firstSubmission
+                queue += ctor.newInstance(codec, 2, 2L, later, null)
+                assertRenderSummary(decoder, 2, "WORKER_RUNNING")
+                assertRenderSummary(decoder, 0, "OWNER_PENDING")
+                queue[1] = ctor.newInstance(codec, 3, 3L, CompletableFuture<RuntimeException?>(), null)
+                assertRenderSummary(decoder, 1, "OWNER_PENDING")
+                queue.clear()
+                assertRenderSummary(decoder, 0, "NONE")
+            } finally {
+                queue.clear()
+            }
+        }
+    }
+
+    private fun assertRenderSummary(
+        decoder: Any,
+        pending: Int,
+        stage: String,
+    ) {
+        val summary = ReflectionHelpers.callInstanceMethod<String>(decoder, "flowSummary")
+        assertTrue(summary.endsWith("nativeRenderPending=$pending firstRenderStage=$stage"), summary)
     }
 
     @Test

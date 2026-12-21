@@ -5,8 +5,11 @@ import android.media.MediaCodec
 import android.media.MediaSync
 import android.media.PlaybackParams
 import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
 import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.common.LogTags
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +18,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.util.ReflectionHelpers
 import java.util.Collections
@@ -34,8 +38,11 @@ import kotlin.test.assertTrue
     shadows = [PlaybackMediaSyncReleaseTest.NativeMediaSync::class, PlaybackMediaSyncReleaseTest.NativeCodec::class],
 )
 class PlaybackMediaSyncReleaseTest {
+    private val sessionId = "mediasync-release-test"
+
     @Before
     fun reset() {
+        ShadowLog.clear()
         NativeMediaSync.owners.clear()
         NativeCodec.sync = null
     }
@@ -195,6 +202,7 @@ class PlaybackMediaSyncReleaseTest {
 
     @Test
     fun activeVideoRenderWaitDoesNotOccupyPlaybackControlOwner() {
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
         withAttachedSync { pipeline, native, surface ->
             val decoder = attachVideoDecoder(pipeline, native, surface)
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -214,15 +222,20 @@ class PlaybackMediaSyncReleaseTest {
                 assertTrue(summary.contains("mediaSyncStarted=true"))
                 assertTrue(summary.contains("renderSubmissions=1"))
                 assertTrue(summary.contains("nativeRenderPending=1"))
+                assertTrue(summary.contains("firstRenderStage=WORKER_RUNNING"))
                 assertTrue(summary.contains("pendingVideoOutputs=0"))
+                assertVideoReturns()
             } finally {
                 native.resumeRender.countDown()
             }
+            drainVideoReturns(pipeline, executor)
+            assertVideoReturns(0)
         }
     }
 
     @Test
     fun activeVideoRenderWaitCanBeWokenBeforeStopReachesOwner() {
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
         withAttachedSync { pipeline, native, surface ->
             val decoder = attachVideoDecoder(pipeline, native, surface)
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -236,6 +249,9 @@ class PlaybackMediaSyncReleaseTest {
                 assertEquals(0L, native.resumeRender.count)
                 assertTrue(native.events.indexOf("render") < native.events.indexOf("codec-stop"))
                 assertTrue(native.events.indexOf("release") < native.events.indexOf("codec-stop"))
+                assertVideoReturns(0)
+                drainVideoReturns(pipeline, executor)
+                assertVideoReturns(0)
             } finally {
                 native.resumeRender.countDown()
             }
@@ -244,6 +260,7 @@ class PlaybackMediaSyncReleaseTest {
 
     @Test
     fun activeVideoRenderWaitCanBeWokenBeforeReleaseReachesOwner() {
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
         withAttachedSync { pipeline, native, surface ->
             val decoder = attachVideoDecoder(pipeline, native, surface)
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -256,6 +273,11 @@ class PlaybackMediaSyncReleaseTest {
                 pipeline.release()
                 assertEquals(0L, native.resumeRender.count)
                 assertTrue(native.events.indexOf("release") < native.events.indexOf("codec-stop"))
+                assertVideoReturns(0)
+                val worker = ReflectionHelpers.getField<HandlerThread>(pipeline, "videoRenderThread")
+                worker.join(2_000L)
+                assertFalse(worker.isAlive)
+                assertVideoReturns(0)
             } finally {
                 native.resumeRender.countDown()
             }
@@ -285,6 +307,7 @@ class PlaybackMediaSyncReleaseTest {
 
     @Test
     fun stopOnOwnerDoesNotRenderQueuedOutputsAfterFlush() {
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
         withAttachedSync { pipeline, native, surface ->
             val decoder = attachVideoDecoder(pipeline, native, surface)
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -299,11 +322,15 @@ class PlaybackMediaSyncReleaseTest {
                     videoOutput(decoder, 1)
                     videoOutput(decoder, 2)
                     pipeline.stop()
+                    // 遅着の通知を処理する前に、描画しない返却も含めて回収済みである。
+                    assertVideoReturns(0, 1, 2)
                 }
                 assertTrue("codec-release" in native.events)
                 assertEquals(0, native.events.count { it == "render-after-pause" })
                 assertEquals(1, native.events.count { it == "render" })
                 assertEquals(2, native.events.count { it == "discard" })
+                drainVideoReturns(pipeline, executor)
+                assertVideoReturns(0, 1, 2)
             } finally {
                 native.finishRenderFixture()
             }
@@ -361,6 +388,32 @@ class PlaybackMediaSyncReleaseTest {
             } finally {
                 native.finishRenderFixture()
             }
+        }
+    }
+
+    private fun drainVideoReturns(
+        pipeline: PlaybackPipeline,
+        executor: LifecycleSerialExecutor,
+    ) {
+        val worker = ReflectionHelpers.getField<Handler>(pipeline, "videoRenderHandler")
+        val workerDrained = CountDownLatch(1)
+        assertTrue(worker.post { workerDrained.countDown() })
+        assertTrue(workerDrained.await(2, TimeUnit.SECONDS))
+
+        // 制御キューを使うと返却の通知を追い越すため、同じ順序付き通知キューで待つ。
+        val ownerDrained = CountDownLatch(1)
+        executor.executeOrderedCallback(isReleased = { false }, onFailure = { throw it }) { ownerDrained.countDown() }
+        assertTrue(ownerDrained.await(2, TimeUnit.SECONDS))
+    }
+
+    private fun assertVideoReturns(vararg indexes: Int) {
+        val logs =
+            ShadowLog.getLogsForTag(LogTags.TIS).filter {
+                it.msg.startsWith("PLAYBACK_VIDEO_RETURN sessionId=$sessionId ")
+            }
+        assertEquals(indexes.size, logs.size, logs.toString())
+        indexes.zip(logs).forEach { (index, log) ->
+            assertTrue(log.msg.contains(" generation=1 index=$index ptsUs=90000 "), log.msg)
         }
     }
 
@@ -460,7 +513,7 @@ class PlaybackMediaSyncReleaseTest {
     private fun withAttachedSync(action: (PlaybackPipeline, NativeMediaSync, Surface) -> Unit) {
         val texture = SurfaceTexture(0)
         val output = Surface(texture)
-        val pipeline = PlaybackPipeline("mediasync-release-test", null)
+        val pipeline = PlaybackPipeline(sessionId, sessionId)
         val sync = MediaSync()
         val native = Shadow.extract<NativeMediaSync>(sync)
         try {

@@ -174,9 +174,16 @@ class PlaybackPipeline(
     private data class RenderSubmission(
         val codec: MediaCodec,
         val index: Int,
+        val presentationTimeUs: Long,
         val completed: java.util.concurrent.CompletableFuture<RuntimeException?>,
         var deferredFatal: MediaCodec.CodecException? = null,
-    )
+    ) {
+        val dispatchedNs: Long = System.nanoTime()
+
+        @Volatile
+        var startedNs: Long? = null
+        var finishedNs: Long = 0L
+    }
 
     private data class CodecInputCallback(
         val codec: MediaCodec,
@@ -2699,10 +2706,28 @@ class PlaybackPipeline(
             awaitInputSubmissionBeforeMediaSyncRelease()
         }
 
-        override fun flowSummary(): String =
-            "${super.flowSummary()} pendingVideoOutputs=${pendingOutputs.size} " +
-                "renderSubmissions=${renderSubmissions.size} " +
-                "nativeRenderPending=${renderSubmissions.count { !it.completed.isDone }}"
+        override fun flowSummary(): String {
+            val first = renderSubmissions.firstOrNull()
+            val firstDone = first?.completed?.isDone
+            val stage =
+                when {
+                    first == null -> "NONE"
+                    firstDone == true -> "OWNER_PENDING"
+                    first.startedNs == null -> "WORKER_PENDING"
+                    else -> "WORKER_RUNNING"
+                }
+            val nativePending =
+                if (firstDone == false) {
+                    // 単一workerでは先頭が未完了の時点で後続も未完了。
+                    renderSubmissions.size
+                } else {
+                    val firstPending =
+                        (1 until renderSubmissions.size).firstOrNull { !renderSubmissions[it].completed.isDone }
+                    renderSubmissions.size - (firstPending ?: renderSubmissions.size)
+                }
+            return "${super.flowSummary()} pendingVideoOutputs=${pendingOutputs.size} " +
+                "renderSubmissions=${renderSubmissions.size} nativeRenderPending=$nativePending firstRenderStage=$stage"
+        }
 
         // Codec2は無効なSurfaceでUNKNOWN_ERRORの通知を先に送る。進行中の描画の結果と合わせて判定する。
         fun deferObsoleteSurfaceCallback(error: MediaCodec.CodecException): Boolean {
@@ -2724,6 +2749,18 @@ class PlaybackPipeline(
             stopping: Boolean,
         ) {
             if (!renderSubmissions.remove(submission)) return
+            val ownerNs = System.nanoTime()
+            val startedNs = checkNotNull(submission.startedNs)
+            if (Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
+                Log.d(
+                    LogTags.TIS,
+                    "PLAYBACK_VIDEO_RETURN sessionId=$sessionId generation=$generation " +
+                        "index=${submission.index} ptsUs=${submission.presentationTimeUs} " +
+                        "dispatchedNs=${submission.dispatchedNs} workerWaitNs=${startedNs - submission.dispatchedNs} " +
+                        "workerRunNs=${submission.finishedNs - startedNs} " +
+                        "ownerWaitNs=${ownerNs - submission.finishedNs}",
+                )
+            }
             val failure = submission.completed.getNow(null)
             if (failure != null) {
                 Log.w(LogTags.TIS, "native映像bufferの返却に失敗しました index=${submission.index}", failure)
@@ -2928,10 +2965,12 @@ class PlaybackPipeline(
             }
             val sync = mediaSync
             val submission =
-                RenderSubmission(codec, index, java.util.concurrent.CompletableFuture())
+                RenderSubmission(codec, index, presentationTimeUs, java.util.concurrent.CompletableFuture())
             renderSubmissions += submission
             val posted =
                 videoRenderHandler.post {
+                    val startedNs = System.nanoTime()
+                    submission.startedNs = startedNs
                     if (sync != null) blockedVideoOutputSync.set(sync)
                     val failure =
                         try {
@@ -2949,16 +2988,10 @@ class PlaybackPipeline(
                         } finally {
                             if (sync != null) blockedVideoOutputSync.compareAndSet(sync, null)
                         }
+                    submission.finishedNs = System.nanoTime()
                     submission.completed.complete(failure)
                     enqueuePlaybackAction {
                         consumeRenderSubmission(submission, stopping = false)
-                        if (Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
-                            Log.d(
-                                LogTags.TIS,
-                                "PLAYBACK_VIDEO_RETURN sessionId=$sessionId generation=$generation " +
-                                    "index=$index ptsUs=$presentationTimeUs",
-                            )
-                        }
                     }
                 }
             if (!posted) {
