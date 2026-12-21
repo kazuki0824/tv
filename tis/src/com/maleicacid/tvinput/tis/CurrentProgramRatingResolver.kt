@@ -301,14 +301,17 @@ class CurrentProgramRatingResolver internal constructor(
         return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN), key.tableId)
     }
 
-    internal fun hasCurrentRatedSchedule(
-        serviceKey: ServiceKey?,
+    internal fun hasUnpublishedScheduleRating(
+        current: CurrentProgramRatingSet,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
-    ): Boolean =
-        fromLatestEit(serviceKey, latestEvents, ratingProfile, System.currentTimeMillis(), pfNotBroadcast = true)
-            ?.ratingsForBlocking()
-            ?.any { it != TvContentRating.UNRATED } == true
+    ): Boolean {
+        val scheduled =
+            fromLatestEit(current.serviceKey, latestEvents, ratingProfile, System.currentTimeMillis(), pfNotBroadcast = true)
+                ?: return false
+        val ratings = scheduled.ratingsForBlocking()
+        return ratings.any { it != TvContentRating.UNRATED } && ratings.toSet() != current.ratingsForBlocking().toSet()
+    }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。

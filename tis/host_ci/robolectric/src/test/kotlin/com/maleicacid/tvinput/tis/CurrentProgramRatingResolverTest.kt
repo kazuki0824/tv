@@ -3,6 +3,8 @@ package com.maleicacid.tvinput.tis
 import android.database.MatrixCursor
 import android.media.tv.TvContract
 import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
+import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitInstanceState
@@ -188,6 +190,40 @@ class CurrentProgramRatingResolverTest {
         assertEquals(21, ratings.eventId)
         assertEquals(1_100L, ratings.endTimeMillis)
         assertTrue(cursor.isClosed)
+        verifyPendingScheduleRating()
+    }
+
+    private fun verifyPendingScheduleRating() {
+        val now = System.currentTimeMillis()
+        val key = ServiceKey(4, 1, 1)
+        val event =
+            AribEvent(
+                serviceKey = key,
+                stableIdentity = null,
+                eventId = 21,
+                startTimeMillis = now - 60_000L,
+                durationMillis = 120_000L,
+                title = "",
+                description = "",
+                descriptors = AribEventDescriptors(parentalRatings = listOf(AribParentalRating("JPN", 9))),
+                source = AribProgramSource(tableId = 0x50),
+            )
+        val bytes = programData(key, event.eventId, event.source.tableId)
+        val profile = AribRatingMapper.BroadcastProfile.BS_CS
+        for ((storedRating, pending) in listOf(null to true, "ISDB_6" to true, "ISDB_12" to false)) {
+            val resolver =
+                CurrentProgramRatingResolver { _, _, _, _, _ ->
+                    candidateCursor().apply {
+                        val rating = storedRating?.let { "com.android.tv/ISDB/$it" }
+                        addRow(arrayOf(1L, event.eventId, event.startTimeMillis, now + 60_000L, rating, bytes))
+                    }
+                }
+            val result =
+                resolver.resolveDetailed(TvContract.buildChannelUri(7L), key, listOf(event), profile, now) as
+                    CurrentProgramRatingResolver.ResolveResult.Ratings
+            assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, result.ratingSet.source)
+            assertEquals(pending, resolver.hasUnpublishedScheduleRating(result.ratingSet, listOf(event), profile))
+        }
     }
 
     @Test
