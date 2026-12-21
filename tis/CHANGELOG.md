@@ -95,6 +95,7 @@
 - SDK 35で初期拒否、置換・期限・再拒否、初期EIT拒否、未選局Sessionの除外、receiver失敗中のTuner返却、SDK応答待ちでの未取得、選局置換の反復、再試行時のTuner失敗結果、必須Filterのconfigure/start失敗後に巻き戻し済みの場合だけ受理済みの置換先を維持することを検査する。LiveProgramTuneTestの本PR追加分は2件（親PR10件から12件へ）。
 - 個別Filterのstop失敗を診断に残しても、そのFilterのcloseと初期化全体の巻き戻しが成功すれば、受理済みの次の選局を維持する。
 - configure/start時にSDKが投げる回収済みFilterの例外も初期設定失敗へ分類する。他PIDのstop失敗と、再試行拒否の終端通知1回・置換時0回を検査する。
+- `LiveProgramTuneTest` に、受付ロック待ち中の明示解放で返却成功・期限切れとも再選局とUNKNOWNが0回になる対照を追加した。SDKの再拒否直前に解放する場合はUNKNOWN 0回、解放も置換もない場合は1回を検査する。
 - Android製品ビルド・実機確認は未実施。
 
 # 2026-12-17 ライブ番組表の公開を視聴制御から分離
