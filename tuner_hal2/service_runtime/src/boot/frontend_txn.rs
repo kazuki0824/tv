@@ -156,6 +156,9 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
+        if generation < runtime.generation() {
+            return Ok(false);
+        }
         runtime.advance_scan_session_after_candidate(generation)
     }
 
@@ -173,6 +176,9 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
+        if generation < runtime.generation() {
+            return Ok(());
+        }
         runtime.mark_scan_session_locked_reported(generation)
     }
 
@@ -213,6 +219,9 @@ impl TunerServiceRuntime {
                     "frontend runtime is missing for advertised frontend",
                 )
             })?;
+        if generation < runtime.generation() {
+            return Ok(());
+        }
         runtime.mark_tune_no_signal(generation)
     }
 
