@@ -146,7 +146,7 @@ class PlaybackSurfaceWaitTest {
             audioOnly = true,
             caption = true,
             secondCaption = true,
-            key = ServiceKey(0x22, 0x11, 1),
+            key = ServiceKey(0x11, 0x11, 1),
         ) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val (other, wanted) =
@@ -796,7 +796,7 @@ class PlaybackSurfaceWaitTest {
                 .chunked(2)
                 .map { it.toInt(16).toByte() }
                 .toByteArray()
-        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x22, 0x11, 1)) { session, service ->
+        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x11, 0x11, 1)) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
@@ -985,7 +985,7 @@ class PlaybackSurfaceWaitTest {
         ],
     )
     fun completedPmtRetiresOpeningFilterWithoutBlockingOnUnchangedCaptionSources() {
-        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x22, 0x11, 1)) { session, service ->
+        withSurfaceWaitSession(audioOnly = true, caption = true, key = ServiceKey(0x11, 0x11, 1)) { session, service ->
             val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val tuner = Tuner(RuntimeEnvironment.getApplication(), null, 0)
@@ -1444,8 +1444,8 @@ class PlaybackSurfaceWaitTest {
         val tables =
             listOf(
                 TsPid.PAT to "00b0110011c100000001e1000002e100340cca1a",
-                TsPid.SDT_BAT to "42f0180011c100000022000001fc80074805010002543128d78c81",
-                TsPid.NIT to "40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465",
+                TsPid.SDT_BAT to "42f0180011c100000011000001fc80074805010002543154467096",
+                TsPid.NIT to "40b01c0011c10000f004fe020300f00b00110011f005410300010112f079a1",
             )
         for ((pid, section) in tables) {
             check(engine.ingestSection(pid, sectionBytes(section)).status == SiStatus.OK)

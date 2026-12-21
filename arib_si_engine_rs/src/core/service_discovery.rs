@@ -392,6 +392,7 @@ struct PendingPmtInfo {
 pub struct ServiceDiscoveryCollector {
     engine: ServiceDiscoveryEngine,
     discovery_profile: DiscoveryProfile,
+    terrestrial_input: bool,
     section_trackers: BTreeMap<(u16, u8, u16, u16), SectionTracker>,
     nit_transport_scopes: BTreeMap<(u8, u16), BTreeSet<(u16, u16)>>,
     bat_transport_scopes: BTreeMap<u16, BTreeSet<(u16, u16)>>,
@@ -431,7 +432,7 @@ impl ServiceDiscoveryEngine {
                 self.parse_pmt(pid, section)
             }
             Some(0x01) if pid == 0x0001 => self.parse_cat(section),
-            Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section),
+            Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section, false),
             Some(0x4a) if pid == 0x0011 => self.parse_bat(section),
             Some(0x42 | 0x46) if pid == 0x0011 => self.parse_sdt(section),
             _ => {}
@@ -988,7 +989,7 @@ impl ServiceDiscoveryEngine {
         }
     }
 
-    fn parse_nit(&mut self, section: &[u8]) {
+    fn parse_nit(&mut self, section: &[u8], terrestrial_input: bool) {
         if section.len() < 10 {
             return;
         }
@@ -1001,6 +1002,8 @@ impl ServiceDiscoveryEngine {
         let network_descriptors = &section[10..network_desc_end];
         let network_name = parse_network_name(network_descriptors);
         let system_management = parse_system_management_descriptor(network_descriptors);
+        let terrestrial =
+            terrestrial_input || system_management.broadcast_system == Some(BroadcastSystem::IsdbT);
         let mut cursor = 10usize + descriptors_length;
         if cursor + 2 > body_end {
             return;
@@ -1020,10 +1023,7 @@ impl ServiceDiscoveryEngine {
             let Some(desc_end) = checked_end(desc_start, desc_len, transport_end) else {
                 break;
             };
-            if subtable.0 == 0x40
-                && system_management.broadcast_system == Some(BroadcastSystem::IsdbT)
-                && (subtable.1 != tsid || onid != tsid)
-            {
+            if !nit_scope_applies(subtable, (tsid, onid), terrestrial) {
                 cursor = desc_end;
                 continue;
             }
@@ -1347,6 +1347,7 @@ impl ServiceDiscoveryCollector {
 
     pub fn set_discovery_profile(&mut self, profile: DiscoveryProfile) {
         self.discovery_profile = profile;
+        self.terrestrial_input = profile == DiscoveryProfile::IsdbT;
     }
 
     /// サービスが r51 視聴可能になる前に PMTセクションフィルター を開く必要がある。
@@ -1391,7 +1392,11 @@ impl ServiceDiscoveryCollector {
             return false;
         }
         self.track_transport_scopes(section);
-        self.engine.push_section(pid, section);
+        if pid == 0x10 && matches!(section[0], 0x40 | 0x41) {
+            self.engine.parse_nit(section, self.terrestrial_input);
+        } else {
+            self.engine.push_section(pid, section);
+        }
         true
     }
 
@@ -1880,7 +1885,9 @@ impl ServiceDiscoveryCollector {
         };
         match header.table_id {
             0x40 | 0x41 => {
-                if let Some(scopes) = nit_transport_scopes_from_section(section) {
+                if let Some(scopes) =
+                    nit_transport_scopes_from_section(section, self.terrestrial_input)
+                {
                     self.nit_transport_scopes
                         .entry((header.table_id, table_extension))
                         .or_default()
@@ -2050,13 +2057,24 @@ fn sdt_transport_scope(header: &SectionHeader, section: &[u8]) -> Option<(u16, u
     Some((tsid, onid))
 }
 
-fn nit_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u16)>> {
+fn nit_scope_applies(subtable: (u8, u16), scope: (u16, u16), terrestrial: bool) -> bool {
+    subtable.0 != 0x40 || !terrestrial || scope == (subtable.1, subtable.1)
+}
+
+fn nit_transport_scopes_from_section(
+    section: &[u8],
+    terrestrial_input: bool,
+) -> Option<BTreeSet<(u16, u16)>> {
     if section.len() < 10 {
         return None;
     }
     let body_end = 3 + section_len(section) - 4;
     let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
     let mut cursor = checked_end(10, descriptors_length, body_end)?;
+    let subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
+    let terrestrial = terrestrial_input
+        || parse_system_management_descriptor(&section[10..cursor]).broadcast_system
+            == Some(BroadcastSystem::IsdbT);
     if cursor + 2 > body_end {
         return Some(BTreeSet::new());
     }
@@ -2072,7 +2090,9 @@ fn nit_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u1
             (((section[cursor + 4] & 0x0f) as usize) << 8) | section[cursor + 5] as usize;
         let desc_start = cursor + 6;
         let desc_end = checked_end(desc_start, desc_len, transport_end)?;
-        scopes.insert((tsid, onid));
+        if nit_scope_applies(subtable, (tsid, onid), terrestrial) {
+            scopes.insert((tsid, onid));
+        }
         cursor = desc_end;
     }
     Some(scopes)
@@ -3285,50 +3305,64 @@ mod tests {
         sdt.truncate(sdt.len() - 4);
         sdt[3..5].copy_from_slice(&0x7fe0u16.to_be_bytes());
         let sdt = section_with_crc(sdt);
-        let nit = |onid| {
+        let nit = |onid, network, version, smd: &[u8]| {
             let mut bytes = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
             bytes.truncate(bytes.len() - 4);
             bytes[12..14].copy_from_slice(&0x7fe0u16.to_be_bytes());
-            bytes[9] = 4;
-            bytes.splice(10..10, b"\xfe\x02\x03\x01".iter().copied());
+            bytes[3..5].copy_from_slice(&u16::to_be_bytes(network));
+            bytes[5] = version;
+            bytes[9] = smd.len() as u8;
+            bytes.splice(10..10, smd.iter().copied());
             bytes[2] = (bytes.len() + 1) as u8;
             section_with_crc(bytes)
         };
-        let local = nit(0x7fe0);
-        let conflicting = nit(0x7fe1);
-        let sections = [
-            (0, &pat),
-            (0x100, &pmt),
-            (0x11, &sdt),
-            (0x10, &local),
-            (0x10, &conflicting),
-        ];
-        for order in [
-            sections,
-            [
-                sections[4],
-                sections[3],
-                sections[2],
-                sections[0],
-                sections[1],
-            ],
-        ] {
-            let mut collector = ServiceDiscoveryCollector::default();
-            for (pid, section) in order {
-                collector.push_section(pid, section);
+        let local = nit(0x7fe0, 0x7fe0, 0xc1, b"\xfe\x02\x03\x01");
+        for smd in [b"".as_slice(), b"\xfe\x01\x03", b"\xfe\x02\x03\x01"] {
+            let conflicting = nit(0x7fe1, 0x7fe1, 0xc1, smd);
+            let sections = [
+                (0, &pat),
+                (0x100, &pmt),
+                (0x11, &sdt),
+                (0x10, &local),
+                (0x10, &conflicting),
+            ];
+            for order in [
+                sections,
+                [
+                    sections[4],
+                    sections[3],
+                    sections[2],
+                    sections[0],
+                    sections[1],
+                ],
+            ] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                for (pid, section) in order {
+                    collector.push_section(pid, section);
+                }
+                for version in [0xc1, 0xc3] {
+                    // 別網を称しながら現TSへの所属を記述する改版でも、採用済みのSMDを消さない。
+                    let same_transport = nit(0x7fe0, 0x7fe2, version, smd);
+                    collector.push_section(0x10, &same_transport);
+                }
+                let state = collector.state();
+                assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
+                assert_eq!(
+                    state.snapshot.pmt_pids_by_service[0].original_network_id,
+                    0x7fe0
+                );
+                let service = state
+                    .semantic_facts_by_service
+                    .iter()
+                    .find(|service| service.service_id == 1)
+                    .unwrap();
+                assert!(service.pmt_parsed && service.missing_components.is_empty());
+                assert_eq!(
+                    service.system_management.broadcast_system,
+                    Some(super::BroadcastSystem::IsdbT)
+                );
             }
-            let state = collector.state();
-            assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
-            assert_eq!(
-                state.snapshot.pmt_pids_by_service[0].original_network_id,
-                0x7fe0
-            );
-            let service = state
-                .semantic_facts_by_service
-                .iter()
-                .find(|service| service.service_id == 1)
-                .unwrap();
-            assert!(service.pmt_parsed && service.missing_components.is_empty());
         }
     }
 

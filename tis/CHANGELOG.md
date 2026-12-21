@@ -43,6 +43,7 @@
 - JNI境界。常に空だった単数の詳細本文を生成DTOとKotlinの番組モデルから削除する。受信DTOで空の詳細本文配列も転送しない。保存済みデータの本文・項目配列は既存の形式で扱う。
 - 未確認。報告回の生EIT、製品Soongビルド、実機のLive TV表示。
 - 長形式の不明言語が併存しても、有効な言語の詳細を保存する。JNI要求で言語一覧の未確定を渡し、未掲載の言語は従来どおり保存値を維持する。製品Soongビルド、端末上のatest、実機は未確認。
+- #300の言語別更新条件を設計書に追記。ProviderDataBridge経由の `providerDataKeepsEnglishDetailsWhenJapaneseIsUpdatedWithAnUnknownLanguage` で日本語更新・英語保持と正常な完全表での英語削除を検査し、ホストCIの期待件数を386件から387件に更新する。
 
 # 2026-12-20 初回選局、映像入力、再試行を診断
 
