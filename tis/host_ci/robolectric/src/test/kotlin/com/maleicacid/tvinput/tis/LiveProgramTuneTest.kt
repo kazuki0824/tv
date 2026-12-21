@@ -1127,27 +1127,15 @@ class LiveProgramTuneTest {
         val start = 1_700_000_000_000L
         val ends = mutableListOf<Long>()
 
+        val sample = full.programs.events.single { it.serviceKey == key }
+
         fun submitVersion(
             v: Int,
             split: Int,
             end: Int,
             complete: Boolean = true,
         ) {
-            val sample = full.programs.events.single { it.serviceKey == key }
-
-            fun ev(
-                id: Int,
-                first: Int,
-                last: Int,
-                section: Int,
-            ) = sample.copy(
-                eventId = id,
-                stableIdentity = ProviderDataBridge.buildProgramKey(key, id),
-                startTimeMillis = start + first * 60_000L,
-                durationMillis = (last - first) * 60_000L,
-                title = "番組$id",
-                source = AribProgramSource(tableId = 0x4e, version = v, sectionNumber = section, lastSectionNumber = 1),
-            )
+            val source = AribProgramSource(tableId = 0x4e, version = v, lastSectionNumber = 1)
             val events =
                 if (empty && v != 1) {
                     emptyList()
@@ -1158,8 +1146,12 @@ class LiveProgramTuneTest {
                             queueMode == DeletionQueueMode.IN_FLIGHT && v == 3 -> 106
                             else -> 104
                         }
-                    listOf(ev(102, 0, split, 0), ev(following, split, end, 1))
-                        .filter { complete || it.source.sectionNumber == 0 }
+                    buildList {
+                        add(windowEvent(sample, source, 102, start, 0 until split))
+                        if (complete) {
+                            add(windowEvent(sample, source.copy(sectionNumber = 1), following, start, split until end))
+                        }
+                    }
                 }
             val instances =
                 listOf(
@@ -1205,19 +1197,7 @@ class LiveProgramTuneTest {
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
             if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
             if (queueMode == DeletionQueueMode.IN_FLIGHT) {
-                val entered = CountDownLatch(1)
-                provider.beforeProgramQuery = {
-                    entered.countDown()
-                    check(resume.await(10, TimeUnit.SECONDS))
-                }
-                submitVersion(2, 15, 20)
-                check(entered.await(5, TimeUnit.SECONDS))
-                submitVersion(3, 16, 20)
-                resume.countDown()
-                awaitLivePublication()
-                check(provider.saved == null)
-                check(provider.ranges.takeLast(2) == listOf(60L, 20L))
-                return
+                return verifyInFlightDeletion(provider, resume) { v, split, end -> submitVersion(v, split, end) }
             }
             submitVersion(2, 15, 20)
             if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
@@ -1246,6 +1226,41 @@ class LiveProgramTuneTest {
             resume.countDown()
             publisher.reset()
         }
+    }
+
+    private fun windowEvent(
+        sample: AribEvent,
+        source: AribProgramSource,
+        id: Int,
+        start: Long,
+        minutes: IntRange,
+    ): AribEvent =
+        sample.copy(
+            eventId = id,
+            stableIdentity = ProviderDataBridge.buildProgramKey(sample.serviceKey, id),
+            startTimeMillis = start + minutes.first * 60_000L,
+            durationMillis = (minutes.last + 1 - minutes.first) * 60_000L,
+            title = "番組$id",
+            source = source,
+        )
+
+    private fun verifyInFlightDeletion(
+        provider: ChannelOnlyProvider,
+        resume: CountDownLatch,
+        submit: (Int, Int, Int) -> Unit,
+    ) {
+        val entered = CountDownLatch(1)
+        provider.beforeProgramQuery = {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        submit(2, 15, 20)
+        check(entered.await(5, TimeUnit.SECONDS))
+        submit(3, 16, 20)
+        resume.countDown()
+        awaitLivePublication()
+        check(provider.saved == null)
+        check(provider.ranges.takeLast(2) == listOf(60L, 20L))
     }
 
     private fun pauseProgramPublication(resume: CountDownLatch) {
