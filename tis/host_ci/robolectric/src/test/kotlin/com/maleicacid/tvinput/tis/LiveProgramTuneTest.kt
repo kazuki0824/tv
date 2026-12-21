@@ -1990,10 +1990,8 @@ class LiveProgramTuneTest {
                     )
                 }
                 val thread = entered.get(5, TimeUnit.SECONDS)
-                val start = System.nanoTime()
-                while (thread.state != Thread.State.BLOCKED && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
-                    Thread.yield()
-                }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (thread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.yield()
                 check(thread.state == Thread.State.BLOCKED)
                 session.onRelease()
             }
