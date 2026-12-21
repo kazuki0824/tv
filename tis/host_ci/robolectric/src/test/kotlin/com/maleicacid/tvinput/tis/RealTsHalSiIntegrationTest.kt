@@ -1600,7 +1600,7 @@ class RealTsHalSiIntegrationTest {
         val started = System.nanoTime()
         try {
             check(entered.await(1, TimeUnit.SECONDS))
-            // 同じPIDのSDT-otherは通常枠を使い、EITと合わせても最後の1枠には入れない。
+            // 同じPIDのSDT-otherは通常枠を使い、EITと合わせても専用の2枠には入れない。
             val sdt = sections.first { it.pid == 17 && it.bytes[0].toInt() == 0x42 }
             val other = sdt.bytes.clone()
             other[0] = 0x46
@@ -1621,8 +1621,7 @@ class RealTsHalSiIntegrationTest {
                 if (section === nit) {
                     assertEquals(before, owner.dataCapacityRejectionCount())
                     assertEquals(1, slots.availablePermits())
-                    deliver(tuner, nit)
-                    assertEquals(before + 1, owner.dataCapacityRejectionCount())
+                    // 次のNITは固定TS内でSDTより先に再送される。追加の複製は投入しない。
                 }
                 if (section === sdt) {
                     assertEquals(before, owner.dataCapacityRejectionCount())
@@ -1674,7 +1673,8 @@ class RealTsHalSiIntegrationTest {
 
     private fun verifyActualAdmission(ingest: SectionIngestController) {
         assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
-        assertTrue(ingest.nitDeliveryDiagnostic().contains("nitActualDropped=1"))
+        val nit = ingest.nitDeliveryDiagnostic()
+        assertTrue(nit, nit.contains("nitActualDropped=1 "))
         for (table in listOf(0x40, 0x42)) {
             val actual = ingest.diagnostics().single { it.tableId == table && it.status == SiStatus.OK }
             assertEquals(1, actual.acceptedCount)
