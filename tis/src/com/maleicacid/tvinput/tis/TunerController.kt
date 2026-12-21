@@ -386,7 +386,7 @@ class TunerController(
     private var casController: CasController? = null
 
     // 同じownerから受理したPIDだけを渡す。nullはSectionでないCAS接続状態変更。
-    private var onSectionIngestedCallback: ((TsPid?, ServiceRegistrationSnapshot?) -> Unit)? = null
+    private var onSectionIngestedCallback: ((TsPid?, ServiceRegistrationSnapshot?, Long) -> Unit)? = null
     private var onTunerResourceLostCallback: ((Long) -> Unit)? = null
     private var onTuneEventCallback: ((Long, Int) -> Unit)? = null
     private var onBroadcastClockUpdatedCallback: (() -> Unit)? = null
@@ -486,21 +486,24 @@ class TunerController(
             }
             controller?.setOnConnectionChanged { generation, change ->
                 if (!released && casController === controller && tuneAccepted && generation == tuneGeneration) {
-                    handleCasConnectionChangeOnController(change)
+                    handleCasConnectionChangeOnController(change, generation)
                 }
             }
         }
 
     // 各解放処理の例外を診断へ残し、通知後も既存controllerで解放の再試行を受け付ける。
     @Suppress("TooGenericExceptionCaught")
-    private fun handleCasConnectionChangeOnController(change: CasController.ConnectionChange) {
+    private fun handleCasConnectionChangeOnController(
+        change: CasController.ConnectionChange,
+        generation: Long,
+    ) {
         val refresh =
             when (change) {
                 CasController.ConnectionChange.READY, CasController.ConnectionChange.KEY_STATE_CHANGED -> true
                 else -> false
             }
         if (refresh) {
-            onSectionIngestedCallback?.invoke(null, null)
+            onSectionIngestedCallback?.invoke(null, null, generation)
             return
         }
         try {
@@ -511,7 +514,7 @@ class TunerController(
     }
 
     @Suppress("MaxLineLength")
-    fun setOnSectionIngestedCallback(callback: ((TsPid?, ServiceRegistrationSnapshot?) -> Unit)?) =
+    fun setOnSectionIngestedCallback(callback: ((TsPid?, ServiceRegistrationSnapshot?, Long) -> Unit)?) =
         callOnController { onSectionIngestedCallback = callback }
 
     @Suppress("MaxLineLength")
@@ -1926,7 +1929,7 @@ class TunerController(
                         registrationSnapshot = refreshEitLayersFromSdt(generation, firstSection = section[6].toInt() == 0)
                     }
                 }
-                onSectionIngestedCallback?.invoke(pid, registrationSnapshot)
+                onSectionIngestedCallback?.invoke(pid, registrationSnapshot, generation)
                 startPlaybackIfStreamsKnown()
             },
             onEcm = { handleEcmSectionOnController(pid, section) },

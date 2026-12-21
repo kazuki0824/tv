@@ -26,6 +26,7 @@ import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.db.ProgramRecord
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 // 同じ所有者の状態と解放順を維持し、行数だけを理由に責務を分割しない。
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
@@ -72,7 +73,7 @@ class MaleicacidLiveSession(
             maxPendingDataTasks = SESSION_MAX_PENDING_DATA_TASKS,
         )
     private val siRefreshQueued = AtomicBoolean(false)
-    private val siRefreshDirty = AtomicBoolean(false)
+    private val siRefreshPendingGeneration = AtomicReference<Long?>(null)
     private val tuneRequestLock = Any()
     private var pendingTuneUri: Uri? = null
     private var tuneRequestQueued = false
@@ -81,8 +82,7 @@ class MaleicacidLiveSession(
     private var currentChannelUri: Uri? = null
     private var currentService: ServiceKey? = null
     private var currentRatingProfile: AribRatingMapper.BroadcastProfile = AribRatingMapper.BroadcastProfile.UNRESOLVED
-
-    @Volatile private var currentGeneration: Long = 0L
+    private var currentGeneration: Long = 0L
     private var captionEnabled: Boolean = false
     private var streamVolume: Float = 1.0f
     private var playbackState: PlaybackStartState = PlaybackStartState.Idle
@@ -162,7 +162,7 @@ class MaleicacidLiveSession(
     init {
         tunerController.setSectionIngestController(sectionIngestController)
         tunerController.setCasController(casController)
-        tunerController.setOnSectionIngestedCallback { _, _ -> requestSiRefresh() }
+        tunerController.setOnSectionIngestedCallback { _, _, generation -> requestSiRefresh(generation) }
         tunerController.setPlaybackCallbacks(
             onVideoAvailable = { generation ->
                 enqueueVideoCallback("AVAILABLE", generation) { handleFirstFrameAvailable(generation) }
@@ -315,11 +315,15 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun requestSiRefresh() {
+    private fun requestSiRefresh(generation: Long) {
         if (releaseOnce.get()) return
-        siRefreshDirty.set(true)
+        siRefreshPendingGeneration.compareAndSet(null, generation)
+        enqueuePendingSiRefresh()
+    }
+
+    private fun enqueuePendingSiRefresh() {
+        if (releaseOnce.get() || siRefreshPendingGeneration.get() == null) return
         if (!siRefreshQueued.compareAndSet(false, true)) return
-        val requestGeneration = currentGeneration
         val queuedNs = System.nanoTime()
         sessionExecutor.executeCallback(
             isReleased = releaseOnce::get,
@@ -328,16 +332,16 @@ class MaleicacidLiveSession(
                 handleSubmissionFailure(error)
             },
         ) {
+            val requestGeneration = siRefreshPendingGeneration.getAndSet(null)
             val startedNs = System.nanoTime()
             val executionGeneration = currentGeneration
             try {
-                siRefreshDirty.set(false)
-                refreshDynamicSiAndCasFilters()
+                if (requestGeneration != null) refreshDynamicSiAndCasFilters()
             } finally {
                 val elapsedNs = System.nanoTime() - startedNs
                 siRefreshQueued.set(false)
                 val tag = com.maleicacid.tvinput.common.LogTags.TIS
-                if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                if (requestGeneration != null && android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
                     val ownerWaitNs = if (requestGeneration == executionGeneration) startedNs - queuedNs else null
                     android.util.Log.d(
                         tag,
@@ -345,7 +349,7 @@ class MaleicacidLiveSession(
                             "requestGeneration=$requestGeneration ownerWaitNs=$ownerWaitNs runNs=$elapsedNs",
                     )
                 }
-                if (siRefreshDirty.get() && !releaseOnce.get()) requestSiRefresh()
+                enqueuePendingSiRefresh()
             }
         }
     }

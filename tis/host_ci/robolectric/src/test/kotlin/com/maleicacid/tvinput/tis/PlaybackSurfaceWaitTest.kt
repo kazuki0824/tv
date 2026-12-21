@@ -1066,7 +1066,7 @@ class PlaybackSurfaceWaitTest {
         native.closeResult = Tuner.RESULT_SUCCESS
         val withoutCaption = sectionBytes("02b0120001e70000e101f00003e101f00063151ec5")
         var notified = false
-        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> notified = pid == pmtPid }
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         executor.callControl(5_000L) {
             controller.onSection(pmtPid, withoutCaption)
@@ -1112,7 +1112,7 @@ class PlaybackSurfaceWaitTest {
         check(captionFilterOf(pipeline) == null)
         cancelled.closeResult = Tuner.RESULT_SUCCESS
         var notified = false
-        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> notified = pid == pmtPid }
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         executor.callControl(5_000L) {
             val updated = sectionBytes("02b0120001ed0000e101f00003e101f000534fc0f9")
@@ -1143,7 +1143,7 @@ class PlaybackSurfaceWaitTest {
         native.closeResult = Tuner.RESULT_UNKNOWN_ERROR
         val withoutCaption = sectionBytes("02b0120001e10000e102f00003e102f0009da8c406")
         var notifications = 0
-        controller.setOnSectionIngestedCallback { pid, _ -> if (pid == pmtPid) notifications++ }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> if (pid == pmtPid) notifications++ }
         controller.onSection(pmtPid, withoutCaption)
         awaitCaptionOwner(pipeline)
         check(notifications == 1 && native.closes == 1 && native.unreadBytes == 4)
@@ -1180,7 +1180,7 @@ class PlaybackSurfaceWaitTest {
         val active = checkNotNull(captionFilterOf(pipeline))
         check(active !== previous)
         var notified = false
-        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> notified = pid == pmtPid }
         ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor").callControl(5_000L) {
             controller.onSection(
                 pmtPid,
@@ -1222,7 +1222,7 @@ class PlaybackSurfaceWaitTest {
         val input = captionInputsOf(controller).getValue(caption.elementaryPid)
         input.languages = listOf(NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0))
         var notifications = 0
-        controller.setOnSectionIngestedCallback { pid, _ -> if (pid == pmtPid) notifications++ }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> if (pid == pmtPid) notifications++ }
         try {
             check(busy.await(5, TimeUnit.SECONDS))
             for ((index, section) in listOf(changed, returned).withIndex()) {
@@ -1333,7 +1333,7 @@ class PlaybackSurfaceWaitTest {
         awaitCaptionOwner(pipeline)
         val active = checkNotNull(captionFilterOf(pipeline))
         var notified = false
-        controller.setOnSectionIngestedCallback { pid, _ -> notified = pid == pmtPid }
+        controller.setOnSectionIngestedCallback { pid, _, _ -> notified = pid == pmtPid }
         val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
         // 字幕維持、未選択の文字スーパー追加、未開設の文字スーパー削除の順に音声とPCRも変更する。
         val sections =

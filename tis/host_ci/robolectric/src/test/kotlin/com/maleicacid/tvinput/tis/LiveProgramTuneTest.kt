@@ -10,6 +10,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.media.tv.TvContract
 import android.net.Uri
+import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
@@ -24,6 +25,7 @@ import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.FrequencyHz
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
@@ -33,6 +35,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
@@ -95,6 +98,53 @@ class LiveProgramTuneTest {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
             session.onRelease()
         }
+    }
+
+    @Test(timeout = 60_000)
+    fun siRefreshWaitUsesTheFirstControllerGeneration() {
+        ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+        val context = RuntimeEnvironment.getApplication()
+        val sessionId = "si-refresh-generation-test"
+        val session = MaleicacidLiveSession(context, context, sessionId, sessionId)
+        try {
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            val pat = "00b00d0011c100000001e10141e0e401".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            for ((pendingSessionGeneration, firstControllerGeneration) in listOf(0L to 9L, 8L to 8L)) {
+                ShadowLog.clear()
+                executor.callControl(5_000L) {
+                    ReflectionHelpers.setField(session, "currentGeneration", pendingSessionGeneration)
+                    enqueueSiSection(controller, firstControllerGeneration, pat)
+                    enqueueSiSection(controller, 9L, pat)
+                    ReflectionHelpers.setField(session, "currentGeneration", 9L)
+                }
+                // 制御ではなくデータキューへ置き、集約済み更新を追い越さない。
+                val drained = CountDownLatch(1)
+                executor.executeData { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
+                val message =
+                    ShadowLog.getLogsForTag(LogTags.TIS).single {
+                        it.msg.startsWith("SESSION_SI_REFRESH sessionId=$sessionId ")
+                    }.msg
+                check(message.contains("tuneGeneration=9 requestGeneration=$firstControllerGeneration "))
+                check(message.contains("ownerWaitNs=null") == (firstControllerGeneration != 9L))
+                if (firstControllerGeneration == 9L) {
+                    check(message.substringAfter("ownerWaitNs=").substringBefore(' ').toLong() >= 0L)
+                }
+            }
+        } finally {
+            session.onRelease()
+        }
+    }
+
+    private fun enqueueSiSection(
+        controller: TunerController,
+        generation: Long,
+        bytes: ByteArray,
+    ) {
+        ReflectionHelpers.setField(controller, "tuneAccepted", true)
+        ReflectionHelpers.setField(controller, "tuneGeneration", generation)
+        controller.onSection(TsPid.PAT, bytes, generation)
     }
 
     private fun verifyRejectedServicePublication(
