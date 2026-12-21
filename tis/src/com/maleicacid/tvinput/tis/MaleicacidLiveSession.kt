@@ -1626,10 +1626,7 @@ class MaleicacidLiveSession(
             }
         // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。
         // 異なる放送回では旧回の一時解除を使用しない。
-        if (pending != null && ratingSet.hasCurrentRowSelection() && !ratingSet.sameOccurrence(pending) &&
-            pending.ratingsForBlocking().none(manager::isRatingBlocked) &&
-            ratingSet.ratingsForBlocking().none(manager::isRatingBlocked)
-        ) {
+        if (distinctRatingsBothAllowPlayback(manager, ratingSet, pending)) {
             lastAllowedProgram = ratingSet
             return ContentAccessDecision.Allow
         }
@@ -1663,6 +1660,15 @@ class MaleicacidLiveSession(
             }
         }
     }
+
+    private fun distinctRatingsBothAllowPlayback(
+        manager: TvInputManager,
+        stored: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+        pending: CurrentProgramRatingResolver.CurrentProgramRatingSet?,
+    ): Boolean =
+        pending != null && stored.hasCurrentRowSelection() && !stored.sameOccurrence(pending) &&
+            pending.ratingsForBlocking().none(manager::isRatingBlocked) &&
+            stored.ratingsForBlocking().none(manager::isRatingBlocked)
 
     private fun blockedCurrentRating(
         manager: TvInputManager,
