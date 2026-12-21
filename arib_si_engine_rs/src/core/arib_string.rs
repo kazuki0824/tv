@@ -618,7 +618,11 @@ fn decode_arib_string_from_state(
                                 state,
                                 remaining_width,
                             ) {
-                                if !text.is_empty() {
+                                let clipped_at_boundary = budget.width_exceeded
+                                    && text.is_empty()
+                                    && reset_width_at
+                                        .is_some_and(|boundary| graphic_end + length >= boundary);
+                                if !clipped_at_boundary {
                                     diagnostic.record_entry(
                                         bytes,
                                         diagnostic_offset,
@@ -635,7 +639,7 @@ fn decode_arib_string_from_state(
                                 remaining_line_breaks = budget.line_breaks;
                                 index = graphic_end + length;
                                 if budget.width_exceeded {
-                                    hidden_from = Some(if text.is_empty() { token_start } else { index });
+                                    hidden_from = Some(if clipped_at_boundary { token_start } else { index });
                                 }
                                 if budget.line_breaks_exceeded {
                                     line_breaks_exceeded = true;
@@ -1424,7 +1428,7 @@ mod tests {
 
     #[test]
     fn xcs_keeps_the_width_of_the_fragment_where_the_graphic_starts() {
-        let continuation = [b"\x9b0 f\xa2\x9b1 f".as_slice(), &vec![0xa2; 99], b"\xf4"].concat();
+        let continuation = [b"\x9b0 f\xa2\x9b1 f".as_slice(), &[0xa2; 99], b"\xf4"].concat();
         for (last, printed) in [(b"\xf4".as_slice(), 100), (b"\x89 \x8a\xf4", 99)] {
             let mut prefix = vec![0xa2; printed];
             prefix.extend_from_slice(last);
