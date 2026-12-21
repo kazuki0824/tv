@@ -4939,6 +4939,9 @@ fn run_frontend_backend_scan_session_worker(
             &runtime,
             "service runtime lock poisoned while advancing scan session",
         )?;
+        if ctx.cancel_requested() {
+            return Ok(());
+        }
         let has_next = guard
             .frontend_txn()
             .advance_frontend_scan_session_after_candidate(ctx.frontend_id(), ctx.generation())?;
@@ -8474,5 +8477,27 @@ mod scan_contract_tests {
             *observed_phase.lock().unwrap(),
             Some(FrontendScanPhase::LockedReported),
         );
+
+        let newer = {
+            let mut guard = runtime.lock().unwrap();
+            let mut txn = guard.frontend_txn();
+            let newer = txn
+                .prepare_frontend_worker_replacement_generation(
+                    frontend_id,
+                    FrontendWorkerKind::Scan,
+                )
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
+                .unwrap();
+            assert!(!txn
+                .advance_frontend_scan_session_after_candidate(frontend_id, generation)
+                .unwrap());
+            newer
+        };
+        commit_and_deliver_frontend_scan_lock(&runtime, &notifier, frontend_id, generation, None)
+            .unwrap();
+        let tune_notifier: FrontendTuneNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
+        record_frontend_tune_no_signal(&runtime, frontend_id, generation, &tune_notifier).unwrap();
+        assert!(newer > generation);
     }
 }
