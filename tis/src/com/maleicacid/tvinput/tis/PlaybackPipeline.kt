@@ -2750,9 +2750,10 @@ class PlaybackPipeline(
                 Log.d(
                     LogTags.TIS,
                     "PLAYBACK_VIDEO_RETURN sessionId=$sessionId generation=$generation " +
-                        "index=${submission.index} ptsUs=${submission.presentationTimeUs} dispatchedNs=${submission.dispatchedNs} " +
-                        "workerWaitNs=${startedNs - submission.dispatchedNs} " +
-                        "workerRunNs=${submission.finishedNs - startedNs} ownerWaitNs=${ownerNs - submission.finishedNs}",
+                        "index=${submission.index} ptsUs=${submission.presentationTimeUs} " +
+                        "dispatchedNs=${submission.dispatchedNs} workerWaitNs=${startedNs - submission.dispatchedNs} " +
+                        "workerRunNs=${submission.finishedNs - startedNs} " +
+                        "ownerWaitNs=${ownerNs - submission.finishedNs}",
                 )
             }
             val failure = submission.completed.getNow(null)
