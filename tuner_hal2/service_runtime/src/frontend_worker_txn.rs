@@ -2466,13 +2466,21 @@ fn record_frontend_signal_observation(
     generation: u64,
     signal_state: FrontendSignalState,
 ) -> Result<(), HalError> {
-    if ctx.cancel_requested() {
-        return Ok(());
+    #[cfg(test)]
+    if let Some(ready) = SIGNAL_BEFORE_LOCK.take() {
+        ready.send(()).unwrap();
+        while !ctx.cancel_requested() {
+            ctx.wait_until(None);
+        }
     }
     let mut guard = lock_runtime(
         runtime,
         "service runtime lock poisoned while recording frontend signal state",
     )?;
+    // ロック待ちの間にcloseや再選局が世代を進め、旧workerに停止を要求し得る。
+    if ctx.cancel_requested() {
+        return Ok(());
+    }
     guard
         .frontend_txn()
         .record_frontend_signal_state(frontend_id, generation, signal_state)
@@ -2841,6 +2849,9 @@ fn start_px4_live_pump_for_current_consumer(
 
 #[cfg(test)]
 thread_local! {
+    static SIGNAL_BEFORE_LOCK: std::cell::Cell<Option<mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+
     static START_ACTIVATE_TEST_BARRIER: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -6474,9 +6485,14 @@ mod scan_contract_tests {
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
 
+            let generation = service
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap()
+                .generation;
             let plan = FrontendBackendTunePlan::new(
                 frontend_id,
-                1,
+                generation,
                 FrontendBackendKind::LinuxDvb,
                 FrontendDevicePath::new("/unused-close-order-test"),
                 FrontendTuneRequest {
@@ -6504,10 +6520,15 @@ mod scan_contract_tests {
                 .frontend_txn()
                 .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
                     assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                    started_tx.send(()).unwrap();
-                    while !ctx.cancel_requested() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    // 観測後からロック取得前までにcloseが世代を更新し、停止を要求する。
+                    SIGNAL_BEFORE_LOCK.set(Some(started_tx));
+                    let observation = record_frontend_signal_observation(
+                        &runtime_for_worker,
+                        &ctx,
+                        frontend_id,
+                        generation,
+                        FrontendSignalState::Locked,
+                    );
                     let relation_is_still_bound = runtime_for_worker
                         .lock()
                         .unwrap()
@@ -6516,7 +6537,7 @@ mod scan_contract_tests {
                         .contains(&crate::registry::DemuxRuntimeId(demux_id_for_worker));
                     cancel_seen_tx.send(relation_is_still_bound).unwrap();
                     release_rx.recv().unwrap();
-                    Ok(())
+                    observation
                 })
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
