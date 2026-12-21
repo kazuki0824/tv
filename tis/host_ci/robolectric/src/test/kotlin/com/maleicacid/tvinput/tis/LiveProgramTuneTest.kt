@@ -471,10 +471,16 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    check(access == if (blockRated || newProgram) "UNKNOWN" else "BLOCKED")
+                    val expected =
+                        when {
+                            newProgram && !blockRated -> "ALLOWED"
+                            blockRated -> "UNKNOWN"
+                            else -> "BLOCKED"
+                        }
+                    check(access == expected)
                     if (newProgram) {
                         val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
-                        check(state == PlaybackStartState.Stopped)
+                        check(if (blockRated) state == PlaybackStartState.Stopped else state is PlaybackStartState.Started)
                     }
                 }
                 if (videoUpdate) {
@@ -514,7 +520,8 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, false),
                         ClassParameter.from(Boolean::class.javaPrimitiveType, true),
                     )
-                    check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "UNKNOWN")
+                    val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                    check(access == if (blockRated) "UNKNOWN" else "ALLOWED")
                     provider.ratingRow = null
                 }
             }
@@ -574,7 +581,7 @@ class LiveProgramTuneTest {
                     val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
                     check(state == PlaybackStartState.Stopped)
                 }
-                if (fromUnknown || (newProgram && !blockRated)) {
+                if (fromUnknown) {
                     val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
                     check("START_RESULT" in diagnostic) { diagnostic }
                 }

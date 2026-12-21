@@ -3,7 +3,6 @@ package com.maleicacid.tvinput.tis
 import android.database.MatrixCursor
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
-import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribEventDescriptors
 import com.maleicacid.tvinput.aribsi.AribParentalRating
@@ -243,17 +242,6 @@ class CurrentProgramRatingResolverTest {
         assertEquals(replacement.eventId, next?.eventId)
         assertEquals(listOf(TvContentRating.UNRATED), next?.ratingsForBlocking())
         assertEquals(null, resolver.unpublishedScheduleRating(stored, listOf(unrated), profile))
-        val programKey = ProviderDataBridge.buildProgramKey(event.serviceKey, event.eventId)
-        val window =
-            AribEpgUpdateWindow(
-                serviceKey = event.serviceKey,
-                windowStartMillis = event.startTimeMillis,
-                windowEndMillis = event.startTimeMillis + event.durationMillis,
-                validProgramStableIdentities = listOf(programKey),
-                deletionAuthoritative = true,
-            )
-        val cleared = resolver.unpublishedScheduleRating(stored, listOf(unrated), profile, listOf(window))
-        assertEquals(listOf(TvContentRating.UNRATED), cleared?.ratingsForBlocking())
     }
 
     @Test

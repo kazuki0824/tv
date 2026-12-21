@@ -4,7 +4,6 @@ import android.content.Context
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.net.Uri
-import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
@@ -85,25 +84,10 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
-        internal fun needsSchedulePublication(
-            scheduled: CurrentProgramRatingSet,
-            windows: List<AribEpgUpdateWindow>,
-        ): Boolean {
+        internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
             val changedRating = scheduled.ratingsForBlocking().toSet() != ratingsForBlocking().toSet()
             if (!sameOccurrence(scheduled)) return hasCurrentRowSelection() || changedRating
-            return changedRating && (scheduled.ratings.isNotEmpty() || scheduled.publicationClearsRating(windows))
-        }
-
-        private fun publicationClearsRating(windows: List<AribEpgUpdateWindow>): Boolean {
-            if (windows.isEmpty()) return false
-            val key = checkNotNull(serviceKey)
-            val start = checkNotNull(startTimeMillis)
-            val end = checkNotNull(endTimeMillis)
-            val programKey = ProviderDataBridge.buildProgramKey(key, checkNotNull(eventId))
-            return windows.any { window ->
-                window.serviceKey == key &&
-                    ProgramPublishCoordinator.EpgUpdateWindow(window).authorizesProgram(programKey, start, end)
-            }
+            return changedRating && scheduled.ratings.isNotEmpty()
         }
 
         fun ratingsForBlocking(): List<TvContentRating> = ratings.ifEmpty { listOf(AribRatingMapper.unrated()) }
@@ -344,7 +328,6 @@ class CurrentProgramRatingResolver internal constructor(
         current: CurrentProgramRatingSet,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
-        windows: List<AribEpgUpdateWindow> = emptyList(),
     ): CurrentProgramRatingSet? =
         fromLatestEit(
             current.serviceKey,
@@ -353,7 +336,7 @@ class CurrentProgramRatingResolver internal constructor(
             System.currentTimeMillis(),
             pfNotBroadcast = true,
         )?.takeIf { scheduled ->
-            !current.takesPrecedenceOverSchedule(scheduled) && current.needsSchedulePublication(scheduled, windows)
+            !current.takesPrecedenceOverSchedule(scheduled) && current.needsSchedulePublication(scheduled)
         }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
