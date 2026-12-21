@@ -1573,9 +1573,8 @@ class MaleicacidLiveSession(
                     blocked != null -> ContentAccessDecision.Block(blocked)
 
                     authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed &&
-                        ratingSet.source == CurrentProgramRatingResolver.Source.UNRATED_FALLBACK &&
-                        currentProgramRatingResolver.hasCurrentRatedSchedule(
-                            currentService,
+                        currentProgramRatingResolver.hasUnpublishedScheduleRating(
+                            ratingSet,
                             programs?.events.orEmpty(),
                             currentRatingProfile,
                         ) -> ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
