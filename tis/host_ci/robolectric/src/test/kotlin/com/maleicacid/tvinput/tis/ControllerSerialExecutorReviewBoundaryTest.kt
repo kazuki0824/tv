@@ -78,7 +78,12 @@ class ControllerSerialExecutorReviewBoundaryTest {
 
     @Test
     fun aSecondActualCanUseSharedCapacityInEitherOrder() {
-        for ((first, other) in listOf(LiveSection.NIT_ACTUAL to LiveSection.SDT_ACTUAL, LiveSection.SDT_ACTUAL to LiveSection.NIT_ACTUAL)) {
+        val orders =
+            listOf(
+                LiveSection.NIT_ACTUAL to LiveSection.SDT_ACTUAL,
+                LiveSection.SDT_ACTUAL to LiveSection.NIT_ACTUAL,
+            )
+        for ((first, other) in orders) {
             val executor = ControllerSerialExecutor("actual-shared-boundary", maxPendingDataTasks = 16)
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)

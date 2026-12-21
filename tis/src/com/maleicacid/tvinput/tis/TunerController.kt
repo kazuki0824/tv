@@ -1798,12 +1798,7 @@ class TunerController(
         val input = liveSection(pid, tableId)
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val decision = SectionFilterPolicy.readDecision(expected = section.size, actual = read, sourceIsCurrent = true)
-        val fault =
-            when (decision) {
-                SectionFilterPolicy.ReadDecision.READ_ERROR -> SectionReadFault.READ_ERROR
-                SectionFilterPolicy.ReadDecision.SHORT_READ -> SectionReadFault.SHORT_READ
-                else -> null
-            }
+        val fault = sectionReadFault(decision)
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
@@ -1844,6 +1839,13 @@ class TunerController(
             }
         }
     }
+
+    private fun sectionReadFault(decision: SectionFilterPolicy.ReadDecision): SectionReadFault? =
+        when (decision) {
+            SectionFilterPolicy.ReadDecision.READ_ERROR -> SectionReadFault.READ_ERROR
+            SectionFilterPolicy.ReadDecision.SHORT_READ -> SectionReadFault.SHORT_READ
+            SectionFilterPolicy.ReadDecision.INGEST, SectionFilterPolicy.ReadDecision.STALE_SOURCE -> null
+        }
 
     private fun isCurrentSectionFilter(
         pid: TsPid,
