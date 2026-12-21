@@ -157,6 +157,7 @@ class TunerController(
         OVERSIZED,
         INCOMPLETE_DRAIN,
         READ_ERROR,
+        SHORT_READ,
     }
 
     private class PendingSectionLoss(
@@ -1796,21 +1797,22 @@ class TunerController(
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
         val input = liveSection(pid, tableId)
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
+        val decision = SectionFilterPolicy.readDecision(expected = section.size, actual = read, sourceIsCurrent = true)
+        val fault =
+            when (decision) {
+                SectionFilterPolicy.ReadDecision.READ_ERROR -> SectionReadFault.READ_ERROR
+                SectionFilterPolicy.ReadDecision.SHORT_READ -> SectionReadFault.SHORT_READ
+                else -> null
+            }
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
                 generation = generation,
                 section = input,
-                onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual) },
+                onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, fault) },
             ) {
-                val sourceIsCurrent = isCurrentSectionFilter(pid, generation, filter)
-                when (
-                    SectionFilterPolicy.readDecision(
-                        expected = section.size,
-                        actual = read,
-                        sourceIsCurrent = sourceIsCurrent,
-                    )
-                ) {
+                if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
+                when (decision) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
                         onSectionFromFilter(pid, section, generation, filter, readNs)
@@ -1880,6 +1882,10 @@ class TunerController(
         when (fault) {
             SectionReadFault.MALFORMED -> {
                 sectionMalformedCounters[pid] = (sectionMalformedCounters[pid] ?: 0) + count
+            }
+
+            SectionReadFault.SHORT_READ -> {
+                sectionShortReadCounters[pid] = (sectionShortReadCounters[pid] ?: 0) + count
             }
 
             SectionReadFault.READ_ERROR -> {
