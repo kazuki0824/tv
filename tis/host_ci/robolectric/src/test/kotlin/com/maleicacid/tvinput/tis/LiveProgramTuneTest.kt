@@ -156,7 +156,7 @@ class LiveProgramTuneTest {
             }
             verifySiRefreshWaitIncludesBacklog(session, controller, executor, pat)
         } finally {
-            session.onRelease()
+            session.releaseAndAwait()
         }
     }
 
