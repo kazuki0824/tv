@@ -4379,9 +4379,9 @@ class PlaybackFilterAdmissionTest {
                 pts90k != 0L,
                 pts90k,
                 false,
-                offset,
+                0L, // DTS
                 length,
-                0L,
+                offset,
                 null,
                 false,
                 0L,
