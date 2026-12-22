@@ -42,8 +42,11 @@ internal class CodecHeaderProbe(
     private val adts = ByteArrayOutputStream()
     private var adtsFrameLength = 0
 
-    fun reset() {
-        recentCount = 0
+    fun reset(retainMpeg2TrailingBytes: Int = 0) {
+        if (retainMpeg2TrailingBytes > 0) {
+            recent.copyInto(recent, 0, recentCount - retainMpeg2TrailingBytes, recentCount)
+        }
+        recentCount = retainMpeg2TrailingBytes
         zeroRun = 0
         nextNalHeader = false
         nal = null
@@ -109,6 +112,19 @@ internal class CodecHeaderProbe(
         hevcFirstVclInInput = false
     }
 
+    // 次の入力と合わせて構成できるMPEG-2シーケンスヘッダの連続末尾だけを数える。
+    val mpeg2TrailingHeaderBytes: Int
+        get() =
+            if (kind == Kind.MPEG2_VIDEO) {
+                (minOf(recentCount, recent.size - 1) downTo 1).firstOrNull { length ->
+                    (0 until minOf(length, MPEG2_START_CODE.size)).all {
+                        recent[recentCount - length + it] == MPEG2_START_CODE[it]
+                    }
+                } ?: 0
+            } else {
+                0
+            }
+
     private fun scanFixedHeader(byte: Int): ByteArray? {
         if (recentCount == recent.size) {
             recent.copyInto(recent, 0, 1)
@@ -119,10 +135,8 @@ internal class CodecHeaderProbe(
         if (recentCount != recent.size) return null
         return when (kind) {
             Kind.MPEG2_VIDEO -> {
-                val leadingZeros = recent[0] == 0.toByte() && recent[1] == 0.toByte()
-                if (leadingZeros &&
-                    recent[2] == 1.toByte() && recent[3] == 0xb3.toByte()
-                ) {
+                val leadingZeros = recent[0] == MPEG2_START_CODE[0] && recent[1] == MPEG2_START_CODE[1]
+                if (leadingZeros && recent[2] == MPEG2_START_CODE[2] && recent[3] == MPEG2_START_CODE[3]) {
                     recent.copyOf()
                 } else {
                     null
@@ -259,6 +273,8 @@ internal class CodecHeaderProbe(
     }
 
     private companion object {
+        val MPEG2_START_CODE = byteArrayOf(0, 0, 1, 0xb3.toByte())
+
         // Access-unit再構成用予算ではない。構成NAL一つだけの安全上限。
         const val MAX_CONFIGURATION_NAL_BYTES = 16 * 1024
 

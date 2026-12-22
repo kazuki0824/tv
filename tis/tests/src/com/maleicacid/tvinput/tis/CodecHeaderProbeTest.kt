@@ -28,9 +28,16 @@ class CodecHeaderProbeTest {
         val junk = ByteArray(1_000_000) { 0x55.toByte() }
         for (boundary in 1 until prefix.size) {
             probe.reset()
-            val found = capture(probe, junk, prefix.copyOfRange(0, boundary), prefix.copyOfRange(boundary, prefix.size))
-            check(found.size == 1)
-            check(found.single().contentEquals(prefix))
+            val before = prefix.copyOfRange(0, boundary)
+            val after = prefix.copyOfRange(boundary, prefix.size)
+            val continuous = capture(probe, junk, before, after)
+            check(continuous.size == 1 && continuous.single().contentEquals(prefix))
+            probe.reset()
+            check(capture(probe, junk, before).isEmpty())
+            check(probe.mpeg2TrailingHeaderBytes == boundary)
+            probe.reset(boundary)
+            val found = capture(probe, after)
+            check(found.size == 1 && found.single().contentEquals(prefix))
         }
     }
 
