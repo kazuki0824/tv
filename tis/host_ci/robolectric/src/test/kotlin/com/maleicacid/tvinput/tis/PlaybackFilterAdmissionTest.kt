@@ -1780,6 +1780,257 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2StartupOffersTheTwentyFifthEventWithItsOriginalRange() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val old = List(24) { mappedMediaEvent(byteArrayOf(0, 0, 1, 0, 0, 0x10)) }
+            old.forEach { deliver(filter, it) }
+            fixture.drain()
+            assertEquals(old, fixture.pendingEvents(false))
+            val headerAndPicture =
+                byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x5a, 4, 0x38, 0x30, 0, 0, 1, 0, 0, 0x0f)
+            val offset = 16
+            val first = mappedMediaEvent(headerAndPicture, 90_000L, offset)
+            assertEquals(offset.toLong(), first.offset)
+            assertEquals(headerAndPicture.size.toLong(), first.dataLength)
+            deliver(filter, first)
+            fixture.drain()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            assertEquals(listOf(first), fixture.pendingEvents(false))
+            old.forEach(::assertStartupEventReturned)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+            fixture.drain()
+            assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(first).block)
+            assertEquals(offset, native.lastInputOffset)
+            assertEquals(headerAndPicture.size, native.lastInputSize)
+            assertEquals(24L, fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
+            assertTrue(fixture.unavailable.isEmpty())
+            returnCodecInputAndAwaitEventRelease(codec, first)
+            fixture.drain()
+            assertStartupEventReturned(first)
+        }
+    }
+
+    @Test
+    fun mpeg2StartupRestartsAfterRealDiscontinuityWithoutExtendingDeadline() {
+        Fixture().use { fixture ->
+            val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+            fixture.decoder(videoKind = kind)
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val arm =
+                decoder.javaClass.superclass
+                    .getDeclaredMethod("armStartupDeadline")
+                    .apply { isAccessible = true }
+            fixture.executor.callControl(5_000L) { arm.invoke(decoder) }
+            val first = List(23) { mappedMediaEvent(byteArrayOf(0x55)) } + mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte()))
+            val second = listOf(mappedMediaEvent(byteArrayOf(0x5a, 4, 0x38, 0x30))) + List(23) { mappedMediaEvent(byteArrayOf(0x55)) }
+            val third = List(24) { mappedMediaEvent(byteArrayOf(0x55)) }
+            val fourth = mappedMediaEvent()
+            first.forEach { deliver(filter, it) }
+            fixture.drain()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            deliver(filter, restartEvent())
+            fixture.drain()
+            first.forEach(::assertStartupEventReturned)
+            second.forEach { deliver(filter, it) }
+            fixture.drain()
+            assertEquals(second, fixture.pendingEvents(false))
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            third.forEach { deliver(filter, it) }
+            fixture.drain()
+            assertEquals(third, fixture.pendingEvents(false))
+            second.forEach(::assertStartupEventReturned)
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            deliver(filter, fourth)
+            fixture.drain()
+            assertEquals(listOf(fourth), fixture.pendingEvents(false))
+            third.forEach(::assertStartupEventReturned)
+            assertEquals(48L, fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+            fixture.drain()
+            assertTrue(fixture.unavailable.any { it.reason == PlaybackPipeline.PlaybackUnavailableReason.CODEC_CONFIG_TIMEOUT })
+            assertStartupEventReturned(fourth)
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2WindowOverflowKeepsTheOriginalContiguousHeaderSamples() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        for (byteBudget in listOf(false, true)) {
+            Fixture().use { fixture ->
+                fixture.decoder(videoKind = kind)
+                val filter = fixture.avFilter(false, videoKind = kind)
+                val old =
+                    if (byteBudget) {
+                        List(3) { mappedMediaEvent(ByteArray(6 * 1024 * 1024) { 0x55 }) } +
+                            mappedMediaEvent(ByteArray(6 * 1024 * 1024 - 4) { 0x55 })
+                    } else {
+                        List(22) { mappedMediaEvent(byteArrayOf(0x55)) }
+                    }
+                val header =
+                    listOf(
+                        mappedMediaEvent(byteArrayOf(0, 0)),
+                        mappedMediaEvent(byteArrayOf(1, 0xb3.toByte())),
+                        mappedMediaEvent(byteArrayOf(0x5a, 4, 0x38, 0x30, 0, 0, 1, 0, 0, 0x0f)),
+                    )
+                (old + header.dropLast(1)).forEach {
+                    deliver(filter, it)
+                    fixture.drain()
+                }
+                assertEquals(old + header.dropLast(1), fixture.pendingEvents(false))
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+                deliver(filter, header.last())
+                fixture.drain()
+                assertEquals(header, fixture.pendingEvents(false))
+                old.forEach(::assertStartupEventReturned)
+                val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+                val native = Shadow.extract<NativeCodec>(codec)
+                header.forEachIndexed { index, event ->
+                    val submitted = CountDownLatch(1)
+                    native.onInputQueue = { submitted.countDown() }
+                    postCodecCallback(codec, 1, index, null)
+                    assertTrue(submitted.await(5, TimeUnit.SECONDS))
+                    fixture.drain()
+                    assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(event).block)
+                    assertEquals(event.offset.toInt(), native.lastInputOffset)
+                    assertEquals(event.dataLength.toInt(), native.lastInputSize)
+                }
+                assertEquals(old.size.toLong(), fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
+                fixture.pipeline.stop()
+                header.forEach(::assertStartupEventReturned)
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2StartupRejectsAHeaderSpanningMaterializationOrSampleLoss() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        for (gap in listOf(mediaEvent(1L), mappedMediaEvent(ByteArray(6 * 1024 * 1024 + 1) { 0x55 }))) {
+            Fixture().use { fixture ->
+                fixture.decoder(videoKind = kind)
+                val filter = fixture.avFilter(false, videoKind = kind)
+                val prefix = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte()))
+                val suffix = mappedMediaEvent(byteArrayOf(0x5a, 4, 0x38, 0x30))
+                deliver(filter, prefix)
+                fixture.drain()
+                deliver(filter, gap)
+                fixture.drain()
+                assertStartupEventReturned(prefix)
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(gap).releases)
+                deliver(filter, suffix)
+                fixture.drain()
+                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+                assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+                assertEquals(listOf(suffix), fixture.pendingEvents(false))
+                val fresh = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x5a, 4, 0x38, 0x30))
+                deliver(filter, fresh)
+                fixture.drain()
+                assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+                fixture.pipeline.stop()
+                listOf(suffix, fresh).forEach(::assertStartupEventReturned)
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2CallbackLossRetiresOldQueuedInputBeforeResumingHeaderSearch() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val prefix = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte()))
+            val queued = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte()))
+            val rejected = mappedMediaEvent(byteArrayOf(0x55))
+            deliver(filter, prefix)
+            fixture.drain()
+            fixture.whileOwnerBlocked {
+                deliver(filter, queued)
+                // 4byteのcallbackが使う3 slot以外を予約し、次のcallbackを実際の入口で拒否する。
+                fixture.executor.executeCallback(
+                    isReleased = { false },
+                    onFailure = { throw it },
+                    dataSlots = 16 * 1024 - 3,
+                ) {}
+                deliver(filter, rejected)
+            }
+            fixture.executor.callControl(5_000L) { Unit }
+            fixture.drain()
+            assertStartupEventReturned(prefix)
+            listOf(queued, rejected).forEach {
+                val native = Shadow.extract<NativeMediaEvent>(it)
+                assertEquals(1, native.releases)
+                assertEquals(0, native.blockReads)
+            }
+            val suffix = mappedMediaEvent(byteArrayOf(0x5a, 4, 0x38, 0x30))
+            deliver(filter, suffix)
+            fixture.drain()
+            assertEquals(listOf(suffix), fixture.pendingEvents(false))
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            val fresh = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x5a, 4, 0x38, 0x30))
+            deliver(filter, fresh)
+            fixture.drain()
+            assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+            fixture.pipeline.stop()
+            listOf(suffix, fresh).forEach(::assertStartupEventReturned)
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2ByteOverflowPreservesASplitHeaderWhollyInsideTheNewWindow() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val old = List(4) { mappedMediaEvent(ByteArray(6 * 1024 * 1024) { 0x55 }) }
+            old.forEach {
+                deliver(filter, it)
+                fixture.drain()
+            }
+            assertEquals(old, fixture.pendingEvents(false))
+            val prefix = mappedMediaEvent(byteArrayOf(0, 0, 1, 0xb3.toByte()))
+            val suffix = mappedMediaEvent(byteArrayOf(0x5a, 4, 0x38, 0x30, 0, 0, 1, 0, 0, 0x0f))
+            deliver(filter, prefix)
+            fixture.drain()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            assertEquals(listOf(prefix), fixture.pendingEvents(false))
+            deliver(filter, suffix)
+            fixture.drain()
+            assertEquals(listOf(prefix, suffix), fixture.pendingEvents(false))
+            assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+            assertEquals(4L, fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
+            old.forEach(::assertStartupEventReturned)
+            fixture.pipeline.stop()
+            listOf(prefix, suffix).forEach(::assertStartupEventReturned)
+        }
+    }
+
+    private fun assertStartupEventReturned(event: MediaEvent) {
+        val native = Shadow.extract<NativeMediaEvent>(event)
+        assertEquals(1, native.releases)
+        assertEquals(1, Shadow.extract<NativeLinearBlock>(requireNotNull(native.block)).recycles)
+    }
+
+    @Test
     fun decoderStartupRetainsAcceptedEventsWithinItsBudgetUntilTheFiniteDeadline() {
         Fixture().use { fixture ->
             fixture.decoder()
@@ -4247,17 +4498,20 @@ class PlaybackFilterAdmissionTest {
     private fun mappedMediaEvent(
         bytes: ByteArray = byteArrayOf(0),
         pts90k: Long = 0L,
+        offset: Int = 0,
     ): MediaEvent =
-        mediaEvent(bytes.size.toLong(), pts90k).also {
+        mediaEvent(bytes.size.toLong(), pts90k, offset.toLong()).also {
             Shadow.extract<NativeMediaEvent>(it).block =
                 ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java).also { block ->
-                    Shadow.extract<NativeLinearBlock>(block).data = bytes
+                    Shadow.extract<NativeLinearBlock>(block).data =
+                        if (offset == 0) bytes else ByteArray(offset) { 0x55 } + bytes + byteArrayOf(0x55)
                 }
         }
 
     private fun mediaEvent(
         length: Long,
         pts90k: Long = 0L,
+        offset: Long = 0L,
     ): MediaEvent =
         MediaEvent::class.java.declaredConstructors
             .single { it.parameterCount == 15 }
@@ -4267,9 +4521,9 @@ class PlaybackFilterAdmissionTest {
                 pts90k != 0L,
                 pts90k,
                 false,
-                0L,
+                0L, // DTS
                 length,
-                0L,
+                offset,
                 null,
                 false,
                 0L,

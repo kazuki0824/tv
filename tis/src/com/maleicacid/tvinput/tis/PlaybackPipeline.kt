@@ -1010,6 +1010,8 @@ class PlaybackPipeline(
             val targetVideoDecoder = videoDecoder
             val pendingCapacityLoss = AtomicLong(-1L)
             val isHevcVideo = !isAudio && stream.streamType == VideoCodecKind.HEVC.streamType
+            val isMpeg2Video = !isAudio && stream.streamType == VideoCodecKind.MPEG2.streamType
+            val fenceOnCapacityLoss = isHevcVideo || isMpeg2Video
             // MediaEventは個別に解放できる。flush実行中は閉じ、成功後だけ次の受付へ進む。
             val inputIdentity = AtomicReference(Any())
             // 同じ入力世代で重複するOVERFLOW通知は、次の有効sampleまで一度のflushへ集約する。
@@ -1018,20 +1020,30 @@ class PlaybackPipeline(
                 overflowRecoveryActive.set(false)
             }
 
-            fun reportCapacityLoss(source: Filter) {
+            fun reportCapacityLoss(
+                source: Filter,
+                acceptedIdentity: Any?,
+            ) {
                 val rejectedAt = SystemClock.elapsedRealtime()
-                // HEVCの構成収集は連続した入力を前提とする。欠落後のcallbackを旧受付へ入れない。
+                // HEVCは既存の停止を維持。MPEG-2は旧受付だけを失効させ、ownerの探査リセット完了まで受付を止める。
                 if (isHevcVideo) inputIdentity.set(null)
+                if (isMpeg2Video && inputIdentity.get() !== acceptedIdentity) return
                 if (!pendingCapacityLoss.compareAndSet(-1L, rejectedAt)) return
+                if (isMpeg2Video) inputIdentity.compareAndSet(acceptedIdentity, Any())
                 enqueuePlaybackControl {
                     if (isHevcVideo) inputIdentity.set(null)
-                    val firstRejectedAt = pendingCapacityLoss.getAndSet(-1L)
-                    val current =
-                        filterGeneration == playbackGeneration && !released.get() &&
-                            (if (isAudio) audioFilter else videoFilter) === source
-                    if (current) {
-                        (if (isAudio) targetAudioDecoder else targetVideoDecoder)
-                            ?.inputAdmissionRejected(firstRejectedAt)
+                    val firstRejectedAt =
+                        if (isMpeg2Video) pendingCapacityLoss.get() else pendingCapacityLoss.getAndSet(-1L)
+                    try {
+                        val current =
+                            filterGeneration == playbackGeneration && !released.get() &&
+                                (if (isAudio) audioFilter else videoFilter) === source
+                        if (current) {
+                            (if (isAudio) targetAudioDecoder else targetVideoDecoder)
+                                ?.inputAdmissionRejected(firstRejectedAt)
+                        }
+                    } finally {
+                        if (isMpeg2Video) pendingCapacityLoss.set(-1L)
                     }
                 }
             }
@@ -1057,12 +1069,12 @@ class PlaybackPipeline(
 
                             fun inputIsCurrent(): Boolean =
                                 acceptedIdentity != null && inputIdentity.get() === acceptedIdentity && sourceIsCurrent(filter) &&
-                                    (!isHevcVideo || pendingCapacityLoss.get() < 0L)
+                                    (!fenceOnCapacityLoss || pendingCapacityLoss.get() < 0L)
                             if (!inputIsCurrent()) {
                                 events.filterIsInstance<MediaEvent>().forEach(::releaseMediaEvent)
                                 return
                             }
-                            enqueuePlaybackFilterEvents(events, { reportCapacityLoss(filter) }, isAudio = isAudio) {
+                            enqueuePlaybackFilterEvents(events, { reportCapacityLoss(filter, acceptedIdentity) }, isAudio = isAudio) {
                                 var nextEvent = 0
                                 runCatching {
                                     try {
@@ -1101,9 +1113,13 @@ class PlaybackPipeline(
                                                             null
                                                         }
                                                 if (sample == null) {
-                                                    if (isHevcVideo && event.dataLength > 0L && inputIsCurrent()) {
-                                                        inputIdentity.set(null)
-                                                        targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
+                                                    if (event.dataLength > 0L && inputIsCurrent()) {
+                                                        if (isHevcVideo) {
+                                                            inputIdentity.set(null)
+                                                            targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
+                                                        } else if (isMpeg2Video) {
+                                                            targetVideoDecoder?.discardUnconfiguredMpeg2Input()
+                                                        }
                                                     }
                                                     continue
                                                 }
@@ -1129,6 +1145,7 @@ class PlaybackPipeline(
                                         }
                                     }
                                 }.onFailure { error ->
+                                    if (isMpeg2Video) targetVideoDecoder?.discardUnconfiguredMpeg2Input()
                                     if (isAudio) {
                                         logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, error.message.orEmpty())
                                     } else {
@@ -2110,40 +2127,12 @@ class PlaybackPipeline(
                         )
                     } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
                         failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
+                    } else {
+                        discardUnconfiguredMpeg2Input()
                     }
                     return
                 }
-                val queueBudget = if (codec == null) budget.startup else budget.pending
-                if (!withinQueueBudget(sample, queueBudget)) {
-                    val detail = pendingInputDiagnostic(sample, queueBudget)
-                    decoderBackpressureDrops++
-                    dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
-                    releaseMediaSample(sample)
-                    if (codec != null) {
-                        stopAfterCompressedInputLoss(generation, detail)
-                        return
-                    }
-                    if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
-                        failHevcInputLoss(detail)
-                        return
-                    }
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val startedAtMs = backpressureStartedAtMs ?: nowMs.also { backpressureStartedAtMs = it }
-                    val deadlineMs =
-                        if (startupDeadline?.firstOutputSeen ==
-                            true
-                        ) {
-                            budget.steadyBackpressureDeadlineMs
-                        } else {
-                            budget.decoderStartupDeadlineMs
-                        }
-                    val reason = "$detail blockedMs=${nowMs - startedAtMs} deadlineMs=$deadlineMs"
-                    onSampleRejected(reason)
-                    if (backpressureDeadlineReached(startedAtMs, nowMs, deadlineMs)) {
-                        onBackpressureDeadline(reason)
-                    }
-                    return
-                }
+                if (!prepareQueueCapacity(sample)) return
                 sample.markPending()
                 pendingSamples.addLast(sample)
                 onInputAccepted()
@@ -2152,6 +2141,108 @@ class PlaybackPipeline(
                 Log.w(LogTags.TIS, "decoder queue/drain に失敗しました", e)
                 onDecoderFailure(e)
             }
+        }
+
+        private fun prepareQueueCapacity(sample: MediaSample): Boolean {
+            val queueBudget = if (codec == null) budget.startup else budget.pending
+            return when {
+                withinQueueBudget(sample, queueBudget) -> {
+                    true
+                }
+
+                !restartMpeg2StartupWindow(sample, queueBudget) -> {
+                    rejectAtQueueLimit(sample, queueBudget)
+                    false
+                }
+
+                released.get() -> {
+                    // 旧入力の返却失敗により終了が始まったownerへ新しいsampleを保持しない。
+                    releaseMediaSample(sample)
+                    false
+                }
+
+                else -> {
+                    true
+                }
+            }
+        }
+
+        private fun rejectAtQueueLimit(
+            sample: MediaSample,
+            queueBudget: QueueBudget,
+        ) {
+            val detail = pendingInputDiagnostic(sample, queueBudget)
+            decoderBackpressureDrops++
+            dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
+            releaseMediaSample(sample)
+            if (codec != null) {
+                stopAfterCompressedInputLoss(generation, detail)
+                return
+            }
+            if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
+                failHevcInputLoss(detail)
+                return
+            }
+            discardUnconfiguredMpeg2Input()
+            val nowMs = SystemClock.elapsedRealtime()
+            val startedAtMs = backpressureStartedAtMs ?: nowMs.also { backpressureStartedAtMs = it }
+            val deadlineMs =
+                if (startupDeadline?.firstOutputSeen == true) {
+                    budget.steadyBackpressureDeadlineMs
+                } else {
+                    budget.decoderStartupDeadlineMs
+                }
+            val reason = "$detail blockedMs=${nowMs - startedAtMs} deadlineMs=$deadlineMs"
+            onSampleRejected(reason)
+            if (backpressureDeadlineReached(startedAtMs, nowMs, deadlineMs)) {
+                onBackpressureDeadline(reason)
+            }
+        }
+
+        // 複数のFramework資源の解放が失敗しても、受理前の入力を同じ境界で返却する。
+        @Suppress("TooGenericExceptionCaught")
+        private fun restartMpeg2StartupWindow(
+            sample: MediaSample,
+            queueBudget: QueueBudget,
+        ): Boolean {
+            val unconfiguredMpeg2 = codec == null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO
+            if (!unconfiguredMpeg2 || sample.size > queueBudget.maxBytes || pendingSamples.isEmpty()) return false
+            val trailingBytes = configurationProbe.mpeg2TrailingHeaderBytes
+            val retained = retainableMpeg2SuffixCount(sample, queueBudget, trailingBytes)
+            val discarded = pendingSamples.size - retained
+            try {
+                // 必要な連続末尾の元sampleは保持し、それ以前だけを返す。保持できなければprobeも切る。
+                repeat(discarded) { releaseMediaSample(pendingSamples.removeFirst()) }
+                configurationProbe.reset(if (retained > 0) trailingBytes else 0)
+                backpressureStartedAtMs = null
+            } catch (error: RuntimeException) {
+                SectionFilterPolicy.completeCleanup({ throw error }, { releaseMediaSample(sample) })
+                throw error
+            }
+            decoderBackpressureDrops += discarded
+            repeat(discarded) { dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false) }
+            onSampleRejected(
+                "MPEG2_STARTUP_WINDOW_RESET sessionId=$sessionId generation=$generation discardedSamples=$discarded",
+            )
+            return true
+        }
+
+        private fun retainableMpeg2SuffixCount(
+            sample: MediaSample,
+            queueBudget: QueueBudget,
+            trailingBytes: Int,
+        ): Int {
+            val tail = pendingSamples.descendingIterator()
+            var bytes = 0L
+            var count = 0
+            while (bytes < trailingBytes && tail.hasNext()) {
+                bytes += tail.next().size
+                count++
+            }
+            return count.takeIf {
+                bytes >= trailingBytes && count + 1 <= queueBudget.maxSamples &&
+                    bytes + sample.size <= queueBudget.maxBytes
+            } ?: 0
         }
 
         // 先行入力の完了処理が失敗した場合も、まだ受理していないsampleを返却する。
@@ -2626,6 +2717,7 @@ class PlaybackPipeline(
                 failHevcInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
+            discardUnconfiguredMpeg2Input()
             val nowMs = SystemClock.elapsedRealtime()
             val startedAtMs = backpressureStartedAtMs ?: rejectedAtMs.also { backpressureStartedAtMs = it }
             val deadlineMs =
@@ -2642,6 +2734,14 @@ class PlaybackPipeline(
         }
 
         fun hasConfiguredCodec(): Boolean = codec != null
+
+        // 実入力を失った時点で未構成MPEG-2の連続末尾は再利用できない。
+        fun discardUnconfiguredMpeg2Input() {
+            if (codec == null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO) {
+                clearPending()
+                configurationProbe.reset()
+            }
+        }
 
         fun discardPendingInput() {
             clearPending()
