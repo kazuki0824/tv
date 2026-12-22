@@ -18,6 +18,8 @@ internal class TemporaryContentUnblocks {
     private var programIdentity: ProgramIdentity? = null
     private val grants = linkedMapOf<TvContentRating, Expiry>()
 
+    val hasGrants: Boolean get() = grants.isNotEmpty()
+
     fun updateProgram(
         serviceKey: ServiceKey?,
         eventId: Int?,

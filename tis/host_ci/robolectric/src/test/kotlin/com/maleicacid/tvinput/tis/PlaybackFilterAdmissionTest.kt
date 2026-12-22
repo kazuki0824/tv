@@ -5,6 +5,7 @@ package com.maleicacid.tvinput.tis
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.database.MatrixCursor
 import android.graphics.SurfaceTexture
 import android.media.AudioFormat
@@ -36,7 +37,17 @@ import android.os.Looper
 import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.aribsi.BroadcastSystem
+import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
+import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
+import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
+import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
@@ -195,6 +206,149 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    // 実際のSI入口・設定通知・一時解除を同じSession上で比べ、設定と番組の照会を区別する。
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [CurrentProgramIdentity::class])
+    fun liveSiRefreshQueriesRatingsOnlyForAccessOrAnActiveGrant() {
+        var controlsEnabled = false
+        var settingReads = 0
+        val context =
+            parentalControlsContext {
+                settingReads++
+                controlsEnabled
+            }
+        RetryFixture(surfaceReady = false, context = context).use { fixture ->
+            val session = fixture.session
+            val serviceKey = fixture.signature.serviceKey
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+            val snapshot = liveRatingTestSnapshot(serviceKey)
+            val rating = TvContentRating.createRating("test", "test", "blocked")
+            val now = System.currentTimeMillis()
+            var programEnd = now + 60_000L
+            var queries = 0
+            fixture.executor.callControl(5_000L) {
+                Shadow.extract<TunerFrontendLeaseTransitionTest.SiEngineBoundary>(engine).liveSnapshot = snapshot
+                val resolver =
+                    CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                        queries++
+                        MatrixCursor(projection).apply {
+                            addRow(arrayOf(1L, 1, now - 1_000L, programEnd, rating.flattenToString(), byteArrayOf(1)))
+                        }
+                    }
+                ReflectionHelpers.setField(session, "currentProgramRatingResolver", resolver)
+                ReflectionHelpers.setField(session, "currentChannelUri", TvContract.buildChannelUri(1L))
+                ReflectionHelpers.setField(session, "currentService", serviceKey)
+                ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                ReflectionHelpers.setField(controller, "tuneGeneration", 1L)
+            }
+
+            fun refreshSi() {
+                controller.onSection(TsPid.PAT, leaseTransitionPatFixture(), 1L)
+                drainRatingData(fixture.executor)
+            }
+
+            fun accessState(): String = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+
+            assertTrue(ServicePolicyEvaluator.evaluateLive(snapshot, serviceKey).registrationReady)
+            refreshSi()
+            assertEquals("ALLOWED", accessState())
+            assertEquals(0, queries)
+            assertEquals(1, settingReads)
+
+            controlsEnabled = true
+            context.sendBroadcast(Intent(TvInputManager.ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED))
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            drainRatingData(fixture.executor)
+            assertEquals("BLOCKED", accessState())
+            assertEquals(1, queries)
+            refreshSi()
+            assertEquals(2, queries)
+            assertEquals(3, settingReads)
+
+            session.onUnblockContent(rating)
+            drainRatingData(fixture.executor)
+            val temporaryUnblocks = ReflectionHelpers.getField<TemporaryContentUnblocks>(session, "temporaryUnblocks")
+            val queriesAfterGrant = queries
+            controlsEnabled = false
+            val shortenedEnd = now + 30_000L
+            fixture.executor.callControl(5_000L) {
+                assertTrue(temporaryUnblocks.hasGrants)
+                programEnd = shortenedEnd
+            }
+            refreshSi()
+            fixture.executor.callControl(5_000L) {
+                assertEquals(queriesAfterGrant + 1, queries)
+                val elapsed = android.os.SystemClock.elapsedRealtime()
+                assertTrue(temporaryUnblocks.contains(rating, shortenedEnd - 1L, elapsed))
+                assertFalse(temporaryUnblocks.contains(rating, shortenedEnd, elapsed))
+            }
+            refreshSi()
+            assertEquals(queriesAfterGrant + 1, queries)
+        }
+    }
+
+    private fun drainRatingData(executor: LifecycleSerialExecutor) {
+        // 優先される制御キューではSI更新や設定通知を追い越すため、同じデータキューの末尾まで待つ。
+        val drained = CountDownLatch(1)
+        executor.executeData { drained.countDown() }
+        assertTrue(drained.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun liveRatingTestSnapshot(key: ServiceKey): LivePlaybackSnapshot {
+        val video = AribElementaryStream(TsPid(0x101), 0x1b, null, null, null)
+        val facts =
+            ServiceSemanticFacts(
+                serviceKey = key,
+                serviceType = 1,
+                pmtPidResolved = true,
+                pmtParsed = true,
+                pcrPidResolved = true,
+                elementaryStreams = listOf(video),
+                requiresCas = false,
+                caDescriptorsResolved = true,
+                freeCaMode = false,
+                smd =
+                    SmdSemanticFacts(
+                        descriptorPresent = true,
+                        syntaxValid = true,
+                        systemManagementId = 0,
+                        broadcastingFlag = 0,
+                        broadcastingIdentifier = 0,
+                        broadcastSystem = BroadcastSystem.ISDB_T,
+                        additionalBroadcastingIdentification = 0,
+                        additionalIdentificationInfoHex = "",
+                        semanticState = SmdSemanticState.SUPPORTED_BROADCAST,
+                        diagnostic = null,
+                    ),
+                missingComponents = emptyList(),
+                semanticDiagnostics = emptyList(),
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val factsByService = mapOf(key to facts)
+        return LivePlaybackSnapshot(
+            programs =
+                ProgramPublishSnapshot(
+                    discoveryProfile = SiDiscoveryProfile.ISDB_T,
+                    ingestSequence = 1L,
+                    events = emptyList(),
+                    updateWindows = emptyList(),
+                    semanticFactsByServiceKey = factsByService,
+                    descriptorDiagnostics = emptyList(),
+                    parserDiagnostics = emptyList(),
+                ),
+            ingestSequence = 1L,
+            services = listOf(AribService(key, "視聴制限の試験局", serviceType = 1, pcrPid = TsPid(0x100), streams = listOf(video))),
+            caMetadata = emptyList(),
+            pmtPids = emptyMap(),
+            catEmmPids = emptyList(),
+            semanticFactsByServiceKey = factsByService,
+            descriptorDiagnostics = emptyList(),
+            parserDiagnostics = emptyList(),
+        )
+    }
+
     private fun reevaluateParentalControls(session: MaleicacidLiveSession) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
@@ -214,12 +368,12 @@ class PlaybackFilterAdmissionTest {
         )
     }
 
-    private fun parentalControlsContext(): Context {
+    private fun parentalControlsContext(isEnabled: () -> Boolean = { true }): Context {
         val service =
             object : ITvInputManager.Default() {
                 override fun getTvInputList(userId: Int): List<TvInputInfo> = emptyList()
 
-                override fun isParentalControlsEnabled(userId: Int): Boolean = userId == 0
+                override fun isParentalControlsEnabled(userId: Int): Boolean = userId == 0 && isEnabled()
 
                 override fun isRatingBlocked(
                     rating: String,

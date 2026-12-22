@@ -1050,6 +1050,12 @@ class TunerFrontendLeaseTransitionTest {
     class SiEngineBoundary {
         @RealObject private lateinit var engine: AribSiEngine
 
+        var liveSnapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot? = null
+
+        @Implementation
+        fun livePlaybackSnapshot(): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
+            liveSnapshot ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
+
         @Implementation
         fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
             onRegistrationSnapshot?.invoke()
@@ -1311,6 +1317,8 @@ private fun actualDeliveryLossLogFields(
         }.first { it["tuneGeneration"]?.toLongOrNull() == generation && it["${table}ActualDropped"] == "1" }
 
 // NativeAribSiParserCasDiscoveryTest.PAT_BODYと同一の16-byte PAT/CRC-32/MPEG検査ベクトル。
+internal fun leaseTransitionPatFixture(): ByteArray = VALID_PAT.copyOf()
+
 private val VALID_PAT =
     byteArrayOf(
         0x00,
