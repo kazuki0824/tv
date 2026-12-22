@@ -245,8 +245,7 @@ class PlaybackFilterAdmissionTest {
             }
 
             fun refreshSi() {
-                val pat = "00b00d0011c100000001e10141e0e401"
-                controller.onSection(TsPid.PAT, pat.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), 1L)
+                controller.onSection(TsPid.PAT, leaseTransitionPatFixture(), 1L)
                 drainRatingData(fixture.executor)
             }
 
