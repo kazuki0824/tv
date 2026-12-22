@@ -1793,7 +1793,8 @@ class PlaybackFilterAdmissionTest {
             assertEquals(old, fixture.pendingEvents(false))
             val headerAndPicture =
                 byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x5a, 4, 0x38, 0x30, 0, 0, 1, 0, 0, 0x0f)
-            val first = mappedMediaEvent(headerAndPicture, 90_000L)
+            val offset = 16
+            val first = mappedMediaEvent(headerAndPicture, 90_000L, offset)
             deliver(filter, first)
             fixture.drain()
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
@@ -1805,6 +1806,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
             fixture.drain()
             assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(first).block)
+            assertEquals(offset, native.lastInputOffset)
             assertEquals(headerAndPicture.size, native.lastInputSize)
             assertEquals(24L, fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
             assertTrue(fixture.unavailable.isEmpty())
@@ -4354,17 +4356,20 @@ class PlaybackFilterAdmissionTest {
     private fun mappedMediaEvent(
         bytes: ByteArray = byteArrayOf(0),
         pts90k: Long = 0L,
+        offset: Int = 0,
     ): MediaEvent =
-        mediaEvent(bytes.size.toLong(), pts90k).also {
+        mediaEvent(bytes.size.toLong(), pts90k, offset.toLong()).also {
             Shadow.extract<NativeMediaEvent>(it).block =
                 ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java).also { block ->
-                    Shadow.extract<NativeLinearBlock>(block).data = bytes
+                    Shadow.extract<NativeLinearBlock>(block).data =
+                        if (offset == 0) bytes else ByteArray(offset) { 0x55 } + bytes + byteArrayOf(0x55)
                 }
         }
 
     private fun mediaEvent(
         length: Long,
         pts90k: Long = 0L,
+        offset: Long = 0L,
     ): MediaEvent =
         MediaEvent::class.java.declaredConstructors
             .single { it.parameterCount == 15 }
@@ -4374,7 +4379,7 @@ class PlaybackFilterAdmissionTest {
                 pts90k != 0L,
                 pts90k,
                 false,
-                0L,
+                offset,
                 length,
                 0L,
                 null,

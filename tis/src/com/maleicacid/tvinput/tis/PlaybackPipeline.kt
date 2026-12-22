@@ -2197,7 +2197,9 @@ class PlaybackPipeline(
             }
             decoderBackpressureDrops += discarded
             repeat(discarded) { dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false) }
-            onSampleRejected("MPEG2_STARTUP_WINDOW_RESET generation=$generation discardedSamples=$discarded")
+            onSampleRejected(
+                "MPEG2_STARTUP_WINDOW_RESET sessionId=$sessionId generation=$generation discardedSamples=$discarded",
+            )
             return true
         }
 
