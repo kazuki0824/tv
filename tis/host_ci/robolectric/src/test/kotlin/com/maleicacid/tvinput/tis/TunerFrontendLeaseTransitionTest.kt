@@ -1050,6 +1050,12 @@ class TunerFrontendLeaseTransitionTest {
     class SiEngineBoundary {
         @RealObject private lateinit var engine: AribSiEngine
 
+        var liveSnapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot? = null
+
+        @Implementation
+        fun livePlaybackSnapshot(): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
+            liveSnapshot ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
+
         @Implementation
         fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
             onRegistrationSnapshot?.invoke()
