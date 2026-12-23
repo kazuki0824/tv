@@ -55,7 +55,7 @@ class TerrestrialEitFilterBudgetTest {
     @Test
     fun fixedBootTargetKeepsAnnouncedScheduleWithoutPf() {
         val target = ServiceKey(0x22, 0x11, 1)
-        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCount = 16
@@ -95,7 +95,7 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun setupDoesNotSubscribeToScheduleOnlyServices() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_SCHEDULE_ONLY)
