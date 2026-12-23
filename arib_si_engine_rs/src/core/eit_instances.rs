@@ -475,6 +475,53 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_extended_language_does_not_close_the_section_publication_gate() {
+        let title = b"\x4d\x07jpn\x02\x0eA\x00";
+        let english = b"\x4e\x0c\x00eng\x06\x02\x0eA\x02\x0eB\x00";
+        for (prefix, number) in [(&b""[..], 0), (&b"\x4e\x06\x01jpn\x00\x00"[..], 0x11)] {
+            let orphan = [
+                0x4e, 0x0b, number, b'j', b'p', b'n', 5, 0, 3, 0x0e, b'A', b'B', 0,
+            ];
+            let descriptors = [title.as_slice(), prefix, &orphan, english].concat();
+            let mut bytes = section(1, true, 0, 0);
+            bytes.truncate(14);
+            bytes[0] = 0x58;
+            bytes[13] = 0x58;
+            for (id, data) in [(1, descriptors.as_slice()), (2, title.as_slice())] {
+                bytes.extend_from_slice(&[
+                    0,
+                    id,
+                    0xee,
+                    0,
+                    0x12,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    data.len() as u8,
+                ]);
+                bytes.extend_from_slice(data);
+            }
+            bytes[2] = (bytes.len() + 1) as u8;
+            bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
+            let mut store = EitInstances::default();
+            store.ingest(&bytes);
+            assert_eq!(store.states()[0].safe_sections, [0]);
+            let events = store.events();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].descriptors.title, "A");
+            assert_eq!(events[1].descriptors.title, "A");
+            assert_eq!(events[0].descriptors.extended_items[0].language_code, "eng");
+            assert!(events[0]
+                .descriptors
+                .incomplete_extended_languages
+                .contains("jpn"));
+        }
+    }
+
+    #[test]
     fn schedule_segment_gap_and_shrinking_version_follow_wire_facts() {
         let mut store = EitInstances::default();
         for number in [0, 1, 8, 9] {

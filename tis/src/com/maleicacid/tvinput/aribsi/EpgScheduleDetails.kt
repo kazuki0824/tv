@@ -83,9 +83,10 @@ internal object EpgScheduleDetails {
 
 internal fun AribEventDescriptors.scheduleDetailObservation(tableComplete: Boolean = false) =
     AribScheduleDetailObservation(
-        complete = extendedLanguagesComplete,
+        complete = diagnostics.truncatedDescriptorLoop == null,
         extendedTexts = extendedTexts,
         extendedItems = extendedItems,
         tableComplete = tableComplete,
         incompleteLanguages = incompleteExtendedLanguages,
+        languageCoverageIncomplete = !extendedLanguagesComplete,
     )

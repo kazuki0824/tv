@@ -348,10 +348,63 @@ class RealTsHalSiIntegrationTest {
                 verifyIngest(engine, satellite.filterNot { it.pid == TsPid.EIT.value })
                 assertEquals(SiStatus.OK, SectionIngestController(engine).onSection(TsPid.EIT, futureSchedule).status)
             }
+            val titleEventId = 0xba12
+            val titleSections = kanjiPlaneTitleSections(sections, key, titleEventId)
+            executor.callControl(15_000L) {
+                val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+                val ingest = SectionIngestController(engine)
+                for (section in titleSections) {
+                    assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, section).status)
+                }
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            }
+            val titleTime = fixtureNow + TimeUnit.DAYS.toMillis(3)
+            assertEquals(titleEventId to "🈑7人の女弁護士#6", queryCurrentProgram(context, titleTime, channelId = 7L))
         } finally {
             session.onRelease()
             check(executor.awaitTermination(5, TimeUnit.SECONDS))
         }
+    }
+
+    private fun kanjiPlaneTitleSections(
+        sections: List<RealTsSection>,
+        service: ServiceKey,
+        eventId: Int,
+    ): List<ByteArray> {
+        val reference =
+            sections
+                .first { section ->
+                    val data = ByteBuffer.wrap(section.bytes)
+                    section.pid == TsPid.EIT.value && data.get(0).toInt() == 0x4e &&
+                        (data.getShort(3).toInt() and 0xffff) == service.serviceId && data.get(6).toInt() == 0
+                }.bytes
+        // #287の再現入力を、既存の実TSで登録したサービスと時刻に合わせて合成する。
+        val title =
+            "1b243b7a560e370f1b24393f4dce1b24393d774a5b386e3b4e0e2336"
+                .chunked(2)
+                .map { it.toInt(16).toByte() }
+                .toByteArray()
+        val shortEventHeader = byteArrayOf(0x4d, (title.size + 5).toByte(), 0x6a, 0x70, 0x6e, title.size.toByte())
+        val shortEvent = shortEventHeader + title + 0.toByte()
+        val section = reference.copyOfRange(0, 26) + shortEvent + ByteArray(4)
+        ByteBuffer.wrap(section).apply {
+            putShort(1, ((getShort(1).toInt() and 0xf000) or (section.size - 3)).toShort())
+            val versionAndFlags = get(5).toInt() and 0xff
+            put(5, ((versionAndFlags and 0xc1) or ((versionAndFlags + 2) and 0x3e)).toByte())
+            putShort(14, eventId.toShort())
+            putShort(16, (getShort(16) + 3).toShort())
+            putShort(24, ((getShort(24).toInt() and 0x1000) or shortEvent.size).toShort())
+        }
+        writeSectionCrc(section)
+        // presentの終端番号は実TSのままにし、同じ版の空のfollowingで表を完成させる。
+        val following = section.copyOfRange(0, 14) + ByteArray(4)
+        ByteBuffer.wrap(following).apply {
+            putShort(1, ((getShort(1).toInt() and 0xf000) or (following.size - 3)).toShort())
+            put(6, 1)
+        }
+        writeSectionCrc(following)
+        return listOf(section, following)
     }
 
     private fun verifyUntitledSupplementalPublication(
@@ -579,13 +632,14 @@ class RealTsHalSiIntegrationTest {
     private fun queryCurrentProgram(
         context: Context,
         time: Long,
+        channelId: Long = 9L,
     ): Pair<Int, String>? {
-        val uri = TvContract.buildProgramsUriForChannel(9L, time, time)
+        val uri = TvContract.buildProgramsUriForChannel(channelId, time, time)
         val columns = arrayOf(TvContract.Programs.COLUMN_EVENT_ID, TvContract.Programs.COLUMN_TITLE)
         return checkNotNull(context.contentResolver.query(uri, columns, null, null, null)).use { cursor ->
             if (!cursor.moveToFirst()) return@use null
             val program = cursor.getInt(0) to cursor.getString(1)
-            check(!cursor.moveToNext()) { "非視聴局の現在枠が重複しています" }
+            check(!cursor.moveToNext()) { "チャンネルの現在枠が重複しています" }
             program
         }
     }

@@ -3,7 +3,6 @@ package com.maleicacid.tvinput.aribsi.generated
 
 data class EventDescriptorsDto(
     val shortEvents: List<ShortEventDto>,
-    val extendedTexts: List<ExtendedTextDto>,
     val extendedItems: List<ExtendedItemDto>,
     val incompleteExtendedLanguages: List<String>,
     val extendedLanguagesComplete: Boolean,

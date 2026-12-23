@@ -270,14 +270,6 @@ pub struct ShortEventDto {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ExtendedTextDto {
-    pub language_code: String,
-    pub text: String,
-    pub parse_status: SiParseStatusDto,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ExtendedItemDto {
     pub language_code: String,
     pub description: String,
@@ -478,7 +470,6 @@ pub struct EventDiagnosticsDto {
 #[serde(rename_all = "camelCase")]
 pub struct EventDescriptorsDto {
     pub short_events: Vec<ShortEventDto>,
-    pub extended_texts: Vec<ExtendedTextDto>,
     pub extended_items: Vec<ExtendedItemDto>,
     pub incomplete_extended_languages: Vec<String>,
     pub extended_languages_complete: bool,
@@ -529,7 +520,6 @@ pub struct EventDto {
     pub duration_millis: i64,
     pub title: String,
     pub description: String,
-    pub extended_description: String,
     pub event_scope: String,
     pub source: ProgramSourceDto,
     pub descriptors: EventDescriptorsDto,

@@ -39,7 +39,6 @@ class EventModelMapperDescriptorTest {
                 durationMillis = 1_800_000L,
                 title = "番組",
                 description = "短い説明",
-                extendedDescription = "詳細説明",
                 descriptors =
                     AribEventDescriptors(
                         shortEvents =

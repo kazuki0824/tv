@@ -860,33 +860,6 @@ fn build_short_event<'local>(
     result
 }
 
-fn build_extended_text<'local>(
-    env: &mut JNIEnv<'local>,
-    value: &ExtendedTextDto,
-) -> Result<JObject<'local>, SiJniFailure> {
-    let language = string_object(env, &value.language_code)?;
-    let text = string_object(env, &value.text)?;
-    let status = generated_enum(
-        env,
-        "SiParseStatusDto",
-        parse_status_variant(&value.parse_status),
-    )?;
-    let result = new_generated(
-        env,
-        "ExtendedTextDto",
-        "(Ljava/lang/String;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/SiParseStatusDto;)V",
-        &[
-            JValue::Object(&language),
-            JValue::Object(&text),
-            JValue::Object(&status),
-        ],
-    );
-    for object in [language, text, status] {
-        jni_result(env.delete_local_ref(object))?;
-    }
-    result
-}
-
 fn build_extended_item<'local>(
     env: &mut JNIEnv<'local>,
     value: &ExtendedItemDto,
@@ -1536,7 +1509,6 @@ fn build_event_descriptors<'local>(
     value: &EventDescriptorsDto,
 ) -> Result<JObject<'local>, SiJniFailure> {
     let short_events = object_list(env, &value.short_events, build_short_event)?;
-    let extended_texts = object_list(env, &value.extended_texts, build_extended_text)?;
     let extended_items = object_list(env, &value.extended_items, build_extended_item)?;
     let incomplete_extended_languages = string_list(env, &value.incomplete_extended_languages)?;
     let component_text = optional_string_object(env, value.component_text.as_deref())?;
@@ -1568,10 +1540,9 @@ fn build_event_descriptors<'local>(
     let result = new_generated(
         env,
         "EventDescriptorsDto",
-        "(Ljava/util/List;Ljava/util/List;Ljava/util/List;Ljava/util/List;ZLjava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/FreeCaModeDto;Lcom/maleicacid/tvinput/aribsi/generated/SeriesDto;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/ComponentsDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDiagnosticsDto;)V",
+        "(Ljava/util/List;Ljava/util/List;Ljava/util/List;ZLjava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Ljava/util/List;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/FreeCaModeDto;Lcom/maleicacid/tvinput/aribsi/generated/SeriesDto;Ljava/util/List;Ljava/lang/String;Ljava/util/List;Lcom/maleicacid/tvinput/aribsi/generated/ComponentsDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDiagnosticsDto;)V",
         &[
             JValue::Object(&short_events),
-            JValue::Object(&extended_texts),
             JValue::Object(&extended_items),
             JValue::Object(&incomplete_extended_languages),
             JValue::Bool(u8::from(value.extended_languages_complete)),
@@ -1593,7 +1564,6 @@ fn build_event_descriptors<'local>(
     );
     for object in [
         short_events,
-        extended_texts,
         extended_items,
         incomplete_extended_languages,
         component_text,
@@ -1633,14 +1603,13 @@ fn build_event<'local>(
     let raw_duration_hex = string_object(env, &value.raw_duration_hex)?;
     let title = string_object(env, &value.title)?;
     let description = string_object(env, &value.description)?;
-    let extended_description = string_object(env, &value.extended_description)?;
     let event_scope = string_object(env, &value.event_scope)?;
     let source = build_program_source(env, &value.source)?;
     let descriptors = build_event_descriptors(env, &value.descriptors)?;
     let result = new_generated(
         env,
         "EventDto",
-        "(Lcom/maleicacid/tvinput/aribsi/generated/ServiceKeyDto;Ljava/lang/String;ILcom/maleicacid/tvinput/aribsi/generated/EitTimingStateDto;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/ProgramSourceDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDescriptorsDto;)V",
+        "(Lcom/maleicacid/tvinput/aribsi/generated/ServiceKeyDto;Ljava/lang/String;ILcom/maleicacid/tvinput/aribsi/generated/EitTimingStateDto;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/maleicacid/tvinput/aribsi/generated/ProgramSourceDto;Lcom/maleicacid/tvinput/aribsi/generated/EventDescriptorsDto;)V",
         &[
             JValue::Object(&service_key),
             JValue::Object(&stable_identity),
@@ -1652,7 +1621,6 @@ fn build_event<'local>(
             JValue::Long(value.duration_millis),
             JValue::Object(&title),
             JValue::Object(&description),
-            JValue::Object(&extended_description),
             JValue::Object(&event_scope),
             JValue::Object(&source),
             JValue::Object(&descriptors),
@@ -1666,7 +1634,6 @@ fn build_event<'local>(
         raw_duration_hex,
         title,
         description,
-        extended_description,
         event_scope,
         source,
         descriptors,

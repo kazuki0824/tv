@@ -84,6 +84,10 @@ pub enum BroadcastSystem {
     IsdbS110Cs,
 }
 
+pub(crate) fn is_satellite_original_network(original_network_id: u16) -> bool {
+    matches!(original_network_id, 0x0004 | 0x0006 | 0x0007)
+}
+
 impl BroadcastSystem {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -123,6 +127,7 @@ pub struct DiscoveredService {
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
     actual_sdt_eit_flags: Option<u8>,
+    other_sdt_member: bool,
     pub running_status: Option<u8>,
     pub free_ca_mode: Option<bool>,
     pub pmt_pid: Option<u16>,
@@ -131,7 +136,7 @@ pub struct DiscoveredService {
     pub streams: Vec<DiscoveredElementaryStream>,
     pub program_ca_descriptors: Vec<CaDescriptor>,
     pub es_ca_descriptors: Vec<EsCaMetadata>,
-    pub text_decode_diagnostics: Vec<String>,
+    pub text_decode_diagnostics: Vec<SiTextDiagnostic>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -207,7 +212,7 @@ pub struct DiscoveredTransport {
     pub remote_control_key_id: Option<u8>,
     pub system_management: SystemManagementFacts,
     pub services: BTreeSet<u16>,
-    pub text_decode_diagnostics: Vec<String>,
+    pub text_decode_diagnostics: Vec<SiTextDiagnostic>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -387,6 +392,7 @@ struct PendingPmtInfo {
 pub struct ServiceDiscoveryCollector {
     engine: ServiceDiscoveryEngine,
     discovery_profile: DiscoveryProfile,
+    terrestrial_input: bool,
     section_trackers: BTreeMap<(u16, u8, u16, u16), SectionTracker>,
     nit_transport_scopes: BTreeMap<(u8, u16), BTreeSet<(u16, u16)>>,
     bat_transport_scopes: BTreeMap<u16, BTreeSet<(u16, u16)>>,
@@ -394,15 +400,25 @@ pub struct ServiceDiscoveryCollector {
     sdt_other_transport_scopes: BTreeSet<(u16, u16)>,
 }
 
+type ServiceKey = (u16, u16, u16);
+
+#[derive(Clone, Debug, Default)]
+struct Bouquet {
+    name: Option<DecodedSiText>,
+    services: BTreeSet<ServiceKey>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ServiceDiscoveryEngine {
     pat_programs: BTreeMap<(u16, u16), u16>,
     transports: BTreeMap<(u16, u16), DiscoveredTransport>,
-    services: BTreeMap<(u16, u16, u16), DiscoveredService>,
+    services: BTreeMap<ServiceKey, DiscoveredService>,
     unresolved_pmts_by_pat: BTreeMap<(u16, u16, u16), PendingPmtInfo>,
     pending_pmts: BTreeMap<(u16, u16, u16, u16), PendingPmtInfo>,
     cat_ca: CatCaMetadata,
     malformed_ca_descriptor_diagnostics: Vec<MalformedCaDescriptorDiagnostic>,
+    bouquets: BTreeMap<u16, Bouquet>,
+    nit_members: BTreeMap<(u8, u16), BTreeSet<ServiceKey>>,
 }
 
 impl ServiceDiscoveryEngine {
@@ -416,7 +432,7 @@ impl ServiceDiscoveryEngine {
                 self.parse_pmt(pid, section)
             }
             Some(0x01) if pid == 0x0001 => self.parse_cat(section),
-            Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section),
+            Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section, false),
             Some(0x4a) if pid == 0x0011 => self.parse_bat(section),
             Some(0x42 | 0x46) if pid == 0x0011 => self.parse_sdt(section),
             _ => {}
@@ -430,7 +446,39 @@ impl ServiceDiscoveryEngine {
     pub fn snapshot(&self) -> DiscoverySnapshot {
         let mut transports: Vec<DiscoveredTransport> = self.transports.values().cloned().collect();
         transports.sort_by_key(|t| (t.original_network_id, t.transport_stream_id));
-        let mut services: Vec<DiscoveredService> = self.services.values().cloned().collect();
+        let mut services: BTreeMap<_, _> = self
+            .services
+            .iter()
+            .filter(|(key, service)| {
+                service.partial_reception || self.has_service_membership(key, service)
+            })
+            .map(|(key, service)| (*key, service.clone()))
+            .collect();
+        for transport in &mut transports {
+            let tsid = transport.transport_stream_id;
+            let onid = transport.original_network_id;
+            transport
+                .services
+                .retain(|sid| services.contains_key(&(tsid, onid, *sid)));
+        }
+        // 最小のbouquet_idを代表名とし、別のサービスの追加や受信順で切り替えない。
+        for bouquet in self.bouquets.values() {
+            let Some(name) = &bouquet.name else {
+                continue;
+            };
+            for key in &bouquet.services {
+                if let Some(service) = services.get_mut(key) {
+                    if service.bouquet_name.is_none() && !name.value.is_empty() {
+                        service.bouquet_name = Some(name.value.clone());
+                    }
+                    retain_text_decode_diagnostic(
+                        &mut service.text_decode_diagnostics,
+                        name.diagnostic.clone(),
+                    );
+                }
+            }
+        }
+        let mut services: Vec<DiscoveredService> = services.into_values().collect();
         services.sort_by_key(|s| (s.original_network_id, s.transport_stream_id, s.service_id));
         let mut pmt_pids_by_service = Vec::new();
         for service in &services {
@@ -525,9 +573,21 @@ impl ServiceDiscoveryEngine {
                     });
                 }
             }
-            (0x0010, 0x40 | 0x41) => {}
+            (0x0010, 0x40 | 0x41) => {
+                if let Some(removed) = self.nit_members.remove(&(table_id, table_extension)) {
+                    for (tsid, _, service_id) in removed {
+                        self.refresh_pat_pmt_mapping(tsid, service_id);
+                    }
+                }
+            }
             (0x0011, 0x42 | 0x46) => {}
-            (0x0011, 0x4a) => {}
+            (0x0011, 0x4a) => {
+                if let Some(removed) = self.bouquets.remove(&table_extension) {
+                    for (tsid, _, service_id) in removed.services {
+                        self.refresh_pat_pmt_mapping(tsid, service_id);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -554,9 +614,18 @@ impl ServiceDiscoveryEngine {
     }
 
     fn invalidate_sdt_service_metadata(&mut self, tsid: u16, onid: u16, actual: bool) {
-        for service in self.services.values_mut().filter(|service| {
-            service.transport_stream_id == tsid && service.original_network_id == onid
-        }) {
+        let mut changed = Vec::new();
+        for (_, service) in self
+            .services
+            .range_mut((tsid, onid, 0)..=(tsid, onid, u16::MAX))
+        {
+            if !actual {
+                service.other_sdt_member = false;
+                if service.actual_sdt_eit_flags.is_some() {
+                    continue;
+                }
+            }
+            changed.push(service.service_id);
             service.provider_name = None;
             service.service_name = None;
             if actual {
@@ -565,22 +634,14 @@ impl ServiceDiscoveryEngine {
             service.running_status = None;
             service.free_ca_mode = None;
             service.text_decode_diagnostics.retain(|diagnostic| {
-                !diagnostic.starts_with("field=serviceProviderName")
-                    && !diagnostic.starts_with("field=serviceName")
+                !matches!(
+                    diagnostic.field,
+                    SiTextField::Service | SiTextField::Provider
+                )
             });
         }
-    }
-
-    fn invalidate_bat_transport_membership(&mut self, scopes: &BTreeSet<(u16, u16)>) {
-        for (tsid, onid) in scopes {
-            for service in self.services.values_mut().filter(|service| {
-                service.transport_stream_id == *tsid && service.original_network_id == *onid
-            }) {
-                service.bouquet_name = None;
-                service
-                    .text_decode_diagnostics
-                    .retain(|diagnostic| !diagnostic.starts_with("field=bouquetName"));
-            }
+        for service_id in changed {
+            self.refresh_pat_pmt_mapping(tsid, service_id);
         }
     }
 
@@ -606,6 +667,7 @@ impl ServiceDiscoveryEngine {
                 remote_control_key_id: None,
                 system_management: SystemManagementFacts::default(),
                 actual_sdt_eit_flags: None,
+                other_sdt_member: false,
                 running_status: None,
                 free_ca_mode: None,
                 pmt_pid: None,
@@ -622,19 +684,58 @@ impl ServiceDiscoveryEngine {
         self.pat_programs.get(&(tsid, service_id)).copied()
     }
 
+    fn has_service_membership(&self, key: &ServiceKey, service: &DiscoveredService) -> bool {
+        service.actual_sdt_eit_flags.is_some()
+            || service.other_sdt_member
+            || self
+                .nit_members
+                .values()
+                .any(|members| members.contains(key))
+            || self
+                .bouquets
+                .values()
+                .any(|bouquet| bouquet.services.contains(key))
+    }
+
     fn resolved_onid_for_pat_program(&self, tsid: u16, service_id: u16) -> Option<u16> {
-        let mut onids: Vec<u16> = self
+        let candidates = self
             .services
-            .keys()
-            .filter(|(service_tsid, _, sid)| *service_tsid == tsid && *sid == service_id)
-            .map(|(_, onid, _)| *onid)
-            .collect();
-        onids.sort_unstable();
-        onids.dedup();
-        if onids.len() == 1 {
-            Some(onids[0])
-        } else {
-            None
+            .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
+            .filter(|(_, service)| service.service_id == service_id);
+        let mut actual = candidates.clone().filter(|(key, service)| {
+            service.actual_sdt_eit_flags.is_some()
+                || self
+                    .nit_members
+                    .get(&(0x40, key.1))
+                    .is_some_and(|members| members.contains(key))
+        });
+        if let Some(((_, onid, _), _)) = actual.next() {
+            return actual.next().is_none().then_some(*onid);
+        }
+        let mut supplemental =
+            candidates.filter(|(key, service)| self.has_service_membership(key, service));
+        let ((_, onid, _), _) = supplemental.next()?;
+        supplemental.next().is_none().then_some(*onid)
+    }
+
+    fn refresh_pat_pmt_mapping(&mut self, tsid: u16, service_id: u16) {
+        if self
+            .pat_pmt_pid_candidate_for_service(tsid, service_id)
+            .is_none()
+        {
+            return;
+        }
+        let onid = self.resolved_onid_for_pat_program(tsid, service_id);
+        for ((_, candidate, sid), service) in self
+            .services
+            .range_mut((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
+        {
+            if *sid == service_id && Some(*candidate) != onid && service.pmt_pid.take().is_some() {
+                Self::clear_pmt_state(service);
+            }
+        }
+        if let Some(onid) = onid {
+            self.apply_pmt_to_resolved_service(tsid, onid, service_id);
         }
     }
 
@@ -646,17 +747,10 @@ impl ServiceDiscoveryEngine {
         service.es_ca_descriptors.clear();
     }
 
-    fn apply_pending_pmt_to_service(&mut self, tsid: u16, onid: u16, service_id: u16) {
+    fn apply_pmt_to_resolved_service(&mut self, tsid: u16, onid: u16, service_id: u16) {
         let Some(pmt_pid) = self.pat_pmt_pid_candidate_for_service(tsid, service_id) else {
             return;
         };
-        let Some(resolved_onid) = self.resolved_onid_for_pat_program(tsid, service_id) else {
-            return;
-        };
-        if resolved_onid != onid {
-            return;
-        }
-
         // PMT PID は PMT 本文ではなく PAT で確定する。
         // PAT が SDT より先に到着した場合も、service が一意に解決できた時点で
         // filter bootstrap 用の PID を公開し、PMT 受信前の循環依存を作らない。
@@ -741,7 +835,7 @@ impl ServiceDiscoveryEngine {
                     let entry = self.service_entry_mut(tsid, onid, program_number);
                     entry.pmt_pid = Some(pid);
                     Self::clear_pmt_state(entry);
-                    self.apply_pending_pmt_to_service(tsid, onid, program_number);
+                    self.apply_pmt_to_resolved_service(tsid, onid, program_number);
                 }
             }
             cursor += 4;
@@ -891,14 +985,15 @@ impl ServiceDiscoveryEngine {
             };
             self.pending_pmts
                 .insert((onid, tsid, service_id, pid), pending.clone());
-            self.apply_pending_pmt_to_service(tsid, onid, service_id);
+            self.apply_pmt_to_resolved_service(tsid, onid, service_id);
         }
     }
 
-    fn parse_nit(&mut self, section: &[u8]) {
+    fn parse_nit(&mut self, section: &[u8], terrestrial_input: bool) {
         if section.len() < 10 {
             return;
         }
+        let subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
         let body_end = 3 + section_len(section) - 4;
         let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
         let Some(network_desc_end) = checked_end(10, descriptors_length, body_end) else {
@@ -906,6 +1001,9 @@ impl ServiceDiscoveryEngine {
         };
         let network_descriptors = &section[10..network_desc_end];
         let network_name = parse_network_name(network_descriptors);
+        let system_management = parse_system_management_descriptor(network_descriptors);
+        let terrestrial =
+            terrestrial_input || system_management.broadcast_system == Some(BroadcastSystem::IsdbT);
         let mut cursor = 10usize + descriptors_length;
         if cursor + 2 > body_end {
             return;
@@ -925,18 +1023,27 @@ impl ServiceDiscoveryEngine {
             let Some(desc_end) = checked_end(desc_start, desc_len, transport_end) else {
                 break;
             };
-            self.transport_entry_mut(tsid, onid);
-            self.transport_entry_mut(tsid, onid).system_management =
-                parse_system_management_descriptor(network_descriptors);
-            let metadata =
-                parse_nit_transport_metadata(&section[desc_start..desc_end]).unwrap_or_default();
+            if !nit_scope_applies(subtable, (tsid, onid), terrestrial) {
+                cursor = desc_end;
+                continue;
+            }
+            self.transport_entry_mut(tsid, onid).system_management = system_management.clone();
+            let metadata = parse_nit_transport_metadata(
+                &section[desc_start..desc_end],
+                is_satellite_original_network(onid),
+            )
+            .unwrap_or_default();
             for service_id in metadata.partial_reception_services {
                 self.transport_entry_mut(tsid, onid)
                     .services
                     .insert(service_id);
                 self.service_entry_mut(tsid, onid, service_id)
                     .partial_reception = true;
-                self.apply_pending_pmt_to_service(tsid, onid, service_id);
+                self.nit_members
+                    .entry(subtable)
+                    .or_default()
+                    .insert((tsid, onid, service_id));
+                self.refresh_pat_pmt_mapping(tsid, service_id);
             }
             let transport = self.transport_entry_mut(tsid, onid);
             if transport.network_name.is_none() {
@@ -969,7 +1076,12 @@ impl ServiceDiscoveryEngine {
                 &mut transport.text_decode_diagnostics,
                 metadata.ts_name.and_then(|decoded| decoded.diagnostic),
             );
-            self.parse_service_list_descriptor(tsid, onid, &section[desc_start..desc_end]);
+            self.parse_service_list_descriptor(
+                subtable,
+                tsid,
+                onid,
+                &section[desc_start..desc_end],
+            );
             if let Some(entry) = self.transports.get_mut(&(tsid, onid)) {
                 entry.services.extend(
                     self.services
@@ -992,6 +1104,7 @@ impl ServiceDiscoveryEngine {
         let Some(bouquet_desc_end) = checked_end(10, bouquet_desc_len, body_end) else {
             return;
         };
+        let bouquet_id = u16::from_be_bytes([section[3], section[4]]);
         let bouquet_name = parse_bouquet_name(&section[10..bouquet_desc_end]);
         let mut cursor = 10usize + bouquet_desc_len;
         if cursor + 2 > body_end {
@@ -1003,6 +1116,15 @@ impl ServiceDiscoveryEngine {
         let Some(transport_end) = checked_end(cursor, transport_loop_length, body_end) else {
             return;
         };
+        let bouquet = self.bouquets.entry(bouquet_id).or_default();
+        if bouquet
+            .name
+            .as_ref()
+            .map_or(true, |name| name.value.is_empty())
+            && bouquet_name.is_some()
+        {
+            bouquet.name = bouquet_name;
+        }
         while cursor + 6 <= transport_end {
             let tsid = u16::from_be_bytes([section[cursor], section[cursor + 1]]);
             let onid = u16::from_be_bytes([section[cursor + 2], section[cursor + 3]]);
@@ -1014,35 +1136,35 @@ impl ServiceDiscoveryEngine {
             };
             let services = parse_service_ids_from_descriptors(&section[desc_start..desc_end]);
             for service_id in services {
-                {
-                    let entry = self.service_entry_mut(tsid, onid, service_id);
-                    if entry.bouquet_name.is_none() {
-                        entry.bouquet_name =
-                            bouquet_name.as_ref().map(|decoded| decoded.value.clone());
-                    }
-                    retain_text_decode_diagnostic(
-                        &mut entry.text_decode_diagnostics,
-                        bouquet_name
-                            .as_ref()
-                            .and_then(|decoded| decoded.diagnostic.clone()),
-                    );
-                }
-                self.apply_pending_pmt_to_service(tsid, onid, service_id);
+                self.service_entry_mut(tsid, onid, service_id);
+                self.bouquets
+                    .entry(bouquet_id)
+                    .or_default()
+                    .services
+                    .insert((tsid, onid, service_id));
+                self.refresh_pat_pmt_mapping(tsid, service_id);
             }
             cursor = desc_end;
         }
     }
 
-    fn parse_service_list_descriptor(&mut self, tsid: u16, onid: u16, descriptors: &[u8]) {
+    fn parse_service_list_descriptor(
+        &mut self,
+        subtable: (u8, u16),
+        tsid: u16,
+        onid: u16,
+        descriptors: &[u8],
+    ) {
         for (service_id, service_type) in parse_service_list(descriptors) {
-            {
-                let entry = self.service_entry_mut(tsid, onid, service_id);
-                entry.service_type = Some(service_type);
-            }
+            self.nit_members
+                .entry(subtable)
+                .or_default()
+                .insert((tsid, onid, service_id));
+            self.service_entry_mut(tsid, onid, service_id).service_type = Some(service_type);
             self.transport_entry_mut(tsid, onid)
                 .services
                 .insert(service_id);
-            self.apply_pending_pmt_to_service(tsid, onid, service_id);
+            self.refresh_pat_pmt_mapping(tsid, service_id);
         }
     }
 
@@ -1070,7 +1192,23 @@ impl ServiceDiscoveryEngine {
             {
                 let entry = self.service_entry_mut(tsid, onid, service_id);
                 if section[0] == 0x42 {
+                    if entry.actual_sdt_eit_flags.is_none() && entry.other_sdt_member {
+                        entry.service_name = None;
+                        entry.provider_name = None;
+                        entry.text_decode_diagnostics.retain(|diagnostic| {
+                            !matches!(
+                                diagnostic.field,
+                                SiTextField::Service | SiTextField::Provider
+                            )
+                        });
+                    }
                     entry.actual_sdt_eit_flags = Some(section[cursor + 2] & 0x1f);
+                } else {
+                    entry.other_sdt_member = true;
+                    if entry.actual_sdt_eit_flags.is_some() {
+                        cursor = desc_end;
+                        continue;
+                    }
                 }
                 entry.running_status = Some(running_status);
                 entry.free_ca_mode = Some(free_ca_mode);
@@ -1083,43 +1221,58 @@ impl ServiceDiscoveryEngine {
                         break;
                     };
                     if tag == 0x48 && body_end >= body_start + 3 {
-                        entry.service_type = Some(section[body_start]);
+                        let service_type = section[body_start];
+                        let satellite = is_satellite_original_network(onid);
                         let provider_len = section[body_start + 1] as usize;
                         let provider_start = body_start + 2;
                         let Some(provider_end) =
                             checked_end(provider_start, provider_len, body_end)
                         else {
-                            break;
+                            dc = body_end;
+                            continue;
                         };
                         let name_len_idx = provider_end;
                         if name_len_idx < body_end {
                             let name_len = section[name_len_idx] as usize;
                             let name_start = name_len_idx + 1;
-                            let Some(name_end) = checked_end(name_start, name_len, body_end) else {
-                                break;
+                            if checked_end(name_start, name_len, body_end) != Some(body_end) {
+                                dc = body_end;
+                                continue;
+                            }
+                            entry.service_type = Some(service_type);
+                            let provider_valid = if satellite {
+                                provider_len <= 20
+                            } else {
+                                provider_len == 0
                             };
-                            let provider_name = decode_si_text_lossy(
-                                "serviceProviderName",
-                                &section[provider_start..provider_end],
-                            );
-                            let service_name =
-                                decode_si_text_lossy("serviceName", &section[name_start..name_end]);
-                            entry.provider_name = Some(provider_name.value);
-                            entry.service_name = Some(service_name.value);
-                            retain_text_decode_diagnostic(
-                                &mut entry.text_decode_diagnostics,
-                                provider_name.diagnostic,
-                            );
-                            retain_text_decode_diagnostic(
-                                &mut entry.text_decode_diagnostics,
-                                service_name.diagnostic,
-                            );
+                            if provider_valid {
+                                let provider_name = decode_si_text_lossy(
+                                    SiTextField::Provider,
+                                    &section[provider_start..provider_end],
+                                );
+                                entry.provider_name = Some(provider_name.value);
+                                retain_text_decode_diagnostic(
+                                    &mut entry.text_decode_diagnostics,
+                                    provider_name.diagnostic,
+                                );
+                            }
+                            if name_len <= 20 {
+                                let service_name = decode_si_text_lossy(
+                                    SiTextField::Service,
+                                    &section[name_start..body_end],
+                                );
+                                entry.service_name = Some(service_name.value);
+                                retain_text_decode_diagnostic(
+                                    &mut entry.text_decode_diagnostics,
+                                    service_name.diagnostic,
+                                );
+                            }
                         }
                     }
                     dc = body_end;
                 }
             }
-            self.apply_pending_pmt_to_service(tsid, onid, service_id);
+            self.refresh_pat_pmt_mapping(tsid, service_id);
             cursor = desc_end;
         }
     }
@@ -1184,6 +1337,7 @@ impl ServiceDiscoveryCollector {
     pub fn reset_collection(&mut self) {
         *self = Self {
             discovery_profile: self.discovery_profile,
+            terrestrial_input: self.terrestrial_input,
             ..Self::default()
         };
     }
@@ -1194,19 +1348,13 @@ impl ServiceDiscoveryCollector {
 
     pub fn set_discovery_profile(&mut self, profile: DiscoveryProfile) {
         self.discovery_profile = profile;
+        self.terrestrial_input = profile == DiscoveryProfile::IsdbT;
     }
 
     /// サービスが r51 視聴可能になる前に PMTセクションフィルター を開く必要がある。
     /// サービス の公開可否や視聴可否に依存せず、PAT 由来の PMT PID を返す。
     pub fn pmt_pids_for_section_filters(&self) -> Vec<u16> {
         let mut pids: Vec<u16> = self.engine.pat_programs.values().copied().collect();
-        pids.extend(
-            self.engine
-                .snapshot()
-                .pmt_pids_by_service
-                .iter()
-                .map(|mapping| mapping.pmt_pid),
-        );
         pids.sort_unstable();
         pids.dedup();
         pids
@@ -1245,7 +1393,11 @@ impl ServiceDiscoveryCollector {
             return false;
         }
         self.track_transport_scopes(section);
-        self.engine.push_section(pid, section);
+        if pid == 0x10 && matches!(section[0], 0x40 | 0x41) {
+            self.engine.parse_nit(section, self.terrestrial_input);
+        } else {
+            self.engine.push_section(pid, section);
+        }
         true
     }
 
@@ -1652,9 +1804,6 @@ impl ServiceDiscoveryCollector {
                 }
             }
             (0x0011, 0x4a) => {
-                if let Some(scopes) = self.bat_transport_scopes.get(&table_extension).cloned() {
-                    self.engine.invalidate_bat_transport_membership(&scopes);
-                }
                 self.bat_transport_scopes.remove(&table_extension);
             }
             _ => {}
@@ -1737,7 +1886,9 @@ impl ServiceDiscoveryCollector {
         };
         match header.table_id {
             0x40 | 0x41 => {
-                if let Some(scopes) = nit_transport_scopes_from_section(section) {
+                if let Some(scopes) =
+                    nit_transport_scopes_from_section(section, self.terrestrial_input)
+                {
                     self.nit_transport_scopes
                         .entry((header.table_id, table_extension))
                         .or_default()
@@ -1907,13 +2058,24 @@ fn sdt_transport_scope(header: &SectionHeader, section: &[u8]) -> Option<(u16, u
     Some((tsid, onid))
 }
 
-fn nit_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u16)>> {
+fn nit_scope_applies(subtable: (u8, u16), scope: (u16, u16), terrestrial: bool) -> bool {
+    subtable.0 != 0x40 || !terrestrial || scope == (subtable.1, subtable.1)
+}
+
+fn nit_transport_scopes_from_section(
+    section: &[u8],
+    terrestrial_input: bool,
+) -> Option<BTreeSet<(u16, u16)>> {
     if section.len() < 10 {
         return None;
     }
     let body_end = 3 + section_len(section) - 4;
     let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
     let mut cursor = checked_end(10, descriptors_length, body_end)?;
+    let subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
+    let terrestrial = terrestrial_input
+        || parse_system_management_descriptor(&section[10..cursor]).broadcast_system
+            == Some(BroadcastSystem::IsdbT);
     if cursor + 2 > body_end {
         return Some(BTreeSet::new());
     }
@@ -1929,7 +2091,9 @@ fn nit_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u1
             (((section[cursor + 4] & 0x0f) as usize) << 8) | section[cursor + 5] as usize;
         let desc_start = cursor + 6;
         let desc_end = checked_end(desc_start, desc_len, transport_end)?;
-        scopes.insert((tsid, onid));
+        if nit_scope_applies(subtable, (tsid, onid), terrestrial) {
+            scopes.insert((tsid, onid));
+        }
         cursor = desc_end;
     }
     Some(scopes)
@@ -1974,7 +2138,7 @@ fn parse_network_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x40 {
             return Some(decode_si_text_lossy(
-                "networkName",
+                SiTextField::Network,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2057,7 +2221,10 @@ struct NitTransportMetadata {
     partial_reception_services: BTreeSet<u16>,
 }
 
-fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetadata> {
+fn parse_nit_transport_metadata(
+    descriptors: &[u8],
+    satellite: bool,
+) -> Option<NitTransportMetadata> {
     let mut metadata = NitTransportMetadata::default();
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
@@ -2068,26 +2235,21 @@ fn parse_nit_transport_metadata(descriptors: &[u8]) -> Option<NitTransportMetada
             break;
         };
         match tag {
-            0x40 => {
+            0x40 if satellite => {
                 metadata.network_name = Some(decode_si_text_lossy(
-                    "networkName",
+                    SiTextField::Network,
                     &descriptors[body_start..body_end],
                 ))
             }
-            0xcd => {
-                let body_len = body_end.saturating_sub(body_start);
-                if body_len >= 2 {
-                    metadata.remote_control_key_id = Some(descriptors[body_start]);
-                    let ts_name_len = ((descriptors[body_start + 1] >> 2) & 0x3f) as usize;
-                    let ts_name_start = body_start + 2;
-                    let remaining = body_end.saturating_sub(ts_name_start);
-                    if ts_name_len <= remaining {
-                        let ts_name_end = ts_name_start + ts_name_len;
-                        metadata.ts_name = Some(decode_si_text_lossy(
-                            "transportStreamName",
-                            &descriptors[ts_name_start..ts_name_end],
-                        ));
-                    }
+            0xcd if len >= 2 => {
+                metadata.remote_control_key_id = Some(descriptors[body_start]);
+                let ts_name_len = usize::from(descriptors[body_start + 1] >> 2);
+                let ts_name_start = body_start + 2;
+                if let Some(ts_name_end) = checked_end(ts_name_start, ts_name_len, body_end) {
+                    metadata.ts_name = Some(decode_si_text_lossy(
+                        SiTextField::TransportStream,
+                        &descriptors[ts_name_start..ts_name_end],
+                    ));
                 }
             }
             0xfb if len % 2 == 0 => {
@@ -2284,7 +2446,7 @@ fn parse_bouquet_name(descriptors: &[u8]) -> Option<DecodedSiText> {
         };
         if tag == 0x47 {
             return Some(decode_si_text_lossy(
-                "bouquetName",
+                SiTextField::Bouquet,
                 &descriptors[body_start..body_end],
             ));
         }
@@ -2315,27 +2477,58 @@ fn dedup_malformed_ca_diagnostics(diagnostics: &mut Vec<MalformedCaDescriptorDia
     });
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SiTextField {
+    Network,
+    TransportStream,
+    Bouquet,
+    Service,
+    Provider,
+}
+
+impl SiTextField {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "networkName",
+            Self::TransportStream => "transportStreamName",
+            Self::Bouquet => "bouquetName",
+            Self::Service => "serviceName",
+            Self::Provider => "serviceProviderName",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SiTextDiagnostic {
+    field: SiTextField,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DecodedSiText {
     value: String,
-    diagnostic: Option<String>,
+    diagnostic: Option<SiTextDiagnostic>,
 }
 
-fn decode_si_text_lossy(field: &str, bytes: &[u8]) -> DecodedSiText {
+fn decode_si_text_lossy(field: SiTextField, bytes: &[u8]) -> DecodedSiText {
     let (value, diagnostic) = decode_arib_string_lossy(bytes);
     DecodedSiText {
         value,
-        diagnostic: (diagnostic.replacement_count != 0).then(|| {
-            format!(
+        diagnostic: (!diagnostic.entries.is_empty()).then(|| SiTextDiagnostic {
+            field,
+            message: format!(
                 "文字列を代替復号しました field={}: {}",
-                field,
+                field.as_str(),
                 diagnostic.summary(),
-            )
+            ),
         }),
     }
 }
 
-fn retain_text_decode_diagnostic(diagnostics: &mut Vec<String>, diagnostic: Option<String>) {
+fn retain_text_decode_diagnostic(
+    diagnostics: &mut Vec<SiTextDiagnostic>,
+    diagnostic: Option<SiTextDiagnostic>,
+) {
     let Some(diagnostic) = diagnostic else {
         return;
     };
@@ -2895,10 +3088,491 @@ mod tests {
         let service = snapshot.services.first().expect("SDT service");
         assert_eq!(service.service_name.as_deref(), Some("�"));
         assert!(service.text_decode_diagnostics.iter().any(|diagnostic| {
-            diagnostic.contains("field=serviceName")
-                && diagnostic.contains("replacement_count=1")
-                && diagnostic.contains("input_prefix_hex:1b2458")
+            diagnostic.message.contains("field=serviceName")
+                && diagnostic.message.contains("replacement_count=1")
+                && diagnostic.message.contains("input_prefix_hex:1b2458")
         }));
+    }
+
+    fn sdt_with_service_names(
+        onid: u16,
+        version: u8,
+        service_type: u8,
+        provider: &[u8],
+        name: &[u8],
+    ) -> Vec<u8> {
+        let mut descriptor = vec![
+            0x48,
+            (3 + provider.len() + name.len()) as u8,
+            service_type,
+            provider.len() as u8,
+        ];
+        descriptor.extend(provider);
+        descriptor.push(name.len() as u8);
+        descriptor.extend(name);
+        sdt_with_service_descriptor(onid, version, &descriptor)
+    }
+
+    fn sdt_with_service_descriptor(onid: u16, version: u8, descriptor: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x42, 0xf0, 0, 0, 0x11, 0xc1 | (version << 1), 0, 0];
+        body.extend(onid.to_be_bytes());
+        body.extend([0, 0, 1, 0xfc, 0xe0, descriptor.len() as u8]);
+        body.extend(descriptor);
+        body.extend_from_slice(b"\x00\x02\xfc\xe0\x07\x48\x05\x01\x00\x02?M");
+        body[2] = (body.len() + 1) as u8;
+        section_with_crc(body)
+    }
+
+    #[test]
+    fn sdt_names_follow_their_network_limits_without_losing_other_services() {
+        let valid = b"?M".repeat(10);
+        let mut oversized = valid.clone();
+        oversized.push(0xf4);
+        let expected = "人".repeat(10);
+        for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
+            for (provider, name) in [
+                (valid.as_slice(), valid.as_slice()),
+                (oversized.as_slice(), valid.as_slice()),
+                (valid.as_slice(), oversized.as_slice()),
+                (&b"\xf4"[..], valid.as_slice()),
+            ] {
+                let mut engine = ServiceDiscoveryEngine::default();
+                engine.push_section(0x0011, &sdt_with_service_names(onid, 0, 1, provider, name));
+                let snapshot = engine.snapshot();
+                assert_eq!(snapshot.services.len(), 2);
+                let service = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.service_id == 1)
+                    .unwrap();
+                let following = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.service_id == 2)
+                    .unwrap();
+                let expected_name = (name.len() <= 20).then_some(expected.as_str());
+                let expected_provider =
+                    (onid != 0x7fe0 && provider.len() == 20).then_some(expected.as_str());
+                if provider.len() == 1 && onid != 0x7fe0 {
+                    assert_eq!(service.provider_name.as_deref(), Some("�"));
+                    assert_eq!(service.text_decode_diagnostics.len(), 1);
+                } else {
+                    assert_eq!(service.provider_name.as_deref(), expected_provider);
+                    assert!(service.text_decode_diagnostics.is_empty());
+                }
+                assert_eq!(service.service_name.as_deref(), expected_name);
+                assert_eq!(service.service_type, Some(1));
+                assert_eq!(following.service_name.as_deref(), Some("人"));
+            }
+        }
+    }
+
+    fn nit_with_transport_descriptors(onid: u16, descriptors: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x40, 0xb0, 0, 0, 1, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0, 0, 0x11];
+        bytes[3..5].copy_from_slice(&onid.to_be_bytes());
+        bytes[11] = 6 + descriptors.len() as u8;
+        bytes.extend(onid.to_be_bytes());
+        bytes.extend([0xf0, descriptors.len() as u8]);
+        bytes.extend(descriptors);
+        bytes[2] = (bytes.len() + 1) as u8;
+        section_with_crc(bytes)
+    }
+
+    #[test]
+    fn sdt_ignores_a_service_descriptor_with_undeclared_trailing_bytes() {
+        for onid in [0x0004, 0x0006, 0x0007, 0x7fe0] {
+            let nit = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
+            for (descriptor, expected, service_type) in [
+                (&b"\x48\x06\x02\x00\x02?M\xf4"[..], None, 1),
+                (&b"\x48\x05\x02\x00\x01\xf4\xa2"[..], None, 1),
+                (&b"\x48\x05\x02\x00\x02?M"[..], Some("人"), 2),
+            ] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.push_section(0x10, &nit);
+                collector.push_section(0x11, &sdt_with_service_descriptor(onid, 0, descriptor));
+                let snapshot = collector.state().snapshot;
+                assert_eq!(snapshot.services[0].service_type, Some(service_type));
+                assert_eq!(snapshot.services[0].service_name.as_deref(), expected);
+                assert!(snapshot.services[0].text_decode_diagnostics.is_empty());
+                assert_eq!(snapshot.services[1].service_name.as_deref(), Some("人"));
+            }
+        }
+    }
+
+    #[test]
+    fn nit_ts_name_decoding_uses_the_declared_range() {
+        for (descriptor, name, diagnostics) in [
+            (&b"\xcd\x03\x04\x08\xf4"[..], None, 0),
+            (&b"\xcd\x04\x04\x04\xf4\xa2"[..], Some("�"), 1),
+            (&b"\xcd\x04\x04\x08?M"[..], Some("人"), 0),
+        ] {
+            let descriptors = [descriptor, b"\x41\x03\x00\x01\x01"].concat();
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0x10, &nit_with_transport_descriptors(0x7fe0, &descriptors));
+            let snapshot = collector.state().snapshot;
+            let transport = &snapshot.transports[0];
+            let service = &snapshot.services[0];
+            assert_eq!(transport.ts_name.as_deref(), name);
+            assert_eq!(transport.remote_control_key_id, Some(4));
+            assert_eq!(transport.text_decode_diagnostics.len(), diagnostics);
+            assert_eq!(service.ts_name.as_deref(), name);
+            assert_eq!(service.service_type, Some(1));
+        }
+    }
+
+    fn bat_with_services(bouquet_id: u8, version: u8, sids: &[u8], name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![
+            0x4a,
+            0xf0,
+            0,
+            0,
+            bouquet_id,
+            0xc1 | (version << 1),
+            0,
+            0,
+            0xf0,
+            (name.len() + 2) as u8,
+            0x47,
+            name.len() as u8,
+        ];
+        bytes.extend(name);
+        let list_length = 3 * sids.len() as u8;
+        bytes.extend([
+            0xf0,
+            8 + list_length,
+            0,
+            0x11,
+            0,
+            4,
+            0xf0,
+            2 + list_length,
+            0x41,
+            list_length,
+        ]);
+        for sid in sids {
+            bytes.extend([0, *sid, 1]);
+        }
+        bytes[2] = (bytes.len() + 1) as u8;
+        section_with_crc(bytes)
+    }
+
+    #[test]
+    fn bat_replacement_releases_only_retired_membership_and_keeps_pat_bootstrap() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        collector.push_section(0x11, &bat_with_services(1, 0, &[1], b""));
+        collector.push_section(0x11, &bat_with_services(2, 0, &[1], b"\x0eA"));
+        assert_eq!(
+            collector.state().snapshot.services[0]
+                .bouquet_name
+                .as_deref(),
+            Some("A")
+        );
+        collector.push_section(0x11, &bat_with_services(1, 1, &[2], b""));
+        collector.push_section(
+            0,
+            &section_with_crc(vec![0x00, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]),
+        );
+        assert_eq!(
+            collector.state().snapshot.pmt_pids_by_service[0].original_network_id,
+            4
+        );
+        collector.push_section(0x11, &bat_with_services(2, 1, &[2], b""));
+        let retired = collector.state();
+        assert!(retired.snapshot.pmt_pids_by_service.is_empty());
+        assert!(retired
+            .snapshot
+            .services
+            .iter()
+            .all(|service| service.service_id != 1));
+        assert!(retired
+            .table_requirements
+            .iter()
+            .all(|status| status.service_id != Some(1)));
+        assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x100]);
+        collector.push_section(0x11, &sdt_with_service_names(6, 0, 1, b"", b"\x0eA"));
+        assert_eq!(
+            collector.state().snapshot.pmt_pids_by_service[0].original_network_id,
+            6
+        );
+    }
+
+    #[test]
+    fn terrestrial_nit_actual_for_another_network_cannot_claim_the_current_pmt() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let mut sdt = sdt_with_service_names(0x7fe0, 0, 1, b"", b"\x0eA");
+        sdt.truncate(sdt.len() - 4);
+        sdt[3..5].copy_from_slice(&0x7fe0u16.to_be_bytes());
+        let sdt = section_with_crc(sdt);
+        let nit = |onid, network, version, smd: &[u8]| {
+            let mut bytes = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
+            bytes.truncate(bytes.len() - 4);
+            bytes[12..14].copy_from_slice(&0x7fe0u16.to_be_bytes());
+            bytes[3..5].copy_from_slice(&u16::to_be_bytes(network));
+            bytes[5] = version;
+            bytes[9] = smd.len() as u8;
+            bytes.splice(10..10, smd.iter().copied());
+            bytes[2] = (bytes.len() + 1) as u8;
+            section_with_crc(bytes)
+        };
+        let local = nit(0x7fe0, 0x7fe0, 0xc1, b"\xfe\x02\x03\x01");
+        for smd in [b"".as_slice(), b"\xfe\x01\x03", b"\xfe\x02\x03\x01"] {
+            let conflicting = nit(0x7fe1, 0x7fe1, 0xc1, smd);
+            let sections = [
+                (0, &pat),
+                (0x100, &pmt),
+                (0x11, &sdt),
+                (0x10, &local),
+                (0x10, &conflicting),
+            ];
+            for order in [
+                sections,
+                [
+                    sections[4],
+                    sections[3],
+                    sections[2],
+                    sections[0],
+                    sections[1],
+                ],
+            ] {
+                for reset in [false, true] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                    if reset {
+                        collector.reset_collection();
+                    }
+                    for (pid, section) in order {
+                        collector.push_section(pid, section);
+                    }
+                    for version in [0xc1, 0xc3] {
+                        // 別網を称しながら現TSへの所属を記述する改版でも、採用済みのSMDを消さない。
+                        let same_transport = nit(0x7fe0, 0x7fe2, version, smd);
+                        collector.push_section(0x10, &same_transport);
+                    }
+                    let state = collector.state();
+                    assert_eq!(state.snapshot.pmt_pids_by_service.len(), 1);
+                    assert_eq!(
+                        state.snapshot.pmt_pids_by_service[0].original_network_id,
+                        0x7fe0
+                    );
+                    let service = state
+                        .semantic_facts_by_service
+                        .iter()
+                        .find(|service| service.service_id == 1)
+                        .unwrap();
+                    assert!(service.pmt_parsed && service.missing_components.is_empty());
+                    assert_eq!(
+                        service.system_management.broadcast_system,
+                        Some(super::BroadcastSystem::IsdbT)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn current_pat_pmt_survives_other_network_membership_in_either_order() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let sdt = |onid: u16, table, version, present| {
+            if present {
+                let mut bytes = sdt_with_service_names(onid, version, 1, b"", b"\x0eA");
+                bytes.truncate(bytes.len() - 4);
+                bytes[0] = table;
+                section_with_crc(bytes)
+            } else {
+                let [hi, lo] = onid.to_be_bytes();
+                section_with_crc(vec![
+                    table,
+                    0xf0,
+                    12,
+                    0,
+                    0x11,
+                    0xc1 | (version << 1),
+                    0,
+                    0,
+                    hi,
+                    lo,
+                    0xff,
+                ])
+            }
+        };
+        let nit = |onid, table, version: u8, descriptors: &[u8]| {
+            let mut bytes = nit_with_transport_descriptors(onid, descriptors);
+            bytes.truncate(bytes.len() - 4);
+            bytes[0] = table;
+            bytes[5] = 0xc1 | (version << 1);
+            section_with_crc(bytes)
+        };
+        let bat = |version, sids: &[u8]| {
+            let mut bytes = bat_with_services(1, version, sids, b"");
+            bytes.truncate(bytes.len() - 4);
+            bytes[16..18].copy_from_slice(&0x7fe1u16.to_be_bytes());
+            section_with_crc(bytes)
+        };
+        let list = b"\x41\x03\x00\x01\x01";
+        let local = [
+            (0x11, sdt(0x7fe0, 0x42, 0, true)),
+            (0x10, nit(0x7fe0, 0x40, 0, list)),
+        ];
+        let supplemental = [
+            (0x11, sdt(0x7fe1, 0x46, 0, true)),
+            (0x10, nit(0x7fe1, 0x41, 0, list)),
+            (0x11, bat(0, &[1])),
+        ];
+        let verify_local = |collector: &ServiceDiscoveryCollector| {
+            let state = collector.state();
+            let mappings = &state.snapshot.pmt_pids_by_service;
+            assert_eq!(mappings.len(), 1);
+            assert_eq!(mappings[0].original_network_id, 0x7fe0);
+            assert_eq!(mappings[0].pmt_pid, 0x100);
+            let service = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|service| service.original_network_id == 0x7fe0 && service.service_id == 1)
+                .unwrap();
+            assert!(service.pmt_parsed && service.missing_components.is_empty());
+        };
+        for (other, retired) in supplemental.iter().zip([
+            (0x11, sdt(0x7fe1, 0x46, 1, false)),
+            (0x10, nit(0x7fe1, 0x41, 1, b"")),
+            (0x11, bat(1, &[2])),
+        ]) {
+            for first in [true, false] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.push_section(0, &pat);
+                collector.push_section(0x100, &pmt);
+                if first {
+                    collector.push_section(other.0, &other.1);
+                }
+                for (pid, section) in &local {
+                    collector.push_section(*pid, section);
+                }
+                verify_local(&collector);
+                if !first {
+                    collector.push_section(other.0, &other.1);
+                }
+                verify_local(&collector);
+                collector.push_section(0x11, &sdt(0x7fe1, 0x42, 0, true));
+                let snapshot = collector.state().snapshot;
+                assert!(snapshot.pmt_pids_by_service.is_empty());
+                assert_eq!(
+                    snapshot
+                        .services
+                        .iter()
+                        .filter(|service| service.service_id == 1)
+                        .map(|service| (
+                            service.original_network_id,
+                            service.pmt_pid,
+                            service.pmt_parsed
+                        ))
+                        .collect::<Vec<_>>(),
+                    [(0x7fe0, None, false), (0x7fe1, None, false)]
+                );
+                collector.push_section(0x11, &sdt(0x7fe1, 0x42, 1, false));
+                verify_local(&collector);
+                collector.push_section(retired.0, &retired.1);
+                collector.push_section(0x11, &sdt(0x7fe0, 0x42, 1, false));
+                collector.push_section(0x10, &nit(0x7fe0, 0x40, 1, b""));
+                assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
+                assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x100]);
+            }
+        }
+    }
+
+    #[test]
+    fn nit_replacement_removes_the_last_membership_and_accepts_its_return() {
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (version, sid) in [(0, 2), (1, 1), (2, 2)] {
+            let mut nit = nit_with_transport_descriptors(4, &[0x41, 3, 0, sid, 1]);
+            nit.truncate(nit.len() - 4);
+            nit[5] = 0xc1 | (version << 1);
+            collector.push_section(0x10, &section_with_crc(nit));
+            let snapshot = collector.state().snapshot;
+            assert_eq!(snapshot.services.len(), 1);
+            assert_eq!(snapshot.services[0].service_id, sid as u16);
+            assert_eq!(
+                snapshot.transports[0].services,
+                [sid as u16].into_iter().collect()
+            );
+        }
+    }
+
+    #[test]
+    fn sdt_and_bat_versions_discard_only_diagnostics_from_the_updated_table() {
+        use super::SiTextField;
+
+        let mut oversized = b"?M".repeat(10);
+        oversized.push(0xf4);
+        let mut collector = ServiceDiscoveryCollector::default();
+        let first_bat = bat_with_services(1, 0, &[1], b"?M");
+        let second_bat = bat_with_services(2, 0, &[2], b"\x1b$X");
+        let sdt = sdt_with_service_names(4, 0, 1, b"", b"\xf4");
+        collector.push_section(0x11, &first_bat);
+        collector.push_section(0x11, &second_bat);
+        collector.push_section(0x11, &sdt);
+        let check = |collector: &ServiceDiscoveryCollector, first, second, second_diagnostics| {
+            let snapshot = collector.state().snapshot;
+            let first_service = &snapshot.services[0];
+            let second_service = &snapshot.services[1];
+            assert_eq!(first_service.bouquet_name.as_deref(), Some(first));
+            assert_eq!(first_service.text_decode_diagnostics.len(), 1);
+            assert_eq!(
+                first_service.text_decode_diagnostics[0].field,
+                SiTextField::Service
+            );
+            assert_eq!(second_service.bouquet_name.as_deref(), Some(second));
+            assert_eq!(
+                second_service.text_decode_diagnostics.len(),
+                second_diagnostics
+            );
+            if second_diagnostics != 0 {
+                assert_eq!(
+                    second_service.text_decode_diagnostics[0].field,
+                    SiTextField::Bouquet
+                );
+            }
+        };
+        check(&collector, "人", "�", 1);
+        collector.push_section(0x11, &bat_with_services(1, 1, &[1], b"\x0eA"));
+        check(&collector, "A", "�", 1);
+        collector.push_section(0x11, &second_bat);
+        check(&collector, "A", "�", 1);
+        collector.push_section(0x11, &bat_with_services(2, 1, &[2], b"?M"));
+        check(&collector, "A", "人", 0);
+        let third_bat = bat_with_services(3, 0, &[1], b"\x1b$X");
+        collector.push_section(0x11, &third_bat);
+        for (version, name, expected) in
+            [(1, oversized.as_slice(), None), (2, &b"?M"[..], Some("人"))]
+        {
+            collector.push_section(0x11, &sdt_with_service_names(4, version, 1, b"", name));
+            let snapshot = collector.state().snapshot;
+            let first_service = &snapshot.services[0];
+            assert_eq!(first_service.service_name.as_deref(), expected);
+            assert_eq!(first_service.bouquet_name.as_deref(), Some("A"));
+            assert_eq!(first_service.text_decode_diagnostics.len(), 1);
+            assert_eq!(
+                first_service.text_decode_diagnostics[0].field,
+                SiTextField::Bouquet
+            );
+        }
+        for (bouquet, version, sids, name) in [
+            (1, 2, &[1, 3][..], b"\x0eA".as_slice()),
+            (3, 1, &[1, 4][..], b"\x1b$X".as_slice()),
+        ] {
+            collector.push_section(0x11, &bat_with_services(bouquet, version, sids, name));
+            let snapshot = collector.state().snapshot;
+            assert_eq!(snapshot.services[0].bouquet_name.as_deref(), Some("A"));
+            assert_eq!(snapshot.services[0].text_decode_diagnostics.len(), 1);
+        }
+        collector.push_section(0x11, &bat_with_services(1, 3, &[2], b"\x0eA"));
+        let snapshot = collector.state().snapshot;
+        assert_eq!(snapshot.services[0].bouquet_name.as_deref(), Some("�"));
+        assert_eq!(snapshot.services[0].text_decode_diagnostics.len(), 1);
     }
 
     #[test]
@@ -2943,8 +3617,10 @@ mod tests {
         ]);
         let mut eng = ServiceDiscoveryEngine::default();
         eng.pat_programs.insert((0x0011, 0x0001), 0x0100);
-        eng.service_entry_mut(0x0011, 0x0022, 0x0001);
-        eng.service_entry_mut(0x0033, 0x0044, 0x0001);
+        eng.service_entry_mut(0x0011, 0x0022, 0x0001)
+            .actual_sdt_eit_flags = Some(0);
+        eng.service_entry_mut(0x0033, 0x0044, 0x0001)
+            .actual_sdt_eit_flags = Some(0);
         eng.push_section(0x0100, &pmt);
         let snap = eng.snapshot();
         let target = snap
@@ -2971,8 +3647,10 @@ mod tests {
         ]);
         let mut eng = ServiceDiscoveryEngine::default();
         eng.pat_programs.insert((0x0011, 0x0001), 0x0100);
-        eng.service_entry_mut(0x0011, 0x0022, 0x0001);
-        eng.service_entry_mut(0x0011, 0x0033, 0x0001);
+        eng.service_entry_mut(0x0011, 0x0022, 0x0001)
+            .actual_sdt_eit_flags = Some(0);
+        eng.service_entry_mut(0x0011, 0x0033, 0x0001)
+            .actual_sdt_eit_flags = Some(0);
         eng.push_section(0x0100, &pmt);
         let snap = eng.snapshot();
         for service in snap
@@ -3186,22 +3864,6 @@ mod tests {
         assert!(state.component_complete("PMT"));
         assert!(state.is_complete());
     }
-
-    #[test]
-    fn pat_pmt_mapping_is_not_published_when_onid_is_ambiguous() {
-        let mut engine = ServiceDiscoveryEngine::default();
-        engine.pat_programs.insert((0x0011, 0x0001), 0x0100);
-        engine.service_entry_mut(0x0011, 0x0022, 0x0001);
-        engine.service_entry_mut(0x0011, 0x0033, 0x0001);
-        engine.apply_pending_pmt_to_service(0x0011, 0x0022, 0x0001);
-        engine.apply_pending_pmt_to_service(0x0011, 0x0033, 0x0001);
-        let snapshot = engine.snapshot();
-        assert!(snapshot.pmt_pids_by_service.is_empty());
-        assert!(snapshot
-            .services
-            .iter()
-            .all(|service| service.pmt_pid.is_none()));
-    }
 }
 
 #[cfg(test)]
@@ -3300,6 +3962,7 @@ mod semantic_facts_coverage_tests {
             transport_stream_id: 0x0011,
             service_id: 1,
             service_type: Some(0x01),
+            actual_sdt_eit_flags: Some(0x1f),
             free_ca_mode: Some(false),
             pmt_pid: Some(0x0100),
             pcr_pid: Some(0x0101),
@@ -4113,7 +4776,8 @@ mod section_tracker_consistency_tests {
     #[test]
     fn partial_reception_descriptor_exposes_only_listed_service_ids() {
         let descriptors = [0xfb, 4, 0x01, 0x01, 0x01, 0x02];
-        let metadata = parse_nit_transport_metadata(&descriptors).expect("descriptorを取得できる");
+        let metadata =
+            parse_nit_transport_metadata(&descriptors, false).expect("descriptorを取得できる");
         assert_eq!(
             metadata
                 .partial_reception_services
@@ -4123,7 +4787,7 @@ mod section_tracker_consistency_tests {
         );
 
         let malformed = [0xfb, 3, 0x01, 0x01, 0xff];
-        assert!(parse_nit_transport_metadata(&malformed).is_none());
+        assert!(parse_nit_transport_metadata(&malformed, false).is_none());
     }
 
     #[test]

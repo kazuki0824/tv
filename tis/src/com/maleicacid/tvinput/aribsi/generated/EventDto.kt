@@ -12,7 +12,6 @@ data class EventDto(
     val durationMillis: Long,
     val title: String,
     val description: String,
-    val extendedDescription: String,
     val eventScope: String,
     val source: ProgramSourceDto,
     val descriptors: EventDescriptorsDto

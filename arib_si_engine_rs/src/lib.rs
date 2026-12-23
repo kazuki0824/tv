@@ -470,7 +470,7 @@ fn parser_diagnostics(
                     service.original_network_id,
                     service.transport_stream_id,
                     service.service_id,
-                    diagnostic,
+                    diagnostic.message,
                 )
             })
         })
@@ -478,7 +478,9 @@ fn parser_diagnostics(
             transport.text_decode_diagnostics.iter().map(|diagnostic| {
                 format!(
                     "transport={}/{} {}",
-                    transport.original_network_id, transport.transport_stream_id, diagnostic,
+                    transport.original_network_id,
+                    transport.transport_stream_id,
+                    diagnostic.message,
                 )
             })
         }))
@@ -1404,9 +1406,10 @@ mod tests {
     fn multiple_series_keeps_every_fact_without_selecting_a_primary() {
         let mut event = minimal_event_for_related_items(1, 0x100);
         let bytes = [
-            0xd5, 9, 0, 1, 0, 0, 0, 0, 1, 0, 2, 0xd5, 9, 0, 2, 0, 0, 0, 0, 3, 0, 4,
+            0xd5, 8, 0, 1, 0, 0, 0, 0, 0x10, 2, 0xd5, 8, 0, 2, 0, 0, 0, 0, 0x30, 4,
         ];
-        event.descriptors = crate::descriptors::parse_event_descriptors(&bytes);
+        event.descriptors =
+            crate::descriptors::parse_event_descriptors(&bytes, event.original_network_id);
         let dto = runtime_snapshot_build::event(&event, None);
         assert!(dto.descriptors.series.is_none());
         assert_eq!(dto.descriptors.series_candidates.len(), 2);

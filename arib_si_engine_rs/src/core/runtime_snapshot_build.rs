@@ -477,17 +477,6 @@ fn short_events(desc: &EventDescriptors) -> Vec<ShortEventDto> {
         .collect()
 }
 
-fn extended_texts(desc: &EventDescriptors) -> Vec<ExtendedTextDto> {
-    desc.extended_texts
-        .iter()
-        .map(|value| ExtendedTextDto {
-            language_code: value.language_code.clone(),
-            text: value.text.clone(),
-            parse_status: SiParseStatusDto::Ok,
-        })
-        .collect()
-}
-
 fn extended_items(desc: &EventDescriptors) -> Vec<ExtendedItemDto> {
     desc.extended_items
         .iter()
@@ -781,7 +770,6 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
         duration_millis: value.duration_millis,
         title: provider.title,
         description: provider.description,
-        extended_description: provider.extended_description,
         event_scope: value.scope.as_str().to_string(),
         source: ProgramSourceDto {
             pid: i32::from(value.pid),
@@ -792,7 +780,6 @@ pub fn event(value: &EitEvent, stable_identity: Option<String>) -> EventDto {
         },
         descriptors: EventDescriptorsDto {
             short_events: short_events(&value.descriptors),
-            extended_texts: extended_texts(&value.descriptors),
             extended_items: extended_items(&value.descriptors),
             incomplete_extended_languages: value
                 .descriptors

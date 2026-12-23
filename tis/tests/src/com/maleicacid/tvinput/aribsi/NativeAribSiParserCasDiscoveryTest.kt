@@ -238,7 +238,8 @@ class NativeAribSiParserCasDiscoveryTest {
                 for (index in undefinedRange) body[index] = 0xff
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
                 if (undefinedRange.isEmpty()) {
-                    val detail = eitWithDescriptors(listOf(0x4e, 10, 0, 0x6a, 0x70, 0x6e, 0, 4, 0x1b, 0x28, 0x42, 0x41))
+                    val detail =
+                        eitWithDescriptors(listOf(0x4e, 12, 0, 0x6a, 0x70, 0x6e, 6, 2, 0x0e, 0x42, 2, 0x0e, 0x41, 0))
                     detail[0] = 0x58
                     detail[13] = 0x58
                     check(parser.ingestSection(TsPid(PID_EIT), section(detail)) == SiStatus.OK)
@@ -249,7 +250,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     val excluded = snapshot.excludedEventDescriptorFacts.single()
                     check(excluded.source.tableId == 0x58)
                     val observation = event.observedScheduleDetails.getValue(excluded.source)
-                    check(observation.extendedTexts.single().text == "A")
+                    check(observation.extendedItems.single() == AribExtendedItem("jpn", "B", "A"))
                     verifyScheduleDetailPublished(event, snapshot.discoveryProfile)
                 } else {
                     check(event.timingState == EitTimingState.UNDEFINED_TIME)
@@ -292,7 +293,57 @@ class NativeAribSiParserCasDiscoveryTest {
                             .testCasFacts(),
                 )
         val data = ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success
-        check(JSONObject(data.json).getJSONArray("extendedTexts").getJSONObject(0).getString("text") == "A")
+        val item = JSONObject(data.json).getJSONArray("extendedItems").getJSONObject(0)
+        check(item.getString("description") == "B")
+        check(item.getString("text") == "A")
+    }
+
+    @Test
+    fun providerDataKeepsEnglishDetailsWhenJapaneseIsUpdatedWithAnUnknownLanguage() {
+        fun detail(
+            language: String,
+            title: Char,
+            text: Char,
+        ) = listOf(0x4e, 12, 0) + language.map(Char::code) +
+            listOf(6, 2, 0x0e, title.code, 2, 0x0e, text.code, 0)
+
+        NativeAribSiParser().use { parser ->
+            fun store(
+                version: Int,
+                descriptors: List<Int>,
+                previous: ByteArray? = null,
+            ): ProviderDataBridge.Success {
+                val body =
+                    eitWithDescriptors(descriptors).apply {
+                        this[0] = 0x58
+                        this[5] = 0xc1 or (version shl 1)
+                        this[13] = 0x58
+                    }
+                check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                val program =
+                    EventModelMapper()
+                        .toProgramRecords(snapshot.events, snapshot.discoveryProfile)
+                        .single()
+                return ProviderDataBridge.buildProgramProviderData(program, previous) as ProviderDataBridge.Success
+            }
+
+            fun texts(result: ProviderDataBridge.Success): Map<String, String> {
+                val items = JSONObject(result.json).getJSONArray("extendedItems")
+                return (0 until items.length()).associate { index ->
+                    val item = items.getJSONObject(index)
+                    item.getString("languageCode") to item.getString("text")
+                }
+            }
+
+            val original = store(0, detail("jpn", 'A', 'B') + detail("eng", 'C', 'D'))
+            check(texts(original) == mapOf("jpn" to "B", "eng" to "D"))
+            val update = detail("jpn", 'I', 'J') + detail("\u0000\u0000\u0000", 'E', 'F')
+            val mixed = store(1, update, original.bytes)
+            check(texts(mixed) == mapOf("jpn" to "J", "eng" to "D"))
+            val confirmed = store(2, detail("jpn", 'I', 'J'), mixed.bytes)
+            check(texts(confirmed) == mapOf("jpn" to "J"))
+        }
     }
 
     @Test fun presentEmptyAuthorityIsIndependentOfFollowingAndWholeTableCompletion() {
@@ -1159,6 +1210,8 @@ class NativeAribSiParserCasDiscoveryTest {
 
             check(event.descriptors.series?.expireDateValid == true)
             check(event.descriptors.series?.expireDate == 0xe123)
+            check(event.descriptors.series?.episodeNumber == 3)
+            check(event.descriptors.series?.lastEpisodeNumber == 12)
             check(
                 event.descriptors.linkage
                     .single()
@@ -1195,6 +1248,9 @@ class NativeAribSiParserCasDiscoveryTest {
             val providerSeries = providerData.getJSONObject("series")
             check(providerSeries.getBoolean("expireDateValid"))
             check(providerSeries.getInt("expireDate") == 0xe123)
+            check(providerSeries.getInt("episodeNumber") == 3)
+            check(providerSeries.getInt("lastEpisodeNumber") == 12)
+            check(!providerData.toString().contains("field=seriesName"))
             check(providerData.getJSONArray("linkage").getJSONObject(0).getString("privateDataPrefixHex") == "aabb")
             check(!providerData.getJSONObject("freeCaMode").has("text"))
         } finally {
@@ -1625,15 +1681,14 @@ class NativeAribSiParserCasDiscoveryTest {
                     'n'.code,
                     'g'.code,
                     0xd5,
-                    0x09,
+                    0x08,
                     0x12,
                     0x34,
                     0x2b,
                     0xe1,
                     0x23,
                     0x00,
-                    0x03,
-                    0x00,
+                    0x30,
                     0x0c,
                     0x4a,
                     0x09,

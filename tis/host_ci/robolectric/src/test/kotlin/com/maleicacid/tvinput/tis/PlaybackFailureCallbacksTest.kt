@@ -787,7 +787,7 @@ class PlaybackFailureCallbacksTest {
         val engine =
             com.maleicacid.tvinput.aribsi
                 .AribSiEngine(android.content.ContextWrapper(null))
-        val key = ServiceKey(0x22, 0x11, 1)
+        val key = ServiceKey(0x11, 0x11, 1)
         val filter = playback.create(Filter::class.java)
         val pendingNotifications = mutableListOf<Runnable>()
         private val cas = CasController()
@@ -821,8 +821,8 @@ class PlaybackFailureCallbacksTest {
 
         fun ingestInitialTables() {
             ingest(0, "00b00d0011c100000001e1004521f9b6")
-            ingest(0x11, "42f0180011c100000022000001fc80074805010002543128d78c81")
-            ingest(0x10, "40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465")
+            ingest(0x11, "42f0180011c100000011000001fc80074805010002543154467096")
+            ingest(0x10, "40b01c0011c10000f004fe020300f00b00110011f005410300010112f079a1")
         }
 
         fun ingestPmt() = ingest(0x100, "02b0170001c10000e101f0001be101f0000fe102f0009e28c6dd")
@@ -1272,8 +1272,8 @@ class PlaybackFailureCallbacksTest {
             )
             check(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - before) < 1_000L)
         }
-        val pat0 = "00b00d0011c100010001e1000c2c9e3b"
-        val pat1 = "00b00d0011c101010000e01088d42568"
+        val pat0 = "00b00d0011c100000001e1004521f9b6"
+        val pat1 = "00b00d0011c100000001e1004521f9b6"
         val filters = linkedMapOf<Int, Filter>()
         try {
             set("inputId", "test")
@@ -1294,8 +1294,8 @@ class PlaybackFailureCallbacksTest {
             controller.setOnSectionIngestedCallback { _, _, _ -> received.countDown() }
             val owner = holdOwner()
             deliver(filters.getValue(0), arrayOf(pat0, pat1))
-            deliver(filters.getValue(0x10), arrayOf("40b01c0022c10000f004fe020300f00b00110022f0054103000101ab293465"))
-            deliver(filters.getValue(0x11), arrayOf("42f0180011c100000022000001fc80074805010002543128d78c81"))
+            deliver(filters.getValue(0x10), arrayOf("40b01c0011c10000f004fe020300f00b00110011f005410300010112f079a1"))
+            deliver(filters.getValue(0x11), arrayOf("42f0180011c100000011000001fc80074805010002543154467096"))
             deliver(filters.getValue(0x100), arrayOf("02b0170001c10000e101f0001be101f0000fe102f0009e28c6dd"))
             check(ingest.inputDeliveryLossCount == 0)
             owner.countDown()
@@ -1304,7 +1304,7 @@ class PlaybackFailureCallbacksTest {
             check(engine.pmtPidsForSectionFilters() == setOf(TsPid(0x100)))
             check(
                 com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                    .evaluateLive(engine.livePlaybackSnapshot(), ServiceKey(0x22, 0x11, 1))
+                    .evaluateLive(engine.livePlaybackSnapshot(), ServiceKey(0x11, 0x11, 1))
                     .registrationReady,
             )
             val saturated = java.util.concurrent.CountDownLatch(16)

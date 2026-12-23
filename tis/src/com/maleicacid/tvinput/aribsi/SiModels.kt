@@ -326,6 +326,7 @@ data class AribScheduleDetailObservation(
     val extendedItems: List<AribExtendedItem> = emptyList(),
     val tableComplete: Boolean = false,
     val incompleteLanguages: Set<String> = emptySet(),
+    val languageCoverageIncomplete: Boolean = false,
 )
 
 data class AribEventDescriptors(
@@ -363,7 +364,6 @@ data class AribEvent(
     val durationMillis: Long,
     val title: String,
     val description: String,
-    val extendedDescription: String = "",
     val eventScope: String = "present_following",
     val source: AribProgramSource = AribProgramSource(),
     val descriptors: AribEventDescriptors = AribEventDescriptors(),

@@ -1,4 +1,4 @@
-include!("arib_jis_x0208_table.rs");
+include!("arib_jis_x0213_table.rs");
 include!("arib_extended_graphic_table.rs");
 
 pub const ARIB_STRING_DECODER_SCOPE: &str = "mirakc_scope_non_caption_si_epg_only";
@@ -17,10 +17,16 @@ fn bytes_hex_lower(bytes: &[u8]) -> String {
 pub enum AribStringDecodeError {
     TruncatedEscape,
     TruncatedGraphic,
+    UnassignedGraphic,
     UnsupportedEscape,
     UnsupportedControl,
     MalformedCsi,
     MiddleSizeGraphic,
+}
+
+pub(crate) struct AribStringDecodeFailure {
+    pub error: AribStringDecodeError,
+    pub offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +74,13 @@ impl AribStringDecodeDiagnostic {
         });
     }
 
+    fn limit_preview(&mut self, end: usize) {
+        for entry in &mut self.entries {
+            let prefix_len = end.saturating_sub(entry.offset).saturating_mul(2);
+            entry.input_prefix_hex.truncate(prefix_len);
+        }
+    }
+
     pub fn summary(&self) -> String {
         let entries = self
             .entries
@@ -99,11 +112,19 @@ impl AribStringDecodeDiagnostic {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GraphicSet {
     Alnum,
+    Ascii,
     Hiragana,
     Katakana,
     JisX0201Katakana,
-    Kanji,
+    Kanji(KanjiSet),
     AdditionalSymbols,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KanjiSet {
+    Legacy,
+    Plane1,
+    Plane2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,10 +159,10 @@ impl InvocationState {
 
 impl Default for InvocationState {
     fn default() -> Self {
-        // SI運用profileの従来8単位符号初期状態に合わせ、G0/GLはKanjiとする。
+        // SI運用profileの従来8単位符号初期状態に合わせ、G0/GLは漢字第1面とする。
         // G1は英数字、G2はひらがな、G3はカタカナ、GRはLS2R(G2)。
         Self {
-            g0: GraphicSet::Kanji,
+            g0: GraphicSet::Kanji(KanjiSet::Plane1),
             g1: GraphicSet::Alnum,
             g2: GraphicSet::Hiragana,
             g3: GraphicSet::Katakana,
@@ -152,43 +173,85 @@ impl Default for InvocationState {
     }
 }
 
-fn decode_single_shift(
+// エラー時の消費数には、次の制御や文字の先頭となる可能性があるバイトを含めない。
+fn decode_graphic(
+    out: &mut String,
     set: GraphicSet,
     bytes: &[u8],
-    index: usize,
-) -> Result<(String, usize), AribStringDecodeError> {
+    right: bool,
+    middle_size: bool,
+) -> Result<usize, (AribStringDecodeError, usize)> {
+    let area = if right { 0xa1..=0xfe } else { 0x21..=0x7e };
     let first = *bytes
-        .get(index + 1)
-        .ok_or(AribStringDecodeError::TruncatedGraphic)?;
-    let value = match set {
-        GraphicSet::Alnum => (first as char).to_string(),
-        GraphicSet::Hiragana => map_hiragana(first).to_string(),
-        GraphicSet::Katakana => map_katakana(first).to_string(),
-        GraphicSet::JisX0201Katakana => map_jis_x0201_katakana(first).to_string(),
-        GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
+        .first()
+        .ok_or((AribStringDecodeError::TruncatedGraphic, 0))?;
+    if !area.contains(&first) {
+        return Err((AribStringDecodeError::UnsupportedControl, 0));
+    }
+    let first = first & 0x7f;
+    let text = match set {
+        GraphicSet::Kanji(_) | GraphicSet::AdditionalSymbols => {
             let second = *bytes
-                .get(index + 2)
-                .ok_or(AribStringDecodeError::TruncatedGraphic)?;
-            map_two_byte_graphic(set, first, second).to_string()
+                .get(1)
+                .ok_or((AribStringDecodeError::TruncatedGraphic, 1))?;
+            if !area.contains(&second) {
+                return Err((AribStringDecodeError::UnsupportedControl, 1));
+            }
+            let second = second & 0x7f;
+            let text = map_two_byte_graphic(set, first, second)
+                .ok_or((AribStringDecodeError::UnassignedGraphic, 2))?;
+            if middle_size {
+                let character = middle_size_kanji(set, first, second)
+                    .ok_or((AribStringDecodeError::MiddleSizeGraphic, 2))?;
+                out.push(character);
+            } else {
+                out.push_str(text);
+            }
+            return Ok(2);
         }
+        GraphicSet::Alnum => {
+            out.push(match first {
+                0x5c => '¥',
+                _ => char::from(first),
+            });
+            return Ok(1);
+        }
+        GraphicSet::Ascii => {
+            out.push(char::from(first));
+            return Ok(1);
+        }
+        _ if middle_size => return Err((AribStringDecodeError::MiddleSizeGraphic, 1)),
+        GraphicSet::Hiragana => map_hiragana(first),
+        GraphicSet::Katakana => map_katakana(first),
+        GraphicSet::JisX0201Katakana => map_jis_x0201_katakana(first),
     };
-    let consumed_after_control = if is_two_byte_graphic(set) { 2 } else { 1 };
-    Ok((value, consumed_after_control))
+    out.push_str(text.ok_or((AribStringDecodeError::UnassignedGraphic, 1))?);
+    Ok(1)
 }
 
-fn consume_csi(bytes: &[u8]) -> Result<usize, AribStringDecodeError> {
-    if bytes.first() != Some(&0x9b) {
-        return Err(AribStringDecodeError::MalformedCsi);
-    }
+enum CsiError {
+    Malformed(usize),
+    IncompleteAtEnd,
+    UnclosedXcs,
+}
+
+// 構文異常では消費した長さを返す。範囲外バイトは次の入力として残す。
+fn consume_csi(bytes: &[u8]) -> Result<usize, CsiError> {
+    let mut seen_intermediate = false;
+    let private_parameters = matches!(bytes.get(1), Some(0x3c..=0x3f));
+    let mut invalid_order = false;
     for (index, byte) in bytes.iter().copied().enumerate().skip(1) {
-        if (0x40..=0x7e).contains(&byte) {
-            return Ok(index + 1);
-        }
-        if !(0x20..=0x3f).contains(&byte) {
-            return Err(AribStringDecodeError::MalformedCsi);
+        match byte {
+            0x20..=0x2f => seen_intermediate = true,
+            0x30..=0x3f => {
+                invalid_order |= seen_intermediate || (byte >= 0x3c && !private_parameters);
+            }
+            0x40..=0x7e if invalid_order => return Err(CsiError::Malformed(index + 1)),
+            0x40..=0x7e => return Ok(index + 1),
+            _ => return Err(CsiError::Malformed(index)),
         }
     }
-    Err(AribStringDecodeError::MalformedCsi)
+    Err(CsiError::IncompleteAtEnd)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,91 +260,131 @@ enum XcsMarker {
     End,
 }
 
-fn csi_xcs_marker(bytes: &[u8]) -> Result<(usize, Option<XcsMarker>), AribStringDecodeError> {
-    let consumed = consume_csi(bytes)?;
-    let marker = if consumed == 4 && bytes.get(2) == Some(&0x20) && bytes.get(3) == Some(&b'f') {
-        match bytes.get(1) {
-            Some(b'0') => Some(XcsMarker::Start),
-            Some(b'1') => Some(XcsMarker::End),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    Ok((consumed, marker))
+fn csi_xcs_marker(sequence: &[u8]) -> Result<Option<XcsMarker>, AribStringDecodeError> {
+    match sequence {
+        [0x9b, b'0', 0x20, b'f'] => Ok(Some(XcsMarker::Start)),
+        [0x9b, b'1', 0x20, b'f'] => Ok(Some(XcsMarker::End)),
+        [.., b'f'] => Err(AribStringDecodeError::MalformedCsi),
+        _ => Ok(None),
+    }
 }
 
-fn consume_xcs_block(bytes: &[u8]) -> Result<Option<usize>, AribStringDecodeError> {
-    let (start_len, marker) = csi_xcs_marker(bytes)?;
-    if marker != Some(XcsMarker::Start) {
-        return Ok(None);
+// エラー時は置換する範囲を返す。未完の代替文字列は表示しない。
+fn consume_csi_or_xcs(
+    bytes: &[u8],
+    cut: Option<usize>,
+) -> Result<(usize, Option<std::ops::Range<usize>>), CsiError> {
+    let first_len = consume_csi(&bytes[..cut.unwrap_or(bytes.len())])?;
+    match csi_xcs_marker(&bytes[..first_len]) {
+        Ok(None) => return Ok((first_len, None)),
+        Ok(Some(XcsMarker::End)) | Err(_) => return Err(CsiError::Malformed(first_len)),
+        Ok(Some(XcsMarker::Start)) => {}
     }
-    let mut cursor = start_len;
+    let mut cursor = first_len;
+    let mut depth = 1;
+    let mut malformed = false;
     while cursor < bytes.len() {
         if bytes[cursor] != 0x9b {
             cursor += 1;
             continue;
         }
-        let (consumed, nested_marker) = csi_xcs_marker(&bytes[cursor..])?;
-        match nested_marker {
-            Some(XcsMarker::End) => return Ok(Some(cursor + consumed)),
-            Some(XcsMarker::Start) => return Err(AribStringDecodeError::MalformedCsi),
-            None => cursor += consumed,
+        let limit = cut.filter(|cut| cursor < *cut).unwrap_or(bytes.len());
+        match consume_csi(&bytes[cursor..limit]) {
+            Ok(consumed) => {
+                let end = cursor + consumed;
+                match csi_xcs_marker(&bytes[cursor..end]) {
+                    Ok(Some(XcsMarker::End)) => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return if malformed {
+                                Err(CsiError::Malformed(end))
+                            } else {
+                                Ok((end, Some(first_len..cursor)))
+                            };
+                        }
+                    }
+                    Ok(Some(XcsMarker::Start)) => {
+                        depth += 1;
+                        malformed = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => malformed = true,
+                }
+                cursor = end;
+            }
+            Err(CsiError::Malformed(consumed)) => {
+                malformed = true;
+                cursor += consumed;
+            }
+            Err(CsiError::IncompleteAtEnd) if limit < bytes.len() => cursor = limit,
+            Err(CsiError::IncompleteAtEnd | CsiError::UnclosedXcs) => {
+                return Err(CsiError::UnclosedXcs);
+            }
         }
     }
-    Err(AribStringDecodeError::MalformedCsi)
+    Err(CsiError::UnclosedXcs)
 }
 
-#[derive(Default)]
-pub(crate) struct AribStringDecoder {
-    state: InvocationState,
+#[derive(Clone, Copy)]
+pub(crate) struct AribTextLimits {
+    pub byte_count: usize,
+    pub standard_chars: usize,
+    pub line_breaks: usize,
+    pub cut_between_fragments: Option<usize>,
+    pub reset_width_at: Option<usize>,
+    pub omit_width_clipped_xcs_diagnostic: bool,
+    pub cut_at_end: bool,
 }
 
-impl AribStringDecoder {
-    pub(crate) fn decode(&mut self, bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-        let mut next_state = self.state;
-        let (decoded, _) =
-            decode_arib_string_with_policy(bytes, &mut next_state, ErrorPolicy::Strict)?;
-        self.state = next_state;
-        Ok(decoded)
-    }
-
-    pub(crate) fn lossy_diagnostic(&self, bytes: &[u8]) -> AribStringDecodeDiagnostic {
-        let mut state = self.state;
-        decode_arib_string_replacing(bytes, &mut state).1
+impl Default for AribTextLimits {
+    fn default() -> Self {
+        Self {
+            byte_count: usize::MAX,
+            standard_chars: usize::MAX,
+            line_breaks: usize::MAX,
+            cut_between_fragments: None,
+            reset_width_at: None,
+            omit_width_clipped_xcs_diagnostic: false,
+            cut_at_end: false,
+        }
     }
 }
 
 /// 字幕以外の ARIB SI/EPG 文字列を復号する。
-/// サービス名、番組名、短形式イベント、長形式イベント用であり、字幕描画器ではない。
 #[cfg(test)]
-fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
-    AribStringDecoder::default().decode(bytes)
+pub(crate) fn decode_arib_string(bytes: &[u8]) -> Result<String, AribStringDecodeError> {
+    decode_arib_string_with_limits(bytes, AribTextLimits::default())
+        .map_err(|failure| failure.error)
 }
 
-/// 字幕以外の SI/EPG 文字列向けの劣化許容復号を行う。
-/// 不正な放送データで設定処理や EPG スキャンを停止させないため、未対応バイトは置換文字にする。
-pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagnostic) {
-    let mut state = InvocationState::default();
-    decode_arib_string_replacing(bytes, &mut state)
-}
-
-fn decode_arib_string_replacing(
+pub(crate) fn decode_arib_string_with_limits(
     bytes: &[u8],
-    state: &mut InvocationState,
+    limits: AribTextLimits,
+) -> Result<String, AribStringDecodeFailure> {
+    decode_arib_string_with_policy(bytes, ErrorPolicy::Strict, limits).map(|(decoded, _)| decoded)
+}
+
+/// 字幕以外の SI/EPG 文字列を復号し、未対応の符号は置換して診断を残す。
+pub fn decode_arib_string_lossy(bytes: &[u8]) -> (String, AribStringDecodeDiagnostic) {
+    decode_arib_string_lossy_with_limits(bytes, AribTextLimits::default())
+}
+
+pub(crate) fn decode_arib_string_lossy_with_limits(
+    bytes: &[u8],
+    limits: AribTextLimits,
 ) -> (String, AribStringDecodeDiagnostic) {
-    match decode_arib_string_with_policy(bytes, state, ErrorPolicy::Replace) {
+    match decode_arib_string_with_policy(bytes, ErrorPolicy::Replace, limits) {
         Ok(result) => result,
-        Err(error) => {
+        Err(failure) => {
             let mut diagnostic = AribStringDecodeDiagnostic {
                 replacement_count: 1,
                 ..Default::default()
             };
             diagnostic.record_entry(
                 bytes,
-                0,
+                failure.offset,
                 "decoder",
-                &format!("replacement_policy_failure:{error:?}"),
+                &format!("replacement_policy_failure:{:?}", failure.error),
                 true,
             );
             ("�".to_string(), diagnostic)
@@ -290,134 +393,171 @@ fn decode_arib_string_replacing(
 }
 
 fn decode_arib_string_with_policy(
-    bytes: &[u8],
-    state: &mut InvocationState,
+    input: &[u8],
     error_policy: ErrorPolicy,
-) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeError> {
+    limits: AribTextLimits,
+) -> Result<(String, AribStringDecodeDiagnostic), AribStringDecodeFailure> {
+    decode_arib_string_from_state(
+        input,
+        error_policy,
+        limits,
+        InvocationState::default(),
+        limits.standard_chars.saturating_mul(2),
+    )
+    .map(|(text, diagnostic, _)| (text, diagnostic))
+}
+
+struct RemainingTextBudget {
+    width: usize,
+    line_breaks: usize,
+    width_exceeded: bool,
+    line_breaks_exceeded: bool,
+    preview_cut: Option<usize>,
+}
+
+fn decode_arib_string_from_state(
+    input: &[u8],
+    error_policy: ErrorPolicy,
+    limits: AribTextLimits,
+    mut state: InvocationState,
+    width_limit: usize,
+) -> Result<(String, AribStringDecodeDiagnostic, RemainingTextBudget), AribStringDecodeFailure> {
+    let input_prefix = &input[..input.len().min(limits.byte_count)];
+    let clipped = input_prefix.len() < input.len() || limits.cut_at_end;
+    let mut remaining_width = width_limit;
+    let mut reset_width_at = limits.reset_width_at;
+    let mut hidden_from = None;
+    let mut remaining_line_breaks = limits.line_breaks;
+    let mut line_breaks_exceeded = false;
     let mut out = String::new();
     let mut diagnostic = AribStringDecodeDiagnostic::default();
     let mut index = 0usize;
-    while index < bytes.len() {
+    while index < input_prefix.len() {
+        if let Some(boundary) = reset_width_at {
+            if index >= boundary {
+                if let Some(end) = hidden_from.take() {
+                    diagnostic.limit_preview(end);
+                }
+                remaining_width = width_limit;
+                reset_width_at = None;
+            }
+        }
+        if remaining_width == 0 && reset_width_at.is_some() {
+            // 継続へ呼出状態は渡すが、残幅を使い切った後の制御を先頭記述子の診断へ含めない。
+            hidden_from.get_or_insert(index);
+        }
+        if reset_width_at.is_none() && (remaining_width == 0 || hidden_from.is_some()) {
+            break;
+        }
+        let fragment_cut = limits
+            .cut_between_fragments
+            .filter(|cut| index < *cut && *cut < input_prefix.len());
+        let bytes = &input_prefix[..fragment_cut.unwrap_or(input_prefix.len())];
+        let clipped_fragment = fragment_cut.is_some() || clipped;
         let byte = bytes[index];
+        // 図形文字・SP・置換に同じ幅を使う。正常な制御は表示幅を消費しない。
+        let width = if state.middle_size { 1 } else { 2 };
+        let token_start = index;
+        let hidden = hidden_from.is_some();
+        let consume_width = |remaining_width: &mut usize, hidden_from: &mut Option<usize>| {
+            if hidden_from.is_some() {
+                return false;
+            }
+            let Some(remaining) = remaining_width.checked_sub(width) else {
+                *hidden_from = Some(token_start);
+                return false;
+            };
+            *remaining_width = remaining;
+            true
+        };
         match byte {
             0x00 => {}
-            0x0d => out.push('\n'),             // APR
+            0x0d if !hidden => {
+                let Some(remaining) = remaining_line_breaks.checked_sub(1) else {
+                    line_breaks_exceeded = true;
+                    break;
+                };
+                remaining_line_breaks = remaining;
+                out.push('\n');
+            }
+            0x0d => {}
             0x0e => state.gl = GraphicSlot::G1, // LS1
             0x0f => state.gl = GraphicSlot::G0, // LS0
-            0x19 | 0x1d => {
-                let set = if byte == 0x19 { state.g2 } else { state.g3 };
-                if state.middle_size && set != GraphicSet::Alnum {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(AribStringDecodeError::MiddleSizeGraphic);
+            0x1b => {
+                let (consumed, result) = match escape_sequence_length(&bytes[index..]) {
+                    Ok(consumed) => (
+                        consumed,
+                        apply_escape(&mut state, &bytes[index..index + consumed]),
+                    ),
+                    Err(consumed) if clipped_fragment && index + consumed == bytes.len() => {
+                        if fragment_cut.is_none() {
+                            break;
+                        }
+                        index = bytes.len();
+                        continue;
                     }
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(
-                        bytes,
-                        index,
-                        "MSZ/single_shift",
-                        "middle_size_non_alphanumeric",
-                        true,
-                    );
-                    out.push('�');
-                    index += if is_two_byte_graphic(set) { 3 } else { 2 };
-                    continue;
-                }
-                match decode_single_shift(set, bytes, index) {
-                    Ok((value, consumed)) => {
-                        out.push_str(&value);
+                    Err(consumed) => (consumed, Err(AribStringDecodeError::TruncatedEscape)),
+                };
+                if let Err(error) = result {
+                    if !consume_width(&mut remaining_width, &mut hidden_from) {
                         index += consumed;
+                        continue;
                     }
-                    Err(AribStringDecodeError::TruncatedGraphic) => {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::TruncatedGraphic);
-                        }
-                        diagnostic.truncated_graphic_count =
-                            diagnostic.truncated_graphic_count.saturating_add(1);
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(bytes, index, "graphic", "truncated_graphic", true);
-                        out.push('�');
-                        break;
+                    if error_policy == ErrorPolicy::Strict {
+                        return Err(AribStringDecodeFailure {
+                            error,
+                            offset: index,
+                        });
                     }
-                    Err(error) => {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(error);
-                        }
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(
-                            bytes,
-                            index,
-                            "single_shift",
-                            "unsupported_or_truncated_single_shift",
-                            true,
-                        );
-                        out.push('�');
-                        break;
-                    }
+                    let reason = if error == AribStringDecodeError::TruncatedEscape {
+                        diagnostic.truncated_escape_count =
+                            diagnostic.truncated_escape_count.saturating_add(1);
+                        "truncated_escape"
+                    } else {
+                        diagnostic.unsupported_escape_count =
+                            diagnostic.unsupported_escape_count.saturating_add(1);
+                        "unsupported_escape"
+                    };
+                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
+                    diagnostic.record_entry(bytes, index, "ESC", reason, true);
+                    out.push('�');
+                }
+                index += consumed - 1;
+            }
+            0x20 => {
+                if consume_width(&mut remaining_width, &mut hidden_from) {
+                    out.push(' ');
                 }
             }
-            0x1b => match apply_escape(state, &bytes[index..]) {
-                Ok(consumed) => index += consumed.saturating_sub(1),
-                Err(AribStringDecodeError::TruncatedEscape) => {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(AribStringDecodeError::TruncatedEscape);
-                    }
-                    diagnostic.truncated_escape_count =
-                        diagnostic.truncated_escape_count.saturating_add(1);
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(bytes, index, "ESC", "truncated_escape", true);
-                    out.push('�');
-                    break;
-                }
-                Err(AribStringDecodeError::TruncatedGraphic) => {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(AribStringDecodeError::TruncatedGraphic);
-                    }
-                    diagnostic.truncated_graphic_count =
-                        diagnostic.truncated_graphic_count.saturating_add(1);
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(bytes, index, "ESC/graphic", "truncated_graphic", true);
-                    out.push('�');
-                    break;
-                }
-                Err(AribStringDecodeError::UnsupportedEscape) => {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(AribStringDecodeError::UnsupportedEscape);
-                    }
-                    diagnostic.unsupported_escape_count =
-                        diagnostic.unsupported_escape_count.saturating_add(1);
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(bytes, index, "ESC", "unsupported_escape", true);
-                    out.push('�');
-                    index += unsupported_escape_sequence_length(&bytes[index..]).saturating_sub(1);
-                }
-                Err(error) => {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(error);
-                    }
-                    diagnostic.unsupported_escape_count =
-                        diagnostic.unsupported_escape_count.saturating_add(1);
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(bytes, index, "ESC", "unsupported_escape", true);
-                    out.push('�');
-                    index += unsupported_escape_sequence_length(&bytes[index..]).saturating_sub(1);
-                }
-            },
-            0x20 => out.push(' '),
             0x89 => state.middle_size = true,
             0x8a => state.middle_size = false,
-            0x9b => match consume_xcs_block(&bytes[index..]) {
-                Ok(Some(consumed)) => {
-                    index += consumed.saturating_sub(1);
-                }
-                Ok(None) => match consume_csi(&bytes[index..]) {
-                    Ok(consumed) => {
-                        index += consumed.saturating_sub(1);
+            0x9b => {
+                let cut = fragment_cut.map(|cut| cut - index);
+                let consumed = match consume_csi_or_xcs(&input_prefix[index..], cut) {
+                    Ok((consumed, _)) => consumed,
+                    Err(CsiError::UnclosedXcs) if clipped => break,
+                    Err(CsiError::IncompleteAtEnd) if clipped_fragment => {
+                        if fragment_cut.is_none() {
+                            break;
+                        }
+                        index = bytes.len();
+                        continue;
                     }
                     Err(error) => {
+                        let consumed = match error {
+                            CsiError::Malformed(consumed) => consumed,
+                            CsiError::IncompleteAtEnd => bytes.len() - index,
+                            CsiError::UnclosedXcs => input_prefix.len() - index,
+                        };
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
+                            index += consumed;
+                            continue;
+                        }
                         if error_policy == ErrorPolicy::Strict {
-                            return Err(error);
+                            return Err(AribStringDecodeFailure {
+                                error: AribStringDecodeError::MalformedCsi,
+                                offset: index,
+                            });
                         }
                         diagnostic.replacement_count =
                             diagnostic.replacement_count.saturating_add(1);
@@ -429,163 +569,136 @@ fn decode_arib_string_with_policy(
                             true,
                         );
                         out.push('�');
-                        break;
+                        consumed
                     }
-                },
-                Err(error) => {
-                    if error_policy == ErrorPolicy::Strict {
-                        return Err(error);
-                    }
-                    diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                    diagnostic.record_entry(
-                        bytes,
-                        index,
-                        "CSI/XCS",
-                        "malformed_or_truncated_csi",
-                        true,
-                    );
-                    out.push('�');
-                    break;
-                }
-            },
-            0x21..=0x7e
-                if state.middle_size && state.graphic_set(state.gl) != GraphicSet::Alnum =>
-            {
-                if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::MiddleSizeGraphic);
-                }
-                diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                diagnostic.record_entry(
-                    bytes,
-                    index,
-                    "MSZ/GL",
-                    "middle_size_non_alphanumeric",
-                    true,
-                );
-                out.push('�');
-                if is_two_byte_graphic(state.graphic_set(state.gl))
-                    && bytes.get(index + 1).is_some()
-                {
-                    index += 1;
-                }
+                };
+                index += consumed - 1;
             }
-            0x21..=0x7e => match state.graphic_set(state.gl) {
-                GraphicSet::Alnum => out.push(byte as char),
-                GraphicSet::Hiragana => out.push_str(map_hiragana(byte)),
-                GraphicSet::Katakana => out.push_str(map_katakana(byte)),
-                GraphicSet::JisX0201Katakana => out.push_str(map_jis_x0201_katakana(byte)),
-                GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
-                    let Some(next) = bytes.get(index + 1).copied() else {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::TruncatedGraphic);
+            0x19 | 0x1d | 0x21..=0x7e | 0xa1..=0xfe => {
+                let (slot, shift, right, context) = match byte {
+                    0x19 => (GraphicSlot::G2, 1, false, "SS2"),
+                    0x1d => (GraphicSlot::G3, 1, false, "SS3"),
+                    0xa1..=0xfe => (state.gr, 0, true, "GR"),
+                    _ => (state.gl, 0, false, "GL"),
+                };
+                let offset = index + shift;
+                let output_start = out.len();
+                let consumed = match decode_graphic(
+                    &mut out,
+                    state.graphic_set(slot),
+                    &bytes[offset..],
+                    right,
+                    state.middle_size,
+                ) {
+                    Ok(consumed) => {
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
+                            out.truncate(output_start);
                         }
-                        diagnostic.truncated_graphic_count =
-                            diagnostic.truncated_graphic_count.saturating_add(1);
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(
-                            bytes,
-                            index,
-                            "GL/Kanji",
-                            "truncated_graphic",
-                            true,
-                        );
-                        out.push('�');
-                        break;
-                    };
-                    if !(0x21..=0x7e).contains(&next) {
-                        if error_policy == ErrorPolicy::Strict {
-                            return Err(AribStringDecodeError::UnsupportedControl);
-                        }
-                        diagnostic.replacement_count =
-                            diagnostic.replacement_count.saturating_add(1);
-                        diagnostic.record_entry(bytes, index, "GL/Kanji", "不正な2バイト目", true);
-                        out.push('�');
-                    } else {
-                        let mapped = map_two_byte_graphic(state.graphic_set(state.gl), byte, next);
-                        out.push_str(mapped);
-                        index += 1;
+                        consumed
                     }
-                }
-            },
-            0xa1..=0xfe
-                if state.middle_size && state.graphic_set(state.gr) != GraphicSet::Alnum =>
-            {
-                if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::MiddleSizeGraphic);
-                }
-                diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
-                diagnostic.record_entry(
-                    bytes,
-                    index,
-                    "MSZ/GR",
-                    "middle_size_non_alphanumeric",
-                    true,
-                );
-                out.push('�');
-                if is_two_byte_graphic(state.graphic_set(state.gr))
-                    && bytes.get(index + 1).is_some()
-                {
-                    index += 1;
-                }
-            }
-            0xa1..=0xfe => {
-                let normalized = byte & 0x7f;
-                match state.graphic_set(state.gr) {
-                    GraphicSet::Alnum => out.push(normalized as char),
-                    GraphicSet::Hiragana => out.push_str(map_hiragana(normalized)),
-                    GraphicSet::Katakana => out.push_str(map_katakana(normalized)),
-                    GraphicSet::JisX0201Katakana => {
-                        out.push_str(map_jis_x0201_katakana(normalized))
-                    }
-                    GraphicSet::Kanji | GraphicSet::AdditionalSymbols => {
-                        let Some(next) = bytes.get(index + 1).copied() else {
-                            if error_policy == ErrorPolicy::Strict {
-                                return Err(AribStringDecodeError::TruncatedGraphic);
-                            }
-                            diagnostic.truncated_graphic_count =
-                                diagnostic.truncated_graphic_count.saturating_add(1);
-                            diagnostic.replacement_count =
-                                diagnostic.replacement_count.saturating_add(1);
-                            diagnostic.record_entry(
-                                bytes,
-                                index,
-                                "GR/Kanji",
-                                "truncated_graphic",
-                                true,
-                            );
-                            out.push('�');
+                    Err((AribStringDecodeError::TruncatedGraphic, _)) if clipped_fragment => {
+                        if fragment_cut.is_none() {
                             break;
-                        };
-                        if !(0xa1..=0xfe).contains(&next) && !(0x21..=0x7e).contains(&next) {
-                            if error_policy == ErrorPolicy::Strict {
-                                return Err(AribStringDecodeError::UnsupportedControl);
-                            }
-                            diagnostic.replacement_count =
-                                diagnostic.replacement_count.saturating_add(1);
-                            diagnostic.record_entry(
-                                bytes,
-                                index,
-                                "GR/Kanji",
-                                "不正な2バイト目",
-                                true,
-                            );
-                            out.push('�');
-                        } else {
-                            let mapped = map_two_byte_graphic(
-                                state.graphic_set(state.gr),
-                                normalized,
-                                next & 0x7f,
-                            );
-                            out.push_str(mapped);
-                            index += 1;
                         }
+                        index = bytes.len();
+                        continue;
                     }
-                }
+                    Err((error, consumed)) => {
+                        let diagnostic_offset = if consumed == 0 { index } else { offset };
+                        let graphic_end = offset + consumed;
+                        if error == AribStringDecodeError::UnassignedGraphic
+                            && error_policy == ErrorPolicy::Replace
+                            && !hidden
+                            && remaining_width > 0
+                        {
+                            let alternative_limits = AribTextLimits {
+                                line_breaks: remaining_line_breaks,
+                                cut_between_fragments: fragment_cut
+                                    .filter(|cut| graphic_end < *cut)
+                                    .map(|cut| cut - graphic_end),
+                                ..AribTextLimits::default()
+                            };
+                            if let Some((length, text, budget)) = decode_xcs_alternative(
+                                &input_prefix[graphic_end..],
+                                alternative_limits,
+                                state,
+                                remaining_width,
+                            ) {
+                                let clipped_at_boundary = budget.width_exceeded
+                                    && text.is_empty()
+                                    && limits.omit_width_clipped_xcs_diagnostic;
+                                if !clipped_at_boundary {
+                                    diagnostic.record_entry(
+                                        bytes,
+                                        diagnostic_offset,
+                                        context,
+                                        "unassigned_graphic",
+                                        false,
+                                    );
+                                    if let Some(cut) = budget.preview_cut {
+                                        diagnostic.limit_preview(graphic_end + cut);
+                                    }
+                                }
+                                out.push_str(&text);
+                                remaining_width = budget.width;
+                                remaining_line_breaks = budget.line_breaks;
+                                index = graphic_end + length;
+                                if budget.width_exceeded {
+                                    hidden_from = Some(if clipped_at_boundary {
+                                        token_start
+                                    } else {
+                                        index
+                                    });
+                                }
+                                if budget.line_breaks_exceeded {
+                                    line_breaks_exceeded = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if !consume_width(&mut remaining_width, &mut hidden_from) {
+                            index = graphic_end;
+                            continue;
+                        }
+                        if error_policy == ErrorPolicy::Strict {
+                            return Err(AribStringDecodeFailure {
+                                error,
+                                offset: diagnostic_offset,
+                            });
+                        }
+                        let reason = match error {
+                            AribStringDecodeError::TruncatedGraphic => {
+                                diagnostic.truncated_graphic_count =
+                                    diagnostic.truncated_graphic_count.saturating_add(1);
+                                "truncated_graphic"
+                            }
+                            AribStringDecodeError::UnassignedGraphic => "unassigned_graphic",
+                            AribStringDecodeError::MiddleSizeGraphic => {
+                                "middle_size_non_alphanumeric"
+                            }
+                            _ => "graphic_byte_outside_area",
+                        };
+                        diagnostic.replacement_count =
+                            diagnostic.replacement_count.saturating_add(1);
+                        diagnostic.record_entry(bytes, diagnostic_offset, context, reason, true);
+                        out.push('�');
+                        consumed
+                    }
+                };
+                index = offset + consumed;
+                continue;
             }
             _ => {
+                if !consume_width(&mut remaining_width, &mut hidden_from) {
+                    index += 1;
+                    continue;
+                }
                 if error_policy == ErrorPolicy::Strict {
-                    return Err(AribStringDecodeError::UnsupportedControl);
+                    return Err(AribStringDecodeFailure {
+                        error: AribStringDecodeError::UnsupportedControl,
+                        offset: index,
+                    });
                 }
                 diagnostic.replacement_count = diagnostic.replacement_count.saturating_add(1);
                 diagnostic.record_entry(
@@ -600,180 +713,143 @@ fn decode_arib_string_with_policy(
         }
         index += 1;
     }
-    Ok((out.trim_matches('\0').to_string(), diagnostic))
-}
-
-fn unsupported_escape_sequence_length(bytes: &[u8]) -> usize {
-    match bytes.get(1).copied() {
-        Some(b'$') if matches!(bytes.get(2), Some(b'(' | b')' | b'*' | b'+')) => bytes.len().min(4),
-        Some(b'$' | b'(' | b')' | b'*' | b'+') => bytes.len().min(3),
-        Some(_) => bytes.len().min(2),
-        None => 1,
+    // 文字幅で打ち切った位置以降は、診断の16進プレビューにも含めない。
+    let decoded_end = hidden_from.unwrap_or(index);
+    let preview_cut = (decoded_end < input_prefix.len()).then_some(decoded_end);
+    if let Some(cut) = preview_cut {
+        diagnostic.limit_preview(cut);
     }
-}
-
-fn apply_escape(state: &mut InvocationState, bytes: &[u8]) -> Result<usize, AribStringDecodeError> {
-    if bytes.len() < 2 {
-        return Err(AribStringDecodeError::TruncatedEscape);
-    }
-    let consumed = match bytes[1] {
-        b'n' => {
-            state.gl = GraphicSlot::G2;
-            2
-        } // LS2
-        b'o' => {
-            state.gl = GraphicSlot::G3;
-            2
-        } // LS3
-        b'~' => {
-            state.gr = GraphicSlot::G1;
-            2
-        } // LS1R
-        b'}' => {
-            state.gr = GraphicSlot::G2;
-            2
-        } // LS2R
-        b'|' => {
-            state.gr = GraphicSlot::G3;
-            2
-        } // LS3R
-        _ => {
-            if bytes.len() < 3 {
-                return Err(AribStringDecodeError::TruncatedEscape);
-            }
-            if bytes[1] == b'$' && matches!(bytes[2], b'(' | b')' | b'*' | b'+') && bytes.len() < 4
-            {
-                return Err(AribStringDecodeError::TruncatedEscape);
-            }
-            match (bytes[1], bytes[2]) {
-                (b'(', b'B' | b'J') => {
-                    state.g0 = GraphicSet::Alnum;
-                    3
-                }
-                (b'(', b'1' | b'8') => {
-                    state.g0 = GraphicSet::Katakana;
-                    3
-                }
-                (b'(', b'I') => {
-                    state.g0 = GraphicSet::JisX0201Katakana;
-                    3
-                }
-                (b'(', b'0' | b'7') => {
-                    state.g0 = GraphicSet::Hiragana;
-                    3
-                }
-                (b')', b'B' | b'J') => {
-                    state.g1 = GraphicSet::Alnum;
-                    3
-                }
-                (b')', b'1' | b'8') => {
-                    state.g1 = GraphicSet::Katakana;
-                    3
-                }
-                (b')', b'I') => {
-                    state.g1 = GraphicSet::JisX0201Katakana;
-                    3
-                }
-                (b')', b'0' | b'7') => {
-                    state.g1 = GraphicSet::Hiragana;
-                    3
-                }
-                (b'*', b'B' | b'J') => {
-                    state.g2 = GraphicSet::Alnum;
-                    3
-                }
-                (b'*', b'1' | b'8') => {
-                    state.g2 = GraphicSet::Katakana;
-                    3
-                }
-                (b'*', b'I') => {
-                    state.g2 = GraphicSet::JisX0201Katakana;
-                    3
-                }
-                (b'*', b'0' | b'7') => {
-                    state.g2 = GraphicSet::Hiragana;
-                    3
-                }
-                (b'+', b'B' | b'J') => {
-                    state.g3 = GraphicSet::Alnum;
-                    3
-                }
-                (b'+', b'1' | b'8') => {
-                    state.g3 = GraphicSet::Katakana;
-                    3
-                }
-                (b'+', b'I') => {
-                    state.g3 = GraphicSet::JisX0201Katakana;
-                    3
-                }
-                (b'+', b'0' | b'7') => {
-                    state.g3 = GraphicSet::Hiragana;
-                    3
-                }
-                (b'$', final_byte @ (b'B' | b'@' | b';')) => {
-                    state.g0 = two_byte_graphic_set(final_byte)?;
-                    3
-                }
-                (b'$', b'(') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
-                    state.g0 = two_byte_graphic_set(bytes[3])?;
-                    4
-                }
-                (b'$', b')') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
-                    state.g1 = two_byte_graphic_set(bytes[3])?;
-                    4
-                }
-                (b'$', b'*') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
-                    state.g2 = two_byte_graphic_set(bytes[3])?;
-                    4
-                }
-                (b'$', b'+') if bytes.len() >= 4 && matches!(bytes[3], b'B' | b'@' | b';') => {
-                    state.g3 = two_byte_graphic_set(bytes[3])?;
-                    4
-                }
-                _ => return Err(AribStringDecodeError::UnsupportedEscape),
-            }
-        }
+    let budget = RemainingTextBudget {
+        width: remaining_width,
+        line_breaks: remaining_line_breaks,
+        width_exceeded: hidden_from.is_some(),
+        line_breaks_exceeded,
+        preview_cut,
     };
-    Ok(consumed)
+    Ok((out, diagnostic, budget))
 }
 
-fn is_two_byte_graphic(set: GraphicSet) -> bool {
-    matches!(set, GraphicSet::Kanji | GraphicSet::AdditionalSymbols)
+// 未割当図形を置換する前に、直後のXCSを親の残り枠で評価する。
+fn decode_xcs_alternative(
+    bytes: &[u8],
+    mut limits: AribTextLimits,
+    state: InvocationState,
+    width: usize,
+) -> Option<(usize, String, RemainingTextBudget)> {
+    if !bytes.starts_with(b"\x9b0 f") {
+        return None;
+    }
+    let (consumed, alternative) = consume_csi_or_xcs(bytes, limits.cut_between_fragments).ok()?;
+    let range = alternative?;
+    limits.cut_between_fragments = limits
+        .cut_between_fragments
+        .filter(|cut| range.start < *cut && *cut < range.end)
+        .map(|cut| cut - range.start);
+    // 書字状態はコピーして渡し、代替表記の中に閉じる。
+    let start = range.start;
+    let (text, _, mut budget) =
+        decode_arib_string_from_state(&bytes[range], ErrorPolicy::Strict, limits, state, width)
+            .ok()?;
+    budget.preview_cut = budget.preview_cut.map(|cut| start + cut);
+    (!text.is_empty() || budget.width_exceeded || budget.line_breaks_exceeded)
+        .then_some((consumed, text, budget))
+}
+
+// ESCの中間バイトは0x20–0x2f、終端は0x30–0x7e。途中切れの後の制御は再評価する。
+fn escape_sequence_length(bytes: &[u8]) -> Result<usize, usize> {
+    let mut consumed = 1;
+    for byte in bytes.iter().copied().skip(1) {
+        match byte {
+            0x20..=0x2f => consumed += 1,
+            0x30..=0x7e => return Ok(consumed + 1),
+            _ => break,
+        }
+    }
+    Err(consumed)
+}
+
+fn apply_escape(state: &mut InvocationState, sequence: &[u8]) -> Result<(), AribStringDecodeError> {
+    match sequence {
+        [0x1b, b'n'] => state.gl = GraphicSlot::G2,
+        [0x1b, b'o'] => state.gl = GraphicSlot::G3,
+        [0x1b, b'~'] => state.gr = GraphicSlot::G1,
+        [0x1b, b'}'] => state.gr = GraphicSlot::G2,
+        [0x1b, b'|'] => state.gr = GraphicSlot::G3,
+        [0x1b, b'(', final_byte] => state.g0 = one_byte_graphic_set(*final_byte)?,
+        [0x1b, b')', final_byte] => state.g1 = one_byte_graphic_set(*final_byte)?,
+        [0x1b, b'*', final_byte] => state.g2 = one_byte_graphic_set(*final_byte)?,
+        [0x1b, b'+', final_byte] => state.g3 = one_byte_graphic_set(*final_byte)?,
+        [0x1b, b'$', final_byte] | [0x1b, b'$', b'(', final_byte] => {
+            state.g0 = two_byte_graphic_set(*final_byte)?;
+        }
+        [0x1b, b'$', b')', final_byte] => state.g1 = two_byte_graphic_set(*final_byte)?,
+        [0x1b, b'$', b'*', final_byte] => state.g2 = two_byte_graphic_set(*final_byte)?,
+        [0x1b, b'$', b'+', final_byte] => state.g3 = two_byte_graphic_set(*final_byte)?,
+        _ => return Err(AribStringDecodeError::UnsupportedEscape),
+    }
+    Ok(())
+}
+
+fn one_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeError> {
+    match final_byte {
+        b'J' => Ok(GraphicSet::Alnum),
+        b'B' => Ok(GraphicSet::Ascii),
+        b'1' | b'8' => Ok(GraphicSet::Katakana),
+        b'I' => Ok(GraphicSet::JisX0201Katakana),
+        b'0' | b'7' => Ok(GraphicSet::Hiragana),
+        _ => Err(AribStringDecodeError::UnsupportedEscape),
+    }
+}
+
+fn middle_size_kanji(set: GraphicSet, first: u8, second: u8) -> Option<char> {
+    if !matches!(set, GraphicSet::Kanji(KanjiSet::Legacy | KanjiSet::Plane1)) {
+        return None;
+    }
+    match (first, second) {
+        (0x21, 0x21) => Some(' '),
+        (0x23, alphanumeric) if alphanumeric.is_ascii_alphanumeric() => {
+            Some(char::from(alphanumeric))
+        }
+        _ => None,
+    }
 }
 
 fn two_byte_graphic_set(final_byte: u8) -> Result<GraphicSet, AribStringDecodeError> {
     match final_byte {
-        b'B' | b'@' => Ok(GraphicSet::Kanji),
+        b'B' | b'@' => Ok(GraphicSet::Kanji(KanjiSet::Legacy)),
+        b'9' => Ok(GraphicSet::Kanji(KanjiSet::Plane1)),
+        b':' => Ok(GraphicSet::Kanji(KanjiSet::Plane2)),
         b';' => Ok(GraphicSet::AdditionalSymbols),
         _ => Err(AribStringDecodeError::UnsupportedEscape),
     }
 }
 
-fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> &'static str {
-    match set {
-        GraphicSet::Kanji => map_kanji(first, second),
+fn map_two_byte_graphic(set: GraphicSet, first: u8, second: u8) -> Option<&'static str> {
+    let text = match set {
+        GraphicSet::Kanji(set) => return map_jis_kanji(set, first, second),
         GraphicSet::AdditionalSymbols => map_arib_additional_symbol(first, second),
-        _ => "�",
-    }
+        _ => return None,
+    };
+    (text != "�").then_some(text)
 }
 
-fn map_hiragana(byte: u8) -> &'static str {
+fn map_hiragana(byte: u8) -> Option<&'static str> {
     const TABLE: &[&str] = &[
         "ぁ", "あ", "ぃ", "い", "ぅ", "う", "ぇ", "え", "ぉ", "お", "か", "が", "き", "ぎ", "く",
         "ぐ", "け", "げ", "こ", "ご", "さ", "ざ", "し", "じ", "す", "ず", "せ", "ぜ", "そ", "ぞ",
         "た", "だ", "ち", "ぢ", "っ", "つ", "づ", "て", "で", "と", "ど", "な", "に", "ぬ", "ね",
         "の", "は", "ば", "ぱ", "ひ", "び", "ぴ", "ふ", "ぶ", "ぷ", "へ", "べ", "ぺ", "ほ", "ぼ",
         "ぽ", "ま", "み", "む", "め", "も", "ゃ", "や", "ゅ", "ゆ", "ょ", "よ", "ら", "り", "る",
-        "れ", "ろ", "ゎ", "わ", "ゐ", "ゑ", "を", "ん", "�", "�", "�", "ゝ", "ゞ", "ー", "。",
-        "「", "」", "、", "・",
+        "れ", "ろ", "ゎ", "わ", "ゐ", "ゑ", "を", "ん", "", "", "", "ゝ", "ゞ", "ー", "。", "「",
+        "」", "、", "・",
     ];
     TABLE
         .get((byte.saturating_sub(0x21)) as usize)
         .copied()
-        .unwrap_or("�")
+        .filter(|text| !text.is_empty())
 }
 
-fn map_katakana(byte: u8) -> &'static str {
+fn map_katakana(byte: u8) -> Option<&'static str> {
     const TABLE: &[&str] = &[
         "ァ", "ア", "ィ", "イ", "ゥ", "ウ", "ェ", "エ", "ォ", "オ", "カ", "ガ", "キ", "ギ", "ク",
         "グ", "ケ", "ゲ", "コ", "ゴ", "サ", "ザ", "シ", "ジ", "ス", "ズ", "セ", "ゼ", "ソ", "ゾ",
@@ -783,13 +859,10 @@ fn map_katakana(byte: u8) -> &'static str {
         "レ", "ロ", "ヮ", "ワ", "ヰ", "ヱ", "ヲ", "ン", "ヴ", "ヵ", "ヶ", "ヽ", "ヾ", "ー", "。",
         "「", "」", "、", "・",
     ];
-    TABLE
-        .get((byte.saturating_sub(0x21)) as usize)
-        .copied()
-        .unwrap_or("�")
+    TABLE.get((byte.saturating_sub(0x21)) as usize).copied()
 }
 
-fn map_jis_x0201_katakana(byte: u8) -> &'static str {
+fn map_jis_x0201_katakana(byte: u8) -> Option<&'static str> {
     // ESC ( Iで指定されるJIS X 0201片仮名は、ARIBのESC ( 1と別の符号表。
     const TABLE: &[&str] = &[
         "｡", "｢", "｣", "､", "･", "ｦ", "ｧ", "ｨ", "ｩ", "ｪ", "ｫ", "ｬ", "ｭ", "ｮ", "ｯ", "ｰ", "ｱ", "ｲ",
@@ -797,14 +870,7 @@ fn map_jis_x0201_katakana(byte: u8) -> &'static str {
         "ﾅ", "ﾆ", "ﾇ", "ﾈ", "ﾉ", "ﾊ", "ﾋ", "ﾌ", "ﾍ", "ﾎ", "ﾏ", "ﾐ", "ﾑ", "ﾒ", "ﾓ", "ﾔ", "ﾕ", "ﾖ",
         "ﾗ", "ﾘ", "ﾙ", "ﾚ", "ﾛ", "ﾜ", "ﾝ", "ﾞ", "ﾟ",
     ];
-    TABLE
-        .get(usize::from(byte.saturating_sub(0x21)))
-        .copied()
-        .unwrap_or("�")
-}
-
-fn map_kanji(first: u8, second: u8) -> &'static str {
-    map_jis_x0208(first, second)
+    TABLE.get(usize::from(byte.saturating_sub(0x21))).copied()
 }
 
 #[cfg(test)]
@@ -824,7 +890,8 @@ mod tests {
     }
 
     use super::{
-        decode_arib_string, decode_arib_string_lossy, AribStringDecodeError,
+        decode_arib_string, decode_arib_string_lossy, decode_arib_string_lossy_with_limits,
+        decode_arib_string_with_limits, AribStringDecodeError, AribTextLimits,
         ARIB_STRING_DECODER_SCOPE,
     };
 
@@ -848,6 +915,44 @@ mod tests {
     }
 
     #[test]
+    fn b24_alphanumeric_symbols_are_distinct_from_compatibility_ascii() {
+        for (bytes, expected) in [
+            (&b"\x0e\\100~"[..], "¥100~"),
+            (&b"\x1b(J\\~"[..], "¥~"),
+            (&b"\x1b~\xdc\xfe"[..], "¥~"),
+            (&b"\x1b*J\x19\\\x19~"[..], "¥~"),
+            (&b"\x89\x1b+J\x1d\\\x1d~"[..], "¥~"),
+            (&b"\x1b(B\\~"[..], "\\~"),
+        ] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert!(diagnostic.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_single_shift_reports_the_consumed_byte() {
+        for (bytes, expected, offsets) in [
+            (&b"\x19\x19\x22"[..], "�あ", &[0][..]),
+            (&b"\x19\x19"[..], "��", &[0, 1][..]),
+            (&b"\x1d\x0d"[..], "�\n", &[0][..]),
+        ] {
+            assert!(decode_arib_string(bytes).is_err());
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(
+                diagnostic
+                    .entries
+                    .iter()
+                    .map(|entry| entry.offset)
+                    .collect::<Vec<_>>(),
+                offsets,
+            );
+        }
+    }
+
+    #[test]
     fn b24_arib_and_jis_x0201_katakana_are_distinct() {
         assert_eq!(
             decode_arib_string_lossy(&[0x1b, b'(', b'1', 0x22, 0x79]).0,
@@ -868,6 +973,30 @@ mod tests {
     }
 
     #[test]
+    fn unassigned_one_byte_graphics_are_reported_for_each_invocation() {
+        for (bytes, offset) in [
+            (&b"\x1b(0\x74\x0d\x0eA"[..], 3),
+            (&b"\xf5\x0d\x0eA"[..], 0),
+            (&b"\x19\x76\x0d\x0eA"[..], 1),
+            (&b"\x1b+I\x1d\x60\x0d\x0eA"[..], 4),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::UnassignedGraphic)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, "�\nA");
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件");
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, "unassigned_graphic");
+        }
+        assert_eq!(decode_arib_string(b"\x1b(I\x5f").unwrap(), "ﾟ");
+    }
+
+    #[test]
     fn arib_string_decodes_basic_katakana() {
         let bytes = [0x1b, b'(', b'1', 0x22, 0x24, 0x26];
         assert_eq!(decode_arib_string_lossy(&bytes).0, "アイウ");
@@ -883,23 +1012,188 @@ mod tests {
     #[test]
     fn arib_string_accepts_jis_x0208_esc_dollar_paren_b() {
         let bytes = [0x1b, b'$', b'(', b'B', 0x46, 0x7c];
-        let out = decode_arib_string_lossy(&bytes).0;
-        assert!(!out.is_empty());
+        assert_eq!(decode_arib_string(&bytes).unwrap(), "日");
     }
 
     #[test]
-    fn jis_x0213_plane_designations_are_outside_si_profile() {
-        for bytes in [
-            &[0x1b, b'$', b'(', b'9', 0x21, 0x21][..],
-            &[0x1b, b'$', b'(', b':', 0x21, 0x21][..],
+    fn legacy_kanji_shares_the_plane_one_table_only_for_legacy_code_points() {
+        for designation in [b'B', b'@', b'9'] {
+            let bytes = [
+                0x1b,
+                b'$',
+                designation,
+                0x21,
+                0x31,
+                0x21,
+                0x3d,
+                0x21,
+                0x6f,
+                0x46,
+                0x7c,
+            ];
+            assert_eq!(decode_arib_string(&bytes).unwrap(), "￣―￥日");
+        }
+        assert_eq!(
+            decode_arib_string(b"\x1b$9\x2e\x21\x2e\x22").unwrap(),
+            "俱𠀋"
+        );
+        for designation in [b'B', b'@'] {
+            // [2004] と [2000] の追加区点を旧JISの割当に含めない。
+            let bytes = [0x1b, b'$', designation, 0x2e, 0x21, 0x2e, 0x22];
+            assert_eq!(
+                decode_arib_string(&bytes),
+                Err(AribStringDecodeError::UnassignedGraphic)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(&bytes);
+            assert_eq!(decoded, "��");
+            assert_eq!(diagnostic.replacement_count, 2);
+            assert_eq!(
+                diagnostic
+                    .entries
+                    .iter()
+                    .map(|entry| entry.offset)
+                    .collect::<Vec<_>>(),
+                [3, 5]
+            );
+        }
+    }
+
+    #[test]
+    fn jis_x0213_plane_designations_select_distinct_two_byte_sets() {
+        for (bytes, expected) in [
+            (&b"\x24\x77"[..], "か\u{309a}"), // 初期G0は第1面
+            (&b"\x1b$9\x2e\x22"[..], "𠀋"),
+            (&b"\x1b$(9\x21\x21"[..], "　"),
+            (&b"\x1b$:\x21\x21"[..], "𠂉"),
+            (&b"\x1b$):\x0e\x21\x21"[..], "𠂉"), // LS1 → G1をGLに呼び出す
+            (&b"\x1b$*9\x19\x24\x77"[..], "か\u{309a}"), // SS2
+            (&b"\x1b$*:\xa1\xa1"[..], "𠂉"),     // 初期GRのG2を再指示
+            (&b"\x1b$+9\x1d\x24\x77"[..], "か\u{309a}"), // SS3
+            (&b"\x1b$+9\x1b|\xa4\xf7"[..], "か\u{309a}"), // LS3R
+        ] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic, Default::default());
+        }
+    }
+
+    #[test]
+    fn same_kanji_cell_decodes_across_gl_gr_and_single_shifts() {
+        for (plane, first, second, expected) in [
+            (b'B', 0x3f, 0x4d, "人"),
+            (b'9', 0x3f, 0x4d, "人"),
+            (b'9', 0x24, 0x77, "か\u{309a}"),
+            (b':', 0x21, 0x21, "𠂉"),
+            (b':', 0x7e, 0x76, "𪚲"),
+            (b';', 0x7a, 0x56, "🈑"),
+        ] {
+            for (designation, invocation, bias) in [
+                (b'(', &b""[..], 0),
+                (b')', &b"\x0e"[..], 0),
+                (b'*', &b"\x1bn"[..], 0),
+                (b'+', &b"\x1bo"[..], 0),
+                (b')', &b"\x1b~"[..], 0x80),
+                (b'*', &b"\x1b}"[..], 0x80),
+                (b'+', &b"\x1b|"[..], 0x80),
+                (b'*', &b"\x19"[..], 0),
+                (b'+', &b"\x1d"[..], 0),
+            ] {
+                let mut bytes = vec![0x1b, b'$', designation, plane];
+                bytes.extend_from_slice(invocation);
+                bytes.extend([first | bias, second | bias]);
+                assert_eq!(
+                    decode_arib_string(&bytes).unwrap(),
+                    expected,
+                    "{bytes:02x?}"
+                );
+                assert_eq!(
+                    decode_arib_string_lossy(&bytes),
+                    (expected.to_string(), Default::default()),
+                    "{bytes:02x?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_shift_returns_to_the_previous_gl_set() {
+        for bytes in [b"\x0e\x1b$+9\x1d?MB", b"\x0e\x1b$*9\x19?MB"] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), "人B");
+            assert_eq!(
+                decode_arib_string_lossy(bytes),
+                ("人B".into(), Default::default())
+            );
+        }
+    }
+
+    #[test]
+    fn kanji_and_additional_symbols_keep_unassigned_cells_distinct() {
+        assert_eq!(decode_arib_string(b"\x1b$:\x7e\x76").unwrap(), "𪚲");
+        for (bytes, offset) in [
+            (&b"\x1b$9\x24\x7c"[..], 3), // 第1面の未割当セル
+            (&b"\x1b$:\x22\x21"[..], 3), // 第2面の空行
+            (&b"\x1b$:\x7e\x7e"[..], 3), // 第2面の割当済み行内の空きセル
+            (&b"\x1b$*:\xa2\xa1"[..], 4),
+            (&b"\x1b$*:\x19\x22\x21"[..], 5),
+            (&b"\x1b$;\x77\x21"[..], 3), // 追加記号の未割当セル
         ] {
             assert_eq!(
                 decode_arib_string(bytes),
-                Err(AribStringDecodeError::UnsupportedEscape)
+                Err(AribStringDecodeError::UnassignedGraphic)
             );
-            let (_decoded, diagnostic) = decode_arib_string_lossy(bytes);
-            assert_eq!(diagnostic.unsupported_escape_count, 1);
-            assert!(diagnostic.replacement_count >= 1);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, "�");
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件")
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, "unassigned_graphic");
+        }
+    }
+
+    #[test]
+    fn two_byte_graphics_stay_in_the_invoked_area_and_preserve_following_controls() {
+        for (bytes, expected, error, reason, offset) in [
+            (
+                &b"\x1b$*9\x19\x21\x0d\x0eA"[..],
+                "�\nA",
+                AribStringDecodeError::UnsupportedControl,
+                "graphic_byte_outside_area",
+                5,
+            ),
+            (
+                &b"\x1b$*:\xa1\x21\x21"[..],
+                "�　",
+                AribStringDecodeError::UnsupportedControl,
+                "graphic_byte_outside_area",
+                4,
+            ),
+            (
+                &b"\x1b$+9\x1d\x21"[..],
+                "�",
+                AribStringDecodeError::TruncatedGraphic,
+                "truncated_graphic",
+                5,
+            ),
+            (
+                &b"\x1b$*:\xa1"[..],
+                "�",
+                AribStringDecodeError::TruncatedGraphic,
+                "truncated_graphic",
+                4,
+            ),
+        ] {
+            assert_eq!(decode_arib_string(bytes), Err(error));
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("置換診断は1件")
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(entry.reason, reason);
         }
     }
 
@@ -968,6 +1262,56 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_drcs_designations_do_not_output_their_final_byte() {
+        for (bytes, expected, error, offset) in [
+            (
+                &b"\x1b$* @?M"[..],
+                "�人",
+                AribStringDecodeError::UnsupportedEscape,
+                0,
+            ),
+            (
+                &b"\x0e\x1b* AB"[..],
+                "�B",
+                AribStringDecodeError::UnsupportedEscape,
+                1,
+            ),
+            (
+                &b"\x1b$* "[..],
+                "�",
+                AribStringDecodeError::TruncatedEscape,
+                0,
+            ),
+            (
+                &b"\x1b$* \r?M"[..],
+                "�\n人",
+                AribStringDecodeError::TruncatedEscape,
+                0,
+            ),
+            (
+                &b"\x1b* \x1b(BA"[..],
+                "�A",
+                AribStringDecodeError::TruncatedEscape,
+                0,
+            ),
+        ] {
+            let is_truncated = error == AribStringDecodeError::TruncatedEscape;
+            assert_eq!(decode_arib_string(bytes), Err(error));
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("文字集合指定の診断は1件");
+            };
+            assert_eq!(entry.offset, offset);
+            assert_eq!(diagnostic.truncated_escape_count, usize::from(is_truncated));
+            assert_eq!(
+                diagnostic.unsupported_escape_count,
+                usize::from(!is_truncated)
+            );
+        }
+    }
+
+    #[test]
     fn arib_string_lossy_preserves_prefix_on_truncated_kanji() {
         let bytes = [0x1b, b'(', b'B', b'A', 0x1b, b'$', b'B', b'E'];
         assert_eq!(decode_arib_string_lossy(&bytes).0, "A�");
@@ -1024,6 +1368,208 @@ mod tests {
     }
 
     #[test]
+    fn middle_size_uses_the_invoked_set_for_two_byte_graphics() {
+        for (bytes, expected) in [
+            (&b"\x89\x21\x21\x8a\x3f\x4d"[..], " 人"),
+            (&b"\x1b$9\x89\x23\x41\x8a\x3f\x4d"[..], "A人"),
+            (&b"\x1b$B\x89\x23\x61\x8a\x23\x61"[..], "aａ"),
+            (&b"\x1b$*9\x89\xa3\xc1\xa1\xa1\x8a\xa3\xc2"[..], "A Ｂ"),
+            (
+                &b"\x1b$+9\x89\x1d\x23\x30\x1d\x21\x21\x8a\x1d\x23\x42"[..],
+                "0 Ｂ",
+            ),
+        ] {
+            assert_eq!(decode_arib_string(bytes).unwrap(), expected);
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic, Default::default());
+        }
+        // 第2面の同じ区点は漢字に割り当てられており、2バイト空白としては扱わない。
+        assert_eq!(
+            decode_arib_string(b"\x1b$:\x89\x21\x21"),
+            Err(AribStringDecodeError::MiddleSizeGraphic)
+        );
+        let normal_kanji = b"\x89\x3f\x4d\x8a\x3f\x4d";
+        assert_eq!(
+            decode_arib_string(normal_kanji),
+            Err(AribStringDecodeError::MiddleSizeGraphic)
+        );
+        assert_eq!(decode_arib_string_lossy(normal_kanji).0, "�人");
+    }
+
+    #[test]
+    fn xcs_alternative_uses_the_parent_line_and_width_budget() {
+        let with_break = b"$|\x9b0 f\x0eA\rB\x0f\x9b1 f?M";
+        let inline_break = b"\x0eA\rB\x0f?M";
+        for (line_breaks, expected) in [(1, "A\nB人"), (0, "A")] {
+            let limits = AribTextLimits {
+                line_breaks,
+                ..AribTextLimits::default()
+            };
+            assert_eq!(
+                decode_arib_string_lossy_with_limits(with_break, limits).0,
+                expected
+            );
+            assert_eq!(
+                decode_arib_string_lossy_with_limits(inline_break, limits).0,
+                expected
+            );
+        }
+        let alternate = b"$|\x9b0 f\x89\x0eA\x8aB\x0f\x9b1 f\x89\x0eZ";
+        let inline = b"\x89\x0eA\x8aB\x0f\x89\x0eZ";
+        let limits = AribTextLimits {
+            standard_chars: 40,
+            ..AribTextLimits::default()
+        };
+        for (prefix_len, expected) in [(38, "ABZ"), (39, "A")] {
+            let prefix = vec![0xa2; prefix_len];
+            let decoded = |tail: &[u8]| {
+                decode_arib_string_lossy_with_limits(&[&prefix, tail].concat(), limits).0
+            };
+            assert!(
+                decoded(alternate).ends_with(expected),
+                "{}",
+                decoded(alternate)
+            );
+            assert_eq!(decoded(alternate), decoded(inline));
+        }
+    }
+
+    #[test]
+    fn xcs_keeps_the_width_of_the_fragment_where_the_graphic_starts() {
+        let continuation = [b"\x9b0 f\xa2\x9b1 f".as_slice(), &[0xa2; 99], b"\xf4"].concat();
+        for (last, printed) in [(b"\xf4".as_slice(), 100), (b"\x89 \x8a\xf4", 99)] {
+            let mut prefix = vec![0xa2; printed];
+            prefix.extend_from_slice(last);
+            let limits = AribTextLimits {
+                standard_chars: 100,
+                reset_width_at: Some(prefix.len()),
+                omit_width_clipped_xcs_diagnostic: true,
+                ..AribTextLimits::default()
+            };
+            let (text, diagnostic) = decode_arib_string_lossy_with_limits(
+                &[&prefix, continuation.as_slice()].concat(),
+                limits,
+            );
+            assert_eq!(
+                text,
+                format!(
+                    "{}{}{}�",
+                    "あ".repeat(printed),
+                    if printed == 99 { " " } else { "" },
+                    "あ".repeat(99)
+                )
+            );
+            assert_eq!(diagnostic.replacement_count, 1);
+            assert_eq!(diagnostic.entries.len(), 1);
+            assert_eq!(diagnostic.entries[0].offset, prefix.len() + 108);
+        }
+    }
+
+    #[test]
+    fn width_exhaustion_clips_diagnostics_before_continuation_controls() {
+        for graphic in [b"\xf4".as_slice(), b"$|", b"\x19\x74"] {
+            for controls in [b"\x9b1 X".as_slice(), b"\x9b2 X", b"\xa3"] {
+                let mut bytes = vec![0xa2; 99];
+                bytes.extend(graphic);
+                bytes.extend(controls);
+                let boundary = bytes.len();
+                bytes.push(0x0f);
+                let limits = AribTextLimits {
+                    standard_chars: 100,
+                    ..AribTextLimits::default()
+                };
+                let (_, standalone) = decode_arib_string_lossy_with_limits(&bytes, limits);
+                let (_, continued) = decode_arib_string_lossy_with_limits(
+                    &bytes,
+                    AribTextLimits {
+                        reset_width_at: Some(boundary),
+                        ..limits
+                    },
+                );
+                assert_eq!(standalone.entries.len(), 1);
+                assert_eq!(continued.entries, standalone.entries);
+            }
+        }
+    }
+
+    #[test]
+    fn satellite_xcs_diagnostic_keeps_only_an_alternative_that_fits() {
+        for graphic in [b"\xf4".as_slice(), b"$|", b"\x19\x74"] {
+            for (alternative, fits) in [(b"\xa2".as_slice(), false), (b"\x89\x0eA\x8a", true)] {
+                let mut bytes = vec![0xa2; 99];
+                bytes.extend_from_slice(b"\x89 \x8a");
+                bytes.extend_from_slice(graphic);
+                bytes.extend_from_slice(b"\x9b0 f");
+                bytes.extend_from_slice(alternative);
+                bytes.extend_from_slice(b"\x9b1 f\x0f");
+                let boundary = bytes.len();
+                bytes.extend_from_slice(&[0xa2; 99]);
+                bytes.push(0xf4);
+                for reset in [boundary - 1, boundary] {
+                    let limits = AribTextLimits {
+                        standard_chars: 100,
+                        reset_width_at: Some(reset),
+                        omit_width_clipped_xcs_diagnostic: true,
+                        ..AribTextLimits::default()
+                    };
+                    let (text, diagnostic) = decode_arib_string_lossy_with_limits(&bytes, limits);
+                    assert_eq!(text.contains('A'), fits);
+                    assert_eq!(diagnostic.replacement_count, 1);
+                    assert_eq!(diagnostic.entries.len(), 1 + usize::from(fits));
+                    assert_eq!(diagnostic.entries.last().unwrap().offset, bytes.len() - 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xcs_falls_back_only_for_unassigned_graphics_and_keeps_the_diagnostic() {
+        let alternate = b"\x9b0 f\x0eALT\x0f\x9b1 f?M";
+        let unassigned = [&b"$|"[..], alternate].concat();
+        let (text, diagnostic) = decode_arib_string_lossy(&unassigned);
+        assert_eq!(text, "ALT人");
+        assert_eq!(diagnostic.replacement_count, 0);
+        assert_eq!(diagnostic.entries.len(), 1);
+        assert_eq!(diagnostic.entries[0].reason, "unassigned_graphic");
+        assert!(!diagnostic.entries[0].replacement_emitted);
+        assert_eq!(
+            decode_arib_string(&unassigned),
+            Err(AribStringDecodeError::UnassignedGraphic)
+        );
+        let valid = [&b".!"[..], alternate].concat();
+        assert_eq!(decode_arib_string(&valid).unwrap(), "俱人");
+
+        let limits = AribTextLimits {
+            cut_between_fragments: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_arib_string_with_limits(&valid, limits)
+                .ok()
+                .as_deref(),
+            Some("俱人")
+        );
+        let unclosed = b".!\x9b0 f\x0eALTMORE";
+        assert!(decode_arib_string_with_limits(unclosed, limits).is_err());
+    }
+
+    #[test]
+    fn csi_rejects_reserved_parameter_bytes_in_a_public_sequence() {
+        for byte in 0x3c..=0x3f {
+            let input = [0x0e, b'A', 0x9b, b'1', byte, b' ', b'X', b'B'];
+            assert_eq!(
+                decode_arib_string(&input),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (text, diagnostic) = decode_arib_string_lossy(&input);
+            assert_eq!(text, "A�B");
+            assert_eq!(diagnostic.replacement_count, 1);
+        }
+        assert_eq!(decode_arib_string(b"\x0eA\x9b11 XB").unwrap(), "AB");
+    }
+
+    #[test]
     fn csi_xcs_is_consumed_without_output_or_invocation_state_change() {
         let bytes = [0x1b, b'(', b'B', b'A', 0x9b, b'1', b';', b'2', b'X', b'B'];
         assert_eq!(decode_arib_string(&bytes).unwrap(), "AB");
@@ -1049,6 +1595,113 @@ mod tests {
         assert_eq!(diagnostic.entries[0].code_set_or_control, "ESC");
         assert_eq!(diagnostic.entries[0].reason, "unsupported_escape");
         assert!(diagnostic.entries[0].replacement_emitted);
+    }
+
+    #[test]
+    fn csi_preserves_following_control_and_rejects_parameters_after_intermediates() {
+        assert_eq!(decode_arib_string(b"\x0eA\x9b1 XB").unwrap(), "AB");
+        for (bytes, expected) in [
+            (&b"\x0eA\x9b 1XB"[..], "A�B"),
+            (&b"\x0eA\x9b0 \x1b$9\x0f?M"[..], "A�人"),
+            (&b"\x0eA\x9b0 \x0eB"[..], "A�B"),
+            (&b"\x0eA\x9b0 "[..], "A�"),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("CSIの診断は1件");
+            };
+            assert_eq!(entry.offset, 2);
+            assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
+    }
+
+    #[test]
+    fn malformed_xcs_recovers_at_the_matching_end_without_outputting_fallback() {
+        for (bytes, expected) in [
+            (&b"\x0eA\x9b0 fALT\x9b2 fX\x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b 1XX\x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b0 \x9b1 fB"[..], "A�B"),
+            (&b"\x0eA\x9b0 fALT\x9b2 fX"[..], "A�"),
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, expected);
+            assert_eq!(diagnostic.replacement_count, 1);
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("XCSの診断は1件");
+            };
+            assert_eq!(entry.offset, 2);
+            assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
+    }
+
+    #[test]
+    fn xcs_preserves_following_text_only_when_all_starts_are_closed() {
+        for starts in 1..=4 {
+            for ends in 0..=starts {
+                for (suffix, text) in [(&b"B"[..], "B"), (&b"\x0f?M"[..], "人")] {
+                    let mut bytes = b"\x0eA".to_vec();
+                    for _ in 0..starts {
+                        bytes.extend_from_slice(b"\x9b0 fX");
+                    }
+                    for _ in 0..ends {
+                        bytes.extend_from_slice(b"\x9b1 f");
+                    }
+                    bytes.extend_from_slice(suffix);
+                    let closed = starts == ends;
+                    let malformed = starts > 1 || !closed;
+                    let expected = format!(
+                        "A{}{}",
+                        if malformed { "�" } else { "" },
+                        if closed { text } else { "" }
+                    );
+                    let (decoded, diagnostic) = decode_arib_string_lossy(&bytes);
+                    assert_eq!(decoded, expected);
+                    assert_eq!(diagnostic.replacement_count, usize::from(malformed));
+                    assert_eq!(diagnostic.entries.len(), usize::from(malformed));
+                    if malformed {
+                        assert_eq!(
+                            decode_arib_string(&bytes),
+                            Err(AribStringDecodeError::MalformedCsi)
+                        );
+                        assert_eq!(diagnostic.entries[0].offset, 2);
+                    } else {
+                        assert_eq!(decode_arib_string(&bytes).unwrap(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_or_unpaired_xcs_marker_does_not_hide_following_graphics() {
+        for bytes in [
+            &b"\x0eA\x9b2 fB"[..],
+            &b"\x0eA\x9b1 fB"[..],
+            &b"\x0eA\x9b00 fB"[..],
+            &b"\x0eA\x9b0fB"[..],
+        ] {
+            assert_eq!(
+                decode_arib_string(bytes),
+                Err(AribStringDecodeError::MalformedCsi)
+            );
+            let (decoded, diagnostic) = decode_arib_string_lossy(bytes);
+            assert_eq!(decoded, "A�B");
+            let [entry] = diagnostic.entries.as_slice() else {
+                panic!("XCSの診断は1件");
+            };
+            assert_eq!(entry.offset, 2);
+            assert_eq!(entry.reason, "malformed_or_truncated_csi");
+        }
     }
 
     #[test]
