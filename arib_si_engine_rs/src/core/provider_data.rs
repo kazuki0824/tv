@@ -323,27 +323,51 @@ pub fn serialize_cas_facts_json<S: serde::Serializer>(
 }
 
 fn valid_cas_facts(facts: &Option<CasFactsV1>, requires_cas: bool) -> bool {
+    validate_cas_facts(facts, requires_cas).is_ok()
+}
+
+fn validate_cas_facts(facts: &Option<CasFactsV1>, requires_cas: bool) -> Result<(), &'static str> {
     let Some(facts) = facts else {
-        return true;
+        return Ok(());
     };
-    facts
-        .pmt_pid
-        .map(|pid| (0..=8191).contains(&pid))
-        .unwrap_or(true)
-        && matches!(
+    require_valid(
+        facts
+            .pmt_pid
+            .map(|pid| (0..=8191).contains(&pid))
+            .unwrap_or(true),
+        "casFacts.pmtPid",
+    )?;
+    require_valid(
+        matches!(
             facts.parse_status.as_str(),
             "OK" | "PMT_UNRESOLVED" | "CA_UNRESOLVED"
-        )
-        && (facts.parse_status != "OK" || facts.pmt_pid.is_some())
-        // 全ESの一覧を持たない保存形式では、PROGRAM指定の実効性を再計算しない。
-        // 全ESの明示clearによってPROGRAM ECMが無効でも、raw記述子は保持する。
-        && (!requires_cas
-            || facts.descriptors.iter().any(|descriptor| descriptor.ca_pid != 0x1fff))
-        && (requires_cas
-            || facts.descriptors.iter().all(|descriptor| {
-                descriptor.scope != "ES" || descriptor.ca_pid == 0x1fff
-            }))
-        && facts.descriptors.iter().all(|descriptor| {
+        ),
+        "casFacts.parseStatus",
+    )?;
+    require_valid(
+        facts.parse_status != "OK" || facts.pmt_pid.is_some(),
+        "casFacts.missingPmtPid",
+    )?;
+    // 全ESの一覧を持たない保存形式では、PROGRAM指定の実効性を再計算しない。
+    // 全ESの明示clearによってPROGRAM ECMが無効でも、raw記述子は保持する。
+    require_valid(
+        !requires_cas
+            || facts
+                .descriptors
+                .iter()
+                .any(|descriptor| descriptor.ca_pid != 0x1fff),
+        "casFacts.requiresCasMismatch",
+    )?;
+    require_valid(
+        requires_cas
+            || facts
+                .descriptors
+                .iter()
+                .all(|descriptor| descriptor.scope != "ES" || descriptor.ca_pid == 0x1fff),
+        "casFacts.requiresCasMismatch",
+    )?;
+    require_valid(
+        facts.descriptors.iter().all(|descriptor| {
             let scope_valid = match descriptor.scope.as_str() {
                 "PROGRAM" => descriptor.es_pid.is_none(),
                 "ES" => descriptor
@@ -357,7 +381,9 @@ fn valid_cas_facts(facts: &Option<CasFactsV1>, requires_cas: bool) -> bool {
                 && (0..=8191).contains(&descriptor.ca_pid)
                 && valid_hex(&descriptor.raw_descriptor_hex)
                 && descriptor.raw_descriptor_hex.len() <= 514
-        })
+        }),
+        "casFacts.descriptors.invalid",
+    )
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -857,12 +883,17 @@ pub fn build_program_provider_data(
             PROVIDER_SCHEMA_VERSION,
         );
     };
-    let Some(mut data) = program_data_from_request(request) else {
-        return failure_result(
-            "PROGRAM_REQUEST_INVALID",
-            "Program provider-data requestがschema v1の不変条件を満たしません".to_string(),
-            PROVIDER_SCHEMA_VERSION,
-        );
+    let mut data = match program_data_from_request(request) {
+        Ok(data) => data,
+        Err(reason) => {
+            return failure_result(
+                "PROGRAM_REQUEST_INVALID",
+                format!(
+                    "Program provider-data requestがschema v1の不変条件を満たしません: {reason}"
+                ),
+                PROVIDER_SCHEMA_VERSION,
+            )
+        }
     };
     register_schedule_detail_sources(&mut data, &observed_schedule, coverage);
     let mut retained_display = None;
@@ -1449,40 +1480,45 @@ pub fn decode_channel_provider_data(provider_data: &[u8]) -> String {
 
 fn program_data_from_request(
     request: ProgramProviderDataRequestV1,
-) -> Option<ProgramProviderDataV1> {
-    if request.schema != PROGRAM_REQUEST_SCHEMA_NAME
-        || request.schema_version != PROVIDER_SCHEMA_VERSION
-    {
-        return None;
-    }
-    if request.program_key.kind != "arib-event-v1" {
-        return None;
-    }
+) -> Result<ProgramProviderDataV1, &'static str> {
+    require_valid(request.schema == PROGRAM_REQUEST_SCHEMA_NAME, "schema")?;
+    require_valid(
+        request.schema_version == PROVIDER_SCHEMA_VERSION,
+        "schemaVersion",
+    )?;
+    require_valid(
+        request.program_key.kind == "arib-event-v1",
+        "programKey.kind",
+    )?;
     let descriptor_diagnostics =
         parse_descriptor_diagnostics(&request.diagnostics.descriptor_diagnostics_canonical_json)?;
     let series_extensions = match request.series_candidates_canonical_json.as_deref() {
         None => Vec::new(),
         Some(raw) => {
-            let candidates: Vec<SeriesV1> = serde_json::from_str(raw).ok()?;
-            if request.series.is_some()
-                || candidates.len() < 2
-                || !candidates.iter().all(valid_series)
-            {
-                return None;
+            let candidates: Vec<SeriesV1> = serde_json::from_str(raw)
+                .map_err(|_| "seriesCandidatesCanonicalJson.invalidJson")?;
+            require_valid(
+                request.series.is_none(),
+                "seriesCandidatesCanonicalJson.conflictsWithSeries",
+            )?;
+            require_valid(candidates.len() >= 2, "seriesCandidatesCanonicalJson.count")?;
+            for candidate in &candidates {
+                validate_series(candidate)?;
             }
             vec![RawProviderDataExtensionV1 {
                 key: "seriesDescriptorFacts".to_string(),
-                value: serde_json::to_value(candidates).ok()?,
+                value: serde_json::to_value(candidates)
+                    .map_err(|_| "seriesCandidatesCanonicalJson.serialization")?,
             }]
         }
     };
     // p/f otherと自他TSのscheduleは、対象サービスのPMTより先に届くことがある。
     let cas_facts = match request.cas_facts_canonical_json.as_deref() {
-        Some(raw) => serde_json::from_str(raw).ok()?,
+        Some(raw) => serde_json::from_str(raw).map_err(|_| "casFactsCanonicalJson.invalidJson")?,
         None if (0x4f..=0x6f).contains(&request.source.table_id) => {
             CasFactsV1::from(&crate::service_discovery::ServiceSemanticFacts::default())
         }
-        None => return None,
+        None => return Err("casFactsCanonicalJson.missing"),
     };
     let data = ProgramProviderDataV1 {
         schema: PROGRAM_SCHEMA_NAME.to_string(),
@@ -1508,7 +1544,10 @@ fn program_data_from_request(
         components: request.components,
         diagnostics: DiagnosticsV1 {
             descriptor_facts: match request.diagnostics.descriptor_facts_canonical_json {
-                Some(json) => Some(serde_json::from_str(&json).ok()?),
+                Some(json) => Some(
+                    serde_json::from_str(&json)
+                        .map_err(|_| "diagnostics.descriptorFactsCanonicalJson.invalidJson")?,
+                ),
                 None => None,
             },
             descriptor_diagnostics,
@@ -1529,7 +1568,8 @@ fn program_data_from_request(
         },
         extensions: serde_json::Map::new(),
     };
-    valid_program_provider_data(&data).then_some(data)
+    validate_program_provider_data(&data)?;
+    Ok(data)
 }
 
 fn channel_data_from_request(
@@ -1837,13 +1877,14 @@ fn serialize_channel_with_truncation_metadata(
     Ok(text)
 }
 
-fn parse_descriptor_diagnostics(text: &str) -> Option<Vec<DescriptorDiagnosticV1>> {
-    let items = serde_json::from_str::<Vec<DescriptorDiagnosticV1>>(text).ok()?;
-    if items.iter().all(valid_descriptor_diagnostic) {
-        Some(items)
-    } else {
-        None
-    }
+fn parse_descriptor_diagnostics(text: &str) -> Result<Vec<DescriptorDiagnosticV1>, &'static str> {
+    let items = serde_json::from_str::<Vec<DescriptorDiagnosticV1>>(text)
+        .map_err(|_| "diagnostics.descriptorDiagnosticsCanonicalJson.invalidJson")?;
+    require_valid(
+        items.iter().all(valid_descriptor_diagnostic),
+        "diagnostics.descriptorDiagnostics.invalid",
+    )?;
+    Ok(items)
 }
 
 fn valid_descriptor_diagnostic(item: &DescriptorDiagnosticV1) -> bool {
@@ -1881,49 +1922,85 @@ fn valid_section_scope(scope: &SectionScopeV1) -> bool {
         && bounded(scope.event_id, 65535)
 }
 
+// 入力値ではなく、既存の検証条件を識別する固定文字列だけを返す。
+fn require_valid(condition: bool, reason: &'static str) -> Result<(), &'static str> {
+    condition.then_some(()).ok_or(reason)
+}
+
 fn valid_program_provider_data(data: &ProgramProviderDataV1) -> bool {
-    data.schema == PROGRAM_SCHEMA_NAME
-        && data.schema_version == PROVIDER_SCHEMA_VERSION
-        && data.program_key.kind == "arib-event-v1"
-        && in_u16(data.program_key.original_network_id)
-        && in_u16(data.program_key.transport_stream_id)
-        && in_u16(data.program_key.service_id)
-        && in_u16(data.program_key.event_id)
-        && data.timing.start_utc_millis >= 0
-        && data.timing.duration_millis >= 0
-        && data
-            .timing
+    validate_program_provider_data(data).is_ok()
+}
+
+fn validate_program_provider_data(data: &ProgramProviderDataV1) -> Result<(), &'static str> {
+    require_valid(data.schema == PROGRAM_SCHEMA_NAME, "schema")?;
+    require_valid(
+        data.schema_version == PROVIDER_SCHEMA_VERSION,
+        "schemaVersion",
+    )?;
+    require_valid(data.program_key.kind == "arib-event-v1", "programKey.kind")?;
+    require_valid(
+        in_u16(data.program_key.original_network_id),
+        "programKey.originalNetworkId",
+    )?;
+    require_valid(
+        in_u16(data.program_key.transport_stream_id),
+        "programKey.transportStreamId",
+    )?;
+    require_valid(in_u16(data.program_key.service_id), "programKey.serviceId")?;
+    require_valid(in_u16(data.program_key.event_id), "programKey.eventId")?;
+    require_valid(data.timing.start_utc_millis >= 0, "timing.startUtcMillis")?;
+    require_valid(data.timing.duration_millis >= 0, "timing.durationMillis")?;
+    require_valid(
+        data.timing
             .start_utc_millis
             .checked_add(data.timing.duration_millis)
-            .is_some()
-        && data.cas_facts.is_some()
-        && data.source.pid >= 0
-        && data.source.pid <= 8191
-        && data.source.table_id >= 0
-        && data.source.table_id <= 255
-        && data.source.version >= 0
-        && data.source.version <= 31
-        && data.source.section_number >= 0
-        && data.source.section_number <= 255
-        && data.source.last_section_number >= data.source.section_number
-        && data.source.last_section_number <= 255
-        && !data.cas.source.is_empty()
-        && valid_cas_facts(&data.cas_facts, data.cas.requires_cas)
-        && data.ratings.iter().all(valid_rating)
-        && data.genres.iter().all(valid_genre)
-        && data.series.as_ref().map(valid_series).unwrap_or(true)
-        && data.event_groups.iter().all(valid_event_group)
-        && data.linkage.iter().all(valid_linkage)
-        && data
-            .free_ca_mode
+            .is_some(),
+        "timing.endOverflow",
+    )?;
+    require_valid(data.cas_facts.is_some(), "casFacts.missing")?;
+    require_valid((0..=8191).contains(&data.source.pid), "source.pid")?;
+    require_valid((0..=255).contains(&data.source.table_id), "source.tableId")?;
+    require_valid((0..=31).contains(&data.source.version), "source.version")?;
+    require_valid(
+        (0..=255).contains(&data.source.section_number),
+        "source.sectionNumber",
+    )?;
+    require_valid(
+        (data.source.section_number..=255).contains(&data.source.last_section_number),
+        "source.lastSectionNumber",
+    )?;
+    require_valid(!data.cas.source.is_empty(), "cas.source")?;
+    validate_cas_facts(&data.cas_facts, data.cas.requires_cas)?;
+    require_valid(data.ratings.iter().all(valid_rating), "ratings.invalid")?;
+    require_valid(data.genres.iter().all(valid_genre), "genres.invalid")?;
+    if let Some(series) = &data.series {
+        validate_series(series)?;
+    }
+    require_valid(
+        data.event_groups.iter().all(valid_event_group),
+        "eventGroups.invalid",
+    )?;
+    require_valid(data.linkage.iter().all(valid_linkage), "linkage.invalid")?;
+    require_valid(
+        data.free_ca_mode
             .as_ref()
             .map(valid_free_ca_mode)
-            .unwrap_or(true)
-        && data.short_events.iter().all(valid_short_event)
-        && data.extended_texts.iter().all(valid_extended_text)
-        && data.extended_items.iter().all(valid_extended_item)
-        && data
-            .schedule_detail_sources
+            .unwrap_or(true),
+        "freeCaMode.invalid",
+    )?;
+    require_valid(
+        data.short_events.iter().all(valid_short_event),
+        "shortEvents.invalid",
+    )?;
+    require_valid(
+        data.extended_texts.iter().all(valid_extended_text),
+        "extendedTexts.invalid",
+    )?;
+    for item in &data.extended_items {
+        validate_extended_item(item)?;
+    }
+    require_valid(
+        data.schedule_detail_sources
             .iter()
             .flatten()
             .all(|(key, source)| {
@@ -1935,25 +2012,36 @@ fn valid_program_provider_data(data: &ProgramProviderDataV1) -> bool {
                             && source.languages_not_withdrawn.is_empty()
                             && source.undecoded_languages.is_empty()
                     }
-            })
-        && valid_components(&data.components)
-        && data
-            .diagnostics
+            }),
+        "scheduleDetailSources.invalid",
+    )?;
+    validate_components(&data.components)?;
+    require_valid(
+        data.diagnostics
             .descriptor_facts
             .as_ref()
             .map(valid_descriptor_facts)
-            .unwrap_or(true)
-        && data
-            .diagnostics
+            .unwrap_or(true),
+        "diagnostics.descriptorFacts.invalid",
+    )?;
+    require_valid(
+        data.diagnostics
             .descriptor_diagnostics
             .iter()
-            .all(valid_descriptor_diagnostic)
-        && data.diagnostics.publish_diagnostics.is_empty()
-        && data
-            .diagnostics
+            .all(valid_descriptor_diagnostic),
+        "diagnostics.descriptorDiagnostics.invalid",
+    )?;
+    require_valid(
+        data.diagnostics.publish_diagnostics.is_empty(),
+        "diagnostics.publishDiagnostics.notEmpty",
+    )?;
+    require_valid(
+        data.diagnostics
             .parser_diagnostics
             .iter()
-            .all(valid_diagnostic_item)
+            .all(valid_diagnostic_item),
+        "diagnostics.parserDiagnostics.invalid",
+    )
 }
 
 fn valid_channel_provider_data(data: &ChannelProviderDataV1) -> bool {
@@ -2028,16 +2116,32 @@ fn valid_genre(v: &GenreV1) -> bool {
         && (0..=255).contains(&v.user_nibble)
         && nonempty(&v.parse_status)
 }
-fn valid_series(v: &SeriesV1) -> bool {
-    in_u16(v.series_id)
-        && (0..=15).contains(&v.repeat_label)
-        && (0..=7).contains(&v.program_pattern)
-        && v.expire_date_valid == v.expire_date.is_some()
-        && v.expire_date.map(in_u16).unwrap_or(true)
-        && (0..=4095).contains(&v.episode_number)
-        && (0..=4095).contains(&v.last_episode_number)
-        && nonempty(&v.parse_status)
+fn validate_series(v: &SeriesV1) -> Result<(), &'static str> {
+    require_valid(in_u16(v.series_id), "series.seriesId")?;
+    require_valid((0..=15).contains(&v.repeat_label), "series.repeatLabel")?;
+    require_valid(
+        (0..=7).contains(&v.program_pattern),
+        "series.programPattern",
+    )?;
+    require_valid(
+        v.expire_date_valid == v.expire_date.is_some(),
+        "series.expireDateValidityMismatch",
+    )?;
+    require_valid(
+        v.expire_date.map(in_u16).unwrap_or(true),
+        "series.expireDate",
+    )?;
+    require_valid(
+        (0..=4095).contains(&v.episode_number),
+        "series.episodeNumber",
+    )?;
+    require_valid(
+        (0..=4095).contains(&v.last_episode_number),
+        "series.lastEpisodeNumber",
+    )?;
+    require_valid(nonempty(&v.parse_status), "series.parseStatus")
 }
+
 fn valid_event_group_reference(v: &EventGroupReferenceV1) -> bool {
     in_u16(v.service_id) && in_u16(v.event_id)
 }
@@ -2080,11 +2184,15 @@ fn valid_short_event(v: &ShortEventV1) -> bool {
 fn valid_extended_text(v: &ExtendedTextV1) -> bool {
     valid_iso639(&v.language_code) && nonempty(&v.parse_status)
 }
-fn valid_extended_item(v: &ExtendedItemV1) -> bool {
-    valid_iso639(&v.language_code)
-        && (nonempty(&v.description) || nonempty(&v.text))
-        && nonempty(&v.parse_status)
+fn validate_extended_item(v: &ExtendedItemV1) -> Result<(), &'static str> {
+    require_valid(valid_iso639(&v.language_code), "extendedItems.languageCode")?;
+    require_valid(
+        nonempty(&v.description) || nonempty(&v.text),
+        "extendedItems.emptyContent",
+    )?;
+    require_valid(nonempty(&v.parse_status), "extendedItems.parseStatus")
 }
+
 fn valid_diagnostic_item(v: &DiagnosticItemV1) -> bool {
     nonempty(&v.code) && nonempty(&v.message)
 }
@@ -2097,12 +2205,25 @@ fn valid_optional_u16(v: Option<i64>) -> bool {
 fn valid_optional_iso639(v: &Option<String>) -> bool {
     v.as_deref().map(valid_iso639).unwrap_or(true)
 }
-fn valid_components(v: &ComponentsV1) -> bool {
-    v.video.iter().all(valid_video_component)
-        && v.audio.iter().all(valid_audio_component)
-        && v.subtitle.iter().all(valid_subtitle_component)
-        && v.data.iter().all(valid_data_component)
+fn validate_components(v: &ComponentsV1) -> Result<(), &'static str> {
+    require_valid(
+        v.video.iter().all(valid_video_component),
+        "components.video.invalid",
+    )?;
+    require_valid(
+        v.audio.iter().all(valid_audio_component),
+        "components.audio.invalid",
+    )?;
+    require_valid(
+        v.subtitle.iter().all(valid_subtitle_component),
+        "components.subtitle.invalid",
+    )?;
+    require_valid(
+        v.data.iter().all(valid_data_component),
+        "components.data.invalid",
+    )
 }
+
 fn valid_video_component(v: &VideoComponentV1) -> bool {
     valid_optional_es_pid(v.es_pid)
         && valid_optional_u8(v.stream_type)
@@ -3731,6 +3852,242 @@ mod provider_data_tests {
         value
     }
 
+    fn assert_program_request_reason(request: &serde_json::Value, reason: &str) {
+        let result = build_program_provider_data(&request.to_string(), None);
+        assert_eq!(
+            result,
+            ProviderDataResult {
+                success: false,
+                description_merge: None,
+                json: String::new(),
+                schema_version: 1,
+                truncated: false,
+                diagnostics_dropped_count: 0,
+                error_code: "PROGRAM_REQUEST_INVALID".to_string(),
+                error_message: format!(
+                    "Program provider-data requestがschema v1の不変条件を満たしません: {reason}"
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn program_request_reports_conversion_failure_without_input_values() {
+        use serde_json::json;
+        let valid = minimal_program_request_value();
+        let cases = [
+            ("/schema", json!("not-the-schema"), "schema"),
+            ("/schemaVersion", json!(2), "schemaVersion"),
+            ("/programKey/kind", json!("not-the-kind"), "programKey.kind"),
+            (
+                "/diagnostics/descriptorDiagnosticsCanonicalJson",
+                json!("not-json"),
+                "diagnostics.descriptorDiagnosticsCanonicalJson.invalidJson",
+            ),
+            (
+                "/casFactsCanonicalJson",
+                json!("not-json"),
+                "casFactsCanonicalJson.invalidJson",
+            ),
+            (
+                "/casFactsCanonicalJson",
+                json!(null),
+                "casFactsCanonicalJson.missing",
+            ),
+        ];
+        for (pointer, value, reason) in cases {
+            let mut request = valid.clone();
+            *request.pointer_mut(pointer).unwrap() = value;
+            assert_program_request_reason(&request, reason);
+        }
+        let mut request = valid.clone();
+        request["seriesCandidatesCanonicalJson"] = json!("not-json");
+        assert_program_request_reason(&request, "seriesCandidatesCanonicalJson.invalidJson");
+        request["seriesCandidatesCanonicalJson"] = json!("[]");
+        assert_program_request_reason(&request, "seriesCandidatesCanonicalJson.count");
+
+        let series = json!({
+            "seriesId": 0x1234, "repeatLabel": 2, "programPattern": 3,
+            "expireDateValid": true, "expireDate": 0xe123, "episodeNumber": 3,
+            "lastEpisodeNumber": 12, "name": "シリーズ", "parseStatus": "OK",
+        });
+        request["series"] = series.clone();
+        request["seriesCandidatesCanonicalJson"] =
+            json!(json!([series.clone(), series.clone()]).to_string());
+        assert_program_request_reason(
+            &request,
+            "seriesCandidatesCanonicalJson.conflictsWithSeries",
+        );
+        request["series"] = json!(null);
+        assert!(build_program_provider_data(&request.to_string(), None).success);
+        let mut invalid_series = series.clone();
+        invalid_series["expireDateValid"] = json!(false);
+        request["seriesCandidatesCanonicalJson"] =
+            json!(json!([series, invalid_series]).to_string());
+        assert_program_request_reason(&request, "series.expireDateValidityMismatch");
+
+        let mut request = valid.clone();
+        request["diagnostics"]["descriptorFactsCanonicalJson"] = json!("not-json");
+        assert_program_request_reason(
+            &request,
+            "diagnostics.descriptorFactsCanonicalJson.invalidJson",
+        );
+        let mut diagnostic: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/descriptor_diagnostic_v1/malformed_length.json"
+        ))
+        .unwrap();
+        diagnostic["code"] = json!("");
+        let mut request = valid;
+        request["diagnostics"]["descriptorDiagnosticsCanonicalJson"] =
+            json!(json!([diagnostic]).to_string());
+        assert_program_request_reason(&request, "diagnostics.descriptorDiagnostics.invalid");
+    }
+
+    #[test]
+    fn program_request_reports_first_failed_validation_condition() {
+        use serde_json::json;
+        let valid = minimal_program_request_value();
+        let cases = [
+            (
+                "/programKey/originalNetworkId",
+                json!(-1),
+                "programKey.originalNetworkId",
+            ),
+            (
+                "/programKey/transportStreamId",
+                json!(65536),
+                "programKey.transportStreamId",
+            ),
+            (
+                "/programKey/serviceId",
+                json!(65536),
+                "programKey.serviceId",
+            ),
+            ("/programKey/eventId", json!(-1), "programKey.eventId"),
+            ("/timing/startUtcMillis", json!(-1), "timing.startUtcMillis"),
+            ("/timing/durationMillis", json!(-1), "timing.durationMillis"),
+            (
+                "/timing/startUtcMillis",
+                json!(i64::MAX),
+                "timing.endOverflow",
+            ),
+            ("/source/pid", json!(8192), "source.pid"),
+            ("/source/tableId", json!(256), "source.tableId"),
+            ("/source/version", json!(32), "source.version"),
+            ("/source/sectionNumber", json!(256), "source.sectionNumber"),
+            (
+                "/source/lastSectionNumber",
+                json!(-1),
+                "source.lastSectionNumber",
+            ),
+            ("/cas/source", json!(""), "cas.source"),
+            (
+                "/ratings",
+                json!([{"countryCode":"", "rawRatingByte":0, "parseStatus":"OK"}]),
+                "ratings.invalid",
+            ),
+            (
+                "/genres",
+                json!([{"level1":16, "level2":0, "userNibble":0, "aribName":"", "parseStatus":"OK"}]),
+                "genres.invalid",
+            ),
+            (
+                "/eventGroups",
+                json!([{"groupType":16, "events":[], "otherNetworkEvents":[], "privateDataHex":"", "parseStatus":"OK"}]),
+                "eventGroups.invalid",
+            ),
+            (
+                "/linkage",
+                json!([{"originalNetworkId":-1, "transportStreamId":1, "serviceId":1, "linkageType":1, "privateDataPrefixHex":"", "parseStatus":"OK"}]),
+                "linkage.invalid",
+            ),
+            ("/freeCaMode/raw", json!(2), "freeCaMode.invalid"),
+            (
+                "/shortEvents",
+                json!([{"languageCode":"", "title":"", "text":"", "parseStatus":"OK"}]),
+                "shortEvents.invalid",
+            ),
+            (
+                "/extendedTexts",
+                json!([{"languageCode":"", "text":"", "parseStatus":"OK"}]),
+                "extendedTexts.invalid",
+            ),
+            (
+                "/components/video",
+                json!([{"parseStatus":"OK"}]),
+                "components.video.invalid",
+            ),
+            (
+                "/components/audio",
+                json!([{"parseStatus":"OK"}]),
+                "components.audio.invalid",
+            ),
+            (
+                "/components/subtitle",
+                json!([{"captionServiceKind":"subtitle", "parseStatus":"OK"}]),
+                "components.subtitle.invalid",
+            ),
+            (
+                "/components/data",
+                json!([{"parseStatus":"OK"}]),
+                "components.data.invalid",
+            ),
+            (
+                "/cas/requiresCas",
+                json!(true),
+                "casFacts.requiresCasMismatch",
+            ),
+            (
+                "/diagnostics/publishDiagnostics",
+                json!([{"code":"unexpected","message":"unexpected","severity":null}]),
+                "diagnostics.publishDiagnostics.notEmpty",
+            ),
+            (
+                "/diagnostics/parserDiagnostics",
+                json!([{"code":"","message":"unexpected","severity":null}]),
+                "diagnostics.parserDiagnostics.invalid",
+            ),
+        ];
+        for (pointer, value, reason) in cases {
+            let mut request = valid.clone();
+            *request.pointer_mut(pointer).unwrap() = value;
+            assert_program_request_reason(&request, reason);
+        }
+        // 変換時の拒否は最終validatorより前に発生し、その後はvalidatorの順序に従う。
+        let mut request = valid;
+        request["source"]["lastSectionNumber"] = json!(-1);
+        request["cas"]["requiresCas"] = json!(true);
+        assert_program_request_reason(&request, "source.lastSectionNumber");
+        request["casFactsCanonicalJson"] = json!("not-json");
+        assert_program_request_reason(&request, "casFactsCanonicalJson.invalidJson");
+    }
+
+    #[test]
+    fn program_request_distinguishes_empty_extended_item_from_valid_detail() {
+        use serde_json::json;
+        let mut request = minimal_program_request_value();
+        request["extendedItems"] = json!([{
+            "languageCode": "jpn", "description": "", "text": "本文", "parseStatus": "OK"
+        }]);
+        let valid = build_program_provider_data(&request.to_string(), None);
+        assert!(valid.success, "{}", valid.error_message);
+        assert!(valid.error_message.is_empty());
+        let canonical: serde_json::Value = serde_json::from_str(&valid.json).unwrap();
+        assert_eq!(canonical["extendedItems"], request["extendedItems"]);
+
+        // trim済みの空項目は従来どおり拒否し、原因だけを識別できる。
+        request["extendedItems"][0]["text"] = json!("");
+        assert_program_request_reason(&request, "extendedItems.emptyContent");
+        request["extendedItems"][0]["languageCode"] = json!("invalid-language");
+        assert_program_request_reason(&request, "extendedItems.languageCode");
+        request["extendedItems"][0]["languageCode"] = json!("jpn");
+        // この変更では記述子のtrim処理やprovider-dataの受理条件を変更しない。
+        request["extendedItems"][0]["text"] = json!(" ");
+        assert!(build_program_provider_data(&request.to_string(), None).success);
+        request["extendedItems"][0]["parseStatus"] = json!("");
+        assert_program_request_reason(&request, "extendedItems.parseStatus");
+    }
+
     #[test]
     fn actual_pf_channel_and_stored_programs_require_cas_evidence() {
         let mut program = minimal_program_request_value();
@@ -3868,6 +4225,7 @@ mod provider_data_tests {
         let invalid = build_program_provider_data(&request.to_string(), None);
         assert!(!invalid.success);
         assert_eq!(invalid.error_code, "PROGRAM_REQUEST_INVALID");
+        assert_program_request_reason(&request, "series.expireDateValidityMismatch");
     }
 
     #[test]
@@ -3878,7 +4236,7 @@ mod provider_data_tests {
             text: "本文".to_string(),
             parse_status: "OK".to_string(),
         };
-        assert!(valid_extended_item(&item));
+        assert_eq!(validate_extended_item(&item), Ok(()));
     }
 
     #[test]
