@@ -1,7 +1,5 @@
 use maleicacid_tuner_hal2_descrambler::CasKeyReference;
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use maleicacid_tuner_hal2_descrambler::DescramblerKeySlot;
@@ -65,8 +63,6 @@ struct DescramblerKeySlotState {
 pub struct DescramblerKeyTable {
     slots: BTreeMap<DescramblerKeyToken, DescramblerKeySlotState>,
     next_slot: u64,
-    #[cfg(test)]
-    expired: BTreeSet<DescramblerKeyToken>,
 }
 
 impl Default for DescramblerKeyTable {
@@ -74,8 +70,6 @@ impl Default for DescramblerKeyTable {
         Self {
             slots: BTreeMap::new(),
             next_slot: 1,
-            #[cfg(test)]
-            expired: BTreeSet::new(),
         }
     }
 }
@@ -83,7 +77,7 @@ impl Default for DescramblerKeyTable {
 impl DescramblerKeyTable {
     #[cfg(test)]
     pub(crate) fn has_token_resolution_state(&self) -> bool {
-        !self.slots.is_empty() || !self.expired.is_empty()
+        !self.slots.is_empty()
     }
 
     pub(crate) fn publish(
@@ -167,10 +161,6 @@ impl DescramblerKeyTable {
         &mut self,
         token: &DescramblerKeyToken,
     ) -> Result<DescramblerKeySlotId, DescramblerKeyLookupError> {
-        #[cfg(test)]
-        if self.expired.contains(token) {
-            return Err(DescramblerKeyLookupError::ExpiredToken);
-        }
         let state = self
             .slots
             .get_mut(token)
@@ -201,13 +191,7 @@ impl DescramblerKeyTable {
             state.refcount == 0
         };
         if remove {
-            #[cfg(test)]
-            let expired = self.slots.get(token).is_some_and(|state| state.expired);
             self.slots.remove(token);
-            #[cfg(test)]
-            if expired {
-                self.expired.insert(token.clone());
-            }
         }
         Ok(())
     }
@@ -253,7 +237,6 @@ pub(crate) mod tests {
             token: DescramblerKeyToken,
             slot: DescramblerKeySlotId,
         ) {
-            self.expired.remove(&token);
             self.slots.insert(
                 token,
                 DescramblerKeySlotState {
@@ -269,12 +252,9 @@ pub(crate) mod tests {
             if let Some(state) = self.slots.get_mut(token) {
                 if state.refcount == 0 {
                     self.slots.remove(token);
-                    self.expired.insert(token.clone());
                 } else {
                     state.expired = true;
                 }
-            } else {
-                self.expired.insert(token.clone());
             }
         }
 

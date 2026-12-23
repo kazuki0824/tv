@@ -414,10 +414,10 @@ class AribCaptionController(
         broadcastTimedPesScheduler.cancelAll()
         boundaries.clear()
         displayedFrameToken = null
+        postClear()
         renderer?.flush()
         renderer?.close()
         renderer = null
-        postClear()
         ensureRenderer()
     }
 
@@ -700,9 +700,6 @@ class AribCaptionController(
                 presentationEpoch,
                 cleanup = {
                     SectionFilterPolicy.completeCleanup(
-                        { cancelScheduledBoundary() },
-                        { broadcastTimedPesScheduler.cancelAll() },
-                        { boundaries.clear() },
                         { renderer?.flush() },
                         {
                             renderer?.close()
@@ -710,7 +707,18 @@ class AribCaptionController(
                         },
                     )
                 },
-                clear = { mainHandler.post { overlayView.clearCaptionLayer(overlayLayerId) } },
+                clear = {
+                    SectionFilterPolicy.completeCleanup(
+                        { cancelScheduledBoundary() },
+                        { broadcastTimedPesScheduler.cancelAll() },
+                        { boundaries.clear() },
+                        {
+                            check(mainHandler.post { overlayView.clearCaptionLayer(overlayLayerId) }) {
+                                "字幕表示消去を配送できません"
+                            }
+                        },
+                    )
+                },
                 shutdown = { executor.shutdownNow() },
             )
         }
@@ -725,7 +733,7 @@ class AribCaptionController(
             shutdown: () -> Unit,
         ) {
             presentationEpoch.set(EXHAUSTED_PRESENTATION_EPOCH)
-            SectionFilterPolicy.completeCleanup(cleanup, clear)
+            SectionFilterPolicy.completeCleanup(clear, cleanup)
             shutdown()
         }
 
