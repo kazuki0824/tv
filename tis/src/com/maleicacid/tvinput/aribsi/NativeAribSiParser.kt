@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
@@ -96,6 +97,16 @@ class NativeAribSiParser : AutoCloseable {
                 "native PMT PID が範囲外です index=$index"
             }
         }
+    }
+
+    @Synchronized
+    internal fun pmtPidFromCurrentPat(
+        key: ServiceKey,
+        section: ByteArray,
+    ): CurrentPatPmtPid {
+        check(handle != 0L) { "ネイティブ解析器は終了済みです" }
+        return nativePmtPidFromCurrentPat(handle, key.transportStreamId, key.serviceId, section)
+            ?: throw NativeSiException("JNI_OUTPUT", "JNIが先行PMTの判定を返しませんでした")
     }
 
     fun setDiscoveryProfile(profile: Int) {
@@ -304,6 +315,13 @@ class NativeAribSiParser : AutoCloseable {
     private external fun nativeTrySiCollectionSnapshotTyped(handle: Long): SiCollectionSnapshotDto?
 
     private external fun nativeSnapshotPmtPidsForSectionFilters(handle: Long): IntArray?
+
+    private external fun nativePmtPidFromCurrentPat(
+        handle: Long,
+        tsid: Int,
+        serviceId: Int,
+        section: ByteArray,
+    ): CurrentPatPmtPid?
 
     private external fun nativeDecodeAribString(bytes: ByteArray): String?
 

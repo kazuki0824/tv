@@ -25,11 +25,14 @@ import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.CaMetadata
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.NativeSiException
+import com.maleicacid.tvinput.aribsi.NativeSiFailureReason
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiIngestResult
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
+import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
@@ -426,6 +429,11 @@ class TunerController(
     // 直近のSDK frontend type要求（scan/tune実行前にも記録）。実リースの取得事実ではない。
     private var frontendLeaseType: Int? = null
     private var currentTune: ResolvedChannel? = null
+    private var frontendLocked = false
+    private var frontendLockInterrupted = false
+    private var sameTransportPmtWarmup = false
+    private var attemptedEarlyPmtPid: TsPid? = null
+    private var earlyPmtPid: TsPid? = null
 
     @Volatile private var tuneAccepted = false
 
@@ -630,11 +638,22 @@ class TunerController(
     ) {
         if (!tuneAccepted || generation != tuneGeneration || currentTune == null) return
         when {
-            isSignalUnavailableTuneEvent(event) -> playbackPipeline.stop()
-            event == OnTuneEventListener.SIGNAL_LOCKED -> Unit
-            else -> return
+            isSignalUnavailableTuneEvent(event) -> {
+                frontendLocked = false
+                frontendLockInterrupted = true
+                sameTransportPmtWarmup = false
+                SectionFilterPolicy.completeCleanup(
+                    { playbackPipeline.stop() },
+                    { onTuneEventCallback?.invoke(generation, event) },
+                    { closeEarlyPmtFilter() },
+                )
+            }
+
+            event == OnTuneEventListener.SIGNAL_LOCKED -> {
+                frontendLocked = true
+                onTuneEventCallback?.invoke(generation, event)
+            }
         }
-        onTuneEventCallback?.invoke(generation, event)
     }
 
     fun setSurface(surface: Surface?) {
@@ -1167,6 +1186,7 @@ class TunerController(
         if (tunerCloseFailure != null) {
             return TuneOutcome(false, Tuner.RESULT_UNKNOWN_ERROR, channel, tuneGeneration, "Tuner.close失敗後は資源解放未確定のため再選局不可")
         }
+        val warmup = canWarmPmtForSameTransport(channel)
         resetBeforeTune()
         val tunerInstance =
             availableTuner()
@@ -1213,6 +1233,7 @@ class TunerController(
         return if (result == Tuner.RESULT_SUCCESS) {
             initializeAcceptedTune(channel, nextGeneration, eitPfActualOnly)
             if (tuneAccepted) {
+                sameTransportPmtWarmup = warmup
                 TuneOutcome(true, result, channel, tuneGeneration)
             } else {
                 // 世代を有効にしなかった場合は、走査側の世代終了処理に入らない。
@@ -1238,6 +1259,82 @@ class TunerController(
         }
     }
 
+    private fun canWarmPmtForSameTransport(next: ResolvedChannel): Boolean {
+        val previous = currentTune ?: return false
+        return tuneAccepted && frontendLocked && !frontendLockInterrupted &&
+            previous.uri != null && next.uri != null && samePhysicalTransport(previous, next)
+    }
+
+    private fun samePhysicalTransport(
+        previous: ResolvedChannel,
+        next: ResolvedChannel,
+    ): Boolean =
+        previous.inputId == next.inputId &&
+            previous.deliverySystem == next.deliverySystem &&
+            previous.frequencyHz == next.frequencyHz &&
+            previous.streamSelector == next.streamSelector &&
+            previous.physicalChannel == next.physicalChannel &&
+            previous.backendHint == next.backendHint &&
+            previous.satelliteBand == next.satelliteBand &&
+            previous.serviceKey.originalNetwork == next.serviceKey.originalNetwork &&
+            previous.serviceKey.transportStream == next.serviceKey.transportStream
+
+    @Suppress("TooGenericExceptionCaught")
+    private fun closeEarlyPmtFilter() {
+        val pid = earlyPmtPid ?: return
+        earlyPmtPid = null
+        try {
+            closeSectionFilterOnController(pid)
+        } catch (failure: RuntimeException) {
+            // 返却できなかったhandleだけがregistryに残り、通常の資源回収が再度処理する。
+            Log.w(
+                LogTags.TIS,
+                "先行PMTの停止・返却に失敗しました pid=$pid generation=$tuneGeneration retained=${pid in sectionFilterHandles}",
+                failure,
+            )
+        }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    private fun updateEarlyPmtFilterAfterPat(section: ByteArray) {
+        val update =
+            try {
+                currentTune
+                    ?.serviceKey
+                    ?.takeIf { sameTransportPmtWarmup }
+                    ?.let { sectionIngestController?.pmtPidFromCurrentPat(it, section) }
+            } catch (failure: NativeSiException) {
+                if (failure.reason != NativeSiFailureReason.JNI_INPUT &&
+                    failure.reason != NativeSiFailureReason.JNI_OUTPUT
+                ) {
+                    throw failure
+                }
+                Log.w(LogTags.TIS, "先行PMT PIDを照会できません generation=$tuneGeneration", failure)
+                CurrentPatPmtPid.Current(null)
+            }
+        val currentPid =
+            when (update) {
+                null, CurrentPatPmtPid.IgnoredOlderVersion, CurrentPatPmtPid.IgnoredNonConformingPat -> return
+                is CurrentPatPmtPid.Current -> update.pid
+            }
+        val pid = currentPid?.let(::TsPid)?.takeUnless { it in initialSectionPids || it in eitLayerPids }
+        if (earlyPmtPid != pid) closeEarlyPmtFilter()
+        val previousAttempt = attemptedEarlyPmtPid
+        attemptedEarlyPmtPid = pid
+        if (pid == null || pid == previousAttempt || pid in dynamicPmtPids) return
+        // 新世代の完成PATから対象SIDのPIDを取得した場合だけ受信を先行する。
+        try {
+            val handle =
+                SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
+                    createSectionFilter(pid, tuneGeneration, allowEitYield = false)
+                }
+            if (handle.isOpen) earlyPmtPid = pid
+        } catch (failure: RuntimeException) {
+            // 初期化失敗後も未返却のhandleは既存registryに残す。PATの通常通知は続ける。
+            Log.w(LogTags.TIS, "先行PMTを開始できません pid=$pid generation=$tuneGeneration", failure)
+        }
+    }
+
     private fun nextTuneGenerationOrFence(): Long =
         try {
             RuntimeIdentity.nextLong(tuneGeneration, "tuner選局generation")
@@ -1248,6 +1345,11 @@ class TunerController(
         }
 
     private fun invalidateTuneOnController() {
+        frontendLocked = false
+        frontendLockInterrupted = false
+        sameTransportPmtWarmup = false
+        attemptedEarlyPmtPid = null
+        earlyPmtPid = null
         currentTune = null
         tuneAccepted = false
         clearCaptionInputs()
@@ -1399,6 +1501,7 @@ class TunerController(
         tunerInstance: Tuner,
         pid: TsPid,
         callback: FilterCallback,
+        allowEitYield: Boolean,
     ): Filter? {
         fun open() =
             beginSetupSdkOperation {
@@ -1413,6 +1516,7 @@ class TunerController(
 
         // SDKのopen結果だけを受付の正本とし、実際の失敗時だけ低優先EITを解放して一度再要求する。
         var filter = open()
+        if (!allowEitYield) return filter
         val canYield = filter == null && tuneAccepted && !isSetupCancelled()
         if (canYield && releaseLowerPriorityEit(pid)) {
             filter = open()
@@ -1431,9 +1535,10 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
         requiredAtTune: Boolean = false,
+        allowEitYield: Boolean = true,
         retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle {
-        sectionPidsDeniedByTuner.remove(pid)
+        if (allowEitYield) sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
         val artifacts = mutableListOf<SectionFilterArtifact>()
         val handle = TunerSectionFilterHandle(pid, artifacts, generation)
@@ -1487,7 +1592,7 @@ class TunerController(
                 sectionFilterOpenInFlight = true
                 val filter =
                     try {
-                        openSectionFilterObject(tunerInstance, pid, callback)?.also {
+                        openSectionFilterObject(tunerInstance, pid, callback, allowEitYield)?.also {
                             artifacts += SectionFilterArtifact(it)
                             hasSectionFilterLease = true
                         }
@@ -1823,6 +1928,15 @@ class TunerController(
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         var releasedFilter = false
+        if (pmtPids.isNotEmpty()) {
+            sameTransportPmtWarmup = false
+            if (earlyPmtPid in pmtPids) {
+                // 通常の要求に引き継ぐ。所有済みhandleはopenOwnedFilterが再使用する。
+                earlyPmtPid = null
+            } else {
+                closeEarlyPmtFilter()
+            }
+        }
         SectionFilterPolicy.completeCleanup(
             {
                 if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) {
@@ -2103,7 +2217,13 @@ class TunerController(
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
             pid,
-            if (pid in eitLayerPids && sectionFilterHandles[pid]?.isOpen == true) setOf(pid) else initialSectionPids + dynamicPmtPids,
+            if (pid in eitLayerPids &&
+                sectionFilterHandles[pid]?.isOpen == true
+            ) {
+                setOf(pid)
+            } else {
+                initialSectionPids + dynamicPmtPids + listOfNotNull(earlyPmtPid)
+            },
             dynamicEcmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             dynamicEmmPids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen == true },
             onSi = {
@@ -2114,7 +2234,10 @@ class TunerController(
                 var registrationSnapshot: ServiceRegistrationSnapshot? = null
                 if (accepted) {
                     // SDKの一時的なopen拒否に限り、PATの再送を契機に必須PMTを再要求する。
-                    if (pid == TsPid.PAT) failedDynamicPmtPids.removeAll(sectionPidsDeniedByTuner)
+                    if (pid == TsPid.PAT) {
+                        failedDynamicPmtPids.removeAll(sectionPidsDeniedByTuner)
+                        updateEarlyPmtFilterAfterPat(section)
+                    }
                     if (pid == WellKnownSectionPid.TDT) {
                         sectionIngestController?.broadcastClockSnapshot()?.let { fact ->
                             updateBroadcastClockAuthority(
