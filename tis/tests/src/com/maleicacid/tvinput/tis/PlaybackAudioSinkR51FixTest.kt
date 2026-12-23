@@ -69,7 +69,7 @@ class PlaybackAudioSinkR51FixTest {
         check(PlaybackPipeline.audioTrackDualMonoMode(PlaybackPipeline.DualMonoPresentation.MAIN_SUB) == AudioTrack.DUAL_MONO_MODE_LR)
         check(
             PlaybackPipeline.PcmChannelMaskPolicy.canonicalForCount(3) ==
-                (android.media.AudioFormat.CHANNEL_OUT_STEREO or android.media.AudioFormat.CHANNEL_OUT_FRONT_CENTER),
+                (android.media.AudioFormat.CHANNEL_OUT_STEREO or android.media.AudioFormat.CHANNEL_OUT_LOW_FREQUENCY),
         )
         check(PlaybackPipeline.PcmChannelMaskPolicy.canonicalForCount(4) == android.media.AudioFormat.CHANNEL_OUT_QUAD)
         check(

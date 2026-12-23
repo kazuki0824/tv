@@ -473,21 +473,34 @@ mod tests {
     }
 
     #[test]
-    fn record_sc_type_none_requires_sc_index_zero_union_arm() {
-        assert_eq!(
-            validate_record_index_settings(
-                0,
-                RECORD_SC_TYPE_NONE,
-                &DemuxFilterScIndexMask::ScIndex(0),
+    fn record_sc_type_none_accepts_zero_mask_regardless_of_union_arm() {
+        for (zero, nonzero) in [
+            (
+                DemuxFilterScIndexMask::ScIndex(0),
+                DemuxFilterScIndexMask::ScIndex(1),
             ),
-            Ok(0)
-        );
-        assert!(validate_record_index_settings(
-            0,
-            RECORD_SC_TYPE_NONE,
-            &DemuxFilterScIndexMask::ScAvc(0),
-        )
-        .is_err());
+            (
+                DemuxFilterScIndexMask::ScAvc(0),
+                DemuxFilterScIndexMask::ScAvc(1),
+            ),
+            (
+                DemuxFilterScIndexMask::ScHevc(0),
+                DemuxFilterScIndexMask::ScHevc(1),
+            ),
+            (
+                DemuxFilterScIndexMask::ScVvc(0),
+                DemuxFilterScIndexMask::ScVvc(1),
+            ),
+        ] {
+            assert_eq!(
+                validate_record_index_settings(0, RECORD_SC_TYPE_NONE, &zero),
+                Ok(0)
+            );
+            assert!(matches!(
+                validate_record_index_settings(0, RECORD_SC_TYPE_NONE, &nonzero),
+                Err(HalError::InvalidArgument { .. })
+            ));
+        }
     }
 
     #[test]

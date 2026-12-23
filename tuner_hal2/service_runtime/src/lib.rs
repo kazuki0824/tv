@@ -484,7 +484,7 @@ mod tests {
     fn available_frontend_is_advertised() {
         let mut runtime = TunerServiceRuntime::new();
         let outcome = runtime.boot_from_probe_results([available(
-            1_000_000,
+            1,
             FrontendBackendKind::Px4CharDevice,
             FrontendSystem::IsdbT,
             "/dev/px4video0",
@@ -495,17 +495,15 @@ mod tests {
         assert_eq!(runtime.state(), ServiceState::Ready);
         assert_eq!(
             runtime.registry().frontend_ids(),
-            vec![FrontendRuntimeId(1_000_000)]
+            vec![FrontendRuntimeId(1)]
         );
         assert!(runtime
             .registry()
-            .frontend_runtime(FrontendRuntimeId(1_000_000))
+            .frontend_runtime(FrontendRuntimeId(1))
             .is_some());
         assert!(matches!(
             runtime
-                .execute_root_query(RootQueryRequest::FrontendInfo {
-                    frontend_id: 1_000_000,
-                })
+                .execute_root_query(RootQueryRequest::FrontendInfo { frontend_id: 1 })
                 .unwrap(),
             RootQueryResponse::FrontendInfo(snapshot)
                 if snapshot.capability.scalar.min_frequency_hz == 110_642_857
@@ -1544,7 +1542,7 @@ mod tests {
     fn externally_powered_isdbs_frontend_does_not_publish_an_lnb_endpoint() {
         let mut runtime = TunerServiceRuntime::new();
         let outcome = runtime.boot_from_probe_results([available(
-            1_020_001,
+            2,
             FrontendBackendKind::Px4CharDevice,
             FrontendSystem::IsdbS,
             "/dev/pxmlt5video0",
@@ -1552,7 +1550,7 @@ mod tests {
         )]);
 
         assert_eq!(outcome, ServiceBootOutcome::Ready);
-        assert_eq!(runtime.query().frontend_ids(), vec![1_020_001]);
+        assert_eq!(runtime.query().frontend_ids(), vec![2]);
         assert!(runtime.query().lnb_ids().is_empty());
     }
 
@@ -2622,6 +2620,12 @@ mod tests {
         runtime
             .register_descrambler_key_token(token.clone())
             .unwrap();
+        // 参照経路が利用可能な場合の、台帳から削除済みの識別子を検査する。
+        runtime
+            .register_descrambler_key_token(
+                DescramblerKeyToken::try_from_bytes(vec![8; 8]).unwrap(),
+            )
+            .unwrap();
         runtime
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
@@ -2843,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn descrambler_set_key_token_rejects_expired_tokens() {
+    fn descrambler_set_key_token_rejects_removed_tokens() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.allocate_demux_runtime().unwrap();
         let descrambler = runtime.allocate_descrambler_runtime().unwrap();
@@ -2865,13 +2869,13 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            maleicacid_tuner_hal2_common::HalError::InvalidState { .. }
+            maleicacid_tuner_hal2_common::HalError::InvalidArgument { .. }
         ));
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_set_key_diagnostic_matches(
                 record,
                 descrambler.id.0,
-                DescramblerDiagnosticKind::KeyTokenExpired,
+                DescramblerDiagnosticKind::KeyTokenUnknown,
             )
         }));
     }

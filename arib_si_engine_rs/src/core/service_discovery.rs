@@ -6557,20 +6557,45 @@ mod ca_metadata_tests {
     }
 
     #[test]
-    fn cat_multiple_sections_are_merged_for_same_version() {
-        let cat_sec0 = section_with_crc(vec![
-            0x01, 0xb0, 0x0f, 0x00, 0x01, 0xc3, 0x00, 0x01, 0x09, 0x04, 0x00, 0x05, 0xe1, 0x23,
-        ]);
-        let cat_sec1 = section_with_crc(vec![
-            0x01, 0xb0, 0x0f, 0x00, 0x01, 0xc3, 0x01, 0x01, 0x09, 0x04, 0x00, 0x05, 0xe1, 0x24,
+    fn cat_nonzero_section_numbers_do_not_merge_or_replace_valid_state() {
+        let valid = section_with_crc(vec![
+            0x01, 0xb0, 0x0f, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x09, 0x04, 0x00, 0x05, 0xe1, 0x20,
         ]);
         let mut collector = ServiceDiscoveryCollector::default();
-        collector.push_section(0x0001, &cat_sec0);
-        collector.push_section(0x0001, &cat_sec1);
+        collector.push_section(0x0001, &valid);
+        assert_eq!(
+            collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
+            0x0120
+        );
+        for number in [0, 1] {
+            let invalid = section_with_crc(vec![
+                0x01,
+                0xb0,
+                0x0f,
+                0x00,
+                0x01,
+                0xc3,
+                number,
+                0x01,
+                0x09,
+                0x04,
+                0x00,
+                0x05,
+                0xe1,
+                0x23 + number,
+            ]);
+            collector.push_section(0x0001, &invalid);
+            let descriptors = &collector.state().snapshot.cat_ca.descriptors;
+            assert_eq!(descriptors.len(), 1);
+            assert_eq!(descriptors[0].ca_pid, 0x0120);
+        }
+        let replacement = section_with_crc(vec![
+            0x01, 0xb0, 0x0f, 0x00, 0x01, 0xc3, 0x00, 0x00, 0x09, 0x04, 0x00, 0x05, 0xe1, 0x25,
+        ]);
+        collector.push_section(0x0001, &replacement);
         let descriptors = &collector.state().snapshot.cat_ca.descriptors;
-        assert_eq!(descriptors.len(), 2);
-        assert!(descriptors.iter().any(|d| d.ca_pid == 0x0123));
-        assert!(descriptors.iter().any(|d| d.ca_pid == 0x0124));
+        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors[0].ca_pid, 0x0125);
     }
 
     #[test]
