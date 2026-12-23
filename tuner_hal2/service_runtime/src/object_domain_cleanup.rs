@@ -4,6 +4,7 @@ use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, A
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectDomainCleanupKind {
     Frontend,
+    FrontendQuarantine,
     Lnb,
     LnbDropLeakRecord,
 }
@@ -23,7 +24,7 @@ impl ObjectDomainCleanupKind {
 
     pub(crate) fn drop_leak_for_object_kind(object_kind: AidlObjectKind) -> Option<Self> {
         match object_kind {
-            AidlObjectKind::Frontend => Some(Self::Frontend),
+            AidlObjectKind::Frontend => Some(Self::FrontendQuarantine),
             AidlObjectKind::Lnb => Some(Self::LnbDropLeakRecord),
             AidlObjectKind::Tuner
             | AidlObjectKind::Demux
@@ -82,7 +83,9 @@ impl ObjectDomainCleanupCommand {
         let generation = self.generation;
         let cleanup_kind = self.cleanup_kind;
         let result = match cleanup_kind {
-            ObjectDomainCleanupKind::Frontend => executor.execute_frontend_cleanup(self),
+            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::FrontendQuarantine => {
+                executor.execute_frontend_cleanup(self)
+            }
             ObjectDomainCleanupKind::Lnb => executor.execute_lnb_cleanup(self),
             ObjectDomainCleanupKind::LnbDropLeakRecord => {
                 executor.execute_lnb_drop_leak_record(self)

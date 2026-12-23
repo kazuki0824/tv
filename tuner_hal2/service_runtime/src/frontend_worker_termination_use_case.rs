@@ -2,7 +2,6 @@ use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_device::{
     FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind,
 };
-use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId};
 
 use crate::boot::TunerServiceRuntime;
 use crate::frontend_ops::{
@@ -13,6 +12,7 @@ use crate::frontend_worker_txn::{
     FrontendCloseCleanupReport,
 };
 use crate::worker_failure_classifier::WorkerFailureClassifier;
+use crate::ObjectDomainCleanupCommand;
 
 /// frontend固有terminal処理をまとめるcall-local orchestration。
 /// genericなstop、wake、join、reaping stateは`WorkerRuntime`が引き続き所有する。
@@ -72,10 +72,9 @@ impl FrontendWorkerTerminationUseCase {
 
     pub fn cleanup_after_close_begin(
         runtime: SharedFrontendRuntime,
-        object_id: AidlObjectId,
-        object_generation: AidlObjectGeneration,
+        command: ObjectDomainCleanupCommand,
         reason: FrontendWorkerCancelReason,
     ) -> Result<FrontendCloseCleanupReport, HalError> {
-        cleanup_frontend_object_after_close_begin(runtime, object_id, object_generation, reason)
+        cleanup_frontend_object_after_close_begin(runtime, command, reason)
     }
 }

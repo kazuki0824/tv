@@ -16,9 +16,9 @@ use crate::worker_runtime::{
 };
 use crate::{
     frontend_ops::{FrontendOperationEvent, FrontendTuneScanTxn, FrontendWorkerTerminalEvent},
-    object_lifecycle::{aidl_object_live, aidl_public_runtime_id_for_close_cleanup},
+    object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
     object_method_use_case::ObjectMethodExecutionToken,
-    start_frontend_demux_live_pump_from_reader, TunerServiceRuntime,
+    start_frontend_demux_live_pump_from_reader, ObjectDomainCleanupCommand, TunerServiceRuntime,
 };
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
@@ -2184,23 +2184,6 @@ fn ensure_frontend_object_still_live(
     generation: AidlObjectGeneration,
 ) -> Result<(), HalError> {
     aidl_object_live(runtime, object_id, generation, AidlObjectKind::Frontend)
-}
-
-fn resolve_frontend_object_for_close_cleanup(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-) -> Result<(i32, FrontendRegistryEntry), HalError> {
-    let frontend_id = aidl_public_runtime_id_for_close_cleanup(
-        runtime,
-        object_id,
-        generation,
-        AidlObjectKind::Frontend,
-    )?;
-    let entry = runtime
-        .frontend_entry(frontend_id)
-        .ok_or_else(|| HalError::Unsupported("frontend runtime entry is not available"))?;
-    Ok((frontend_id, entry))
 }
 
 fn record_scan_cancelled_from_stop_outcome_locked(
@@ -5984,14 +5967,19 @@ pub(crate) fn stop_frontend_scan_object(
 
 pub(crate) fn cleanup_frontend_object_after_close_begin(
     runtime: SharedRuntime,
-    object_id: AidlObjectId,
-    object_generation: AidlObjectGeneration,
+    command: ObjectDomainCleanupCommand,
     reason: FrontendWorkerCancelReason,
 ) -> Result<FrontendCloseCleanupReport, HalError> {
+    let object_id = command.object_id();
+    let object_generation = command.generation();
     let (frontend_id, cleanup_diagnostic_sink) = {
         let guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
-        let (frontend_id, _) =
-            resolve_frontend_object_for_close_cleanup(&guard, object_id, object_generation)?;
+        let frontend_id = aidl_frontend_public_runtime_id_for_domain_cleanup(&guard, &command)?;
+        if guard.frontend_entry(frontend_id).is_none() {
+            return Err(HalError::Unsupported(
+                "frontend runtime entry is not available",
+            ));
+        }
         let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
         (frontend_id, cleanup_diagnostic_sink)
     };
