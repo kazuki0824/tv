@@ -2068,8 +2068,11 @@ class PlaybackPipeline(
 
         // FrameworkのC2Buffer複製は元MediaEventの寿命を継承しない。入力返却まで同じdecoderが保持する。
         private val queuedSamples = mutableMapOf<Int, MediaSample>()
-        private var inputSubmission: InputSubmission? = null
+        private val inputSubmissions = java.util.ArrayDeque<InputSubmission>()
         private val inputStopping = AtomicBoolean(false)
+
+        // native映像投入失敗後は、ownerへの結果配送を待たず後続投入を止める。
+        private val videoInputFailed = AtomicBoolean(false)
         protected abstract val budget: PlaybackBudget
         protected abstract val configurationProbeKind: CodecHeaderProbe.Kind
         protected abstract val generation: Long
@@ -2265,17 +2268,17 @@ class PlaybackPipeline(
             sample: MediaSample,
             queueBudget: QueueBudget,
         ): String {
-            val submission = inputSubmission
+            val submission = inputSubmissions.peekFirst()
             val submissionDone = submission?.completed?.isDone
-            val submitting = submission?.sample
-            val submittingCount = if (submitting == null) 0 else 1
+            val submittingCount = inputSubmissions.size
+            val submittingBytes = inputSubmissions.sumOf { it.sample.size.toLong() }
             val pendingBytes = pendingSamples.sumOf { it.size.toLong() }
             val heldSamples = pendingSamples.size + submittingCount
-            val heldBytes = pendingBytes + (submitting?.size ?: 0)
+            val heldBytes = pendingBytes + submittingBytes
             val callbackCount = inboundCodecInputIndexes.size
             return "PENDING_QUEUE_FULL generation=$generation isAudio=${sample.isAudio} " +
                 "pendingSamples=${pendingSamples.size} pendingBytes=$pendingBytes " +
-                "submittingSamples=$submittingCount submittingBytes=${submitting?.size ?: 0} " +
+                "submittingSamples=$submittingCount submittingBytes=$submittingBytes " +
                 "submissionDone=$submissionDone " +
                 "incomingBytes=${sample.size} incomingPtsUs=${sample.presentationTimeUs} " +
                 "sampleLimitExceeded=${heldSamples + 1 > queueBudget.maxSamples} " +
@@ -2312,11 +2315,17 @@ class PlaybackPipeline(
         private fun drainIncomingCodecInputIndexes() {
             if (inputStopping.get() || generation != playbackGeneration) return
             consumeInputSubmission(stopping = false)
-            // native呼出し完了前にindexが返っても、借用中のMediaEventを解放しない。
-            while (inputSubmission == null && !inputStopping.get()) {
-                val callback = inboundCodecInputIndexes.poll() ?: return
-                if (generation != playbackGeneration || codec !== callback.codec) continue
+            // 受信済みcallbackを一巡する。同じindexのnative借用中は返却を延期し、
+            // 別indexの受付は構成済み映像でMediaSync開始後なら先行できる。
+            repeat(inboundCodecInputIndexes.size) {
+                if (inputStopping.get() || (!canReserveVideoInputs() && inputSubmissions.isNotEmpty())) return
+                val callback = inboundCodecInputIndexes.poll() ?: return@repeat
+                if (generation != playbackGeneration || codec !== callback.codec) return@repeat
                 val index = callback.index
+                if (inputSubmissions.any { it.index == index }) {
+                    inboundCodecInputIndexes.offer(callback)
+                    return@repeat
+                }
                 val isAudio = this is AudioDecoderPipeline
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.CODEC_INPUT_AVAILABLE, isAudio)
                 queuedSamples.remove(index)?.let { sample ->
@@ -2377,9 +2386,9 @@ class PlaybackPipeline(
             sample: MediaSample,
             queueBudget: QueueBudget,
         ): Boolean {
-            val submitting = inputSubmission?.sample
-            if (pendingSamples.size + (if (submitting == null) 0 else 1) + 1 > queueBudget.maxSamples) return false
-            val heldBytes = pendingSamples.sumOf { it.size.toLong() } + (submitting?.size ?: 0)
+            if (pendingSamples.size + inputSubmissions.size + 1 > queueBudget.maxSamples) return false
+            val heldBytes =
+                pendingSamples.sumOf { it.size.toLong() } + inputSubmissions.sumOf { it.sample.size.toLong() }
             // PTSはメディア時刻であり、保持メモリや入力滞留の実時間を示さない。
             // PTSの離隔だけで拒否すると少数の有効サンプルでも圧縮入力欠落を人工的に作る。
             return heldBytes + sample.size <= queueBudget.maxBytes
@@ -2537,14 +2546,19 @@ class PlaybackPipeline(
             }
         }
 
+        private fun canReserveVideoInputs(): Boolean = this is VideoDecoderPipeline && mediaSyncStarted
+
+        // 配送拒否と同期投入境界はその場で終了し、成功経路の入れ子を増やさない。
+        @Suppress("ReturnCount")
         private fun drainPendingInput() {
             val decoder = codec
-            if (decoder == null || inputStopping.get() || inputSubmission != null) return
+            if (decoder == null || inputStopping.get() || videoInputFailed.get()) return
+            if (!canReserveVideoInputs() && inputSubmissions.isNotEmpty()) return
             while (pendingSamples.isNotEmpty() && availableInputIndexes.isNotEmpty()) {
                 val inputIndex = availableInputIndexes.removeFirst()
                 val sample = pendingSamples.removeFirst()
                 val submission = InputSubmission(decoder, inputIndex, sample)
-                inputSubmission = submission
+                inputSubmissions.addLast(submission)
                 if (this is VideoDecoderPipeline) {
                     if (!videoRenderHandler.post {
                             queueNativeInput(submission)
@@ -2553,10 +2567,13 @@ class PlaybackPipeline(
                             }
                         }
                     ) {
+                        videoInputFailed.set(true)
                         submission.completed.complete(IllegalStateException("native映像入力workerへ配送できません"))
                         consumeInputSubmission(stopping = false)
+                        return
                     }
-                    return
+                    if (!canReserveVideoInputs()) return
+                    continue
                 }
                 queueNativeInput(submission)
                 consumeInputSubmission(stopping = false)
@@ -2568,7 +2585,7 @@ class PlaybackPipeline(
         private fun queueNativeInput(submission: InputSubmission) {
             val failure =
                 try {
-                    if (!inputStopping.get() && !hasReclaimedCodec()) {
+                    if (!inputStopping.get() && !videoInputFailed.get() && !hasReclaimedCodec()) {
                         val startedAtNs = System.nanoTime()
                         val sample = submission.sample
                         if (!sample.isAudio) sample.queueStartedNs = startedAtNs
@@ -2582,6 +2599,7 @@ class PlaybackPipeline(
                     }
                     null
                 } catch (error: RuntimeException) {
+                    if (!submission.sample.isAudio) videoInputFailed.set(true)
                     markCodecReclaimed(error)
                     error
                 }
@@ -2599,12 +2617,18 @@ class PlaybackPipeline(
             }
         }
 
-        @Suppress("MagicNumber", "MaxLineLength")
         private fun consumeInputSubmission(stopping: Boolean) {
-            val submission = inputSubmission ?: return
-            if (!submission.completed.isDone) return
+            while (inputSubmissions.peekFirst()?.completed?.isDone == true) {
+                consumeCompletedInput(inputSubmissions.removeFirst(), stopping)
+            }
+        }
+
+        @Suppress("MagicNumber", "MaxLineLength")
+        private fun consumeCompletedInput(
+            submission: InputSubmission,
+            stopping: Boolean,
+        ) {
             val failure = submission.completed.getNow(null)
-            inputSubmission = null
             val sample = submission.sample
             if (submission.queued) {
                 queuedSamples[submission.index] = sample
@@ -2646,26 +2670,35 @@ class PlaybackPipeline(
                 " ownerAfterQueueNs=${System.nanoTime() - queuedNs}"
         }
 
-        protected fun stopInputSubmissions() {
+        fun stopInputSubmissions() {
             inputStopping.set(true)
         }
 
-        protected fun hasPendingInputSubmission(): Boolean = inputSubmission?.completed?.isDone == false
+        protected fun hasPendingInputSubmission(): Boolean = inputSubmissions.any { !it.completed.isDone }
 
         @Suppress("ThrowsCount")
         protected fun awaitInputSubmissionBeforeMediaSyncRelease() {
-            val submission = inputSubmission ?: return
-            try {
-                submission.completed.get(PLAYBACK_CONTROL_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (error: java.util.concurrent.TimeoutException) {
-                throw IllegalStateException("native映像入力が停止期限までに完了しません index=${submission.index}", error)
-            } catch (error: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IllegalStateException("native映像入力の回収待機が中断されました", error)
-            } catch (error: java.util.concurrent.ExecutionException) {
-                throw IllegalStateException("native映像入力の回収に失敗しました", error)
+            val deadlineNs =
+                System.nanoTime() +
+                    java.util.concurrent.TimeUnit.MILLISECONDS
+                        .toNanos(PLAYBACK_CONTROL_WAIT_MS)
+            while (inputSubmissions.isNotEmpty()) {
+                val submission = inputSubmissions.first()
+                try {
+                    submission.completed.get(
+                        (deadlineNs - System.nanoTime()).coerceAtLeast(0L),
+                        java.util.concurrent.TimeUnit.NANOSECONDS,
+                    )
+                } catch (error: java.util.concurrent.TimeoutException) {
+                    throw IllegalStateException("native映像入力が停止期限までに完了しません index=${submission.index}", error)
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IllegalStateException("native映像入力の回収待機が中断されました", error)
+                } catch (error: java.util.concurrent.ExecutionException) {
+                    throw IllegalStateException("native映像入力の回収に失敗しました", error)
+                }
+                consumeInputSubmission(stopping = true)
             }
-            consumeInputSubmission(stopping = true)
         }
 
         protected abstract fun codecMime(): String
@@ -4162,6 +4195,8 @@ class PlaybackPipeline(
         resourceCleanup.retry()
         // 前回のMediaSync解放が未完了なら、同じownerにCodec/PCMを保持する。
         if (mediaSyncReleasePending) resourceCleanup.requireComplete()
+        // 世代失効とFilter解放待ちより先に未実行の映像入力を停止する。
+        videoDecoder?.stopInputSubmissions()
         val generationFailure =
             runCatching { nextPlaybackGenerationOrFence() }
                 .onSuccess { playbackGeneration = it }
