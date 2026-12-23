@@ -1141,7 +1141,11 @@ class NativeAribSiParserCasDiscoveryTest {
             val networkName = listOf(0x1b, 0x28, 0x42) + "Network".map { it.code }
             val tsName = listOf(0x1b, 0x28, 0x42) + "Transport".map { it.code }
             val networkDescriptor = listOf(0x40, networkName.size) + networkName
-            val tsDescriptor = listOf(0xcd, tsName.size + 2, 7, tsName.size shl 2) + tsName
+            val transmission = listOf(0x0f, 1, 0, 1)
+            val tsDescriptor =
+                listOf(0xcd, tsName.size + 2 + transmission.size, 7, (tsName.size shl 2) or 1) +
+                    tsName +
+                    transmission
             val tsLoop = listOf(0, 0x11, 0, 0x22, 0xf0, tsDescriptor.size) + tsDescriptor
             val nit =
                 (

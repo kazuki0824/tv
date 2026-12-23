@@ -2489,10 +2489,17 @@ fn parse_nit_transport_metadata(
                 ))
             }
             0xcd if len >= 2 => {
-                metadata.remote_control_key_id = Some(descriptors[body_start]);
-                let ts_name_len = usize::from(descriptors[body_start + 1] >> 2);
+                let control = descriptors[body_start + 1];
+                let type_count = control & 0x03;
+                let ts_name_len = usize::from(control >> 2);
                 let ts_name_start = body_start + 2;
-                if let Some(ts_name_end) = checked_end(ts_name_start, ts_name_len, body_end) {
+                let ts_name_end = ts_name_start + ts_name_len;
+                if type_count != 0
+                    && descriptors
+                        .get(ts_name_end..body_end)
+                        .is_some_and(|entries| ts_information_entries_fit(entries, type_count))
+                {
+                    metadata.remote_control_key_id = Some(descriptors[body_start]);
                     metadata.ts_name = Some(decode_si_text_lossy(
                         SiTextField::TransportStream,
                         &descriptors[ts_name_start..ts_name_end],
@@ -2521,6 +2528,20 @@ fn parse_nit_transport_metadata(
     } else {
         Some(metadata)
     }
+}
+
+// TR-B14 表30-4-3-13。予約領域の前に、全伝送種別のサービス一覧が収まる。
+fn ts_information_entries_fit(mut entries: &[u8], type_count: u8) -> bool {
+    for _ in 0..type_count {
+        let Some(&service_count) = entries.get(1) else {
+            return false;
+        };
+        let Some(remaining) = entries.get(2 + 2 * usize::from(service_count)..) else {
+            return false;
+        };
+        entries = remaining;
+    }
+    true
 }
 
 fn apply_es_descriptors(stream: &mut DiscoveredElementaryStream, descriptors: &[u8]) {
@@ -4183,11 +4204,44 @@ mod tests {
     }
 
     #[test]
-    fn nit_ts_name_decoding_uses_the_declared_range() {
-        for (descriptor, name, diagnostics) in [
-            (&b"\xcd\x03\x04\x08\xf4"[..], None, 0),
-            (&b"\xcd\x04\x04\x04\xf4\xa2"[..], Some("�"), 1),
-            (&b"\xcd\x04\x04\x08?M"[..], Some("人"), 0),
+    fn nit_uses_name_and_key_only_when_transmission_types_fit() {
+        for (descriptor, expected, key, diagnostics) in [
+            (&b"\xcd\x03\x04\x04\xf4"[..], None, None, 0),
+            (&b"\xcd\x04\x04\x08?M"[..], None, None, 0),
+            (&b"\xcd\x03\x04\x05\xf4"[..], None, None, 0),
+            (&b"\xcd\x07\x04\x05\xf4\x0f\x02\x00\x01"[..], None, None, 0),
+            (&b"\xcd\x07\x04\x06\xf4\x0f\x01\x00\x01"[..], None, None, 0),
+            (
+                &b"\xcd\x07\x04\x05\xf4\x0f\x01\x00\x01"[..],
+                Some("�"),
+                Some(4),
+                1,
+            ),
+            (
+                &b"\xcd\x08\x04\x05\xf4\x0f\x01\x00\x01\xff"[..],
+                Some("�"),
+                Some(4),
+                1,
+            ),
+            (
+                &b"\xcd\x08\x04\x09?M\x0f\x01\x00\x01"[..],
+                Some("人"),
+                Some(4),
+                0,
+            ),
+            (&b"\xcd\x03\x04\x09\xf4"[..], None, None, 0),
+            (
+                &b"\xcd\x0c\x04\x0a?M\x0f\x01\x00\x01\x6f\x01\x00\x02"[..],
+                Some("人"),
+                Some(4),
+                0,
+            ),
+            (
+                &b"\xcd\x10\x04\x0b?M\x0f\x01\x00\x01\x6f\x01\x00\x02\x8f\x01\x00\x03"[..],
+                Some("人"),
+                Some(4),
+                0,
+            ),
         ] {
             let descriptors = [descriptor, b"\x41\x03\x00\x01\x01"].concat();
             let mut collector = ServiceDiscoveryCollector::default();
@@ -4195,10 +4249,11 @@ mod tests {
             let snapshot = collector.state().snapshot;
             let transport = &snapshot.transports[0];
             let service = &snapshot.services[0];
-            assert_eq!(transport.ts_name.as_deref(), name);
-            assert_eq!(transport.remote_control_key_id, Some(4));
+            assert_eq!(transport.ts_name.as_deref(), expected);
+            assert_eq!(transport.remote_control_key_id, key);
             assert_eq!(transport.text_decode_diagnostics.len(), diagnostics);
-            assert_eq!(service.ts_name.as_deref(), name);
+            assert_eq!(service.ts_name.as_deref(), expected);
+            assert_eq!(service.remote_control_key_id, key);
             assert_eq!(service.service_type, Some(1));
         }
     }
