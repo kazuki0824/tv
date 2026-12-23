@@ -1666,10 +1666,12 @@ class PlaybackFilterAdmissionTest {
             val native = Shadow.extract<NativeCodec>(codec)
             val events = List(48) { mappedMediaEvent(pts90k = (it + 1L) * 90L) }
             val queuedPts = mutableListOf<Long>()
+            val queuedBlocks = mutableListOf<MediaCodec.LinearBlock?>()
             val entered = CountDownLatch(1)
             val resume = CountDownLatch(1)
             native.onInputQueue = {
                 queuedPts += native.lastInputPtsUs
+                queuedBlocks += native.lastInputBlock
                 if (queuedPts.size == 1) {
                     entered.countDown()
                     check(resume.await(15, TimeUnit.SECONDS))
@@ -1690,7 +1692,12 @@ class PlaybackFilterAdmissionTest {
                     // ownerが完了結果を消費できない間にも、3件を元の順序で投入する。
                     resume.countDown()
                     awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
-                    assertEquals(listOf(1_000L, 2_000L, 3_000L), queuedPts)
+                    // PTS epochの初回基準は2^32 tick。元の90 tick間隔を維持していること。
+                    val expectedPts = List(3) { ((1L shl 32) + it * 90L) * 1_000_000L / 90_000L }
+                    assertEquals(expectedPts, queuedPts)
+                    events.take(3).zip(queuedBlocks).forEach { (event, block) ->
+                        assertTrue(Shadow.extract<NativeMediaEvent>(event).block === block)
+                    }
                     assertEquals(0, Shadow.extract<NativeMediaEvent>(events.first()).releases)
                 }
                 fixture.drain()
