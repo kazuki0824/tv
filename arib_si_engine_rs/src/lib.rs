@@ -1334,17 +1334,10 @@ mod tests {
                 state.ingest_section_with_completion(0x11, &section, &mut completion),
                 STATUS_MALFORMED_DESCRIPTOR
             );
-            assert_eq!(
-                completion.map(|(_, onid)| onid),
-                (body.len() == 10).then_some(None)
-            );
-            let transports: Vec<_> = (body.len() == 10)
-                .then_some((0x4010, 4))
-                .into_iter()
-                .collect();
-            assert_eq!(state.sdt_actual_transport_keys(), transports);
+            assert!(completion.is_none());
+            assert!(state.sdt_actual_transport_keys().is_empty());
 
-            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc3\0\0\0\x04\xff".to_vec());
+            let complete = section_with_crc(b"\x42\xf0\x0c\x40\x10\xc1\0\0\0\x04\xff".to_vec());
             completion = None;
             assert_eq!(
                 state.ingest_section_with_completion(0x11, &complete, &mut completion),
@@ -1723,8 +1716,8 @@ mod tests {
     }
 
     #[test]
-    fn short_sdt_section_preserves_eit_stop_and_resume_in_both_orders() {
-        let ingest_sdt = |state: &mut ParserState, version: u8, flags, short_first| {
+    fn eit_stop_and_resume_requires_a_complete_sdt_after_a_short_section() {
+        let ingest_sdt = |state: &mut ParserState, version: u8, flags, short_first, eit_count| {
             let version_field = 0xc1 | (version << 1);
             let service = section_with_crc(vec![
                 0x42,
@@ -1765,7 +1758,22 @@ mod tests {
             };
             for (section, status) in sections {
                 assert_eq!(state.ingest_section(0x11, &section), status);
+                assert_eq!(build_bulk_snapshot(state).eit_instances.len(), eit_count);
             }
+            let complete = section_with_crc(vec![
+                0x42,
+                0xf0,
+                0x0c,
+                0,
+                0x11,
+                version_field,
+                1,
+                1,
+                0,
+                0x22,
+                0xff,
+            ]);
+            assert_eq!(state.ingest_section(0x11, &complete), STATUS_OK);
         };
 
         for short_first in [false, true] {
@@ -1773,11 +1781,11 @@ mod tests {
             let eit = eit_section(1, 0, 0, 0);
             assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
             assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
-            ingest_sdt(&mut state, 0, 0xfe, short_first);
+            ingest_sdt(&mut state, 0, 0xfe, short_first, 1);
             assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
             assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
             assert!(build_bulk_snapshot(&mut state).eit_instances.is_empty());
-            ingest_sdt(&mut state, 1, 0xff, short_first);
+            ingest_sdt(&mut state, 1, 0xff, short_first, 0);
             assert_eq!(state.ingest_section(0x12, &eit), STATUS_OK);
             assert_eq!(build_bulk_snapshot(&mut state).eit_instances.len(), 1);
         }
