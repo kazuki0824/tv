@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "tis/**"
+      - "tuner_hal2/platform_patches/lineage-22.1/android_frameworks_base_tuner_filter_callback_init.patch"
       - "arib_si_engine_rs/src/**"
       - "arib_si_engine_rs/host_ci/**"
       - ".github/workflows/tis-host-ci.yml"
@@ -11,6 +12,7 @@ on:
     branches: [main]
     paths:
       - "tis/**"
+      - "tuner_hal2/platform_patches/lineage-22.1/android_frameworks_base_tuner_filter_callback_init.patch"
       - "arib_si_engine_rs/src/**"
       - "arib_si_engine_rs/host_ci/**"
       - ".github/workflows/tis-host-ci.yml"
@@ -38,7 +40,7 @@ jobs:
           persist-credentials: false
       - name: 診断スクリプトの終了と失敗分類を検証
         run: python3 -m unittest discover -s tis/host_ci/diagnostics -v
-      - name: MediaSync診断patchの適用境界を検証
+      - name: Platform patchの適用境界を検証
         run: bash tis/host_ci/diagnostics/check_platform_patch.sh
 
   caption-check:

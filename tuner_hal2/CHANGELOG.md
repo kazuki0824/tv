@@ -1,3 +1,8 @@
+# 2026-12-23 Tuner JNIのFilter取得失敗時の資源寿命を修正
+
+- LineageOS frameworks/baseの `FilterClientCallbackImpl` のJava弱参照と共有Filterフラグに初期値を設定するplatform patchを追加した。通常Filter・共有Filterの取得に失敗した場合も未取得の弱参照を破棄しない。既存の取得結果、callback登録、およびHALの実装は変更しない。
+- 統合手順に適用・製品確認の条件を追加し、既存のホストCIで固定revisionへのpatch適用を検査する。製品Soong build、実機のJNI動作、CTS/VTSは未確認。
+
 # 2026-12-21 パケット診断に時刻と検出時のTSヘッダーを追加
 
 - 検証済み入力の `ValidatedTsPacket` にCC・TEI・PUSI・discontinuityの公開取得関数を追加し、元のTSCと合わせて `FrontendPacketHeader` に投影する。再公開した型を `PacketPipelineDiagnosticRecord` から既存のサービスdumpへ渡す。履歴に書く最初の項目でだけ時刻とヘッダーを取得し、DVRではヘッダーを付けない。
