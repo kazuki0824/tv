@@ -487,6 +487,8 @@ ISDB-S symbol-rateの公開capability値と入力受付条件は`../TUNER_HAL_DE
 
 PX4 tune workerの異常終了時は`service_runtime/src/frontend_worker_txn.rs::stop_live_pump_after_worker_error`も通常停止と同じ`stop_stream_then_join_live_pump`へ接続する。STOP失敗後の未回収session/pumpは`FrontendWorkerContext::quarantine_failed_live_pump`から既存`FrontendWorkerSlot`従属のone-shot cellへ移し、終端結果回収後も既存`FrontendWorkerRegistry`の`WorkerRuntimeCleanup`へ保持する。`FrontendWorkerCleanup::finish`はこの保管値を失敗結果だけの値へ置換しない。新しいworker、registry、retry queueは設けない。隔離の公開契約は`../TUNER_HAL_DESIGN_JA.md`のWorkerRuntime契約を正とする。
 
+Frontendの処理結果とは独立した物理後片付け結果を既存の`ThreadResultOwner`から`FrontendWorkerCompletion`と`FrontendWorkerStopOutcome::Completed`へ渡す。live pumpの正常なthread終了時の処理エラーは物理join失敗と区別し、backend stop/closeとjoinの結果が確認できた場合だけ後片付け成功とする。操作失敗は従来の終端通知で診断・状態に反映する。完了済みworkerを置換準備で回収する場合も同じ終端受理手順を使い、受理済みまたは旧世代の操作失敗を現行状態に再適用しない。未確定・失敗の後片付けは既存の回収義務を保持する。prepareのsink・thread生成失敗はpump未生成の操作失敗とし、生成後の取消しjoin未確定と区別する。世代fence後の終端受理では物理回収の成否にかかわらず操作障害を既存の型付き診断へ残す。別の結果所有者、回収worker、retry queueは追加しない。
+
 Frontend停止phaseの観測は既存`FrontendWorkerContext`とslotに従属し、backend停止結果を変更しない。製品tune/scanの`finish_backend_session_after_worker_body`とdevice補助workerを同じ観測入口へ接続する。phaseは診断専用で、回収完了・隔離・置換可否は従来のcleanup ownerの結果だけを正とする。
 
 TS AVCのAU framingとHRD時刻対応は`demux/src/av/video_timestamp.rs::VideoTimestampAssociation`とその従属`avc_timing.rs::AvcTiming`を`FilterRuntime`が所有する。構文のbit readerはrecord indexと同じ`demux/src/parser/bitstream.rs`を使用する。snapshot、stream type変更、queue cleanup、packet gap、origin境界は既存filter ownerのAV reset入口へ接続する。TIS、AIDL façade、別workerへ解析状態を置かない。公開意味は正本のpresentation timestamp契約を参照する。

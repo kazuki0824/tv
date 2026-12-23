@@ -127,6 +127,7 @@ impl FrontendWorkerTerminalEvent {
                 generation,
                 result,
                 exit,
+                ..
             } => Some(Self::new(
                 *frontend_id,
                 *generation,
@@ -1009,6 +1010,7 @@ mod terminal_tests {
                 kind: FrontendWorkerKind::Tune,
                 generation: 7,
                 exit,
+                cleanup_result: result.clone(),
                 result,
             };
             let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();

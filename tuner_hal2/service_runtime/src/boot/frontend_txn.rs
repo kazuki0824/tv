@@ -7,6 +7,9 @@ use super::{
     FrontendWorkerStartError, FrontendWorkerStopOutcome, HalError, HalInternalKind,
     HalInvalidStateKind, PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
+use crate::frontend_ops::{FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance};
+use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
+use crate::frontend_worker_txn::record_reaped_frontend_operation_failure;
 use maleicacid_tuner_hal2_common::FrontendScanRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
@@ -593,22 +596,20 @@ impl<'a> FrontendTxn<'a> {
                 "frontend worker is already running",
             ));
         }
-        if let Some(FrontendWorkerStopOutcome::Completed {
-            generation,
-            result: Err(error),
-            ..
-        }) = self
+        if let Some(outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) = self
             .runtime
             .frontend_workers
             .take_completed(frontend_id, kind)
         {
-            match kind {
-                FrontendWorkerKind::Tune => self
-                    .runtime
-                    .transact_mark_frontend_tune_worker_failed(frontend_id, generation, error)?,
-                FrontendWorkerKind::Scan => self
-                    .runtime
-                    .transact_mark_frontend_scan_session_backend_failed(frontend_id, generation)?,
+            // 終端受理済み・旧世代の操作結果は現行状態に再適用しない。
+            // 物理回収の未完義務は引き続きworker registryが所有する。
+            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
+                let acceptance =
+                    FrontendWorkerTerminationUseCase::accept_worker_terminal(self.runtime, event)?;
+                if acceptance == FrontendWorkerTerminalEventAcceptance::DiscardedStale {
+                    let _diagnostic_result =
+                        record_reaped_frontend_operation_failure(self.runtime, &outcome);
+                }
             }
         }
         let runtime = self
@@ -1029,15 +1030,14 @@ impl<'a> FrontendTxn<'a> {
         runtime.mark_scan_session_callback_failed(generation)
     }
 
-    pub(crate) fn start_worker_with_prepared_submit<F>(
+    pub(crate) fn start_worker_with_prepared_submit<F, R>(
         &mut self,
         ticket: FrontendWorkerStopTicket,
         job: F,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> Result<(), HalError>
-            + Send
-            + 'static,
+        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
+        R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
     {
         self.runtime
             .frontend_workers
