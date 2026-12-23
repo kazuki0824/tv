@@ -2621,12 +2621,6 @@ mod tests {
         runtime
             .register_descrambler_key_token(token.clone())
             .unwrap();
-        // 参照経路が利用可能な場合の、台帳から削除済みの識別子を検査する。
-        runtime
-            .register_descrambler_key_token(
-                DescramblerKeyToken::try_from_bytes(vec![8; 8]).unwrap(),
-            )
-            .unwrap();
         runtime
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
@@ -2856,6 +2850,12 @@ mod tests {
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
         runtime
             .register_descrambler_key_token(token.clone())
+            .unwrap();
+        // 参照経路が利用可能な場合の、台帳から削除済みの識別子を検査する。
+        runtime
+            .register_descrambler_key_token(
+                DescramblerKeyToken::try_from_bytes(vec![8; 8]).unwrap(),
+            )
             .unwrap();
         runtime
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
