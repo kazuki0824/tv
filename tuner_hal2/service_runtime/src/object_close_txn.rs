@@ -3438,6 +3438,181 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn frontend_quarantine_plan_reuses_physical_cleanup_and_reopens_only_after_report() {
+        use crate::{
+            FrontendWorkerTerminationUseCase, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,
+        };
+        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
+        use std::sync::{Arc, Mutex};
+
+        struct Executor(Arc<Mutex<TunerServiceRuntime>>);
+        impl ObjectDomainCleanupExecutor for Executor {
+            fn execute_frontend_cleanup(
+                &mut self,
+                command: ObjectDomainCleanupCommand,
+            ) -> Result<(), HalError> {
+                assert_eq!(
+                    command.cleanup_kind(),
+                    ObjectDomainCleanupKind::FrontendQuarantine
+                );
+                FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                    Arc::clone(&self.0),
+                    command,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                )?
+                .cleanup_result
+            }
+
+            fn execute_lnb_cleanup(
+                &mut self,
+                _: ObjectDomainCleanupCommand,
+            ) -> Result<(), HalError> {
+                panic!("fixture has no LNB")
+            }
+
+            fn execute_lnb_drop_leak_record(
+                &mut self,
+                _: ObjectDomainCleanupCommand,
+            ) -> Result<(), HalError> {
+                panic!("fixture has no LNB")
+            }
+        }
+        impl ObjectCloseRuntimeExecutor for Executor {
+            fn execute_runtime_cleanup(
+                &mut self,
+                command: ObjectRuntimeCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                command.execute(&mut self.0.lock().unwrap())
+            }
+        }
+        struct NoArtifacts;
+        impl ObjectArtifactCleanupExecutor for NoArtifacts {
+            fn execute_owner_callback_cleanup(
+                &mut self,
+                _: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                panic!("fixture has no registered callbacks")
+            }
+            fn execute_descendant_callback_cleanup(
+                &mut self,
+                _: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                panic!("fixture has no descendants")
+            }
+            fn execute_lnb_owner_loss_callback_cleanup(
+                &mut self,
+                _: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                panic!("fixture has no LNB")
+            }
+            fn execute_dvr_status_notifier_cleanup(
+                &mut self,
+                _: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                panic!("fixture has no DVR")
+            }
+        }
+        let frontend_id = 10;
+        let runtime = Arc::new(Mutex::new(runtime_with_frontend(frontend_id)));
+        let (first, plan) = {
+            let mut guard = runtime.lock().unwrap();
+            let first = guard
+                .root_open_txn()
+                .open_frontend_root_object_for_id(frontend_id, open_method())
+                .unwrap();
+            let rejects = |runtime: &TunerServiceRuntime, kind, generation, cleanup_kind| {
+                let command = ObjectDomainCleanupCommand::new(
+                    kind,
+                    first.object_id(),
+                    generation,
+                    cleanup_kind,
+                );
+                assert!(
+                    crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                        runtime, &command,
+                    )
+                    .is_err()
+                );
+            };
+            rejects(
+                &guard,
+                AidlObjectKind::Frontend,
+                first.generation(),
+                ObjectDomainCleanupKind::FrontendQuarantine,
+            );
+            let plan = quarantine_object_drop_leak_use_case(
+                &mut guard,
+                first.object_id(),
+                first.generation(),
+            )
+            .unwrap()
+            .unwrap();
+            rejects(
+                &guard,
+                AidlObjectKind::Frontend,
+                first.generation(),
+                ObjectDomainCleanupKind::Frontend,
+            );
+            rejects(
+                &guard,
+                AidlObjectKind::Frontend,
+                AidlObjectGeneration(first.generation().0 + 1),
+                ObjectDomainCleanupKind::FrontendQuarantine,
+            );
+            rejects(
+                &guard,
+                AidlObjectKind::Lnb,
+                first.generation(),
+                ObjectDomainCleanupKind::FrontendQuarantine,
+            );
+            assert!(
+                crate::object_lifecycle::aidl_object_entry_for_close_cleanup(
+                    &guard,
+                    first.object_id(),
+                    first.generation(),
+                    AidlObjectKind::Frontend,
+                )
+                .is_err()
+            );
+            assert!(guard
+                .root_open_txn()
+                .open_frontend_root_object_for_id(frontend_id, open_method())
+                .is_err());
+            (first, plan)
+        };
+        let report = plan.execute_terminalization_report_with_executor(
+            &mut Executor(Arc::clone(&runtime)),
+            &mut Executor(Arc::clone(&runtime)),
+            &mut NoArtifacts,
+        );
+        let mut guard = runtime.lock().unwrap();
+        assert!(guard
+            .root_open_txn()
+            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .is_err());
+        assert!(!report.finish(&mut guard).unwrap());
+        let completed_command = ObjectDomainCleanupCommand::new(
+            AidlObjectKind::Frontend,
+            first.object_id(),
+            first.generation(),
+            ObjectDomainCleanupKind::FrontendQuarantine,
+        );
+        assert!(
+            crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                &guard,
+                &completed_command,
+            )
+            .is_err()
+        );
+        let reopened = guard
+            .root_open_txn()
+            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .unwrap();
+        assert_ne!(reopened.object_id(), first.object_id());
+        assert!(!guard.failure_state().snapshot().service_critical);
+    }
+
+    #[test]
     fn quarantined_frontend_remains_fail_closed() {
         let frontend_id = 9;
         let mut runtime = runtime_with_frontend(frontend_id);
@@ -3449,6 +3624,25 @@ mod frontend_root_reopen_tests {
             .object_table_mut()
             .quarantine_cascade(first.object_id(), first.generation())
             .expect("quarantineが成功する");
+
+        assert_eq!(
+            runtime
+                .object_table()
+                .quarantine_cleanup_is_supervised(first.object_id(), first.generation()),
+            None
+        );
+        let command = ObjectDomainCleanupCommand::new(
+            AidlObjectKind::Frontend,
+            first.object_id(),
+            first.generation(),
+            crate::ObjectDomainCleanupKind::FrontendQuarantine,
+        );
+        assert!(
+            crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                &runtime, &command,
+            )
+            .is_err()
+        );
 
         assert!(matches!(
             runtime

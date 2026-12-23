@@ -268,12 +268,12 @@ pub fn lnb_public_id_for_live_object_result(
     })
 }
 
-pub fn aidl_object_entry_for_close_cleanup(
+fn aidl_object_entry_for_cleanup(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     expected_kind: AidlObjectKind,
-) -> Result<RuntimeObjectEntry, HalError> {
+) -> Result<&RuntimeObjectEntry, HalError> {
     let entry = runtime.object_table().entry(object_id).ok_or_else(|| {
         HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
@@ -292,6 +292,16 @@ pub fn aidl_object_entry_for_close_cleanup(
             "AIDL object kind mismatch",
         ));
     }
+    Ok(entry)
+}
+
+pub fn aidl_object_entry_for_close_cleanup(
+    runtime: &TunerServiceRuntime,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+    expected_kind: AidlObjectKind,
+) -> Result<RuntimeObjectEntry, HalError> {
+    let entry = aidl_object_entry_for_cleanup(runtime, object_id, generation, expected_kind)?;
     match entry.lifecycle {
         RuntimeObjectLifecycle::Live
         | RuntimeObjectLifecycle::Closing { .. }
@@ -302,6 +312,51 @@ pub fn aidl_object_entry_for_close_cleanup(
     }
 }
 
+/// 隔離commandは既存の後片付け所有者だけが発行する。
+pub(crate) fn aidl_frontend_public_runtime_id_for_domain_cleanup(
+    runtime: &TunerServiceRuntime,
+    command: &crate::ObjectDomainCleanupCommand,
+) -> Result<i32, HalError> {
+    use crate::ObjectDomainCleanupKind;
+    if command.object_kind() != AidlObjectKind::Frontend {
+        return Err(HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "frontend domain cleanup kind mismatch",
+        ));
+    }
+    let object_id = command.object_id();
+    let generation = command.generation();
+    match command.cleanup_kind() {
+        ObjectDomainCleanupKind::Frontend => aidl_public_runtime_id_for_close_cleanup(
+            runtime,
+            object_id,
+            generation,
+            AidlObjectKind::Frontend,
+        ),
+        ObjectDomainCleanupKind::FrontendQuarantine => {
+            let entry = aidl_object_entry_for_cleanup(
+                runtime,
+                object_id,
+                generation,
+                AidlObjectKind::Frontend,
+            )?;
+            if entry.lifecycle != RuntimeObjectLifecycle::Quarantined
+                || runtime
+                    .object_table()
+                    .quarantine_cleanup_is_supervised(object_id, generation)
+                    != Some(false)
+            {
+                return Err(invalid_close_lifecycle(entry.lifecycle));
+            }
+            cleanup_public_runtime_id(entry)
+        }
+        _ => Err(HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "frontend domain cleanup command mismatch",
+        )),
+    }
+}
+
 pub fn aidl_public_runtime_id_for_close_cleanup(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
@@ -309,6 +364,10 @@ pub fn aidl_public_runtime_id_for_close_cleanup(
     expected_kind: AidlObjectKind,
 ) -> Result<i32, HalError> {
     let entry = aidl_object_entry_for_close_cleanup(runtime, object_id, generation, expected_kind)?;
+    cleanup_public_runtime_id(&entry)
+}
+
+fn cleanup_public_runtime_id(entry: &RuntimeObjectEntry) -> Result<i32, HalError> {
     i32::try_from(entry.ledger_id.0).map_err(|_| {
         HalError::internal(
             HalInternalKind::InvariantViolation,

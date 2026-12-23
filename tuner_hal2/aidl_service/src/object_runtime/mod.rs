@@ -845,20 +845,10 @@ impl<'a> AidlObjectDomainCleanupExecutor<'a> {
         Self { context }
     }
 
-    fn handle_from_domain_command(command: ObjectDomainCleanupCommand) -> AidlObjectHandle {
-        AidlObjectHandle::new(
-            command.object_kind(),
-            command.object_id(),
-            command.generation(),
-        )
-    }
-
     fn cleanup_frontend(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        let handle = Self::handle_from_domain_command(command);
         FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
             self.context.runtime(),
-            handle.object_id(),
-            handle.generation(),
+            command,
             FrontendWorkerCancelReason::FrontendClosing,
         )?
         .cleanup_result
