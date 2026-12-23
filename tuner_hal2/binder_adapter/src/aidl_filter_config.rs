@@ -307,10 +307,12 @@ pub fn validate_record_index_settings(
     }
     let (variant_type, mask_bits) = record_sc_mask_variant_type(sc_index_mask);
     if sc_index_type == RECORD_SC_TYPE_NONE {
-        if variant_type == RECORD_SC_TYPE_SC && mask_bits == 0 {
+        if mask_bits == 0 {
             return Ok(0);
         }
-        return Err(invalid("record.scIndexType NONE requires ScIndex(0)"));
+        return Err(invalid(
+            "record.scIndexType NONE requires a zero scIndexMask",
+        ));
     }
     if !matches!(
         sc_index_type,
