@@ -55,7 +55,7 @@ class TerrestrialEitFilterBudgetTest {
     @Test
     fun unavailableCapabilityQueryDoesNotPreventFilterAdmission() {
         val target = ServiceKey(0x22, 0x11, 1)
-        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine ->
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
             val sdk = checkNotNull(NativeTuner.current)
             sdk.demuxCapabilitiesAvailable = false
             check(tuner.tuneForScan(terrestrial(), epgTargets = setOf(target)) { engine.reset() }.success)
