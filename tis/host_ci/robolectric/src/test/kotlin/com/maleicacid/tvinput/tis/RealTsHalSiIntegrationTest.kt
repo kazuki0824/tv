@@ -360,6 +360,7 @@ class RealTsHalSiIntegrationTest {
                 }
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                awaitLivePublication()
             }
             val titleTime = fixtureNow + TimeUnit.DAYS.toMillis(3)
             assertEquals(titleEventId to "🈑7人の女弁護士#6", queryCurrentProgram(context, titleTime, channelId = 7L))
