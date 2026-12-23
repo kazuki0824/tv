@@ -487,6 +487,11 @@ class TisReviewBoundaryTest {
         check(!policy.livePlaybackEligible(false) && policy.livePlaybackEligible(true))
         check(!policy.copy(caDescriptorsResolved = false).livePlaybackEligible(true))
         check(!policy.copy(registrationReady = false).livePlaybackEligible(true))
+        val verifiedEarly = policy.copy(registrationReady = false, earlyLiveInputVerified = true)
+        check(!verifiedEarly.registrationReady)
+        check(!verifiedEarly.livePlaybackEligible(false))
+        check(verifiedEarly.livePlaybackEligible(true))
+        check(!verifiedEarly.copy(caDescriptorsResolved = false).livePlaybackEligible(true))
         check(policy.copy(requiresCas = false).livePlaybackEligible(false))
     }
 

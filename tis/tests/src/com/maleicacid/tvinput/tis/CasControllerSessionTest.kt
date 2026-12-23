@@ -171,6 +171,12 @@ class CasControllerSessionTest {
                 controller.updateFromCaMetadata(listOf(first), 1L)
                 check(plugin.opens == 0 && plugin.closes == 1 && factory.plugins.size == 1)
                 check(changes == listOf(CasController.ConnectionChange.INITIALIZATION_FAILED))
+                val unconfirmed = controller.updateFromCaMetadata(emptyList(), 1L)
+                check(unconfirmed == result)
+                val clear = controller.updateConfirmedClearService(1L)
+                check(clear.diagnostics.isEmpty() && clear.ecmPids.isEmpty() && clear.emmPids.isEmpty())
+                check(controller.updateFromCaMetadata(listOf(first), 1L) == result)
+                check(plugin.opens == 0 && plugin.closes == 1 && factory.plugins.size == 1)
             }
         }
     }

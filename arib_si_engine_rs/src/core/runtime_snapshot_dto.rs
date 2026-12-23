@@ -223,6 +223,7 @@ pub struct ServiceSemanticFactsDto {
     pub eit_layer_flags: Option<i32>,
     pub smd: SmdSemanticFactsDto,
     pub missing_components: Vec<String>,
+    pub only_sdt_actual_missing: bool,
     pub semantic_diagnostics: Vec<String>,
     pub name: Option<String>,
     pub provider_name: Option<String>,

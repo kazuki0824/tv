@@ -464,6 +464,13 @@ class LiveProgramTuneTest {
                     check(state == PlaybackStartState.Idle)
                 } else {
                     if (videoUpdate) {
+                        rememberSameProgramForVideoUpdate(session, event)
+                        ReflectionHelpers.callInstanceMethod<Unit>(
+                            session,
+                            "notifyAllowedContent",
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        )
                         val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
                         ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
                     }
@@ -474,13 +481,13 @@ class LiveProgramTuneTest {
                         ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate || newProgram),
                     )
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    val expected =
+                    val expectedAccess =
                         when {
-                            newProgram && !blockRated -> "ALLOWED"
+                            videoUpdate || (newProgram && !blockRated) -> "ALLOWED"
                             blockRated -> "UNKNOWN"
                             else -> "BLOCKED"
                         }
-                    check(access == expected)
+                    check(access == expectedAccess)
                     if (newProgram) {
                         val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
                         if (blockRated) {
@@ -605,6 +612,22 @@ class LiveProgramTuneTest {
             surface.release()
             texture.release()
         }
+    }
+
+    private fun rememberSameProgramForVideoUpdate(
+        session: MaleicacidLiveSession,
+        event: AribEvent,
+    ) {
+        val priorRating =
+            CurrentProgramRatingResolver.CurrentProgramRatingSet(
+                listOfNotNull(TvContentRating.unflattenFromString("com.android.tv/ISDB/ISDB_6")),
+                CurrentProgramRatingResolver.Source.LATEST_EIT_CACHE,
+                event.serviceKey,
+                event.eventId,
+                event.startTimeMillis,
+                event.startTimeMillis + event.durationMillis,
+            )
+        ReflectionHelpers.setField(session, "lastAllowedProgram", priorRating)
     }
 
     private fun allowPreviousProgramWhileWaitingForReplacement(

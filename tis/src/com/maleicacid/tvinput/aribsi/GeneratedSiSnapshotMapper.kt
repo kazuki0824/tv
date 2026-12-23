@@ -180,6 +180,7 @@ private fun ServiceSemanticFactsDto.toDomain(): ServiceSemanticFacts =
                 diagnostic = smd.diagnostic,
             ),
         missingComponents = missingComponents,
+        onlySdtActualMissing = onlySdtActualMissing,
         semanticDiagnostics = semanticDiagnostics,
         name = name,
         providerName = providerName,

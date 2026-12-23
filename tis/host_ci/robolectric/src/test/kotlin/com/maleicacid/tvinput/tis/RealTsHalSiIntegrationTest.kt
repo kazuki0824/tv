@@ -7,18 +7,34 @@ import android.content.ContentProvider
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.ProviderInfo
 import android.database.MatrixCursor
+import android.graphics.SurfaceTexture
+import android.media.tv.ITvInputManager
+import android.media.tv.TvContentRating
 import android.media.tv.TvContract
+import android.media.tv.TvInputManager
 import android.media.tv.tuner.filter.Filter
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.Surface
 import androidx.test.core.app.ApplicationProvider
 import com.maleicacid.tvinput.aribsi.AribComponentProjectionPolicy
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribParentalRating
+import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.CaDescriptorScope
+import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
+import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
 import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
@@ -27,6 +43,7 @@ import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.db.ProgramRecord
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +52,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
@@ -42,6 +60,7 @@ import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
@@ -49,6 +68,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
@@ -66,6 +86,7 @@ class RealTsHalSiIntegrationTest {
     // Rust JNIの未対応PID/table通知値。製品の公開定数を試験のために復活させない。
     private val ignoredUnsupportedPidOrTable = 1
 
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     @Test(timeout = 60000)
     fun realTsProducesServiceAndProgramFacts() {
         val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
@@ -81,7 +102,120 @@ class RealTsHalSiIntegrationTest {
                 it.pid == TsPid.EIT.value && it.bytes.first().toInt() == 0x50
             }
         verifySections(sections, references)
+        verifyLiveStartupBeforeSdt(sections, expected, SiDiscoveryProfile.ISDB_T)
+        verifyLiveStartupBeforeSdt(sections, expected, SiDiscoveryProfile.BS)
+        verifySessionStartsBeforeSdt(sections, expected)
         verifyLiveProgramPublication(sections, schedule, expected)
+    }
+
+    // 実TSのPAT・NIT actual・PMTだけを投入し、SDTを待つ公開と再生開始の条件を分ける。
+    private fun verifyLiveStartupBeforeSdt(
+        sections: List<RealTsSection>,
+        expected: JSONObject,
+        profile: Int,
+    ) {
+        val onid = expected.getInt("original_network_id")
+        val tsid = expected.getInt("transport_stream_id")
+        val sid = expected.getInt("selected_service_id")
+        val key = ServiceKey(onid, tsid, sid)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        AribSiEngine(context).use { engine ->
+            engine.setDiscoveryProfile(profile)
+            val ingest = SectionIngestController(engine)
+            sections.filter { it.pid == 0 || (it.pid == 16 && it.bytes.first().toInt() == 0x40) }.forEach {
+                val bytes =
+                    if (it.pid == TsPid.NIT.value && profile == SiDiscoveryProfile.BS) asBsNit(it.bytes) else it.bytes
+                assertEquals(SiStatus.OK, ingest.onSection(TsPid(it.pid), bytes).status)
+            }
+            val waiting = engine.livePlaybackSnapshot()
+            assertEquals(false, waiting.semanticFactsByServiceKey[key]?.onlySdtActualMissing)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(waiting, key).liveInputReady)
+            val pmtPid = checkNotNull(waiting.pmtPids[key])
+            val pmt = sections.first { it.pid == pmtPid.value }
+            assertEquals(SiStatus.OK, ingest.onSection(pmtPid, pmt.bytes).status)
+            val ready = engine.livePlaybackSnapshot()
+            val early = ServicePolicyEvaluator.evaluateLive(ready, key)
+            assertTrue(early.reasons.toString(), early.liveInputReady)
+            assertTrue(early.casDecisionReady)
+            assertFalse(early.registrationReady)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(ready, ServiceKey(onid + 1, tsid, sid)).liveInputReady)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(ready, ServiceKey(onid, tsid + 1, sid)).liveInputReady)
+            val current = checkNotNull(ready.semanticFactsByServiceKey[key])
+            assertTrue(current.onlySdtActualMissing)
+            val protected = ready.copy(semanticFactsByServiceKey = mapOf(key to current.copy(requiresCas = true)))
+            val protectedDecision = ServicePolicyEvaluator.evaluateLive(protected, key)
+            assertFalse(protectedDecision.livePlaybackEligible(casLinkageReady = false))
+            assertEquals(SiStatus.OK, ingest.onSection(pmtPid, withShortCaDescriptor(pmt.bytes)).status)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).casDecisionReady)
+            if (profile == SiDiscoveryProfile.BS) {
+                val nit = sections.first { it.pid == TsPid.NIT.value && it.bytes.first().toInt() == 0x40 }.bytes
+                verifyEarlyStartupUsesCurrentNit(ingest, engine, key, nit)
+            }
+        }
+    }
+
+    private fun verifyEarlyStartupUsesCurrentNit(
+        ingest: SectionIngestController,
+        engine: AribSiEngine,
+        key: ServiceKey,
+        previous: ByteArray,
+    ) {
+        val other = satelliteNitService(previous, key, table = 0x41, serviceId = key.serviceId, type = 0x0c)
+        assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, other).status)
+        assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+        val replacement = satelliteNitService(previous, key, table = 0x40, serviceId = key.serviceId + 2, type = 1)
+        assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, replacement).status)
+        val missing = engine.livePlaybackSnapshot()
+        assertFalse(ServicePolicyEvaluator.evaluateLive(missing, key).liveInputReady)
+        assertNull(missing.semanticFactsByServiceKey[key]?.serviceType)
+        assertFalse(missing.semanticFactsByServiceKey[key]?.onlySdtActualMissing == true)
+        assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, other).status)
+        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+    }
+
+    private fun satelliteNitService(
+        previous: ByteArray,
+        key: ServiceKey,
+        table: Int,
+        serviceId: Int,
+        type: Int,
+    ): ByteArray {
+        val networkLow = if (table == 0x41) (previous[4] + 1).toByte() else previous[4]
+        val version = (((previous[5] + 2) and 0x3e) or 0xc1).toByte()
+        val tsid = key.transportStreamId
+        val onid = key.originalNetworkId
+        val section =
+            byteArrayOf(
+                table.toByte(),
+                0xf0.toByte(),
+                0x1c,
+                previous[3],
+                networkLow,
+                version,
+                0,
+                0,
+                0xf0.toByte(),
+                4,
+                0xfe.toByte(),
+                2,
+                2,
+                1,
+                0xf0.toByte(),
+                11,
+                (tsid ushr 8).toByte(),
+                tsid.toByte(),
+                (onid ushr 8).toByte(),
+                onid.toByte(),
+                0xf0.toByte(),
+                5,
+                0x41,
+                3,
+                (serviceId ushr 8).toByte(),
+                serviceId.toByte(),
+                type.toByte(),
+            ) + ByteArray(4)
+        writeSectionCrc(section)
+        return section
     }
 
     // 通常setupで初回SDTを失った候補が、録画の次のSDTで登録まで進むことを検査する。
@@ -1338,5 +1472,419 @@ class RealTsHalSiIntegrationTest {
             assertEquals(reference.getLong("start_time_unix_ms"), event.startTimeMillis)
             assertEquals(reference.getLong("duration_ms"), event.durationMillis)
         }
+    }
+
+    // 録画をSDKのSection callbackへ通し、SessionのAV開始とTIF通知を別々に観測する。
+    @Suppress("LongMethod")
+    private fun verifySessionStartsBeforeSdt(
+        sections: List<RealTsSection>,
+        expected: JSONObject,
+    ) {
+        val key =
+            ServiceKey(
+                expected.getInt("original_network_id"),
+                expected.getInt("transport_stream_id"),
+                expected.getInt("selected_service_id"),
+            )
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val provider = LiveProgramProvider(key)
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val parentalEnabled = AtomicBoolean(false)
+        val ratingQueries = AtomicInteger()
+        val ratingContext = withTestParentalControls(context, parentalEnabled)
+        val session = MaleicacidLiveSession(ratingContext, ratingContext, "lease-integration-test", "before-sdt")
+        val ratingQueryFailed = AtomicBoolean(false)
+        val resolver = testRatings(key, ratingQueries, ratingQueryFailed)
+        ReflectionHelpers.setField(session, "currentProgramRatingResolver", resolver)
+        val texture = SurfaceTexture(0)
+        val surface = Surface(texture)
+        val notifications = mutableListOf<String>()
+        val accessNotifications = mutableListOf<String>()
+        observeEarlyTrackNotifications(session, notifications, accessNotifications)
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val tuner = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val tunerOwner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(tuner, "playbackPipeline")
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val sdk = TunerFrontendLeaseTransitionTest.NativeTuner
+        val previousTuneSuccess = sdk.successfulTunes
+        try {
+            sdk.successfulTunes = true
+            assertTrue(session.onSetSurface(surface))
+            assertTrue(session.onTune(TvContract.buildChannelUri(7L)))
+            owner.callControl(5000L) {
+                assertEquals(key, ReflectionHelpers.getField<ServiceKey>(session, "currentService"))
+            }
+            val patNit = sections.filter { it.pid == 0 || (it.pid == 16 && it.bytes.first().toInt() == 0x40) }
+            replay(tuner, tunerOwner, patNit)
+            drainLiveSession(owner)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+            val pmtPid = checkNotNull(engine.livePlaybackSnapshot().pmtPids[key])
+            val pmt = sections.first { it.pid == pmtPid.value }
+            replay(tuner, tunerOwner, listOf(pmt))
+            drainLiveSession(owner)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).requiresCas)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+
+            // 初期化失敗の通知をcontroller ownerで消費し、同じ選局世代で比較する。
+            awaitIdle(tunerOwner)
+            drainLiveSession(owner)
+            val protectedGeneration = tuner.currentGeneration()
+            val cas = ReflectionHelpers.getField<CasController>(session, "casController")
+            assertEquals(protectedGeneration, ReflectionHelpers.getField<Long?>(cas, "terminalReceiveGeneration"))
+            val unresolved = withShortCaDescriptor(pmt.bytes)
+            replay(tuner, tunerOwner, listOf(pmt.copy(bytes = unresolved)))
+            drainLiveSession(owner)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).casDecisionReady)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+            val clear = clearPlaybackPmt(unresolved)
+            parentalEnabled.set(true)
+            replay(tuner, tunerOwner, listOf(pmt.copy(bytes = clear)))
+            drainLiveSession(owner)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "audioFilter"))
+            assertTrue(accessNotifications.toString(), accessNotifications.isEmpty())
+            assertEquals(0, ratingQueries.get())
+
+            parentalEnabled.set(false)
+            val clearWithControlsDisabled = withNextPmtVersion(clear)
+            replay(tuner, tunerOwner, listOf(pmt.copy(bytes = clearWithControlsDisabled)))
+            drainLiveSession(owner)
+            assertEquals(0, ratingQueries.get())
+            assertEquals(protectedGeneration, tuner.currentGeneration())
+            assertEquals(protectedGeneration, ReflectionHelpers.getField<Long?>(cas, "terminalReceiveGeneration"))
+            assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter") != null)
+            assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "audioFilter") != null)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).registrationReady)
+            // Codecの出力情報の受け口を呼び、早く開始した経路から未登録trackが漏れないことを確認する。
+            owner.callControl(5000L) {
+                val info = PlaybackPipeline.VideoFormatInfo(2, "video/mpeg2", 1920, 1080)
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateCurrentProgramVideoMetadata",
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, pipeline.playbackGeneration),
+                    ReflectionHelpers.ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, info),
+                )
+                verifySuperimposeBeforeRegistration(session, tuner, engine.livePlaybackSnapshot(), key)
+                val actual: Pair<Long, PlaybackPipeline.VideoFormatInfo>? =
+                    ReflectionHelpers.getField(session, "videoTrackFormat")
+                assertEquals(pipeline.playbackGeneration to info, actual)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(notifications.toString(), notifications.isEmpty())
+            parentalEnabled.set(true)
+            owner.callControl(5000L) {
+                useSatellitePresentRatingBeforeSdt(session, engine.livePlaybackSnapshot(), key)
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(0, ratingQueries.get())
+            assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter") != null)
+            accessNotifications.clear()
+            ratingQueryFailed.set(true)
+            val sdt = sections.filter { it.pid == 17 && it.bytes.first().toInt() == 0x42 }
+            replay(tuner, tunerOwner, sdt.map { it.copy(bytes = withPfNotBroadcast(it.bytes, key.serviceId)) })
+            drainLiveSession(owner)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).registrationReady)
+            val factsAfterSdt = checkNotNull(engine.livePlaybackSnapshot().semanticFactsByServiceKey[key])
+            assertFalse(factsAfterSdt.onlySdtActualMissing)
+            assertEquals(false, factsAfterSdt.eitPresentFollowing)
+            assertTrue(notifications.contains("onTracksChanged"))
+            assertTrue(notifications.contains("onTrackSelected"))
+            assertTrue(accessNotifications.toString(), accessNotifications.isEmpty())
+            assertTrue(ratingQueries.get() > 0)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+            assertEquals("UNKNOWN", ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString())
+
+            ratingQueryFailed.set(false)
+            owner.callControl(5000L) { reevaluateSessionRating(session) }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("onContentBlocked"), accessNotifications)
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+
+            parentalEnabled.set(false)
+            val clearWithRegistration = withNextPmtVersion(clearWithControlsDisabled)
+            replay(tuner, tunerOwner, listOf(pmt.copy(bytes = clearWithRegistration)))
+            drainLiveSession(owner)
+            assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter") != null)
+            val protectedAgain = withNextPmtVersion(pmt.bytes, clearWithRegistration[5])
+            replay(tuner, tunerOwner, listOf(pmt.copy(bytes = protectedAgain)))
+            drainLiveSession(owner)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).requiresCas)
+            assertEquals(protectedGeneration, tuner.currentGeneration())
+            assertEquals(protectedGeneration, ReflectionHelpers.getField<Long?>(cas, "terminalReceiveGeneration"))
+            assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
+        } finally {
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+            sdk.successfulTunes = previousTuneSuccess
+            surface.release()
+            texture.release()
+        }
+    }
+
+    // 収録TS由来のPMT/NITを使い、衛星の型付きsnapshot境界だけを差し替える。
+    private fun useSatellitePresentRatingBeforeSdt(
+        session: MaleicacidLiveSession,
+        snapshot: LivePlaybackSnapshot,
+        key: ServiceKey,
+    ) {
+        val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+        val satelliteFacts = facts.copy(smd = facts.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+        val present =
+            AribEvent(
+                serviceKey = key,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 21),
+                eventId = 21,
+                startTimeMillis = System.currentTimeMillis() - 1000L,
+                durationMillis = 60_000L,
+                title = "先行視聴",
+                description = "",
+                source = AribProgramSource(tableId = 0x4e),
+            ).let {
+                it.copy(descriptors = it.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 1))))
+            }
+        val early =
+            snapshot.copy(
+                semanticFactsByServiceKey = mapOf(key to satelliteFacts),
+                programs =
+                    snapshot.programs.copy(
+                        discoveryProfile = SiDiscoveryProfile.BS,
+                        semanticFactsByServiceKey = mapOf(key to satelliteFacts),
+                        events = listOf(present),
+                        eitInstances =
+                            listOf(
+                                EitInstanceState(
+                                    serviceKey = key,
+                                    tableId = 0x4e,
+                                    version = 0,
+                                    currentNextIndicator = true,
+                                    lastSectionNumber = 0,
+                                    receivedSections = listOf(0),
+                                    missingSections = emptyList(),
+                                    safeSections = listOf(0),
+                                    complete = true,
+                                    inconsistent = false,
+                                ),
+                            ),
+                    ),
+            )
+        val policy = ServicePolicyEvaluator.evaluateLive(early, key)
+        assertTrue(policy.liveInputReady)
+        assertFalse(policy.registrationReady)
+        ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early)
+        reevaluateSessionRating(session)
+        verifyEarlyUnblockExpiresWhenPresentDisappears(session, early, present)
+        reevaluateSessionRating(session)
+    }
+
+    private fun verifyEarlyUnblockExpiresWhenPresentDisappears(
+        session: MaleicacidLiveSession,
+        early: LivePlaybackSnapshot,
+        present: AribEvent,
+    ) {
+        val grants = ReflectionHelpers.getField<TemporaryContentUnblocks>(session, "temporaryUnblocks")
+        val descriptor = AribParentalRating("JPN", 12)
+        val rating =
+            checkNotNull(AribRatingMapper.toTvContentRating(descriptor, AribRatingMapper.BroadcastProfile.BS_CS))
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        assertTrue(grants.grant(rating, present.startTimeMillis + present.durationMillis, now, elapsed))
+
+        val blocked = present.copy(descriptors = present.descriptors.copy(parentalRatings = listOf(descriptor)))
+        val programs = early.programs.copy(events = listOf(blocked))
+        val missing = programs.copy(events = emptyList(), eitInstances = emptyList())
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early.copy(programs = missing))
+        ReflectionHelpers.callInstanceMethod<Any>(session, "contentAccessDecision")
+        assertTrue(grants.contains(rating, now, elapsed))
+
+        val empty =
+            programs.copy(events = emptyList(), eitInstances = programs.eitInstances.map { it.copy(version = 1) })
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early.copy(programs = empty))
+        ReflectionHelpers.callInstanceMethod<Any>(session, "contentAccessDecision")
+        assertFalse(grants.contains(rating, now, elapsed))
+
+        val reappeared = empty.copy(events = listOf(blocked.copy(source = blocked.source.copy(version = 1))))
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early.copy(programs = reappeared))
+        val decision = ReflectionHelpers.callInstanceMethod<Any>(session, "contentAccessDecision")
+        assertEquals("Block", decision.javaClass.simpleName)
+        assertFalse(grants.contains(rating, now, elapsed))
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early)
+    }
+
+    private fun reevaluateSessionRating(session: MaleicacidLiveSession) {
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "reevaluateParentalControls",
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+        )
+    }
+
+    private fun verifySuperimposeBeforeRegistration(
+        session: MaleicacidLiveSession,
+        tuner: TunerController,
+        snapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot,
+        key: ServiceKey,
+    ) {
+        val service = snapshot.services.first { it.serviceKey == key }
+        val input = captionInputsOf(tuner).getValue(TsPid(0x138))
+        input.languages = listOf(NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0))
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "updateTracks",
+            ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+        )
+        val controller = ReflectionHelpers.getField<AribCaptionController>(session, "superimposeController")
+        val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(controller, "requestedTrack")
+        assertEquals("superimpose:312:56", selected?.id)
+    }
+
+    private fun observeEarlyTrackNotifications(
+        session: MaleicacidLiveSession,
+        notifications: MutableList<String>,
+        accessNotifications: MutableList<String>,
+    ) {
+        val type = Class.forName("android.media.tv.ITvInputSessionCallback")
+        val callback =
+            Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, _ ->
+                if (method.name == "onTracksChanged" || method.name == "onTrackSelected") notifications += method.name
+                if (method.name == "onContentAllowed" || method.name == "onContentBlocked") {
+                    accessNotifications += method.name
+                }
+                null
+            }
+        ReflectionHelpers.setField(session, "mSessionCallback", callback)
+        ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+    }
+
+    private fun withTestParentalControls(
+        application: Context,
+        enabled: AtomicBoolean,
+    ): Context {
+        val manager =
+            TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<android.media.tv.TvInputInfo> = emptyList()
+
+                    override fun isParentalControlsEnabled(userId: Int): Boolean = enabled.get()
+
+                    override fun isRatingBlocked(
+                        rating: String,
+                        userId: Int,
+                    ): Boolean = TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_15"
+                },
+                0,
+            )
+        return object : ContextWrapper(application) {
+            override fun getApplicationContext(): Context = this
+
+            override fun getSystemServiceName(serviceClass: Class<*>): String? =
+                if (serviceClass == TvInputManager::class.java) {
+                    Context.TV_INPUT_SERVICE
+                } else {
+                    super.getSystemServiceName(serviceClass)
+                }
+
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
+        }
+    }
+
+    private fun testRatings(
+        key: ServiceKey,
+        queries: AtomicInteger,
+        queryFailed: AtomicBoolean,
+    ): CurrentProgramRatingResolver =
+        CurrentProgramRatingResolver { _, projection, _, _, _ ->
+            queries.incrementAndGet()
+            check(!queryFailed.get()) { "SDT確定後の現在番組照会失敗" }
+            MatrixCursor(projection).apply {
+                addStoredCurrentRating(this, key, 21, 0x4e, "ISDB_4")
+                addStoredCurrentRating(this, key, 23, 0x50, "ISDB_15")
+            }
+        }
+
+    private fun addStoredCurrentRating(
+        cursor: MatrixCursor,
+        key: ServiceKey,
+        eventId: Int,
+        tableId: Int,
+        rating: String,
+    ) {
+        val start = System.currentTimeMillis() - 60_000L
+        val duration = 120_000L
+        val program =
+            ProgramRecord(
+                key,
+                eventId,
+                ProviderDataBridge.buildProgramKey(key, eventId),
+                start,
+                duration,
+                "番組",
+                "",
+                source = AribProgramSource(tableId = tableId),
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val data = ProviderDataBridge.buildProgramProviderData(program) as ProviderDataBridge.Success
+        val flattenedRating = "com.android.tv/ISDB/$rating"
+        cursor.addRow(arrayOf(eventId.toLong(), eventId, start, start + duration, flattenedRating, data.bytes))
+    }
+
+    private fun withPfNotBroadcast(
+        section: ByteArray,
+        serviceId: Int,
+    ): ByteArray =
+        section.copyOf().also { bytes ->
+            val bodyEnd = bytes.size - 4
+            var offset = 11
+            while (offset + 5 <= bodyEnd) {
+                if ((ByteBuffer.wrap(bytes).getShort(offset).toInt() and 0xffff) == serviceId) {
+                    bytes[offset + 2] = (bytes[offset + 2].toInt() and 0xfe).toByte()
+                }
+                val highLengthBits = bytes[offset + 3].toInt() and 0x0f
+                val descriptorLength = (highLengthBits shl 8) or (bytes[offset + 4].toInt() and 0xff)
+                offset += 5 + descriptorLength
+            }
+            assertEquals(bodyEnd, offset)
+            writeSectionCrc(bytes)
+        }
+
+    private fun withNextPmtVersion(
+        pmt: ByteArray,
+        previousVersion: Byte = pmt[5],
+    ): ByteArray =
+        pmt.copyOf().also {
+            it[5] = nextPmtVersion(previousVersion)
+            writeSectionCrc(it)
+        }
+
+    private fun drainLiveSession(owner: LifecycleSerialExecutor) {
+        val finished = CountDownLatch(1)
+        owner.executeData { finished.countDown() }
+        check(finished.await(5, TimeUnit.SECONDS))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    // 同じservice id/PCRの明示clear対照。映像・音声と自動提示の文字スーパーを渡す。
+    private fun clearPlaybackPmt(protected: ByteArray): ByteArray {
+        val es = byteArrayOf(2, 0xe1.toByte(), 0x11, 0xf0.toByte(), 0, 0x0f, 0xe1.toByte(), 0x12, 0xf0.toByte(), 0)
+        val superimpose =
+            byteArrayOf(6, 0xe1.toByte(), 0x38, 0xf0.toByte(), 8, 0xfd.toByte(), 3, 0, 8, 0x0c, 0x52, 1, 0x38)
+        val section = protected.copyOfRange(0, 12) + es + superimpose + ByteArray(4)
+        section[1] = 0xb0.toByte()
+        section[2] = (section.size - 3).toByte()
+        section[5] = nextPmtVersion(protected[5])
+        section[10] = 0xf0.toByte()
+        section[11] = 0
+        writeSectionCrc(section)
+        return section
+    }
+
+    private fun nextPmtVersion(previous: Byte): Byte {
+        val value = previous.toInt()
+        return ((value and 0xc1) or ((value + 2) and 0x3e)).toByte()
     }
 }

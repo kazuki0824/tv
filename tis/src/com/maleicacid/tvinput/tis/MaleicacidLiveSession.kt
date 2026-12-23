@@ -18,6 +18,7 @@ import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiParseStatus
@@ -162,14 +163,28 @@ class MaleicacidLiveSession(
     private var lastBlockedRating: TvContentRating? = null
     private var lastAllowedProgram: CurrentProgramRatingResolver.CurrentProgramRatingSet? = null
 
-    private enum class ParentalAccessState { UNKNOWN, ALLOWED, BLOCKED }
+    private enum class ParentalAccessState {
+        UNKNOWN,
+        ALLOWED,
+        ALLOWED_BEFORE_SDT,
+        BLOCKED,
+        ;
+
+        fun allowsPlayback(): Boolean = this == ALLOWED || this == ALLOWED_BEFORE_SDT
+    }
 
     private sealed class ContentAccessDecision {
         data class Block(
             val rating: TvContentRating,
         ) : ContentAccessDecision()
 
-        object Allow : ContentAccessDecision()
+        sealed class Allow(
+            val beforeSdt: Boolean,
+        ) : ContentAccessDecision() {
+            object Confirmed : Allow(beforeSdt = false)
+
+            object BeforeSdt : Allow(beforeSdt = true)
+        }
 
         object AwaitCurrentRating : ContentAccessDecision()
 
@@ -459,6 +474,7 @@ class MaleicacidLiveSession(
         enqueueSessionAction(control = true) {
             captionEnabled = enabled
             captionController.setEnabled(enabled)
+            if (!currentServicePolicy().registrationReady) return@enqueueSessionAction
             latestService?.let {
                 updateSubtitleSelection(
                     tunerController.tracksFor(it.streams, currentDefaultComponentGroupTags(it.serviceKey)),
@@ -822,7 +838,12 @@ class MaleicacidLiveSession(
         val decision = currentServicePolicy()
         // 登録可能と判定したPMT trackは、CA descriptor解決・CAS確立・AV再生開始を待たずに通知する。
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。
-        if (decision.registrationReady) service?.let(::updateTracks)
+        if (service == null) {
+            superimposeController.selectTrack(null)
+            retractPublishedTracks()
+        } else if (decision.registrationReady || publishedTracks.isNotEmpty()) {
+            updateTracks(service)
+        }
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {
             // SDT-actualの受理と、同じPIDのSDT-other/BATの受信を混同しない。
             val nitDelivery = if ("NIT" in decision.reasons) " ${sectionIngestController.nitDeliveryDiagnostic()}" else ""
@@ -844,7 +865,8 @@ class MaleicacidLiveSession(
                     pmtPids,
                     currentGeneration,
                     decision.casDecisionReady,
-                    ::hasReturningLiveSession,
+                    confirmedClear = decision.clearLivePlaybackStaticallyEligible,
+                    retryableOpenDenial = ::hasReturningLiveSession,
                 )
             } catch (denied: TunerController.SectionOpenDenied) {
                 throw denied
@@ -961,8 +983,8 @@ class MaleicacidLiveSession(
                 return false
             }
 
-            ContentAccessDecision.Allow -> {
-                notifyAllowedContent()
+            is ContentAccessDecision.Allow -> {
+                notifyAllowedContent(decision.beforeSdt)
             }
 
             ContentAccessDecision.AwaitCurrentRating -> {
@@ -972,7 +994,7 @@ class MaleicacidLiveSession(
 
             is ContentAccessDecision.HoldPrevious -> {
                 holdPreviousParentalAccessState(decision.reason)
-                if (lastParentalAccessState != ParentalAccessState.ALLOWED) {
+                if (!lastParentalAccessState.allowsPlayback()) {
                     tracePlaybackGate("PARENTAL_DECISION_PENDING reason=${decision.reason}")
                     return false
                 }
@@ -1122,7 +1144,9 @@ class MaleicacidLiveSession(
         data: Bundle?,
     ) {
         enqueueSessionAction {
-            if (action != ACTION_SET_DUAL_MONO_PRESENTATION) return@enqueueSessionAction
+            if (action != ACTION_SET_DUAL_MONO_PRESENTATION || !currentServicePolicy().registrationReady) {
+                return@enqueueSessionAction
+            }
             val presentation =
                 when (data?.getString(EXTRA_DUAL_MONO_PRESENTATION)) {
                     DUAL_MONO_MAIN -> PlaybackPipeline.DualMonoPresentation.MAIN
@@ -1159,6 +1183,7 @@ class MaleicacidLiveSession(
         trackId: String?,
     ): Boolean {
         val service = latestService ?: return false
+        if (trackId != null && !currentServicePolicy().registrationReady) return false
         val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
         val tracks = displayTracksFor(service, defaultComponentGroupTags)
         return when (type) {
@@ -1350,8 +1375,25 @@ class MaleicacidLiveSession(
             tunerController.tracksFor(service.streams, defaultComponentGroupTags),
         ) { componentTag -> currentAudioComponent(service.serviceKey, componentTag) }
 
+    // 視聴制限の早期判定は、登録前に入力を確認できた場合に限る。
+    private fun isPlaybackBeforeRegistration(): Boolean {
+        val decision = currentServicePolicy()
+        return decision.liveInputReady && !decision.registrationReady
+    }
+
+    private fun retractPublishedTracks() {
+        if (publishedTracks.isEmpty()) return
+        publishedTracks = emptySet()
+        notifyTracksChanged(emptyList())
+    }
+
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
     private fun updateTracks(service: AribService) {
+        updateSuperimposeSelection(service)
+        if (!currentServicePolicy().registrationReady) {
+            retractPublishedTracks()
+            return
+        }
         val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
         val tracks = displayTracksFor(service, defaultComponentGroupTags)
         val audioMetadataByTrackId =
@@ -1436,7 +1478,6 @@ class MaleicacidLiveSession(
         }
         // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
         updateSubtitleSelection(tracks, service.streams)
-        updateSuperimposeSelection(service)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -1523,8 +1564,8 @@ class MaleicacidLiveSession(
                 return
             }
 
-            ContentAccessDecision.Allow -> {
-                notifyAllowedContent()
+            is ContentAccessDecision.Allow -> {
+                notifyAllowedContent(decision.beforeSdt)
                 notifyVideoAvailable()
             }
 
@@ -1534,7 +1575,7 @@ class MaleicacidLiveSession(
 
             is ContentAccessDecision.HoldPrevious -> {
                 holdPreviousParentalAccessState(decision.reason)
-                if (lastParentalAccessState == ParentalAccessState.ALLOWED) notifyVideoAvailable()
+                if (lastParentalAccessState.allowsPlayback()) notifyVideoAvailable()
             }
         }
     }
@@ -1751,12 +1792,14 @@ class MaleicacidLiveSession(
 
                 else -> false
             }
-        if (active || playbackRetryTask != null) stopPlaybackForContentAccess()
-        notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING)
+        if (active || playbackRetryTask != null) {
+            stopPlaybackForContentAccess()
+            notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING)
+        }
+        // 未確定時は直前の許可に戻さない。制限設定の変更でも同じ扱いとする。
         lastParentalAccessState = ParentalAccessState.UNKNOWN
         lastBlockedRating = null
         lastAllowedProgram = null
-        clearTemporaryUnblocks()
     }
 
     private fun stopPlaybackForContentAccess() {
@@ -1773,10 +1816,21 @@ class MaleicacidLiveSession(
         val manager = tvInputManager
         if (manager?.isParentalControlsEnabled != true) {
             lastAllowedProgram = null
-            return ContentAccessDecision.Allow
+            return ContentAccessDecision.Allow.Confirmed
         }
         val programs = latestLiveSnapshot?.programs
         val authority = currentProgramRatingResolver.eitAuthority(programs, currentService)
+        // 地上では完成SDTの階層宣言が必要。衛星では現p/f actualの番組を確認できた場合だけ早期評価する。
+        val hasCurrentSatelliteRating =
+            currentRatingProfile == AribRatingMapper.BroadcastProfile.BS_CS &&
+                (authority as? CurrentProgramRatingResolver.EitAuthority.PresentObserved)?.event != null
+        val beforeSdt = isPlaybackBeforeRegistration()
+        if (beforeSdt && !hasCurrentSatelliteRating) {
+            if (authority == CurrentProgramRatingResolver.EitAuthority.AuthoritativeEmpty) {
+                clearTemporaryUnblocks()
+            }
+            return ContentAccessDecision.AwaitCurrentRating
+        }
         return when (
             val result =
                 currentProgramRatingResolver.resolveDetailed(
@@ -1790,15 +1844,18 @@ class MaleicacidLiveSession(
             is CurrentProgramRatingResolver.ResolveResult.Ratings -> {
                 val ratingSet = result.ratingSet
                 clearUnblocksIfCurrentProgramChanged(ratingSet)
-                decideCurrentRating(manager, ratingSet, authority, programs)
+                decideCurrentRating(manager, ratingSet, authority, programs, beforeSdt)
             }
 
             is CurrentProgramRatingResolver.ResolveResult.ProviderQueryFailed -> {
-                android.util.Log.w(
-                    com.maleicacid.tvinput.common.LogTags.TIS,
-                    "TvProvider current program rating query failure; keeping previous parental access state reason=${result.reason}",
-                )
-                ContentAccessDecision.HoldPrevious(result.reason)
+                // p/fに基づく早期許可は、そのp/fが判定根拠から外れた後に継承しない。
+                if (lastParentalAccessState == ParentalAccessState.ALLOWED_BEFORE_SDT) {
+                    android.util.Log.w(
+                        com.maleicacid.tvinput.common.LogTags.TIS,
+                        "先行視聴の根拠失効後にTvProvider照会が失敗したため、現在番組の判定を待ちます reason=${result.reason}",
+                    )
+                }
+                holdPendingCurrentRating(result.reason)
             }
         }
     }
@@ -1807,7 +1864,8 @@ class MaleicacidLiveSession(
         manager: TvInputManager,
         ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet,
         authority: CurrentProgramRatingResolver.EitAuthority,
-        programs: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
+        programs: ProgramPublishSnapshot?,
+        beforeSdt: Boolean,
     ): ContentAccessDecision {
         val pending =
             if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed && programs != null) {
@@ -1819,43 +1877,54 @@ class MaleicacidLiveSession(
             } else {
                 null
             }
-        // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。
-        // 異なる放送回では旧回の一時解除を使用しない。
-        if (distinctRatingsBothAllowPlayback(manager, ratingSet, pending)) {
-            lastAllowedProgram = ratingSet
-            return ContentAccessDecision.Allow
-        }
-        val hold = ContentAccessDecision.HoldPrevious("CURRENT_RATING_PUBLICATION_PENDING")
+        val reason = "CURRENT_RATING_PUBLICATION_PENDING"
         return when {
-            pending != null && lastParentalAccessState == ParentalAccessState.ALLOWED &&
+            distinctRatingsBothAllowPlayback(manager, ratingSet, pending) -> {
+                lastAllowedProgram = ratingSet
+                ContentAccessDecision.Allow.Confirmed
+            }
+
+            pending != null && lastParentalAccessState.allowsPlayback() &&
                 lastAllowedProgram?.sameOccurrence(pending) != true -> {
+                clearTemporaryUnblocks()
                 ContentAccessDecision.AwaitCurrentRating
             }
 
             pending != null && ratingSet.hasCurrentRowSelection() && !ratingSet.sameOccurrence(pending) -> {
-                hold
+                holdPendingCurrentRating(reason)
             }
 
             else -> {
-                val blocked = blockedCurrentRating(manager, ratingSet)
-                when {
-                    blocked != null -> {
-                        ContentAccessDecision.Block(blocked)
-                    }
-
-                    pending != null -> {
-                        hold
-                    }
-
-                    else -> {
-                        lastAllowedProgram = ratingSet
-                        ContentAccessDecision.Allow
-                    }
-                }
+                finishCurrentRatingDecision(manager, ratingSet, pending != null, beforeSdt, reason)
             }
         }
     }
 
+    private fun finishCurrentRatingDecision(
+        manager: TvInputManager,
+        ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+        awaitingPublication: Boolean,
+        beforeSdt: Boolean,
+        reason: String,
+    ): ContentAccessDecision {
+        val blocked = blockedCurrentRating(manager, ratingSet)
+        return when {
+            blocked != null -> {
+                ContentAccessDecision.Block(blocked)
+            }
+
+            awaitingPublication -> {
+                holdPendingCurrentRating(reason)
+            }
+
+            else -> {
+                lastAllowedProgram = ratingSet
+                if (beforeSdt) ContentAccessDecision.Allow.BeforeSdt else ContentAccessDecision.Allow.Confirmed
+            }
+        }
+    }
+
+    // 異なる放送回に一時解除を引き継がず、保存行と受信済みの評価の両方を確認する。
     private fun distinctRatingsBothAllowPlayback(
         manager: TvInputManager,
         stored: CurrentProgramRatingResolver.CurrentProgramRatingSet,
@@ -1864,6 +1933,13 @@ class MaleicacidLiveSession(
         pending != null && stored.hasCurrentRowSelection() && !stored.sameOccurrence(pending) &&
             pending.ratingsForBlocking().none(manager::isRatingBlocked) &&
             stored.ratingsForBlocking().none(manager::isRatingBlocked)
+
+    private fun holdPendingCurrentRating(reason: String): ContentAccessDecision =
+        if (lastParentalAccessState == ParentalAccessState.ALLOWED_BEFORE_SDT) {
+            ContentAccessDecision.AwaitCurrentRating
+        } else {
+            ContentAccessDecision.HoldPrevious(reason)
+        }
 
     private fun blockedCurrentRating(
         manager: TvInputManager,
@@ -1876,9 +1952,13 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun notifyAllowedContent(unblockResponse: Boolean = false) {
-        val changed = lastParentalAccessState != ParentalAccessState.ALLOWED
-        lastParentalAccessState = ParentalAccessState.ALLOWED
+    private fun notifyAllowedContent(
+        beforeSdt: Boolean,
+        unblockResponse: Boolean = false,
+    ) {
+        val changed = !lastParentalAccessState.allowsPlayback()
+        lastParentalAccessState =
+            if (beforeSdt) ParentalAccessState.ALLOWED_BEFORE_SDT else ParentalAccessState.ALLOWED
         lastBlockedRating = null
         if (changed || unblockResponse) notifyContentAllowed()
     }
@@ -1890,7 +1970,7 @@ class MaleicacidLiveSession(
 
     private fun holdPreviousParentalAccessState(reason: String) {
         when (lastParentalAccessState) {
-            ParentalAccessState.ALLOWED -> {
+            ParentalAccessState.ALLOWED, ParentalAccessState.ALLOWED_BEFORE_SDT -> {
                 android.util.Log.w(
                     com.maleicacid.tvinput.common.LogTags.TIS,
                     "現在番組の評価を保留し、直前の許可状態を維持します reason=$reason",
@@ -1988,9 +2068,9 @@ class MaleicacidLiveSession(
                 stopPlaybackForBlockedContent(decision.rating)
             }
 
-            ContentAccessDecision.Allow -> {
-                val retry = !skipUnchanged || lastParentalAccessState != ParentalAccessState.ALLOWED
-                notifyAllowedContent(unblockResponse)
+            is ContentAccessDecision.Allow -> {
+                val retry = !skipUnchanged || !lastParentalAccessState.allowsPlayback()
+                notifyAllowedContent(decision.beforeSdt, unblockResponse)
                 if (retry) {
                     latestService?.let { service ->
                         playbackState = PlaybackStartTransitions.allowRetry(playbackState)
@@ -2280,7 +2360,7 @@ class MaleicacidLiveSession(
             }
 
         internal fun initialLiveSiPending(decision: com.maleicacid.tvinput.aribsi.ServicePolicyDecision): Boolean =
-            decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.PENDING
+            !decision.liveInputReady && decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.PENDING
 
         internal fun commitPlaybackStartResult(
             next: PlaybackStartState,

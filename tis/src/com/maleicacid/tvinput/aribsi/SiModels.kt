@@ -498,6 +498,7 @@ data class ServiceSemanticFacts(
     val eitPresentFollowing: Boolean? = null,
     val eitSchedule: Boolean? = null,
     val eitLayerFlags: Int? = null,
+    val onlySdtActualMissing: Boolean = false,
 )
 
 data class MalformedCaDescriptorDiagnostic(
@@ -607,8 +608,10 @@ data class ServicePolicyDecision(
     val reasons: List<String>,
     val state: ServicePolicyState =
         if (registrationReady) ServicePolicyState.READY else ServicePolicyState.INVALID,
+    val earlyLiveInputVerified: Boolean = false,
 ) {
-    val casDecisionReady: Boolean get() = registrationReady && caDescriptorsResolved
+    val liveInputReady: Boolean get() = registrationReady || earlyLiveInputVerified
+    val casDecisionReady: Boolean get() = liveInputReady && caDescriptorsResolved
     val clearLivePlaybackStaticallyEligible: Boolean get() = casDecisionReady && !requiresCas
 
     fun livePlaybackEligible(casLinkageReady: Boolean): Boolean = casDecisionReady && (!requiresCas || casLinkageReady)

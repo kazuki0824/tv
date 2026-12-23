@@ -349,6 +349,15 @@ class CasController(
         }
     }
 
+    // 現PMTでclearと確定したときだけ、終端となったCASを使わず既存の解放へ進む。
+    // 終端世代・診断は保持し、同じ世代で再びCASが必要になっても復号を再試行しない。
+    internal fun updateConfirmedClearService(generation: Long): UpdateResult {
+        check(!closed) { "CasController は終了済みです" }
+        receiveGeneration = generation
+        clearForClearServiceLocked(propagateInvalidation = true)
+        return UpdateResult(emptyList(), emptySet(), emptySet())
+    }
+
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

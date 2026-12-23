@@ -718,7 +718,7 @@ fn build_service_semantic_facts<'local>(
     let result = new_generated(
         env,
         "ServiceSemanticFactsDto",
-        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Integer;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
+        "(IIILjava/lang/Integer;ZZZZLjava/util/List;ZLjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Integer;Lcom/maleicacid/tvinput/aribsi/generated/SmdSemanticFactsDto;Ljava/util/List;ZLjava/util/List;Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;Ljava/util/List;Ljava/util/List;)V",
         &[
             JValue::Int(value.original_network_id),
             JValue::Int(value.transport_stream_id),
@@ -738,6 +738,7 @@ fn build_service_semantic_facts<'local>(
             JValue::Object(&eit_layer_flags),
             JValue::Object(&smd),
             JValue::Object(&missing),
+            JValue::Bool(u8::from(value.only_sdt_actual_missing)),
             JValue::Object(&semantic),
             JValue::Object(&name),
             JValue::Object(&provider_name),
