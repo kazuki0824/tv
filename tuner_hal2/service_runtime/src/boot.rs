@@ -1793,6 +1793,78 @@ mod raw_filter_event_projection_tests {
     }
 
     #[test]
+    fn pes_boundary_observation_is_retained_in_existing_bounded_history() {
+        use maleicacid_tuner_hal2_demux::{PacketHeaderObservation, PesPrefixObservation};
+        let (mut runtime, demux_id, _filter_id) = configured_raw_filter(
+            FilterOpenType::TsPes,
+            0x100,
+            FilterConfigKind::TsPes(PesSettings {
+                stream_id: 0xffff,
+                raw: true,
+            }),
+        );
+        runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(2);
+        for generation in 1..=3 {
+            let packet = packet_with_payload(0x100, true, &[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x55]);
+            let validated = ValidatedTsPacket::validate(&packet).unwrap();
+            // 暗号処理そのものは試さず、異なる検証済み入力/処理後metadataの伝達だけを検査する。
+            let mut original_header_fixture = packet;
+            original_header_fixture[3] |= 0x80;
+            let original = ValidatedTsPacket::validate(&original_header_fixture).unwrap();
+            let input = PacketHeaderObservation::from_validated(&original);
+            let report = runtime
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .push_validated_ts_packet_from_typed_request(
+                    ValidatedPacketIngressRequest::new(
+                        &validated,
+                        TsInputOrigin::frontend(generation),
+                    )
+                    .with_input_observation(input),
+                );
+            runtime.record_packet_pipeline_diagnostics(
+                demux_id,
+                generation,
+                &report,
+                Some(validated),
+            );
+        }
+        let snapshot = runtime.packet_pipeline_diagnostics();
+        assert_eq!(snapshot.dropped_count(), 1);
+        assert_eq!(snapshot.records().len(), 2);
+        for (record, generation) in snapshot.records().iter().zip(2..=3) {
+            assert_eq!(record.demux_generation, generation);
+            let PipelineDiagnostic::PesAssemblerDrop {
+                boundary: Some(boundary),
+                ..
+            } = record.diagnostic
+            else {
+                panic!("PES境界診断がありません");
+            };
+            assert_eq!(boundary.start, Some(boundary.detected));
+            assert_eq!(boundary.detected.input.cc, 0);
+            assert_eq!(
+                boundary.detected.input.clear_start_prefix,
+                PesPrefixObservation::NotExamined
+            );
+            assert_eq!(boundary.detected.input.tsc, 2);
+            assert_eq!(boundary.detected.processed.tsc, 0);
+            assert_eq!(
+                boundary.detected.processed.clear_start_prefix,
+                PesPrefixObservation::Invalid
+            );
+            assert_eq!(boundary.detected.processed.cc, boundary.detected.input.cc);
+            assert_eq!(boundary.detected.assembler_payload_len, 10);
+            assert_eq!(
+                boundary.detected.assembler_start_prefix,
+                PesPrefixObservation::Invalid
+            );
+            assert!(boundary.next_start.is_none());
+        }
+    }
+
+    #[test]
     fn raw_pes_fmq_commit_projects_data_ready_without_typed_event() {
         let pid = 0x0100;
         let (mut runtime, demux_id, filter_id) = configured_raw_filter(

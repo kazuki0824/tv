@@ -141,6 +141,14 @@ impl TunerServiceRuntime {
                 }
             };
             let pending_descrambler_diagnostics = packet_for_demux.1.clone();
+            let input_observation = if self.packet_pipeline_diagnostics.limit() != 0 {
+                decision
+                    .validated_input
+                    .as_ref()
+                    .map(maleicacid_tuner_hal2_demux::PacketHeaderObservation::from_validated)
+            } else {
+                None
+            };
             let (demux_generation, mut report) = {
                 let Some(demux_runtime) = self.registry.demux_runtime_mut(demux_id) else {
                     return Err(HalError::invalid_state(
@@ -155,14 +163,16 @@ impl TunerServiceRuntime {
                         "descrambler produced an invalid TS packet",
                     )
                 })?;
-                let report = demux_runtime.push_validated_ts_packet_from_typed_request(
-                    maleicacid_tuner_hal2_demux::ValidatedPacketIngressRequest::new(
-                        &validated,
-                        TsInputOrigin::Frontend {
-                            frontend_generation,
-                        },
-                    ),
+                let mut request = maleicacid_tuner_hal2_demux::ValidatedPacketIngressRequest::new(
+                    &validated,
+                    TsInputOrigin::Frontend {
+                        frontend_generation,
+                    },
                 );
+                if let Some(input) = input_observation {
+                    request = request.with_input_observation(input);
+                }
+                let report = demux_runtime.push_validated_ts_packet_from_typed_request(request);
                 (demux_generation, report)
             };
             report.diagnostics.extend(pending_descrambler_diagnostics);

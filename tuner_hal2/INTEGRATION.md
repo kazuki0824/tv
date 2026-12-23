@@ -465,6 +465,7 @@ Tuner HALのdumpの `PacketPipelineDiagnosticRecord` をdemux世代・PID・filt
 - `AvAuthoritativeTimestampUnavailable` の `video_failure` と `pes_pts_90khz（今回入力したPES）と au_pts_90khz（時刻付けに失敗したAU）` は映像時刻の確定に失敗した理由と入力PESのPTS。AVCではPESとアクセスユニットが一対一とは限らない。 `UnsupportedAnnexBPadding` は、SEIの構文を確認できたもののAnnex Bの末尾ゼロで従来の時刻算出を継続できない場合。
 - `recorded_unix_us` はサービス内の診断記録時刻。端末の壁時計と単調時計の対応を同時採取し、時刻補正をまたぐ区間は切り分ける。受信時刻・表示時刻とは異なる。履歴の上書きで読めなかった記録の内訳は復元できない。
 - `frontend_input` は破棄を検出した入力のPID、CC、TEI、PUSI、不連続表示、元のTSC。直前のPESや前後パケットとの因果関係は単独で判定できない。一括入力のDVRや検証不可のTSでは未設定。
+- `PesAssemblerDrop.boundary` は既存の有界履歴に追加する任意の診断。 `start` は破棄対象のPES開始、`next_start` は検証中だった次のPES開始、`detected` は破棄を検出した入力であり、それぞれの入力・処理後の検証済みTSヘッダー（PID、CC、TEI、PUSI、不連続、TSC、payload offset）と組立への受渡し長を示す。開始位置のprefixは完全ならValid/Invalid、3バイト未満はIncomplete、非開始・暗号化された入力・TEI付き入力はNotExaminedとする。分類だけを残し、内容は記録しない。分割されたprefixの最終判定は既存のPES破棄理由から確認する。開始情報がない場合はNoneとし、世代変更や連続性不成立により組立が破棄された場合も旧開始を引き継がない。limit=0では追加診断を採取しない。これらの観測だけで破損の原因や映像障害との因果関係を断定しない。
 
 ## 実AVCキャプチャのAU境界・PTS回帰
 
