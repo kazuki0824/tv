@@ -548,12 +548,9 @@ class ProgramPublishCoordinatorBk10CompletionTest {
                 listOf(window),
                 setOf(key),
             )
-        check(
-            failed.failures
-                .single()
-                .message
-                .contains("PROGRAM_REQUEST_INVALID"),
-        )
+        val message = failed.failures.single().message
+        check(message.startsWith("PROGRAM_REQUEST_INVALID: "))
+        check(message.endsWith(": casFactsCanonicalJson.missing"))
         check(!failed.hasCommittedTarget && store.insertedPrograms == 0 && store.deleteCalls == 0)
         val valid =
             coordinator.publishWithUpdates(

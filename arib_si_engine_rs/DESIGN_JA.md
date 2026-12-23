@@ -232,6 +232,8 @@ TIS が JNI へ渡す JSON は、保存形式ではなく Rust serde 型へ値�
 
 Rust provider-data builder は、受け渡し用 JSON を serde 型へ読み込み、必須項目、型、値域、旧形式混入を検査する。検査に通った入力だけから、保存用 JSON、識別子、切り詰め診断を生成する。
 
+Program requestの変換・検証で不変条件に違反した場合は、既存の `PROGRAM_REQUEST_INVALID` と失敗envelopeを維持し、`errorMessage` の末尾へ最初に失敗した条件の固定識別子を追加する。正規JSONの変換エラーと変換後の意味検証を対象にし、検証条件は保存データの検証と共通のRust実装に置く。シリーズ候補の意味検証にも同じシリーズ条件の識別子を使う。入力値や放送本文・生データを識別子に含めない。入力受理条件、保存形式、保存済みBLOBに固有の失敗、Kotlinへの戻り値構造は変更しない。
+
 保存用 JSON の schema、正規化、識別子抽出、サイズ上限処理は Rust が単独で所有する。TIS は保存用 JSON を直接生成してはならない。ただしこの所有は保存表現の機械的SSOTに限り、TIS/product policyの算出責務を意味しない。
 
 受け渡し用形式の schema 名は `maleicacid.tv.programRequest` / `maleicacid.tv.channelRequest` とし、保存用 schema 名 `maleicacid.tv.program` / `maleicacid.tv.channel` と分離する。
