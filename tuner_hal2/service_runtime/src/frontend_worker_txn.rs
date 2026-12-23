@@ -2799,6 +2799,16 @@ fn record_current_live_pump_progress(
         .record_live_pump_progress(frontend_id, generation, progress)
 }
 
+fn record_live_pump_prepare_failure(
+    failure: FrontendLivePumpPrepareFailure,
+    pump_cleanup_failure: &mut Option<HalError>,
+) -> HalError {
+    if let FrontendLivePumpPrepareFailure::CleanupUnconfirmed(error) = &failure {
+        pump_cleanup_failure.get_or_insert_with(|| error.clone());
+    }
+    failure.into_error()
+}
+
 fn record_live_pump_join_result(
     joined: Result<Result<FrontendLivePumpReport, HalError>, HalError>,
     pump_cleanup_failure: &mut Option<HalError>,
@@ -2872,12 +2882,7 @@ fn start_px4_live_pump_for_current_consumer(
         reader,
         descriptor,
     )
-    .map_err(|failure| {
-        if let FrontendLivePumpPrepareFailure::CleanupUnconfirmed(error) = &failure {
-            pump_cleanup_failure.get_or_insert_with(|| error.clone());
-        }
-        failure.into_error()
-    })?;
+    .map_err(|failure| record_live_pump_prepare_failure(failure, pump_cleanup_failure))?;
     let Some(prepared) = prepared else {
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
     };
@@ -3172,14 +3177,18 @@ mod prepared_progress_registration_failure_tests {
                         FrontendDevicePath::new("/dev/null"),
                     ),
                 );
-                tx.send(result.err()).unwrap();
-                Ok(())
+                let failure = result.err().expect("準備が失敗する");
+                assert!(matches!(
+                    &failure,
+                    FrontendLivePumpPrepareFailure::Operation(_)
+                ));
+                let mut pump_cleanup_failure = None;
+                let error = record_live_pump_prepare_failure(failure, &mut pump_cleanup_failure);
+                tx.send(error.clone()).unwrap();
+                frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()))
             })
             .unwrap();
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Some(FrontendLivePumpPrepareFailure::Operation(_))
-        ));
+        let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(dropped.load(Ordering::Acquire));
         let outcome = workers
             .request_stop_for_join(
@@ -3191,11 +3200,23 @@ mod prepared_progress_registration_failure_tests {
         assert!(matches!(
             outcome,
             FrontendWorkerStopOutcome::Completed {
+                result: Err(operation),
                 cleanup_result: Ok(()),
                 ..
-            }
+            } if operation == error
         ));
         assert!(!workers.has_cleanup_obligations());
+
+        // 同じ変換入口で、pumpの物理joinが未確定の場合だけ回収失敗を残す。
+        let cleanup_error = HalError::Unsupported("pump join unconfirmed");
+        let mut pump_cleanup_failure = None;
+        let error = record_live_pump_prepare_failure(
+            FrontendLivePumpPrepareFailure::CleanupUnconfirmed(cleanup_error.clone()),
+            &mut pump_cleanup_failure,
+        );
+        let completion = frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()));
+        assert_eq!(completion.result, Err(cleanup_error.clone()));
+        assert_eq!(completion.cleanup_result, Err(cleanup_error));
     }
 
     #[test]
