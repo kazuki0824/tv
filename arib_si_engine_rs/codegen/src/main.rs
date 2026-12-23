@@ -6,6 +6,7 @@ use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
     EitTimingStateDto, ElementaryStreamKindDto, SiCollectionSnapshotDto, SiParseStatusDto,
     SmdSemanticStateDto,
 };
+use maleicacid_arib_si_engine_core::service_discovery::CurrentPatPmtPid;
 use serde_generate::{kotlin, CodeGeneratorConfig, SourceInstaller};
 use serde_reflection::{Tracer, TracerConfig};
 use std::env;
@@ -20,6 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .ok_or("usage: maleicacid-si-kotlin-bindings <kotlin-source-root>")?;
 
     let mut tracer = Tracer::new(TracerConfig::default());
+    tracer.trace_simple_type::<CurrentPatPmtPid>()?;
     tracer.trace_simple_type::<AacConfigurationProbeDto>()?;
     tracer.trace_simple_type::<AacAdtsConfigurationDto>()?;
     tracer.trace_simple_type::<AacProbeStatusDto>()?;

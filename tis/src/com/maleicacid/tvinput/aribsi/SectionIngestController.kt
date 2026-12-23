@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
@@ -210,6 +211,11 @@ class SectionIngestController(
     ): ServiceRegistrationSnapshot? = engine.registrationForCompletePmt(pid, serviceId, section)
 
     internal fun tryRegistrationSnapshot(): ServiceRegistrationSnapshot? = engine.tryServiceRegistrationSnapshot()
+
+    fun pmtPidFromCurrentPat(
+        key: ServiceKey,
+        section: ByteArray,
+    ): CurrentPatPmtPid = engine.pmtPidFromCurrentPat(key, section)
 
     // 地上SDTの送出種フラグは上位からH・M・L。未確定の局には従来のHを残す。
     @Suppress("MagicNumber")
