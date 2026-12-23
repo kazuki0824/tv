@@ -20,6 +20,10 @@
 - 既存のPAT→PMT所属解決を使って現在TSを特定し、同じTSIDの別網SDT-otherの追加・改版・削除でも現在TSの完成を取り消さない。actual所属未確定・競合時は保留し、補完だけで別網に所属するPAT programもPMT未完成とする。他TSのNIT/SDT補完・媒体別必須条件を維持する。
 - CRC付き地上/BS/110度CSのSIで受信順、別網改版、actual不足・競合と回復、未解決PAT programを検査する。製品Soongビルド、atest、実機は未確認。
 
+# 2026-12-23 登録済み局の早期再生とNITの構文検査
+
+- NIT actualの現行完成表に属するSMD・種別・部分受信を既存の `nit_members` と `project_current_si` から使い、追加の所有状態を設けない。SDT actualのみ未完成の条件を `TableComponent` から導出しJNI・DTOに渡す。SDT actualが完成済みで対象局が不在なら早期再生しない。
+- 第1ループと各TS記述子ループを既存の構文検査で照合し、異常な節を版受理前に除外する。同版の正常再送、別網・other・版更新、地上の先頭TS項をCRC付き試験で確認する。製品Soongビルド、実機確認は未実施。
 
 # 2026-12-20 NITのTS情報記述子で伝送種別とサービス一覧を検査
 
