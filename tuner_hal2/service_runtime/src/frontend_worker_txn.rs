@@ -32,11 +32,11 @@ use maleicacid_tuner_hal2_common::{
 use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
 use maleicacid_tuner_hal2_device::{
     FrontendBackendSession, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
-    FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpProgress,
-    FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendRuntimeState, FrontendScanPhase,
-    FrontendSignalState, FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
-    FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
+    FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpPrepareFailure,
+    FrontendLivePumpProgress, FrontendLivePumpReport, FrontendLiveReaderDescriptor,
+    FrontendRuntimeState, FrontendScanPhase, FrontendSignalState, FrontendTmccPartialReceptionObservation,
+    FrontendTmccTsidListObservation, FrontendWorkerCancelReason, FrontendWorkerCompletion,
+    FrontendWorkerContext, FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
     FrontendWorkerStopPoll, FrontendWorkerStopTicket, PreparedFrontendLivePump,
 };
 #[cfg(test)]
@@ -2872,10 +2872,11 @@ fn start_px4_live_pump_for_current_consumer(
         reader,
         descriptor,
     )
-    .map_err(|error| {
-        // prepareが失敗した場合は内部joinの証跡がない。
-        pump_cleanup_failure.get_or_insert_with(|| error.clone());
-        error
+    .map_err(|failure| {
+        if let FrontendLivePumpPrepareFailure::CleanupUnconfirmed(error) = &failure {
+            pump_cleanup_failure.get_or_insert_with(|| error.clone());
+        }
+        failure.into_error()
     })?;
     let Some(prepared) = prepared else {
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
@@ -3153,6 +3154,51 @@ mod prepared_progress_registration_failure_tests {
     }
 
     #[test]
+    fn missing_sink_is_operation_failure_without_pump_owner() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let mut workers = FrontendWorkerRegistry::default();
+        let (tx, rx) = mpsc::channel();
+        let observed = Arc::clone(&dropped);
+        workers
+            .start(31337, FrontendWorkerKind::Tune, 1, move |ctx| {
+                let result = prepare_frontend_demux_live_pump_from_reader(
+                    runtime,
+                    31337,
+                    &ctx,
+                    Box::new(DropObservedReader(observed)),
+                    FrontendLiveReaderDescriptor::dvb_dvr_device(
+                        31337,
+                        FrontendDevicePath::new("/dev/null"),
+                    ),
+                );
+                tx.send(result.err()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(FrontendLivePumpPrepareFailure::Operation(_))
+        ));
+        assert!(dropped.load(Ordering::Acquire));
+        let outcome = workers
+            .request_stop_for_join(
+                31337,
+                FrontendWorkerKind::Tune,
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+            .complete();
+        assert!(matches!(
+            outcome,
+            FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+        assert!(!workers.has_cleanup_obligations());
+    }
+
+    #[test]
     fn failed_registration_joins_prepared_worker_without_starting_capture() {
         let dropped = Arc::new(AtomicBool::new(false));
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
@@ -3170,7 +3216,8 @@ mod prepared_progress_registration_failure_tests {
                     Box::new(DropObservedReader(observed)),
                     Box::new(NoopSink),
                     &ctx,
-                )?
+                )
+                .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -4144,6 +4191,40 @@ fn first_reaped_worker_generation(
         .find_map(|(_, outcome)| frontend_worker_stop_outcome_generation(outcome))
 }
 
+fn record_reaped_frontend_operation_failure(
+    runtime: &TunerServiceRuntime,
+    outcome: &FrontendWorkerStopOutcome,
+) -> Result<(), HalError> {
+    let FrontendWorkerStopOutcome::Completed {
+        frontend_id,
+        kind,
+        generation,
+        result: Err(_),
+        ..
+    } = outcome
+    else {
+        return Ok(());
+    };
+    if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
+        if let Some((category, error)) = WorkerFailureClassifier::classify_terminal(
+            event.into_terminal_result(),
+            "frontend worker completed with operation failure",
+        )
+        .into_failure()
+        {
+            return record_frontend_worker_terminal_failure(
+                runtime,
+                *frontend_id,
+                *kind,
+                *generation,
+                category,
+                error,
+            );
+        }
+    }
+    Ok(())
+}
+
 fn accept_frontend_worker_terminal_outcomes(
     runtime: &SharedRuntime,
     outcomes: &[(FrontendWorkerKind, FrontendWorkerStopOutcome)],
@@ -4174,36 +4255,14 @@ fn accept_frontend_worker_terminal_outcomes(
             if matches!(
                 acceptance,
                 Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale)
+            ) && matches!(
+                outcome,
+                FrontendWorkerStopOutcome::Completed { result: Err(_), .. }
             ) {
-                if let FrontendWorkerStopOutcome::Completed {
-                    frontend_id,
-                    kind,
-                    generation,
-                    result: Err(error),
-                    cleanup_result: Ok(()),
-                    ..
-                } = outcome
-                {
-                    if let Some((category, error)) = WorkerFailureClassifier::classify_terminal(
-                        WorkerTerminalResult::<()>::RuntimeFailure(error.clone()),
-                        "frontend worker completed with operation failure",
-                    )
-                    .into_failure()
-                    {
-                        let _diagnostic_result =
-                            lock_runtime(runtime, "record frontend worker operation failure")
-                                .and_then(|guard| {
-                                    record_frontend_worker_terminal_failure(
-                                        &guard,
-                                        *frontend_id,
-                                        *kind,
-                                        *generation,
-                                        category,
-                                        error,
-                                    )
-                                });
-                    }
-                }
+                let _diagnostic_result =
+                    lock_runtime(runtime, "record frontend worker operation failure").and_then(
+                        |guard| record_reaped_frontend_operation_failure(&guard, outcome),
+                    );
             }
             failures.push_result(acceptance.map(|_| ()));
         }
@@ -5988,6 +6047,11 @@ fn stop_frontend_object_without_join(
                 .iter()
                 .find_map(|(_, outcome)| frontend_worker_stop_failure(outcome))
             {
+                // 回収結果による隔離と操作終端を分離する。旧世代の操作診断を残す。
+                for (_, outcome) in &outcomes {
+                    let _diagnostic_result =
+                        record_reaped_frontend_operation_failure(&guard, outcome);
+                }
                 let public_error = match crate::object_close_txn::quarantine_object_cascade(
                     &mut guard,
                     object_id,
@@ -7738,7 +7802,8 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
-                )?
+                )
+                .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -7883,7 +7948,8 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
-                )?
+                )
+                .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -8010,7 +8076,8 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
-                )?
+                )
+                .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,

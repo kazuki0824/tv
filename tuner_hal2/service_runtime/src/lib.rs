@@ -1188,15 +1188,20 @@ mod tests {
 
     #[test]
     fn frontend_close_keeps_demux_relation_until_worker_terminal_completion() {
-        frontend_close_after_worker_terminal(false);
+        frontend_close_after_worker_terminal(false, false);
     }
 
     #[test]
     fn frontend_close_releases_after_operation_failure_with_confirmed_cleanup() {
-        frontend_close_after_worker_terminal(true);
+        frontend_close_after_worker_terminal(true, false);
     }
 
-    fn frontend_close_after_worker_terminal(fail: bool) {
+    #[test]
+    fn frontend_close_keeps_operation_diagnostic_when_cleanup_fails() {
+        frontend_close_after_worker_terminal(true, true);
+    }
+
+    fn frontend_close_after_worker_terminal(fail: bool, cleanup_fail: bool) {
         let mut capability = CapabilitySnapshot::product_default();
         capability.worker_reaper_deadline_ms = 20;
         let runtime = Arc::new(Mutex::new(
@@ -1252,7 +1257,11 @@ mod tests {
                         } else {
                             Ok(())
                         },
-                        cleanup_result: Ok(()),
+                        cleanup_result: if cleanup_fail {
+                            Err(HalError::Unsupported("worker cleanup failure"))
+                        } else {
+                            Ok(())
+                        },
                     }
                 },
             )
@@ -1280,7 +1289,12 @@ mod tests {
 
         assert!(!close.is_finished(), "回収前にcloseを返してはならない");
         release_tx.send(()).unwrap();
-        close.join().unwrap().expect("実回収後にcloseが成功する");
+        let result = close.join().unwrap();
+        if cleanup_fail {
+            assert_eq!(result, Err(HalError::Unsupported("worker cleanup failure")));
+        } else {
+            result.expect("実回収後にcloseが成功する");
+        }
         if fail {
             let guard = runtime.lock().unwrap();
             assert!(guard
@@ -1292,6 +1306,9 @@ mod tests {
                     record.public_error()
                         == Some(&HalError::Unsupported("worker operation failure"))
                 }));
+        }
+        if cleanup_fail {
+            return;
         }
         for _ in 0..100 {
             if runtime

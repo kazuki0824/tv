@@ -231,6 +231,21 @@ impl Drop for PumpFinishGuard {
     }
 }
 
+/// 準備前の操作失敗と、開始済みpumpの物理回収未確定を区別する。
+#[derive(Debug, Eq, PartialEq)]
+pub enum FrontendLivePumpPrepareFailure {
+    Operation(HalError),
+    CleanupUnconfirmed(HalError),
+}
+
+impl FrontendLivePumpPrepareFailure {
+    pub fn into_error(self) -> HalError {
+        match self {
+            Self::Operation(error) | Self::CleanupUnconfirmed(error) => error,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum FrontendLivePumpJoinOutcome {
     Running,
@@ -296,7 +311,7 @@ impl FrontendLivePumpOwner {
         reader: Box<dyn Read + Send>,
         sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
-    ) -> Result<Option<PreparedFrontendLivePump>, HalError> {
+    ) -> Result<Option<PreparedFrontendLivePump>, FrontendLivePumpPrepareFailure> {
         PreparedFrontendLivePump::start(descriptor, reader, sink, caller)
     }
 
@@ -332,7 +347,7 @@ impl PreparedFrontendLivePump {
         mut reader: Box<dyn Read + Send>,
         mut sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
-    ) -> Result<Option<Self>, HalError> {
+    ) -> Result<Option<Self>, FrontendLivePumpPrepareFailure> {
         let caller_wake = caller.clone();
         #[cfg(test)]
         let frontend_id = descriptor.frontend_id;
@@ -371,11 +386,15 @@ impl PreparedFrontendLivePump {
                     &descriptor,
                     &worker_progress,
                 ))
-            })?;
+            })
+            .map_err(FrontendLivePumpPrepareFailure::Operation)?;
 
         if caller.cancel_requested() {
             thread_result.request_stop();
-            let report = thread_result.join_after_stop()??;
+            let report = thread_result
+                .join_after_stop()
+                .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
+                .map_err(FrontendLivePumpPrepareFailure::Operation)?;
             debug_assert!(report.stopped_by_cancel);
             return Ok(None);
         }
@@ -389,7 +408,10 @@ impl PreparedFrontendLivePump {
                 notify_prepare_cancel_branch_for_test(frontend_id);
 
                 thread_result.request_stop();
-                let report = thread_result.join_after_stop()??;
+                let report = thread_result
+                    .join_after_stop()
+                    .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
+                    .map_err(FrontendLivePumpPrepareFailure::Operation)?;
                 debug_assert!(report.stopped_by_cancel);
                 return Ok(None);
             }
@@ -595,7 +617,8 @@ mod tests {
                     Box::new(reader),
                     Box::new(sink),
                     &ctx,
-                )?
+                )
+                .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -668,6 +691,11 @@ mod tests {
 
     #[test]
     fn caller_cancel_while_waiting_for_child_ready_stops_child_and_returns_none() {
+        check_prepare_cancel(false);
+        check_prepare_cancel(true);
+    }
+
+    fn check_prepare_cancel(fail_join: bool) {
         use crate::runtime::frontend_worker::{
             FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerRegistry,
             FrontendWorkerStopOutcome,
@@ -697,8 +725,9 @@ mod tests {
                     Box::new(Cursor::new(Vec::<u8>::new())),
                     Box::new(VecSink::default()),
                     &ctx,
-                )?;
-                result_tx.send(prepared.is_none()).map_err(|_| {
+                );
+                let report = prepared.map(|owner| owner.is_none());
+                result_tx.send(report).map_err(|_| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
                         "試験用の準備結果を送信できませんでした",
@@ -724,9 +753,22 @@ mod tests {
         cancel_branch_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        child_resume_tx.send(()).unwrap();
+        if fail_join {
+            // 既存の準備barrier内で子workerをpanicさせ、物理回収の結果が未確定の経路を検査する。
+            drop(child_resume_tx);
+        } else {
+            child_resume_tx.send(()).unwrap();
+        }
 
-        assert!(result_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        let result = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        if fail_join {
+            assert!(matches!(
+                result,
+                Err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed(_))
+            ));
+        } else {
+            assert_eq!(result, Ok(true));
+        }
 
         for _ in 0..100 {
             if let Some(outcome) = registry.take_completed(frontend_id, FrontendWorkerKind::Tune) {

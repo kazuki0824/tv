@@ -525,8 +525,12 @@ pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     caller: &maleicacid_tuner_hal2_device::FrontendWorkerContext,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
-) -> Result<Option<maleicacid_tuner_hal2_device::PreparedFrontendLivePump>, HalError> {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id)?;
+) -> Result<
+    Option<maleicacid_tuner_hal2_device::PreparedFrontendLivePump>,
+    maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure,
+> {
+    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id)
+        .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
     maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(descriptor, reader, sink, caller)
 }
 
