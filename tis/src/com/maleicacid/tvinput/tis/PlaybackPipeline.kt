@@ -2670,7 +2670,7 @@ class PlaybackPipeline(
                 " ownerAfterQueueNs=${System.nanoTime() - queuedNs}"
         }
 
-        protected fun stopInputSubmissions() {
+        fun stopInputSubmissions() {
             inputStopping.set(true)
         }
 
@@ -4195,6 +4195,8 @@ class PlaybackPipeline(
         resourceCleanup.retry()
         // 前回のMediaSync解放が未完了なら、同じownerにCodec/PCMを保持する。
         if (mediaSyncReleasePending) resourceCleanup.requireComplete()
+        // 世代失効とFilter解放待ちより先に未実行の映像入力を停止する。
+        videoDecoder?.stopInputSubmissions()
         val generationFailure =
             runCatching { nextPlaybackGenerationOrFence() }
                 .onSuccess { playbackGeneration = it }

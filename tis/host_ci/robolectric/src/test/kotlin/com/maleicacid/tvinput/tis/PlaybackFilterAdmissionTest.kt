@@ -4078,18 +4078,10 @@ class PlaybackFilterAdmissionTest {
                     }
                     assertTrue(entered.await(5, TimeUnit.SECONDS))
                 }
-                deliver(fixture.avFilter(false), samples.toTypedArray())
+                val filter = fixture.avFilter(false)
+                deliver(filter, samples.toTypedArray())
                 postCodecCallback(codec, 1, 0, null)
-                postCodecCallback(codec, 1, 1, null)
-                postCodecCallback(codec, 1, 2, null)
-                val callbackDelivered = CountDownLatch(1)
-                ReflectionHelpers
-                    .getField<android.os.Handler>(fixture.pipeline, "codecCallbackHandler")
-                    .post { callbackDelivered.countDown() }
-                assertTrue(callbackDelivered.await(5, TimeUnit.SECONDS))
-                val inputDelivered = CountDownLatch(1)
-                fixture.executor.executeData { inputDelivered.countDown() }
-                assertTrue(inputDelivered.await(5, TimeUnit.SECONDS))
+                reserveOtherVideoIndexes(fixture, codec)
                 fixture.executor.callControl(5_000L) {
                     val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
                     assertEquals(3, ReflectionHelpers.getField<java.util.ArrayDeque<Any>>(decoder, "inputSubmissions").size)
@@ -4097,8 +4089,12 @@ class PlaybackFilterAdmissionTest {
                         assertInputSubmissionDiagnostic(pendingInputDiagnostic(fixture), false, "WORKER_PENDING", hasCallAge = false)
                     }
                 }
-                if (nativeStarted) assertTrue(entered.await(5, TimeUnit.SECONDS))
-                fixture.executor.callControl(10_000L) { fixture.pipeline.stop() }
+                if (nativeStarted) {
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                    fixture.executor.callControl(10_000L) { fixture.pipeline.stop() }
+                } else {
+                    stopWhileFilterClosing(fixture, filter, resume)
+                }
                 samples.forEach { assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases) }
                 assertEquals(if (nativeStarted) 1 else 0, calls)
                 assertTrue("release" in nativeSync.events)
@@ -4107,6 +4103,29 @@ class PlaybackFilterAdmissionTest {
                 resume.countDown()
             }
         }
+    }
+
+    private fun stopWhileFilterClosing(
+        fixture: Fixture,
+        filter: Filter,
+        resume: CountDownLatch,
+    ) {
+        val (closing, allowClose) = Shadow.extract<NativeFilter>(filter).blockNextReclamation(afterClear = false)
+        val stopped = java.util.concurrent.CompletableFuture<Unit>()
+        fixture.executor.executeControl {
+            runCatching { fixture.pipeline.stop() }
+                .onSuccess { stopped.complete(Unit) }
+                .onFailure { stopped.completeExceptionally(it) }
+        }
+        try {
+            assertTrue(closing.await(5, TimeUnit.SECONDS))
+            // MediaSync flushより前に、未実行の全予約をworkerへ通す。
+            resume.countDown()
+            awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+        } finally {
+            allowClose.countDown()
+        }
+        stopped.get(10, TimeUnit.SECONDS)
     }
 
     @Test
