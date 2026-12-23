@@ -30,8 +30,8 @@ use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
 use maleicacid_tuner_hal2_device::{
     FrontendBackendSession, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpProgress,
-    FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendScanPhase, FrontendSignalState,
-    FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
+    FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendRuntimeState, FrontendScanPhase,
+    FrontendSignalState, FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
     FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
     FrontendWorkerStartError, FrontendWorkerStopOutcome, FrontendWorkerStopPoll,
     FrontendWorkerStopTicket, PreparedFrontendLivePump,
@@ -2854,6 +2854,10 @@ thread_local! {
     static SIGNAL_BEFORE_LOCK: std::cell::Cell<Option<mpsc::Sender<()>>> =
         const { std::cell::Cell::new(None) };
 
+    static STOP_BEFORE_LOCK: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
     static START_ACTIVATE_TEST_BARRIER: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -5671,6 +5675,11 @@ fn stop_frontend_object_without_join(
     reason: FrontendWorkerCancelReason,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
+    #[cfg(test)]
+    if let Some((ready, proceed)) = STOP_BEFORE_LOCK.with(|barrier| barrier.borrow_mut().take()) {
+        ready.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
     dispatch.consume_for_object(
@@ -5692,6 +5701,22 @@ fn stop_frontend_object_without_join(
         FrontendWorkerReaperPendingState::Replacement(_) => true,
     };
     let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    // 対象外の現役ワーカーに世代遮断やDemux境界処理を行わない。
+    // 置換待ちの取消しも含め、種別照合から世代遮断まで同じ状態ロックで確定する。
+    if !replacement_pending_for_kind
+        && matches!(
+            (kind, snapshot.state),
+            (
+                FrontendWorkerKind::Tune,
+                FrontendRuntimeState::Scanning { .. }
+            ) | (
+                FrontendWorkerKind::Scan,
+                FrontendRuntimeState::Tuning { .. }
+            )
+        )
+    {
+        return Ok(());
+    }
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id, kind)?;
@@ -6210,6 +6235,411 @@ mod scan_contract_tests {
         SatellitePowerTopology,
     };
     use std::collections::VecDeque;
+
+    fn open_stop_kind_test_frontend(
+        runtime: &SharedRuntime,
+        frontend_id: i32,
+    ) -> (AidlObjectId, AidlObjectGeneration) {
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        let mut service = runtime.lock().unwrap();
+        assert_eq!(
+            service.boot_from_probe_results([FrontendProbeOutcome::Available {
+                id: FrontendRuntimeId(frontend_id),
+                backend: FrontendBackendKind::LinuxDvb,
+                system: FrontendSystem::IsdbT,
+                path: "/dev/null".into(),
+                lnb_profile: None,
+                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
+                capability: FrontendCapabilitySnapshot {
+                    scalar: FrontendScalarCapability {
+                        min_frequency_hz: 473_142_857,
+                        max_frequency_hz: 473_142_857,
+                        min_symbol_rate: 0,
+                        max_symbol_rate: 0,
+                        acquire_range_hz: 0,
+                    },
+                    exclusive_group_id: 0x2000_0013,
+                    isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
+                },
+            }]),
+            ServiceBootOutcome::Ready,
+        );
+        let object = service
+            .root_open_txn()
+            .open_frontend_root_object_for_id(
+                frontend_id,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenFrontendById,
+                },
+            )
+            .unwrap();
+        let demux = service.allocate_demux_runtime().unwrap();
+        service
+            .set_demux_frontend_data_source(demux.id.0, frontend_id)
+            .unwrap();
+        (object.object_id(), object.generation())
+    }
+
+    fn stop_operation_for_test(
+        runtime: &SharedRuntime,
+        object_id: AidlObjectId,
+        object_generation: AidlObjectGeneration,
+        kind: FrontendWorkerKind,
+    ) -> Result<(), crate::object_method_use_case::ObjectMethodUseCaseBuildError<HalError>> {
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+        ObjectMethodUseCase::execute_shared_after_live(
+            runtime,
+            object_id,
+            object_generation,
+            AidlObjectKind::Frontend,
+            || {
+                Ok::<_, HalError>((
+                    match kind {
+                        FrontendWorkerKind::Tune => AidlMethodCall::FrontendStopTune,
+                        FrontendWorkerKind::Scan => AidlMethodCall::FrontendStopScan,
+                    },
+                    (),
+                ))
+            },
+            |shared, token, ()| match kind {
+                FrontendWorkerKind::Tune => FrontendTuneScanTxn::stop_tune(
+                    shared,
+                    object_id,
+                    object_generation,
+                    FrontendWorkerCancelReason::StopRequested,
+                    token,
+                ),
+                FrontendWorkerKind::Scan => FrontendTuneScanTxn::stop_scan(
+                    shared,
+                    object_id,
+                    object_generation,
+                    FrontendWorkerCancelReason::StopRequested,
+                    token,
+                ),
+            },
+        )
+    }
+
+    fn check_stop_kind_active_operation(
+        active: FrontendWorkerKind,
+        requested: FrontendWorkerKind,
+        commit_during_stop: bool,
+    ) {
+        let frontend_id = 1_000_014;
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (object_id, object_generation) = open_stop_kind_test_frontend(&runtime, frontend_id);
+        let stop_runtime = Arc::clone(&runtime);
+        let stop =
+            move || stop_operation_for_test(&stop_runtime, object_id, object_generation, requested);
+        // 停止の旧事前確認と最終ロックの間でscanを確定する順序を再現する。
+        let delayed_stop = if commit_during_stop {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            let task = std::thread::spawn(move || {
+                STOP_BEFORE_LOCK.with(|barrier| {
+                    *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
+                });
+                stop()
+            });
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            Some((task, proceed_tx))
+        } else {
+            None
+        };
+
+        let (observe_tx, observe_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (before, demux_before) = {
+            let mut guard = runtime.lock().unwrap();
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbT,
+                frequency: 473_142_857,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: Some(6_000_000),
+                symbol_rate: None,
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            let mut txn = guard.frontend_txn();
+            let generation = txn
+                .prepare_frontend_worker_replacement_generation(frontend_id, active)
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+                .unwrap();
+            match active {
+                FrontendWorkerKind::Tune => txn
+                    .commit_frontend_tune_after_fence(frontend_id, generation, request.clone())
+                    .unwrap(),
+                FrontendWorkerKind::Scan => txn
+                    .commit_frontend_scan_after_fence(
+                        frontend_id,
+                        generation,
+                        (FrontendScanMode::Auto, request.clone()),
+                        vec![request.clone()],
+                    )
+                    .unwrap(),
+            }
+            let plan = FrontendBackendTunePlan::new(
+                frontend_id,
+                generation,
+                FrontendBackendKind::LinuxDvb,
+                FrontendDevicePath::new("/unused-stop-kind-test"),
+                request,
+            );
+            let ticket = txn.prepare_backend_submit(active, plan, None).unwrap();
+            let worker_runtime = Arc::clone(&runtime);
+            txn.start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
+                assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let cancelled = ctx.cancel_pending();
+                let result = (|| {
+                    if cancelled {
+                        return Ok(());
+                    }
+                    record_frontend_signal_observation(
+                        &worker_runtime,
+                        &ctx,
+                        frontend_id,
+                        generation,
+                        FrontendSignalState::Locked,
+                    )?;
+                    assert_eq!(
+                        worker_runtime
+                            .lock()
+                            .unwrap()
+                            .query()
+                            .frontend_runtime_snapshot(frontend_id)
+                            .unwrap()
+                            .signal_state,
+                        FrontendSignalState::Locked,
+                    );
+                    match active {
+                        FrontendWorkerKind::Tune => {
+                            assert!(record_frontend_tune_lock_qualification(
+                                &worker_runtime,
+                                &ctx,
+                                frontend_id,
+                                generation
+                            )?);
+                            let notifier: FrontendTuneNotifier =
+                                Arc::new(move |_, _, notification| {
+                                    assert_eq!(notification, FrontendTuneNotification::Locked);
+                                    locked_tx.send(()).unwrap();
+                                    Ok(())
+                                });
+                            deliver_committed_tune_notification(
+                                &worker_runtime,
+                                &notifier,
+                                frontend_id,
+                                generation,
+                                FrontendTuneNotification::Locked,
+                            )
+                        }
+                        FrontendWorkerKind::Scan => {
+                            let notifier: FrontendScanNotifier =
+                                Arc::new(move |_, _, notification| {
+                                    assert_eq!(notification, FrontendScanNotification::Locked);
+                                    locked_tx.send(()).unwrap();
+                                    Ok(())
+                                });
+                            commit_and_deliver_frontend_scan_lock(
+                                &worker_runtime,
+                                &notifier,
+                                frontend_id,
+                                generation,
+                                None,
+                            )
+                        }
+                    }
+                })();
+                result_tx.send((cancelled, result.clone())).unwrap();
+                result?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !ctx.cancel_requested() {
+                    assert!(Instant::now() < deadline, "試験の停止要求が届いていません");
+                    ctx.wait_until(Some(deadline));
+                }
+                Ok(())
+            })
+            .unwrap();
+            (
+                guard
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap(),
+                guard
+                    .query()
+                    .bound_demux_runtime_generations(frontend_id)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(demux_before.len(), 1);
+
+        if let Some((task, proceed_tx)) = delayed_stop {
+            proceed_tx.send(()).unwrap();
+            task.join().unwrap().unwrap();
+        } else {
+            stop_operation_for_test(&runtime, object_id, object_generation, requested).unwrap();
+        }
+
+        let matching = active == requested;
+        {
+            let guard = runtime.lock().unwrap();
+            let after = guard
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            if matching {
+                assert!(after.generation > before.generation);
+                assert_eq!(after.state, FrontendRuntimeState::Idle);
+            } else {
+                assert_eq!(after, before);
+                assert_eq!(
+                    guard
+                        .query()
+                        .bound_demux_runtime_generations(frontend_id)
+                        .unwrap(),
+                    demux_before
+                );
+            }
+        }
+
+        observe_tx.send(()).unwrap();
+        let (cancelled, result) = result_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cancelled, matching);
+        result.unwrap();
+        if matching {
+            ensure_frontend_worker_reaper(&runtime)
+                .unwrap()
+                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .unwrap();
+            assert!(locked_rx.try_recv().is_err());
+        } else {
+            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let guard = runtime.lock().unwrap();
+            let after_lock = guard
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert_eq!(after_lock.generation, before.generation);
+            match active {
+                FrontendWorkerKind::Tune => {
+                    assert_eq!(after_lock.signal_state, FrontendSignalState::Locked);
+                    assert!(after_lock.tune_lock_qualified);
+                }
+                FrontendWorkerKind::Scan => {
+                    assert_eq!(after_lock.state, FrontendRuntimeState::Idle);
+                    assert_eq!(
+                        after_lock.scan_session.unwrap().phase(),
+                        FrontendScanPhase::LockedReported
+                    );
+                }
+            }
+            assert_eq!(
+                guard
+                    .query()
+                    .bound_demux_runtime_generations(frontend_id)
+                    .unwrap(),
+                demux_before
+            );
+        }
+        close_frontend_workers_and_live_data(
+            Arc::clone(&runtime),
+            frontend_id,
+            FrontendWorkerCancelReason::FrontendClosing,
+        )
+        .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .query()
+            .bound_demux_runtime_generations(frontend_id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn stop_scan_keeps_active_tune_generation_and_close() {
+        check_stop_kind_active_operation(FrontendWorkerKind::Tune, FrontendWorkerKind::Scan, false);
+    }
+
+    #[test]
+    fn stop_tune_keeps_active_scan_generation_and_close() {
+        check_stop_kind_active_operation(FrontendWorkerKind::Scan, FrontendWorkerKind::Tune, false);
+    }
+
+    #[test]
+    fn stop_tune_keeps_scan_committed_during_stop_and_close() {
+        check_stop_kind_active_operation(FrontendWorkerKind::Scan, FrontendWorkerKind::Tune, true);
+    }
+
+    #[test]
+    fn matching_stop_still_cancels_active_worker() {
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            check_stop_kind_active_operation(kind, kind, false);
+        }
+    }
+
+    #[test]
+    fn pending_replacement_is_cancelled_only_by_matching_stop() {
+        for (replacement, other) in [
+            (FrontendWorkerKind::Tune, FrontendWorkerKind::Scan),
+            (FrontendWorkerKind::Scan, FrontendWorkerKind::Tune),
+        ] {
+            let frontend_id = 1_000_015;
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let (object_id, object_generation) =
+                open_stop_kind_test_frontend(&runtime, frontend_id);
+            let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+            let (before, reservation) = {
+                let mut guard = runtime.lock().unwrap();
+                let mut txn = guard.frontend_txn();
+                let generation = txn
+                    .prepare_frontend_worker_replacement_generation(frontend_id, replacement)
+                    .unwrap();
+                txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+                    .unwrap();
+                (
+                    guard
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id)
+                        .unwrap(),
+                    reaper
+                        .reserve_replacement(frontend_id, replacement)
+                        .unwrap(),
+                )
+            };
+            stop_operation_for_test(&runtime, object_id, object_generation, other).unwrap();
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap(),
+                before
+            );
+            stop_operation_for_test(&runtime, object_id, object_generation, replacement).unwrap();
+            let after = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert!(after.generation > before.generation);
+            assert!(after.live_reader_descriptor.is_none());
+            assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+            reaper.release_replacement_reservation(reservation).unwrap();
+        }
+    }
 
     #[test]
     fn product_stop_tune_recovers_after_deadline_without_second_client_request() {

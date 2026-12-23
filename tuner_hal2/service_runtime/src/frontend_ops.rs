@@ -231,29 +231,6 @@ impl FrontendTuneScanTxn {
         reason: FrontendWorkerCancelReason,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        {
-            let mut guard = TunerServiceRuntime::lock_shared(
-                runtime.as_ref(),
-                "scan中のstopTune確認時にservice runtimeのロックが汚染されました",
-            )?;
-            let frontend_id = guard
-                .frontend_entry_for_aidl_object(object_id, object_generation)?
-                .id
-                .0;
-            let state = guard.query().frontend_runtime_snapshot(frontend_id)?.state;
-            if matches!(state, FrontendRuntimeState::Scanning { .. }) {
-                // AOSP T-AOSP-35: scanがfrontendを所有中のstopTune()は冪等成功とする。
-                // public method権限は消費するが、scan generationのfence、worker停止、
-                // live data clear、demux stream boundary更新は行わない。
-                dispatch.consume_for_object(
-                    &mut guard,
-                    object_id,
-                    object_generation,
-                    AidlObjectKind::Frontend,
-                )?;
-                return Ok(());
-            }
-        }
         stop_frontend_tune_object(
             std::sync::Arc::clone(&runtime),
             object_id,
