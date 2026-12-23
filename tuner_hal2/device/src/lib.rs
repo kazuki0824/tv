@@ -19,8 +19,8 @@ pub use runtime::{
     FrontendRuntimeState, FrontendScanPhase, FrontendScanSession, FrontendScanTerminalReason,
     FrontendSignalState, FrontendTerminalEvent, FrontendTerminalEventKind,
     FrontendTerminalEventReason, FrontendTmccPartialReceptionObservation,
-    FrontendTmccTsidListObservation, FrontendWorkerCancelReason, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
+    FrontendTmccTsidListObservation, FrontendWorkerCancelReason, FrontendWorkerCompletion,
+    FrontendWorkerContext, FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
     FrontendWorkerSubmitWait, PreparedFrontendLivePump, Px4ChannelApplyResult,
 };

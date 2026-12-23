@@ -15,7 +15,10 @@ use crate::worker_runtime::{
     WorkerRuntime, WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation, WorkerTerminalResult,
 };
 use crate::{
-    frontend_ops::{FrontendOperationEvent, FrontendTuneScanTxn, FrontendWorkerTerminalEvent},
+    frontend_ops::{
+        FrontendOperationEvent, FrontendTuneScanTxn, FrontendWorkerTerminalEvent,
+        FrontendWorkerTerminalEventAcceptance,
+    },
     object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
     object_method_use_case::ObjectMethodExecutionToken,
     start_frontend_demux_live_pump_from_reader, ObjectDomainCleanupCommand, TunerServiceRuntime,
@@ -32,9 +35,9 @@ use maleicacid_tuner_hal2_device::{
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpProgress,
     FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendRuntimeState, FrontendScanPhase,
     FrontendSignalState, FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
-    FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerStartError, FrontendWorkerStopOutcome, FrontendWorkerStopPoll,
-    FrontendWorkerStopTicket, PreparedFrontendLivePump,
+    FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
+    FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
+    FrontendWorkerStopPoll, FrontendWorkerStopTicket, PreparedFrontendLivePump,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::{FrontendRuntimeSnapshot, FrontendWorkerRegistry};
@@ -145,7 +148,8 @@ fn finish_frontend_worker_execution(
     runtime: &SharedRuntime,
     ctx: &FrontendWorkerContext,
     result: Result<(), HalError>,
-) -> Result<(), HalError> {
+    cleanup_proof: Option<Result<(), HalError>>,
+) -> FrontendWorkerCompletion {
     let terminal_result = match &result {
         Ok(()) if ctx.cancel_requested() => WorkerTerminalResult::StopRequested,
         Ok(()) => WorkerTerminalResult::Normal(()),
@@ -160,7 +164,16 @@ fn finish_frontend_worker_execution(
             terminal_result,
         ),
     );
-    match (result, acceptance) {
+    let cleanup_result = match (cleanup_proof.unwrap_or_else(|| result.clone()), &acceptance) {
+        (result, Ok(_)) => result,
+        (Ok(()), Err(error)) => Err(error.clone()),
+        (Err(primary), Err(cleanup)) => Err(compose_frontend_cleanup_error(
+            "frontend worker cleanup and terminal acceptance both failed",
+            primary,
+            cleanup.clone(),
+        )),
+    };
+    let result = match (result, acceptance) {
         (Ok(()), Ok(_)) => Ok(()),
         (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
         (Err(primary), Err(cleanup)) => Err(compose_frontend_cleanup_error(
@@ -168,6 +181,10 @@ fn finish_frontend_worker_execution(
             primary,
             cleanup,
         )),
+    };
+    FrontendWorkerCompletion {
+        result,
+        cleanup_result,
     }
 }
 
@@ -1904,6 +1921,7 @@ fn map_frontend_worker_start_error(
                 generation,
                 exit,
                 result: Err(error.clone()),
+                cleanup_result: Err(error.clone()),
             };
             if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
                 if let Some((category, _)) = WorkerFailureClassifier::classify_terminal(
@@ -2022,12 +2040,15 @@ fn finish_backend_session_after_worker_body(
     session: FrontendBackendSession,
     mut body_result: Result<(), HalError>,
     cancel_reason: Result<Option<FrontendWorkerCancelReason>, HalError>,
+    mut pump_cleanup_failure: Option<HalError>,
+    cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
     let explicit_stop = matches!(
         cancel_reason,
         Ok(Some(FrontendWorkerCancelReason::StopRequested))
     );
     if let Err(reason_error) = cancel_reason {
+        pump_cleanup_failure.get_or_insert_with(|| reason_error.clone());
         body_result = match body_result {
             Ok(()) => Err(reason_error),
             Err(primary) => Err(compose_frontend_cleanup_error(
@@ -2044,7 +2065,27 @@ fn finish_backend_session_after_worker_body(
             session.close()
         }
     });
-    match (body_result, stop_result) {
+    let completion =
+        frontend_worker_body_completion(body_result, pump_cleanup_failure, stop_result);
+    *cleanup_proof = Some(completion.cleanup_result);
+    completion.result
+}
+
+fn frontend_worker_body_completion(
+    body_result: Result<(), HalError>,
+    pump_cleanup_failure: Option<HalError>,
+    stop_result: Result<(), HalError>,
+) -> FrontendWorkerCompletion {
+    let cleanup_result = match (pump_cleanup_failure, &stop_result) {
+        (None, result) => result.clone(),
+        (Some(error), Ok(())) => Err(error),
+        (Some(primary), Err(cleanup)) => Err(compose_frontend_cleanup_error(
+            "frontend pump cleanup and backend stop both failed",
+            primary,
+            cleanup.clone(),
+        )),
+    };
+    let result = match (body_result, stop_result) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(stop_error)) => Err(stop_error),
         (Err(primary), Ok(())) => Err(primary),
@@ -2053,24 +2094,59 @@ fn finish_backend_session_after_worker_body(
             primary,
             stop_error,
         )),
+    };
+    let result = match (&cleanup_result, result) {
+        (Err(error), Ok(())) => Err(error.clone()),
+        (_, result) => result,
+    };
+    FrontendWorkerCompletion {
+        result,
+        cleanup_result,
+    }
+}
+
+#[cfg(test)]
+mod frontend_worker_body_completion_tests {
+    use super::*;
+
+    #[test]
+    fn operation_failure_does_not_override_physical_cleanup_proof() {
+        let primary = HalError::Unsupported("pump body failed");
+        let completion = frontend_worker_body_completion(Err(primary.clone()), None, Ok(()));
+        assert_eq!(completion.result, Err(primary.clone()));
+        assert_eq!(completion.cleanup_result, Ok(()));
+        let stop = HalError::Unsupported("backend stop failed");
+        let completion = frontend_worker_body_completion(Ok(()), None, Err(stop.clone()));
+        assert_eq!(completion.result, Err(stop.clone()));
+        assert_eq!(completion.cleanup_result, Err(stop.clone()));
+        let completion =
+            frontend_worker_body_completion(Err(primary.clone()), None, Err(stop.clone()));
+        assert!(completion.result.is_err());
+        assert_eq!(completion.cleanup_result, Err(stop));
+        let join = HalError::Unsupported("pump join unconfirmed");
+        let completion = frontend_worker_body_completion(Err(primary), Some(join.clone()), Ok(()));
+        assert_eq!(completion.cleanup_result, Err(join));
     }
 }
 
 fn stop_live_pump_after_worker_error(
     live_pump: &mut Option<FrontendLivePumpOwner>,
     body_result: &mut Result<(), HalError>,
+    pump_cleanup_failure: &mut Option<HalError>,
     stop_streaming: impl FnOnce() -> Result<(), HalError>,
 ) {
     if body_result.is_ok() {
         return;
     }
-    if let Err(stop_error) = stop_stream_then_join_live_pump(live_pump, stop_streaming) {
+    if let Err(stop_error) =
+        stop_stream_then_join_live_pump(live_pump, pump_cleanup_failure, stop_streaming)
+    {
         let primary = match std::mem::replace(body_result, Ok(())) {
             Err(error) => error,
             Ok(()) => return,
         };
         *body_result = Err(compose_frontend_cleanup_error(
-            "frontend live pump stop failed after worker body error",
+            "frontend live pump completion failed after worker body error",
             primary,
             stop_error,
         ));
@@ -2084,7 +2160,8 @@ fn frontend_worker_stop_failure(outcome: &FrontendWorkerStopOutcome) -> Option<H
         }
         FrontendWorkerStopOutcome::StopRequestFailed { error, .. }
         | FrontendWorkerStopOutcome::Completed {
-            result: Err(error), ..
+            cleanup_result: Err(error),
+            ..
         } => Some(error.clone()),
         _ => None,
     }
@@ -2722,17 +2799,32 @@ fn record_current_live_pump_progress(
         .record_live_pump_progress(frontend_id, generation, progress)
 }
 
+fn record_live_pump_join_result(
+    joined: Result<Result<FrontendLivePumpReport, HalError>, HalError>,
+    pump_cleanup_failure: &mut Option<HalError>,
+) -> Result<FrontendLivePumpReport, HalError> {
+    match joined {
+        Ok(body) => body,
+        Err(error) => {
+            pump_cleanup_failure.get_or_insert_with(|| error.clone());
+            Err(error)
+        }
+    }
+}
+
 // 診断登録に失敗しても、準備済みworkerの停止・物理join責務を失わない。
 fn register_prepared_px4_live_pump_progress(
     runtime: &SharedRuntime,
     frontend_id: i32,
     generation: u64,
     prepared: PreparedFrontendLivePump,
+    pump_cleanup_failure: &mut Option<HalError>,
 ) -> Result<PreparedFrontendLivePump, HalError> {
     if let Err(primary) =
         record_current_live_pump_progress(runtime, frontend_id, generation, prepared.progress())
     {
-        return match prepared.join_after_stop() {
+        return match record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)
+        {
             Ok(_) => Err(primary),
             Err(cleanup) => Err(compose_frontend_cleanup_error(
                 "準備済みPX4 live pump診断登録失敗後の停止に失敗しました",
@@ -2752,6 +2844,7 @@ fn start_px4_live_pump_for_current_consumer(
     signal_state: FrontendSignalState,
     frontend_id: i32,
     live_pump: &mut Option<FrontendLivePumpOwner>,
+    pump_cleanup_failure: &mut Option<HalError>,
 ) -> Result<Option<FrontendLockWaitOutcome>, HalError> {
     if backend != FrontendBackendKind::Px4CharDevice
         || session.streaming_started()
@@ -2778,15 +2871,25 @@ fn start_px4_live_pump_for_current_consumer(
         ctx,
         reader,
         descriptor,
-    )?;
+    )
+    .map_err(|error| {
+        // prepareが失敗した場合は内部joinの証跡がない。
+        pump_cleanup_failure.get_or_insert_with(|| error.clone());
+        error
+    })?;
     let Some(prepared) = prepared else {
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
     };
     // START前の準備済み状態も登録する。失敗時は既存の停止・join手順を完了する。
-    let prepared =
-        register_prepared_px4_live_pump_progress(runtime, frontend_id, ctx.generation(), prepared)?;
+    let prepared = register_prepared_px4_live_pump_progress(
+        runtime,
+        frontend_id,
+        ctx.generation(),
+        prepared,
+        pump_cleanup_failure,
+    )?;
     if ctx.cancel_requested() {
-        prepared.join_after_stop()?;
+        record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)?;
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
     }
 
@@ -2794,11 +2897,14 @@ fn start_px4_live_pump_for_current_consumer(
         match try_begin_frontend_demux_streaming_start(runtime, frontend_id, &snapshot) {
             Ok(Some(start_guard)) => start_guard,
             Ok(None) => {
-                prepared.join_after_stop()?;
+                record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)?;
                 return Ok(Some(FrontendLockWaitOutcome::Locked));
             }
             Err(primary) => {
-                return match prepared.join_after_stop() {
+                return match record_live_pump_join_result(
+                    prepared.join_after_stop(),
+                    pump_cleanup_failure,
+                ) {
                     Ok(_) => Err(primary),
                     Err(cleanup) => Err(compose_frontend_cleanup_error(
                         "取り込み開始権限取得失敗後の準備済みlive pump停止に失敗しました",
@@ -2810,7 +2916,7 @@ fn start_px4_live_pump_for_current_consumer(
         };
 
     if ctx.cancel_requested() {
-        prepared.join_after_stop()?;
+        record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)?;
         start_guard.release();
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
     }
@@ -2821,14 +2927,24 @@ fn start_px4_live_pump_for_current_consumer(
             prepared,
             start_guard,
             primary,
+            pump_cleanup_failure,
         ));
     }
 
-    let outcome = finish_started_px4_live_pump(ctx, prepared, start_guard, live_pump)?;
+    let outcome =
+        finish_started_px4_live_pump(ctx, prepared, start_guard, live_pump, pump_cleanup_failure)?;
     if let Some(pump) = live_pump.as_ref() {
         record_current_live_pump_progress(runtime, frontend_id, ctx.generation(), pump.progress())?;
     }
-    reconcile_px4_live_pump_consumer(runtime, ctx, session, backend, frontend_id, live_pump)?;
+    reconcile_px4_live_pump_consumer(
+        runtime,
+        ctx,
+        session,
+        backend,
+        frontend_id,
+        live_pump,
+        pump_cleanup_failure,
+    )?;
     Ok(outcome)
 }
 
@@ -2893,11 +3009,13 @@ fn finish_failed_px4_streaming_start(
     prepared: PreparedFrontendLivePump,
     start_guard: crate::registry::FrontendDemuxStartGuard,
     primary: HalError,
+    pump_cleanup_failure: &mut Option<HalError>,
 ) -> HalError {
     #[cfg(test)]
     wait_at_start_failure_cleanup_test_barrier();
 
-    let error = match prepared.join_after_stop() {
+    let error = match record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)
+    {
         Ok(_) => primary,
         Err(cleanup) => compose_frontend_cleanup_error(
             "取り込み開始失敗後の準備済みlive pump停止に失敗しました",
@@ -2914,12 +3032,13 @@ fn finish_started_px4_live_pump(
     prepared: PreparedFrontendLivePump,
     start_guard: crate::registry::FrontendDemuxStartGuard,
     live_pump: &mut Option<FrontendLivePumpOwner>,
+    pump_cleanup_failure: &mut Option<HalError>,
 ) -> Result<Option<FrontendLockWaitOutcome>, HalError> {
     #[cfg(test)]
     wait_at_start_activate_test_barrier();
 
     if control.cancel_requested() {
-        prepared.join_after_stop()?;
+        record_live_pump_join_result(prepared.join_after_stop(), pump_cleanup_failure)?;
         return Ok(Some(FrontendLockWaitOutcome::Cancelled));
     }
 
@@ -2939,6 +3058,7 @@ fn finish_started_px4_live_pump(
 // STOP失敗ならpump ownerを保持し、joinの前に失敗を公開する。
 fn stop_stream_then_join_live_pump(
     live_pump: &mut Option<FrontendLivePumpOwner>,
+    pump_cleanup_failure: &mut Option<HalError>,
     stop_streaming: impl FnOnce() -> Result<(), HalError>,
 ) -> Result<Option<FrontendLivePumpReport>, HalError> {
     if live_pump.is_none() {
@@ -2947,7 +3067,7 @@ fn stop_stream_then_join_live_pump(
     stop_streaming()?;
     live_pump
         .take()
-        .map(FrontendLivePumpOwner::join_after_stop)
+        .map(|owner| record_live_pump_join_result(owner.join_after_stop(), pump_cleanup_failure))
         .transpose()
 }
 
@@ -2958,6 +3078,7 @@ fn reconcile_px4_live_pump_consumer(
     backend: FrontendBackendKind,
     frontend_id: i32,
     live_pump: &mut Option<FrontendLivePumpOwner>,
+    pump_cleanup_failure: &mut Option<HalError>,
 ) -> Result<(), HalError> {
     if backend != FrontendBackendKind::Px4CharDevice || live_pump.is_none() {
         return Ok(());
@@ -2979,14 +3100,15 @@ fn reconcile_px4_live_pump_consumer(
         frontend_id,
         ctx.generation(),
     );
-    let report =
-        stop_stream_then_join_live_pump(live_pump, || ctx.observe_backend_stop(|| session.stop()))?
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "consumer再検証時にlive pump所有が消失しました",
-                )
-            })?;
+    let report = stop_stream_then_join_live_pump(live_pump, pump_cleanup_failure, || {
+        ctx.observe_backend_stop(|| session.stop())
+    })?
+    .ok_or_else(|| {
+        HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "consumer再検証時にlive pump所有が消失しました",
+        )
+    })?;
     {
         let mut guard = lock_runtime(
             runtime,
@@ -3060,6 +3182,7 @@ mod prepared_progress_registration_failure_tests {
                     31337,
                     ctx.generation(),
                     prepared,
+                    &mut None,
                 );
                 tx.send(result.err()).unwrap();
                 Ok(())
@@ -3149,7 +3272,7 @@ mod px4_stop_before_join_tests {
         );
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let mut result = Err(HalError::Unsupported("worker body error"));
-        stop_live_pump_after_worker_error(&mut pump, &mut result, || {
+        stop_live_pump_after_worker_error(&mut pump, &mut result, &mut None, || {
             Err(HalError::Unsupported("STOP error"))
         });
         assert!(result.is_err());
@@ -3158,7 +3281,7 @@ mod px4_stop_before_join_tests {
             "STOP失敗後に受信ownerを取り出してjoinしてはなりません"
         );
         assert!(!pump.as_ref().unwrap().progress().snapshot().finished);
-        stop_live_pump_after_worker_error(&mut pump, &mut result, || {
+        stop_live_pump_after_worker_error(&mut pump, &mut result, &mut None, || {
             stopped.store(true, Ordering::Release);
             Ok(())
         });
@@ -3191,13 +3314,14 @@ mod px4_stop_before_join_tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("reader entered");
 
-        let error =
-            stop_stream_then_join_live_pump(&mut pump, || Err(HalError::Unsupported("stop error")))
-                .expect_err("stop failure cannot be treated as successful cleanup");
+        let error = stop_stream_then_join_live_pump(&mut pump, &mut None, || {
+            Err(HalError::Unsupported("stop error"))
+        })
+        .expect_err("stop failure cannot be treated as successful cleanup");
         assert!(matches!(error, HalError::Unsupported(_)));
         assert!(pump.is_some(), "failed stop must retain pump ownership");
 
-        let report = stop_stream_then_join_live_pump(&mut pump, || {
+        let report = stop_stream_then_join_live_pump(&mut pump, &mut None, || {
             stopped.store(true, Ordering::Release);
             Ok(())
         })
@@ -3603,6 +3727,7 @@ fn run_frontend_backend_tune_submit_worker(
     frontend_id: i32,
     generation: u64,
     tune_notifier: FrontendTuneNotifier,
+    cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
     if ctx.cancel_requested() {
         return complete_prepared_submit_cleanup(ticket);
@@ -3639,7 +3764,14 @@ fn run_frontend_backend_tune_submit_worker(
         }
     };
     if ctx.cancel_requested() {
-        return finish_backend_session_after_worker_body(ctx, session, Ok(()), ctx.cancel_reason());
+        return finish_backend_session_after_worker_body(
+            ctx,
+            session,
+            Ok(()),
+            ctx.cancel_reason(),
+            None,
+            cleanup_proof,
+        );
     }
     run_frontend_backend_tune_session_worker(
         runtime,
@@ -3650,6 +3782,7 @@ fn run_frontend_backend_tune_submit_worker(
         frontend_id,
         generation,
         tune_notifier,
+        cleanup_proof,
     )
 }
 
@@ -3662,6 +3795,7 @@ fn run_frontend_backend_tune_session_worker(
     frontend_id: i32,
     generation: u64,
     tune_notifier: FrontendTuneNotifier,
+    cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
     if ctx.frontend_id() != frontend_id || ctx.generation() != generation {
         return Err(HalError::internal(
@@ -3670,6 +3804,7 @@ fn run_frontend_backend_tune_session_worker(
         ));
     }
     let mut live_pump = None;
+    let mut pump_cleanup_failure = None;
     let mut body_result = (|| {
         let lock_outcome = wait_for_frontend_qualified_lock(
             &runtime,
@@ -3690,6 +3825,7 @@ fn run_frontend_backend_tune_session_worker(
                 FrontendSignalState::Locked,
                 frontend_id,
                 &mut live_pump,
+                &mut pump_cleanup_failure,
             )?
             .unwrap_or(lock_outcome)
         } else {
@@ -3806,6 +3942,7 @@ fn run_frontend_backend_tune_session_worker(
                 backend,
                 frontend_id,
                 &mut live_pump,
+                &mut pump_cleanup_failure,
             )?;
             if live_pump.is_none() {
                 if let Some(late_bind_outcome) = start_px4_live_pump_for_current_consumer(
@@ -3816,6 +3953,7 @@ fn run_frontend_backend_tune_session_worker(
                     signal_state,
                     frontend_id,
                     &mut live_pump,
+                    &mut pump_cleanup_failure,
                 )? {
                     if late_bind_outcome == FrontendLockWaitOutcome::Cancelled {
                         break;
@@ -3905,7 +4043,7 @@ fn run_frontend_backend_tune_session_worker(
                     });
             if let Some(result) = completed_live_pump {
                 live_pump = None;
-                let report = result?;
+                let report = record_live_pump_join_result(result, &mut pump_cleanup_failure)?;
                 let input_closed = report.reached_eof;
                 let mut guard = lock_runtime(
                     &runtime,
@@ -3933,13 +4071,15 @@ fn run_frontend_backend_tune_session_worker(
             ));
         }
         let completed_pump = if backend == FrontendBackendKind::Px4CharDevice {
-            stop_stream_then_join_live_pump(&mut live_pump, || {
+            stop_stream_then_join_live_pump(&mut live_pump, &mut pump_cleanup_failure, || {
                 ctx.observe_backend_stop(|| session.stop())
             })?
         } else {
             live_pump
                 .take()
-                .map(FrontendLivePumpOwner::join_after_stop)
+                .map(|owner| {
+                    record_live_pump_join_result(owner.join_after_stop(), &mut pump_cleanup_failure)
+                })
                 .transpose()?
         };
         if let Some(report) = completed_pump {
@@ -3956,20 +4096,32 @@ fn run_frontend_backend_tune_session_worker(
         }
         Ok(())
     })();
-    stop_live_pump_after_worker_error(&mut live_pump, &mut body_result, || {
-        if backend == FrontendBackendKind::Px4CharDevice {
-            ctx.observe_backend_stop(|| session.stop())
-        } else {
-            Ok(())
-        }
-    });
+    stop_live_pump_after_worker_error(
+        &mut live_pump,
+        &mut body_result,
+        &mut pump_cleanup_failure,
+        || {
+            if backend == FrontendBackendKind::Px4CharDevice {
+                ctx.observe_backend_stop(|| session.stop())
+            } else {
+                Ok(())
+            }
+        },
+    );
     // STOP失敗で未終了のpumpが残る場合は、sessionと共に既存worker slotへ退避する。
     // 終了待ちやfdの破棄で失敗公開を塞がず、後片付け義務と資源の隔離を維持する。
     if let Some(owner) = live_pump {
         ctx.quarantine_failed_live_pump(session, owner);
         return body_result;
     }
-    finish_backend_session_after_worker_body(ctx, session, body_result, ctx.cancel_reason())
+    finish_backend_session_after_worker_body(
+        ctx,
+        session,
+        body_result,
+        ctx.cancel_reason(),
+        pump_cleanup_failure,
+        cleanup_proof,
+    )
 }
 
 struct CommittedTuneReplacement {
@@ -4016,9 +4168,44 @@ fn accept_frontend_worker_terminal_outcomes(
             });
         }
         if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
-            failures.push_result(
-                FrontendTuneScanTxn::accept_worker_terminal(runtime, event).map(|_| ()),
-            );
+            let acceptance = FrontendTuneScanTxn::accept_worker_terminal(runtime, event);
+            // 回収票で受領した完了結果は、closeの世代fenceで旧世代になっても操作障害の証跡を残す。
+            // 通常の旧世代通知の受理や現世代stateは変更しない。
+            if matches!(
+                acceptance,
+                Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale)
+            ) {
+                if let FrontendWorkerStopOutcome::Completed {
+                    frontend_id,
+                    kind,
+                    generation,
+                    result: Err(error),
+                    cleanup_result: Ok(()),
+                    ..
+                } = outcome
+                {
+                    if let Some((category, error)) = WorkerFailureClassifier::classify_terminal(
+                        WorkerTerminalResult::<()>::RuntimeFailure(error.clone()),
+                        "frontend worker completed with operation failure",
+                    )
+                    .into_failure()
+                    {
+                        let _diagnostic_result =
+                            lock_runtime(runtime, "record frontend worker operation failure")
+                                .and_then(|guard| {
+                                    record_frontend_worker_terminal_failure(
+                                        &guard,
+                                        *frontend_id,
+                                        *kind,
+                                        *generation,
+                                        category,
+                                        error,
+                                    )
+                                });
+                    }
+                }
+            }
+            failures.push_result(acceptance.map(|_| ()));
         }
     }
     failures.into_result()
@@ -4248,6 +4435,7 @@ fn finish_committed_tune_replacement(
         let tune_notifier = transition.tune_notifier;
         let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
         let worker_job = move |ctx, ticket| {
+            let mut cleanup_proof = None;
             let result = match activation_receiver.recv() {
                 Ok(FrontendTuneWorkerActivation::Run) => run_frontend_backend_tune_submit_worker(
                     Arc::clone(&runtime_for_worker),
@@ -4257,6 +4445,7 @@ fn finish_committed_tune_replacement(
                     frontend_id,
                     generation,
                     tune_notifier,
+                    &mut cleanup_proof,
                 ),
                 Ok(FrontendTuneWorkerActivation::Abort) => complete_prepared_submit_cleanup(ticket),
                 Err(_) => {
@@ -4274,7 +4463,7 @@ fn finish_committed_tune_replacement(
                     }
                 }
             };
-            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result)
+            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
         };
         if let Err(start_error) = guard
             .frontend_txn()
@@ -4741,9 +4930,11 @@ fn run_frontend_backend_scan_session_worker(
     scan_notifier: FrontendScanNotifier,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
     replacement_context: Option<FrontendWorkerReplacementRollbackContext>,
+    cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
     let mut initial_ticket = initial_ticket;
     for candidate in candidates {
+        *cleanup_proof = None;
         if ctx.cancel_requested() {
             if let Some(ticket) = initial_ticket.take() {
                 let cleanup = ticket.complete();
@@ -4910,7 +5101,14 @@ fn run_frontend_backend_scan_session_worker(
             }
             Ok(())
         })();
-        finish_backend_session_after_worker_body(ctx, session, body_result, ctx.cancel_reason())?;
+        finish_backend_session_after_worker_body(
+            ctx,
+            session,
+            body_result,
+            ctx.cancel_reason(),
+            None,
+            cleanup_proof,
+        )?;
         if ctx.cancel_requested() {
             return Ok(());
         }
@@ -5064,6 +5262,7 @@ fn finish_committed_scan_replacement(
         let candidates_for_worker = transition.candidates.clone();
         let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
         let worker_job = move |ctx, ticket| {
+            let mut cleanup_proof = None;
             let result = match activation_receiver.recv() {
                 Ok(FrontendScanWorkerActivation::Run) => run_frontend_backend_scan_session_worker(
                     Arc::clone(&runtime_for_worker),
@@ -5077,6 +5276,7 @@ fn finish_committed_scan_replacement(
                     scan_notifier,
                     cleanup_diagnostic_sink,
                     replacement_context,
+                    &mut cleanup_proof,
                 ),
                 Ok(FrontendScanWorkerActivation::Abort) => complete_prepared_submit_cleanup(ticket),
                 Err(_) => {
@@ -5094,7 +5294,7 @@ fn finish_committed_scan_replacement(
                     }
                 }
             };
-            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result)
+            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
         };
         if let Err(start_error) = guard
             .frontend_txn()
@@ -7558,15 +7758,20 @@ mod scan_contract_tests {
                 })?;
                 install_start_activate_test_barrier(entered_tx, resume_rx);
                 let mut live_pump = None;
-                let outcome =
-                    finish_started_px4_live_pump(&ctx, prepared, start_guard, &mut live_pump)?;
+                let outcome = finish_started_px4_live_pump(
+                    &ctx,
+                    prepared,
+                    start_guard,
+                    &mut live_pump,
+                    &mut None,
+                )?;
                 let owner = live_pump.take().ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
                         "activate完了後のlive pumpがありません",
                     )
                 })?;
-                owner.join_after_stop()?;
+                owner.join_after_stop()??;
                 outcome_tx.send(outcome).map_err(|_| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -7698,7 +7903,7 @@ mod scan_contract_tests {
                 })?;
                 install_start_activate_test_barrier(entered_tx, resume_rx);
                 let mut live_pump = None;
-                finish_started_px4_live_pump(&ctx, prepared, start_guard, &mut live_pump)
+                finish_started_px4_live_pump(&ctx, prepared, start_guard, &mut live_pump, &mut None)
                     .map(|_| ())
             })
             .unwrap();
@@ -7828,6 +8033,7 @@ mod scan_contract_tests {
                     prepared,
                     start_guard,
                     HalError::Unsupported("forced START failure"),
+                    &mut None,
                 );
                 result_tx.send(error).unwrap();
                 Ok(())

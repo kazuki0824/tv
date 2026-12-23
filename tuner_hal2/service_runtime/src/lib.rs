@@ -193,7 +193,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    fn start_frontend_worker_fixture<F>(
+    fn start_frontend_worker_fixture<F, R>(
         runtime: &mut TunerServiceRuntime,
         frontend_id: i32,
         kind: maleicacid_tuner_hal2_device::FrontendWorkerKind,
@@ -201,9 +201,8 @@ mod tests {
         job: F,
     ) -> Result<(), maleicacid_tuner_hal2_device::FrontendWorkerStartError>
     where
-        F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> Result<(), HalError>
-            + Send
-            + 'static,
+        F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> R + Send + 'static,
+        R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
     {
         let entry = runtime
             .registry()
@@ -1189,6 +1188,15 @@ mod tests {
 
     #[test]
     fn frontend_close_keeps_demux_relation_until_worker_terminal_completion() {
+        frontend_close_after_worker_terminal(false);
+    }
+
+    #[test]
+    fn frontend_close_releases_after_operation_failure_with_confirmed_cleanup() {
+        frontend_close_after_worker_terminal(true);
+    }
+
+    fn frontend_close_after_worker_terminal(fail: bool) {
         let mut capability = CapabilitySnapshot::product_default();
         capability.worker_reaper_deadline_ms = 20;
         let runtime = Arc::new(Mutex::new(
@@ -1238,7 +1246,14 @@ mod tests {
                     }
                     cancel_seen_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
-                    Ok(())
+                    maleicacid_tuner_hal2_device::FrontendWorkerCompletion {
+                        result: if fail {
+                            Err(HalError::Unsupported("worker operation failure"))
+                        } else {
+                            Ok(())
+                        },
+                        cleanup_result: Ok(()),
+                    }
                 },
             )
             .unwrap();
@@ -1266,6 +1281,18 @@ mod tests {
         assert!(!close.is_finished(), "回収前にcloseを返してはならない");
         release_tx.send(()).unwrap();
         close.join().unwrap().expect("実回収後にcloseが成功する");
+        if fail {
+            let guard = runtime.lock().unwrap();
+            assert!(guard
+                .frontend_worker_cleanup_diagnostics()
+                .unwrap()
+                .records()
+                .iter()
+                .any(|record| {
+                    record.public_error()
+                        == Some(&HalError::Unsupported("worker operation failure"))
+                }));
+        }
         for _ in 0..100 {
             if runtime
                 .lock()
@@ -1575,6 +1602,7 @@ mod tests {
             }
             completed
                 .unwrap_or_else(|| owner.join_after_stop())
+                .unwrap()
                 .unwrap()
         };
         assert_eq!(report.packets_delivered, 3);

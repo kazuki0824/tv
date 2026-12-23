@@ -234,7 +234,7 @@ impl Drop for PumpFinishGuard {
 #[derive(Debug)]
 pub enum FrontendLivePumpJoinOutcome {
     Running,
-    Completed(Result<FrontendLivePumpReport, HalError>),
+    Completed(Result<Result<FrontendLivePumpReport, HalError>, HalError>),
 }
 
 impl core::fmt::Debug for FrontendLivePumpOwner {
@@ -246,13 +246,13 @@ impl core::fmt::Debug for FrontendLivePumpOwner {
 }
 
 pub struct FrontendLivePumpOwner {
-    thread_result: ThreadResultOwner<FrontendLivePumpReport>,
+    thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
     progress: Arc<FrontendLivePumpProgress>,
 }
 
 #[must_use = "準備済みライブTSポンプはactivateまたはjoin_after_stopで消費してください"]
 pub struct PreparedFrontendLivePump {
-    thread_result: ThreadResultOwner<FrontendLivePumpReport>,
+    thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
     start_gate: Arc<AtomicBool>,
     progress: Arc<FrontendLivePumpProgress>,
 }
@@ -277,13 +277,13 @@ impl FrontendLivePumpOwner {
             ThreadResultOwner::start_controlled("maleicacid-frontend-live-pump", move |control| {
                 let _finish = PumpFinishGuard(Arc::clone(&worker_progress));
                 worker_progress.started.store(true, Ordering::Release);
-                run_frontend_live_pump_with_progress(
+                Ok(run_frontend_live_pump_with_progress(
                     &mut reader,
                     &mut sink,
                     &control,
                     &descriptor,
                     &worker_progress,
-                )
+                ))
             })?;
         Ok(Self {
             thread_result,
@@ -308,6 +308,7 @@ impl FrontendLivePumpOwner {
         self.thread_result.request_stop()
     }
 
+    /// 外側は物理joinの結果、内側はpumpの処理結果。
     pub fn collect_if_finished(&mut self) -> FrontendLivePumpJoinOutcome {
         match self.thread_result.collect_if_finished() {
             ThreadResultPoll::Running => FrontendLivePumpJoinOutcome::Running,
@@ -315,7 +316,7 @@ impl FrontendLivePumpOwner {
         }
     }
 
-    pub fn join_after_stop(self) -> Result<FrontendLivePumpReport, HalError> {
+    pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.request_stop();
         self.thread_result.join_after_stop()
     }
@@ -352,10 +353,10 @@ impl PreparedFrontendLivePump {
                 caller_wake.wake();
                 loop {
                     if control.stop_requested() {
-                        return Ok(FrontendLivePumpReport {
+                        return Ok(Ok(FrontendLivePumpReport {
                             stopped_by_cancel: true,
                             ..FrontendLivePumpReport::default()
-                        });
+                        }));
                     }
                     if worker_start_gate.load(Ordering::Acquire) {
                         break;
@@ -363,18 +364,18 @@ impl PreparedFrontendLivePump {
                     control.wait_until(None);
                 }
                 worker_progress.started.store(true, Ordering::Release);
-                run_frontend_live_pump_with_progress(
+                Ok(run_frontend_live_pump_with_progress(
                     &mut reader,
                     &mut sink,
                     &control,
                     &descriptor,
                     &worker_progress,
-                )
+                ))
             })?;
 
         if caller.cancel_requested() {
             thread_result.request_stop();
-            let report = thread_result.join_after_stop()?;
+            let report = thread_result.join_after_stop()??;
             debug_assert!(report.stopped_by_cancel);
             return Ok(None);
         }
@@ -388,7 +389,7 @@ impl PreparedFrontendLivePump {
                 notify_prepare_cancel_branch_for_test(frontend_id);
 
                 thread_result.request_stop();
-                let report = thread_result.join_after_stop()?;
+                let report = thread_result.join_after_stop()??;
                 debug_assert!(report.stopped_by_cancel);
                 return Ok(None);
             }
@@ -411,7 +412,7 @@ impl PreparedFrontendLivePump {
         }
     }
 
-    pub fn join_after_stop(self) -> Result<FrontendLivePumpReport, HalError> {
+    pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.thread_result.request_stop();
         self.thread_result.join_after_stop()
     }
@@ -647,7 +648,7 @@ mod tests {
         let mut completed = false;
         for _ in 0..100 {
             if let FrontendLivePumpJoinOutcome::Completed(result) = active.collect_if_finished() {
-                assert_eq!(result.unwrap().packets_delivered, 1);
+                assert_eq!(result.unwrap().unwrap().packets_delivered, 1);
                 completed = true;
                 break;
             }
@@ -886,7 +887,7 @@ mod tests {
             .thread_result
             .wait_until_finished(Some(Instant::now() + Duration::from_secs(1)))
             .unwrap());
-        let report = owner.join_after_stop().unwrap();
+        let report = owner.join_after_stop().unwrap().unwrap();
         assert!(report.stopped_by_cancel);
         assert!(!report.reached_eof);
     }
@@ -908,7 +909,7 @@ mod tests {
         assert!(read_rx.try_recv().is_err());
         let owner = owner.activate();
         read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let report = owner.join_after_stop().unwrap();
+        let report = owner.join_after_stop().unwrap().unwrap();
         assert!(report.reached_eof || report.stopped_by_cancel);
     }
 
@@ -926,7 +927,7 @@ mod tests {
         }
 
         let owner = prepare_for_test(ObservedReader { read_tx }, VecSink::default());
-        let report = owner.join_after_stop().unwrap();
+        let report = owner.join_after_stop().unwrap().unwrap();
         assert!(report.stopped_by_cancel);
         assert!(read_rx.try_recv().is_err());
     }
@@ -961,7 +962,7 @@ mod tests {
             packet_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             second
         );
-        let report = owner.join_after_stop().unwrap();
+        let report = owner.join_after_stop().unwrap().unwrap();
         assert!(report.reached_eof || report.stopped_by_cancel);
     }
 
@@ -995,8 +996,8 @@ mod tests {
         let second = second.activate();
         assert_eq!(read_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
 
-        let first_report = first.join_after_stop().unwrap();
-        let second_report = second.join_after_stop().unwrap();
+        let first_report = first.join_after_stop().unwrap().unwrap();
+        let second_report = second.join_after_stop().unwrap().unwrap();
         assert!(first_report.reached_eof || first_report.stopped_by_cancel);
         assert!(second_report.reached_eof || second_report.stopped_by_cancel);
     }
@@ -1059,7 +1060,8 @@ mod tests {
         .unwrap();
         let mut completed_report = None;
         for _ in 0..100 {
-            if let FrontendLivePumpJoinOutcome::Completed(Ok(report)) = owner.collect_if_finished()
+            if let FrontendLivePumpJoinOutcome::Completed(Ok(Ok(report))) =
+                owner.collect_if_finished()
             {
                 completed_report = Some(report);
                 break;
@@ -1092,7 +1094,7 @@ mod tests {
         let mut completed = false;
         for _ in 0..100 {
             if let FrontendLivePumpJoinOutcome::Completed(result) = owner.collect_if_finished() {
-                assert!(result.is_err());
+                assert!(result.unwrap().is_err());
                 completed = true;
                 break;
             }
@@ -1199,7 +1201,7 @@ mod tests {
         let mut completed = false;
         for _ in 0..100 {
             if let FrontendLivePumpJoinOutcome::Completed(result) = owner.collect_if_finished() {
-                assert!(result.is_err());
+                assert!(result.unwrap().is_err());
                 completed = true;
                 break;
             }
@@ -1245,7 +1247,7 @@ mod tests {
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",
-                || -> Result<FrontendLivePumpReport, HalError> {
+                || -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
                     panic!("forced worker owner failure")
                 },
             )
@@ -1260,7 +1262,7 @@ mod tests {
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",
-                || -> Result<FrontendLivePumpReport, HalError> {
+                || -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
                     panic!("forced worker owner failure")
                 },
             )

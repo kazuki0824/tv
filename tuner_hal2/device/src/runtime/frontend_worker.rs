@@ -65,6 +65,23 @@ pub enum FrontendWorkerStartError {
     },
 }
 
+/// 操作結果とは独立した物理後片付けの証跡を既存の終端結果で運ぶ。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrontendWorkerCompletion {
+    pub result: Result<(), HalError>,
+    pub cleanup_result: Result<(), HalError>,
+}
+
+impl From<Result<(), HalError>> for FrontendWorkerCompletion {
+    fn from(result: Result<(), HalError>) -> Self {
+        // 明示的な後片付け成功の証跡がない失敗は回収未確定とする。
+        Self {
+            cleanup_result: result.clone(),
+            result,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerStopOutcome {
     BackendSubmitFailed {
@@ -93,6 +110,7 @@ pub enum FrontendWorkerStopOutcome {
         generation: u64,
         exit: WorkerExit,
         result: Result<(), HalError>,
+        cleanup_result: Result<(), HalError>,
     },
 }
 
@@ -110,6 +128,7 @@ impl FrontendWorkerStopOutcome {
                 generation,
                 exit: WorkerExit::Normal,
                 result: Ok(()),
+                cleanup_result: Ok(()),
             },
             Err(failure) => Self::BackendSubmitFailed {
                 frontend_id,
@@ -131,24 +150,26 @@ struct FrontendWorkerDetachedJoin {
 
 impl FrontendWorkerDetachedJoin {
     fn complete(&mut self) -> FrontendWorkerStopOutcome {
-        let (result, exit) = self.slot.join_after_cancel();
+        let (completion, exit) = self.slot.join_after_cancel();
         FrontendWorkerStopOutcome::Completed {
             frontend_id: self.frontend_id,
             kind: self.kind,
             generation: self.generation,
             exit,
-            result,
+            result: completion.result,
+            cleanup_result: completion.cleanup_result,
         }
     }
 
     fn try_complete(&mut self) -> Option<FrontendWorkerStopOutcome> {
-        let (result, exit) = self.slot.completed_result()?;
+        let (completion, exit) = self.slot.completed_result()?;
         Some(FrontendWorkerStopOutcome::Completed {
             frontend_id: self.frontend_id,
             kind: self.kind,
             generation: self.generation,
             exit,
-            result,
+            result: completion.result,
+            cleanup_result: completion.cleanup_result,
         })
     }
 
@@ -225,7 +246,7 @@ impl FrontendWorkerCleanup {
         outcome: FrontendWorkerStopOutcome,
     ) -> WorkerCleanupProgress<FrontendWorkerStopOutcome> {
         let succeeded = match &outcome {
-            FrontendWorkerStopOutcome::Completed { result, .. } => result.is_ok(),
+            FrontendWorkerStopOutcome::Completed { cleanup_result, .. } => cleanup_result.is_ok(),
             FrontendWorkerStopOutcome::BackendSubmitFailed { failure, .. } => {
                 failure.rollback_succeeded
             }
@@ -321,7 +342,8 @@ fn cleanup_authority_failure(
         kind,
         generation,
         exit,
-        result: Err(error),
+        result: Err(error.clone()),
+        cleanup_result: Err(error),
     }
 }
 
@@ -744,8 +766,8 @@ struct FrontendWorkerSlot {
     // 診断専用。停止・再利用・回収完了の判定権限は持たない。
     stop_phase: Arc<AtomicU8>,
     quarantined_live_pump: Arc<OnceLock<(FrontendBackendSession, FrontendLivePumpOwner)>>,
-    thread_result: Option<ThreadResultOwner<(Result<(), HalError>, WorkerExit)>>,
-    pending_completed: Option<(Result<(), HalError>, WorkerExit)>,
+    thread_result: Option<ThreadResultOwner<(FrontendWorkerCompletion, WorkerExit)>>,
+    pending_completed: Option<(FrontendWorkerCompletion, WorkerExit)>,
 }
 
 impl FrontendWorkerSlot {
@@ -775,17 +797,34 @@ impl FrontendWorkerSlot {
         }
     }
 
-    fn completed_result(&mut self) -> Option<(Result<(), HalError>, WorkerExit)> {
+    fn completed_result(&mut self) -> Option<(FrontendWorkerCompletion, WorkerExit)> {
         if let Some(completed) = self.pending_completed.take() {
             return Some(completed);
         }
         let owner = self.thread_result.as_mut()?;
         let terminal = owner.collect_terminal_if_finished()?;
         self.thread_result = None;
-        Some(frontend_worker_terminal(terminal))
+        Some(self.checked_terminal(frontend_worker_terminal(terminal)))
     }
 
-    fn join_after_cancel(&mut self) -> (Result<(), HalError>, WorkerExit) {
+    fn checked_terminal(
+        &self,
+        (mut completion, exit): (FrontendWorkerCompletion, WorkerExit),
+    ) -> (FrontendWorkerCompletion, WorkerExit) {
+        if self.quarantined_live_pump.get().is_some() && completion.cleanup_result.is_ok() {
+            let error = HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend live pump remains in quarantine",
+            );
+            completion.cleanup_result = Err(error.clone());
+            if completion.result.is_ok() {
+                completion.result = Err(error);
+            }
+        }
+        (completion, exit)
+    }
+
+    fn join_after_cancel(&mut self) -> (FrontendWorkerCompletion, WorkerExit) {
         if let Some(completed) = self.pending_completed.take() {
             return completed;
         }
@@ -794,11 +833,12 @@ impl FrontendWorkerSlot {
                 Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "フロントエンドワーカーの結果所有者がありません",
-                )),
+                ))
+                .into(),
                 WorkerExit::RuntimeFailure(WorkerFailureDomain::Backend.runtime_failure_kind()),
             );
         };
-        frontend_worker_terminal(owner.join_terminal_after_stop())
+        self.checked_terminal(frontend_worker_terminal(owner.join_terminal_after_stop()))
     }
 }
 
@@ -812,26 +852,28 @@ fn owner_failure_exit(error: &HalError) -> WorkerExit {
 }
 
 fn frontend_worker_terminal(
-    terminal: WorkerTerminalResult<(Result<(), HalError>, WorkerExit)>,
-) -> (Result<(), HalError>, WorkerExit) {
+    terminal: WorkerTerminalResult<(FrontendWorkerCompletion, WorkerExit)>,
+) -> (FrontendWorkerCompletion, WorkerExit) {
     match terminal {
         WorkerTerminalResult::Normal(completed) => completed,
         WorkerTerminalResult::StopRequested => (
             Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "フロントエンドワーカー終端結果にドメイン停止理由がありません",
-            )),
+            ))
+            .into(),
             WorkerExit::RuntimeFailure(WorkerFailureDomain::Backend.runtime_failure_kind()),
         ),
         WorkerTerminalResult::RuntimeFailure(error) => {
             let exit = owner_failure_exit(&error);
-            (Err(error), exit)
+            (Err(error).into(), exit)
         }
         WorkerTerminalResult::PanicOrJoinFailure => (
             Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "フロントエンドワーカーがpanicしたか、終了待ちに失敗しました",
-            )),
+            ))
+            .into(),
             WorkerExit::PanicOrJoinFailure,
         ),
     }
@@ -934,7 +976,7 @@ impl FrontendWorkerRegistry {
         ticket
     }
 
-    fn start_after_cleanup_gate<F>(
+    fn start_after_cleanup_gate<F, R>(
         &mut self,
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -942,20 +984,38 @@ impl FrontendWorkerRegistry {
         job: F,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext) -> Result<(), HalError> + Send + 'static,
+        F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
+        R: Into<FrontendWorkerCompletion>,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
         let mut remove_finished_success = false;
         if let Some(slot) = self.slots.get_mut(&key) {
             match slot.completed_result() {
-                Some((Ok(()), _exit)) => {
+                Some((
+                    FrontendWorkerCompletion {
+                        result: Ok(()),
+                        cleanup_result: Ok(()),
+                    },
+                    _exit,
+                )) => {
                     // 正常終了済みworkerは置換できる。mutable borrowを解放してから
                     // 旧slotを削除する。
                     remove_finished_success = true;
                 }
-                Some((Err(error), exit)) => {
+                Some((completion, exit)) => {
                     let generation = slot.generation;
-                    slot.pending_completed = Some((Err(error.clone()), exit));
+                    let error = completion
+                        .result
+                        .clone()
+                        .err()
+                        .or_else(|| completion.cleanup_result.clone().err())
+                        .unwrap_or_else(|| {
+                            HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                "frontend worker completion mismatch",
+                            )
+                        });
+                    slot.pending_completed = Some((completion, exit));
                     return Err(FrontendWorkerStartError::CompletedFailurePending {
                         frontend_id,
                         kind,
@@ -997,7 +1057,8 @@ impl FrontendWorkerRegistry {
                 stop_phase: Arc::clone(&worker_stop_phase),
                 quarantined_live_pump: worker_live_pump,
             };
-            let result = job(context);
+            let completion = job(context).into();
+            let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
             match result {
@@ -1006,18 +1067,18 @@ impl FrontendWorkerRegistry {
                         let exit = (*guard)
                             .map(|reason| WorkerExit::StopRequested(reason.to_worker_stop_reason()))
                             .unwrap_or(WorkerExit::Normal);
-                        Ok((Ok(()), exit))
+                        Ok((completion, exit))
                     }
                     Err(poison) => Ok((
-                        Err(HalError::LockPoisoned(poison)),
+                        Err(HalError::LockPoisoned(poison)).into(),
                         WorkerExit::RuntimeFailure(
                             WorkerFailureDomain::Signal.runtime_failure_kind(),
                         ),
                     )),
                 },
                 Err(error) => {
-                    let exit = owner_failure_exit(&error);
-                    Ok((Err(error), exit))
+                    let exit = owner_failure_exit(error);
+                    Ok((completion, exit))
                 }
             }
         })
@@ -1037,7 +1098,7 @@ impl FrontendWorkerRegistry {
         Ok(())
     }
 
-    pub fn start<F>(
+    pub fn start<F, R>(
         &mut self,
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -1045,7 +1106,8 @@ impl FrontendWorkerRegistry {
         job: F,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext) -> Result<(), HalError> + Send + 'static,
+        F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
+        R: Into<FrontendWorkerCompletion>,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
         self.cleanup.retain(|(_, _, owner)| owner.is_pending());
@@ -1061,15 +1123,14 @@ impl FrontendWorkerRegistry {
         self.start_after_cleanup_gate(frontend_id, kind, generation, job)
     }
 
-    pub fn start_with_prepared_submit<F>(
+    pub fn start_with_prepared_submit<F, R>(
         &mut self,
         ticket: FrontendWorkerStopTicket,
         job: F,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> Result<(), HalError>
-            + Send
-            + 'static,
+        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
+        R: Into<FrontendWorkerCompletion>,
     {
         let FrontendWorkerStopTicketKind::Retained {
             frontend_id,
@@ -1169,20 +1230,12 @@ impl FrontendWorkerRegistry {
         reason: FrontendWorkerCancelReason,
     ) -> FrontendWorkerStopOutcome {
         let key = FrontendWorkerKey { frontend_id, kind };
+        if let Some(outcome) = self.take_completed(frontend_id, kind) {
+            return outcome;
+        }
         let Some(slot) = self.slots.get_mut(&key) else {
             return FrontendWorkerStopOutcome::NotRunning;
         };
-        if let Some((result, exit)) = slot.completed_result() {
-            let generation = slot.generation;
-            self.slots.remove(&key);
-            return FrontendWorkerStopOutcome::Completed {
-                frontend_id,
-                kind,
-                generation,
-                exit,
-                result,
-            };
-        }
         let generation = slot.generation;
         let cancel_reason = Arc::clone(&slot.cancel_reason);
         let mut guard = match cancel_reason.lock() {
@@ -1290,12 +1343,13 @@ impl FrontendWorkerRegistry {
     ) -> Option<FrontendWorkerStopOutcome> {
         let key = FrontendWorkerKey { frontend_id, kind };
         let slot = self.slots.get_mut(&key)?;
-        let (result, exit) = slot.completed_result()?;
+        let (completion, exit) = slot.completed_result()?;
         let generation = slot.generation;
-        let retained = slot.quarantined_live_pump.get().is_some();
+        let retained =
+            completion.cleanup_result.is_err() || slot.quarantined_live_pump.get().is_some();
         let mut slot = self.slots.remove(&key)?;
         if retained {
-            slot.pending_completed = Some((result.clone(), exit));
+            slot.pending_completed = Some((completion.clone(), exit));
             let owner = WorkerRuntime::retain_cleanup(FrontendWorkerCleanup::Join(
                 FrontendWorkerDetachedJoin {
                     frontend_id,
@@ -1311,7 +1365,8 @@ impl FrontendWorkerRegistry {
             kind,
             generation,
             exit,
-            result,
+            result: completion.result,
+            cleanup_result: completion.cleanup_result,
         })
     }
 
@@ -1330,7 +1385,13 @@ impl FrontendWorkerRegistry {
             .slots
             .iter_mut()
             .filter_map(|(key, slot)| match slot.completed_result() {
-                Some((Ok(()), _exit)) => Some(*key),
+                Some((
+                    FrontendWorkerCompletion {
+                        result: Ok(()),
+                        cleanup_result: Ok(()),
+                    },
+                    _exit,
+                )) => Some(*key),
                 Some(completed) => {
                     slot.pending_completed = Some(completed);
                     None
@@ -1346,6 +1407,81 @@ impl FrontendWorkerRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_operation_failure_does_not_retain_completed_cleanup() {
+        for collect in [false, true] {
+            let mut registry = FrontendWorkerRegistry::default();
+            let primary = HalError::Unsupported("worker body failure");
+            let error = primary.clone();
+            registry
+                .start(1, FrontendWorkerKind::Tune, 1, move |_| {
+                    FrontendWorkerCompletion {
+                        result: Err(error),
+                        cleanup_result: Ok(()),
+                    }
+                })
+                .unwrap();
+            let outcome = if collect {
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                loop {
+                    if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+                        break outcome;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            } else {
+                registry
+                    .request_stop_for_join(
+                        1,
+                        FrontendWorkerKind::Tune,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    )
+                    .complete()
+            };
+            assert!(
+                matches!(outcome, FrontendWorkerStopOutcome::Completed { result: Err(error), cleanup_result: Ok(()), .. } if error == primary)
+            );
+            assert!(!registry.has_cleanup_obligations());
+            assert!(registry
+                .start(1, FrontendWorkerKind::Tune, 2, |_| Ok(()))
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn collected_unknown_cleanup_retains_obligation() {
+        let mut registry = FrontendWorkerRegistry::default();
+        registry
+            .start(
+                1,
+                FrontendWorkerKind::Tune,
+                1,
+                |_| -> Result<(), HalError> { panic!("join result unknown") },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+                assert!(matches!(
+                    outcome,
+                    FrontendWorkerStopOutcome::Completed {
+                        cleanup_result: Err(_),
+                        exit: WorkerExit::PanicOrJoinFailure,
+                        ..
+                    }
+                ));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(registry.has_cleanup_obligations());
+        assert!(registry
+            .start(1, FrontendWorkerKind::Tune, 2, |_| Ok(()))
+            .is_err());
+    }
+
     #[test]
     fn cancel_reason_poison_survives_stop_and_worker_completion() {
         let mut registry = FrontendWorkerRegistry::default();
@@ -1385,7 +1521,8 @@ mod tests {
             );
         }
         done.send(()).unwrap();
-        let (result, exit) = registry.slots.remove(&key).unwrap().join_after_cancel();
+        let (completion, exit) = registry.slots.remove(&key).unwrap().join_after_cancel();
+        let result = completion.result;
         assert!(
             matches!(result, Err(HalError::LockPoisoned(p)) if p.lock == RuntimeLockKind::FrontendCancelReason)
         );
@@ -2014,7 +2151,7 @@ mod tests {
                 thread_result: Some(
                     ThreadResultOwner::start(
                         "frontend-worker-owner-failure-test",
-                        || -> Result<(Result<(), HalError>, WorkerExit), HalError> {
+                        || -> Result<(FrontendWorkerCompletion, WorkerExit), HalError> {
                             panic!("forced worker owner failure")
                         },
                     )
@@ -2096,7 +2233,7 @@ mod tests {
                 stop_phase: Arc::new(AtomicU8::new(FrontendStopPhase::Running as u8)),
                 quarantined_live_pump: Arc::default(),
                 thread_result: None,
-                pending_completed: Some((Err(error.clone()), exit)),
+                pending_completed: Some((Err(error.clone()).into(), exit)),
             },
         );
         assert_eq!(
@@ -2116,7 +2253,8 @@ mod tests {
                 kind: FrontendWorkerKind::Tune,
                 generation: 12,
                 exit,
-                result: Err(error),
+                result: Err(error.clone()),
+                cleanup_result: Err(error),
             })
         );
     }
@@ -2141,7 +2279,7 @@ mod tests {
                     stop_phase: Arc::new(AtomicU8::new(FrontendStopPhase::Running as u8)),
                     quarantined_live_pump: Arc::default(),
                     thread_result: None,
-                    pending_completed: Some((Err(error.clone()), WorkerExit::Normal)),
+                    pending_completed: Some((Err(error.clone()).into(), WorkerExit::Normal)),
                 },
             );
             let ticket = registry.request_stop_for_join(

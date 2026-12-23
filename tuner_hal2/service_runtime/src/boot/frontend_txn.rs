@@ -1029,15 +1029,14 @@ impl<'a> FrontendTxn<'a> {
         runtime.mark_scan_session_callback_failed(generation)
     }
 
-    pub(crate) fn start_worker_with_prepared_submit<F>(
+    pub(crate) fn start_worker_with_prepared_submit<F, R>(
         &mut self,
         ticket: FrontendWorkerStopTicket,
         job: F,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> Result<(), HalError>
-            + Send
-            + 'static,
+        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
+        R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
     {
         self.runtime
             .frontend_workers
