@@ -428,6 +428,22 @@ m android.hardware.tv.tuner-update-api
 この統合は LineageOS 22.1 / Android 15 checkout を前提とする。LineageOS 21.0 / Android 14 checkout は本節の V3 current、FCM、Rust 生成物の契約を満たさないため、この統合の入力として使用しない。
 
 
+## LineageOS 22.1 Filter取得失敗時のJNI資源寿命の修正
+
+通常Filter・共有Filterの取得に失敗した場合も、未取得のJava弱参照を解放せずに、既存のSDK失敗結果を返せるようにする。製品組込時は以下のframeworks/base用修正を適用する。この修正はFilterの受付条件、AIDLの契約、およびFilter取得成功時のcallback登録を変更しない。
+
+適用確認に使用するLineageOS frameworks/baseの基準revisionは `e86c9bed834f7c24ba2df4c5e21ab03b5b942bfc` とする。
+
+```bash
+git -C frameworks/base apply --check \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tuner_hal2/platform_patches/lineage-22.1/android_frameworks_base_tuner_filter_callback_init.patch"
+git -C frameworks/base apply \
+  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tuner_hal2/platform_patches/lineage-22.1/android_frameworks_base_tuner_filter_callback_init.patch"
+```
+
+適用後は製品のframeworks/base JNIを再buildして組み込む。製品確認ではFilterの通常取得・共有取得それぞれの成功時のcallback配送、失敗時のSDK結果、プロセスの継続動作、既存のFilterの利用継続を確認する。ホストのpatch適用検査はJNI実動作の代替ではない。
+
+
 ## 機器診断の取得
 
 サービス起動後、Binder標準の診断取得コマンドを使用する。
