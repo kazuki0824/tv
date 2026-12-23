@@ -633,6 +633,18 @@ impl<'a> FrontendTxn<'a> {
         self.prepare_frontend_worker_generation_with_running_policy(frontend_id, kind, false)
     }
 
+    pub(crate) fn is_frontend_worker_running_for_generation(
+        &mut self,
+        frontend_id: i32,
+        kind: FrontendWorkerKind,
+        generation: u64,
+    ) -> bool {
+        self.runtime
+            .frontend_workers
+            .running_generation(frontend_id, kind)
+            == Some(generation)
+    }
+
     pub(crate) fn prepare_frontend_worker_replacement_generation(
         &mut self,
         frontend_id: i32,
