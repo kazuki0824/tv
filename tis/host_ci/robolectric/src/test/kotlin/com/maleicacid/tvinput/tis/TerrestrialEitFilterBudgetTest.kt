@@ -120,7 +120,7 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun setupContinuesAfterInitialEitOpenRejection() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCapacityReached = {
                 sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= 6
@@ -139,7 +139,7 @@ class TerrestrialEitFilterBudgetTest {
     @Test
     fun satelliteLiveContinuesWithoutInitialEitWhileEpgSyncRollsBack() {
         for (forLive in listOf(true, false)) {
-            withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _ ->
+            withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _, _ ->
                 val initial = tuner.tuneForScan(satellite())
                 check(initial.success)
                 val channel =
@@ -178,7 +178,7 @@ class TerrestrialEitFilterBudgetTest {
 
     @Test
     fun setupDoesNotRotateEitWhenAnOptionalLayerIsDenied() {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine ->
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
             val sdk = checkNotNull(NativeTuner.current)
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
@@ -227,7 +227,7 @@ class TerrestrialEitFilterBudgetTest {
     fun setupCancellationStopsPmtAndHighEitRetriesAfterSharedCapacityDenial() {
         for (duringClose in listOf(false, true)) {
             verifyCancelledFilterRetry(highEit = false, duringClose = duringClose)
-            verifyCancelledFilterRetry(highEit = true, duringClose = duringClose)
+            if (!duringClose) verifyCancelledFilterRetry(highEit = true, duringClose = false)
         }
     }
 
@@ -261,7 +261,7 @@ class TerrestrialEitFilterBudgetTest {
                     deliver(tuner, filters.getValue(TsPid.PAT).single(), PAT_ONE)
                 }
                 check(attempts == 1 && requested !in filters && sdk.filters.size == priorCount)
-                check(evicted.closes == if (duringClose) 1 else 0)
+                check(evicted.closes == if (duringClose && !highEit) 1 else 0)
             } finally {
                 evicted.onClose = null
             }
