@@ -34,9 +34,10 @@ use maleicacid_tuner_hal2_device::{
     FrontendBackendSession, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpPrepareFailure,
     FrontendLivePumpProgress, FrontendLivePumpReport, FrontendLiveReaderDescriptor,
-    FrontendRuntimeState, FrontendScanPhase, FrontendSignalState, FrontendTmccPartialReceptionObservation,
-    FrontendTmccTsidListObservation, FrontendWorkerCancelReason, FrontendWorkerCompletion,
-    FrontendWorkerContext, FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
+    FrontendRuntimeState, FrontendScanPhase, FrontendSignalState,
+    FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
+    FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
+    FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
     FrontendWorkerStopPoll, FrontendWorkerStopTicket, PreparedFrontendLivePump,
 };
 #[cfg(test)]
@@ -4212,7 +4213,7 @@ fn first_reaped_worker_generation(
         .find_map(|(_, outcome)| frontend_worker_stop_outcome_generation(outcome))
 }
 
-fn record_reaped_frontend_operation_failure(
+pub(crate) fn record_reaped_frontend_operation_failure(
     runtime: &TunerServiceRuntime,
     outcome: &FrontendWorkerStopOutcome,
 ) -> Result<(), HalError> {

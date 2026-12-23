@@ -857,6 +857,161 @@ mod tests {
     }
 
     #[test]
+    fn frontend_worker_prepare_reaps_accepted_or_stale_operation_failure() {
+        use crate::frontend_ops::{
+            FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        };
+        use maleicacid_tuner_hal2_device::{
+            FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerCompletion,
+            FrontendWorkerKind, FrontendWorkerStopOutcome,
+        };
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for (stale, cleanup_fail) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let worker_runtime = Arc::clone(&runtime);
+                let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+                let generation = {
+                    let mut guard = runtime.lock().unwrap();
+                    guard.boot_from_probe_results([available(
+                        1_000_000,
+                        FrontendBackendKind::Px4CharDevice,
+                        FrontendSystem::IsdbT,
+                        "/dev/px4video0",
+                        None,
+                    )]);
+                    let generation = guard
+                        .frontend_txn()
+                        .prepare_frontend_worker_generation(1_000_000, kind)
+                        .unwrap();
+                    guard
+                        .frontend_txn()
+                        .install_frontend_live_reader_descriptor_for_generation(
+                            1_000_000, kind, generation,
+                        )
+                        .unwrap();
+                    if kind == FrontendWorkerKind::Scan {
+                        guard
+                            .frontend_txn()
+                            .begin_frontend_scan_session(
+                                1_000_000,
+                                generation,
+                                (
+                                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                                    isdbt_request(473_142_857),
+                                ),
+                                vec![isdbt_request(473_142_857)],
+                            )
+                            .unwrap();
+                    }
+                    start_frontend_worker_fixture(
+                        &mut guard,
+                        1_000_000,
+                        kind,
+                        generation,
+                        move |_ctx| {
+                            let error = HalError::Unsupported("worker operation failure");
+                            let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
+                                &worker_runtime,
+                                FrontendWorkerTerminalEvent::new(
+                                    1_000_000,
+                                    generation,
+                                    kind,
+                                    WorkerTerminalResult::RuntimeFailure(error.clone()),
+                                ),
+                            )
+                            .unwrap();
+                            accepted_tx.send(acceptance).unwrap();
+                            FrontendWorkerCompletion {
+                                result: Err(error),
+                                cleanup_result: if cleanup_fail {
+                                    Err(HalError::Unsupported("worker cleanup failure"))
+                                } else {
+                                    Ok(())
+                                },
+                            }
+                        },
+                    )
+                    .unwrap();
+                    if stale {
+                        guard
+                            .frontend_txn()
+                            .fence_frontend_worker_replacement_generation(1_000_000, generation + 1)
+                            .unwrap();
+                    }
+                    generation
+                };
+                assert_eq!(
+                    accepted_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    if stale {
+                        FrontendWorkerTerminalEventAcceptance::DiscardedStale
+                    } else {
+                        FrontendWorkerTerminalEventAcceptance::Accepted
+                    }
+                );
+                let snapshot = runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(1_000_000)
+                    .unwrap();
+                if !stale {
+                    assert_eq!(snapshot.state, FrontendRuntimeState::Failed);
+                }
+                let mut next = None;
+                for _ in 0..100 {
+                    match runtime
+                        .lock()
+                        .unwrap()
+                        .frontend_txn()
+                        .prepare_frontend_worker_generation(1_000_000, kind)
+                    {
+                        Ok(value) => {
+                            next = Some(value);
+                            break;
+                        }
+                        Err(HalError::InvalidState { .. }) => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(error) => panic!("unexpected prepare result: {error:?}"),
+                    }
+                }
+                assert_eq!(next, Some(snapshot.generation + 1));
+                let ticket = {
+                    let mut guard = runtime.lock().unwrap();
+                    let after = guard.query().frontend_runtime_snapshot(1_000_000).unwrap();
+                    assert_eq!(after.generation, snapshot.generation);
+                    assert_eq!(after.state, snapshot.state);
+                    assert!(guard
+                        .frontend_worker_cleanup_diagnostics()
+                        .unwrap()
+                        .records()
+                        .iter()
+                        .any(|record| {
+                            record.public_error()
+                                == Some(&HalError::Unsupported("worker operation failure"))
+                        }));
+                    guard.frontend_txn().request_worker_stop_for_join(
+                        1_000_000,
+                        kind,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    )
+                };
+                let outcome = ticket.complete();
+                if cleanup_fail {
+                    assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                        generation: owner_generation, cleanup_result: Err(HalError::Unsupported("worker cleanup failure")), ..
+                    } if owner_generation == generation));
+                } else {
+                    assert_eq!(outcome, FrontendWorkerStopOutcome::NotRunning);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tune_replacement_reserves_new_generation_before_stopping_old_worker() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.boot_from_probe_results([available(
