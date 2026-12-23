@@ -1,7 +1,13 @@
+# SDT同一版の局属性を受信順から独立させる
+
+- 局名・事業者名、running_status、free_CA_modeの競合を属性単位で未確定とし、従来のsemantic diagnosticsに競合を記録する。一致する属性、actual/other優先関係、版更新の既存失効を維持する。
+- 地上・衛星のCRC付きSDTで同一section内・異なるsection間の受信順、属性ごとの競合と一致、正常な新版への更新を検査する。製品Soongビルド、atest、実機は未確認。
+
 # 2026-12-23 現在TSの必須表をONIDとTSIDの組で限定（#302）
 
 - 既存のPAT→PMT所属解決を使って現在TSを特定し、同じTSIDの別網SDT-otherの追加・改版・削除でも現在TSの完成を取り消さない。actual所属未確定・競合時は保留し、補完だけで別網に所属するPAT programもPMT未完成とする。他TSのNIT/SDT補完・媒体別必須条件を維持する。
 - CRC付き地上/BS/110度CSのSIで受信順、別網改版、actual不足・競合と回復、未解決PAT programを検査する。製品Soongビルド、atest、実機は未確認。
+
 
 # 2026-12-20 NITのTS情報記述子で伝送種別とサービス一覧を検査
 
