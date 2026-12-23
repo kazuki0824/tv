@@ -5701,21 +5701,35 @@ fn stop_frontend_object_without_join(
         FrontendWorkerReaperPendingState::Replacement(_) => true,
     };
     let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    // 対象外の現役ワーカーに世代遮断やDemux境界処理を行わない。
-    // 置換待ちの取消しも含め、種別照合から世代遮断まで同じ状態ロックで確定する。
-    if !replacement_pending_for_kind
-        && matches!(
-            (kind, snapshot.state),
-            (
-                FrontendWorkerKind::Tune,
-                FrontendRuntimeState::Scanning { .. }
-            ) | (
-                FrontendWorkerKind::Scan,
-                FrontendRuntimeState::Tuning { .. }
-            )
-        )
-    {
-        return Ok(());
+    // Idleに移った直後も現世代の別種ワーカーは終端通知・後片付けを行い得る。
+    // 種別・世代の照合から停止対象の世代遮断まで同じ状態ロックで確定する。
+    if !replacement_pending_for_kind {
+        let other_kind = match kind {
+            FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
+            FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
+        };
+        let other_operation_current = match (kind, snapshot.state) {
+            (FrontendWorkerKind::Tune, FrontendRuntimeState::Scanning { .. })
+            | (FrontendWorkerKind::Scan, FrontendRuntimeState::Tuning { .. }) => true,
+            (FrontendWorkerKind::Tune, FrontendRuntimeState::Idle) => {
+                snapshot.scan_session.as_ref().is_some_and(|session| {
+                    session.generation() == snapshot.generation
+                        && session.phase() == FrontendScanPhase::LockedReported
+                })
+            }
+            _ => false,
+        };
+        if other_operation_current
+            || guard
+                .frontend_txn()
+                .is_frontend_worker_running_for_generation(
+                    frontend_id,
+                    other_kind,
+                    snapshot.generation,
+                )
+        {
+            return Ok(());
+        }
     }
     let generation = guard
         .frontend_txn()
@@ -6325,10 +6339,18 @@ mod scan_contract_tests {
         )
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum StopKindTerminalStage {
+        ScanLocked,
+        ScanEnd,
+        TuneNoSignal,
+    }
+
     fn check_stop_kind_active_operation(
         active: FrontendWorkerKind,
         requested: FrontendWorkerKind,
         commit_during_stop: bool,
+        terminal_stage: Option<StopKindTerminalStage>,
     ) {
         let frontend_id = 1_000_014;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
@@ -6354,8 +6376,9 @@ mod scan_contract_tests {
 
         let (observe_tx, observe_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
-        let (locked_tx, locked_rx) = mpsc::channel();
-        let (before, demux_before) = {
+        let (notification_tx, notification_rx) = mpsc::channel();
+        let (terminal_ready_tx, terminal_ready_rx) = mpsc::channel();
+        let (mut before, demux_before) = {
             let mut guard = runtime.lock().unwrap();
             let request = FrontendTuneRequest {
                 system: FrontendSystem::IsdbT,
@@ -6398,10 +6421,69 @@ mod scan_contract_tests {
             let worker_runtime = Arc::clone(&runtime);
             txn.start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
                 assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                // 実際の状態確定入口でIdleへ遷移させ、通知配送・終端回収の直前に止める。
+                let pending_scan = match terminal_stage {
+                    Some(StopKindTerminalStage::ScanLocked) => {
+                        worker_runtime
+                            .lock()
+                            .unwrap()
+                            .frontend_txn()
+                            .mark_frontend_scan_session_locked_reported(frontend_id, generation)?;
+                        Some(FrontendScanNotification::Locked)
+                    }
+                    Some(StopKindTerminalStage::ScanEnd) => {
+                        assert!(!worker_runtime
+                            .lock()
+                            .unwrap()
+                            .frontend_txn()
+                            .advance_frontend_scan_session_after_candidate(
+                                frontend_id,
+                                generation
+                            )?);
+                        Some(FrontendScanNotification::End)
+                    }
+                    Some(StopKindTerminalStage::TuneNoSignal) => {
+                        let delivered = notification_tx.clone();
+                        let notifier: FrontendTuneNotifier = Arc::new(move |_, _, notification| {
+                            assert_eq!(notification, FrontendTuneNotification::NoSignal);
+                            delivered.send(()).unwrap();
+                            Ok(())
+                        });
+                        record_frontend_tune_no_signal(
+                            &worker_runtime,
+                            frontend_id,
+                            generation,
+                            &notifier,
+                        )?;
+                        None
+                    }
+                    None => None,
+                };
+                if terminal_stage.is_some() {
+                    terminal_ready_tx.send(()).unwrap();
+                }
                 observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 let cancelled = ctx.cancel_pending();
                 let result = (|| {
                     if cancelled {
+                        return Ok(());
+                    }
+                    if let Some(notification) = pending_scan {
+                        let expected = notification.clone();
+                        let notifier: FrontendScanNotifier = Arc::new(move |_, _, notification| {
+                            assert_eq!(notification, expected);
+                            notification_tx.send(()).unwrap();
+                            Ok(())
+                        });
+                        return deliver_committed_scan_notification(
+                            &worker_runtime,
+                            &notifier,
+                            frontend_id,
+                            generation,
+                            notification,
+                        );
+                    }
+                    if terminal_stage == Some(StopKindTerminalStage::TuneNoSignal) {
                         return Ok(());
                     }
                     record_frontend_signal_observation(
@@ -6432,7 +6514,7 @@ mod scan_contract_tests {
                             let notifier: FrontendTuneNotifier =
                                 Arc::new(move |_, _, notification| {
                                     assert_eq!(notification, FrontendTuneNotification::Locked);
-                                    locked_tx.send(()).unwrap();
+                                    notification_tx.send(()).unwrap();
                                     Ok(())
                                 });
                             deliver_committed_tune_notification(
@@ -6447,7 +6529,7 @@ mod scan_contract_tests {
                             let notifier: FrontendScanNotifier =
                                 Arc::new(move |_, _, notification| {
                                     assert_eq!(notification, FrontendScanNotification::Locked);
-                                    locked_tx.send(()).unwrap();
+                                    notification_tx.send(()).unwrap();
                                     Ok(())
                                 });
                             commit_and_deliver_frontend_scan_lock(
@@ -6462,6 +6544,9 @@ mod scan_contract_tests {
                 })();
                 result_tx.send((cancelled, result.clone())).unwrap();
                 result?;
+                if terminal_stage == Some(StopKindTerminalStage::ScanLocked) {
+                    return Ok(());
+                }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !ctx.cancel_requested() {
                     assert!(Instant::now() < deadline, "試験の停止要求が届いていません");
@@ -6482,6 +6567,31 @@ mod scan_contract_tests {
             )
         };
         assert_eq!(demux_before.len(), 1);
+        if let Some(stage) = terminal_stage {
+            terminal_ready_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            before = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert_eq!(before.state, FrontendRuntimeState::Idle);
+            match stage {
+                StopKindTerminalStage::ScanLocked => assert_eq!(
+                    before.scan_session.as_ref().unwrap().phase(),
+                    FrontendScanPhase::LockedReported,
+                ),
+                StopKindTerminalStage::ScanEnd => assert_eq!(
+                    before.scan_session.as_ref().unwrap().phase(),
+                    FrontendScanPhase::Completed,
+                ),
+                StopKindTerminalStage::TuneNoSignal => {
+                    assert_eq!(before.signal_state, FrontendSignalState::NoSignal,)
+                }
+            }
+        }
 
         if let Some((task, proceed_tx)) = delayed_stop {
             proceed_tx.send(()).unwrap();
@@ -6521,26 +6631,32 @@ mod scan_contract_tests {
                 .unwrap()
                 .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                 .unwrap();
-            assert!(locked_rx.try_recv().is_err());
+            assert!(notification_rx.try_recv().is_err());
         } else {
-            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            notification_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
             let guard = runtime.lock().unwrap();
-            let after_lock = guard
+            let after_notification = guard
                 .query()
                 .frontend_runtime_snapshot(frontend_id)
                 .unwrap();
-            assert_eq!(after_lock.generation, before.generation);
-            match active {
-                FrontendWorkerKind::Tune => {
-                    assert_eq!(after_lock.signal_state, FrontendSignalState::Locked);
-                    assert!(after_lock.tune_lock_qualified);
-                }
-                FrontendWorkerKind::Scan => {
-                    assert_eq!(after_lock.state, FrontendRuntimeState::Idle);
-                    assert_eq!(
-                        after_lock.scan_session.unwrap().phase(),
-                        FrontendScanPhase::LockedReported
-                    );
+            assert_eq!(after_notification.generation, before.generation);
+            if terminal_stage.is_some() {
+                assert_eq!(after_notification, before);
+            } else {
+                match active {
+                    FrontendWorkerKind::Tune => {
+                        assert_eq!(after_notification.signal_state, FrontendSignalState::Locked);
+                        assert!(after_notification.tune_lock_qualified);
+                    }
+                    FrontendWorkerKind::Scan => {
+                        assert_eq!(after_notification.state, FrontendRuntimeState::Idle);
+                        assert_eq!(
+                            after_notification.scan_session.unwrap().phase(),
+                            FrontendScanPhase::LockedReported
+                        );
+                    }
                 }
             }
             assert_eq!(
@@ -6550,6 +6666,53 @@ mod scan_contract_tests {
                     .unwrap(),
                 demux_before
             );
+        }
+        if terminal_stage == Some(StopKindTerminalStage::ScanLocked) {
+            // ワーカーが正常終了しても現世代のscan継続待ちは対象外のstopTuneで破棄しない。
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime
+                .lock()
+                .unwrap()
+                .frontend_txn()
+                .is_frontend_worker_running_for_generation(frontend_id, active, before.generation)
+            {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            stop_operation_for_test(&runtime, object_id, object_generation, requested).unwrap();
+            let guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap(),
+                before
+            );
+            assert_eq!(
+                guard
+                    .query()
+                    .bound_demux_runtime_generations(frontend_id)
+                    .unwrap(),
+                demux_before
+            );
+        }
+        if terminal_stage.is_some() {
+            // 同種の停止はIdleの現世代でも世代を遮断し、ワーカーを回収する。
+            stop_operation_for_test(&runtime, object_id, object_generation, active).unwrap();
+            assert!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap()
+                    .generation
+                    > before.generation
+            );
+            ensure_frontend_worker_reaper(&runtime)
+                .unwrap()
+                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .unwrap();
         }
         close_frontend_workers_and_live_data(
             Arc::clone(&runtime),
@@ -6568,24 +6731,64 @@ mod scan_contract_tests {
 
     #[test]
     fn stop_scan_keeps_active_tune_generation_and_close() {
-        check_stop_kind_active_operation(FrontendWorkerKind::Tune, FrontendWorkerKind::Scan, false);
+        check_stop_kind_active_operation(
+            FrontendWorkerKind::Tune,
+            FrontendWorkerKind::Scan,
+            false,
+            None,
+        );
     }
 
     #[test]
     fn stop_tune_keeps_active_scan_generation_and_close() {
-        check_stop_kind_active_operation(FrontendWorkerKind::Scan, FrontendWorkerKind::Tune, false);
+        check_stop_kind_active_operation(
+            FrontendWorkerKind::Scan,
+            FrontendWorkerKind::Tune,
+            false,
+            None,
+        );
     }
 
     #[test]
     fn stop_tune_keeps_scan_committed_during_stop_and_close() {
-        check_stop_kind_active_operation(FrontendWorkerKind::Scan, FrontendWorkerKind::Tune, true);
+        check_stop_kind_active_operation(
+            FrontendWorkerKind::Scan,
+            FrontendWorkerKind::Tune,
+            true,
+            None,
+        );
     }
 
     #[test]
     fn matching_stop_still_cancels_active_worker() {
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            check_stop_kind_active_operation(kind, kind, false);
+            check_stop_kind_active_operation(kind, kind, false, None);
         }
+    }
+
+    #[test]
+    fn stop_tune_preserves_scan_terminal_notifications() {
+        for stage in [
+            StopKindTerminalStage::ScanLocked,
+            StopKindTerminalStage::ScanEnd,
+        ] {
+            check_stop_kind_active_operation(
+                FrontendWorkerKind::Scan,
+                FrontendWorkerKind::Tune,
+                false,
+                Some(stage),
+            );
+        }
+    }
+
+    #[test]
+    fn stop_scan_preserves_tune_terminal_cleanup() {
+        check_stop_kind_active_operation(
+            FrontendWorkerKind::Tune,
+            FrontendWorkerKind::Scan,
+            false,
+            Some(StopKindTerminalStage::TuneNoSignal),
+        );
     }
 
     #[test]
