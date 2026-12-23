@@ -3591,6 +3591,19 @@ mod frontend_root_reopen_tests {
             .open_frontend_root_object_for_id(frontend_id, open_method())
             .is_err());
         assert!(!report.finish(&mut guard).unwrap());
+        let completed_command = ObjectDomainCleanupCommand::new(
+            AidlObjectKind::Frontend,
+            first.object_id(),
+            first.generation(),
+            ObjectDomainCleanupKind::FrontendQuarantine,
+        );
+        assert!(
+            crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                &guard,
+                &completed_command,
+            )
+            .is_err()
+        );
         let reopened = guard
             .root_open_txn()
             .open_frontend_root_object_for_id(frontend_id, open_method())
@@ -3611,6 +3624,25 @@ mod frontend_root_reopen_tests {
             .object_table_mut()
             .quarantine_cascade(first.object_id(), first.generation())
             .expect("quarantineが成功する");
+
+        assert_eq!(
+            runtime
+                .object_table()
+                .quarantine_cleanup_is_supervised(first.object_id(), first.generation()),
+            None
+        );
+        let command = ObjectDomainCleanupCommand::new(
+            AidlObjectKind::Frontend,
+            first.object_id(),
+            first.generation(),
+            crate::ObjectDomainCleanupKind::FrontendQuarantine,
+        );
+        assert!(
+            crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                &runtime, &command,
+            )
+            .is_err()
+        );
 
         assert!(matches!(
             runtime
