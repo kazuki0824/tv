@@ -1624,13 +1624,25 @@ impl ServiceDiscoveryCollector {
                 .is_some_and(|tracker| tracker.has_complete_payload(version, number, section))
     }
 
+    fn is_current_transport(
+        actual_onids: &BTreeMap<u16, Option<u16>>,
+        tsid: u16,
+        onid: u16,
+    ) -> bool {
+        actual_onids.get(&tsid).is_some_and(|resolved| {
+            // 所属未確定のPATについては同一TSIDの候補をotherと断定しない。
+            resolved.map_or(true, |resolved| resolved == onid)
+        })
+    }
+
     fn applicable_nit(
         &self,
         tsid: u16,
         onid: u16,
-        actual_tsids: &BTreeSet<u16>,
+        actual_onids: &BTreeMap<u16, Option<u16>>,
     ) -> Option<&NitServices> {
-        let is_other = !actual_tsids.is_empty() && !actual_tsids.contains(&tsid);
+        let is_other =
+            !actual_onids.is_empty() && !Self::is_current_transport(actual_onids, tsid, onid);
         [0x40, 0x41]
             .into_iter()
             .filter(|table| *table == 0x40 || is_other)
@@ -1638,13 +1650,17 @@ impl ServiceDiscoveryCollector {
             .find_map(|table| self.engine.nit_members.get(&(table, onid)))
     }
 
-    fn project_current_si(&self, snapshot: &mut DiscoverySnapshot, actual_tsids: &BTreeSet<u16>) {
+    fn project_current_si(
+        &self,
+        snapshot: &mut DiscoverySnapshot,
+        actual_onids: &BTreeMap<u16, Option<u16>>,
+    ) {
         let tables: BTreeMap<_, _> = snapshot
             .transports
             .iter_mut()
             .filter_map(|transport| {
                 let key = (transport.transport_stream_id, transport.original_network_id);
-                let nit = self.applicable_nit(key.0, key.1, actual_tsids)?;
+                let nit = self.applicable_nit(key.0, key.1, actual_onids)?;
                 if let Some(facts) = nit.transport_facts.get(&key) {
                     transport
                         .network_name
@@ -1703,8 +1719,8 @@ impl ServiceDiscoveryCollector {
                     _ => {}
                 }
             }
-            let current_ts = actual_tsids.contains(&tsid);
-            if (current_ts || actual_tsids.is_empty())
+            let current_ts = Self::is_current_transport(actual_onids, tsid, onid);
+            if (current_ts || actual_onids.is_empty())
                 && self.sdt_actual_complete_for_transport(onid, tsid)
             {
                 service.service_type = service.actual_sdt_service_type.resolved(satellite);
@@ -1723,11 +1739,32 @@ impl ServiceDiscoveryCollector {
             .map(|(_, _, tsid, _)| *tsid)
             .collect();
         let mut snapshot = self.engine.snapshot();
-        self.project_current_si(&mut snapshot, &actual_tsids);
+        // PATの所属は既存のPMT対応の解決結果を正本とし、別網の観測だけで増やさない。
+        let actual_onids: BTreeMap<_, _> = actual_tsids
+            .iter()
+            .map(|&tsid| {
+                let mut onids = snapshot
+                    .pmt_pids_by_service
+                    .iter()
+                    .filter(|mapping| mapping.transport_stream_id == tsid)
+                    .map(|mapping| mapping.original_network_id);
+                let resolved = onids
+                    .next()
+                    .filter(|first| onids.all(|onid| onid == *first));
+                (tsid, resolved)
+            })
+            .collect();
+        self.project_current_si(&mut snapshot, &actual_onids);
         let actual_transports: BTreeSet<_> = snapshot
             .transports
             .iter()
-            .filter(|transport| actual_tsids.contains(&transport.transport_stream_id))
+            .filter(|transport| {
+                Self::is_current_transport(
+                    &actual_onids,
+                    transport.transport_stream_id,
+                    transport.original_network_id,
+                )
+            })
             .map(|transport| (transport.transport_stream_id, transport.original_network_id))
             .collect();
         let other_transports: BTreeSet<_> = snapshot
@@ -1757,6 +1794,17 @@ impl ServiceDiscoveryCollector {
                     complete: false,
                 });
             }
+        }
+        // 複数のPAT programの所属が競合すると、個別表が完成していても現在TSは未確定。
+        for (&tsid, _) in actual_onids.iter().filter(|(_, onid)| onid.is_none()) {
+            table_requirements.push(TableRequirementStatus {
+                component: "SDT",
+                original_network_id: None,
+                transport_stream_id: Some(tsid),
+                service_id: None,
+                required: true,
+                complete: false,
+            });
         }
         for &(tsid, onid) in &actual_transports {
             for (component, complete) in [
@@ -1840,6 +1888,23 @@ impl ServiceDiscoveryCollector {
                 complete: false,
             });
         }
+        // 未解決のPAT programを既知の別局によるPMT完成で隠さない。
+        for &(tsid, sid) in self.engine.pat_programs.keys() {
+            if !snapshot
+                .pmt_pids_by_service
+                .iter()
+                .any(|mapping| mapping.transport_stream_id == tsid && mapping.service_id == sid)
+            {
+                table_requirements.push(TableRequirementStatus {
+                    component: "PMT",
+                    original_network_id: None,
+                    transport_stream_id: Some(tsid),
+                    service_id: Some(sid),
+                    required: true,
+                    complete: false,
+                });
+            }
+        }
         for service in &snapshot.services {
             table_requirements.push(TableRequirementStatus {
                 component: "PMT",
@@ -1905,7 +1970,11 @@ impl ServiceDiscoveryCollector {
                 .map(|status| status.component)
                 .collect::<Vec<_>>();
             if !service.actual_sdt_eit_flags.is_observed()
-                && actual_tsids.contains(&service.transport_stream_id)
+                && Self::is_current_transport(
+                    &actual_onids,
+                    service.transport_stream_id,
+                    service.original_network_id,
+                )
                 && self.sdt_actual_complete_for_transport(
                     service.original_network_id,
                     service.transport_stream_id,
@@ -3176,6 +3245,185 @@ mod tests {
     }
 
     #[test]
+    fn same_tsid_other_network_does_not_expand_the_current_required_scope() {
+        for (profile, tsid, local, other) in [
+            (DiscoveryProfile::IsdbT, 0x7fe0u16, 0x7fe0u16, 0x7fe1u16),
+            (DiscoveryProfile::Bs, 0x11, 4, 6),
+            (DiscoveryProfile::Cs110, 0x11, 6, 4),
+        ] {
+            let [th, tl] = tsid.to_be_bytes();
+            let pat = section_with_crc(vec![0, 0xb0, 13, th, tl, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+            let pmt = section_with_crc(vec![
+                0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+            ]);
+            let sdt = |table: u8, onid: u16, version: u8, present: bool| {
+                let [nh, nl] = onid.to_be_bytes();
+                let mut body = vec![
+                    table,
+                    0xf0,
+                    0,
+                    th,
+                    tl,
+                    0xc1 | (version << 1),
+                    0,
+                    0,
+                    nh,
+                    nl,
+                    0xff,
+                ];
+                if present {
+                    body.extend_from_slice(b"\x00\x01\xfc\xe0\x07\x48\x05\x01\x00\x02?M");
+                }
+                body[2] = (body.len() + 1) as u8;
+                section_with_crc(body)
+            };
+            let nit = |table, onid| {
+                let mut body = nit_with_transport_descriptors(onid, b"\x41\x03\x00\x01\x01");
+                body.truncate(body.len() - 4);
+                body[0] = table;
+                body[12..14].copy_from_slice(&tsid.to_be_bytes());
+                section_with_crc(body)
+            };
+            let verify = |collector: &ServiceDiscoveryCollector| {
+                let state = collector.state();
+                let required_actual: Vec<_> = state
+                    .table_requirements
+                    .iter()
+                    .filter(|row| row.required && matches!(row.component, "SDT" | "NIT" | "PMT"))
+                    .collect();
+                assert_eq!(required_actual.len(), 3);
+                assert!(required_actual.iter().all(|row| {
+                    row.original_network_id == Some(local)
+                        && row.transport_stream_id == Some(tsid)
+                        && row.complete
+                }));
+                let current = state
+                    .semantic_facts_by_service
+                    .iter()
+                    .find(|f| f.original_network_id == local)
+                    .unwrap();
+                assert!(current.pmt_parsed && current.missing_components.is_empty());
+            };
+            for other_first in [false, true] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.set_discovery_profile(profile);
+                collector.push_section(0, &pat);
+                collector.push_section(0x100, &pmt);
+                if other_first {
+                    collector.push_section(0x11, &sdt(0x46, other, 0, true));
+                    assert!(!collector.state().is_complete());
+                }
+                collector.push_section(0x11, &sdt(0x42, local, 0, true));
+                assert!(!collector.state().is_complete());
+                collector.push_section(0x10, &nit(0x40, local));
+                verify(&collector);
+                if profile == DiscoveryProfile::IsdbT {
+                    assert!(collector.state().is_complete());
+                }
+                if !other_first {
+                    collector.push_section(0x11, &sdt(0x46, other, 0, true));
+                }
+                // SDT-otherだけの掲載でも補完し、全削除で局が消えてもactualに影響しない。
+                let foreign = collector
+                    .state()
+                    .semantic_facts_by_service
+                    .into_iter()
+                    .find(|f| f.original_network_id == other)
+                    .unwrap();
+                assert_eq!(foreign.service_type, Some(1));
+                assert!(!foreign.pmt_pid_resolved);
+                collector.push_section(0x11, &sdt(0x46, other, 1, false));
+                verify(&collector);
+                assert!(!collector
+                    .state()
+                    .snapshot
+                    .services
+                    .iter()
+                    .any(|service| service.original_network_id == other));
+                if profile != DiscoveryProfile::Cs110 {
+                    assert!(collector.state().is_complete());
+                }
+                collector.push_section(0x10, &nit(0x41, other));
+                for (version, present) in [(2, true), (3, false), (4, true)] {
+                    collector.push_section(0x11, &sdt(0x46, other, version, present));
+                    verify(&collector);
+                    let state = collector.state();
+                    assert!(
+                        state.is_complete(),
+                        "{:?}",
+                        state.missing_components_by_scope()
+                    );
+                    assert!(state.table_requirements.iter().any(|row| {
+                        row.component == "SDT-other"
+                            && row.original_network_id == Some(other)
+                            && row.transport_stream_id == Some(tsid)
+                            && row.complete
+                    }));
+                    let foreign = state
+                        .semantic_facts_by_service
+                        .iter()
+                        .find(|f| f.original_network_id == other)
+                        .unwrap();
+                    // NIT-otherに掲載された他TSの種別補完は維持し、現在TSのPMTは移さない。
+                    assert_eq!(foreign.service_type, Some(1));
+                    assert!(!foreign.pmt_pid_resolved);
+                }
+                collector.push_section(0x11, &sdt(0x42, other, 0, true));
+                assert!(!collector.state().is_complete());
+                collector.push_section(0x11, &sdt(0x42, other, 1, false));
+                verify(&collector);
+                assert!(collector.state().is_complete());
+            }
+        }
+    }
+
+    #[test]
+    fn pat_program_with_unresolved_membership_keeps_collection_pending() {
+        let mut collector = collector_with_pmt(&[], &[], 0x101);
+        let nit = nit_with_transport_descriptors(0x22, b"\x41\x03\x00\x01\x01");
+        collector.push_section(0x10, &nit);
+        assert!(collector.state().is_complete());
+        let pat = section_with_crc(vec![
+            0, 0xb0, 17, 0, 0x11, 0xc3, 0, 0, 0, 1, 0xe1, 0, 0, 2, 0xe1, 2,
+        ]);
+        collector.push_section(0, &pat);
+        let pmt = section_with_crc(vec![0x02, 0xb0, 0x0d, 0, 1, 0xc3, 0, 0, 0xe1, 1, 0xf0, 0]);
+        collector.push_section(0x100, &pmt);
+        let state = collector.state();
+        assert!(!state.is_complete());
+        assert!(state
+            .table_requirements
+            .iter()
+            .any(|row| row.component == "PMT"
+                && row.original_network_id.is_none()
+                && row.transport_stream_id == Some(0x11)
+                && row.service_id == Some(2)
+                && row.required
+                && !row.complete));
+        assert!(state.semantic_facts_by_service[0]
+            .missing_components
+            .is_empty());
+
+        // 各programのPMTが個別に完成しても、同じPATでONIDが分かれた状態は完成ではない。
+        let foreign_sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x23, 0, 0, 2, 0xfc, 0xe0, 7, 0x48, 5, 1, 0,
+            2, b'T', b'2',
+        ]);
+        let foreign_nit = nit_with_transport_descriptors(0x23, b"\x41\x03\x00\x02\x01");
+        let foreign_pmt =
+            section_with_crc(vec![0x02, 0xb0, 0x0d, 0, 2, 0xc1, 0, 0, 0xe1, 3, 0xf0, 0]);
+        collector.push_section(0x11, &foreign_sdt);
+        collector.push_section(0x10, &foreign_nit);
+        collector.push_section(0x102, &foreign_pmt);
+        let state = collector.state();
+        assert_eq!(state.snapshot.pmt_pids_by_service.len(), 2);
+        assert!(state.component_complete("PMT"));
+        assert!(state.component_complete("NIT"));
+        assert!(!state.component_complete("SDT"));
+        assert!(!state.is_complete());
+    }
+
+    #[test]
     fn actual_tables_and_other_tables_have_distinct_required_scopes() {
         let mut collector = collector_with_pmt(&[], &[], 0x101);
         collector.set_discovery_profile(DiscoveryProfile::Bs);
@@ -4325,7 +4573,7 @@ mod tests {
         assert!(retired
             .table_requirements
             .iter()
-            .all(|status| status.service_id != Some(1)));
+            .all(|status| status.service_id != Some(1) || status.original_network_id.is_none()));
         assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x100]);
         collector.push_section(0x11, &sdt_with_service_names(6, 0, 1, b"", b"\x0eA"));
         assert_eq!(
