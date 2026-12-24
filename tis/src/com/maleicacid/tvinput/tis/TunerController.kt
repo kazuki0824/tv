@@ -1851,7 +1851,6 @@ class TunerController(
                         "pid=${pid.value} readNs=$receivedNs enqueueNs=$enqueueNs decisionNs=$decisionNs " +
                         "accepted=$accepted readStatus=$decision",
                 )
-                Unit
             }
         }
 
