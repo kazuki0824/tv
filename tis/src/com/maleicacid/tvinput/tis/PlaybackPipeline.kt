@@ -929,6 +929,58 @@ class PlaybackPipeline(
         )
     }
 
+    fun refreshEquivalentAudioComponent(
+        selection: TunerController.AvStreamSelection,
+        generation: Long,
+    ): Boolean =
+        runOnPlaybackExecutorBlocking {
+            refreshEquivalentAudioComponentOnPlaybackExecutor(selection, generation)
+        }
+
+    // 同じ現行音声経路だけを対象とし、資源照合から音声事実の確定までを同じownerの一続きの処理に保つ。
+    @Suppress("ReturnCount", "ComplexCondition", "CyclomaticComplexMethod")
+    private fun refreshEquivalentAudioComponentOnPlaybackExecutor(
+        selection: TunerController.AvStreamSelection,
+        generation: Long,
+    ): Boolean {
+        if (released.get() || generation != playbackGeneration || audioFilter == null) return false
+        val current = activeSelection ?: return false
+        val decoder = audioDecoder ?: return false
+        if (selection.audio == null || current.serviceKey != selection.serviceKey ||
+            current.pcrPid != selection.pcrPid ||
+            !sameDecoderInput(current.video, selection.video) || (current.video != null && videoFilter == null) ||
+            !sameDecoderInput(current.audio, selection.audio) ||
+            current.dualMonoPresentation != selection.dualMonoPresentation
+        ) {
+            return false
+        }
+        if (!decoder.refreshEquivalentComponent(
+                generation,
+                selection.audioChannelConfiguration,
+                selection.audioDualMono == true,
+            )
+        ) {
+            return false
+        }
+        activeSelection =
+            current.copy(
+                audioChannelConfiguration = selection.audioChannelConfiguration,
+                audioDualMono = selection.audioDualMono,
+            )
+        return true
+    }
+
+    // 映像と音声に共通するDecoder入力の同一性。表示専用・診断用の事実は含めない。
+    private fun sameDecoderInput(
+        previous: AribElementaryStream?,
+        next: AribElementaryStream?,
+    ): Boolean {
+        val previousConfiguration = previous?.let { DecoderConfigurationIdentity.from(it) }
+        val nextConfiguration = next?.let { DecoderConfigurationIdentity.from(it) }
+        return previous?.elementaryPid == next?.elementaryPid && previous?.streamType == next?.streamType &&
+            previousConfiguration == nextConfiguration
+    }
+
     fun switchAudio(
         tuner: Tuner,
         selection: TunerController.AvStreamSelection,
@@ -955,11 +1007,12 @@ class PlaybackPipeline(
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
                 previous.pcrPid == selection.pcrPid && previous.video == selection.video
-        val sameAudioFormat =
+        val sameAudioCodec =
             previous?.audio?.streamType == audio.streamType &&
-                previous.audio.codecFacts == audio.codecFacts &&
-                previous.audioChannelConfiguration == selection.audioChannelConfiguration &&
-                previous.audioDualMono == selection.audioDualMono && previous.dualMonoPresentation == selection.dualMonoPresentation
+                previous.audio.codecFacts == audio.codecFacts && previous.dualMonoPresentation == selection.dualMonoPresentation
+        val sameAudioFormat =
+            sameAudioCodec && previous?.audioChannelConfiguration == selection.audioChannelConfiguration &&
+                previous?.audioDualMono == selection.audioDualMono
         if (sameVideoClock && sameAudioFormat && audioDecoder != null) {
             if (previous?.audio?.elementaryPid == audio.elementaryPid && audioFilter != null) {
                 return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
@@ -980,6 +1033,11 @@ class PlaybackPipeline(
                 logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, "音声PID切替失敗: ${error.message}")
                 AudioSwitchResult(false, listOf("AUDIO_PID_SWITCH_FAILED: ${error.message}"))
             }
+        }
+        if (sameVideoClock && sameAudioCodec &&
+            refreshEquivalentAudioComponentOnPlaybackExecutor(selection, playbackGeneration)
+        ) {
+            return AudioSwitchResult(true, listOf("AUDIO_SELECTION_UNCHANGED"))
         }
         // PID-only切替では映像世代を保持する。全再生成の経路だけSurfaceを要求する。
         if (selection.video != null && surface?.isValid != true) {
@@ -3140,7 +3198,7 @@ class PlaybackPipeline(
     private inner class AudioDecoderPipeline(
         private val kind: AudioCodecKind,
         private val stream: AribElementaryStream,
-        private val channelConfiguration: String?,
+        private var channelConfiguration: String?,
         dualMono: Boolean,
         initialDualMonoPresentation: DualMonoPresentation,
         initialVolume: Float,
@@ -3169,6 +3227,20 @@ class PlaybackPipeline(
             val track = audioTrack
             if (track != null && !track.setDualMonoMode(audioTrackDualMonoMode(presentation))) return false
             dualMonoPresentation = presentation
+            return true
+        }
+
+        fun refreshEquivalentComponent(
+            expectedGeneration: Long,
+            configuration: String?,
+            dualMono: Boolean,
+        ): Boolean {
+            if (generation != expectedGeneration || dualMono != isDualMonoStream ||
+                !PcmChannelMaskPolicy.sameFallback(channelConfiguration, configuration)
+            ) {
+                return false
+            }
+            channelConfiguration = configuration
             return true
         }
 
@@ -4086,6 +4158,16 @@ class PlaybackPipeline(
             val arib = fromChannelConfiguration(channelConfiguration)
             if (arib != null && Integer.bitCount(arib) == channelCount) return arib
             return canonicalForCount(channelCount)
+        }
+
+        // Codecの有効なmaskは常に優先される。mask不在時も全channel countで同じ結果になる構成だけ等価とする。
+        fun sameFallback(
+            previous: String?,
+            next: String?,
+        ): Boolean {
+            fun overrideMask(configuration: String?): Int? =
+                fromChannelConfiguration(configuration)?.takeUnless { canonicalForCount(Integer.bitCount(it)) == it }
+            return overrideMask(previous) == overrideMask(next)
         }
 
         @Suppress("MagicNumber")
