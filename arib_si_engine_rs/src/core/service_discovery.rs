@@ -413,6 +413,7 @@ struct NitServices {
     satellite_network: bool,
     network_name: Option<DecodedSiText>,
     network_name_conflict: bool,
+    network_name_diagnostics: Vec<SiTextDiagnostic>,
     system_management: SystemManagementFacts,
 }
 
@@ -422,6 +423,10 @@ impl NitServices {
         name: Option<DecodedSiText>,
         smd: &SystemManagementFacts,
     ) {
+        retain_text_decode_diagnostic(
+            &mut self.network_name_diagnostics,
+            name.as_ref().and_then(|name| name.diagnostic.clone()),
+        );
         if let Some(name) = name.filter(|_| !self.network_name_conflict) {
             if self
                 .network_name
@@ -436,7 +441,11 @@ impl NitServices {
         }
         // 第1ループが空のsectionは、同じ版の先行SMDを失効させない。
         if !self.system_management.descriptor_present {
-            if smd.descriptor_present || self.system_management.diagnostic.is_none() {
+            if smd.descriptor_present
+                || self.system_management.diagnostic.is_none()
+                || (self.system_management.diagnostic == Some("SMD_DESCRIPTOR_MISSING")
+                    && smd.diagnostic == Some("SMD_DESCRIPTOR_LENGTH_INVALID"))
+            {
                 self.system_management = smd.clone();
             }
         } else if smd.descriptor_present && self.system_management != *smd {
@@ -473,6 +482,7 @@ impl NitServices {
 struct NitTransportFacts {
     metadata: DiscoveredTransport,
     satellite_network_name: Option<DecodedSiText>,
+    satellite_network_name_diagnostics: Vec<SiTextDiagnostic>,
     partial_services: BTreeSet<u16>,
     satellite_delivery: bool,
 }
@@ -1243,6 +1253,13 @@ impl ServiceDiscoveryEngine {
                     ..NitTransportFacts::default()
                 });
             let transport = &mut facts.metadata;
+            retain_text_decode_diagnostic(
+                &mut facts.satellite_network_name_diagnostics,
+                metadata
+                    .network_name
+                    .as_ref()
+                    .and_then(|name| name.diagnostic.clone()),
+            );
             if facts.satellite_network_name.is_none() {
                 facts.satellite_network_name = metadata.network_name;
             }
@@ -1734,20 +1751,19 @@ impl ServiceDiscoveryCollector {
                     transport
                         .text_decode_diagnostics
                         .clone_from(&facts.metadata.text_decode_diagnostics);
-                    retain_text_decode_diagnostic(
-                        &mut transport.text_decode_diagnostics,
-                        nit.network_name
-                            .as_ref()
-                            .and_then(|name| name.diagnostic.clone()),
-                    );
-                    if nit.satellite_network || is_satellite_original_network(key.1) {
+                    for diagnostic in &nit.network_name_diagnostics {
                         retain_text_decode_diagnostic(
                             &mut transport.text_decode_diagnostics,
-                            facts
-                                .satellite_network_name
-                                .as_ref()
-                                .and_then(|name| name.diagnostic.clone()),
+                            Some(diagnostic.clone()),
                         );
+                    }
+                    if nit.satellite_network || is_satellite_original_network(key.1) {
+                        for diagnostic in &facts.satellite_network_name_diagnostics {
+                            retain_text_decode_diagnostic(
+                                &mut transport.text_decode_diagnostics,
+                                Some(diagnostic.clone()),
+                            );
+                        }
                     }
                 }
                 Some((key, nit))
@@ -3650,6 +3666,80 @@ mod tests {
         }
         body[2] = (body.len() + 1) as u8;
         section_with_crc(body)
+    }
+
+    #[test]
+    fn split_nit_retains_smd_syntax_reason_in_both_orders() {
+        let n = 0x7fe0;
+        let malformed = [0x40, 5, 0x0e];
+        let ts = b"\x41\x03\0\x01\x01";
+        for (prefix, expected_system, expected_diagnostic) in [
+            (&[][..], None, Some("SMD_DESCRIPTOR_LENGTH_INVALID")),
+            (
+                &[0xfe, 2, 3, 0][..],
+                Some(super::BroadcastSystem::IsdbT),
+                None,
+            ),
+        ] {
+            let a = split_nit_section(n, 0, 0, 1, prefix, None);
+            let b = split_nit_section(n, 0, 1, 1, &malformed, Some(ts));
+            for pair in [[&a, &b], [&b, &a]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                for section in pair {
+                    collector.push_section(0x10, section);
+                }
+                let state = collector.state();
+                let smd = &state.snapshot.transports[0].system_management;
+                assert_eq!(smd.broadcast_system, expected_system);
+                assert_eq!(smd.diagnostic, expected_diagnostic);
+                assert_eq!(state.snapshot.services[0].system_management, *smd);
+            }
+        }
+    }
+
+    #[test]
+    fn split_nit_keeps_name_diagnostics_independent_of_selected_name() {
+        let ts = b"\x41\x03\0\x01\x01";
+        for (identifier, onid) in [(3, 0x7fe0), (2, 4), (2, 0x22)] {
+            for second_loop in [false, true] {
+                let first_name = b"\x40\x02\x0eN";
+                let invalid_name = b"\x40\x03\x1b$X";
+                let smd = [0xfe, 2, identifier, 0];
+                let mut first_descriptors = smd.to_vec();
+                let mut second_descriptors = Vec::new();
+                let mut first_ts = ts.to_vec();
+                let mut second_ts = ts.to_vec();
+                if second_loop {
+                    first_ts.extend(first_name);
+                    second_ts.extend(invalid_name);
+                } else {
+                    first_descriptors.extend(first_name);
+                    second_descriptors.extend(invalid_name);
+                }
+                let first = split_nit_section(onid, 0, 0, 1, &first_descriptors, Some(&first_ts));
+                let second =
+                    split_nit_section(onid, 0, 1, 1, &second_descriptors, Some(&second_ts));
+                for pair in [[&first, &second], [&second, &first]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    for section in pair {
+                        collector.push_section(0x10, section);
+                    }
+                    let snapshot = collector.state().snapshot;
+                    let diagnostics = &snapshot.transports[0].text_decode_diagnostics;
+                    assert_eq!(
+                        diagnostics.len(),
+                        usize::from(identifier == 2 || !second_loop)
+                    );
+                    let valid_network = [smd.as_slice(), first_name].concat();
+                    let next = split_nit_section(onid, 1, 0, 0, &valid_network, Some(ts));
+                    collector.push_section(0x10, &next);
+                    assert!(collector.state().snapshot.transports[0]
+                        .text_decode_diagnostics
+                        .is_empty());
+                }
+            }
+        }
     }
 
     #[test]
