@@ -1476,6 +1476,8 @@ impl PacketPipeline {
                 input,
                 processed: PacketHeaderObservation::from_validated(packet),
                 assembler_payload_len: payload.len(),
+                // 呼出し直前に受渡しsliceを観測する。組立内部の判定は既存の破棄理由が正本。
+                // prefixが分割された場合、各境界での再組立による分類は行わない。
                 assembler_start_prefix: PesPrefixObservation::from_start(
                     view.payload_unit_start,
                     Some(payload),

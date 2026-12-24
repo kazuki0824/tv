@@ -383,7 +383,7 @@ mod tests {
         PathBuf::from(name)
     }
 
-    fn available(
+    pub(super) fn available(
         id: i32,
         backend: FrontendBackendKind,
         system: FrontendSystem,

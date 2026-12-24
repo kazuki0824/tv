@@ -1305,7 +1305,15 @@ mod raw_filter_event_projection_tests {
         pid: i32,
         kind: FilterConfigKind,
     ) -> (TunerServiceRuntime, i32, i32) {
-        let mut runtime = TunerServiceRuntime::new();
+        configured_raw_filter_in(TunerServiceRuntime::new(), open_type, pid, kind)
+    }
+
+    fn configured_raw_filter_in(
+        mut runtime: TunerServiceRuntime,
+        open_type: FilterOpenType,
+        pid: i32,
+        kind: FilterConfigKind,
+    ) -> (TunerServiceRuntime, i32, i32) {
         let demux = runtime
             .allocate_demux_runtime()
             .expect("test demux allocation succeeds");
@@ -1827,7 +1835,7 @@ mod raw_filter_event_projection_tests {
                 demux_id,
                 generation,
                 &report,
-                Some(validated),
+                Some(original),
             );
         }
         let snapshot = runtime.packet_pipeline_diagnostics();
@@ -1849,6 +1857,10 @@ mod raw_filter_event_projection_tests {
                 PesPrefixObservation::NotExamined
             );
             assert_eq!(boundary.detected.input.tsc, 2);
+            let header = record.frontend_input.expect("変換前の入力ヘッダー");
+            assert_eq!(header.tsc, boundary.detected.input.tsc);
+            assert_eq!(header.cc, boundary.detected.input.cc);
+            assert_eq!(header.pid, boundary.detected.input.pid);
             assert_eq!(boundary.detected.processed.tsc, 0);
             assert_eq!(
                 boundary.detected.processed.clear_start_prefix,
@@ -1862,6 +1874,150 @@ mod raw_filter_event_projection_tests {
             );
             assert!(boundary.next_start.is_none());
         }
+    }
+
+    #[test]
+    fn frontend_pes_diagnostic_limit_does_not_change_delivery_or_drop() {
+        use crate::descrambler_key_table::DescramblerPacketKeys;
+        use maleicacid_tuner_hal2_demux::{PesDropReason, PesHeaderError, PesPrefixObservation};
+
+        let mut outcomes = Vec::new();
+        let frontend_id = 1;
+        let pid = 0x100;
+        let valid = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        let invalid = [0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        for limit in [0, 2] {
+            let mut runtime = TunerServiceRuntime::new();
+            runtime.boot_from_probe_results([crate::tests::available(
+                frontend_id,
+                FrontendBackendKind::Px4CharDevice,
+                FrontendSystem::IsdbT,
+                "/dev/px4video0",
+                None,
+            )]);
+            let (mut runtime, demux_id, filter_id) = configured_raw_filter_in(
+                runtime,
+                FilterOpenType::TsPes,
+                pid,
+                FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xffff,
+                    raw: true,
+                }),
+            );
+            runtime
+                .set_demux_frontend_data_source(demux_id, frontend_id)
+                .unwrap();
+            runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(limit);
+
+            let mut reports = Vec::new();
+            for (cc, payload) in [(0, valid), (1, invalid), (2, valid)] {
+                let mut packet = packet_with_payload(pid as u16, true, &payload);
+                packet[3] |= cc;
+                let mut delivered = runtime
+                    .push_frontend_ts_packet_to_bound_demuxes(
+                        frontend_id,
+                        &packet,
+                        &DescramblerPacketKeys::default(),
+                    )
+                    .unwrap();
+                assert_eq!(delivered.len(), 1);
+                let mut report = delivered.remove(0);
+                assert_eq!(report.accepted_packets, 1);
+                if cc == 1 {
+                    assert_eq!(report.dropped_packets, 1);
+                    assert!(!report.generated_events.iter().any(|event| matches!(
+                        event,
+                        PipelineGeneratedEvent::PesPacketReady { .. }
+                    )));
+                    let diagnostic = report
+                        .diagnostics
+                        .iter_mut()
+                        .find(|diagnostic| {
+                            matches!(
+                                diagnostic,
+                                PipelineDiagnostic::PesAssemblerDrop {
+                                    reason: PesDropReason::MalformedPes(
+                                        PesHeaderError::StartCodePrefix
+                                    ),
+                                    ..
+                                }
+                            )
+                        })
+                        .expect("既存のPES破棄診断");
+                    let PipelineDiagnostic::PesAssemblerDrop { boundary, .. } = diagnostic else {
+                        panic!("PES破棄診断がありません");
+                    };
+                    if limit == 0 {
+                        assert!(boundary.is_none());
+                        assert!(runtime.packet_pipeline_diagnostics().records().is_empty());
+                    } else {
+                        let observed = boundary.take().expect("有効時の境界診断");
+                        assert_eq!(observed.start, Some(observed.detected));
+                        assert!(observed.next_start.is_none());
+                        assert_eq!(observed.detected.input, observed.detected.processed);
+                        let input = observed.detected.input;
+                        assert_eq!(input.pid.to_i32_for_aidl_boundary(), pid);
+                        assert_eq!((input.cc, input.tsc), (cc, 0));
+                        assert!(input.pusi && !input.tei && !input.discontinuity);
+                        assert_eq!(input.payload_offset, Some(TS_PACKET_SIZE - payload.len()));
+                        assert_eq!(input.clear_start_prefix, PesPrefixObservation::Invalid);
+                        assert_eq!(observed.detected.assembler_payload_len, payload.len());
+                        assert_eq!(
+                            observed.detected.assembler_start_prefix,
+                            PesPrefixObservation::Invalid,
+                        );
+                        let history = runtime.packet_pipeline_diagnostics();
+                        let record = history
+                            .records()
+                            .iter()
+                            .find(|record| {
+                                matches!(
+                                    record.diagnostic,
+                                    PipelineDiagnostic::PesAssemblerDrop {
+                                        boundary: Some(stored),
+                                        ..
+                                    } if stored == observed
+                                )
+                            })
+                            .expect("同じ境界診断が履歴に残る");
+                        assert_eq!(record.demux_id, demux_id);
+                        let header = record.frontend_input.expect("入力ヘッダー");
+                        assert_eq!(
+                            (
+                                header.pid,
+                                header.cc,
+                                header.tei,
+                                header.pusi,
+                                header.discontinuity,
+                                header.tsc
+                            ),
+                            (
+                                input.pid,
+                                input.cc,
+                                input.tei,
+                                input.pusi,
+                                input.discontinuity,
+                                input.tsc
+                            ),
+                        );
+                    }
+                } else {
+                    assert_eq!(report.dropped_packets, 0);
+                    assert!(report.generated_events.iter().any(|event| matches!(
+                        event,
+                        PipelineGeneratedEvent::PesPacketReady {
+                            filter_id: event_filter_id,
+                            packet,
+                            ..
+                        } if *event_filter_id == filter_id && packet.raw_bytes == payload
+                    )));
+                }
+                reports.push(report);
+            }
+            outcomes.push(reports);
+        }
+        // 境界診断だけを除いた実経路の報告全体（配送、破棄、既存診断）を照合する。
+        assert_eq!(outcomes[0], outcomes[1]);
     }
 
     #[test]
