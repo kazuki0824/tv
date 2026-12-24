@@ -2922,8 +2922,16 @@ class PlaybackFilterAdmissionTest {
                         ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
                     )
                 }
+                assertTrue(
+                    ReflectionHelpers.getField<Tuner?>(controller, "tuner") != null,
+                    "試験用Tunerの資源喪失リスナ登録が完了していません",
+                )
                 evaluate(base)
-                val initial = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
+                val initial = fixture.state()
+                assertTrue(
+                    initial is PlaybackStartState.WaitingFirstOutput,
+                    "初回開始結果=$initial ${ShadowLog.getLogsForTag(LogTags.TIS).map { it.msg }}",
+                )
                 val generation = initial.pipelineGeneration
                 val video = ReflectionHelpers.getField<Filter>(pipeline, "videoFilter")
                 val filter = ReflectionHelpers.getField<Filter>(pipeline, "audioFilter")
@@ -5019,6 +5027,7 @@ class PlaybackFilterAdmissionTest {
         ) {
             // Framework側のJava callback lockはShadow constructorで初期化されない。
             ReflectionHelpers.setField(actual, "mOnTuneEventLock", Any())
+            ReflectionHelpers.setField(actual, "mOnResourceLostListenerLock", Any())
         }
 
         // この試験はFilter callbackとSession retryが対象。実SDK close失敗は別試験で注入する。
