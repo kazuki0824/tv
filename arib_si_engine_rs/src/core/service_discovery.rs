@@ -543,7 +543,7 @@ impl ServiceDiscoveryEngine {
             Some(0x01) if pid == 0x0001 => self.parse_cat(section),
             Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section, false),
             Some(0x4a) if pid == 0x0011 => self.parse_bat(section),
-            Some(0x42 | 0x46) if pid == 0x0011 => self.parse_sdt(section),
+            Some(0x42 | 0x46) if pid == 0x0011 => self.parse_sdt(section, false),
             _ => {}
         }
     }
@@ -1328,7 +1328,7 @@ impl ServiceDiscoveryEngine {
         }
     }
 
-    fn parse_sdt(&mut self, section: &[u8]) {
+    fn parse_sdt(&mut self, section: &[u8], conflicting_repeat: bool) {
         if section.len() < 11 {
             return;
         }
@@ -1346,23 +1346,42 @@ impl ServiceDiscoveryEngine {
             let Some(desc_end) = checked_end(desc_start, descriptors_loop_length, body_end) else {
                 break;
             };
-            self.transport_entry_mut(tsid, onid)
-                .services
-                .insert(service_id);
+            let actual = section[0] == 0x42;
             {
-                let entry = self.service_entry_mut(tsid, onid, service_id);
-                if section[0] == 0x42 {
-                    if !entry.actual_sdt_eit_flags.is_observed() && entry.other_sdt_member {
-                        entry.clear_sdt_metadata();
+                let entry = if conflicting_repeat {
+                    // 同じ表で既に観測した局の属性だけを比較する。
+                    // 受理されないsectionから局所属やPMT対応を追加しない。
+                    let Some(entry) = self.services.get_mut(&(tsid, onid, service_id)) else {
+                        cursor = desc_end;
+                        continue;
+                    };
+                    if (actual && !entry.actual_sdt_eit_flags.is_observed())
+                        || (!actual
+                            && (!entry.other_sdt_member
+                                || entry.actual_sdt_eit_flags.is_observed()))
+                    {
+                        cursor = desc_end;
+                        continue;
                     }
                     entry
-                        .actual_sdt_eit_flags
-                        .observe(section[cursor + 2] & 0x1f);
                 } else {
-                    entry.other_sdt_member = true;
-                }
-                let metadata_applies =
-                    section[0] == 0x42 || !entry.actual_sdt_eit_flags.is_observed();
+                    self.transport_entry_mut(tsid, onid)
+                        .services
+                        .insert(service_id);
+                    let entry = self.service_entry_mut(tsid, onid, service_id);
+                    if actual {
+                        if !entry.actual_sdt_eit_flags.is_observed() && entry.other_sdt_member {
+                            entry.clear_sdt_metadata();
+                        }
+                        entry
+                            .actual_sdt_eit_flags
+                            .observe(section[cursor + 2] & 0x1f);
+                    } else {
+                        entry.other_sdt_member = true;
+                    }
+                    entry
+                };
+                let metadata_applies = actual || !entry.actual_sdt_eit_flags.is_observed();
                 if metadata_applies {
                     entry.sdt_running_status.observe(running_status);
                     entry.sdt_free_ca_mode.observe(free_ca_mode);
@@ -1400,10 +1419,12 @@ impl ServiceDiscoveryEngine {
                                 dc = body_end;
                                 continue;
                             }
-                            if section[0] == 0x42 {
-                                entry.actual_sdt_service_type.observe(service_type);
-                            } else {
-                                entry.other_sdt_service_type.observe(service_type);
+                            if !conflicting_repeat {
+                                if actual {
+                                    entry.actual_sdt_service_type.observe(service_type);
+                                } else {
+                                    entry.other_sdt_service_type.observe(service_type);
+                                }
                             }
                             if !metadata_applies {
                                 dc = body_end;
@@ -1420,7 +1441,9 @@ impl ServiceDiscoveryEngine {
                     dc = body_end;
                 }
             }
-            self.refresh_pat_pmt_mapping(tsid, service_id);
+            if !conflicting_repeat {
+                self.refresh_pat_pmt_mapping(tsid, service_id);
+            }
             cursor = desc_end;
         }
     }
@@ -1540,6 +1563,24 @@ impl ServiceDiscoveryCollector {
                             .is_some_and(|tracker| tracker.inconsistent)
                     {
                         self.engine.invalidate_table(pid, 0x02, extension);
+                    } else if matches!((pid, header.table_id), (0x11, 0x42 | 0x46)) {
+                        if let (Some(scope), Some(version), Some(number)) = (
+                            tracker_scope_extension(&header, section),
+                            header.version,
+                            header.section_number,
+                        ) {
+                            if self
+                                .section_trackers
+                                .get(&(pid, header.table_id, extension, scope))
+                                .is_some_and(|tracker| {
+                                    tracker.payload_conflicts(version, number, section)
+                                })
+                            {
+                                // 表完成は取り消したまま、同版同番号の属性観測だけを比較する。
+                                // 同じbyte列の反復や未受理の別sectionは比較対象ではない。
+                                self.engine.parse_sdt(section, true);
+                            }
+                        }
                     }
                 }
             }
@@ -3568,33 +3609,52 @@ mod tests {
         }
     }
 
+    fn sdt_attribute_section(
+        table_id: u8,
+        onid: u16,
+        version: u8,
+        number: u8,
+        last: u8,
+        entries: &[(u8, &[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut body = vec![
+            table_id,
+            0xf0,
+            0,
+            0,
+            0x11,
+            0xc1 | (version << 1),
+            number,
+            last,
+        ];
+        body.extend(u16::to_be_bytes(onid));
+        body.push(0xff);
+        for (flags, provider, name) in entries {
+            let length = 3 + provider.len() + name.len();
+            body.extend([
+                0,
+                1,
+                0xff,
+                *flags,
+                (length + 2) as u8,
+                0x48,
+                length as u8,
+                1,
+                provider.len() as u8,
+            ]);
+            body.extend_from_slice(provider);
+            body.push(name.len() as u8);
+            body.extend_from_slice(name);
+        }
+        body[2] = (body.len() + 1) as u8;
+        section_with_crc(body)
+    }
+
     #[test]
     fn sdt_duplicate_service_attributes_are_order_independent_and_recover_in_new_version() {
-        let section =
-            |onid: u16, version: u8, number: u8, last: u8, entries: &[(u8, &[u8], &[u8])]| {
-                let mut body = vec![0x42, 0xf0, 0, 0, 0x11, 0xc1 | (version << 1), number, last];
-                body.extend(u16::to_be_bytes(onid));
-                body.push(0xff);
-                for (flags, provider, name) in entries {
-                    let length = 3 + provider.len() + name.len();
-                    body.extend([
-                        0,
-                        1,
-                        0xff,
-                        *flags,
-                        (length + 2) as u8,
-                        0x48,
-                        length as u8,
-                        1,
-                        provider.len() as u8,
-                    ]);
-                    body.extend_from_slice(provider);
-                    body.push(name.len() as u8);
-                    body.extend_from_slice(name);
-                }
-                body[2] = (body.len() + 1) as u8;
-                section_with_crc(body)
-            };
+        let section = |onid, version, number, last, entries: &[(u8, &[u8], &[u8])]| {
+            sdt_attribute_section(0x42, onid, version, number, last, entries)
+        };
         let pat = section_with_crc(vec![0, 0xb0, 0x0d, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
         let pmt = section_with_crc(vec![
             0x02, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
@@ -3618,13 +3678,22 @@ mod tests {
                 reverse.reverse();
                 let mut reverse_swapped = separate(different, first);
                 reverse_swapped.reverse();
-                for input in [
-                    same_section(&[first, different, first]),
-                    same_section(&[different, first, different]),
-                    separate(first, different),
-                    reverse,
-                    separate(different, first),
-                    reverse_swapped,
+                let repeated = |a, b| {
+                    vec![
+                        section(onid, 0, 0, 0, &[a]),
+                        section(onid, 0, 0, 0, &[b]),
+                        section(onid, 0, 0, 0, &[a]),
+                    ]
+                };
+                for (input, complete) in [
+                    (same_section(&[first, different, first]), true),
+                    (same_section(&[different, first, different]), true),
+                    (separate(first, different), true),
+                    (reverse, true),
+                    (separate(different, first), true),
+                    (reverse_swapped, true),
+                    (repeated(first, different), first == different),
+                    (repeated(different, first), first == different),
                 ] {
                     let mut collector = ServiceDiscoveryCollector::default();
                     collector.push_section(0, &pat);
@@ -3632,7 +3701,10 @@ mod tests {
                     for sdt in &input {
                         collector.push_section(0x11, sdt);
                     }
-                    assert!(collector.has_complete_actual_section(0x11, input.last().unwrap()));
+                    assert_eq!(
+                        collector.has_complete_actual_section(0x11, input.last().unwrap()),
+                        complete
+                    );
                     let state = collector.state();
                     let service = &state.snapshot.services[0];
                     let facts = &state.semantic_facts_by_service[0];
@@ -3661,7 +3733,7 @@ mod tests {
                     ] {
                         assert_eq!(facts.semantic_diagnostics.contains(&diagnostic), expected);
                     }
-                    assert_eq!(service.service_type, Some(1));
+                    assert_eq!(service.service_type, complete.then_some(1));
                     assert!(service.text_decode_diagnostics.is_empty());
                     // 新版では全属性を再取得し、旧版の競合を引き継がない。
                     collector.push_section(0x11, &section(onid, 1, 0, 0, &[second]));
@@ -3703,6 +3775,128 @@ mod tests {
                 assert!(state.semantic_facts_by_service[0]
                     .semantic_diagnostics
                     .contains(&"SDT_PROVIDER_NAME_CONFLICT"));
+            }
+        }
+    }
+
+    #[test]
+    fn sdt_conflicting_repeat_observes_attributes_until_table_reacquisition() {
+        use std::time::{Duration, Instant};
+
+        for table_id in [0x42, 0x46] {
+            let make = |version, flags, name: &[u8]| {
+                sdt_attribute_section(table_id, 4, version, 0, 0, &[(flags, b"\x0eP", name)])
+            };
+            let first = make(0, 0, b"\x0eA");
+            let second = make(0, 0x30, b"\x0eB");
+            let newer = make(1, 0x30, b"\x0eB");
+            for (a, b, initial_name, initial_running, initial_ca) in [
+                (&first, &second, "A", 0, false),
+                (&second, &first, "B", 1, true),
+            ] {
+                let t = Instant::now();
+                let mut collector = ServiceDiscoveryCollector::default();
+                assert!(collector.push_section_at(0x11, a, t));
+                assert!(!collector.push_section_at(0x11, a, t + Duration::from_secs(1)));
+                assert!(collector.table_complete_for_extension_scope(0x11, table_id, 0x11, 4));
+                let state = collector.state();
+                let service = &state.snapshot.services[0];
+                assert_eq!(service.service_name.as_deref(), Some(initial_name));
+                assert_eq!(service.running_status, Some(initial_running));
+                assert_eq!(service.free_ca_mode, Some(initial_ca));
+                assert!(!state.semantic_facts_by_service[0]
+                    .semantic_diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.ends_with("_CONFLICT")));
+
+                // 最終観測から59秒では同版競合、60秒ではない。競合再送も受信時刻を更新する。
+                assert!(!collector.push_section_at(0x11, b, t + Duration::from_secs(60)));
+                assert!(!collector.push_section_at(0x11, a, t + Duration::from_secs(119)));
+                assert!(!collector.table_complete_for_extension_scope(0x11, table_id, 0x11, 4));
+                let state = collector.state();
+                let service = &state.snapshot.services[0];
+                let facts = &state.semantic_facts_by_service[0];
+                assert_eq!(service.service_name, None);
+                assert_eq!(service.provider_name.as_deref(), Some("P"));
+                assert_eq!(service.running_status, None);
+                assert_eq!(service.free_ca_mode, None);
+                assert_eq!(facts.name, None);
+                assert_eq!(facts.free_ca_mode, None);
+                for diagnostic in [
+                    "SDT_SERVICE_NAME_CONFLICT",
+                    "SDT_RUNNING_STATUS_CONFLICT",
+                    "SDT_FREE_CA_MODE_CONFLICT",
+                ] {
+                    assert!(facts.semantic_diagnostics.contains(&diagnostic));
+                }
+                assert!(!facts
+                    .semantic_diagnostics
+                    .contains(&"SDT_PROVIDER_NAME_CONFLICT"));
+
+                // 不整合版の未観測局と他sectionは新規所属の根拠にしない。
+                let mut unrelated = a[..a.len() - 4].to_vec();
+                unrelated[12] = 2;
+                let unrelated = section_with_crc(unrelated);
+                let separate =
+                    sdt_attribute_section(table_id, 4, 0, 1, 1, &[(0, b"\x0eQ", b"\x0eC")]);
+                assert!(!collector.push_section_at(0x11, &unrelated, t + Duration::from_secs(120)));
+                assert!(!collector.push_section_at(0x11, &separate, t + Duration::from_secs(121)));
+                let state = collector.state();
+                assert_eq!(state.snapshot.services.len(), 1);
+                assert_eq!(
+                    state.snapshot.services[0].provider_name.as_deref(),
+                    Some("P")
+                );
+
+                // 正常な新版では直ちに、同版でも最終観測から60秒後に回復する。
+                assert!(collector.push_section_at(0x11, &second, t + Duration::from_secs(181)));
+                let assert_recovered = |recovered: &ServiceDiscoveryCollector| {
+                    assert!(recovered.table_complete_for_extension_scope(0x11, table_id, 0x11, 4));
+                    let state = recovered.state();
+                    let service = &state.snapshot.services[0];
+                    assert_eq!(service.service_name.as_deref(), Some("B"));
+                    assert_eq!(service.provider_name.as_deref(), Some("P"));
+                    assert_eq!(service.running_status, Some(1));
+                    assert_eq!(service.free_ca_mode, Some(true));
+                    assert!(!state.semantic_facts_by_service[0]
+                        .semantic_diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.ends_with("_CONFLICT")));
+                };
+                assert_recovered(&collector);
+                assert!(!collector.push_section_at(0x11, &first, t + Duration::from_secs(182)));
+                assert!(collector.state().snapshot.services[0]
+                    .service_name
+                    .is_none());
+                assert!(collector.push_section_at(0x11, &newer, t + Duration::from_secs(183)));
+                assert_recovered(&collector);
+            }
+        }
+    }
+
+    #[test]
+    fn sdt_conflicting_repeat_preserves_actual_metadata_authority() {
+        let actual = sdt_attribute_section(0x42, 4, 0, 0, 0, &[(0x20, b"\x0eR", b"\x0eX")]);
+        let other_a = sdt_attribute_section(0x46, 4, 0, 0, 0, &[(0, b"\x0eP", b"\x0eA")]);
+        let other_b = sdt_attribute_section(0x46, 4, 0, 0, 0, &[(0x30, b"\x0eQ", b"\x0eB")]);
+        for (a, b) in [(&other_a, &other_b), (&other_b, &other_a)] {
+            for input in [[&actual, a, b], [a, &actual, b], [a, b, &actual]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for section in input {
+                    collector.push_section(0x11, section);
+                }
+                assert!(collector.has_complete_actual_section(0x11, &actual));
+                assert!(!collector.table_complete_for_extension_scope(0x11, 0x46, 0x11, 4));
+                let state = collector.state();
+                let service = &state.snapshot.services[0];
+                assert_eq!(service.service_name.as_deref(), Some("X"));
+                assert_eq!(service.provider_name.as_deref(), Some("R"));
+                assert_eq!(service.running_status, Some(1));
+                assert_eq!(service.free_ca_mode, Some(false));
+                assert!(!state.semantic_facts_by_service[0]
+                    .semantic_diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.ends_with("_CONFLICT")));
             }
         }
     }

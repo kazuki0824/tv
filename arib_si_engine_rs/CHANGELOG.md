@@ -1,7 +1,7 @@
 # SDT同一版の局属性を受信順から独立させる
 
 - 局名・事業者名、running_status、free_CA_modeの競合を属性単位で未確定とし、従来のsemantic diagnosticsに競合を記録する。一致する属性、actual/other優先関係、版更新の既存失効を維持する。
-- 地上・衛星のCRC付きSDTで同一section内・異なるsection間の受信順、属性ごとの競合と一致、正常な新版への更新を検査する。製品Soongビルド、atest、実機は未確認。
+- 地上・衛星のCRC付きSDTで同一section内・異なるsection間の受信順、属性ごとの競合と一致、同版同番号の矛盾した再送、actual/other優先、正常な新版と再取得への回復を検査する。製品Soongビルド、atest、実機は未確認。 同版同番号矛盾では既存表trackerが完成を取り消し、既観測局の属性比較だけを実施する。
 
 # 2026-12-20 NITのTS情報記述子で伝送種別とサービス一覧を検査
 
