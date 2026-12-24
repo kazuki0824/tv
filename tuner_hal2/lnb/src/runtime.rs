@@ -81,6 +81,7 @@ pub struct LnbRuntime {
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
     backend_committed_state: LnbElectricalState,
+    public_voltage_requested: Option<LnbVoltage>,
     callback_registered: bool,
     generation: u64,
     last_failure: Option<LnbFailureRecord>,
@@ -95,6 +96,7 @@ impl LnbRuntime {
             state: LnbRuntimeState::Open,
             registry_state: safe,
             backend_committed_state: safe,
+            public_voltage_requested: None,
             callback_registered: false,
             generation: 0,
             last_failure: None,
@@ -114,6 +116,11 @@ impl LnbRuntime {
     pub fn backend_committed_state(&self) -> LnbElectricalState {
         self.backend_committed_state
     }
+    pub fn has_confirmed_public_voltage(&self) -> bool {
+        self.state == LnbRuntimeState::Open
+            && self.public_voltage_requested == Some(self.registry_state.voltage)
+    }
+
     pub fn callback_registered(&self) -> bool {
         self.callback_registered
     }
@@ -168,10 +175,19 @@ impl LnbRuntime {
     }
 
     /// backend確認済みapplyをallocationや追加I/Oなしで完了する。
-    pub(crate) fn commit_successful_apply(&mut self, state: LnbElectricalState, generation: u64) {
+    pub(crate) fn commit_successful_apply(
+        &mut self,
+        state: LnbElectricalState,
+        generation: u64,
+        public_voltage: bool,
+    ) {
         self.backend_committed_state = state;
         self.registry_state = state;
         self.generation = generation;
+        if public_voltage {
+            self.public_voltage_requested =
+                (state.voltage != LnbVoltage::None).then_some(state.voltage);
+        }
         self.state = LnbRuntimeState::Open;
     }
 
@@ -229,6 +245,7 @@ impl LnbRuntime {
         self.backend_committed_state = state;
         self.registry_state = state;
         self.state = LnbRuntimeState::Closed;
+        self.public_voltage_requested = None;
         self.callback_registered = false;
     }
 

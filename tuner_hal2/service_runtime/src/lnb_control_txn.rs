@@ -33,6 +33,19 @@ pub(crate) struct CompletedLnbControlTxn {
 }
 
 impl PreparedLnbControlTxn {
+    #[cfg(test)]
+    pub(crate) fn complete_for_test(
+        self,
+        backend_result: LnbBackendApplyOutcome,
+    ) -> CompletedLnbControlTxn {
+        CompletedLnbControlTxn {
+            lnb_key: self.lnb_key,
+            runtime_apply: self.runtime_apply,
+            backend_result,
+            failure_diagnostic: None,
+        }
+    }
+
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> CompletedLnbControlTxn {
         let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
         let backend_result = backend.apply_lnb_state(
@@ -71,6 +84,15 @@ impl LnbControlTxn<'_> {
         lnb_id: i32,
         request: LnbVoltageRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
+        self.prepare_voltage_with_origin(lnb_id, request, true)
+    }
+
+    fn prepare_voltage_with_origin(
+        &mut self,
+        lnb_id: i32,
+        request: LnbVoltageRequest,
+        public_voltage: bool,
+    ) -> Result<PreparedLnbControlTxn, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         let entry = self
             .runtime
@@ -80,14 +102,21 @@ impl LnbControlTxn<'_> {
             .ok_or_else(missing_lnb_error)?;
         let mut candidate = self.current_state(lnb_key)?;
         candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
-        self.prepare_candidate(lnb_key, candidate)
+        self.prepare_candidate(lnb_key, candidate, public_voltage)
     }
 
     pub(crate) fn prepare_internal_fixed_15v(
         &mut self,
         lnb_id: i32,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        self.prepare_voltage(lnb_id, LnbVoltageRequest::Voltage15V)
+        self.prepare_voltage_with_origin(lnb_id, LnbVoltageRequest::Voltage15V, false)
+    }
+
+    pub(crate) fn prepare_internal_fixed_off(
+        &mut self,
+        lnb_id: i32,
+    ) -> Result<PreparedLnbControlTxn, HalError> {
+        self.prepare_voltage_with_origin(lnb_id, LnbVoltageRequest::None, false)
     }
 
     pub(crate) fn prepare_tone(
@@ -98,7 +127,7 @@ impl LnbControlTxn<'_> {
         let lnb_key = LnbRuntimeId(lnb_id);
         let mut candidate = self.current_state(lnb_key)?;
         candidate.tone = validate_tone_for_profile(request)?;
-        self.prepare_candidate(lnb_key, candidate)
+        self.prepare_candidate(lnb_key, candidate, false)
     }
 
     pub(crate) fn prepare_satellite_position(
@@ -109,7 +138,7 @@ impl LnbControlTxn<'_> {
         let lnb_key = LnbRuntimeId(lnb_id);
         let mut candidate = self.current_state(lnb_key)?;
         candidate.satellite_position = validate_position_for_profile(request)?;
-        self.prepare_candidate(lnb_key, candidate)
+        self.prepare_candidate(lnb_key, candidate, false)
     }
 
     pub(crate) fn finish(&mut self, completed: CompletedLnbControlTxn) -> Result<(), HalError> {
@@ -142,6 +171,7 @@ impl LnbControlTxn<'_> {
         &mut self,
         lnb_key: LnbRuntimeId,
         candidate: maleicacid_tuner_hal2_lnb::LnbElectricalState,
+        public_voltage: bool,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
             .map_err(|kind| {
@@ -151,11 +181,13 @@ impl LnbControlTxn<'_> {
                     step: maleicacid_tuner_hal2_lnb::LnbFailureStep::ApplyBackend,
                 })
             })?;
-        let runtime_apply = self
-            .runtime
-            .registry_mut()
-            .prepare_lnb_state_apply(lnb_key, candidate)
-            .map_err(map_lnb_failure)?;
+        let registry = self.runtime.registry_mut();
+        let runtime_apply = if public_voltage {
+            registry.prepare_public_lnb_voltage_apply(lnb_key, candidate)
+        } else {
+            registry.prepare_lnb_state_apply(lnb_key, candidate)
+        }
+        .map_err(map_lnb_failure)?;
         Ok(PreparedLnbControlTxn {
             lnb_key,
             runtime_apply,

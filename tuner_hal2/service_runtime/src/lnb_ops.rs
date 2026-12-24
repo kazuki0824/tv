@@ -791,6 +791,248 @@ mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn explicit_public_voltage_survives_fixed_tune_stop_and_can_be_cleared() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbVoltage};
+        for public_before_fixed in [false, true] {
+            let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let frontend_id = FrontendRuntimeId(1);
+            let lnb_id = LnbRuntimeId(10001);
+            if public_before_fixed {
+                let prepared = runtime
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                runtime
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
+            runtime
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                .unwrap();
+            let prepared = runtime
+                .lnb_control_txn()
+                .prepare_internal_fixed_15v(lnb_id.0)
+                .unwrap();
+            runtime
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            if !public_before_fixed {
+                // 同じ15Vが適用済みでも、明示的な公開要求は固定給電と独立に確定する。
+                assert!(!runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+                let prepared = runtime
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                runtime
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
+            // 固定給電中は公開0Vを拒否し、明示済みの15V要求を失わない。
+            assert!(runtime
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                .is_err());
+            assert!(runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+            let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+            FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                &runtime,
+                frontend_id,
+                0,
+            )
+            .unwrap();
+            let mut guard = runtime.lock().unwrap();
+            assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+            assert!(guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert_eq!(
+                guard
+                    .registry()
+                    .lnb_runtime(lnb_id)
+                    .unwrap()
+                    .registry_state()
+                    .voltage,
+                LnbVoltage::Voltage15V
+            );
+
+            let prepared = guard
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                .unwrap();
+            guard
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            assert!(!guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert_eq!(
+                guard
+                    .registry()
+                    .lnb_runtime(lnb_id)
+                    .unwrap()
+                    .registry_state(),
+                LnbElectricalState::safe()
+            );
+
+            let prepared = guard
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            guard
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let rejected_close = guard
+                .registry_mut_for_test()
+                .prepare_lnb_close(lnb_id)
+                .unwrap();
+            assert!(guard
+                .registry_mut_for_test()
+                .finish_lnb_close(
+                    lnb_id,
+                    rejected_close,
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+                )
+                .is_err());
+            assert_eq!(
+                guard
+                    .registry()
+                    .lnb_runtime(lnb_id)
+                    .unwrap()
+                    .registry_state()
+                    .voltage,
+                LnbVoltage::Voltage15V
+            );
+            assert_eq!(
+                guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                LnbRuntimeState::Failed
+            );
+            assert!(guard.registry_mut_for_test().reopen_lnb(lnb_id).is_err());
+            let prepared = guard
+                .registry_mut_for_test()
+                .prepare_lnb_close(lnb_id)
+                .unwrap();
+            guard
+                .registry_mut_for_test()
+                .finish_lnb_close(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            guard.registry_mut_for_test().reopen_lnb(lnb_id).unwrap();
+            assert!(!guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert_eq!(
+                guard
+                    .registry()
+                    .lnb_runtime(lnb_id)
+                    .unwrap()
+                    .registry_state(),
+                LnbElectricalState::safe()
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_voltage_or_rejected_public_voltage_does_not_create_public_power_demand() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind};
+        for failure in [
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let frontend_id = FrontendRuntimeId(1);
+            let lnb_id = LnbRuntimeId(10001);
+            runtime
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                .unwrap();
+            let prepared = runtime
+                .lnb_control_txn()
+                .prepare_internal_fixed_15v(lnb_id.0)
+                .unwrap();
+            runtime
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let prepared = runtime
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            assert!(runtime
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(failure))
+                .is_err());
+            assert!(!runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+            let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+            // /dev/nullはOFFを拒否する。公開要求の成功と誤認して解放成功にしない。
+            assert!(
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    frontend_id,
+                    0
+                )
+                .is_err()
+            );
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .registry()
+                    .frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+        }
+    }
+
+    #[test]
+    fn public_power_demand_is_scoped_to_the_existing_physical_rail() {
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let original = runtime
+            .registry()
+            .frontend(FrontendRuntimeId(1))
+            .unwrap()
+            .clone();
+        for (id, name) in [(2, "test-lnb"), (3, "another-lnb")] {
+            let mut frontend = original.clone();
+            frontend.id = FrontendRuntimeId(id);
+            if id == 3 {
+                frontend.device_path = "/dev/px4video3".into();
+            }
+            runtime
+                .registry_mut_for_test()
+                .register_frontend(frontend)
+                .unwrap();
+            runtime
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: LnbRuntimeId(10000 + id),
+                    name: Some(name.into()),
+                    owner_frontend_id: FrontendRuntimeId(id),
+                    profile: LnbRegistryProfile::Px4Device15VOnly,
+                })
+                .unwrap();
+        }
+        let prepared = runtime
+            .lnb_control_txn()
+            .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
+            .unwrap();
+        runtime
+            .lnb_control_txn()
+            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        assert!(runtime
+            .registry()
+            .rail_has_confirmed_public_voltage(LnbRuntimeId(10001)));
+        assert!(runtime
+            .registry()
+            .rail_has_confirmed_public_voltage(LnbRuntimeId(10002)));
+        assert!(!runtime
+            .registry()
+            .rail_has_confirmed_public_voltage(LnbRuntimeId(10003)));
+    }
+
+    #[test]
     fn fixed_power_lease_is_idempotent_and_blocks_incompatible_voltage() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);

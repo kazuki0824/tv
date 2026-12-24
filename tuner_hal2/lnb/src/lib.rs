@@ -3,8 +3,8 @@ mod lifecycle_txn;
 mod runtime;
 
 pub use apply_txn::{
-    apply_lnb_state_with_txn, finish_lnb_state_apply, prepare_lnb_state_apply, LnbApplyOutcome,
-    LnbApplyStep, PreparedLnbStateApply,
+    apply_lnb_state_with_txn, finish_lnb_state_apply, prepare_lnb_state_apply,
+    prepare_public_lnb_voltage_apply, LnbApplyOutcome, LnbApplyStep, PreparedLnbStateApply,
 };
 pub use lifecycle_txn::{
     close_lnb_lifecycle, finish_lnb_close, prepare_lnb_close, record_lnb_drop_leak_lifecycle,

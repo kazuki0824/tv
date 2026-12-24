@@ -16,7 +16,7 @@ use maleicacid_tuner_hal2_device::{
     FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
 };
 use maleicacid_tuner_hal2_domain_request::{
-    AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest, LnbVoltageRequest,
+    AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
 };
 
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
@@ -688,6 +688,15 @@ impl FrontendTuneScanTxn {
                     ) && lnb.registry_state()
                         == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
                 });
+                // 公開ILnbの電圧要求は内部固定給電のleaseとは別の由来を持つ。
+                let public_power_is_known =
+                    guard.registry().lnb(lnb_id).is_some_and(|entry| {
+                        entry.profile == crate::registry::LnbRegistryProfile::Px4Device15VOnly
+                    }) && guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
+                        lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+                            && lnb.registry_state().voltage
+                                == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
+                    }) && guard.registry().rail_has_confirmed_public_voltage(lnb_id);
                 let remaining = match guard
                     .registry_mut()
                     .release_frontend_fixed_power_lease(frontend_id)?
@@ -701,13 +710,10 @@ impl FrontendTuneScanTxn {
                     }
                     None => return Ok(()),
                 };
-                if remaining != 0 || state_is_safe {
+                if remaining != 0 || state_is_safe || public_power_is_known {
                     return Ok(());
                 }
-                match guard
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                {
+                match guard.lnb_control_txn().prepare_internal_fixed_off(lnb_id.0) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         return Err(Self::restore_fixed_power_lease_after_failure(
