@@ -34,8 +34,8 @@ use maleicacid_tuner_hal2_descrambler::{
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
     finish_lnb_close, finish_lnb_state_apply, prepare_lnb_close, prepare_lnb_state_apply,
-    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep,
-    LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
+    prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind,
+    LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -243,6 +243,19 @@ impl LnbRegistry {
         self.rail_reference_counts.get(key).copied()
     }
 
+    fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
+        let Some(key) = self.physical_keys.get(&id) else {
+            return false;
+        };
+        self.physical_keys.iter().any(|(candidate, candidate_key)| {
+            candidate_key == key
+                && self
+                    .runtimes
+                    .get(candidate)
+                    .is_some_and(LnbRuntime::has_confirmed_public_voltage)
+        })
+    }
+
     fn missing_runtime_failure(id: LnbRuntimeId) -> LnbFailureRecord {
         LnbFailureRecord {
             lnb_id: id.0,
@@ -255,6 +268,7 @@ impl LnbRegistry {
         &mut self,
         id: LnbRuntimeId,
         target: LnbElectricalState,
+        public_voltage: bool,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         if target.voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
             && self
@@ -272,7 +286,11 @@ impl LnbRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        prepare_lnb_state_apply(runtime, target)
+        if public_voltage {
+            prepare_public_lnb_voltage_apply(runtime, target)
+        } else {
+            prepare_lnb_state_apply(runtime, target)
+        }
     }
 
     fn finish_state_apply(
@@ -1251,12 +1269,24 @@ impl RuntimeRegistry {
         self.lnb_registry.runtimes.get_mut(&id)
     }
 
+    pub(crate) fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_has_confirmed_public_voltage(id)
+    }
+
     pub(crate) fn prepare_lnb_state_apply(
         &mut self,
         id: LnbRuntimeId,
         target: LnbElectricalState,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        self.lnb_registry.prepare_state_apply(id, target)
+        self.lnb_registry.prepare_state_apply(id, target, false)
+    }
+
+    pub(crate) fn prepare_public_lnb_voltage_apply(
+        &mut self,
+        id: LnbRuntimeId,
+        target: LnbElectricalState,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        self.lnb_registry.prepare_state_apply(id, target, true)
     }
 
     pub(crate) fn finish_lnb_state_apply(
