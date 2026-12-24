@@ -537,6 +537,260 @@ mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn fixed_power_lease_is_released_only_after_successful_terminal_cleanup() {
+        use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEvent};
+        use crate::worker_runtime::WorkerTerminalResult;
+        use maleicacid_tuner_hal2_device::FrontendWorkerKind;
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        runtime
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+        for cleanup_succeeded in [false, true] {
+            FrontendTuneScanTxn::accept_worker_terminal(
+                &runtime,
+                FrontendWorkerTerminalEvent::new(
+                    frontend_id.0,
+                    0,
+                    FrontendWorkerKind::Tune,
+                    WorkerTerminalResult::Normal(()),
+                    cleanup_succeeded,
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .registry()
+                    .frontend_fixed_power_lnb(frontend_id),
+                if cleanup_succeeded {
+                    None
+                } else {
+                    Some(lnb_id)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn stop_power_release_waits_for_prepared_next_generation() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        runtime
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        runtime
+            .registry_mut_for_test()
+            .reserve_fixed_power_begin(frontend_id)
+            .unwrap();
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .unwrap();
+        {
+            let mut guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+            guard
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                .unwrap();
+            assert_eq!(
+                guard
+                    .registry_mut_for_test()
+                    .finish_fixed_power_begin(frontend_id)
+                    .unwrap(),
+                Some(0)
+            );
+        }
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            Some(lnb_id)
+        );
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 1)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            None
+        );
+    }
+
+    #[test]
+    fn current_terminal_power_release_survives_two_pending_begins() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        runtime
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        for _ in 0..2 {
+            runtime
+                .registry_mut_for_test()
+                .reserve_fixed_power_begin(frontend_id)
+                .unwrap();
+        }
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .unwrap();
+        {
+            let mut guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard
+                    .registry_mut_for_test()
+                    .finish_fixed_power_begin(frontend_id)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+            assert_eq!(
+                guard
+                    .registry_mut_for_test()
+                    .finish_fixed_power_begin(frontend_id)
+                    .unwrap(),
+                Some(0)
+            );
+        }
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            None
+        );
+    }
+
+    #[test]
+    fn close_with_pending_power_begin_does_not_report_cleanup_success() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        runtime
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        runtime
+            .registry_mut_for_test()
+            .reserve_fixed_power_begin(frontend_id)
+            .unwrap();
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+        assert!(
+            FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+                &runtime,
+                frontend_id
+            )
+            .is_err()
+        );
+        {
+            let mut guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+            assert_eq!(
+                guard
+                    .registry_mut_for_test()
+                    .finish_fixed_power_begin(frontend_id)
+                    .unwrap(),
+                Some(0)
+            );
+        }
+        FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(&runtime, frontend_id)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            None
+        );
+    }
+
+    #[test]
+    fn close_does_not_treat_quarantined_safe_registry_snapshot_as_safe_hardware() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbVoltage};
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        runtime
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let prepared = runtime
+            .registry_mut_for_test()
+            .prepare_lnb_state_apply(lnb_id, target)
+            .unwrap();
+        assert!(runtime
+            .registry_mut_for_test()
+            .finish_lnb_state_apply(
+                lnb_id,
+                prepared,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_runtime(lnb_id)
+                .unwrap()
+                .registry_state(),
+            LnbElectricalState::safe()
+        );
+        assert_eq!(
+            runtime.registry().lnb_runtime(lnb_id).unwrap().state(),
+            LnbRuntimeState::Quarantined
+        );
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+        assert!(
+            FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+                &runtime,
+                frontend_id
+            )
+            .is_err()
+        );
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            Some(lnb_id)
+        );
+    }
+
+    #[test]
     fn fixed_power_lease_is_idempotent_and_blocks_incompatible_voltage() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);

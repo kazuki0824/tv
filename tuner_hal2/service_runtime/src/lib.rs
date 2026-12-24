@@ -920,6 +920,7 @@ mod tests {
                                     generation,
                                     kind,
                                     WorkerTerminalResult::RuntimeFailure(error.clone()),
+                                    !cleanup_fail,
                                 ),
                             )
                             .unwrap();

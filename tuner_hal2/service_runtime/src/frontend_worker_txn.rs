@@ -156,6 +156,7 @@ fn finish_frontend_worker_execution(
         Ok(()) => WorkerTerminalResult::Normal(()),
         Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
     };
+    let cleanup_proof = cleanup_proof.unwrap_or_else(|| result.clone());
     let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
         runtime,
         FrontendWorkerTerminalEvent::new(
@@ -163,9 +164,10 @@ fn finish_frontend_worker_execution(
             ctx.generation(),
             ctx.kind(),
             terminal_result,
+            cleanup_proof.is_ok(),
         ),
     );
-    let cleanup_result = match (cleanup_proof.unwrap_or_else(|| result.clone()), &acceptance) {
+    let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
         (Err(primary), Err(cleanup)) => Err(compose_frontend_cleanup_error(
@@ -4489,10 +4491,26 @@ fn finish_committed_tune_replacement(
         )?;
         let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
         if snapshot.generation > generation && snapshot.live_reader_descriptor.is_none() {
-            return Err(HalError::invalid_state(
+            let stopped_generation = snapshot.generation;
+            drop(guard);
+            let primary = HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "frontend replacement was cancelled by a later stop or close",
-            ));
+            );
+            return Err(
+                match FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    runtime,
+                    crate::registry::FrontendRuntimeId(frontend_id),
+                    stopped_generation,
+                ) {
+                    Ok(()) => primary,
+                    Err(cleanup) => compose_frontend_cleanup_error(
+                        "cancelled frontend replacement power cleanup",
+                        primary,
+                        cleanup,
+                    ),
+                },
+            );
         }
         if snapshot.generation != generation || snapshot.live_reader_descriptor.is_some() {
             return Err(HalError::invalid_state(
@@ -5288,10 +5306,26 @@ fn finish_committed_scan_replacement(
         )?;
         let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
         if snapshot.generation > generation && snapshot.live_reader_descriptor.is_none() {
-            return Err(HalError::invalid_state(
+            let stopped_generation = snapshot.generation;
+            drop(guard);
+            let primary = HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "frontend scan replacement was cancelled by a later stop or close",
-            ));
+            );
+            return Err(
+                match FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    runtime,
+                    crate::registry::FrontendRuntimeId(frontend_id),
+                    stopped_generation,
+                ) {
+                    Ok(()) => primary,
+                    Err(cleanup) => compose_frontend_cleanup_error(
+                        "cancelled frontend replacement power cleanup",
+                        primary,
+                        cleanup,
+                    ),
+                },
+            );
         }
         if snapshot.generation != generation || snapshot.live_reader_descriptor.is_some() {
             return Err(HalError::invalid_state(
@@ -5848,6 +5882,7 @@ fn record_frontend_stop_reaper_completion(
     sink: SharedFrontendWorkerCleanupDiagnostics,
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
+    generation: u64,
     outcomes: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
     terminal_acceptance_result: Result<(), HalError>,
 ) {
@@ -5871,6 +5906,13 @@ fn record_frontend_stop_reaper_completion(
                 cleanup,
             )),
         };
+    }
+    if result.is_ok() {
+        result = FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+            runtime,
+            crate::registry::FrontendRuntimeId(target.frontend_id()),
+            generation,
+        );
     }
     if result.is_err() {
         if let (Some(object_id), Some(object_generation)) =
@@ -6172,6 +6214,7 @@ fn stop_frontend_object_without_join(
                 cleanup_diagnostic_sink,
                 target,
                 kind,
+                generation,
                 outcomes,
                 terminal_acceptance,
             )
@@ -6203,6 +6246,7 @@ fn stop_frontend_object_without_join(
                         completion_sink,
                         target,
                         kind,
+                        generation,
                         outcomes,
                         terminal_acceptance,
                     );
@@ -6481,10 +6525,15 @@ fn close_frontend_workers_and_live_data_with_sink(
     report.push(
         FrontendWorkerCleanupStepOutcome::close_live_data_and_unbind(target, close_result.clone()),
     );
-    let fixed_power_result = FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
-        &runtime,
-        crate::registry::FrontendRuntimeId(frontend_id),
-    );
+    let fixed_power_result = if terminal_result.is_ok() && close_result.is_ok() {
+        FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+            &runtime,
+            crate::registry::FrontendRuntimeId(frontend_id),
+        )
+    } else {
+        // STOP/join失敗時には給電FDを閉じない。既存のworker cleanup義務と共にleaseを保持する。
+        Ok(())
+    };
 
     let terminal_and_close_result = match (terminal_result, close_result) {
         (Ok(()), Ok(())) => Ok(()),

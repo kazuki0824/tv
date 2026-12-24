@@ -48,6 +48,7 @@ pub struct FrontendWorkerTerminalEvent {
     owner_generation: u64,
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
+    cleanup_succeeded: bool,
 }
 
 impl FrontendWorkerTerminalEvent {
@@ -56,12 +57,14 @@ impl FrontendWorkerTerminalEvent {
         owner_generation: u64,
         worker_kind: FrontendWorkerKind,
         terminal_result: WorkerTerminalResult<()>,
+        cleanup_succeeded: bool,
     ) -> Self {
         Self {
             frontend_id,
             owner_generation,
             worker_kind,
             terminal_result,
+            cleanup_succeeded,
         }
     }
 
@@ -97,6 +100,7 @@ impl FrontendWorkerTerminalEvent {
                     Ok(()) => WorkerTerminalResult::Normal(()),
                     Err(error) => WorkerTerminalResult::RuntimeFailure(error),
                 },
+                failure.cleanup_result().is_ok(),
             )),
             FrontendWorkerStopOutcome::CancelRequested {
                 frontend_id,
@@ -108,6 +112,7 @@ impl FrontendWorkerTerminalEvent {
                 *generation,
                 *kind,
                 WorkerTerminalResult::StopRequested,
+                false,
             )),
             FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
@@ -120,6 +125,7 @@ impl FrontendWorkerTerminalEvent {
                 *generation,
                 *kind,
                 WorkerTerminalResult::RuntimeFailure(error.clone()),
+                false,
             )),
             FrontendWorkerStopOutcome::Completed {
                 frontend_id,
@@ -127,7 +133,7 @@ impl FrontendWorkerTerminalEvent {
                 generation,
                 result,
                 exit,
-                ..
+                cleanup_result,
             } => Some(Self::new(
                 *frontend_id,
                 *generation,
@@ -138,6 +144,7 @@ impl FrontendWorkerTerminalEvent {
                     (WorkerExit::StopRequested(_), Ok(())) => WorkerTerminalResult::StopRequested,
                     (_, Ok(())) => WorkerTerminalResult::Normal(()),
                 },
+                cleanup_result.is_ok(),
             )),
         }
     }
@@ -157,7 +164,7 @@ pub struct FrontendTuneScanTxn;
 #[must_use = "frontend固定電源の準備値は完了またはrollbackで消費する必要があります"]
 struct FrontendFixedPowerPreparation {
     frontend_id: FrontendRuntimeId,
-    newly_retained: bool,
+    fixed_power: bool,
 }
 
 impl FrontendFixedPowerPreparation {
@@ -165,8 +172,24 @@ impl FrontendFixedPowerPreparation {
         self.frontend_id
     }
 
-    const fn newly_retained(&self) -> bool {
-        self.newly_retained
+    const fn fixed_power(&self) -> bool {
+        self.fixed_power
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FixedPowerRelease {
+    Generation(u64),
+    BeginFailure,
+    Close,
+}
+
+impl FixedPowerRelease {
+    fn matches_generation(self, generation: u64) -> bool {
+        match self {
+            Self::Generation(expected) => expected == generation,
+            Self::BeginFailure | Self::Close => true,
+        }
     }
 }
 
@@ -192,7 +215,7 @@ impl FrontendTuneScanTxn {
             notifier,
             dispatch,
         );
-        Self::rollback_new_fixed_power_after_begin_failure(&runtime, fixed_power, result)
+        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result)
     }
 
     pub fn begin_scan(
@@ -222,7 +245,7 @@ impl FrontendTuneScanTxn {
             notifier,
             dispatch,
         );
-        Self::rollback_new_fixed_power_after_begin_failure(&runtime, fixed_power, result)
+        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result)
     }
 
     pub fn stop_tune(
@@ -327,9 +350,10 @@ impl FrontendTuneScanTxn {
             FrontendOperationEventAcceptance::AcceptedCallbackFailure
         };
         if release_fixed_power_after_delivery {
-            Self::release_fixed_power_if_operation_terminal(
+            Self::release_frontend_fixed_power_for_generation(
                 runtime,
                 FrontendRuntimeId(frontend_id),
+                operation_generation,
             )?;
         }
         Ok(acceptance)
@@ -340,6 +364,8 @@ impl FrontendTuneScanTxn {
         event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         let frontend_id = FrontendRuntimeId(event.frontend_id());
+        let generation = event.owner_generation();
+        let cleanup_succeeded = event.cleanup_succeeded;
         let acceptance = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -347,8 +373,8 @@ impl FrontendTuneScanTxn {
             )?;
             FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)?
         };
-        if acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
-            Self::release_fixed_power_if_operation_terminal(runtime, frontend_id)?;
+        if cleanup_succeeded && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
+            Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)?;
         }
         Ok(acceptance)
     }
@@ -417,7 +443,7 @@ impl FrontendTuneScanTxn {
             if frontend.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
                 return Ok(FrontendFixedPowerPreparation {
                     frontend_id,
-                    newly_retained: false,
+                    fixed_power: false,
                 });
             }
             let lnb_id = guard
@@ -458,9 +484,12 @@ impl FrontendTuneScanTxn {
                             == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
                 });
                 if already_applied {
+                    guard
+                        .registry_mut()
+                        .reserve_fixed_power_begin(frontend_id)?;
                     return Ok(FrontendFixedPowerPreparation {
                         frontend_id,
-                        newly_retained,
+                        fixed_power: true,
                     });
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
@@ -502,10 +531,18 @@ impl FrontendTuneScanTxn {
             .lnb_control_txn()
             .finish(completed);
             match finish_result {
-                Ok(()) => Ok(FrontendFixedPowerPreparation {
-                    frontend_id,
-                    newly_retained,
-                }),
+                Ok(()) => {
+                    TunerServiceRuntime::lock_shared(
+                        runtime.as_ref(),
+                        "reserve fixed-power begin",
+                    )?
+                    .registry_mut()
+                    .reserve_fixed_power_begin(frontend_id)?;
+                    Ok(FrontendFixedPowerPreparation {
+                        frontend_id,
+                        fixed_power: true,
+                    })
+                }
                 Err(error)
                     if matches!(
                         backend_result,
@@ -532,6 +569,26 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
     ) -> Result<(), HalError> {
+        Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Close)
+    }
+
+    pub(crate) fn release_frontend_fixed_power_for_generation(
+        runtime: &SharedFrontendRuntime,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> Result<(), HalError> {
+        Self::release_fixed_power(
+            runtime,
+            frontend_id,
+            FixedPowerRelease::Generation(generation),
+        )
+    }
+
+    fn release_fixed_power(
+        runtime: &SharedFrontendRuntime,
+        frontend_id: FrontendRuntimeId,
+        release: FixedPowerRelease,
+    ) -> Result<(), HalError> {
         let (lnb_id, authority) = {
             let guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -548,6 +605,57 @@ impl FrontendTuneScanTxn {
         };
 
         authority.execute(|permit| {
+            // workerの終端通知だけではreaderの物理回収を証明できない。
+            // quarantine中のreader/sessionが残る場合に給電leaseを解放しない。
+            let control_fd = {
+                let mut guard = TunerServiceRuntime::lock_shared(
+                    runtime.as_ref(),
+                    "固定給電解放前のfrontend FD確認中にservice runtimeのロックが汚染されました",
+                )?;
+                if guard.registry().frontend_fixed_power_lnb(frontend_id) != Some(lnb_id) {
+                    return Ok(());
+                }
+                let (generation, control_fd) = {
+                    let Some(frontend) = guard.registry().frontend_runtime(frontend_id) else {
+                        return Err(HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "fixed-power lease lost its frontend",
+                        ));
+                    };
+                    let snapshot = frontend.snapshot();
+                    if !matches!(
+                        snapshot.state,
+                        FrontendRuntimeState::Idle
+                            | FrontendRuntimeState::Closing
+                            | FrontendRuntimeState::Failed
+                    ) || !release.matches_generation(snapshot.generation)
+                    {
+                        return Ok(());
+                    }
+                    (snapshot.generation, frontend.px4_control_fd())
+                };
+                if guard
+                    .registry_mut()
+                    .defer_fixed_power_release_if_preparing(frontend_id, generation)
+                {
+                    return match release {
+                        FixedPowerRelease::Close => Err(HalError::cleanup_failed(
+                            "fixed LNB power close",
+                            "frontend begin preparation has not completed",
+                        )),
+                        _ => Ok(()),
+                    };
+                }
+                control_fd
+            };
+            if let Some(control_fd) = control_fd {
+                if control_fd.has_active_worker()? {
+                    return Err(HalError::cleanup_failed(
+                        "fixed LNB power release",
+                        "PX4 frontend worker or reader remains owned",
+                    ));
+                }
+            }
             let prepared = {
                 let mut guard = TunerServiceRuntime::lock_shared(
                     runtime.as_ref(),
@@ -560,19 +668,25 @@ impl FrontendTuneScanTxn {
                     .registry()
                     .frontend_runtime(frontend_id)
                     .map(|frontend| {
+                        let snapshot = frontend.snapshot();
                         matches!(
-                            frontend.snapshot().state,
+                            snapshot.state,
                             FrontendRuntimeState::Idle
                                 | FrontendRuntimeState::Closing
                                 | FrontendRuntimeState::Failed
-                        )
+                        ) && release.matches_generation(snapshot.generation)
                     })
                     .unwrap_or(true);
                 if !operation_is_terminal {
                     return Ok(());
                 }
                 let state_is_safe = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
-                    lnb.registry_state() == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
+                    matches!(
+                        lnb.state(),
+                        maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+                            | maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
+                    ) && lnb.registry_state()
+                        == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
                 });
                 let remaining = match guard
                     .registry_mut()
@@ -660,50 +774,45 @@ impl FrontendTuneScanTxn {
         Ok(())
     }
 
-    fn rollback_new_fixed_power_after_begin_failure(
+    fn finish_fixed_power_after_begin(
         runtime: &SharedFrontendRuntime,
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
     ) -> Result<(), HalError> {
-        let Err(primary) = result else {
-            return Ok(());
-        };
-        if !preparation.newly_retained() {
-            return Err(primary);
+        if !preparation.fixed_power() {
+            return result;
         }
-        match Self::release_frontend_fixed_power_after_operation(runtime, preparation.frontend_id())
-        {
-            Ok(()) => Err(primary),
-            Err(cleanup) => Err(compose_primary_cleanup_failure(
+        let frontend_id = preparation.frontend_id();
+        let cleanup = (|| {
+            let deferred_generation =
+                TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?
+                    .registry_mut()
+                    .finish_fixed_power_begin(frontend_id)?;
+            match &result {
+                Ok(()) => {
+                    if let Some(generation) = deferred_generation {
+                        Self::release_frontend_fixed_power_for_generation(
+                            runtime,
+                            frontend_id,
+                            generation,
+                        )?;
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::BeginFailure)
+                }
+            }
+        })();
+        match (result, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
                 "frontend begin failed and fixed LNB power rollback failed",
                 primary,
                 cleanup,
             )),
         }
-    }
-
-    fn release_fixed_power_if_operation_terminal(
-        runtime: &SharedFrontendRuntime,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<(), HalError> {
-        let terminal = TunerServiceRuntime::lock_shared(
-            runtime.as_ref(),
-            "固定給電解放の確認中にservice runtimeのロックが汚染されました",
-        )?
-        .query()
-        .frontend_runtime_snapshot(frontend_id.0)
-        .map(|snapshot| {
-            matches!(
-                snapshot.state,
-                FrontendRuntimeState::Idle
-                    | FrontendRuntimeState::Closing
-                    | FrontendRuntimeState::Failed
-            )
-        })?;
-        if terminal {
-            Self::release_frontend_fixed_power_after_operation(runtime, frontend_id)?;
-        }
-        Ok(())
     }
 }
 
@@ -951,6 +1060,7 @@ mod terminal_tests {
                     "worker",
                     "stale failure",
                 )),
+                false,
             ),
         )
         .unwrap();
