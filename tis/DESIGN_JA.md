@@ -693,6 +693,8 @@ provider-data の soft limit / hard limit、診断情報・長文補助情報の
 
 TIS の PSI/SI section path は allocation 前に `SectionEvent.dataLength` を検証する。`MAX_SECTION_BYTES` は 4096 bytes とし、`dataLength` が 1..4096 の範囲にある場合だけ ByteArray 確保と `AribSiEngine` / CAS / Program publish への投入を許可する。section read size 不一致、0 length、負値相当、4096 bytes 超過は parser に渡さず診断カウンターに記録する。
 
+SIの性能診断は既存のAribSiEngine lockの取得待ち、保持時間、typed JNI呼出し時間を区別する。ECM用途で取得・再利用を要求したFilterについて、既存controllerへの受付／拒否と、現行PID集合の配送判断を通ったECM処理の始終を観測する。これらは診断のみとし、lock・受付枠・配送順・CAS状態は変更しない。診断に生section、鍵、不透明token等を含めない。
+
 ### transaction DTO API
 
 `AribSiEngine` 呼び出し側は複数 snapshot を合成してはならない。本番経路は用途別typed DTOを使う。Program/CAS等の完全snapshotはRust `BulkSnapshotDto`からcodegen生成Kotlin `BulkSnapshotDto` / nested DTOをJNIで直接構築する。`serviceRegistrationSnapshot()`は、Rust側の用途非依存な`SiCollectionSnapshotDto`をTISのchannel-registration用domain snapshotへ投影する。Rust側DTOは同じcollector stateから一回で構築し、event本文・event descriptor・CAT詳細等の反復SI判定に不要な大容量factをJNI objectへ投影しない。`SiCollectionSnapshotDto`はdiscovery stage / table requirements / transport facts / EIT instance / service semantic facts / parser diagnosticsだけを持ち、channel登録可否そのものはTISが判定する。Rust→TIS runtime境界は`../開発規則.md`の同時更新不変条件に従い、異なるRust/Kotlin版を組み合わせるための`schemaVersion` negotiation、旧snapshot DTO decoder、互換fallbackを持たない。DTO変更はRust/Kotlin/試験/設計を同一変更で更新する。engineから受け取るpolicy入力は`ServiceSemanticFacts`・event・EIT instanceの放送/受信事実であり、`ProgramPublishability`等のTIS product policyをRust側DTOに持たせない。

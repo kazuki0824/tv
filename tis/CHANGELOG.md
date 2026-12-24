@@ -14,6 +14,11 @@
 - 同じAV経路で二重音声の実効有無とPCM mask fallbackが等価な場合、現行Filter・Decoderの世代を照合して音声事実と再生署名だけを更新する。初回映像待ちや稼働中の再生世代を再生成しない。真の音声構成変更と別PID選択の資源寿命は従来の経路を維持する。
 - ホストの等価判定・署名遷移試験2件と、Robolectricの通常開始経路からの遅着音声component更新・非等価構成・二重音声変更の試験1件を追加。既存の同一音声再選択試験も更新した。CI期待件数をホスト389件、PlaybackFilterAdmissionTest 87件とする。製品Soong、端末上atest、実放送の選局時間は未確認。
 
+# 2026-12-24 SI lock・JNIとECM受付／処理時間を診断
+
+- 既存SI engine lockの取得待ち・保持とtyped JNI呼出し時間を分け、DEBUG時に遅い操作だけを記録する。ECM用途のFilter配送と現行ECM処理の時刻を、既存の選局世代・PID・セッションで照合できるようにした。枠・処理順・CAS挙動は変更しない。
+- Robolectricで既存lock待ち、try busy、診断有無による結果不変、ECM用途の既存Filter再利用・退役、受付拒否と処理回数の不変を検査する。製品ビルドと実機での時系列照合は未確認。実機PESの原因調査は#325に残す。
+
 # PCM配置と字幕終了順序を設計に合わせる
 
 - PCM出力のチャンネル数だけで決める3ch fallbackをAOSP実装に従いFL/FR/LFEとする。明示的なdecoder mask、SIの3/0配置は変更しない。

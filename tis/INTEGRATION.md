@@ -22,6 +22,8 @@ adb logcat -v threadtime -v monotonic MaleicacidTIS:D maleicacid_arib_si_en..:D 
 
 - `SI_SECTION` は NIT-actual (PID 16、tableId 64) と SDT-actual (PID 17、tableId 66) の正常長のFilter読取後から、controllerでの解析開始までを `waitNs`、解析器呼出しを `ingestNs` で示す。読取直後の `readNs` は `System.nanoTime()`。放送波到着やHAL内部の待機は含まない。
 - `SI_PENDING` の `*ActualDropped` と `*LastActualDropNs` は当該選局でのcontroller投入拒否数と最後の拒否時刻。otherやBATを含むPID合計、SDKのoverflowとは区別する。
+- DEBUG時の `SI_LOCK` は既存 `AribSiEngine` lockの取得要求・取得・解放直前の単調時計（ns）と `waitNs`・`holdNs` を記録する。待ちと保持が共に1ms未満の操作は省略し、登録用try入口のbusyは別に記録する（待機しない）。`SI_JNI` は1ms以上の既存typed JNI呼出し自体の開始・終了・処理時間で、Kotlin側DTO投影を含まない。プロセス・スレッド・時刻区間、lock行のengine識別と既存SI_SECTION / SESSION_SI_REFRESHで照合する。診断のログ出力時間は保持時間に含まれ得る。
+- DEBUG時の `ECM_FILTER_DELIVERY` はECM用途として取得・再利用が要求されたFilterの読取返却時刻 `readNs`、既存controllerへの投入試行 `enqueueNs`、受付結果確定後の `decisionNs`、受付成否・読取結果を記録する。放送到着時刻ではない。`ECM_DISPATCH_COMPLETE` は現行Filter・選局世代の照合と既存ECM PID集合の配送判断を通ったCAS処理の開始／終了を記録し、同じsessionId・tuneGeneration・PID・readNsで照合する。受付成功だけでは処理完了を意味しない（旧世代の破棄、読取不成立、現在のECM集合に属さない場合を含む）。受付後にownerが先行実行し得るので `decisionNs` と開始時刻を順序保証とは扱わない。controller有無・診断件数は鍵反映や意味的成功の証明ではない。生section・payload・鍵・tokenは記録しない。
 - `status` がOKでも再送や未完成の表を含む。Rustの `SI_TABLE_COMPLETE` は同じ版の全sectionが揃った入力で記録する。同じプロセス・スレッドで直後の `SI_SECTION` と照合する。表の完成後もサービスの登録条件やCAS判定が残り得る。現行のNIT actual・SDT actualそれぞれの初回受付拒否は `SI_ACTUAL_DELIVERY_LOSS` に当該選局の拒否件数と最終時刻を記録する。準備中の拒否も選局成立後に現行Filterとして確認できた場合に記録する。 ownerがまとめて計上した場合、初回ログにも複数件の拒否が含まれる。走査全体の読取・受理・PID別の喪失は既存の集計で確認する。初期Filter準備中の拒否は選局成立時に記録する。actualの件数・時刻は選局ごとに集計し、ライブは `sessionId` と選局世代で `SI_SECTION` と照合する。
 
 製品のRust側 `SI_TABLE_COMPLETE` はAndroid 15の `android_logger` が短縮したモジュール名で出力する。SDTの記録には `onid` が入り、Kotlin側の `SI_SECTION` と同じ採取で照合できる。Codec入力の投入・返却は、両行が抽出された場合に4キーで結合する。遅い返却の行にも `queueUs` を含める。
