@@ -17,7 +17,7 @@ pub use backend_worker::{
     FrontendBackendLnbApplyOutcome, FrontendBackendLnbApplyPlan, FrontendBackendSession,
     FrontendBackendSessionKind, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
     FrontendLnbVoltage, FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
-    Px4ChannelApplyResult,
+    Px4ChannelApplyResult, Px4ControlFd,
 };
 pub use frontend_runtime::{
     FrontendBackendFailureDiagnostic, FrontendDiagnosticWriteFailure, FrontendRuntime,

@@ -1,7 +1,7 @@
 use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendDevicePath};
 use maleicacid_tuner_hal2_device::{
     apply_frontend_backend_lnb_voltage_classified, FrontendBackendLnbApplyOutcome,
-    FrontendBackendLnbApplyPlan, FrontendLnbVoltage,
+    FrontendBackendLnbApplyPlan, FrontendLnbVoltage, Px4ControlFd,
 };
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
@@ -18,6 +18,7 @@ struct LnbFrontendIoSnapshot {
     frontend_id: FrontendRuntimeId,
     backend: FrontendBackendKind,
     device_path: std::path::PathBuf,
+    control_fd: Option<Px4ControlFd>,
 }
 
 #[derive(Debug)]
@@ -86,6 +87,9 @@ impl ServiceRuntimeLnbBackendSnapshot {
                 frontend_id,
                 backend: frontend_entry.backend,
                 device_path: frontend_entry.device_path.clone(),
+                control_fd: registry
+                    .frontend_runtime(frontend_id)
+                    .and_then(|runtime| runtime.px4_control_fd()),
             });
         }
         Ok(Self {
@@ -145,7 +149,8 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
                 frontend.backend,
                 FrontendDevicePath::new(frontend.device_path.clone()),
                 device_voltage(state.voltage),
-            );
+            )
+            .with_px4_control_fd(frontend.control_fd.clone());
             match apply_frontend_backend_lnb_voltage_classified(&plan) {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {

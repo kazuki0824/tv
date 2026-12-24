@@ -234,7 +234,7 @@ enum FrontendWorkerCleanup {
     Join(FrontendWorkerDetachedJoin),
     BackendSubmitPrepared {
         plan: FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
+        previous_request: Option<Box<FrontendTuneRequest>>,
     },
     BackendSubmitJoin(FrontendBackendSubmitDetachedJoin),
     Failed(FrontendWorkerStopOutcome),
@@ -387,7 +387,10 @@ impl FrontendWorkerStopTicket {
                 *value = prepared;
                 return WorkerCleanupProgress::Quarantined(Err(unknown));
             };
-            let result = match FrontendBackendSubmitTicket::start(plan, previous_request) {
+            let result = match FrontendBackendSubmitTicket::start(
+                plan,
+                previous_request.map(|request| *request),
+            ) {
                 Ok(ticket) => match ticket.wait() {
                     Ok(result) => result,
                     Err(error) => Err(FrontendBackendSubmitFailure::indeterminate(
@@ -480,7 +483,7 @@ impl FrontendWorkerStopTicket {
                 *value = prepared;
                 return WorkerCleanupProgress::Quarantined(Err(unknown));
             };
-            let ticket = match start(plan, previous_request) {
+            let ticket = match start(plan, previous_request.map(|request| *request)) {
                 Ok(ticket) => ticket,
                 Err(error) => {
                     // スレッド生成失敗では機器処理は開始されていない。
@@ -937,7 +940,7 @@ impl FrontendWorkerRegistry {
         }
         let owner = WorkerRuntime::retain_cleanup(FrontendWorkerCleanup::BackendSubmitPrepared {
             plan,
-            previous_request,
+            previous_request: previous_request.map(Box::new),
         });
         let ticket = Self::issue_cleanup(
             key,
