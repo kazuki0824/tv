@@ -1867,10 +1867,9 @@ mod raw_filter_event_projection_tests {
                 PesPrefixObservation::Invalid
             );
             assert_eq!(boundary.detected.processed.cc, boundary.detected.input.cc);
-            assert_eq!(boundary.detected.assembler_payload_len, 10);
             assert_eq!(
-                boundary.detected.assembler_start_prefix,
-                PesPrefixObservation::Invalid
+                boundary.detected.processed.payload_offset,
+                Some(TS_PACKET_SIZE - 10)
             );
             assert!(boundary.next_start.is_none());
         }
@@ -1961,11 +1960,6 @@ mod raw_filter_event_projection_tests {
                         assert!(input.pusi && !input.tei && !input.discontinuity);
                         assert_eq!(input.payload_offset, Some(TS_PACKET_SIZE - payload.len()));
                         assert_eq!(input.clear_start_prefix, PesPrefixObservation::Invalid);
-                        assert_eq!(observed.detected.assembler_payload_len, payload.len());
-                        assert_eq!(
-                            observed.detected.assembler_start_prefix,
-                            PesPrefixObservation::Invalid,
-                        );
                         let history = runtime.packet_pipeline_diagnostics();
                         let record = history
                             .records()

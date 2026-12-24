@@ -222,13 +222,11 @@ impl PesPrefixObservation {
     }
 }
 
-/// 元の入力、処理後のTSヘッダーと実際に組立へ渡した長さを区別する。
+/// 元の入力と組立へ渡す処理後の同一検証済みTSを区別する。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PesPacketObservation {
     pub input: PacketHeaderObservation,
     pub processed: PacketHeaderObservation,
-    pub assembler_payload_len: usize,
-    pub assembler_start_prefix: PesPrefixObservation,
 }
 
 /// 旧PES、検証中の次PES、検出契機を独立に示す。開始情報は組立状態と同じ寿命。
@@ -1474,14 +1472,8 @@ impl PacketPipeline {
             };
             let observation = input_observation.map(|input| PesPacketObservation {
                 input,
+                // 組立へ渡すsliceは検証済み処理後TSのpayloadそのもの。組立内部の判定は既存の破棄理由が正本。
                 processed: PacketHeaderObservation::from_validated(packet),
-                assembler_payload_len: payload.len(),
-                // 呼出し直前に受渡しsliceを観測する。組立内部の判定は既存の破棄理由が正本。
-                // prefixが分割された場合、各境界での再組立による分類は行わない。
-                assembler_start_prefix: PesPrefixObservation::from_start(
-                    view.payload_unit_start,
-                    Some(payload),
-                ),
             });
             for filter_id in pes_filter_ids {
                 let packets = self.assemble_pes_for_filter(
@@ -3489,14 +3481,13 @@ mod pes_observation_tests {
                 let start = boundary.start.unwrap();
                 assert_eq!(start.input.cc, 3);
                 assert_eq!(start.processed.payload_offset, Some(186));
-                assert_eq!(start.assembler_payload_len, 2);
                 assert_eq!(
-                    start.assembler_start_prefix,
+                    start.processed.clear_start_prefix,
                     PesPrefixObservation::Incomplete
                 );
                 assert_eq!(boundary.detected.processed.cc, 4);
                 assert_eq!(
-                    boundary.detected.assembler_start_prefix,
+                    boundary.detected.processed.clear_start_prefix,
                     PesPrefixObservation::NotExamined
                 );
                 assert!(boundary.next_start.is_none());
