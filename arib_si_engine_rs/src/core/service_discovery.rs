@@ -1133,6 +1133,36 @@ impl ServiceDiscoveryEngine {
         }
     }
 
+    fn reproject_terrestrial_nit<'a>(
+        &mut self,
+        subtable: NitSubtable,
+        sections: impl Iterator<Item = &'a [u8]>,
+    ) {
+        let Some(nit) = self.nit_members.get(&subtable) else {
+            return;
+        };
+        // 未完成時の所属を一旦退役し、既存のPMT対応再評価を通して完成表から構成し直す。
+        let previous_transports: Vec<_> = nit.transport_facts.keys().copied().collect();
+        self.invalidate_table(0x10, subtable.0, subtable.1);
+        for section in sections {
+            self.parse_nit(section, true);
+        }
+        // 再投影で対象外になったTSを、他の現行表に根拠がなければ残さない。
+        for (tsid, onid) in previous_transports {
+            if ![0x40, 0x41].into_iter().any(|table| {
+                self.nit_members
+                    .get(&(table, onid))
+                    .is_some_and(|nit| nit.transport_facts.contains_key(&(tsid, onid)))
+            }) && !self
+                .services
+                .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
+                .any(|(key, service)| self.sdt_or_bat_contains(key, service))
+            {
+                self.transports.remove(&(tsid, onid));
+            }
+        }
+    }
+
     fn parse_nit(&mut self, section: &[u8], terrestrial_input: bool) {
         if section.len() < 10 {
             return;
@@ -1581,6 +1611,23 @@ impl ServiceDiscoveryCollector {
         self.track_transport_scopes(section);
         if pid == 0x10 && matches!(section[0], 0x40 | 0x41) {
             self.engine.parse_nit(section, self.terrestrial_input);
+            let subtable = (section[0], u16::from_be_bytes([section[3], section[4]]));
+            // 未完成表の仮の所属は維持し、完成時に第1ループの媒体が地上と
+            // 確定した場合だけ、全sectionに同じTS採用規則を適用する。
+            if !self.terrestrial_input
+                && section[7] != 0
+                && self.engine.nit_members.get(&subtable).is_some_and(|nit| {
+                    nit.system_management.broadcast_system == Some(BroadcastSystem::IsdbT)
+                })
+            {
+                if let Some(sections) = self
+                    .section_trackers
+                    .get(&(pid, subtable.0, subtable.1, TRACKER_GLOBAL_SCOPE))
+                    .and_then(SectionTracker::complete_payloads)
+                {
+                    self.engine.reproject_terrestrial_nit(subtable, sections);
+                }
+            }
         } else {
             self.engine.push_section(pid, section);
         }
@@ -3618,9 +3665,13 @@ mod tests {
             0x42, 0xf0, 0x18, 0x7f, 0xe0, 0xc1, 0, 0, 0x7f, 0xe0, 0, 0, 1, 0xfc, 0xe0, 7, 0x48, 5,
             1, 0, 2, b'?', b'M',
         ]);
-        for reversed in [false, true] {
+        for (explicit_profile, reversed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let mut collector = ServiceDiscoveryCollector::default();
-            collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            if explicit_profile {
+                collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            }
             collector.push_section(0, &pat);
             collector.push_section(0x100, &pmt);
             collector.push_section(0x11, &sdt);
@@ -3733,6 +3784,146 @@ mod tests {
                 check(&collector, expected_name, expected_system, diagnostic);
             }
         }
+    }
+
+    #[test]
+    fn split_nit_uses_the_same_terrestrial_scope_for_all_sections() {
+        let network = 0x7fe0u16;
+        let [hi, lo] = network.to_be_bytes();
+        let first_desc = b"\x41\x03\0\x01\x01\xfb\x02\0\x01";
+        let extra_desc = b"\x41\x03\0\x01\xc0\x43\x0b\0\0\0\0\0\0\0\0\0\0\0";
+        for (identifier, profile) in [
+            (3, None),
+            (3, Some(DiscoveryProfile::IsdbT)),
+            (2, None),
+            (2, Some(DiscoveryProfile::Bs)),
+            (4, Some(DiscoveryProfile::Cs110)),
+        ] {
+            let terrestrial = identifier == 3;
+            let first = split_nit_section(network, 0, 0, 1, &[0xfe, 2, identifier, 0], None);
+            let mut second = split_nit_section(network, 0, 1, 1, &[], Some(first_desc));
+            second.truncate(second.len() - 4);
+            // 同一TSの余分な項は地上の先頭TSの種別・部分受信を変更してはならない。
+            // 衛星では別TSの項を追加して、先頭以外の正当な所属を保持する。
+            if terrestrial {
+                second.extend([hi, lo, hi, lo, 0xf0, extra_desc.len() as u8]);
+                second.extend(extra_desc);
+            }
+            second.extend([hi, lo + 1, hi, lo, 0xf0, 5, 0x41, 3, 0, 2, 1]);
+            second[11] = (second.len() - 12) as u8;
+            second[2] = (second.len() + 1) as u8;
+            let second = section_with_crc(second);
+            for order in [[&first, &second], [&second, &first]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                if let Some(profile) = profile {
+                    collector.set_discovery_profile(profile);
+                }
+                for section in order {
+                    collector.push_section(0x10, section);
+                }
+                let snapshot = collector.state().snapshot;
+                assert_eq!(snapshot.transports.len(), if terrestrial { 1 } else { 2 });
+                assert_eq!(snapshot.services.len(), if terrestrial { 1 } else { 2 });
+                assert_eq!(snapshot.services[0].service_type, Some(1));
+                assert_eq!(snapshot.services[0].partial_reception, terrestrial);
+                assert_eq!(
+                    snapshot.services[0].system_management.broadcast_system,
+                    Some(match identifier {
+                        3 => super::BroadcastSystem::IsdbT,
+                        2 => super::BroadcastSystem::IsdbSBs,
+                        _ => super::BroadcastSystem::IsdbS110Cs,
+                    }),
+                );
+                if !terrestrial {
+                    assert_eq!(snapshot.services[1].transport_stream_id, network + 1);
+                    assert_eq!(snapshot.services[1].service_type, Some(1));
+                    assert!(!snapshot.services[1].partial_reception);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_terrestrial_nit_retires_only_out_of_scope_membership_and_keeps_pmt_bootstrap() {
+        use std::time::{Duration, Instant};
+
+        let network = 0x7fe0;
+        let first = split_nit_section(network, 0, 0, 1, &[0xfe, 2, 3, 0], None);
+        let transports = |version: u8| {
+            let mut section =
+                split_nit_section(network, version, 1, 1, &[], Some(b"\x41\x03\0\x01\x01"));
+            section.truncate(section.len() - 4);
+            section.extend([0x7f, 0xe0, 0x7f, 0xe0, 0xf0, 5, 0x41, 3, 0, 2, 1]);
+            section.extend([0x7f, 0xe1, 0x7f, 0xe0, 0xf0, 5, 0x41, 3, 0, 3, 1]);
+            section.extend([0x7f, 0xe2, 0x7f, 0xe0, 0xf0, 5, 0x41, 3, 0, 4, 1]);
+            section[11] = (section.len() - 12) as u8;
+            section[2] = (section.len() + 1) as u8;
+            section_with_crc(section)
+        };
+        let pat = section_with_crc(vec![
+            0, 0xb0, 17, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 2, 0xe1, 1,
+        ]);
+        let pmt = |sid| {
+            section_with_crc(vec![
+                2, 0xb0, 0x12, 0, sid, 0xc1, 0, 0, 0xe1, 2, 0xf0, 0, 0x02, 0xe1, 2, 0xf0, 0,
+            ])
+        };
+        let sdt_other = section_with_crc(vec![
+            0x46, 0xf0, 0x18, 0x7f, 0xe1, 0xc1, 0, 0, 0x7f, 0xe0, 0, 0, 3, 0xfc, 0xe0, 7, 0x48, 5,
+            1, 0, 2, b'?', b'M',
+        ]);
+        let mut bat = bat_with_services(1, 0, &[4], b"");
+        bat.truncate(bat.len() - 4);
+        bat[14..18].copy_from_slice(&[0x7f, 0xe2, 0x7f, 0xe0]);
+        let bat = section_with_crc(bat);
+        let now = Instant::now();
+        let mut collector = ServiceDiscoveryCollector::default();
+        for (pid, section) in [
+            (0, &pat),
+            (0x100, &pmt(1)),
+            (0x101, &pmt(2)),
+            (0x11, &sdt_other),
+            (0x11, &bat),
+        ] {
+            assert!(collector.push_section_at(pid, section, now));
+        }
+        assert!(collector.push_section_at(0x10, &transports(0), now));
+        let provisional = collector.state().snapshot;
+        assert_eq!(provisional.pmt_pids_by_service.len(), 2);
+        assert!(collector.push_section_at(0x10, &first, now));
+        let check = |collector: &ServiceDiscoveryCollector| {
+            let snapshot = collector.state().snapshot;
+            assert_eq!(snapshot.pmt_pids_by_service.len(), 1);
+            assert_eq!(snapshot.pmt_pids_by_service[0].service_id, 1);
+            assert_eq!(collector.pmt_pids_for_section_filters(), [0x100, 0x101]);
+            assert_eq!(snapshot.transports.len(), 3);
+            assert_eq!(snapshot.services.len(), 3);
+            assert_eq!(snapshot.services[0].service_id, 1);
+            assert!(snapshot.services[0].pmt_parsed);
+            for (service, tsid, sid) in [
+                (&snapshot.services[1], network + 1, 3),
+                (&snapshot.services[2], network + 2, 4),
+            ] {
+                assert_eq!(service.transport_stream_id, tsid);
+                assert_eq!(service.service_id, sid);
+                assert_eq!(service.system_management.broadcast_system, None);
+            }
+        };
+        check(&collector);
+        // 同版同番号の矛盾では完成根拠を失い、再取得時に既存trackerから正しく再投影する。
+        let conflicting = split_nit_section(network, 0, 0, 1, &[0xfe, 2, 2, 0], None);
+        assert!(!collector.push_section_at(0x10, &conflicting, now));
+        assert!(!collector.nit_complete_for_transport(0x40, network, network));
+        let later = now + Duration::from_secs(60);
+        assert!(collector.push_section_at(0x10, &transports(0), later));
+        assert!(collector.push_section_at(0x10, &first, later));
+        check(&collector);
+        // 新版の完成時にも仮の所属を再評価し、旧版の媒体を引き継がない。
+        assert!(collector.push_section_at(0x10, &transports(1), later));
+        assert!(!collector.nit_complete_for_transport(0x40, network, network));
+        let new_first = split_nit_section(network, 1, 0, 1, &[0xfe, 2, 3, 0], None);
+        assert!(collector.push_section_at(0x10, &new_first, later));
+        check(&collector);
     }
 
     #[test]
