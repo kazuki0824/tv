@@ -35,6 +35,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                     sectionAdmissionHandleClass(),
                     LiveSection::class.java,
                     Function0::class.java,
+                    Function3::class.java,
                     Function0::class.java,
                 ).apply { isAccessible = true }
         try {
@@ -49,7 +50,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
                         val handle = sectionAdmissionHandle(controller, 0L)
-                        dataCall.invoke(controller, handle, LiveSection.OTHER, { Unit }, { Unit })
+                        dataCall.invoke(controller, handle, LiveSection.OTHER, { Unit }, null, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -190,6 +191,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), handle),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
+                ReflectionHelpers.ClassParameter.from(Function3::class.java, null),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
             )
         }

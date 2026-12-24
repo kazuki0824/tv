@@ -1,7 +1,9 @@
 package com.maleicacid.tvinput.aribsi
 
+import android.util.Log
 import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
+import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 
@@ -64,12 +66,34 @@ class NativeAribSiParser : AutoCloseable {
         return requireNativeString(result)
     }
 
+    // JNI戻り後のdomain投影とは分けて呼出し本体の時間だけ採る。入力・戻り値は記録しない。
+    private inline fun <T> observedNativeCall(
+        operation: String,
+        pid: TsPid? = null,
+        block: () -> T,
+    ): T {
+        if (!Log.isLoggable(LogTags.TIS, Log.DEBUG)) return block()
+        val startNs = System.nanoTime()
+        try {
+            return block()
+        } finally {
+            val endNs = System.nanoTime()
+            if (endNs - startNs >= SI_TIMING_LOG_MIN_NS) {
+                Log.d(
+                    LogTags.TIS,
+                    "SI_JNI operation=$operation pid=${pid?.value} startNs=$startNs " +
+                        "endNs=$endNs runNs=${endNs - startNs}",
+                )
+            }
+        }
+    }
+
     fun ingestSection(
         pid: TsPid,
         section: ByteArray,
     ): Int {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        return nativeIngestSection(handle, pid.value, section)
+        return observedNativeCall("ingest", pid) { nativeIngestSection(handle, pid.value, section) }
     }
 
     internal fun hasCompletePmtSection(
@@ -90,7 +114,7 @@ class NativeAribSiParser : AutoCloseable {
     fun pmtPidsForSectionFilters(): Set<TsPid> {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val values =
-            nativeSnapshotPmtPidsForSectionFilters(handle)
+            observedNativeCall("pmtPidSnapshot") { nativeSnapshotPmtPidsForSectionFilters(handle) }
                 ?: throw NativeSiException("JNI_OUTPUT", "JNIがPMT PID snapshotを返しませんでした")
         return values.mapIndexedTo(linkedSetOf()) { index, value ->
             requireNotNull(TsPid.fromOrNull(value)) {
@@ -125,7 +149,7 @@ class NativeAribSiParser : AutoCloseable {
     fun serviceRegistrationSnapshot(): ServiceRegistrationSnapshot {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val snapshot =
-            nativeSiCollectionSnapshotTyped(handle)
+            observedNativeCall("nativeSiCollectionSnapshotTyped") { nativeSiCollectionSnapshotTyped(handle) }
                 ?: throw NativeSiException("JNI_OUTPUT", "JNIがSI collection snapshotを返しませんでした")
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
@@ -133,7 +157,8 @@ class NativeAribSiParser : AutoCloseable {
     @Synchronized
     fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        val snapshot = nativeTrySiCollectionSnapshotTyped(handle) ?: return null
+        val snapshot =
+            observedNativeCall("tryCollectionSnapshot") { nativeTrySiCollectionSnapshotTyped(handle) } ?: return null
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
 
@@ -222,7 +247,7 @@ class NativeAribSiParser : AutoCloseable {
     private fun readNativeTransaction(): NativeSiSnapshot {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val transport =
-            nativeSnapshotBulkTyped(handle)
+            observedNativeCall("nativeSnapshotBulkTyped") { nativeSnapshotBulkTyped(handle) }
                 ?: throw NativeSiException("JNI_OUTPUT", "JNIがtyped SI snapshotを返しませんでした")
         val snapshot = transport.toDomainSnapshot()
         return snapshot.copy(

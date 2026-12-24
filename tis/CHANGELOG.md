@@ -107,6 +107,11 @@
 
 - 現行PAT・SDT・PMTを投入した登録判定で、NITの第1ループとTS項を別sectionで両順に受信し、完成前の保留と完成後の登録可、およびJNIの名称を検査する。ホストCIの期待試験数を389件から390件に更新した。製品Kotlinは変更しない。製品Soongビルド、atest、実機は未確認。
 
+# 2026-12-24 SI lock・JNIとECM受付／処理時間を診断
+
+- 既存SI engine lockの取得待ち・保持とtyped JNI呼出し時間を分け、DEBUG時に遅い操作だけを記録する。ECM用途のFilter配送と現行ECM処理の時刻を、既存の選局世代・PID・セッションで照合できるようにした。枠・処理順・CAS挙動は変更しない。
+- Robolectricで既存lock待ち、try busy、診断有無による結果不変、ECM用途の既存Filter再利用・退役、受付拒否と処理回数の不変を検査する。製品ビルドと実機での時系列照合は未確認。実機PESの原因調査は#325に残す。
+
 # PCM配置と字幕終了順序を設計に合わせる
 
 - PCM出力のチャンネル数だけで決める3ch fallbackをAOSP実装に従いFL/FR/LFEとする。明示的なdecoder mask、SIの3/0配置は変更しない。

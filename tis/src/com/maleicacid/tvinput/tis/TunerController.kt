@@ -176,6 +176,8 @@ class TunerController(
         override val pid: TsPid,
         private val artifacts: MutableList<SectionFilterArtifact>,
         val generation: Long,
+        // ECMとして取得・再利用された既存handleの診断上の用途。配送判断には使用しない。
+        @Volatile var openedForEcm: Boolean = false,
     ) : SectionFilterHandle {
         @Volatile private var closing = false
         val isStale: Boolean get() = closing || generation != tuneGeneration
@@ -361,26 +363,34 @@ class TunerController(
         handle: TunerSectionFilterHandle,
         section: ControllerSerialExecutor.LiveSection = ControllerSerialExecutor.LiveSection.OTHER,
         onRejected: () -> Unit,
+        onAdmission: ((Boolean, Long, Long) -> Unit)? = null,
         block: () -> Unit,
     ) {
         if (released) return
-        runCatching {
-            synchronized(sectionAdmissionLock) {
-                if (handle.isStale) return
-                sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
-                    if (!released) {
-                        runCatching(block).onFailure { error ->
-                            Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+        var enqueueNs = 0L
+        val result =
+            runCatching {
+                synchronized(sectionAdmissionLock) {
+                    if (handle.isStale) return
+                    if (onAdmission != null) enqueueNs = System.nanoTime()
+                    sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
+                        if (!released) {
+                            runCatching(block).onFailure { error ->
+                                Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+                            }
                         }
                     }
                 }
             }
-        }.onFailure { error ->
+        val decisionNs = if (onAdmission != null) System.nanoTime() else 0L
+        result.onFailure { error ->
             onRejected()
             if (!released && error !is DataCapacityExceededException) {
                 Log.w(LogTags.TIS, "drain済みsection dataの投入を拒否しました inputId=$inputId", error)
             }
         }
+        // 受付結果のログはadmission lockを持たず、既存の拒否集計後に出す。
+        onAdmission?.invoke(result.isSuccess, enqueueNs, decisionNs)
     }
 
     private fun propagateControllerBlockingFailure(error: Exception): Nothing {
@@ -1496,7 +1506,7 @@ class TunerController(
     internal fun openEcmFilter(
         ecmPid: TsPid,
         retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
-    ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial)
+    ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial, openedForEcm = true)
 
     internal fun openEmmFilter(
         emmPid: TsPid,
@@ -1507,9 +1517,10 @@ class TunerController(
         pid: TsPid,
         generation: Long = tuneGeneration,
         retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
+        openedForEcm: Boolean = false,
     ): SectionFilterHandle =
         callOnController {
-            openSectionFilterOnController(pid, generation, retryableOpenDenial)
+            openSectionFilterOnController(pid, generation, retryableOpenDenial, openedForEcm)
         }
 
     @Suppress("MaxLineLength")
@@ -1517,11 +1528,16 @@ class TunerController(
         pid: TsPid,
         generation: Long = tuneGeneration,
         retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
+        openedForEcm: Boolean = false,
     ): SectionFilterHandle {
         if (!tuneAccepted) return UnavailableSectionFilterHandle(pid, "tune未受付")
-        return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
-            createSectionFilter(pid, generation, retryableOpenDenial = retryableOpenDenial)
-        }
+        val handle =
+            SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
+                createSectionFilter(pid, generation, retryableOpenDenial = retryableOpenDenial, openedForEcm = openedForEcm)
+            }
+        // 既存PIDを引き継ぐ場合にも、ECM用途で要求されたhandleであることを診断へ投影する。
+        if (openedForEcm && handle is TunerSectionFilterHandle) handle.openedForEcm = true
+        return handle
     }
 
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
@@ -1595,11 +1611,12 @@ class TunerController(
         requiredAtTune: Boolean = false,
         allowEitYield: Boolean = true,
         retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
+        openedForEcm: Boolean = false,
     ): SectionFilterHandle {
         if (allowEitYield) sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
         val artifacts = mutableListOf<SectionFilterArtifact>()
-        val handle = TunerSectionFilterHandle(pid, artifacts, generation)
+        val handle = TunerSectionFilterHandle(pid, artifacts, generation, openedForEcm)
         val callback =
             object : FilterCallback {
                 override fun onFilterEvent(
@@ -1813,6 +1830,31 @@ class TunerController(
             else -> ControllerSerialExecutor.LiveSection.OTHER
         }
 
+    private fun ecmReadTimestamp(handle: TunerSectionFilterHandle): Long? =
+        if (handle.openedForEcm && tvInputSessionId != null && Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
+            System.nanoTime()
+        } else {
+            null
+        }
+
+    private fun ecmAdmissionDiagnostic(
+        pid: TsPid,
+        generation: Long,
+        readNs: Long?,
+        decision: SectionFilterPolicy.ReadDecision,
+    ): ((Boolean, Long, Long) -> Unit)? =
+        readNs?.let { receivedNs ->
+            { accepted, enqueueNs, decisionNs ->
+                Log.d(
+                    LogTags.TIS,
+                    "ECM_FILTER_DELIVERY sessionId=$tvInputSessionId tuneGeneration=$generation " +
+                        "pid=${pid.value} readNs=$receivedNs enqueueNs=$enqueueNs decisionNs=$decisionNs " +
+                        "accepted=$accepted readStatus=$decision",
+                )
+                Unit
+            }
+        }
+
     private fun deliverSectionRead(
         filter: Filter,
         section: ByteArray,
@@ -1827,17 +1869,19 @@ class TunerController(
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val decision = SectionFilterPolicy.readDecision(expected = section.size, actual = read)
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
+        val ecmReadNs = ecmReadTimestamp(handle)
         runCatching {
             postOnControllerData(
                 handle = handle,
                 section = input,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, sectionReadFault(decision)) },
+                onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadNs, decision),
             ) {
                 if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                 when (decision) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
-                        onSectionFromFilter(pid, section, generation, filter, readNs)
+                        onSectionFromFilter(pid, section, generation, filter, readNs, ecmReadNs)
                     }
 
                     SectionFilterPolicy.ReadDecision.SHORT_READ -> {
@@ -2308,9 +2352,10 @@ class TunerController(
         generation: Long,
         filter: Filter,
         readNs: Long?,
+        ecmReadNs: Long?,
     ) {
         if (!isCurrentSectionFilter(pid, generation, filter)) return
-        onSectionOnController(pid, section, generation, readNs)
+        onSectionOnController(pid, section, generation, readNs, ecmReadNs)
     }
 
     private fun ingestSiSection(
@@ -2339,6 +2384,7 @@ class TunerController(
         section: ByteArray,
         generation: Long = tuneGeneration,
         readNs: Long? = null,
+        ecmReadNs: Long? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
@@ -2383,7 +2429,7 @@ class TunerController(
                 onSectionIngestedCallback?.invoke(pid, registrationSnapshot, generation)
                 startPlaybackIfStreamsKnown()
             },
-            onEcm = { handleEcmSectionOnController(pid, section) },
+            onEcm = { handleEcmSectionOnController(pid, section, generation, ecmReadNs) },
             onEmm = {
                 val diagnostics = casController?.onEmmSection(pid, section).orEmpty()
                 logCasSectionDiagnostics("EMM", pid, diagnostics)
@@ -2439,8 +2485,28 @@ class TunerController(
     private fun handleEcmSectionOnController(
         pid: TsPid,
         section: ByteArray,
+        generation: Long,
+        readNs: Long?,
     ) {
-        val diagnostics = casController?.onEcmSection(pid, section).orEmpty()
+        val controller = casController
+        val startedNs = if (readNs != null) System.nanoTime() else 0L
+        var diagnosticCount: Int? = null
+        val diagnostics =
+            try {
+                controller?.onEcmSection(pid, section).orEmpty().also {
+                    if (readNs != null) diagnosticCount = it.size
+                }
+            } finally {
+                if (readNs != null) {
+                    val completedNs = System.nanoTime()
+                    Log.d(
+                        LogTags.TIS,
+                        "ECM_DISPATCH_COMPLETE sessionId=$tvInputSessionId tuneGeneration=$generation " +
+                            "pid=${pid.value} readNs=$readNs startNs=$startedNs completeNs=$completedNs " +
+                            "controllerPresent=${controller != null} diagnostics=$diagnosticCount",
+                    )
+                }
+            }
         logCasSectionDiagnostics("ECM", pid, diagnostics)
         if (diagnostics.any { it.errorCode == CasController.ErrorCode.MEDIA_CAS_INVALIDATED }) {
             finishUnavailableCasOnController(diagnostics)
