@@ -584,7 +584,8 @@ class OptionalEitFilterBudgetTest {
         pfOnly: Boolean,
         failure: InitialEitFailure,
     ) {
-        withScanController(ScanPurpose.SETUP_SCAN) { tuner, _, _ ->
+        val purpose = if (isSatellite && !forLive && !pfOnly) ScanPurpose.BOOT_EPG_SYNC else ScanPurpose.SETUP_SCAN
+        withScanController(purpose) { tuner, _, _ ->
             val candidate = if (isSatellite) satellite() else terrestrial()
             val channel =
                 if (forLive) {
