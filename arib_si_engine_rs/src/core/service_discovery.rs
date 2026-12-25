@@ -6567,7 +6567,7 @@ mod ca_metadata_tests {
             collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
             0x0120
         );
-        for number in [0, 1] {
+        for (number, last_number) in [(0, 1), (1, 0), (1, 1)] {
             let invalid = section_with_crc(vec![
                 0x01,
                 0xb0,
@@ -6576,7 +6576,7 @@ mod ca_metadata_tests {
                 0x01,
                 0xc3,
                 number,
-                0x01,
+                last_number,
                 0x09,
                 0x04,
                 0x00,
