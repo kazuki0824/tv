@@ -558,6 +558,83 @@ class TerrestrialEitFilterBudgetTest {
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], shadows = [NativeTuner::class, NativeFilter::class, NativeTrm::class])
 class OptionalEitFilterBudgetTest {
+    private enum class InitialEitFailure { OPEN, CONFIGURE, START, CLOSE }
+
+    @Test
+    fun initialEitFailureFollowsPurposeAndCleanupResult() {
+        val purposes =
+            listOf(
+                Triple(false, false, false),
+                Triple(true, false, true),
+                Triple(true, false, false),
+                Triple(false, true, false),
+                Triple(true, true, false),
+            )
+        for ((isSatellite, forLive, pfOnly) in purposes) {
+            for (failure in InitialEitFailure.entries) {
+                verifyInitialEitFailure(isSatellite, forLive, pfOnly, failure)
+            }
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyInitialEitFailure(
+        isSatellite: Boolean,
+        forLive: Boolean,
+        pfOnly: Boolean,
+        failure: InitialEitFailure,
+    ) {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, _, _ ->
+            val candidate = if (isSatellite) satellite() else terrestrial()
+            val channel =
+                if (forLive) {
+                    val initial = tuner.tuneForScan(candidate)
+                    check(initial.success)
+                    checkNotNull(initial.channel).copy(uri = Uri.parse("content://android.media.tv/channel/1"))
+                } else {
+                    null
+                }
+            val sdk = checkNotNull(NativeTuner.current)
+            val before = sdk.filters.size
+            val optional = forLive || pfOnly || !isSatellite
+            sdk.sectionFilterCapacityReached = {
+                failure == InitialEitFailure.OPEN && sdk.filters.size - before == 6
+            }
+            sdk.onSectionFilterOpened = {
+                if (sdk.filters.size - before == 7) {
+                    val filter = Shadow.extract<NativeFilter>(sdk.filters.last())
+                    filter.rejectConfigure = failure == InitialEitFailure.CONFIGURE
+                    filter.rejectStart = failure == InitialEitFailure.START || failure == InitialEitFailure.CLOSE
+                    filter.rejectClose = failure == InitialEitFailure.CLOSE
+                }
+            }
+            try {
+                val outcome =
+                    runCatching {
+                        if (channel == null) {
+                            tuner.tuneForScan(candidate, eitPfActualOnly = pfOnly)
+                        } else {
+                            tuneResolved(tuner, channel)
+                        }
+                    }
+                val accepted = outcome.getOrNull()?.success == true
+                check(accepted == (optional && failure != InitialEitFailure.CLOSE)) {
+                    "satellite=$isSatellite live=$forLive pfOnly=$pfOnly failure=$failure outcome=$outcome"
+                }
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                check(TsPid.EIT !in filters)
+                if (accepted) check(filters.values.sumOf { it.size } == 6)
+                if (failure != InitialEitFailure.OPEN && failure != InitialEitFailure.CLOSE) {
+                    check(Shadow.extract<NativeFilter>(sdk.filters.last()).closes == 1)
+                }
+            } finally {
+                sdk.sectionFilterCapacityReached = { false }
+                sdk.onSectionFilterOpened = null
+                sdk.filters.forEach { Shadow.extract<NativeFilter>(it).rejectClose = false }
+            }
+        }
+    }
+
     @Test
     fun terrestrialLiveRecoversSameBasicEitAfterDenialOrEviction() {
         for (initialDenial in listOf(true, false)) {
