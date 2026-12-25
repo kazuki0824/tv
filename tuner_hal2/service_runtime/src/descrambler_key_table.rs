@@ -216,6 +216,7 @@ impl DescramblerKeyTable {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
     use maleicacid_tuner_hal2_descrambler::CasKeyResolveError;
 
     #[derive(Debug, Default)]
@@ -245,6 +246,35 @@ pub(crate) mod tests {
                 [byte.wrapping_add(2); 8],
             ))
             .unwrap()
+    }
+
+    /// 固定の試験鍵で暗号化したPESを使い、受信経路の復号結果を平文と照合する。
+    pub(crate) fn even_key_packet_fixture(
+        pid: u16,
+    ) -> (
+        DescramblerKeySlot,
+        [u8; TS_PACKET_SIZE],
+        [u8; TS_PACKET_SIZE],
+    ) {
+        const PAYLOAD: [u8; 12] = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xaa, 0xbb, 0xcc];
+        const ENCRYPTED: [u8; 12] = [
+            0x88, 0x2d, 0x7e, 0xbc, 0x89, 0x28, 0xb4, 0x7d, 0xa0, 0x2b, 0xf0, 0xdc,
+        ];
+        let mut clear = [0xff; TS_PACKET_SIZE];
+        let offset = TS_PACKET_SIZE - PAYLOAD.len();
+        clear[..6].copy_from_slice(&[
+            0x47,
+            (pid >> 8) as u8,
+            pid as u8,
+            0x30,
+            (offset - 5) as u8,
+            0,
+        ]);
+        clear[offset..].copy_from_slice(&PAYLOAD);
+        let mut encrypted = clear;
+        encrypted[3] |= 0x80;
+        encrypted[offset..].copy_from_slice(&ENCRYPTED);
+        (key_slot(1), clear, encrypted)
     }
 
     impl DescramblerKeyTable {
