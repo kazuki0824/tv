@@ -98,6 +98,8 @@ px4固有のTMCC TSID readbackは「機器適合」責務に閉じる。ABI mirr
 
 device-adaptation層は `FrontendRuntime`、AIDL object、callback artifactを直接変更しない。取得結果はtyped observationとしてservice_runtimeへ返すだけとし、persistent frontend generation/stateへ接続する場合は既存frontend ownerのtyped mutation pathを使う。driver readbackのために第二のdevice-open owner、固定BS TSID表、VTS/profile専用ioctl bypassを追加しない。
 
+px4のFrontendRuntimeに従属するPx4ControlFdは、同じ物理nodeのcontrol FDの共有と参照寿命のみを扱う。LNB電圧・共有レール参照数・固定給電準備中の解放延期の正本はLnbRegistryの既存leaseに保持する。公開電圧要求の成功に由来する非0 Vの給電は内部固定給電の参照解放だけでは解除しない。由来はLnbRegistryが所有するLnbRuntimeの状態適用確定に含め、公開0 Vまたは正常closeで解除する。機器I/O時にservice runtime状態ロックを保持しない。FrontendBackendSessionとそのreaderが存在する間は別workerが同じFDを取得できず、LNB適用は既存の物理I/O権限を通す。 Px4ControlFdは共通のPoisonTrackedMutexをRuntimeLockKind::Px4ControlFdで所有し、汚染をHalError::LockPoisonedとして伝達する。開始失敗時にFrontendWorkerRegistryが当該frontendの未完回収義務を保持している場合は給電を解放せず、置換失敗後の遅延回収が正常に完了したときは既存のreaper完了処理からfence世代の解放を再判定する。
+
 ### ロック汚染の実装境界
 
 `common/src/poison_lock.rs::PoisonTrackedMutex`は各既存所有者のロックと検出回数を一体で保持する従属部品とし、所有者の状態や後片付け義務は持たない。取得は`lock`、条件変数待機は`wait`へ集約する。`RuntimeLockKind`と`LockPoisonDiagnostic`を`HalError::LockPoisoned`へ接続し、従来のサービス状態・Filterゲート・汎用ワーカー結果ロック専用の分類は流用しない。失敗時の意味は`../TUNER_HAL_DESIGN_JA.md`の「ロック汚染の識別と伝達」を参照する。

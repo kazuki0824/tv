@@ -193,7 +193,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    fn start_frontend_worker_fixture<F, R>(
+    pub(crate) fn start_frontend_worker_fixture<F, R>(
         runtime: &mut TunerServiceRuntime,
         frontend_id: i32,
         kind: maleicacid_tuner_hal2_device::FrontendWorkerKind,
@@ -920,6 +920,7 @@ mod tests {
                                     generation,
                                     kind,
                                     WorkerTerminalResult::RuntimeFailure(error.clone()),
+                                    !cleanup_fail,
                                 ),
                             )
                             .unwrap();

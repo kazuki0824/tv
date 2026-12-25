@@ -1044,6 +1044,16 @@ impl<'a> FrontendTxn<'a> {
             .start_with_prepared_submit(ticket, job)
     }
 
+    pub(crate) fn has_frontend_cleanup_obligations(
+        &mut self,
+        frontend_id: i32,
+        proven_generation: Option<u64>,
+    ) -> bool {
+        self.runtime
+            .frontend_workers
+            .has_frontend_cleanup_obligations(frontend_id, proven_generation)
+    }
+
     pub(crate) fn request_worker_stop_for_join(
         &mut self,
         frontend_id: i32,
@@ -1061,8 +1071,15 @@ impl<'a> FrontendTxn<'a> {
         plan: maleicacid_tuner_hal2_device::FrontendBackendTunePlan,
         previous_request: Option<maleicacid_tuner_hal2_common::FrontendTuneRequest>,
     ) -> Result<FrontendWorkerStopTicket, HalError> {
-        self.runtime
-            .frontend_workers
-            .prepare_backend_submit(kind, plan, previous_request)
+        let control_fd = self
+            .runtime
+            .registry
+            .frontend_runtime(crate::registry::FrontendRuntimeId(plan.frontend_id()))
+            .and_then(maleicacid_tuner_hal2_device::FrontendRuntime::px4_control_fd);
+        self.runtime.frontend_workers.prepare_backend_submit(
+            kind,
+            plan.with_px4_control_fd(control_fd),
+            previous_request,
+        )
     }
 }

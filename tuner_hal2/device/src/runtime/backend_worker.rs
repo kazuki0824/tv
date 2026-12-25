@@ -5,6 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use maleicacid_tuner_hal2_common::os_abi::{
@@ -13,7 +14,7 @@ use maleicacid_tuner_hal2_common::os_abi::{
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FrontendBackendKind, FrontendDevicePath,
     FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest, HalError,
-    HalErrorDetail, HalInternalKind, HalInvalidArgumentKind,
+    HalErrorDetail, HalInternalKind, HalInvalidArgumentKind, PoisonTrackedMutex, RuntimeLockKind,
 };
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
@@ -34,6 +35,132 @@ use crate::px4::abi::{
 use crate::px4::{classify_tmcc_tsid_read, decode_tmcc_tsid_list, Px4TmccTsidListObservation};
 use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 
+/// PX4のopen file descriptionをfrontendの選局sessionとLNB給電で共有する。
+/// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命だけを管理する。
+#[derive(Clone, Debug)]
+pub struct Px4ControlFd(Arc<PoisonTrackedMutex<Px4ControlFdState>>);
+
+impl Default for Px4ControlFd {
+    fn default() -> Self {
+        Self(Arc::new(PoisonTrackedMutex::new(
+            Px4ControlFdState::default(),
+            RuntimeLockKind::Px4ControlFd,
+        )))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Px4ControlFdState {
+    file: Weak<File>,
+    worker: Weak<BackendSessionFile>,
+    retained_power: Option<Arc<File>>,
+}
+
+#[derive(Debug)]
+struct BackendSessionFile(Arc<File>);
+
+impl std::ops::Deref for BackendSessionFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+struct Px4LiveReader {
+    file: File,
+    // readerがsessionより長く残る場合も、別workerに同じFDを再利用させない。
+    _session: Arc<BackendSessionFile>,
+}
+
+impl Read for Px4LiveReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl From<File> for BackendSessionFile {
+    fn from(file: File) -> Self {
+        Self(Arc::new(file))
+    }
+}
+
+impl PartialEq for Px4ControlFd {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Px4ControlFd {}
+
+impl Px4ControlFd {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Px4ControlFdState>, HalError> {
+        self.0.lock().map_err(HalError::LockPoisoned)
+    }
+
+    fn open_worker(
+        &self,
+        open: impl FnOnce() -> Result<File, HalError>,
+    ) -> Result<Arc<BackendSessionFile>, HalError> {
+        let mut state = self.lock()?;
+        if state.worker.upgrade().is_some() {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "PX4 control FD already has a worker",
+            ));
+        }
+        let file = state.open(open)?;
+        let worker = Arc::new(BackendSessionFile(file));
+        state.worker = Arc::downgrade(&worker);
+        Ok(worker)
+    }
+
+    pub fn has_active_worker(&self) -> Result<bool, HalError> {
+        Ok(self.lock()?.worker.upgrade().is_some())
+    }
+
+    fn apply_voltage(
+        &self,
+        voltage: FrontendLnbVoltage,
+        open: impl FnOnce() -> Result<File, HalError>,
+        apply: impl FnOnce(&File) -> Result<(), HalError>,
+    ) -> FrontendBackendLnbApplyOutcome {
+        let file = match self.lock().and_then(|mut state| state.open(open)) {
+            Ok(file) => file,
+            Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
+        };
+        let result = apply(&file);
+        // 電圧変更に失敗した場合は実電圧が不明なので、明示的な安全状態への復帰までFDを保持する。
+        let mut state = match self.lock() {
+            Ok(state) => state,
+            Err(error) => return FrontendBackendLnbApplyOutcome::Indeterminate(error),
+        };
+        state.retained_power = if result.is_ok() && voltage == FrontendLnbVoltage::None {
+            None
+        } else {
+            Some(file)
+        };
+        match result {
+            Ok(()) => FrontendBackendLnbApplyOutcome::Applied,
+            Err(error) => FrontendBackendLnbApplyOutcome::Indeterminate(error),
+        }
+    }
+}
+
+impl Px4ControlFdState {
+    fn open(
+        &mut self,
+        open: impl FnOnce() -> Result<File, HalError>,
+    ) -> Result<Arc<File>, HalError> {
+        if let Some(file) = self.file.upgrade() {
+            return Ok(file);
+        }
+        let file = Arc::new(open()?);
+        self.file = Arc::downgrade(&file);
+        Ok(file)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendBackendTunePlan {
     frontend_id: i32,
@@ -41,6 +168,7 @@ pub struct FrontendBackendTunePlan {
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     request: FrontendTuneRequest,
+    control_fd: Option<Px4ControlFd>,
 }
 
 impl FrontendBackendTunePlan {
@@ -61,7 +189,17 @@ impl FrontendBackendTunePlan {
             backend,
             device_path,
             request,
+            control_fd: None,
         }
+    }
+
+    pub fn frontend_id(&self) -> i32 {
+        self.frontend_id
+    }
+
+    pub fn with_px4_control_fd(mut self, control_fd: Option<Px4ControlFd>) -> Self {
+        self.control_fd = control_fd;
+        self
     }
 
     pub fn validate_worker_generation(&self, worker_generation: u64) -> Result<(), HalError> {
@@ -94,7 +232,7 @@ pub type FrontendTmccTsidListObservation = Px4TmccTsidListObservation;
 
 pub struct FrontendBackendSession {
     kind: FrontendBackendSessionKind,
-    file: File,
+    file: Arc<BackendSessionFile>,
     initial_signal_state: FrontendSignalState,
     partial_reception: FrontendIsdbtPartialReceptionRequirement,
     px4_channel_apply_result: Option<Px4ChannelApplyResult>,
@@ -313,7 +451,10 @@ impl FrontendBackendSession {
                     errno: error.raw_os_error(),
                     detail: HalErrorDetail::new(error.to_string()),
                 })?;
-                Ok(Box::new(file))
+                Ok(Box::new(Px4LiveReader {
+                    file,
+                    _session: Arc::clone(&self.file),
+                }))
             }
             (
                 FrontendBackendSessionKind::Dvb { .. },
@@ -807,6 +948,7 @@ pub struct FrontendBackendLnbApplyPlan {
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
+    control_fd: Option<Px4ControlFd>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -828,7 +970,13 @@ impl FrontendBackendLnbApplyPlan {
             backend,
             device_path,
             voltage,
+            control_fd: None,
         }
+    }
+
+    pub fn with_px4_control_fd(mut self, control_fd: Option<Px4ControlFd>) -> Self {
+        self.control_fd = control_fd;
+        self
     }
 }
 
@@ -890,33 +1038,44 @@ pub fn apply_frontend_backend_lnb_voltage(
 pub fn apply_frontend_backend_lnb_voltage_classified(
     plan: &FrontendBackendLnbApplyPlan,
 ) -> FrontendBackendLnbApplyOutcome {
+    if plan.backend == FrontendBackendKind::Px4CharDevice {
+        if let Err(error) = px4_lnb_voltage_value(plan.voltage) {
+            return FrontendBackendLnbApplyOutcome::Rejected(error);
+        }
+        let Some(control_fd) = &plan.control_fd else {
+            return FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "PX4 LNB requires shared control FD",
+            ));
+        };
+        return control_fd.apply_voltage(
+            plan.voltage,
+            || open_rw(&plan.device_path),
+            |file| {
+                let mut ops = RealPx4LnbApplyOps {
+                    fd: file.as_raw_fd(),
+                    path: &plan.device_path,
+                };
+                apply_px4_lnb_voltage_with_ops(&mut ops, plan.voltage)
+            },
+        );
+    }
     let file = match open_rw(&plan.device_path) {
         Ok(file) => file,
         Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
     };
-    let result = match plan.backend {
-        FrontendBackendKind::Px4CharDevice => {
-            let mut ops = RealPx4LnbApplyOps {
-                fd: file.as_raw_fd(),
-                path: &plan.device_path,
-            };
-            apply_px4_lnb_voltage_with_ops(&mut ops, plan.voltage)
-        }
-        FrontendBackendKind::LinuxDvb => {
-            let mode = match dvb_lnb_voltage_mode(plan.voltage) {
-                Ok(mode) => mode,
-                Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
-            };
-            ioctl_word(
-                "dvb",
-                Some(plan.device_path.as_path().to_path_buf()),
-                file.as_raw_fd(),
-                FE_SET_VOLTAGE,
-                mode,
-                "FE_SET_VOLTAGE",
-            )
-        }
+    let mode = match dvb_lnb_voltage_mode(plan.voltage) {
+        Ok(mode) => mode,
+        Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
     };
+    let result = ioctl_word(
+        "dvb",
+        Some(plan.device_path.as_path().to_path_buf()),
+        file.as_raw_fd(),
+        FE_SET_VOLTAGE,
+        mode,
+        "FE_SET_VOLTAGE",
+    );
     match result {
         Ok(()) => FrontendBackendLnbApplyOutcome::Applied,
         Err(error) => FrontendBackendLnbApplyOutcome::Indeterminate(error),
@@ -992,7 +1151,7 @@ struct FrontendBackendTuneExecutor {
     plan: FrontendBackendTunePlan,
     previous_request: Option<FrontendTuneRequest>,
     kind: FrontendBackendSessionKind,
-    file: Option<File>,
+    file: Option<Arc<BackendSessionFile>>,
     streaming_state: BackendStreamingState,
     initial_signal_state: FrontendSignalState,
     px4_channel_apply_result: Option<Px4ChannelApplyResult>,
@@ -1003,7 +1162,10 @@ impl FrontendBackendTuneExecutor {
         plan: FrontendBackendTunePlan,
         previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, HalError> {
-        let file = open_rw(&plan.device_path)?;
+        let file = match &plan.control_fd {
+            Some(control_fd) => control_fd.open_worker(|| open_rw(&plan.device_path))?,
+            None => Arc::new(BackendSessionFile::from(open_rw(&plan.device_path)?)),
+        };
         let kind = match plan.backend {
             FrontendBackendKind::Px4CharDevice => FrontendBackendSessionKind::Px4 {
                 control_path: plan.device_path.clone(),
@@ -1144,7 +1306,12 @@ impl FrontendBackendTuneExecutor {
     ) -> Result<(), HalError> {
         self.apply_system_mode_for(request)?;
         self.apply_channel_for(request)?;
-        self.start_streaming_current()
+        // PX4のrollbackにはstreamを所有するworkerがいない。旧FDのcloseによる
+        // 暗黙のSTOPに依存せず、次のworkerがLOCK後にSTARTするまで停止状態を維持する。
+        match &self.kind {
+            FrontendBackendSessionKind::Px4 { .. } => Ok(()),
+            FrontendBackendSessionKind::Dvb { .. } => self.start_streaming_current(),
+        }
     }
 
     fn initial_signal_state_after_submit(&self) -> Result<FrontendSignalState, HalError> {
@@ -1506,6 +1673,176 @@ mod tests {
     }
 
     #[test]
+    fn px4_control_fd_poison_keeps_typed_identity_and_count() {
+        let control = Px4ControlFd::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = control.lock().unwrap();
+            panic!("inject control FD poison");
+        });
+        let first = control.has_active_worker().unwrap_err();
+        assert!(matches!(first, HalError::LockPoisoned(p)
+            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 1));
+        let outcome = control.apply_voltage(
+            FrontendLnbVoltage::Voltage15V,
+            || panic!("poisoned FD must not open"),
+            |_| panic!("poisoned FD must not apply"),
+        );
+        assert!(
+            matches!(outcome, FrontendBackendLnbApplyOutcome::Rejected(HalError::LockPoisoned(p))
+            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 2)
+        );
+        assert!(matches!(
+            control.open_worker(|| panic!("poisoned FD must not open")),
+            Err(HalError::LockPoisoned(p))
+                if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 3
+        ));
+    }
+
+    #[test]
+    fn px4_lnb_ioctl_failure_keeps_worker_control_fd_for_retry() {
+        let control = Px4ControlFd::default();
+        let mut plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice).plan;
+        plan = plan.with_px4_control_fd(Some(control.clone()));
+        let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
+        let fd = executor.file_fd().unwrap();
+        let lnb_plan = FrontendBackendLnbApplyPlan::new(
+            10,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+            FrontendLnbVoltage::Voltage15V,
+        )
+        .with_px4_control_fd(Some(control.clone()));
+        assert!(matches!(
+            apply_frontend_backend_lnb_voltage_classified(&lnb_plan),
+            FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed {
+                errno: ERRNO_ENOTTY,
+                ..
+            })
+        ));
+        drop(executor);
+        let next = FrontendBackendTuneExecutor::open(plan, None).unwrap();
+        assert_eq!(next.file_fd().unwrap(), fd);
+    }
+
+    #[test]
+    fn px4_fixed_voltage_owns_same_fd_through_worker_replacement_and_off() {
+        let control = Px4ControlFd::default();
+        let mut opened = None;
+        assert_eq!(
+            control.apply_voltage(
+                FrontendLnbVoltage::Voltage15V,
+                || Ok(File::open("/dev/null").unwrap()),
+                |file| {
+                    opened = Some(file.as_raw_fd());
+                    Ok(())
+                }
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        let plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice)
+            .plan
+            .with_px4_control_fd(Some(control.clone()));
+        let worker = FrontendBackendTuneExecutor::open(plan.clone(), None)
+            .unwrap()
+            .into_session()
+            .unwrap();
+        assert_eq!(Some(worker.file.as_raw_fd()), opened);
+        assert!(FrontendBackendTuneExecutor::open(plan.clone(), None).is_err());
+        worker.stop().unwrap();
+        worker.close().unwrap();
+        let replacement = FrontendBackendTuneExecutor::open(plan, None)
+            .unwrap()
+            .into_session()
+            .unwrap();
+        assert_eq!(Some(replacement.file.as_raw_fd()), opened);
+        replacement.close().unwrap();
+        assert_eq!(
+            control.apply_voltage(
+                FrontendLnbVoltage::None,
+                || panic!("off open"),
+                |file| {
+                    assert_eq!(Some(file.as_raw_fd()), opened);
+                    Ok(())
+                }
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        assert!(control.lock().unwrap().file.upgrade().is_none());
+    }
+
+    #[test]
+    fn px4_public_voltage_uses_active_worker_and_preserves_it_on_off() {
+        let control = Px4ControlFd::default();
+        let worker = control
+            .open_worker(|| Ok(File::open("/dev/null").unwrap()))
+            .unwrap();
+        let mut observed = Vec::new();
+        for voltage in [FrontendLnbVoltage::Voltage15V, FrontendLnbVoltage::None] {
+            assert_eq!(
+                control.apply_voltage(
+                    voltage,
+                    || panic!("second open"),
+                    |file| {
+                        observed.push(file.as_raw_fd());
+                        Ok(())
+                    }
+                ),
+                FrontendBackendLnbApplyOutcome::Applied
+            );
+        }
+        assert_eq!(observed, vec![worker.as_raw_fd(); 2]);
+        assert!(control.lock().unwrap().retained_power.is_none());
+        assert!(control.open_worker(|| panic!("concurrent open")).is_err());
+        drop(worker);
+        assert!(control.lock().unwrap().file.upgrade().is_none());
+    }
+
+    #[test]
+    fn px4_voltage_failures_retain_actual_fd_only_when_apply_is_indeterminate() {
+        let control = Px4ControlFd::default();
+        let error = HalError::Unsupported("test physical operation failed");
+        assert_eq!(
+            control.apply_voltage(
+                FrontendLnbVoltage::Voltage15V,
+                || Err(error.clone()),
+                |_| panic!("cannot apply without FD")
+            ),
+            FrontendBackendLnbApplyOutcome::Rejected(error.clone())
+        );
+        assert!(control.lock().unwrap().file.upgrade().is_none());
+        let mut fd = None;
+        for voltage in [FrontendLnbVoltage::Voltage15V, FrontendLnbVoltage::None] {
+            assert_eq!(
+                control.apply_voltage(
+                    voltage,
+                    || Ok(File::open("/dev/null").unwrap()),
+                    |file| {
+                        if let Some(first) = fd {
+                            assert_eq!(file.as_raw_fd(), first);
+                        }
+                        fd = Some(file.as_raw_fd());
+                        Err(error.clone())
+                    }
+                ),
+                FrontendBackendLnbApplyOutcome::Indeterminate(error.clone())
+            );
+            assert!(control.lock().unwrap().file.upgrade().is_some());
+        }
+        assert_eq!(
+            control.apply_voltage(
+                FrontendLnbVoltage::None,
+                || panic!("cleanup retry open"),
+                |file| {
+                    assert_eq!(Some(file.as_raw_fd()), fd);
+                    Ok(())
+                }
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        assert!(control.lock().unwrap().file.upgrade().is_none());
+    }
+
+    #[test]
     fn failed_live_pump_keeps_session_and_owner_after_terminal_collection_and_quarantine() {
         use crate::runtime::{
             FrontendLivePacketSink, FrontendLivePumpOwner, FrontendWorkerCancelReason,
@@ -1542,7 +1879,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/test-px4"),
             },
-            file: File::from(OwnedFd::from(held)),
+            file: Arc::new(BackendSessionFile::from(File::from(OwnedFd::from(held)))),
             initial_signal_state: FrontendSignalState::Locked,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1737,7 +2074,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::Locked,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
@@ -1766,7 +2103,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
@@ -1831,7 +2168,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Dvb {
                 frontend_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1860,11 +2197,14 @@ mod tests {
     #[test]
     fn px4_live_reader_uses_existing_fd_without_reopening_path() {
         let path = FrontendDevicePath::new("/dev/null/maleicacid-tuner-px4");
+        let control = Px4ControlFd::default();
         let session = FrontendBackendSession {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: path.clone(),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: control
+                .open_worker(|| Ok(File::open("/dev/null").unwrap()))
+                .unwrap(),
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1872,7 +2212,14 @@ mod tests {
         };
         let descriptor = FrontendLiveReaderDescriptor::px4_from_control_fd(1, path);
         let mut reader = session.open_live_reader(&descriptor).unwrap();
+        drop(session);
+        assert!(control.has_active_worker().unwrap());
+        assert!(control
+            .open_worker(|| panic!("reader retains original open"))
+            .is_err());
         assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 0);
+        drop(reader);
+        assert!(!control.has_active_worker().unwrap());
     }
 
     #[test]
@@ -1881,7 +2228,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Dvb {
                 frontend_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1897,7 +2244,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::Locked,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
@@ -1921,7 +2268,7 @@ mod tests {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/null"),
             },
-            file: File::open("/dev/null").unwrap(),
+            file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
