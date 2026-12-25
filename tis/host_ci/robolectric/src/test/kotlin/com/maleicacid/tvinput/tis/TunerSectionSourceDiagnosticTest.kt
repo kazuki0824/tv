@@ -69,10 +69,15 @@ class TunerSectionSourceDiagnosticTest {
                 ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
                 fixture.deliver(unrelated, tableId = 0x82)
                 fixture.deliver(source, tableId = 0x82)
+                fixture.deliver(source, read = 1, expected = 2, tableId = 0x82)
+                fixture.deliver(source, read = 0, expected = 2, tableId = 0x82)
                 fixture.awaitData()
                 check(bridge.calls == index + 1)
                 fixture.rejectData(source)
-                check(fixture.ingest.inputDeliveryLossCount == index + 1)
+                fixture.rejectData(source, read = 1, expected = 2)
+                fixture.rejectData(source, read = 0, expected = 2)
+                check(fixture.ingest.inputDeliveryLossCount == 3 * (index + 1))
+                fixture.checkReadCounts(errors = 2 * (index + 1), short = 2 * (index + 1), pid = ecmPid)
                 check(bridge.calls == index + 1)
                 if (debug) verifyEcmLogs(source.generation) else check(ecmLogs().isEmpty())
             }
@@ -100,14 +105,19 @@ class TunerSectionSourceDiagnosticTest {
 
     private fun verifyEcmLogs(generation: Long) {
         val logs = ecmLogs()
-        check(logs.size == 3)
-        val receipt = logs.single { it.startsWith("ECM_FILTER_DELIVERY ") && "accepted=true" in it }
-        val rejection = logs.single { it.startsWith("ECM_FILTER_DELIVERY ") && "accepted=false" in it }
+        check(logs.size == 7)
+        val deliveries = logs.filter { it.startsWith("ECM_FILTER_DELIVERY ") }
+        for (accepted in listOf(true, false)) {
+            for (status in listOf("INGEST", "SHORT_READ", "READ_ERROR")) {
+                check(deliveries.count { "accepted=$accepted readStatus=$status" in it } == 1)
+            }
+        }
+        val receipt = deliveries.single { "accepted=true readStatus=INGEST" in it }
         val processed = logs.single { it.startsWith("ECM_DISPATCH_COMPLETE ") }
         for (log in logs) {
             check("sessionId=ecm-diagnostic tuneGeneration=$generation pid=291 " in log)
         }
-        for (entry in listOf(receipt, rejection)) {
+        for (entry in deliveries) {
             check(timestamp(entry, "readNs") <= timestamp(entry, "enqueueNs"))
             check(timestamp(entry, "enqueueNs") <= timestamp(entry, "decisionNs"))
         }
@@ -309,12 +319,16 @@ class TunerSectionSourceDiagnosticTest {
             return open(pid)
         }
 
-        fun rejectData(source: Source) {
+        fun rejectData(
+            source: Source,
+            read: Int = 1,
+            expected: Int = 1,
+        ) {
             val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
             val permits = slots.availablePermits()
             check(permits > 0 && slots.tryAcquire(permits))
             try {
-                deliver(source, tableId = 0x82)
+                deliver(source, read, expected, tableId = 0x82)
                 executor.submitControl {}.get(5, TimeUnit.SECONDS)
             } finally {
                 slots.release(permits)
@@ -324,6 +338,7 @@ class TunerSectionSourceDiagnosticTest {
         fun checkReadCounts(
             errors: Int,
             short: Int,
+            pid: TsPid = this.pid,
         ) {
             val errorCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
             val shortCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionShortReadCounters")

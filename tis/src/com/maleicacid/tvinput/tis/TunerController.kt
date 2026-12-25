@@ -1481,8 +1481,7 @@ class TunerController(
     private fun openEcmFilter(
         ecmPid: TsPid,
         retryableOpenDenial: ((Long) -> Boolean)?,
-    ): SectionFilterHandle =
-        openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial, openedForEcm = true)
+    ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial, openedForEcm = true)
 
     fun openEmmFilter(emmPid: TsPid): SectionFilterHandle = openEmmFilter(emmPid, null)
 
