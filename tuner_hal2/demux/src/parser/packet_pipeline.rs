@@ -684,7 +684,6 @@ pub enum PipelineDiagnostic {
         drop_generation: u64,
         boundary: Option<PesDropBoundary>,
     },
-    ResidualBytesDrop,
     SourceFilterValidationFailure {
         pid: PacketPid,
         source_filter_id: i32,
@@ -787,9 +786,7 @@ impl PipelineDiagnostic {
             | Self::SourceFilterDescramblePolicyFailure { pid, .. } => {
                 PipelineDiagnosticPidContext::Present(*pid)
             }
-            Self::MalformedTsPacket { .. } | Self::ResidualBytesDrop => {
-                PipelineDiagnosticPidContext::NotApplicable
-            }
+            Self::MalformedTsPacket { .. } => PipelineDiagnosticPidContext::NotApplicable,
         }
     }
 
@@ -1794,19 +1791,13 @@ impl PacketPipeline {
         for filter_id in record_filter_ids {
             self.reset_record_index_partial_state(filter_id);
         }
-        PipelineResetReport {
-            cleared: true,
-            residual_packets: 0,
-            residual_malformed_bytes: 0,
-        }
+        PipelineResetReport { cleared: true }
     }
 }
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct PipelineResetReport {
     pub cleared: bool,
-    pub residual_packets: usize,
-    pub residual_malformed_bytes: usize,
 }
 
 #[cfg(test)]

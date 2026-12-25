@@ -3788,11 +3788,7 @@ impl DemuxRuntime {
         }
         self.pipeline.flush_filter(sink_filter_id);
         self.invalidate_pcr_clock_anchor(sink_filter_id);
-        Ok(PipelineResetReport {
-            cleared: true,
-            residual_packets: 0,
-            residual_malformed_bytes: 0,
-        })
+        Ok(PipelineResetReport { cleared: true })
     }
 
     fn source_filter_downstream_ids(&self, source_filter_id: i32) -> Vec<i32> {
