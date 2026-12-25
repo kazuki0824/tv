@@ -150,22 +150,20 @@ class TerrestrialEitFilterBudgetTest {
                 sdk.sectionFilterCapacityReached = {
                     sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= 6
                 }
-                // Providerから復元済みの局を、実SDKの選局・初期Filter生成・rollbackへ渡す。
-                val tune = TunerController::class.java.declaredMethods.single { it.name == "tuneResolvedChannel" }
-                tune.isAccessible = true
-                val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
-                val result =
-                    runCatching {
-                        owner
-                            .submitControl {
-                                tune.invoke(tuner, channel, false, null) as TunerController.TuneOutcome
-                            }.get(5, TimeUnit.SECONDS)
-                    }
+                val result = runCatching { tuneResolved(tuner, channel) }
                 val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                 check(ReflectionHelpers.getField<Boolean>(tuner, "tuneAccepted") == forLive)
                 if (forLive) {
                     check(result.getOrThrow().success)
                     check(TsPid.EIT !in filters && filters.values.sumOf { it.size } == 6)
+                    val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                    deliver(tuner, sdt, SDT_ALL)
+                    check(TsPid.EIT !in filters)
+                    sdk.sectionFilterCapacityReached = { false }
+                    deliver(tuner, sdt, SDT_ALL)
+                    val recovered = filters.getValue(TsPid.EIT).single()
+                    deliver(tuner, sdt, SDT_ALL)
+                    check(filters.getValue(TsPid.EIT).single() === recovered)
                 } else {
                     val failure = checkNotNull(result.exceptionOrNull())
                     val cause = generateSequence(failure) { it.cause }.last()
@@ -174,6 +172,101 @@ class TerrestrialEitFilterBudgetTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun terrestrialLiveRecoversSameBasicEitAfterDenialOrEviction() {
+        for (initialDenial in listOf(true, false)) {
+            withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _, _ ->
+                val initial = tuner.tuneForScan(terrestrial())
+                check(initial.success)
+                val channel =
+                    checkNotNull(initial.channel).copy(
+                        uri = Uri.parse("content://android.media.tv/channel/1"),
+                        serviceKey = ServiceKey(0x22, 0x11, 1),
+                    )
+                val sdk = checkNotNull(NativeTuner.current)
+                var capacity = if (initialDenial) 6 else 7
+                sdk.sectionFilterCapacityReached = {
+                    sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 } >= capacity
+                }
+                check(tuneResolved(tuner, channel).success)
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                // Hのみ宣言される局。基本送出種の変更による再試行ではない。
+                deliver(tuner, sdt, SDT_HIGH)
+                if (!initialDenial) {
+                    val existing = filters.getValue(TsPid.EIT).single()
+                    check(tuner.openProgramMapFilter(TsPid(0x101)).isOpen)
+                    check(Shadow.extract<NativeFilter>(existing).closes == 1)
+                }
+                check(TsPid.EIT !in filters)
+                deliver(tuner, sdt, SDT_HIGH)
+                check(TsPid.EIT !in filters)
+                capacity++
+                deliver(tuner, sdt, SDT_HIGH)
+                val recovered = filters.getValue(TsPid.EIT).single()
+                deliver(tuner, sdt, SDT_HIGH)
+                check(filters.getValue(TsPid.EIT).single() === recovered)
+            }
+        }
+    }
+
+    @Test
+    fun satelliteMandatoryFiltersYieldOnlyOptionalEit() {
+        for (forLive in listOf(true, false)) {
+            for (eitOptional in listOf(true, false)) {
+                if (forLive && !eitOptional) continue
+                verifySatelliteMandatoryFilterPriority(forLive, eitOptional)
+            }
+        }
+    }
+
+    private fun verifySatelliteMandatoryFilterPriority(forLive: Boolean, eitOptional: Boolean) {
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _, _ ->
+            val initial = tuner.tuneForScan(satellite(), eitPfActualOnly = eitOptional && !forLive)
+            check(initial.success)
+            if (forLive) {
+                val channel = checkNotNull(initial.channel).copy(uri = Uri.parse("content://android.media.tv/channel/1"))
+                check(tuneResolved(tuner, channel).success)
+            }
+            val sdk = checkNotNull(NativeTuner.current)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            var capacity = filters.values.sumOf { it.size }
+            sdk.sectionFilterCapacityReached = { filters.values.sumOf { it.size } >= capacity }
+            val mandatory = listOf(tuner::openProgramMapFilter, tuner::openEcmFilter, tuner::openEmmFilter)
+            for ((index, open) in mandatory.withIndex()) {
+                val pid = TsPid(0x101 + index)
+                val original = filters.getValue(TsPid.EIT).single()
+                check(open(pid).isOpen == eitOptional)
+                if (eitOptional) {
+                    check(Shadow.extract<NativeFilter>(original).closes == 1 && TsPid.EIT !in filters)
+                    deliver(tuner, sdt, SDT_ALL)
+                    check(TsPid.EIT !in filters)
+                    capacity++
+                    deliver(tuner, sdt, SDT_ALL)
+                    val recovered = filters.getValue(TsPid.EIT).single()
+                    deliver(tuner, sdt, SDT_ALL)
+                    check(filters.getValue(TsPid.EIT).single() === recovered)
+                } else {
+                    check(filters.getValue(TsPid.EIT).single() === original)
+                }
+            }
+        }
+    }
+
+    private fun tuneResolved(
+        tuner: TunerController,
+        channel: TunerController.ResolvedChannel,
+    ): TunerController.TuneOutcome {
+        // Providerから復元済みの局を、実SDKの選局・初期Filter生成・rollbackへ渡す。
+        val tune = TunerController::class.java.declaredMethods.single { it.name == "tuneResolvedChannel" }
+        tune.isAccessible = true
+        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+        return owner
+            .submitControl { tune.invoke(tuner, channel, false, null) as TunerController.TuneOutcome }
+            .get(5, TimeUnit.SECONDS)
     }
 
     @Test
@@ -321,7 +414,7 @@ class TerrestrialEitFilterBudgetTest {
             val sdk = checkNotNull(NativeTuner.current)
             sdk.sectionFilterCount = 16
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
-            var otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size } - 1
+            var otherDemux = sdk.sectionFilterCount - filters.values.sumOf { it.size }
             var openAttempts = 0
             sdk.sectionFilterCapacityReached = {
                 openAttempts++
@@ -330,7 +423,7 @@ class TerrestrialEitFilterBudgetTest {
             val pat = filters.getValue(TsPid.PAT).single()
             deliver(tuner, pat, PAT_TWO)
             val first = filters.getValue(TsPid(0x101)).single()
-            check(TsPid(0x102) !in filters)
+            check(TsPid(0x102) !in filters && TsPid.EIT !in filters)
             val attemptsBeforeRecovery = openAttempts
             otherDemux = 0
             deliver(tuner, pat, PAT_TWO)
@@ -586,6 +679,7 @@ class TerrestrialEitFilterBudgetTest {
         private const val SDT_TEN =
             "42f03e0011c100000022ff0001ff80000002ff80000003ff80000004ff800000" +
                 "05ff80000006ff80000007ff80000008ff80000009ff8000000aff800059ae4775"
+        private const val SDT_HIGH = "42f0110011c100000022ff0001f38000dacd8337"
         private const val SDT_ALL = "42f0110011c100000022ff0001ff8000d36a5513"
         private const val SDT_ALL_NEW_VERSION = "42f0110011c500000022ff0001ff8000389b6c72"
         private const val SDT_HIGH_AND_LOW = "42f0110011c100000022ff0001f58000de1e6825"
