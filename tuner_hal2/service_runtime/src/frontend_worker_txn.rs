@@ -2974,6 +2974,7 @@ thread_local! {
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
+    #[cfg(feature = "test-px4-session")]
     static INITIAL_LOCK_TEST_BARRIER: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -3399,6 +3400,7 @@ mod px4_stop_before_join_tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
     #[test]
     fn cancellation_after_pump_start_before_initial_lock_reaps_before_replacement() {
         use crate::boot::ServiceBootOutcome;
@@ -4163,7 +4165,7 @@ fn run_frontend_backend_tune_session_worker(
         };
         match initial_outcome {
             FrontendLockWaitOutcome::Locked => {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "test-px4-session"))]
                 if let Some((entered, resume)) =
                     INITIAL_LOCK_TEST_BARRIER.with(|slot| slot.borrow_mut().take())
                 {
