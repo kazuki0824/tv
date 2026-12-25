@@ -146,7 +146,7 @@ Wrapper を置いてよいのは、public API 境界、domain naming 隠蔽、AI
 
 ## 12. runtime failure / capability inventory の実装境界
 
-- 能力選択では`CapabilitySelectionError`の失敗理由と資源返却順を`HalError::CapabilitySelectionFailed`へ保持する。機器探索ではファイル操作の失敗を`HalError::Io`で伝達し、操作、対象パス、取得できたOSエラー番号を落とさない。型の配置と診断への接続箇所は`DESIGN_JA.md`の「共通の失敗伝達とワーカー管理の実装位置」を参照する。
+- 能力選択では失敗理由を`HalError::CapabilitySelectionFailed`へ保持する。機器探索ではファイル操作の失敗を`HalError::Io`で伝達し、操作、対象パス、取得できたOSエラー番号を落とさない。型の配置と診断への接続箇所は`DESIGN_JA.md`の「共通の失敗伝達とワーカー管理の実装位置」を参照する。
 
 - service publication前のstartup validationでは、AIDL service registration不能、VINTF instance不整合、必須profile / 静的設定の解析不能、stable AIDL / service名 / init設定の自己矛盾をtyped startup failureとして確定し、明示診断を残して未公開のまま終了させる。service publication後のruntime failureをこのfail-fast経路へ流用しない。公開可否・capability意味論は`../TUNER_HAL_DESIGN_JA.md`、product統合条件は`INTEGRATION.md`を正とする。
 - device node 不在、open不可、permission不足、probe不成立と、device存在下の runtime ioctl / read / pump failure を別の typed domain error として保持する。公開結果と状態遷移は `../TUNER_HAL_DESIGN_JA.md` を正とする。
