@@ -841,7 +841,7 @@ class MaleicacidLiveSession(
         if (service == null) {
             superimposeController.selectTrack(null)
             retractPublishedTracks()
-        } else if (decision.registrationReady || publishedTracks.isNotEmpty()) {
+        } else {
             updateTracks(service)
         }
         if (playbackState == PlaybackStartState.Idle && previouslyPending && initialLiveSiPending(decision)) {

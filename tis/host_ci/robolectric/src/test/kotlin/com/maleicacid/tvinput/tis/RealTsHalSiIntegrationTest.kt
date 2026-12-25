@@ -1567,7 +1567,7 @@ class RealTsHalSiIntegrationTest {
                     ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, pipeline.playbackGeneration),
                     ReflectionHelpers.ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, info),
                 )
-                verifySuperimposeBeforeRegistration(session, tuner, engine.livePlaybackSnapshot(), key)
+                verifySuperimposeBeforeRegistration(session, tuner)
                 val actual: Pair<Long, PlaybackPipeline.VideoFormatInfo>? =
                     ReflectionHelpers.getField(session, "videoTrackFormat")
                 assertEquals(pipeline.playbackGeneration to info, actual)
@@ -1726,20 +1726,23 @@ class RealTsHalSiIntegrationTest {
     private fun verifySuperimposeBeforeRegistration(
         session: MaleicacidLiveSession,
         tuner: TunerController,
-        snapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot,
-        key: ServiceKey,
     ) {
-        val service = snapshot.services.first { it.serviceKey == key }
         val input = captionInputsOf(tuner).getValue(TsPid(0x138))
-        input.languages = listOf(NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0))
-        ReflectionHelpers.callInstanceMethod<Unit>(
-            session,
-            "updateTracks",
-            ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
-        )
+        val languages = listOf(NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0))
         val controller = ReflectionHelpers.getField<AribCaptionController>(session, "superimposeController")
-        val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(controller, "requestedTrack")
-        assertEquals("superimpose:312:56", selected?.id)
+        // SI更新時も登録待ちを理由に文字スーパーの内部選択を省略しない。
+        val transitions =
+            listOf(
+                languages to "superimpose:312:56",
+                emptyList<NativeAribCaptionFactParser.Language>() to null,
+                languages to "superimpose:312:56",
+            )
+        for ((management, expected) in transitions) {
+            input.languages = management
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshDynamicSiAndCasFilters")
+            val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(controller, "requestedTrack")
+            assertEquals(expected, selected?.id)
+        }
     }
 
     private fun observeEarlyTrackNotifications(
