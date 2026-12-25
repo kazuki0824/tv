@@ -167,8 +167,8 @@ class TerrestrialEitFilterBudgetTest {
                 } else {
                     val failure = checkNotNull(result.exceptionOrNull())
                     val cause = generateSequence(failure) { it.cause }.last()
-                    check(cause is IllegalStateException && cause.message.orEmpty().contains("初期section filter"))
-                    check(filters.isEmpty())
+                    check(cause is TunerController.SectionOpenDenied && cause.rollbackCompleted)
+                    check(filters.isEmpty() && sdk.filters.all { Shadow.extract<NativeFilter>(it).closes > 0 })
                 }
             }
         }
