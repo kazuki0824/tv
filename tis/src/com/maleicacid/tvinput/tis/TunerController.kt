@@ -1774,7 +1774,7 @@ class TunerController(
         dynamicPmtPids.retainAll(sectionFilterHandles.keys)
         dynamicEcmPids.retainAll(sectionFilterHandles.keys)
         dynamicEmmPids.retainAll(sectionFilterHandles.keys)
-        if (sectionFilterHandles.values.none { it.filterObjectCount > 0 }) {
+        if (sectionFilterHandles.values.none { it is TunerSectionFilterHandle && !it.isClosed }) {
             hasSectionFilterLease = false
             // 初期化の巻き戻しでは、全Filterが返却された場合に限りstopの失敗を診断に残す。
             if (stopFailureIsDiagnostic && failure != null) {
