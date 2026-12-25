@@ -2974,6 +2974,10 @@ thread_local! {
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
+    static INITIAL_LOCK_TEST_BARRIER: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
     static START_FAILURE_CLEANUP_TEST_BARRIER: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -3397,95 +3401,198 @@ mod px4_stop_before_join_tests {
 
     #[test]
     fn cancellation_after_pump_start_before_initial_lock_reaps_before_replacement() {
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let frontend_id = 1;
-        let generation = 1;
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let mut workers = FrontendWorkerRegistry::default();
-        workers
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                generation,
-                move |ctx| {
-                    let stopped = Arc::new(AtomicBool::new(false));
-                    let mut pump = Some(start_blocked_pump(frontend_id, &stopped));
-                    ready_tx.send(()).unwrap();
-                    resume_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-                    // 起動済みpumpを保持したまま初回ロック確定入口で取消しを観測する。
-                    assert!(!record_frontend_tune_lock_qualification(
-                        &runtime,
-                        &ctx,
+        use crate::boot::ServiceBootOutcome;
+        use std::sync::atomic::AtomicUsize;
+
+        for stop_fails in [false, true] {
+            let frontend_id = 1;
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            {
+                let mut service = runtime.lock().unwrap();
+                assert_eq!(
+                    service.boot_from_probe_results([crate::tests::available(
+                        frontend_id,
+                        FrontendBackendKind::Px4CharDevice,
+                        FrontendSystem::IsdbT,
+                        "/dev/test-px4",
+                        None,
+                    )]),
+                    ServiceBootOutcome::Ready,
+                );
+                service
+                    .install_filter_event_dispatcher(Arc::new(
+                        crate::tests::NoopFilterEventDispatcher,
+                    ))
+                    .unwrap();
+                let demux = service.allocate_demux_runtime().unwrap();
+                service
+                    .set_demux_frontend_data_source(demux.id.0, frontend_id)
+                    .unwrap();
+            }
+            let mut workers = FrontendWorkerRegistry::default();
+            // STOP成功の場合は次世代も同じ本番worker入口で開始し、回収する。
+            for _ in 0..if stop_fails { 1 } else { 2 } {
+                let generation = {
+                    let mut service = runtime.lock().unwrap();
+                    let mut txn = service.frontend_txn();
+                    let generation = txn
+                        .prepare_frontend_worker_replacement_generation(
+                            frontend_id,
+                            FrontendWorkerKind::Tune,
+                        )
+                        .unwrap();
+                    txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+                        .unwrap();
+                    txn.commit_frontend_tune_after_fence(
                         frontend_id,
                         generation,
-                    )?);
-                    let mut body_result = Ok(());
-                    let mut pump_cleanup_failure = None;
-                    let mut stop_count = 0;
-                    let mut reports = 0;
-                    finish_live_pump_after_worker_body(
-                        &mut pump,
-                        &mut body_result,
-                        &mut pump_cleanup_failure,
-                        || {
-                            stop_count += 1;
-                            stopped.store(true, Ordering::Release);
-                            Ok(())
+                        FrontendTuneRequest {
+                            system: FrontendSystem::IsdbT,
+                            frequency: 473_142_857,
+                            end_frequency: None,
+                            stream_id: None,
+                            stream_id_kind: None,
+                            bandwidth_hz: Some(6_000_000),
+                            symbol_rate: None,
+                            isdbt_layer_settings: Vec::new(),
+                            partial_reception:
+                                FrontendIsdbtPartialReceptionRequirement::Unspecified,
                         },
-                        |report| {
-                            reports += 1;
-                            assert!(report.stopped_by_cancel || report.reached_eof);
+                    )
+                    .unwrap();
+                    generation
+                };
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stop_count = Arc::new(AtomicUsize::new(0));
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let (read_tx, read_rx) = mpsc::channel();
+                let (notify_tx, notify_rx) = mpsc::channel();
+                let stop_flag = Arc::clone(&stopped);
+                let reader_stop = Arc::clone(&stopped);
+                let attempts = Arc::clone(&stop_count);
+                let session = FrontendBackendSession::new_test_px4(
+                    std::fs::File::open("/dev/null").unwrap(),
+                    move || {
+                        Box::new(ReadUntilStreamingStopped {
+                            stopped: Arc::clone(&reader_stop),
+                            started: Some(read_tx.clone()),
+                        })
+                    },
+                    move || {
+                        attempts.fetch_add(1, Ordering::AcqRel);
+                        if stop_fails {
+                            Err(HalError::Unsupported("STOP error"))
+                        } else {
+                            stop_flag.store(true, Ordering::Release);
                             Ok(())
+                        }
+                    },
+                );
+                let worker_runtime = Arc::clone(&runtime);
+                workers
+                    .start(
+                        frontend_id,
+                        FrontendWorkerKind::Tune,
+                        generation,
+                        move |ctx| {
+                            INITIAL_LOCK_TEST_BARRIER.with(|slot| {
+                                *slot.borrow_mut() = Some((ready_tx, resume_rx));
+                            });
+                            let notifier: FrontendTuneNotifier =
+                                Arc::new(move |_, _, notification| {
+                                    notify_tx.send(notification).unwrap();
+                                    Ok(())
+                                });
+                            let mut cleanup_proof = None;
+                            let result = run_frontend_backend_tune_session_worker(
+                                Arc::clone(&worker_runtime),
+                                &ctx,
+                                session,
+                                FrontendBackendKind::Px4CharDevice,
+                                Instant::now() + Duration::from_secs(2),
+                                frontend_id,
+                                generation,
+                                notifier,
+                                &mut cleanup_proof,
+                            );
+                            finish_frontend_worker_execution(
+                                &worker_runtime,
+                                &ctx,
+                                result,
+                                cleanup_proof,
+                            )
                         },
-                    );
-                    assert_eq!(stop_count, 1);
-                    assert_eq!(reports, 1);
-                    assert!(pump.is_none());
-                    assert!(pump_cleanup_failure.is_none());
-                    body_result
-                },
-            )
-            .unwrap();
-        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let ticket = workers.request_stop_for_join(
-            frontend_id,
-            FrontendWorkerKind::Tune,
-            FrontendWorkerCancelReason::StopRequested,
-        );
-        resume_tx.send(()).unwrap();
-        assert!(matches!(
-            ticket.complete(),
-            FrontendWorkerStopOutcome::Completed {
-                result: Ok(()),
-                cleanup_result: Ok(()),
-                ..
-            }
-        ));
-        assert!(!workers.has_cleanup_obligations());
-        workers
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                generation + 1,
-                |_| Ok(()),
-            )
-            .unwrap();
-        assert!(matches!(
-            workers
-                .request_stop_for_join(
+                    )
+                    .unwrap();
+
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                read_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let before = runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap();
+                assert!(!before.tune_lock_qualified);
+                let progress = before.active_live_pump_progress.unwrap();
+                assert!(progress.started && !progress.finished);
+                let ticket = workers.request_stop_for_join(
                     frontend_id,
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested,
-                )
-                .complete(),
-            FrontendWorkerStopOutcome::Completed {
-                result: Ok(()),
-                cleanup_result: Ok(()),
-                ..
+                );
+                resume_tx.send(()).unwrap();
+                let outcome = ticket.complete();
+                let actual_stops = stop_count.load(Ordering::Acquire);
+                let released_by_stop = stopped.swap(true, Ordering::AcqRel);
+                // 試験異常・STOP失敗でも模擬readerを解放して試験間に持ち越さない。
+                assert!(notify_rx.try_recv().is_err(), "取消し後のLOCKED通知は禁止");
+                if stop_fails {
+                    assert_eq!(actual_stops, 2);
+                    assert!(!released_by_stop);
+                    assert!(matches!(
+                        outcome,
+                        FrontendWorkerStopOutcome::Completed {
+                            result: Err(_),
+                            cleanup_result: Err(_),
+                            ..
+                        }
+                    ));
+                    assert!(workers.has_cleanup_obligations());
+                    assert!(workers
+                        .start(
+                            frontend_id,
+                            FrontendWorkerKind::Tune,
+                            generation + 1,
+                            |_| Ok(())
+                        )
+                        .is_err());
+                } else {
+                    assert_eq!(actual_stops, 1);
+                    assert!(released_by_stop);
+                    assert!(matches!(
+                        outcome,
+                        FrontendWorkerStopOutcome::Completed {
+                            result: Ok(()),
+                            cleanup_result: Ok(()),
+                            ..
+                        }
+                    ));
+                    assert!(!workers.has_cleanup_obligations());
+                    let after = runtime
+                        .lock()
+                        .unwrap()
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id)
+                        .unwrap();
+                    assert!(after
+                        .live_pump_reports
+                        .iter()
+                        .any(|record| record.generation == generation));
+                }
             }
-        ));
-        assert!(!workers.has_cleanup_obligations());
+        }
     }
 
     #[test]
@@ -4056,6 +4163,13 @@ fn run_frontend_backend_tune_session_worker(
         };
         match initial_outcome {
             FrontendLockWaitOutcome::Locked => {
+                #[cfg(test)]
+                if let Some((entered, resume)) =
+                    INITIAL_LOCK_TEST_BARRIER.with(|slot| slot.borrow_mut().take())
+                {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
                 let _ = observe_and_record_frontend_stream_id_list(
                     &runtime,
                     ctx,

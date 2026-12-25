@@ -99,6 +99,14 @@ pub struct FrontendBackendSession {
     partial_reception: FrontendIsdbtPartialReceptionRequirement,
     px4_channel_apply_result: Option<Px4ChannelApplyResult>,
     streaming_started: AtomicBool,
+    #[cfg(feature = "test-px4-session")]
+    test_io: Option<TestPx4SessionIo>,
+}
+
+#[cfg(feature = "test-px4-session")]
+struct TestPx4SessionIo {
+    reader: Box<dyn Fn() -> Box<dyn Read + Send> + Send + Sync>,
+    stop: Box<dyn Fn() -> Result<(), HalError> + Send + Sync>,
 }
 
 impl core::fmt::Debug for FrontendBackendSession {
@@ -118,6 +126,29 @@ impl core::fmt::Debug for FrontendBackendSession {
 }
 
 impl FrontendBackendSession {
+    /// ホスト回帰専用。実セッションのSTART/STOP状態管理を使い、物理I/Oだけを置換する。
+    #[cfg(feature = "test-px4-session")]
+    pub fn new_test_px4(
+        file: File,
+        reader: impl Fn() -> Box<dyn Read + Send> + Send + Sync + 'static,
+        stop: impl Fn() -> Result<(), HalError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind: FrontendBackendSessionKind::Px4 {
+                control_path: FrontendDevicePath::new("/dev/test-px4"),
+            },
+            file,
+            initial_signal_state: FrontendSignalState::Locked,
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            px4_channel_apply_result: None,
+            streaming_started: AtomicBool::new(false),
+            test_io: Some(TestPx4SessionIo {
+                reader: Box::new(reader),
+                stop: Box::new(stop),
+            }),
+        }
+    }
+
     pub fn open_and_submit(plan: &FrontendBackendTunePlan) -> Result<Self, HalError> {
         Self::open_and_submit_with_previous(plan, None)
     }
@@ -222,6 +253,10 @@ impl FrontendBackendSession {
             return Ok(());
         };
         self.start_streaming_after_lock_with(|| {
+            #[cfg(feature = "test-px4-session")]
+            if self.test_io.is_some() {
+                return Ok(());
+            }
             px4_streaming_ioctl(
                 control_path,
                 self.file.as_raw_fd(),
@@ -232,6 +267,10 @@ impl FrontendBackendSession {
     }
 
     pub fn observe_signal_state(&self) -> Result<FrontendSignalState, HalError> {
+        #[cfg(feature = "test-px4-session")]
+        if self.test_io.is_some() {
+            return Ok(FrontendSignalState::Locked);
+        }
         match &self.kind {
             FrontendBackendSessionKind::Px4 { control_path } => {
                 px4_signal_state_from_readback(read_px4_boolean(
@@ -306,6 +345,10 @@ impl FrontendBackendSession {
                 FrontendBackendSessionKind::Px4 { control_path },
                 FrontendLiveReaderDescriptorKind::Px4DuplicatedControlFd { .. },
             ) => {
+                #[cfg(feature = "test-px4-session")]
+                if let Some(test_io) = &self.test_io {
+                    return Ok((test_io.reader)());
+                }
                 let file = self.file.try_clone().map_err(|error| HalError::Io {
                     backend: "px4",
                     operation: "live reader fd複製",
@@ -352,12 +395,21 @@ impl FrontendBackendSession {
                 if !self.streaming_started() {
                     return Ok(());
                 }
-                let result = px4_streaming_ioctl(
-                    control_path,
-                    self.file.as_raw_fd(),
-                    PTX_STOP_STREAMING,
-                    "PTX_STOP_STREAMING",
-                );
+                let stop_ioctl = || {
+                    px4_streaming_ioctl(
+                        control_path,
+                        self.file.as_raw_fd(),
+                        PTX_STOP_STREAMING,
+                        "PTX_STOP_STREAMING",
+                    )
+                };
+                #[cfg(feature = "test-px4-session")]
+                let result = self
+                    .test_io
+                    .as_ref()
+                    .map_or_else(stop_ioctl, |io| (io.stop)());
+                #[cfg(not(feature = "test-px4-session"))]
+                let result = stop_ioctl();
                 if result.is_ok() {
                     self.streaming_started.store(false, Ordering::Release);
                 }
@@ -1194,6 +1246,8 @@ impl FrontendBackendTuneExecutor {
             streaming_started: AtomicBool::new(
                 self.streaming_state == BackendStreamingState::Started,
             ),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         })
     }
 }
@@ -1547,6 +1601,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
             streaming_started: AtomicBool::new(true),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         let (release, blocked) = mpsc::channel();
         let (entered, reading) = mpsc::channel();
@@ -1742,6 +1798,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         let mut starts = 0;
         session
@@ -1771,6 +1829,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         assert!(session.stop().is_ok());
         assert!(!session.streaming_started());
@@ -1836,6 +1896,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(1, path.clone());
         let error = session.open_live_reader(&descriptor).err().unwrap();
@@ -1869,6 +1931,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         let descriptor = FrontendLiveReaderDescriptor::px4_from_control_fd(1, path);
         let mut reader = session.open_live_reader(&descriptor).unwrap();
@@ -1886,6 +1950,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         assert!(session.stop().is_err());
         assert!(session.close().is_ok());
@@ -1902,6 +1968,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: Some(Px4ChannelApplyResult::PendingUnlocked),
             streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         assert!(matches!(
             session.start_streaming_after_lock(),
@@ -1926,6 +1994,8 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
             streaming_started: AtomicBool::new(true),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
         };
         assert!(session.close().is_err());
     }

@@ -18,3 +18,6 @@ maleicacid_tuner_hal2_domain_request = { package = "maleicacid-tuner-hal2-domain
 maleicacid_tuner_hal2_lnb = { package = "maleicacid-tuner-hal2-lnb-host-ci", path = "../lnb" }
 maleicacid_tuner_hal2_resource_ledger = { package = "maleicacid-tuner-hal2-resource-ledger-host-ci", path = "../resource_ledger" }
 static_assertions = "=1.1.0"
+
+[dev-dependencies]
+maleicacid_tuner_hal2_device = { package = "maleicacid-tuner-hal2-device-host-ci", path = "../device", features = ["test-px4-session"] }
