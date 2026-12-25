@@ -1531,7 +1531,7 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
-    fun initialEitAndOnlyReturningTunerCanTriggerRetry() {
+    fun onlyMandatoryInitialFilterAndReturningTunerCanTriggerRetry() {
         verifyRelevantReturn(eit = true)
         verifyRelevantReturn(eit = false, peer = UnrelatedPeer.NO_LEASE)
         verifyRelevantReturn(eit = false, receiverFailure = true)
@@ -1577,7 +1577,7 @@ class LiveProgramTuneTest {
             check(holder.onTune(TvContract.buildChannelUri(1L)))
             holderOwner.callControl(5_000L) {
                 val controller = ReflectionHelpers.getField<TunerController>(holder, "tunerController")
-                repeat(if (allocated) 2 else 3) {
+                repeat(if (allocated) 3 else 4) {
                     check(controller.openProgramMapFilter(TsPid(0x100 + it)).isOpen)
                 }
             }
@@ -1775,7 +1775,7 @@ class LiveProgramTuneTest {
                 }
                 if (n > 1 && oldSdk.fullClosed == 0) earlyRetry.set(true)
                 sdk.sectionFilterCapacityReached = {
-                    val denied = oldSdk.fullClosed == 0 && sdk.filters.size - before == (if (eit) 4 else 6)
+                    val denied = oldSdk.fullClosed == 0 && sdk.filters.size - before == (if (eit) 6 else 5)
                     if (denied) {
                         if (returnOnRefusal) refused.set(true)
                         seen +=
@@ -1836,7 +1836,12 @@ class LiveProgramTuneTest {
                 }
                 resumeNewTune.countDown()
             }
-            if (!returnOnRefusal) owner.callControl(5_000L) { check(attempts.get() == 1 && seen.size == 1) }
+            if (!returnOnRefusal) {
+                owner.callControl(5_000L) {
+                    check(attempts.get() == 1 && seen.size == 1)
+                    check((ReflectionHelpers.getField<Any?>(session, "filterRetry") != null) == !eit)
+                }
+            }
             if (empty != null) {
                 if (peer == UnrelatedPeer.STOP_FAILED) empty.retryReleaseIfPending()
                 resumeEmpty.countDown()
@@ -1844,7 +1849,7 @@ class LiveProgramTuneTest {
                 if (closesFiltersEarly) {
                     owner.callControl(5_000L) {
                         check(attempts.get() == 1 && !earlyRetry.get())
-                        check(ReflectionHelpers.getField<Any?>(session, "filterRetry") != null)
+                        check((ReflectionHelpers.getField<Any?>(session, "filterRetry") != null) == !eit)
                     }
                 } else {
                     runCatching { owner.callControl(5_000L) { Unit } }
@@ -1861,7 +1866,7 @@ class LiveProgramTuneTest {
                 if (!owner.isShutdown) owner.callControl(5_000L) { Unit }
             }
             val current = ReflectionHelpers.getField<ServiceKey?>(session, "currentService")
-            check(!earlyRetry.get() && attempts.get() == 2 && current == ServiceKey(4, 1, 2)) {
+            check(!earlyRetry.get() && attempts.get() == (if (eit) 1 else 2) && current == ServiceKey(4, 1, 2)) {
                 "選局失敗 eit=$eit peer=$peer deniedAfter=$seen attempts=${attempts.get()} " +
                     "earlyRetry=${earlyRetry.get()} shutdown=${owner.isShutdown} current=$current"
             }
@@ -1910,7 +1915,7 @@ class LiveProgramTuneTest {
             check(entered.await(5, TimeUnit.SECONDS))
             val refuse = AtomicBoolean(true)
             sdk.sectionFilterCapacityReached = {
-                if (sdk.filters.size == 6 && refuse.getAndSet(false)) {
+                if (sdk.filters.size == 5 && refuse.getAndSet(false)) {
                     openEntered.countDown()
                     check(resumeOpen.await(5, TimeUnit.SECONDS))
                     if (returnBeforeNull) {
