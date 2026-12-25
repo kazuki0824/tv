@@ -1533,8 +1533,8 @@ mod qg_object_lifecycle_tests {
             // 一時停止したスケジューリングを予約handle保持で再現する。
             delayed_release.push(pending);
         }
-        // objectは常に1つしかLive/Closingではないが、古い世代の予約は176件。
-        // 公開object数82 * 2を、live数だけの推定では上限証明できない。
+        // objectは常に1つしかLive/Closingではないが、古い世代の予約は204件。
+        // Frontendなしの公開object数96 * 2を、live数だけの推定では上限証明できない。
         let overflow = queue
             .reserve_pending([(
                 (object_id, AidlObjectGeneration((capacity + 1) as u64)),
