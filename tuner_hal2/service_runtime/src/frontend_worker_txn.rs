@@ -2130,12 +2130,18 @@ mod frontend_worker_body_completion_tests {
     }
 }
 
-fn stop_live_pump_after_worker_error(
+fn finish_live_pump_after_worker_body(
     live_pump: &mut Option<FrontendLivePumpOwner>,
     body_result: &mut Result<(), HalError>,
     pump_cleanup_failure: &mut Option<HalError>,
-    stop_streaming: impl FnOnce() -> Result<(), HalError>,
+    mut stop_streaming: impl FnMut() -> Result<(), HalError>,
+    record_report: impl FnOnce(FrontendLivePumpReport) -> Result<(), HalError>,
 ) {
+    if body_result.is_ok() {
+        *body_result =
+            stop_stream_then_join_live_pump(live_pump, pump_cleanup_failure, &mut stop_streaming)
+                .and_then(|report| report.map_or(Ok(()), record_report));
+    }
     if body_result.is_ok() {
         return;
     }
@@ -3321,67 +3327,215 @@ mod px4_stop_before_join_tests {
         }
     }
 
-    #[test]
-    fn worker_error_cleanup_retains_blocked_pump_when_stream_stop_fails() {
-        let stopped = Arc::new(AtomicBool::new(false));
+    fn start_blocked_pump(frontend_id: i32, stopped: &Arc<AtomicBool>) -> FrontendLivePumpOwner {
         let (started_tx, started_rx) = mpsc::channel();
-        let mut pump = Some(
-            FrontendLivePumpOwner::start(
-                FrontendLiveReaderDescriptor::px4_from_control_fd(
-                    1,
-                    FrontendDevicePath::new("/dev/test-px4"),
-                ),
-                Box::new(ReadUntilStreamingStopped {
-                    stopped: Arc::clone(&stopped),
-                    started: Some(started_tx),
-                }),
-                Box::new(DiscardPackets),
-            )
-            .unwrap(),
-        );
+        let pump = FrontendLivePumpOwner::start(
+            FrontendLiveReaderDescriptor::px4_from_control_fd(
+                frontend_id,
+                FrontendDevicePath::new("/dev/test-px4"),
+            ),
+            Box::new(ReadUntilStreamingStopped {
+                stopped: Arc::clone(stopped),
+                started: Some(started_tx),
+            }),
+            Box::new(DiscardPackets),
+        )
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let mut result = Err(HalError::Unsupported("worker body error"));
-        stop_live_pump_after_worker_error(&mut pump, &mut result, &mut None, || {
-            Err(HalError::Unsupported("STOP error"))
-        });
-        assert!(result.is_err());
-        assert!(
-            pump.is_some(),
-            "STOP失敗後に受信ownerを取り出してjoinしてはなりません"
+        pump
+    }
+
+    #[test]
+    fn worker_body_cleanup_retains_blocked_pump_when_stream_stop_fails() {
+        for initial_result in [Ok(()), Err(HalError::Unsupported("worker body error"))] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut pump = Some(start_blocked_pump(1, &stopped));
+            let expected_attempts = if initial_result.is_ok() { 2 } else { 1 };
+            let mut result = initial_result.clone();
+            let mut attempts = 0;
+            finish_live_pump_after_worker_body(
+                &mut pump,
+                &mut result,
+                &mut None,
+                || {
+                    attempts += 1;
+                    Err(HalError::Unsupported("STOP error"))
+                },
+                |_| panic!("停止失敗でpump報告を確定してはなりません"),
+            );
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(
+                result.as_ref().unwrap_err().primary_error(),
+                initial_result
+                    .as_ref()
+                    .err()
+                    .unwrap_or(&HalError::Unsupported("STOP error")),
+            );
+            assert!(
+                pump.is_some(),
+                "STOP失敗後に受信ownerを取り出してjoinしてはなりません"
+            );
+            assert!(!pump.as_ref().unwrap().progress().snapshot().finished);
+            let previous_error = result.clone();
+            finish_live_pump_after_worker_body(
+                &mut pump,
+                &mut result,
+                &mut None,
+                || {
+                    stopped.store(true, Ordering::Release);
+                    Ok(())
+                },
+                |_| panic!("操作失敗を通常のpump報告に変えてはなりません"),
+            );
+            assert!(pump.is_none());
+            assert_eq!(
+                result, previous_error,
+                "後片付け成功で元のworker失敗を成功へ変えません"
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_after_pump_start_before_initial_lock_reaps_before_replacement() {
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let frontend_id = 1;
+        let generation = 1;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let mut workers = FrontendWorkerRegistry::default();
+        workers
+            .start(
+                frontend_id,
+                FrontendWorkerKind::Tune,
+                generation,
+                move |ctx| {
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    let mut pump = Some(start_blocked_pump(frontend_id, &stopped));
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                    // 起動済みpumpを保持したまま初回ロック確定入口で取消しを観測する。
+                    assert!(!record_frontend_tune_lock_qualification(
+                        &runtime,
+                        &ctx,
+                        frontend_id,
+                        generation,
+                    )?);
+                    let mut body_result = Ok(());
+                    let mut pump_cleanup_failure = None;
+                    let mut stop_count = 0;
+                    let mut reports = 0;
+                    finish_live_pump_after_worker_body(
+                        &mut pump,
+                        &mut body_result,
+                        &mut pump_cleanup_failure,
+                        || {
+                            stop_count += 1;
+                            stopped.store(true, Ordering::Release);
+                            Ok(())
+                        },
+                        |report| {
+                            reports += 1;
+                            assert!(report.stopped_by_cancel || report.reached_eof);
+                            Ok(())
+                        },
+                    );
+                    assert_eq!(stop_count, 1);
+                    assert_eq!(reports, 1);
+                    assert!(pump.is_none());
+                    assert!(pump_cleanup_failure.is_none());
+                    body_result
+                },
+            )
+            .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let ticket = workers.request_stop_for_join(
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
         );
-        assert!(!pump.as_ref().unwrap().progress().snapshot().finished);
-        stop_live_pump_after_worker_error(&mut pump, &mut result, &mut None, || {
-            stopped.store(true, Ordering::Release);
-            Ok(())
-        });
-        assert!(pump.is_none());
-        assert!(
-            result.is_err(),
-            "後片付け成功で元のworker失敗を成功へ変えません"
+        resume_tx.send(()).unwrap();
+        assert!(matches!(
+            ticket.complete(),
+            FrontendWorkerStopOutcome::Completed {
+                result: Ok(()),
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+        assert!(!workers.has_cleanup_obligations());
+        workers
+            .start(
+                frontend_id,
+                FrontendWorkerKind::Tune,
+                generation + 1,
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            workers
+                .request_stop_for_join(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                    FrontendWorkerCancelReason::StopRequested,
+                )
+                .complete(),
+            FrontendWorkerStopOutcome::Completed {
+                result: Ok(()),
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+        assert!(!workers.has_cleanup_obligations());
+    }
+
+    #[test]
+    fn worker_body_cleanup_without_px4_stop_preserves_report_result() {
+        for report_result in [Ok(()), Err(HalError::Unsupported("pump report failure"))] {
+            let mut pump = Some(
+                FrontendLivePumpOwner::start(
+                    FrontendLiveReaderDescriptor::dvb_dvr_device(
+                        1,
+                        FrontendDevicePath::new("/dev/test-dvr"),
+                    ),
+                    Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+                    Box::new(DiscardPackets),
+                )
+                .unwrap(),
+            );
+            let mut result = Ok(());
+            let mut pump_cleanup_failure = None;
+            let mut reports = 0;
+            finish_live_pump_after_worker_body(
+                &mut pump,
+                &mut result,
+                &mut pump_cleanup_failure,
+                || Ok(()),
+                |_| {
+                    reports += 1;
+                    report_result.clone()
+                },
+            );
+            assert_eq!(reports, 1);
+            assert_eq!(result, report_result);
+            assert!(pump.is_none());
+            assert!(pump_cleanup_failure.is_none());
+        }
+
+        let mut result = Ok(());
+        finish_live_pump_after_worker_body(
+            &mut None,
+            &mut result,
+            &mut None,
+            || panic!("pump未起動ならSTOPを発行しません"),
+            |_| panic!("pump未起動なら報告はありません"),
         );
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
     fn stream_stop_precedes_blocked_reader_join_and_stop_failure_retains_owner() {
         let stopped = Arc::new(AtomicBool::new(false));
-        let (started_tx, started_rx) = mpsc::channel();
-        let mut pump = Some(
-            FrontendLivePumpOwner::start(
-                FrontendLiveReaderDescriptor::px4_from_control_fd(
-                    1,
-                    FrontendDevicePath::new("/dev/test-px4"),
-                ),
-                Box::new(ReadUntilStreamingStopped {
-                    stopped: Arc::clone(&stopped),
-                    started: Some(started_tx),
-                }),
-                Box::new(DiscardPackets),
-            )
-            .expect("pump started"),
-        );
-        started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("reader entered");
+        let mut pump = Some(start_blocked_pump(1, &stopped));
 
         let error = stop_stream_then_join_live_pump(&mut pump, &mut None, || {
             Err(HalError::Unsupported("stop error"))
@@ -4139,33 +4293,10 @@ fn run_frontend_backend_tune_session_worker(
                     })?,
             ));
         }
-        let completed_pump = if backend == FrontendBackendKind::Px4CharDevice {
-            stop_stream_then_join_live_pump(&mut live_pump, &mut pump_cleanup_failure, || {
-                ctx.observe_backend_stop(|| session.stop())
-            })?
-        } else {
-            live_pump
-                .take()
-                .map(|owner| {
-                    record_live_pump_join_result(owner.join_after_stop(), &mut pump_cleanup_failure)
-                })
-                .transpose()?
-        };
-        if let Some(report) = completed_pump {
-            let mut guard = lock_runtime(
-                &runtime,
-                "service runtime lock poisoned while recording stopped live pump report",
-            )?;
-            guard.frontend_txn().record_live_pump_report(
-                frontend_id,
-                generation,
-                report,
-                ctx.cancel_reason()?,
-            )?;
-        }
         Ok(())
     })();
-    stop_live_pump_after_worker_error(
+    // 初回ロック確定前の取消しなど、正常な早期終了でも既に起動したpumpを回収する。
+    finish_live_pump_after_worker_body(
         &mut live_pump,
         &mut body_result,
         &mut pump_cleanup_failure,
@@ -4175,6 +4306,18 @@ fn run_frontend_backend_tune_session_worker(
             } else {
                 Ok(())
             }
+        },
+        |report| {
+            let mut guard = lock_runtime(
+                &runtime,
+                "service runtime lock poisoned while recording stopped live pump report",
+            )?;
+            guard.frontend_txn().record_live_pump_report(
+                frontend_id,
+                generation,
+                report,
+                ctx.cancel_reason()?,
+            )
         },
     );
     // STOP失敗で未終了のpumpが残る場合は、sessionと共に既存worker slotへ退避する。
