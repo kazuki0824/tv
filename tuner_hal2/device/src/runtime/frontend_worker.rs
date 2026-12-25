@@ -897,6 +897,37 @@ impl FrontendWorkerRegistry {
         !self.slots.is_empty() || self.cleanup.iter().any(|(_, _, owner)| owner.is_pending())
     }
 
+    pub fn has_frontend_cleanup_obligations(
+        &mut self,
+        frontend_id: i32,
+        proven_generation: Option<u64>,
+    ) -> bool {
+        // detached/隔離回収義務はいかなる世代の証跡でも上書きしない。
+        if self
+            .cleanup
+            .iter()
+            .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
+        {
+            return true;
+        }
+        self.slots.iter_mut().any(|(key, slot)| {
+            if key.frontend_id != frontend_id {
+                return false;
+            }
+            if slot.quarantined_live_pump.get().is_some() {
+                return true;
+            }
+            if let Some(completed) = slot.completed_result() {
+                let pending = completed.0.cleanup_result.is_err();
+                // 受付・診断は既存の終端経路が引き続き所有する。
+                slot.pending_completed = Some(completed);
+                return pending;
+            }
+            // 終端通知済みの現世代はworkerが戻る直前でも物理回収証跡を受理済み。
+            Some(slot.generation) != proven_generation
+        })
+    }
+
     fn issue_cleanup(
         key: FrontendWorkerKey,
         generation: u64,

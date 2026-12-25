@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use maleicacid_tuner_hal2_common::os_abi::{
@@ -14,7 +14,7 @@ use maleicacid_tuner_hal2_common::os_abi::{
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FrontendBackendKind, FrontendDevicePath,
     FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest, HalError,
-    HalErrorDetail, HalInternalKind, HalInvalidArgumentKind,
+    HalErrorDetail, HalInternalKind, HalInvalidArgumentKind, PoisonTrackedMutex, RuntimeLockKind,
 };
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
@@ -37,8 +37,17 @@ use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 
 /// PX4のopen file descriptionをfrontendの選局sessionとLNB給電で共有する。
 /// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命だけを管理する。
-#[derive(Clone, Debug, Default)]
-pub struct Px4ControlFd(Arc<Mutex<Px4ControlFdState>>);
+#[derive(Clone, Debug)]
+pub struct Px4ControlFd(Arc<PoisonTrackedMutex<Px4ControlFdState>>);
+
+impl Default for Px4ControlFd {
+    fn default() -> Self {
+        Self(Arc::new(PoisonTrackedMutex::new(
+            Px4ControlFdState::default(),
+            RuntimeLockKind::Px4ControlFd,
+        )))
+    }
+}
 
 #[derive(Debug, Default)]
 struct Px4ControlFdState {
@@ -86,12 +95,7 @@ impl Eq for Px4ControlFd {}
 
 impl Px4ControlFd {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Px4ControlFdState>, HalError> {
-        self.0.lock().map_err(|_| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "PX4 control FD lock poisoned",
-            )
-        })
+        self.0.lock().map_err(HalError::LockPoisoned)
     }
 
     fn open_worker(
@@ -1666,6 +1670,32 @@ mod tests {
             request,
         );
         FrontendBackendTuneExecutor::open(plan, None).unwrap()
+    }
+
+    #[test]
+    fn px4_control_fd_poison_keeps_typed_identity_and_count() {
+        let control = Px4ControlFd::default();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = control.lock().unwrap();
+            panic!("inject control FD poison");
+        });
+        let first = control.has_active_worker().unwrap_err();
+        assert!(matches!(first, HalError::LockPoisoned(p)
+            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 1));
+        let outcome = control.apply_voltage(
+            FrontendLnbVoltage::Voltage15V,
+            || panic!("poisoned FD must not open"),
+            |_| panic!("poisoned FD must not apply"),
+        );
+        assert!(
+            matches!(outcome, FrontendBackendLnbApplyOutcome::Rejected(HalError::LockPoisoned(p))
+            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 2)
+        );
+        assert!(matches!(
+            control.open_worker(|| panic!("poisoned FD must not open")),
+            Err(HalError::LockPoisoned(p))
+                if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 3
+        ));
     }
 
     #[test]

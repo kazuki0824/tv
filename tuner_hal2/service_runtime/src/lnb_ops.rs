@@ -363,7 +363,7 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
 }
 
 #[cfg(test)]
-mod wp_r11_lnb_apply_tests {
+pub(crate) mod wp_r11_lnb_apply_tests {
     use crate::boot::TunerServiceRuntime;
     use crate::registry::{
         FrontendCapabilitySnapshot, FrontendRegistryEntry, FrontendRuntimeId,
@@ -374,7 +374,7 @@ mod wp_r11_lnb_apply_tests {
     use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
     use maleicacid_tuner_hal2_lnb::{LnbElectricalState, LnbRuntimeState};
 
-    fn runtime_with_lnb(profile: LnbRegistryProfile) -> TunerServiceRuntime {
+    pub(crate) fn runtime_with_lnb(profile: LnbRegistryProfile) -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
         runtime
             .registry_mut_for_test()

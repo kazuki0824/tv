@@ -839,7 +839,29 @@ fn transfer_frontend_replacement_wait_failure(
                 terminal_error,
             );
         })),
-        completion_action: Box::new(move |_runtime, outcomes, terminal_acceptance| {
+        completion_action: Box::new(move |runtime, outcomes, terminal_acceptance| {
+            // 公開開始要求は既に失敗済みでも、旧workerの物理回収成功後は
+            // fenceした世代の固定給電だけを解放する。新しい操作・公開電圧は既存判定が保護する。
+            let terminal_acceptance = terminal_acceptance.and_then(|()| {
+                if outcomes.iter().all(|(_, outcome)| {
+                    matches!(
+                        outcome,
+                        FrontendWorkerStopOutcome::NotRunning
+                            | FrontendWorkerStopOutcome::Completed {
+                                cleanup_result: Ok(()),
+                                ..
+                            }
+                            | FrontendWorkerStopOutcome::BackendSubmitFailed { .. }
+                    ) && frontend_worker_stop_failure(outcome).is_none()
+                }) {
+                    FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                        runtime,
+                        crate::registry::FrontendRuntimeId(target.frontend_id()),
+                        generation,
+                    )?;
+                }
+                Ok(())
+            });
             if let Err(error) = record_aborted_frontend_replacement_after_reap(
                 cleanup_diagnostic_sink,
                 target,
@@ -8547,6 +8569,152 @@ mod scan_contract_tests {
             }
             FrontendWorkerStopWaitOutcome::Failed { error, .. } => {
                 panic!("preserved stop ticket failed after release: {error:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn aborted_replacement_reap_releases_only_proven_current_fixed_power() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbElectricalState, LnbVoltage};
+
+        for replacement_kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for (cleanup_failed, newer_generation, public_voltage) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap();
+                if public_voltage {
+                    let prepared = registry
+                        .prepare_public_lnb_voltage_apply(
+                            lnb_id,
+                            LnbElectricalState {
+                                voltage: LnbVoltage::Voltage15V,
+                                ..LnbElectricalState::safe()
+                            },
+                        )
+                        .unwrap();
+                    registry
+                        .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                }
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                start_frontend_worker_fixture(
+                    &mut service,
+                    frontend_id.0,
+                    FrontendWorkerKind::Tune,
+                    0,
+                    move |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        FrontendWorkerCompletion {
+                            result: Ok(()),
+                            cleanup_result: if cleanup_failed {
+                                Err(HalError::Unsupported("old worker cleanup failed"))
+                            } else {
+                                Ok(())
+                            },
+                        }
+                    },
+                )
+                .unwrap();
+                started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                service
+                    .frontend_txn()
+                    .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                    .unwrap();
+                let tickets = FrontendWorkerReaperTicketGroup::new(vec![
+                    (
+                        FrontendWorkerKind::Tune,
+                        service.frontend_txn().request_worker_stop_for_join(
+                            frontend_id.0,
+                            FrontendWorkerKind::Tune,
+                            FrontendWorkerCancelReason::SupersededByNewRequest,
+                        ),
+                    ),
+                    (
+                        FrontendWorkerKind::Scan,
+                        service.frontend_txn().request_worker_stop_for_join(
+                            frontend_id.0,
+                            FrontendWorkerKind::Scan,
+                            FrontendWorkerCancelReason::SupersededByNewRequest,
+                        ),
+                    ),
+                ]);
+                let runtime = Arc::new(Mutex::new(service));
+                let sink = runtime
+                    .lock()
+                    .unwrap()
+                    .frontend_worker_cleanup_diagnostic_sink();
+                let reaper = FrontendWorkerReaperHandle::start(
+                    Arc::downgrade(&runtime),
+                    2,
+                    Duration::from_millis(20),
+                    sink.clone(),
+                )
+                .unwrap();
+                let reservation = reaper
+                    .reserve_replacement(frontend_id.0, replacement_kind)
+                    .unwrap();
+                transfer_frontend_replacement_wait_failure(
+                    &runtime,
+                    &reaper,
+                    reservation,
+                    FrontendWorkerCleanupTarget::frontend(frontend_id.0),
+                    replacement_kind,
+                    1,
+                    Vec::new(),
+                    tickets,
+                    sink,
+                    Instant::now(),
+                    HalError::Unsupported("replacement timed out"),
+                );
+                {
+                    let mut guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        Some(lnb_id)
+                    );
+                    if newer_generation {
+                        guard
+                            .frontend_txn()
+                            .fence_frontend_worker_replacement_generation(frontend_id.0, 2)
+                            .unwrap();
+                    }
+                }
+                release_tx.send(()).unwrap();
+                reaper
+                    .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                    .unwrap();
+                let guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                    if cleanup_failed || newer_generation { Some(lnb_id) } else { None },
+                    "replacement_kind={replacement_kind:?}, cleanup_failed={cleanup_failed}, newer_generation={newer_generation}, public_voltage={public_voltage}"
+                );
+                if public_voltage {
+                    assert_eq!(
+                        guard
+                            .registry()
+                            .lnb_runtime(lnb_id)
+                            .unwrap()
+                            .registry_state()
+                            .voltage,
+                        LnbVoltage::Voltage15V
+                    );
+                }
             }
         }
     }

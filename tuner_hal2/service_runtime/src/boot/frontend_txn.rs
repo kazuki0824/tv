@@ -1044,6 +1044,16 @@ impl<'a> FrontendTxn<'a> {
             .start_with_prepared_submit(ticket, job)
     }
 
+    pub(crate) fn has_frontend_cleanup_obligations(
+        &mut self,
+        frontend_id: i32,
+        proven_generation: Option<u64>,
+    ) -> bool {
+        self.runtime
+            .frontend_workers
+            .has_frontend_cleanup_obligations(frontend_id, proven_generation)
+    }
+
     pub(crate) fn request_worker_stop_for_join(
         &mut self,
         frontend_id: i32,
