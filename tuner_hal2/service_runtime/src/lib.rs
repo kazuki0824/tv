@@ -3204,6 +3204,73 @@ mod tests {
         let input = record.frontend_input.expect("復号前の入力ヘッダー");
         assert_eq!(input.pid.to_i32_for_aidl_boundary(), 200);
         assert_eq!((input.cc, input.tei, input.tsc), (2, false, 2));
+
+        // 実frontend入口の復号前後で異なる値を使い、観測の取り違えを検出する。
+        use maleicacid_tuner_hal2_demux::{PesDropReason, PesHeaderError, PesPrefixObservation};
+        let mut packet = scrambled_payload_packet(200);
+        packet[1] |= 0x40;
+        packet[3] = 0x13;
+        packet[4..14].copy_from_slice(&[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+        multi2_encrypt_payload(
+            &mut packet[4..],
+            key_slot
+                .key_for(maleicacid_tuner_hal2_descrambler::KeyParity::Even)
+                .unwrap(),
+        );
+        packet[3] = 0x93;
+        let reports = runtime
+            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
+            .unwrap();
+        let boundary = reports[0]
+            .diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                PipelineDiagnostic::PesAssemblerDrop {
+                    reason: PesDropReason::MalformedPes(PesHeaderError::StartCodePrefix),
+                    boundary,
+                    ..
+                } => *boundary,
+                _ => None,
+            })
+            .expect("復号後のPES破棄境界診断");
+        let history = runtime.packet_pipeline_diagnostics();
+        let record = history.records().iter().find(|record| matches!(
+            record.diagnostic,
+            PipelineDiagnostic::PesAssemblerDrop { boundary: Some(observed), .. } if observed == boundary
+        )).expect("同じ境界診断の履歴");
+        let input = boundary.detected.input;
+        let processed = boundary.detected.processed;
+        let outer = record.frontend_input.unwrap();
+        assert_eq!(boundary.start, Some(boundary.detected));
+        assert!(boundary.next_start.is_none());
+        assert_eq!(input.tsc, 2);
+        assert_eq!(input.clear_start_prefix, PesPrefixObservation::NotExamined);
+        assert_eq!(processed.tsc, 0);
+        assert_eq!(processed.clear_start_prefix, PesPrefixObservation::Invalid);
+        assert_eq!(input.payload_offset, Some(4));
+        assert_eq!(processed.payload_offset, input.payload_offset);
+        assert_eq!(
+            (
+                outer.pid,
+                outer.cc,
+                outer.tei,
+                outer.pusi,
+                outer.discontinuity,
+                outer.tsc
+            ),
+            (
+                input.pid,
+                input.cc,
+                input.tei,
+                input.pusi,
+                input.discontinuity,
+                input.tsc
+            ),
+        );
+        assert_eq!(input.cc, 3);
+        assert_eq!(processed.cc, 3);
+        assert_eq!(input.pid, processed.pid);
+        assert!(input.pusi && processed.pusi);
     }
 
     #[test]

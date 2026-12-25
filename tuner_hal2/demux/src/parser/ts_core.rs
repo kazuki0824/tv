@@ -357,6 +357,23 @@ fn reached_short_pes_length(bytes: &[u8]) -> bool {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_PES_PAYLOAD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_failed_next_pes_payload_reservation_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_NEXT_PES_PAYLOAD_RESERVATION.set(self.0);
+        }
+    }
+    let _restore = Restore(FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(true));
+    run()
+}
+
 impl PesAssembler {
     #[cfg(test)]
     pub fn push(
@@ -452,10 +469,12 @@ impl PesAssembler {
                     return out;
                 }
                 PesHeaderParseStatus::Complete(_) => {
-                    let next_start = self.next_start_observation.take();
+                    // 旧PESの完了割当が失敗しても、次の開始情報を破棄診断まで残す。
+                    let next_start = self.next_start_observation;
                     if let Some(packet) = self.take_completed() {
                         out.push(packet);
                     }
+                    self.next_start_observation = None;
                     self.pid = Some(pid);
                     self.start_observation = next_start;
                     self.buf = header;
@@ -580,7 +599,11 @@ impl PesAssembler {
         }
         let payload_bytes = &raw_bytes[summary.payload_offset.min(raw_bytes.len())..];
         let mut payload = Vec::new();
-        if payload.try_reserve_exact(payload_bytes.len()).is_err() {
+        #[cfg(test)]
+        let force_failure = FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(false);
+        #[cfg(not(test))]
+        let force_failure = false;
+        if force_failure || payload.try_reserve_exact(payload_bytes.len()).is_err() {
             self.reset_with_drop(PesDropReason::AllocationFailed);
             return None;
         }

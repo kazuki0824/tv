@@ -3544,6 +3544,92 @@ mod pes_observation_tests {
     }
 
     #[test]
+    fn old_pes_allocation_failure_preserves_next_start_boundary_and_delivery() {
+        use crate::ts_core::with_failed_next_pes_payload_reservation_for_test;
+
+        for split in [false, true] {
+            let mut outcomes = Vec::new();
+            for enabled in [false, true] {
+                let old = packet(0x100, 3, true, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55]);
+                let valid = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64];
+                let mut pipeline = PacketPipeline::default();
+                assert!(feed(&mut pipeline, 1, &old, enabled).diagnostics.is_empty());
+                if split {
+                    let next = packet(0x100, 4, true, &valid[..2]);
+                    assert!(feed(&mut pipeline, 1, &next, enabled)
+                        .diagnostics
+                        .is_empty());
+                }
+                let detected_cc = if split { 5 } else { 4 };
+                let tail = packet(
+                    0x100,
+                    detected_cc,
+                    !split,
+                    if split { &valid[2..] } else { &valid },
+                );
+                let mut report = with_failed_next_pes_payload_reservation_for_test(|| {
+                    feed(&mut pipeline, 1, &tail, enabled)
+                });
+                let observation = report
+                    .diagnostics
+                    .iter_mut()
+                    .find_map(|entry| match entry {
+                        PipelineDiagnostic::PesAssemblerDrop {
+                            reason: PesDropReason::AllocationFailed,
+                            boundary,
+                            ..
+                        } => Some(boundary.take()),
+                        _ => None,
+                    })
+                    .expect("旧PESの割当失敗診断");
+                if enabled {
+                    let observation = observation.unwrap();
+                    assert_eq!(observation.start.unwrap().input.cc, 3);
+                    assert_eq!(observation.next_start.unwrap().input.cc, 4);
+                    assert_eq!(observation.detected.input.cc, detected_cc);
+                } else {
+                    assert!(observation.is_none());
+                }
+                assert!(report.generated_events.iter().any(|event| matches!(
+                    event,
+                    PipelineGeneratedEvent::PesPacketReady { packet, .. } if packet.raw_bytes == valid
+                )));
+                // 次のPESは配送済みなので、以降の破棄に旧開始・次開始を持ち越さない。
+                let bad = packet(
+                    0x100,
+                    detected_cc + 1,
+                    true,
+                    &[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x55],
+                );
+                let mut next = feed(&mut pipeline, 1, &bad, enabled);
+                let new_boundary = next
+                    .diagnostics
+                    .iter_mut()
+                    .find_map(|entry| match entry {
+                        PipelineDiagnostic::PesAssemblerDrop {
+                            reason:
+                                PesDropReason::MalformedPes(crate::PesHeaderError::StartCodePrefix),
+                            boundary,
+                            ..
+                        } => Some(boundary.take()),
+                        _ => None,
+                    })
+                    .expect("次の異常の破棄診断");
+                if enabled {
+                    let observed = new_boundary.unwrap();
+                    assert_eq!(observed.start, Some(observed.detected));
+                    assert!(observed.next_start.is_none());
+                    assert_eq!(observed.detected.input.cc, detected_cc + 1);
+                } else {
+                    assert!(new_boundary.is_none());
+                }
+                outcomes.push((report, next));
+            }
+            assert_eq!(outcomes[0], outcomes[1]);
+        }
+    }
+
+    #[test]
     fn encrypted_or_error_marked_header_does_not_classify_content() {
         let mut raw = packet(0x100, 0, true, &[0, 0, 1]);
         for flag in [0x80, 0x00] {
