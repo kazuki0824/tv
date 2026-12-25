@@ -253,8 +253,10 @@ class SetupScanProgressTest {
     fun cancellationWhileStartingFiltersStopsAtTheCurrentFilterAndReleasesAllObjects() {
         val candidate = JapanIsdbScanPlan.isdbtUhf13To62().first()
         verifyFilterCancellation(candidate, 1)
-        // TDTとTOTは一つのPIDに対して二つのFilterを確保してから順に開始する。
+        // TDT/TOTはEITに先行し、両方を確保してから順に開始する。
+        verifyFilterCancellation(candidate, 5)
         verifyFilterCancellation(candidate, 6)
+        verifyFilterCancellation(candidate, 7)
     }
 
     private fun verifyFilterCancellation(
@@ -275,7 +277,7 @@ class SetupScanProgressTest {
                 val result = scan.startInitialScan(listOf(candidate))
                 check(result.terminal.outcome == ChannelScanController.ScanTerminalOutcome.CANCELLED)
                 check(tuner.requested.size == 1 && starts == cancelAt)
-                check(tuner.filters.size == if (cancelAt == 6) 7 else cancelAt)
+                check(tuner.filters.size == if (cancelAt == 5) 6 else cancelAt)
                 check(tuner.filters.all { Shadow.extract<NativeFilter>(it).closes == 1 })
             }
             check(sdk.fullClosed == 1 && sdk.filters.all { Shadow.extract<NativeFilter>(it).closes == 1 })
