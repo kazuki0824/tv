@@ -421,13 +421,13 @@ class RealTsHalSiIntegrationTest {
         replay(tuner, owner, listOf(pat))
         assertFalse(pid in handles(tuner))
 
-        for (limitReached in listOf(true, false)) {
+        for (reportedLimitReached in listOf(true, false)) {
             dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
             val generation = tune()
             val eit = filters(tuner).getValue(TsPid.EIT).single()
             val attempts = AtomicInteger()
             try {
-                if (limitReached) sdk.sectionFilterCount = 7
+                if (reportedLimitReached) sdk.sectionFilterCount = 7
                 sdk.sectionFilterCapacityReached = {
                     attempts.incrementAndGet()
                     true
@@ -435,7 +435,8 @@ class RealTsHalSiIntegrationTest {
                 replay(tuner, owner, List(3) { pat })
                 assertFalse(pid in handles(tuner))
                 assertTrue(eit === filters(tuner)[TsPid.EIT]?.singleOrNull())
-                assertEquals(if (limitReached) 0 else 1, attempts.get())
+                // 公開能力は空き枠ではなく、実open拒否でのみ先行取得を見送る。
+                assertEquals(1, attempts.get())
             } finally {
                 sdk.sectionFilterCount = 8
                 sdk.sectionFilterCapacityReached = { false }
