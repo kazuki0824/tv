@@ -368,6 +368,7 @@ impl TunerServiceRuntime {
         scan_mode: Option<FrontendScanMode>,
     ) -> Result<FrontendRegistryEntry, HalError> {
         let entry = self
+            .query()
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",
@@ -383,6 +384,7 @@ impl TunerServiceRuntime {
         request: &FrontendTuneRequest,
     ) -> Result<FrontendRegistryEntry, HalError> {
         let entry = self
+            .query()
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",

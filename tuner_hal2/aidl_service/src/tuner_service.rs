@@ -713,6 +713,7 @@ impl ITuner for TunerAidlService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::Result::Result as TunerResult;
     use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
     use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, RuntimeOwnerRelation};
 
@@ -1186,7 +1187,15 @@ mod tests {
                 .unwrap();
         }
         let filter = FilterAidlObject::new(handle, service.context.clone()).unwrap();
-        assert!(filter.configureIpCid(-1).is_err());
+        for cid in [i32::MIN, -1, 0, 1, i32::MAX] {
+            assert_eq!(
+                filter
+                    .configureIpCid(cid)
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::UNAVAILABLE.0
+            );
+        }
     }
 
     #[test]
@@ -1213,7 +1222,15 @@ mod tests {
         }
         let filter = FilterAidlObject::new(handle, service.context.clone()).unwrap();
         assert!(filter.configureMonitorEvent(0).is_ok());
-        assert!(filter.configureMonitorEvent(1).is_err());
+        for mask in [i32::MIN, -1, 1, i32::MAX] {
+            assert_eq!(
+                filter
+                    .configureMonitorEvent(mask)
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::UNAVAILABLE.0
+            );
+        }
     }
 
     #[test]
