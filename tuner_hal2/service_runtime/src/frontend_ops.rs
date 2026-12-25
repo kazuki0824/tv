@@ -180,7 +180,7 @@ impl FrontendFixedPowerPreparation {
 #[derive(Clone, Copy)]
 enum FixedPowerRelease {
     Generation(u64),
-    BeginFailure,
+    BeginFailure(Option<u64>),
     Close,
 }
 
@@ -188,7 +188,7 @@ impl FixedPowerRelease {
     fn matches_generation(self, generation: u64) -> bool {
         match self {
             Self::Generation(expected) => expected == generation,
-            Self::BeginFailure | Self::Close => true,
+            Self::BeginFailure(_) | Self::Close => true,
         }
     }
 }
@@ -634,6 +634,16 @@ impl FrontendTuneScanTxn {
                     }
                     (snapshot.generation, frontend.px4_control_fd())
                 };
+                // 開始失敗だけでは旧workerの物理回収は証明されない。
+                // 回収義務が残る間は保持し、遅延回収の完了入口から再判定する。
+                if let FixedPowerRelease::BeginFailure(proven_generation) = release {
+                    if guard.frontend_txn().has_frontend_cleanup_obligations(
+                        frontend_id.0,
+                        proven_generation.filter(|proven| *proven == generation),
+                    ) {
+                        return Ok(());
+                    }
+                }
                 if guard
                     .registry_mut()
                     .defer_fixed_power_release_if_preparing(frontend_id, generation)
@@ -664,21 +674,33 @@ impl FrontendTuneScanTxn {
                 if guard.registry().frontend_fixed_power_lnb(frontend_id) != Some(lnb_id) {
                     return Ok(());
                 }
-                let operation_is_terminal = guard
+                let operation_snapshot = guard
                     .registry()
                     .frontend_runtime(frontend_id)
-                    .map(|frontend| {
-                        let snapshot = frontend.snapshot();
-                        matches!(
-                            snapshot.state,
-                            FrontendRuntimeState::Idle
-                                | FrontendRuntimeState::Closing
-                                | FrontendRuntimeState::Failed
-                        ) && release.matches_generation(snapshot.generation)
-                    })
-                    .unwrap_or(true);
-                if !operation_is_terminal {
-                    return Ok(());
+                    .map(|frontend| frontend.snapshot());
+                if let Some(snapshot) = &operation_snapshot {
+                    if !matches!(
+                        snapshot.state,
+                        FrontendRuntimeState::Idle
+                            | FrontendRuntimeState::Closing
+                            | FrontendRuntimeState::Failed
+                    ) || !release.matches_generation(snapshot.generation)
+                    {
+                        return Ok(());
+                    }
+                }
+                if let FixedPowerRelease::BeginFailure(proven_generation) = release {
+                    let proven_generation = proven_generation.filter(|proven| {
+                        operation_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.generation == *proven)
+                    });
+                    if guard
+                        .frontend_txn()
+                        .has_frontend_cleanup_obligations(frontend_id.0, proven_generation)
+                    {
+                        return Ok(());
+                    }
                 }
                 let state_is_safe = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     matches!(
@@ -805,9 +827,11 @@ impl FrontendTuneScanTxn {
                     }
                     Ok(())
                 }
-                Err(_) => {
-                    Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::BeginFailure)
-                }
+                Err(_) => Self::release_fixed_power(
+                    runtime,
+                    frontend_id,
+                    FixedPowerRelease::BeginFailure(deferred_generation),
+                ),
             }
         })();
         match (result, cleanup) {
@@ -1133,6 +1157,177 @@ mod terminal_tests {
             assert_eq!(event.frontend_id(), 1);
             assert_eq!(event.owner_generation(), 7);
             assert_eq!(event.into_terminal_result(), terminal);
+        }
+    }
+}
+
+#[cfg(test)]
+mod fixed_power_begin_tests {
+    use super::*;
+    use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+    use crate::registry::LnbRegistryProfile;
+    use crate::tests::start_frontend_worker_fixture;
+    use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+    use maleicacid_tuner_hal2_lnb::{
+        LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
+    };
+
+    #[test]
+    fn failed_begin_honors_deferred_current_terminal_cleanup_before_worker_returns() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let frontend_id = FrontendRuntimeId(1);
+            let lnb_id = LnbRuntimeId(10001);
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                .unwrap();
+            registry.reserve_fixed_power_begin(frontend_id).unwrap();
+
+            let runtime = Arc::new(Mutex::new(service));
+            let worker_runtime = runtime.clone();
+            let (terminal_tx, terminal_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            start_frontend_worker_fixture(
+                &mut runtime.lock().unwrap(),
+                frontend_id.0,
+                kind,
+                0,
+                move |_| {
+                    FrontendTuneScanTxn::accept_worker_terminal(
+                        &worker_runtime,
+                        FrontendWorkerTerminalEvent::new(
+                            frontend_id.0,
+                            0,
+                            kind,
+                            WorkerTerminalResult::Normal(()),
+                            true,
+                        ),
+                    )
+                    .unwrap();
+                    terminal_tx.send(()).unwrap();
+                    done_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            terminal_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let primary = HalError::Unsupported("begin failed before replacing terminal worker");
+            assert_eq!(
+                FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    &runtime,
+                    FrontendFixedPowerPreparation {
+                        frontend_id,
+                        fixed_power: true
+                    },
+                    Err(primary.clone())
+                ),
+                Err(primary)
+            );
+            let ticket = {
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                guard.frontend_txn().request_worker_stop_for_join(
+                    frontend_id.0,
+                    kind,
+                    FrontendWorkerCancelReason::StopRequested,
+                )
+            };
+            done_tx.send(()).unwrap();
+            assert!(matches!(
+                ticket.complete(),
+                FrontendWorkerStopOutcome::Completed {
+                    cleanup_result: Ok(()),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_begin_keeps_fixed_power_until_old_worker_cleanup_is_proven() {
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for cleanup_failed in [false, true] {
+                let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let registry = runtime.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap();
+                let prepared = registry
+                    .prepare_lnb_state_apply(
+                        lnb_id,
+                        LnbElectricalState {
+                            voltage: LnbVoltage::Voltage15V,
+                            ..LnbElectricalState::safe()
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                registry.reserve_fixed_power_begin(frontend_id).unwrap();
+                let error = HalError::Unsupported("injected old worker stop failure");
+                let old_error = error.clone();
+                start_frontend_worker_fixture(&mut runtime, frontend_id.0, kind, 0, move |_| {
+                    FrontendWorkerCompletion {
+                        result: Ok(()),
+                        cleanup_result: if cleanup_failed {
+                            Err(old_error)
+                        } else {
+                            Ok(())
+                        },
+                    }
+                })
+                .unwrap();
+                runtime
+                    .frontend_txn()
+                    .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                    .unwrap();
+                let outcome = runtime
+                    .frontend_txn()
+                    .request_worker_stop_for_join(
+                        frontend_id.0,
+                        kind,
+                        FrontendWorkerCancelReason::SupersededByNewRequest,
+                    )
+                    .complete();
+                assert!(
+                    matches!(outcome, FrontendWorkerStopOutcome::Completed { cleanup_result, .. } if cleanup_result.is_err() == cleanup_failed)
+                );
+                let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
+                let result = FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    &runtime,
+                    FrontendFixedPowerPreparation {
+                        frontend_id,
+                        fixed_power: true,
+                    },
+                    Err(error.clone()),
+                );
+                let guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                    Some(lnb_id)
+                );
+                if cleanup_failed {
+                    // 回収義務が残る間は /dev/null へのOFF ioctlに到達しない。
+                    assert_eq!(result, Err(error));
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                } else {
+                    // 回収成功ならOFFを実行し、実ioctl失敗により隔離状態とleaseを保持する。
+                    assert!(matches!(result, Err(HalError::ComposedFailure { .. })));
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                        LnbRuntimeState::Quarantined
+                    );
+                }
+            }
         }
     }
 }
