@@ -7,8 +7,8 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntime, LnbRuntimeState,
-    LnbTone as RuntimeLnbTone, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
+    LnbFailureRecord, LnbFailureStep, LnbRuntime, LnbRuntimeState, LnbTone as RuntimeLnbTone,
+    LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
 };
 
 use super::TunerServiceRuntime;
@@ -361,7 +361,6 @@ impl<'a> LnbMutationContext<'a> {
     pub(crate) fn prepare_lnb_lifecycle_close(
         &mut self,
         lnb_id: i32,
-        _reason: LnbLifecycleReason,
     ) -> Result<PreparedLnbLifecycleClose, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().lnb(lnb_key).is_none() {
