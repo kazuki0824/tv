@@ -4,7 +4,6 @@ pub use poison_lock::{LockPoisonDiagnostic, PoisonTrackedMutex, RuntimeLockKind}
 
 #[cfg(test)]
 mod failure_injection_tests;
-use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -143,7 +142,6 @@ pub struct TsPacketBufferDrain {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TsPacketCompletionBuffer {
     buf: Vec<u8>,
-    completed: VecDeque<[u8; TS_PACKET_SIZE]>,
     malformed_bytes: u64,
     malformed_bytes_saturated: bool,
     resync_required: bool,
@@ -190,6 +188,7 @@ impl TsPacketCompletionBuffer {
 
     pub fn push(&mut self, data: &[u8]) -> TsPacketBufferDrain {
         self.buf.extend_from_slice(data);
+        let mut packets = Vec::new();
         let mut malformed_bytes = 0usize;
         let mut local_malformed_saturated = false;
         loop {
@@ -228,7 +227,7 @@ impl TsPacketCompletionBuffer {
             let mut packet = [0u8; TS_PACKET_SIZE];
             packet.copy_from_slice(&self.buf[..TS_PACKET_SIZE]);
             self.buf.drain(..TS_PACKET_SIZE);
-            self.completed.push_back(packet);
+            packets.push(packet);
         }
         if malformed_bytes > 0 {
             self.add_malformed_bytes(malformed_bytes);
@@ -236,43 +235,14 @@ impl TsPacketCompletionBuffer {
         if local_malformed_saturated {
             self.malformed_bytes_saturated = true;
         }
-        let packets = self.drain_completed(usize::MAX);
         TsPacketBufferDrain {
             packets,
             malformed_bytes,
         }
     }
 
-    pub fn push_limited(&mut self, data: &[u8], max_packets: usize) -> TsPacketBufferDrain {
-        let drain = self.push(data);
-        if drain.packets.len() <= max_packets {
-            return drain;
-        }
-        let mut packets = drain.packets;
-        let pending = packets.split_off(max_packets);
-        for packet in pending.into_iter().rev() {
-            self.completed.push_front(packet);
-        }
-        TsPacketBufferDrain {
-            packets,
-            malformed_bytes: drain.malformed_bytes,
-        }
-    }
-
-    pub fn drain_completed(&mut self, max_packets: usize) -> Vec<[u8; TS_PACKET_SIZE]> {
-        let mut packets = Vec::new();
-        while packets.len() < max_packets {
-            let Some(packet) = self.completed.pop_front() else {
-                break;
-            };
-            packets.push(packet);
-        }
-        packets
-    }
-
     pub fn clear(&mut self) {
         self.buf.clear();
-        self.completed.clear();
         self.resync_required = false;
     }
 
@@ -286,18 +256,14 @@ impl TsPacketCompletionBuffer {
         self.malformed_bytes_saturated
     }
 
-    pub fn drain_for_boundary(&mut self) -> TsPacketBufferDrain {
-        let packets = self.drain_completed(usize::MAX);
+    pub fn discard_tail_for_boundary(&mut self) -> usize {
         let malformed_bytes = self.buf.len();
         if malformed_bytes > 0 {
             self.add_malformed_bytes(malformed_bytes);
             self.buf.clear();
         }
         self.resync_required = false;
-        TsPacketBufferDrain {
-            packets,
-            malformed_bytes,
-        }
+        malformed_bytes
     }
 }
 
@@ -1041,14 +1007,15 @@ mod tests {
     }
 
     #[test]
-    fn drain_for_boundary_returns_completed_and_drops_tail() {
+    fn boundary_discards_only_the_incomplete_tail() {
         let p = packet(9);
+        let mut input = p.to_vec();
+        input.extend_from_slice(&[1, 2, 3]);
         let mut buf = TsPacketCompletionBuffer::default();
-        drop(buf.push_limited(&p, 0));
-        buf.buf.extend_from_slice(&[1, 2, 3]);
-        let drain = buf.drain_for_boundary();
-        assert_eq!(drain.packets, vec![p]);
-        assert_eq!(drain.malformed_bytes, 3);
+        assert_eq!(buf.push(&input).packets, vec![p]);
+        assert_eq!(buf.discard_tail_for_boundary(), 3);
+        assert_eq!(buf.discard_tail_for_boundary(), 0);
+        assert_eq!(buf.malformed_bytes(), 3);
         assert_eq!(buf.tail_len(), 0);
     }
 }

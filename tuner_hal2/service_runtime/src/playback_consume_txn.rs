@@ -224,10 +224,7 @@ impl PlaybackConsumeTxn {
             .saturating_mul(TS_PACKET_SIZE);
         self.parse_inject_cursor.clear();
         self.cursor_origin = None;
-        let drain = self.completion.drain_for_boundary();
-        pending_packet_bytes
-            .saturating_add(drain.packets.len().saturating_mul(TS_PACKET_SIZE))
-            .saturating_add(drain.malformed_bytes)
+        pending_packet_bytes.saturating_add(self.completion.discard_tail_for_boundary())
     }
 }
 

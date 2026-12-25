@@ -392,12 +392,7 @@ impl DvrRuntime {
     }
     #[cfg(test)]
     pub(super) fn drain_playback_completion_for_boundary(&mut self) -> usize {
-        let drain = self.playback_completion.drain_for_boundary();
-        drain
-            .packets
-            .len()
-            .saturating_mul(TS_PACKET_SIZE)
-            .saturating_add(drain.malformed_bytes)
+        self.playback_completion.discard_tail_for_boundary()
     }
     pub fn playback_stats(&self) -> PlaybackStats {
         self.playback_stats
