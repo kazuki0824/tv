@@ -1,8 +1,8 @@
+use crate::{CleanupStep, LedgerId};
 use maleicacid_tuner_hal2_common::{HalError, HalInvalidStateKind};
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
 };
-use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
 use crate::object_close_txn::mark_object_close_cleanup_failed_cascade;
 use crate::open_rollback::finish_open_rollback;
@@ -199,7 +199,6 @@ fn public_close_runtime_unregister_missing_target_is_cleanup_failure() {
         object_id: AidlObjectId(93_002),
         generation: AidlObjectGeneration(1),
         ledger_id: LedgerId(93_002),
-        ledger_generation: LedgerGeneration(1),
         owner: RuntimeOwnerRelation::Root,
         lifecycle: RuntimeObjectLifecycle::Closed,
     };
