@@ -605,7 +605,7 @@ class OptionalEitFilterBudgetTest {
                 if (sdk.filters.size - before == 7) {
                     val filter = Shadow.extract<NativeFilter>(sdk.filters.last())
                     filter.rejectConfigure = failure == InitialEitFailure.CONFIGURE
-                    filter.rejectStart = failure == InitialEitFailure.START || failure == InitialEitFailure.CLOSE
+                    filter.rejectStart = failure in setOf(InitialEitFailure.START, InitialEitFailure.CLOSE)
                     filter.rejectClose = failure == InitialEitFailure.CLOSE
                 }
             }
@@ -625,7 +625,7 @@ class OptionalEitFilterBudgetTest {
                 val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
                 check(TsPid.EIT !in filters)
                 if (accepted) check(filters.values.sumOf { it.size } == 6)
-                if (failure != InitialEitFailure.OPEN && failure != InitialEitFailure.CLOSE) {
+                if (failure in setOf(InitialEitFailure.CONFIGURE, InitialEitFailure.START)) {
                     check(Shadow.extract<NativeFilter>(sdk.filters.last()).closes == 1)
                 }
             } finally {
