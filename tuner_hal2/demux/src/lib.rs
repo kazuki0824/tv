@@ -53,7 +53,8 @@ pub use config::{
     RecordIndexSettings, SectionCondition, SectionConditionKind, PES_STREAM_ID_WILDCARD,
 };
 pub use parser::packet_pipeline::{
-    PacketDescramblePolicyFailure, PacketPid, PipelineAssemblySuppressionReason,
+    PacketDescramblePolicyFailure, PacketHeaderObservation, PacketPid, PesDropBoundary,
+    PesPacketObservation, PesPrefixObservation, PipelineAssemblySuppressionReason,
     PipelineBoundaryReason, PipelineDeliveryAction, PipelineDiagnostic, PipelineDiagnosticCounters,
     PipelineDiagnosticPidContext, PipelineDropReason, PipelineGeneratedEvent, PipelineReport,
     PipelineResetReport, TsPacketValidationError, ValidatedTsPacket,
@@ -3647,6 +3648,7 @@ mod tests {
                     crate::ts_core::PesHeaderError::InvalidPts
                 ),
                 drop_generation: 1,
+                boundary: None,
             }));
         assert!(!report.generated_events.iter().any(is_media_or_overflow));
 
@@ -3798,6 +3800,7 @@ mod tests {
                     crate::ts_core::PesHeaderError::PacketLength
                 ),
                 drop_generation: 1,
+                boundary: None,
             }));
         assert_eq!(
             av_metadata(&report, filter_id).and_then(|metadata| metadata.pts_90khz),

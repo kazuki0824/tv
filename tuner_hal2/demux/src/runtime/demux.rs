@@ -941,6 +941,7 @@ impl DemuxRuntimeQuarantineRequest {
 pub struct ValidatedPacketIngressRequest<'a> {
     validated: &'a crate::packet_pipeline::ValidatedTsPacket<'a>,
     origin: TsInputOrigin,
+    input_observation: Option<crate::PacketHeaderObservation>,
 }
 
 impl<'a> ValidatedPacketIngressRequest<'a> {
@@ -948,7 +949,16 @@ impl<'a> ValidatedPacketIngressRequest<'a> {
         validated: &'a crate::packet_pipeline::ValidatedTsPacket<'a>,
         origin: TsInputOrigin,
     ) -> Self {
-        Self { validated, origin }
+        Self {
+            validated,
+            origin,
+            input_observation: None,
+        }
+    }
+
+    pub fn with_input_observation(mut self, input: crate::PacketHeaderObservation) -> Self {
+        self.input_observation = Some(input);
+        self
     }
 }
 
@@ -4324,7 +4334,13 @@ impl DemuxRuntime {
         &mut self,
         request: ValidatedPacketIngressRequest<'_>,
     ) -> PipelineReport {
-        self.push_validated_ts_packet_from_origin(request.validated, request.origin)
+        let mut propagated_source_filters = BTreeSet::new();
+        self.push_validated_ts_packet_from_origin_inner(
+            request.validated,
+            request.origin,
+            &mut propagated_source_filters,
+            request.input_observation,
+        )
     }
 
     pub(crate) fn push_validated_ts_packet_from_origin(
@@ -4337,6 +4353,7 @@ impl DemuxRuntime {
             validated,
             origin,
             &mut propagated_source_filters,
+            None,
         )
     }
 
@@ -4345,6 +4362,7 @@ impl DemuxRuntime {
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         origin: TsInputOrigin,
         propagated_source_filters: &mut BTreeSet<i32>,
+        input_observation: Option<crate::PacketHeaderObservation>,
     ) -> PipelineReport {
         let packet = validated.packet_bytes();
         let kind = match origin {
@@ -4383,6 +4401,7 @@ impl DemuxRuntime {
                 origin,
                 &filters,
                 &report.assembly_suppression_reasons,
+                input_observation,
             );
         report.dropped_packets = report
             .dropped_packets
@@ -4569,6 +4588,7 @@ impl DemuxRuntime {
                     source_filter_generation,
                 },
                 propagated_source_filters,
+                input_observation,
             );
             report.dropped_packets = report
                 .dropped_packets

@@ -690,6 +690,8 @@ nonraw Section eventの`tableId`は実sectionのtable_id、long sectionでは実
 
 PESの組み立て状態はPIDごとに分離する。`PES_packet_length > 0` の場合は、宣言されたPESバイト数を正確に収集した時点だけを完了とする。同じPIDで宣言長に達する前にPUSIを受信した場合は破損とし、未完のPESを破棄する。`PES_packet_length == 0` の場合は、同じPIDの後続TSペイロードで `payload_unit_start_indicator=1` かつ、ペイロード先頭に構造上有効な `0x000001` のPES開始コードと最低限有効なPESヘッダーがある場合に限り、その直前で現在のPESを完了する。境界となるパケットは次のPESの先頭とし、前のPESへ追加しない。同じPIDのPUSIと有効なPESヘッダーを伴わないエレメンタリーストリーム内の `0x000001` 開始コードによって、現在のPESを終了してはならない。同じPIDのPUSIがあってもPES開始部またはヘッダーが構造上不正な場合は、伝送破損として未完PESを破棄し、型付き診断を記録して、完了PESとして通知しない。別PIDのPUSIは影響させない。`stop()`では未完PESと対応claimを保持して再`start()`で継続する。TEI、連続性の不連続、`flush()`、`close()`では、境界前の未完PESを境界後の完了PESへ連結・配送せず、対応する型付き診断を記録してpartial stateと対応claimを破棄・返却する。steady-state parser / assembler stateは対応するper-filter parser ownerを正本とし、境界時のreset / invalidate要求と`stream_boundary_generation`だけを`StreamBoundaryTxn`のtyped boundaryとして扱う。
 
+PES破棄の追加診断は、検証済み入力と組立へそのまま渡す処理後TSのヘッダー（payload offsetを含む）、平文開始位置のprefix分類を既存の有界履歴へ投影する。対応するPES assemblerだけが、現在の開始と次の開始の情報を組立状態と同じ寿命で保持し、破棄時の検出契機と区別する。各段階でのprefix分類は開始パケット内で完結する場合に限る。分割prefixでは開始・検出契機と既存の破棄理由を記録するが、各段階での再組立や破損境界の特定はしない。処理後TSの観測が組立呼出し直前の受渡し観測を兼ね、組立内部の最終判定は既存の破棄理由を正本とする。連続性や世代の失効に従い情報を破棄し、独立の履歴・owner・queueを増設しない。生ペイロード・鍵を保存せず、暗号化された入力内容を分類しない。診断無効時は追加観測を行わない。既存の受理・破棄・配送・エラー分類を変更せず、観測結果は原因確定や制御判定に流用しない。
+
 
 ### ワーカー失敗と所有権境界
 

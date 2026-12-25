@@ -164,6 +164,79 @@ impl<'a> ValidatedTsPacket<'a> {
     }
 }
 
+/// 診断専用の検証済みTSヘッダー。ペイロード自体は保持しない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketHeaderObservation {
+    pub pid: PacketPid,
+    pub cc: u8,
+    pub tei: bool,
+    pub pusi: bool,
+    pub discontinuity: bool,
+    pub tsc: u8,
+    pub payload_offset: Option<usize>,
+    pub clear_start_prefix: PesPrefixObservation,
+}
+
+impl PacketHeaderObservation {
+    pub fn from_validated(packet: &ValidatedTsPacket<'_>) -> Self {
+        Self {
+            pid: packet.pid(),
+            cc: packet.continuity_counter(),
+            tei: packet.transport_error_indicator(),
+            pusi: packet.payload_unit_start(),
+            discontinuity: packet.discontinuity_indicator(),
+            tsc: packet.scrambling_control(),
+            payload_offset: packet
+                .view()
+                .payload()
+                .map(|bytes| TS_PACKET_SIZE - bytes.len()),
+            clear_start_prefix: PesPrefixObservation::from_start(
+                packet.payload_unit_start()
+                    && packet.scrambling_control() == 0
+                    && !packet.transport_error_indicator(),
+                packet.view().payload(),
+            ),
+        }
+    }
+}
+
+/// PESの開始位置のみを、値を保持せず分類する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PesPrefixObservation {
+    NotExamined,
+    Incomplete,
+    Valid,
+    Invalid,
+}
+
+impl PesPrefixObservation {
+    fn from_start(eligible: bool, payload: Option<&[u8]>) -> Self {
+        if !eligible {
+            return Self::NotExamined;
+        }
+        match payload.and_then(|bytes| bytes.get(..3)) {
+            None => Self::Incomplete,
+            Some(prefix) if prefix == crate::ts_core::PES_START_CODE_PREFIX => Self::Valid,
+            Some(_) => Self::Invalid,
+        }
+    }
+}
+
+/// 元の入力と組立へ渡す処理後の同一検証済みTSを区別する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PesPacketObservation {
+    pub input: PacketHeaderObservation,
+    pub processed: PacketHeaderObservation,
+}
+
+/// 旧PES、検証中の次PES、検出契機を独立に示す。開始情報は組立状態と同じ寿命。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PesDropBoundary {
+    pub start: Option<PesPacketObservation>,
+    pub next_start: Option<PesPacketObservation>,
+    pub detected: PesPacketObservation,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketDescramblePolicyFailure {
     NoKey,
@@ -360,17 +433,20 @@ pub struct PipelinePesState {
 }
 
 impl PipelinePesState {
-    pub fn push(
+    fn push_observed(
         &mut self,
         pid: PacketPid,
         payload_unit_start: bool,
         payload: &[u8],
+        av: bool,
+        observation: Option<PesPacketObservation>,
     ) -> Vec<crate::ts_core::PesPacket> {
-        self.inner.push(pid, payload_unit_start, payload)
+        self.inner
+            .push_observed(pid, payload_unit_start, payload, av, observation)
     }
 
-    pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
-        self.inner.take_drop_diagnostic()
+    fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64, Option<PesDropBoundary>)> {
+        self.inner.take_drop_diagnostic_with_boundary()
     }
 
     fn take_drop_generation_saturation(&mut self) -> bool {
@@ -624,6 +700,7 @@ pub enum PipelineDiagnostic {
         filter_id: i32,
         reason: PesDropReason,
         drop_generation: u64,
+        boundary: Option<PesDropBoundary>,
     },
     ResidualBytesDrop,
     SourceFilterValidationFailure {
@@ -1217,6 +1294,7 @@ impl PacketPipeline {
         origin: crate::TsInputOrigin,
         filters: &[PipelineFilterView],
         preflight_suppression_reasons: &[PipelineAssemblySuppressionReason],
+        input_observation: Option<PacketHeaderObservation>,
     ) -> PipelineReport {
         let view = packet.view();
         let pid = packet.pid();
@@ -1392,20 +1470,27 @@ impl PacketPipeline {
                 self.reset_assembly_for_origin_pid(origin, pid);
                 return report;
             };
+            let observation = input_observation.map(|input| PesPacketObservation {
+                input,
+                // 組立へ渡すsliceは検証済み処理後TSのpayloadそのもの。組立内部の判定は既存の破棄理由が正本。
+                processed: PacketHeaderObservation::from_validated(packet),
+            });
             for filter_id in pes_filter_ids {
                 let packets = self.assemble_pes_for_filter(
                     origin,
                     filter_id,
-                    pid,
-                    view.payload_unit_start,
+                    view,
                     payload,
+                    observation,
                     report.delivery_actions.iter().any(|action| {
                         matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
                     }),
                 );
                 if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
                     let mut counted_drop = None;
-                    while let Some((reason, drop_generation)) = state.take_drop_diagnostic() {
+                    while let Some((reason, drop_generation, boundary)) =
+                        state.take_drop_diagnostic()
+                    {
                         if reason.counts_against_delivery() {
                             counted_drop = Some(reason);
                         }
@@ -1416,6 +1501,7 @@ impl PacketPipeline {
                                 filter_id,
                                 reason,
                                 drop_generation,
+                                boundary,
                             });
                     }
                     if state.take_drop_generation_saturation() {
@@ -1653,20 +1739,16 @@ impl PacketPipeline {
         &mut self,
         origin: crate::TsInputOrigin,
         filter_id: i32,
-        pid: PacketPid,
-        payload_unit_start: bool,
+        view: TsPacketView<'_>,
         payload: &[u8],
+        observation: Option<PesPacketObservation>,
         av: bool,
     ) -> Vec<crate::ts_core::PesPacket> {
         let state = self
             .pes_assemblers
-            .entry((origin, pid, filter_id))
+            .entry((origin, view.pid, filter_id))
             .or_default();
-        if av {
-            state.inner.push_av(pid, payload_unit_start, payload)
-        } else {
-            state.push(pid, payload_unit_start, payload)
-        }
+        state.push_observed(view.pid, view.payload_unit_start, payload, av, observation)
     }
 
     pub(crate) fn drop_generations_for_pid_origin(
@@ -2483,6 +2565,7 @@ mod continuity_duplicate_tests {
             origin,
             &filters,
             &preflight.assembly_suppression_reasons,
+            None,
         );
 
         assert!(report
@@ -2635,6 +2718,7 @@ mod discontinuity_generation_tests {
             crate::TsInputOrigin::frontend(1),
             &[filter],
             &[],
+            None,
         );
         assert!(!first_report
             .generated_events
@@ -2647,6 +2731,7 @@ mod discontinuity_generation_tests {
             crate::TsInputOrigin::frontend(1),
             &[filter],
             &[],
+            None,
         );
         let ready = second_report
             .generated_events
@@ -2919,6 +3004,7 @@ mod record_raw_passthrough_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &[raw_filter(3), record_filter(1), section_filter(2)],
             &preflight.assembly_suppression_reasons,
+            None,
         );
 
         assert!(report
@@ -2963,6 +3049,7 @@ mod record_raw_passthrough_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &[record_filter(1), section_filter(2)],
             &preflight.assembly_suppression_reasons,
+            None,
         );
 
         assert!(report
@@ -3007,6 +3094,7 @@ mod record_raw_passthrough_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &[record_filter(1), section_filter(2)],
             &preflight.assembly_suppression_reasons,
+            None,
         );
 
         assert!(report
@@ -3048,6 +3136,7 @@ mod record_raw_passthrough_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &[raw_filter(3), record_filter(1), section_filter(2)],
             &preflight.assembly_suppression_reasons,
+            None,
         );
 
         assert!(report
@@ -3116,6 +3205,7 @@ mod keyless_scrambled_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &filters,
             &[],
+            None,
         );
 
         assert!(report
@@ -3166,6 +3256,7 @@ mod keyless_scrambled_policy_tests {
             crate::TsInputOrigin::frontend(1),
             &[filter(1, PipelineOpenKind::Record)],
             &[],
+            None,
         );
 
         assert!(report
@@ -3205,6 +3296,7 @@ mod keyless_scrambled_policy_tests {
             origin,
             &filters,
             &[],
+            None,
         );
 
         assert!(report
@@ -3309,5 +3401,247 @@ mod validated_packet_boundary_additional_tests {
             diag,
             PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid } if pid.to_i32_for_aidl_boundary() == 0x0124
         )));
+    }
+}
+
+#[cfg(test)]
+mod pes_observation_tests {
+    use super::*;
+
+    fn packet(pid: u16, cc: u8, start: bool, payload: &[u8]) -> [u8; TS_PACKET_SIZE] {
+        let mut packet = [0xff; TS_PACKET_SIZE];
+        packet[0] = 0x47;
+        packet[1] = ((pid >> 8) as u8) | if start { 0x40 } else { 0 };
+        packet[2] = pid as u8;
+        packet[3] = 0x30 | cc;
+        packet[4] = (TS_PACKET_SIZE - 5 - payload.len()) as u8;
+        packet[5] = 0;
+        packet[TS_PACKET_SIZE - payload.len()..].copy_from_slice(payload);
+        packet
+    }
+
+    fn feed(
+        pipeline: &mut PacketPipeline,
+        generation: u64,
+        packet: &[u8; TS_PACKET_SIZE],
+        enabled: bool,
+    ) -> PipelineReport {
+        let validated = ValidatedTsPacket::validate(packet).unwrap();
+        let preflight = pipeline.push_validated_ts_packet(
+            &validated,
+            PipelineInputKind::Frontend {
+                frontend_generation: generation,
+            },
+        );
+        pipeline.plan_and_assemble_ts_packet_report_after_preflight(
+            &validated,
+            crate::TsInputOrigin::frontend(generation),
+            &[PipelineFilterView {
+                filter_id: 1,
+                tpid: Some(0x0100),
+                started: true,
+                source_filter: None,
+                open_kind: PipelineOpenKind::Pes,
+                section_raw: false,
+                pes_raw: false,
+                wants_record_index: false,
+            }],
+            &preflight.assembly_suppression_reasons,
+            enabled.then(|| PacketHeaderObservation::from_validated(&validated)),
+        )
+    }
+
+    fn boundary(report: &PipelineReport) -> Option<PesDropBoundary> {
+        report.diagnostics.iter().find_map(|entry| match entry {
+            PipelineDiagnostic::PesAssemblerDrop { boundary, .. } => *boundary,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn split_failure_preserves_original_start_and_detection_and_disabled_delivery() {
+        for enabled in [false, true] {
+            let mut pipeline = PacketPipeline::default();
+            let first = packet(0x100, 3, true, &[0, 0]);
+            let second = packet(0x100, 4, false, &[2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            assert!(feed(&mut pipeline, 1, &first, enabled)
+                .diagnostics
+                .is_empty());
+            let report = feed(&mut pipeline, 1, &second, enabled);
+            assert_eq!(report.dropped_packets, 1);
+            assert!(report.diagnostics.iter().any(|entry| matches!(
+                entry,
+                PipelineDiagnostic::PesAssemblerDrop {
+                    reason: PesDropReason::MalformedPes(crate::PesHeaderError::StartCodePrefix),
+                    ..
+                }
+            )));
+            if enabled {
+                let boundary = boundary(&report).unwrap();
+                let start = boundary.start.unwrap();
+                assert_eq!(start.input.cc, 3);
+                assert_eq!(start.processed.payload_offset, Some(186));
+                assert_eq!(
+                    start.processed.clear_start_prefix,
+                    PesPrefixObservation::Incomplete
+                );
+                assert_eq!(boundary.detected.processed.cc, 4);
+                assert_eq!(
+                    boundary.detected.processed.clear_start_prefix,
+                    PesPrefixObservation::NotExamined
+                );
+                assert!(boundary.next_start.is_none());
+            } else {
+                assert!(boundary(&report).is_none());
+            }
+            let valid = packet(0x100, 5, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            let report = feed(&mut pipeline, 1, &valid, enabled);
+            assert_eq!(report.dropped_packets, 0);
+            assert!(report.diagnostics.is_empty());
+            assert!(report
+                .generated_events
+                .iter()
+                .any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { .. })));
+        }
+    }
+
+    #[test]
+    fn split_next_start_is_distinct_and_resets_with_origin_or_discontinuity() {
+        let old = packet(0x100, 3, true, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x64]);
+        let next = packet(0x100, 4, true, &[0, 0]);
+        let bad = packet(0x100, 5, false, &[2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+        let mut pipeline = PacketPipeline::default();
+        feed(&mut pipeline, 1, &old, true);
+        feed(&mut pipeline, 1, &next, true);
+        let report = feed(&mut pipeline, 1, &bad, true);
+        let observed = boundary(&report).unwrap();
+        assert_eq!(observed.start.unwrap().input.cc, 3);
+        assert_eq!(observed.next_start.unwrap().input.cc, 4);
+        assert_eq!(observed.detected.input.cc, 5);
+        for (generation, gap) in [(1, false), (1, true), (2, false)] {
+            let mut pipeline = PacketPipeline::default();
+            feed(&mut pipeline, 1, &old, true);
+            feed(&mut pipeline, 1, &next, true);
+            let mut reset = bad;
+            if gap {
+                reset[3] = 0x36;
+            } else if generation == 1 {
+                reset[5] = 0x80;
+            }
+            let report = feed(&mut pipeline, generation, &reset, true);
+            assert!(boundary(&report).is_none());
+            let new_bad = packet(
+                0x100,
+                if gap { 7 } else { 6 },
+                true,
+                &[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x64],
+            );
+            let report = feed(&mut pipeline, generation, &new_bad, true);
+            let boundary = boundary(&report).unwrap();
+            assert_eq!(boundary.start.unwrap().input.cc, if gap { 7 } else { 6 });
+            assert!(boundary.next_start.is_none());
+        }
+    }
+
+    #[test]
+    fn old_pes_allocation_failure_preserves_next_start_boundary_and_delivery() {
+        use crate::ts_core::with_failed_next_pes_payload_reservation_for_test;
+
+        for split in [false, true] {
+            let mut outcomes = Vec::new();
+            for enabled in [false, true] {
+                let old = packet(0x100, 3, true, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55]);
+                let valid = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64];
+                let mut pipeline = PacketPipeline::default();
+                assert!(feed(&mut pipeline, 1, &old, enabled).diagnostics.is_empty());
+                if split {
+                    let next = packet(0x100, 4, true, &valid[..2]);
+                    assert!(feed(&mut pipeline, 1, &next, enabled)
+                        .diagnostics
+                        .is_empty());
+                }
+                let detected_cc = if split { 5 } else { 4 };
+                let tail = packet(
+                    0x100,
+                    detected_cc,
+                    !split,
+                    if split { &valid[2..] } else { &valid },
+                );
+                let mut report = with_failed_next_pes_payload_reservation_for_test(|| {
+                    feed(&mut pipeline, 1, &tail, enabled)
+                });
+                let observation = report
+                    .diagnostics
+                    .iter_mut()
+                    .find_map(|entry| match entry {
+                        PipelineDiagnostic::PesAssemblerDrop {
+                            reason: PesDropReason::AllocationFailed,
+                            boundary,
+                            ..
+                        } => Some(boundary.take()),
+                        _ => None,
+                    })
+                    .expect("旧PESの割当失敗診断");
+                if enabled {
+                    let observation = observation.unwrap();
+                    assert_eq!(observation.start.unwrap().input.cc, 3);
+                    assert_eq!(observation.next_start.unwrap().input.cc, 4);
+                    assert_eq!(observation.detected.input.cc, detected_cc);
+                } else {
+                    assert!(observation.is_none());
+                }
+                assert!(report.generated_events.iter().any(|event| matches!(
+                    event,
+                    PipelineGeneratedEvent::PesPacketReady { packet, .. } if packet.raw_bytes == valid
+                )));
+                // 次のPESは配送済みなので、以降の破棄に旧開始・次開始を持ち越さない。
+                let bad = packet(
+                    0x100,
+                    detected_cc + 1,
+                    true,
+                    &[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x55],
+                );
+                let mut next = feed(&mut pipeline, 1, &bad, enabled);
+                let new_boundary = next
+                    .diagnostics
+                    .iter_mut()
+                    .find_map(|entry| match entry {
+                        PipelineDiagnostic::PesAssemblerDrop {
+                            reason:
+                                PesDropReason::MalformedPes(crate::PesHeaderError::StartCodePrefix),
+                            boundary,
+                            ..
+                        } => Some(boundary.take()),
+                        _ => None,
+                    })
+                    .expect("次の異常の破棄診断");
+                if enabled {
+                    let observed = new_boundary.unwrap();
+                    assert_eq!(observed.start, Some(observed.detected));
+                    assert!(observed.next_start.is_none());
+                    assert_eq!(observed.detected.input.cc, detected_cc + 1);
+                } else {
+                    assert!(new_boundary.is_none());
+                }
+                outcomes.push((report, next));
+            }
+            assert_eq!(outcomes[0], outcomes[1]);
+        }
+    }
+
+    #[test]
+    fn encrypted_or_error_marked_header_does_not_classify_content() {
+        let mut raw = packet(0x100, 0, true, &[0, 0, 1]);
+        for flag in [0x80, 0x00] {
+            raw[3] = 0x30 | flag;
+            raw[1] |= if flag == 0 { 0x80 } else { 0 };
+            let metadata = PacketHeaderObservation::from_validated(
+                &ValidatedTsPacket::validate(&raw).unwrap(),
+            );
+            assert_eq!(
+                metadata.clear_start_prefix,
+                PesPrefixObservation::NotExamined
+            );
+        }
     }
 }
