@@ -3525,7 +3525,6 @@ class PlaybackFilterAdmissionTest {
             val expected =
                 when {
                     reclaim -> PlaybackPipeline.PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED
-                    audio && failure !is MediaCodec.CodecException -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_UNAVAILABLE
                     audio -> PlaybackPipeline.PlaybackUnavailableReason.AUDIO_FALLBACK_REQUIRED
                     else -> PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR
                 }
@@ -4307,6 +4306,7 @@ class PlaybackFilterAdmissionTest {
 
     private fun checkInputFailureWithPendingSyncRelease(audio: Boolean) {
         Fixture().use { fixture ->
+            if (audio) fixture.audioSelection()
             fixture.decoder(audio = audio, stopOnFailure = true)
             val codec = fixture.attachCodec(audio = audio)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, if (audio) "audioDecoder" else "videoDecoder")
@@ -4901,7 +4901,8 @@ class PlaybackFilterAdmissionTest {
                 // 本番video error sinkと同じ停止・通知境界へ接続する。
                 if (stopOnFailure) {
                     if (audio) {
-                        invoke("handleAudioFailure", reason, detail, true)
+                        val channel = ReflectionHelpers.getField<TunerController.ResolvedChannel?>(pipeline, "activeChannel")
+                        invoke("handleAudioFailure", reason, detail, channel?.serviceType == 0x02)
                     } else {
                         invoke("failPlayback", 7L, reason, detail)
                     }
