@@ -598,17 +598,7 @@ class OptionalEitFilterBudgetTest {
             val sdk = checkNotNull(NativeTuner.current)
             val before = sdk.filters.size
             val optional = forLive || pfOnly || !isSatellite
-            sdk.sectionFilterCapacityReached = {
-                failure == InitialEitFailure.OPEN && sdk.filters.size - before == 6
-            }
-            sdk.onSectionFilterOpened = {
-                if (sdk.filters.size - before == 7) {
-                    val filter = Shadow.extract<NativeFilter>(sdk.filters.last())
-                    filter.rejectConfigure = failure == InitialEitFailure.CONFIGURE
-                    filter.rejectStart = failure in setOf(InitialEitFailure.START, InitialEitFailure.CLOSE)
-                    filter.rejectClose = failure == InitialEitFailure.CLOSE
-                }
-            }
+            injectInitialEitFailure(sdk, before, failure)
             try {
                 val outcome =
                     runCatching {
@@ -632,6 +622,24 @@ class OptionalEitFilterBudgetTest {
                 sdk.sectionFilterCapacityReached = { false }
                 sdk.onSectionFilterOpened = null
                 sdk.filters.forEach { Shadow.extract<NativeFilter>(it).rejectClose = false }
+            }
+        }
+    }
+
+    private fun injectInitialEitFailure(
+        sdk: NativeTuner,
+        before: Int,
+        failure: InitialEitFailure,
+    ) {
+        sdk.sectionFilterCapacityReached = {
+            failure == InitialEitFailure.OPEN && sdk.filters.size - before == 6
+        }
+        sdk.onSectionFilterOpened = {
+            if (sdk.filters.size - before == 7) {
+                val filter = Shadow.extract<NativeFilter>(sdk.filters.last())
+                filter.rejectConfigure = failure == InitialEitFailure.CONFIGURE
+                filter.rejectStart = failure in setOf(InitialEitFailure.START, InitialEitFailure.CLOSE)
+                filter.rejectClose = failure == InitialEitFailure.CLOSE
             }
         }
     }
