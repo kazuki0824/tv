@@ -106,7 +106,8 @@ pub fn multi2_decrypt_payload(payload: &mut [u8], key: &PreparedMulti2Key) {
     decrypt_cbc_ofb(payload, key.cbc_iv, &key.work_key, key.rounds);
 }
 
-pub fn multi2_encrypt_payload(payload: &mut [u8], key: &PreparedMulti2Key) {
+#[cfg(test)]
+pub(super) fn multi2_encrypt_payload(payload: &mut [u8], key: &PreparedMulti2Key) {
     encrypt_cbc_ofb(payload, key.cbc_iv, &key.work_key, key.rounds);
 }
 
@@ -249,6 +250,7 @@ fn schedule(dk: &[u32; 2], sk: &[u32; 8]) -> [u32; 8] {
     ]
 }
 
+#[cfg(test)]
 fn encrypt_cbc_ofb(buf: &mut [u8], iv: [u32; 2], key: &[u32; 8], rounds: usize) {
     let mut state = Block {
         left: iv[0],
