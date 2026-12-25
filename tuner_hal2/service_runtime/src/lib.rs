@@ -350,7 +350,7 @@ mod tests {
         )
     }
 
-    struct NoopFilterEventDispatcher;
+    pub(super) struct NoopFilterEventDispatcher;
 
     impl FilterEventDispatcher for NoopFilterEventDispatcher {
         fn wake(&self) -> Result<(), HalError> {
