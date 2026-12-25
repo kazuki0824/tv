@@ -124,6 +124,7 @@ jobs:
             --tests com.maleicacid.tvinput.tis.SetupScanInteractionTest \
             --tests com.maleicacid.tvinput.tis.TunerSectionSourceDiagnosticTest \
             --tests com.maleicacid.tvinput.tis.SiTimingDiagnosticTest \
+            --tests com.maleicacid.tvinput.tis.SiNativeTimingDiagnosticTest \
             --tests com.maleicacid.tvinput.tis.ProgramBatchIpcBudgetTest \
             --tests com.maleicacid.tvinput.tis.TvProviderVisibilityTransactionTest \
             --tests com.maleicacid.tvinput.tis.PlaybackFilterAdmissionTest \
@@ -170,9 +171,13 @@ jobs:
           assert source.get("failures") == "0" and source.get("errors") == "0", source.attrib
           assert source.get("skipped", "0") == "0", source.attrib
           timing = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.SiTimingDiagnosticTest.xml")).getroot()
-          assert timing.get("tests") == "2", timing.attrib
+          assert timing.get("tests") == "1", timing.attrib
           assert timing.get("failures") == "0" and timing.get("errors") == "0", timing.attrib
           assert timing.get("skipped", "0") == "0", timing.attrib
+          native_timing = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.SiNativeTimingDiagnosticTest.xml")).getroot()
+          assert native_timing.get("tests") == "1", native_timing.attrib
+          assert native_timing.get("failures") == "0" and native_timing.get("errors") == "0", native_timing.attrib
+          assert native_timing.get("skipped", "0") == "0", native_timing.attrib
           startup = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.PlaybackStartupCleanupTest.xml")).getroot()
           assert startup.get("tests") == "3", startup.attrib
           assert startup.get("failures") == "0" and startup.get("errors") == "0", startup.attrib

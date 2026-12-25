@@ -76,7 +76,7 @@ class AribSiEngine(
         serviceId: Int,
         section: ByteArray,
     ): ServiceRegistrationSnapshot? =
-        withObservedLock("registrationForCompletePmt") {
+        withObservedLock("registrationForCompletePmt", pid) {
             if (nativeParser.hasCompletePmtSection(pid, serviceId, section)) {
                 nativeParser.serviceRegistrationSnapshot()
             } else {
@@ -129,7 +129,10 @@ class AribSiEngine(
     internal fun pmtPidFromCurrentPat(
         key: ServiceKey,
         section: ByteArray,
-    ): CurrentPatPmtPid = withObservedLock("pmtPidFromCurrentPat") { nativeParser.pmtPidFromCurrentPat(key, section) }
+    ): CurrentPatPmtPid =
+        withObservedLock("pmtPidFromCurrentPat", TsPid.PAT) {
+            nativeParser.pmtPidFromCurrentPat(key, section)
+        }
 
     fun pmtPidsForSectionFilters(): Set<TsPid> =
         withObservedLock("pmtPidsForSectionFilters") {
