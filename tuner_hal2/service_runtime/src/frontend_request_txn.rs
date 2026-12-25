@@ -395,34 +395,14 @@ impl TunerServiceRuntime {
         Ok(entry)
     }
 
-    pub fn backend_scan_candidates_for_entry(
+    pub(crate) fn validate_scan_backend(
         &self,
         entry: &FrontendRegistryEntry,
         request: &FrontendTuneRequest,
         scan_mode: FrontendScanMode,
-    ) -> Result<Vec<FrontendTuneRequest>, HalError> {
+    ) -> Result<(), HalError> {
         validate_scan_mode_against_product_profile(scan_mode)?;
-        let candidates = match entry.backend {
-            FrontendBackendKind::Px4CharDevice => {
-                maleicacid_tuner_hal2_device::px4::px4_scan_requests(request)?
-            }
-            FrontendBackendKind::LinuxDvb => {
-                maleicacid_tuner_hal2_device::dvb::dvb_scan_requests(request, scan_mode)?
-            }
-        };
-        for candidate in &candidates {
-            validate_backend_tune_preflight(entry, candidate)?;
-        }
-        Ok(candidates)
-    }
-
-    pub fn scan_candidates_for_frontend_entry(
-        &self,
-        entry: &FrontendRegistryEntry,
-        request: &FrontendTuneRequest,
-        scan_mode: FrontendScanMode,
-    ) -> Result<Vec<FrontendTuneRequest>, HalError> {
-        self.backend_scan_candidates_for_entry(entry, request, scan_mode)
+        validate_backend_tune_preflight(entry, request)
     }
 }
 

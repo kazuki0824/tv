@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use maleicacid_tuner_hal2_common::{FrontendTuneRequest, HalError, HalInternalKind};
+#[cfg(test)]
+use maleicacid_tuner_hal2_common::FrontendTuneRequest;
+use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
 use maleicacid_tuner_hal2_control_core::{
     WorkerCleanupAuthority, WorkerCleanupProgress, WorkerCleanupRun, WorkerContext, WorkerExit,
@@ -232,10 +234,7 @@ impl FrontendBackendSubmitDetachedJoin {
 #[derive(Debug)]
 enum FrontendWorkerCleanup {
     Join(FrontendWorkerDetachedJoin),
-    BackendSubmitPrepared {
-        plan: FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
-    },
+    BackendSubmitPrepared { plan: FrontendBackendTunePlan },
     BackendSubmitJoin(FrontendBackendSubmitDetachedJoin),
     Failed(FrontendWorkerStopOutcome),
 }
@@ -379,15 +378,11 @@ impl FrontendWorkerStopTicket {
                     failure: unknown.clone(),
                 }),
             );
-            let FrontendWorkerCleanup::BackendSubmitPrepared {
-                plan,
-                previous_request,
-            } = prepared
-            else {
+            let FrontendWorkerCleanup::BackendSubmitPrepared { plan } = prepared else {
                 *value = prepared;
                 return WorkerCleanupProgress::Quarantined(Err(unknown));
             };
-            let result = match FrontendBackendSubmitTicket::start(plan, previous_request) {
+            let result = match FrontendBackendSubmitTicket::start(plan) {
                 Ok(ticket) => match ticket.wait() {
                     Ok(result) => result,
                     Err(error) => Err(FrontendBackendSubmitFailure::indeterminate(
@@ -438,10 +433,7 @@ impl FrontendWorkerStopTicket {
     fn submit_until_with(
         self,
         deadline: std::time::Instant,
-        start: impl FnOnce(
-            FrontendBackendTunePlan,
-            Option<FrontendTuneRequest>,
-        ) -> Result<FrontendBackendSubmitTicket, HalError>,
+        start: impl FnOnce(FrontendBackendTunePlan) -> Result<FrontendBackendSubmitTicket, HalError>,
     ) -> Result<FrontendWorkerSubmitWait, HalError> {
         let FrontendWorkerStopTicketKind::Retained {
             frontend_id,
@@ -472,15 +464,11 @@ impl FrontendWorkerStopTicket {
                     failure: unknown.clone(),
                 }),
             );
-            let FrontendWorkerCleanup::BackendSubmitPrepared {
-                plan,
-                previous_request,
-            } = prepared
-            else {
+            let FrontendWorkerCleanup::BackendSubmitPrepared { plan } = prepared else {
                 *value = prepared;
                 return WorkerCleanupProgress::Quarantined(Err(unknown));
             };
-            let ticket = match start(plan, previous_request) {
+            let ticket = match start(plan) {
                 Ok(ticket) => ticket,
                 Err(error) => {
                     // スレッド生成失敗では機器処理は開始されていない。
@@ -925,7 +913,6 @@ impl FrontendWorkerRegistry {
         &mut self,
         kind: FrontendWorkerKind,
         plan: FrontendBackendTunePlan,
-        previous_request: Option<FrontendTuneRequest>,
     ) -> Result<FrontendWorkerStopTicket, HalError> {
         let (frontend_id, generation) = plan.worker_identity();
         self.cleanup.retain(|(_, _, owner)| owner.is_pending());
@@ -935,10 +922,8 @@ impl FrontendWorkerRegistry {
                 kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing,
             });
         }
-        let owner = WorkerRuntime::retain_cleanup(FrontendWorkerCleanup::BackendSubmitPrepared {
-            plan,
-            previous_request,
-        });
+        let owner =
+            WorkerRuntime::retain_cleanup(FrontendWorkerCleanup::BackendSubmitPrepared { plan });
         let ticket = Self::issue_cleanup(
             key,
             generation,
@@ -1568,7 +1553,7 @@ mod tests {
     fn worker_owned_submit_completes_without_a_caller_deadline() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         let result = ticket.submit().unwrap();
         assert!(matches!(
@@ -1585,12 +1570,12 @@ mod tests {
     fn abandoned_prepared_submit_keeps_obligation_and_can_be_cancelled() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         std::mem::forget(ticket);
         assert!(registry.has_cleanup_obligations());
         assert!(registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .is_err());
         let cancellation = registry.request_stop_for_join(
             7,
@@ -1608,7 +1593,7 @@ mod tests {
     fn matching_prepared_submit_authorizes_its_worker_start() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         registry
@@ -1637,7 +1622,7 @@ mod tests {
     fn stale_prepared_submit_authority_does_not_authorize_worker_start() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         let key = FrontendWorkerKey {
             frontend_id: 7,
@@ -1672,7 +1657,7 @@ mod tests {
     fn prepared_submit_still_blocks_unrelated_regular_start() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         assert!(matches!(
             registry.start(7, FrontendWorkerKind::Tune, 1, |_| Ok(())),
@@ -1704,7 +1689,7 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan_generation(2), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan_generation(2))
             .unwrap();
         assert!(matches!(
             registry.start_with_prepared_submit(ticket, |_, _| Ok(())),
@@ -1743,7 +1728,7 @@ mod tests {
     fn superseded_submit_authority_does_not_start_external_work() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         let cancellation = registry.request_stop_for_join(
             7,
@@ -1751,7 +1736,7 @@ mod tests {
             FrontendWorkerCancelReason::StopRequested,
         );
         assert!(ticket
-            .submit_until_with(std::time::Instant::now(), |_, _| panic!(
+            .submit_until_with(std::time::Instant::now(), |_| panic!(
                 "開始してはいけません"
             ))
             .is_err());
@@ -1765,17 +1750,17 @@ mod tests {
     fn interrupted_submit_retains_indeterminate_obligation_and_blocks_reuse() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         assert!(matches!(
-            ticket.submit_until_with(std::time::Instant::now(), |_, _| panic!("中断を注入")),
+            ticket.submit_until_with(std::time::Instant::now(), |_| panic!("中断を注入")),
             Err(HalError::WorkerCleanupFailed {
                 kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Interrupted
             })
         ));
         assert!(registry.has_cleanup_obligations());
         assert!(registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .is_err());
         assert!(matches!(
             registry
@@ -1798,10 +1783,10 @@ mod tests {
     fn submit_spawn_failure_completes_the_unstarted_obligation() {
         let mut registry = FrontendWorkerRegistry::default();
         let ticket = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         let result = ticket
-            .submit_until_with(std::time::Instant::now(), |_, _| {
+            .submit_until_with(std::time::Instant::now(), |_| {
                 Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "生成失敗",
@@ -1833,7 +1818,7 @@ mod tests {
             .unwrap();
         ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let submit = registry
-            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
+            .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan())
             .unwrap();
         drop(submit);
         let stop = registry.request_stop_for_join(
