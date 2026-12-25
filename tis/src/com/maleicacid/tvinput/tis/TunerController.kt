@@ -2199,6 +2199,11 @@ class TunerController(
             playbackPipeline.start(tunerInstance, channel, selection)
         }
 
+    fun refreshEquivalentAudioComponent(
+        selection: AvStreamSelection,
+        pipelineGeneration: Long,
+    ): Boolean = playbackPipeline.refreshEquivalentAudioComponent(selection, pipelineGeneration)
+
     fun refreshCaptionInputs(
         selection: AvStreamSelection,
         pipelineGeneration: Long,

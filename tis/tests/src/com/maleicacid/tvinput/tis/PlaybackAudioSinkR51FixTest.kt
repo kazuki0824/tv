@@ -3,6 +3,7 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.tv.tuner.filter.AvSettings
 import org.junit.Test
@@ -32,6 +33,27 @@ class PlaybackAudioSinkR51FixTest {
         gate.onRouteChanged(7L, currentTrack, 3, restart)
         gate.onRouteChanged(generation, oldTrack, 3, restart)
         check(restarts == 1)
+    }
+
+    @Test
+    fun stereoComponentDoesNotChangePcmResolutionButDifferentFallbackDoes() {
+        val policy = PlaybackPipeline.PcmChannelMaskPolicy
+        for (decoderMask in listOf(
+            null,
+            0,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.CHANNEL_OUT_5POINT1,
+        )) {
+            for (channels in 1..9) {
+                check(policy.resolve(decoderMask, channels, null) == policy.resolve(decoderMask, channels, "2/0"))
+            }
+        }
+        check(policy.sameFallback(null, "2/0"))
+        check(policy.sameFallback("2/0", null))
+        check(!policy.sameFallback("2/0", "3/1"))
+        check(policy.resolve(null, 4, "2/0") == AudioFormat.CHANNEL_OUT_QUAD)
+        check(policy.resolve(null, 4, "3/1") == AudioFormat.CHANNEL_OUT_SURROUND)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

@@ -36,7 +36,11 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
+import com.maleicacid.tvinput.aribsi.AribComponentEntry
+import com.maleicacid.tvinput.aribsi.AribComponents
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
+import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
@@ -2846,6 +2850,13 @@ class PlaybackFilterAdmissionTest {
             val audioDecoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
             val selection = fixture.audioSelection()
             assertTrue(fixture.pipeline.switchAudio(fixture.tuner, selection).switchedAudio)
+            val refined = selection.copy(audioChannelConfiguration = "2/0", audioDualMono = false)
+            for (samePid in listOf(refined, selection)) {
+                assertTrue(fixture.pipeline.switchAudio(fixture.tuner, samePid).switchedAudio)
+                assertEquals(samePid, ReflectionHelpers.getField<TunerController.AvStreamSelection>(fixture.pipeline, "activeSelection"))
+                assertEquals(samePid.audioChannelConfiguration, ReflectionHelpers.getField<String?>(audioDecoder, "channelConfiguration"))
+                assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            }
             assertEquals(0, Shadow.extract<NativeFilter>(oldAudio).closes)
             val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
             assertTrue(fixture.pipeline.switchAudio(fixture.tuner, next).switchedAudio)
@@ -2860,6 +2871,199 @@ class PlaybackFilterAdmissionTest {
             assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(stale).releases)
         }
+    }
+
+    // 同一SessionでEITの音声事実を変更し、通常の開始判断から現行Filter/Decoder/MediaSyncまで検査する。
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun lateStereoComponentPreservesFirstOutputAndActualConfigurationChangesRestart() {
+        RetryFixture(context = parentalControlsContext { false }).use { fixture ->
+            val session = fixture.session
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+            val key = fixture.signature.serviceKey
+            val snapshot = liveRatingTestSnapshot(key)
+            val audio = AribElementaryStream(TsPid(0x102), 0x0f, 0x10, null, null, codec = "AAC")
+            val service = snapshot.services.single().let { it.copy(streams = it.streams + audio) }
+            val facts = mapOf(key to snapshot.semanticFactsByServiceKey.getValue(key).copy(elementaryStreams = service.streams))
+            val base =
+                snapshot.copy(
+                    services = listOf(service),
+                    semanticFactsByServiceKey = facts,
+                    programs = snapshot.programs.copy(semanticFactsByServiceKey = facts),
+                )
+            val channel =
+                TunerController.ResolvedChannel(
+                    null,
+                    "audio-component-test",
+                    key,
+                    1,
+                    "test",
+                    "1",
+                    "ISDB_T",
+                    FrequencyHz(473_000_000L),
+                    StreamSelector.NONE,
+                    null,
+                    null,
+                )
+            fixture.executor.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "currentService", key)
+                ReflectionHelpers.setField(controller, "currentTune", channel)
+                ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                ReflectionHelpers.setField(controller, "tuneGeneration", 1L)
+                controller.setSurface(ReflectionHelpers.getField<Surface>(session, "surface"))
+
+                fun evaluate(input: LivePlaybackSnapshot) {
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", input)
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        session,
+                        "maybeStartPlayback",
+                        ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+                    )
+                }
+                assertTrue(
+                    ReflectionHelpers.getField<Tuner?>(controller, "tuner") != null,
+                    "試験用Tunerの資源喪失リスナ登録が完了していません",
+                )
+                evaluate(base)
+                val initial = fixture.state()
+                assertTrue(
+                    initial is PlaybackStartState.WaitingFirstOutput,
+                    "初回開始結果=$initial ${ShadowLog.getLogsForTag(LogTags.TIS).map { it.msg }}",
+                )
+                val generation = initial.pipelineGeneration
+                val video = ReflectionHelpers.getField<Filter>(pipeline, "videoFilter")
+                val filter = ReflectionHelpers.getField<Filter>(pipeline, "audioFilter")
+                val decoder = ReflectionHelpers.getField<Any>(pipeline, "audioDecoder")
+                val sync = ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync")
+                val selection = ReflectionHelpers.getField<TunerController.AvStreamSelection>(pipeline, "activeSelection")
+                val refined = audioComponentSnapshot(base, audio, "2/0", false)
+                val stereoSelection = selection.copy(audioChannelConfiguration = "2/0", audioDualMono = false)
+                assertFalse(pipeline.refreshEquivalentAudioComponent(stereoSelection, generation - 1L))
+                for (different in listOf(
+                    stereoSelection.copy(pcrPid = TsPid(0x104)),
+                    stereoSelection.copy(video = stereoSelection.video!!.copy(elementaryPid = TsPid(0x105))),
+                    stereoSelection.copy(
+                        audio = audio.copy(codecFacts = audio.codecFacts.copy(audioConfigHex = "1210")),
+                    ),
+                )) {
+                    assertFalse(pipeline.refreshEquivalentAudioComponent(different, generation))
+                }
+                assertEquals(selection, ReflectionHelpers.getField<TunerController.AvStreamSelection>(pipeline, "activeSelection"))
+                assertNull(ReflectionHelpers.getField<String?>(decoder, "channelConfiguration"))
+                evaluate(refined)
+                val waiting = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
+                assertEquals(generation, waiting.pipelineGeneration)
+                assertEquals("2/0", waiting.signature.audioConfiguration?.audioChannelConfiguration)
+                assertEquals(false, waiting.signature.audioConfiguration?.audioDualMono)
+                assertEquals("2/0", ReflectionHelpers.getField<String>(decoder, "channelConfiguration"))
+                assertEquals(
+                    selection.copy(audioChannelConfiguration = "2/0", audioDualMono = false),
+                    ReflectionHelpers.getField<TunerController.AvStreamSelection>(pipeline, "activeSelection"),
+                )
+                // 既存のAudioTrackを模擬native先として置き、Codec通知による実PCM構成の判断も本番処理を通す。
+                val playbackOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
+                val track =
+                    playbackOwner.callControl(5_000L) {
+                        val output =
+                            AudioTrack
+                                .Builder()
+                                .setAudioFormat(
+                                    AudioFormat
+                                        .Builder()
+                                        .setSampleRate(48_000)
+                                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                        .build(),
+                                ).setBufferSizeInBytes(4_096)
+                                .build()
+                        ReflectionHelpers.setField(pipeline, "audioTrack", output)
+                        val format =
+                            MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_RAW, 48_000, 2).apply {
+                                setInteger(MediaFormat.KEY_CHANNEL_MASK, AudioFormat.CHANNEL_OUT_STEREO)
+                            }
+                        ReflectionHelpers.callInstanceMethod<Unit>(
+                            decoder,
+                            "onOutputFormatChanged",
+                            ReflectionHelpers.ClassParameter.from(MediaFormat::class.java, format),
+                        )
+                        output
+                    }
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "handleFirstFrameAvailable",
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                )
+                assertEquals(PlaybackStartState.Started(waiting.signature, generation), fixture.state())
+                evaluate(base)
+                assertEquals(PlaybackStartState.Started(initial.signature, generation), fixture.state())
+                assertTrue(video === ReflectionHelpers.getField<Filter>(pipeline, "videoFilter"))
+                assertTrue(filter === ReflectionHelpers.getField<Filter>(pipeline, "audioFilter"))
+                assertTrue(decoder === ReflectionHelpers.getField<Any>(pipeline, "audioDecoder"))
+                assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                assertNull(ReflectionHelpers.getField<String?>(decoder, "channelConfiguration"))
+                assertEquals(selection, ReflectionHelpers.getField<TunerController.AvStreamSelection>(pipeline, "activeSelection"))
+                evaluate(refined)
+                assertEquals(PlaybackStartState.Started(waiting.signature, generation), fixture.state())
+                assertEquals("2/0", ReflectionHelpers.getField<String>(decoder, "channelConfiguration"))
+                assertTrue(track === ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack"))
+                assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                evaluate(audioComponentSnapshot(base, audio, "3/1", false))
+                val layoutChanged = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
+                assertTrue(layoutChanged.pipelineGeneration > generation)
+                assertEquals("3/1", layoutChanged.signature.audioConfiguration?.audioChannelConfiguration)
+                assertEquals(1, Shadow.extract<NativeFilter>(video).closes)
+                assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+                evaluate(refined)
+                val stereoAgain = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
+                assertTrue(stereoAgain.pipelineGeneration > layoutChanged.pipelineGeneration)
+                val newFilter = ReflectionHelpers.getField<Filter>(pipeline, "audioFilter")
+                evaluate(audioComponentSnapshot(base, audio, "1/0+1/0", true))
+                val dualMonoChanged = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
+                assertTrue(dualMonoChanged.pipelineGeneration > stereoAgain.pipelineGeneration)
+                assertEquals(true, dualMonoChanged.signature.audioConfiguration?.audioDualMono)
+                assertEquals(
+                    true,
+                    ReflectionHelpers.getField<Boolean>(ReflectionHelpers.getField<Any>(pipeline, "audioDecoder"), "isDualMonoStream"),
+                )
+                assertEquals(1, Shadow.extract<NativeFilter>(newFilter).closes)
+            }
+        }
+    }
+
+    private fun audioComponentSnapshot(
+        base: LivePlaybackSnapshot,
+        audio: AribElementaryStream,
+        configuration: String,
+        dualMono: Boolean,
+    ): LivePlaybackSnapshot {
+        val event =
+            AribEvent(
+                base.services.single().serviceKey,
+                null,
+                1,
+                startTimeMillis = System.currentTimeMillis() - 1_000L,
+                durationMillis = 60_000L,
+                title = "音声構成",
+                description = "",
+                descriptors =
+                    AribEventDescriptors(
+                        components =
+                            AribComponents(
+                                audio =
+                                    listOf(
+                                        AribComponentEntry(
+                                            audio.elementaryPid,
+                                            componentTag = audio.componentTag,
+                                            channelConfiguration = configuration,
+                                            dualMono = dualMono,
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+        return base.copy(programs = base.programs.copy(events = listOf(event)))
     }
 
     @Test
@@ -4823,6 +5027,7 @@ class PlaybackFilterAdmissionTest {
         ) {
             // Framework側のJava callback lockはShadow constructorで初期化されない。
             ReflectionHelpers.setField(actual, "mOnTuneEventLock", Any())
+            ReflectionHelpers.setField(actual, "mOnResourceLostListenerLock", Any())
         }
 
         // この試験はFilter callbackとSession retryが対象。実SDK close失敗は別試験で注入する。

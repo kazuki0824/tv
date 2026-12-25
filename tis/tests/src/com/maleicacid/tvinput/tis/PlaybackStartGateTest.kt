@@ -259,6 +259,53 @@ class PlaybackStartGateTest {
         }
     }
 
+    @Test
+    fun equivalentAudioComponentReconciliationRequiresCurrentResourceAcceptance() {
+        val original =
+            signature(TsPid(0x101), TsPid(0x102)).copy(
+                audioConfiguration = DecoderConfigurationIdentity("AAC", null, null, null, null, null),
+            )
+        val changed =
+            original.copy(
+                audioConfiguration =
+                    requireNotNull(original.audioConfiguration).copy(
+                        audioChannelConfiguration = "2/0",
+                        audioDualMono = false,
+                    ),
+            )
+        for (state in listOf(
+            PlaybackStartState.Started(original, 7L),
+            PlaybackStartState.WaitingFirstOutput(original, 7L),
+        )) {
+            val accepted =
+                PlaybackStartTransitions.reconcileAudioComponent(state, changed) {
+                    check(it == 7L)
+                    true
+                }
+            check(accepted::class == state::class)
+            check(PlaybackStartTransitions.signature(accepted) == changed)
+            check(PlaybackStartTransitions.acceptsGeneration(accepted, 7L))
+            check(!PlaybackStartTransitions.shouldAttempt(accepted, changed))
+            check(PlaybackStartTransitions.reconcileAudioComponent(state, changed) { false } == state)
+            for (different in listOf(
+                changed.copy(audioPid = TsPid(0x103)),
+                changed.copy(videoPid = TsPid(0x104)),
+                changed.copy(clear = !changed.clear),
+                changed.copy(
+                    audioConfiguration = requireNotNull(changed.audioConfiguration).copy(audioConfigHex = "1210"),
+                ),
+            )) {
+                val rejected =
+                    PlaybackStartTransitions.reconcileAudioComponent(state, different) { error("異なる経路を維持しました") }
+                check(rejected == state)
+                check(PlaybackStartTransitions.shouldAttempt(state, different))
+            }
+        }
+        val failed = PlaybackStartState.Failed(original, 7L)
+        check(PlaybackStartTransitions.reconcileAudioComponent(failed, changed) { error("失敗世代を維持しました") } == failed)
+        check(PlaybackStartTransitions.shouldAttempt(failed, changed))
+    }
+
     @Test fun repeatedSectionUpdatesAfterFailedStartDoNotRetrySameSignature() {
         val signature = signature(videoPid = TsPid(0x0101), audioPid = TsPid(0x0102))
         val state: PlaybackStartState = PlaybackStartState.Failed(signature, pipelineGeneration = null)

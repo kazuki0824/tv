@@ -103,6 +103,36 @@ object PlaybackStartTransitions {
             is PlaybackStartState.Failed -> state.signature != signature
         }
 
+    // 音声のSI事実だけが変わった場合も、現世代の実資源を保持できたときだけ署名を更新する。
+    @Suppress("ReturnCount")
+    fun reconcileAudioComponent(
+        state: PlaybackStartState,
+        next: AvPlaybackSignature,
+        refresh: (Long) -> Boolean,
+    ): PlaybackStartState {
+        if (state !is PlaybackStartState.Started && state !is PlaybackStartState.WaitingFirstOutput) return state
+        val previous = signature(state) ?: return state
+        val audio = previous.audioConfiguration ?: return state
+        val nextAudio = next.audioConfiguration ?: return state
+        if (previous == next ||
+            previous.copy(
+                audioConfiguration =
+                    audio.copy(
+                        audioChannelConfiguration = nextAudio.audioChannelConfiguration,
+                        audioDualMono = nextAudio.audioDualMono,
+                    ),
+            ) != next
+        ) {
+            return state
+        }
+        if (!refresh(pipelineGeneration(state) ?: return state)) return state
+        return when (state) {
+            is PlaybackStartState.Started -> state.copy(signature = next)
+            is PlaybackStartState.WaitingFirstOutput -> state.copy(signature = next)
+            else -> state
+        }
+    }
+
     fun allowRetry(state: PlaybackStartState): PlaybackStartState =
         when (state) {
             PlaybackStartState.Stopped,
