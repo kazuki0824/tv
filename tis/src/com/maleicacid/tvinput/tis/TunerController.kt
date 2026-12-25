@@ -1321,7 +1321,9 @@ class TunerController(
                     .takeWhile { it != pid }
                     .firstOrNull { sectionFilterHandles[it]?.isOpen == true }
             } else {
-                TsPid.EIT.takeIf { optionalSatelliteEit && pid !in eitLayerPids && sectionFilterHandles[it]?.isOpen == true }
+                TsPid.EIT.takeIf {
+                    optionalSatelliteEit && pid !in eitLayerPids && sectionFilterHandles[it]?.isOpen == true
+                }
             }
         lower?.let(::closeSectionFilterOnController)
         return lower != null
@@ -1757,14 +1759,25 @@ class TunerController(
                 eitPfActualOnly,
                 preferBasic = currentTune?.uri != null,
             )
-        // SDKのopen拒否だけを次のSDT周期で再評価する。configure/start失敗は要求継続中のまま保持する。
-        if (firstSection) failedEitPids.removeAll(sectionPidsDeniedByTuner)
-        if (currentTune?.uri != null && pids.firstOrNull() != requestedEitPids.firstOrNull()) {
-            pids.firstOrNull()?.takeIf { it in sectionPidsDeniedByTuner }?.let { failedEitPids.remove(it) }
-        }
+        retryDeniedTerrestrialEit(pids, firstSection)
         requestedEitPids = pids
         updateEitFilters(generation)
         return snapshot
+    }
+
+    // SDK open拒否だけを再評価し、configure/start失敗は要求継続中のまま保持する。
+    private fun retryDeniedTerrestrialEit(
+        pids: List<TsPid>,
+        firstSection: Boolean,
+    ) {
+        if (currentTune?.uri == null) {
+            if (firstSection) failedEitPids.removeAll(sectionPidsDeniedByTuner)
+        } else {
+            val basic = pids.firstOrNull()
+            if (firstSection || basic != requestedEitPids.firstOrNull()) {
+                basic?.takeIf { it in sectionPidsDeniedByTuner }?.let { failedEitPids.remove(it) }
+            }
+        }
     }
 
     private fun updateEitFilters(generation: Long) {
