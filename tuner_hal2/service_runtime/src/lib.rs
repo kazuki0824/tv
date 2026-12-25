@@ -3281,17 +3281,15 @@ mod tests {
 
         // 実frontend入口の復号前後で異なる値を使い、観測の取り違えを検出する。
         use maleicacid_tuner_hal2_demux::{PesDropReason, PesHeaderError, PesPrefixObservation};
-        let mut packet = scrambled_payload_packet(200);
+        // 同じ試験鍵でprefixだけを不正にした固定暗号文。暗号化APIを製品へ戻さない。
+        let malformed_ciphertext = [
+            0x26, 0x17, 0xc4, 0x37, 0x33, 0x5e, 0xba, 0x15, 0x8f, 0xcb, 0xfd, 0x23,
+        ];
+        let mut packet = encrypted;
         packet[1] |= 0x40;
-        packet[3] = 0x13;
-        packet[4..14].copy_from_slice(&[0, 0, 2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
-        multi2_encrypt_payload(
-            &mut packet[4..],
-            key_slot
-                .key_for(maleicacid_tuner_hal2_descrambler::KeyParity::Even)
-                .unwrap(),
-        );
-        packet[3] = 0x93;
+        packet[3] = (packet[3] & 0xf0) | 3;
+        let payload_offset = packet.len() - malformed_ciphertext.len();
+        packet[payload_offset..].copy_from_slice(&malformed_ciphertext);
         let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
             .unwrap();
@@ -3321,7 +3319,7 @@ mod tests {
         assert_eq!(input.clear_start_prefix, PesPrefixObservation::NotExamined);
         assert_eq!(processed.tsc, 0);
         assert_eq!(processed.clear_start_prefix, PesPrefixObservation::Invalid);
-        assert_eq!(input.payload_offset, Some(4));
+        assert_eq!(input.payload_offset, Some(payload_offset));
         assert_eq!(processed.payload_offset, input.payload_offset);
         assert_eq!(
             (
