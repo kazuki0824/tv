@@ -284,7 +284,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn key_table_distinguishes_unknown_and_expired_tokens() {
+    fn key_table_treats_removed_token_as_unknown() {
         let token = DescramblerKeyToken::try_from_bytes(vec![1; 8]).unwrap();
         let mut table = DescramblerKeyTable::default();
         assert_eq!(
@@ -297,11 +297,11 @@ pub(crate) mod tests {
         assert_eq!(table.acquire(&token), Ok(DescramblerKeySlotId(7)));
         assert_eq!(table.release(&token), Ok(()));
         table.expire_test_key(&token);
-        assert!(table.has_token_resolution_state());
         assert_eq!(
             table.acquire(&token),
-            Err(DescramblerKeyLookupError::ExpiredToken)
+            Err(DescramblerKeyLookupError::UnknownToken)
         );
+        assert!(!table.has_token_resolution_state());
     }
 
     #[test]
@@ -321,7 +321,7 @@ pub(crate) mod tests {
         assert_eq!(table.refcount_for_test(&token), None);
         assert_eq!(
             table.acquire(&token),
-            Err(DescramblerKeyLookupError::ExpiredToken)
+            Err(DescramblerKeyLookupError::UnknownToken)
         );
     }
 
