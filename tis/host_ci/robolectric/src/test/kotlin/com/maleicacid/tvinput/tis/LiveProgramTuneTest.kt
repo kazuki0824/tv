@@ -3648,15 +3648,27 @@ class LiveProgramTuneTest {
                     generation = controller.currentGeneration()
                     val unknown = countUnknownNotifications(session)
                     val before = denials.get()
+                    val pmtPid = TsPid(0x101)
+                    owner.callControl(5_000L) {
+                        check(pmtPid in ReflectionHelpers.getField<Set<TsPid>>(session, "retryPendingPids"))
+                    }
                     sdk.sectionFilterCapacityReached = {
                         denials.incrementAndGet()
                         true
                     }
+                    val retryStartedAt = System.nanoTime()
+                    // 再選局でSIは初期化済み。PATだけでなくONIDを解決するSDT actualも再受信する。
                     ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+                    ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
                     check(owner.awaitTermination(5, TimeUnit.SECONDS))
                     shadowOf(Looper.getMainLooper()).idle()
                     check(unknown.get() == 1)
                     check(denials.get() > before && sdk.requested.size == 2)
+                    val rejectedAgain =
+                        ShadowLog.getLogsForTag(LogTags.TIS).mapNotNull {
+                            it.throwable as? TunerController.SectionOpenDenied
+                        }
+                    check(rejectedAgain.any { it.pid == pmtPid && it.attemptStartedAtNanos - retryStartedAt >= 0 })
                     check(
                         sdk.filters.all {
                             Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1
