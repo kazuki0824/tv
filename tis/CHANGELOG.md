@@ -1,3 +1,9 @@
+# 2026-12-26 MPEG-2映像の構成成立前の不要入力を除く（#335）
+
+- 受理したMPEG-2シーケンスヘッダの開始byteを含む元入力より前だけを解放する。分割ヘッダを含む元入力のrange・PTS・順序、既存の件数・byte上限、欠落時の探索再開、起動期限、他codecの処理を維持する。
+- Robolectricの実Filter callbackから、予算内の旧入力・全分割位置・複数入力に跨るヘッダ・後続入力のCodec投入範囲とPTS、返却回数を検査する。PlaybackFilterAdmissionTestのCI期待件数を87件から88件へ更新した。
+- Android製品Soong・実機での初画時間と放送側の入力欠落原因は未確認。
+
 # 2026-12-25 選局中の任意EITを一時的な受付拒否から回復（#251）
 
 - SDK open拒否をSDT actual先頭sectionで再評価し、健全なEITを巡回しない。衛星の任意EITは必須動的Filterの実際の受付拒否時のみ1個解放し、衛星EPG同期の必須EITは保護する。

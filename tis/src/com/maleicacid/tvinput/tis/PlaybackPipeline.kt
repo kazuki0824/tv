@@ -332,6 +332,11 @@ class PlaybackPipeline(
         }
     }
 
+    private data class ProbedHeader(
+        val format: MediaFormat,
+        val mpeg2BytesBeforeSample: Int?,
+    )
+
     private data class AvailabilityArm(
         val generation: Long,
         val armSequence: Long,
@@ -2269,7 +2274,12 @@ class PlaybackPipeline(
             val unconfiguredMpeg2 = codec == null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO
             if (!unconfiguredMpeg2 || sample.size > queueBudget.maxBytes || pendingSamples.isEmpty()) return false
             val trailingBytes = configurationProbe.mpeg2TrailingHeaderBytes
-            val retained = retainableMpeg2SuffixCount(sample, queueBudget, trailingBytes)
+            val retained =
+                pendingMpeg2SuffixCount(
+                    trailingBytes.toLong(),
+                    queueBudget.maxBytes - sample.size,
+                    queueBudget.maxSamples - 1,
+                )
             val discarded = pendingSamples.size - retained
             try {
                 // 必要な連続末尾の元sampleは保持し、それ以前だけを返す。保持できなければprobeも切る。
@@ -2288,10 +2298,10 @@ class PlaybackPipeline(
             return true
         }
 
-        private fun retainableMpeg2SuffixCount(
-            sample: MediaSample,
-            queueBudget: QueueBudget,
-            trailingBytes: Int,
+        private fun pendingMpeg2SuffixCount(
+            trailingBytes: Long,
+            maxBytes: Long,
+            maxSamples: Int,
         ): Int {
             val tail = pendingSamples.descendingIterator()
             var bytes = 0L
@@ -2301,9 +2311,33 @@ class PlaybackPipeline(
                 count++
             }
             return count.takeIf {
-                bytes >= trailingBytes && count + 1 <= queueBudget.maxSamples &&
-                    bytes + sample.size <= queueBudget.maxBytes
+                bytes >= trailingBytes && count <= maxSamples && bytes <= maxBytes
             } ?: 0
+        }
+
+        private fun discardBeforeMpeg2Header(
+            sample: MediaSample,
+            bytesBeforeSample: Int,
+        ) {
+            // 現sampleとヘッダ開始byteを含む連続末尾だけを元のrange・PTSで残す。
+            val retained =
+                pendingMpeg2SuffixCount(
+                    sample.size.toLong() + bytesBeforeSample,
+                    budget.startup.maxBytes,
+                    budget.startup.maxSamples,
+                )
+            if (retained == 0) return
+            val discarded = pendingSamples.size - retained
+            repeat(discarded) {
+                releaseMediaSample(pendingSamples.removeFirst())
+                dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false)
+            }
+            if (discarded > 0) {
+                onSampleRejected(
+                    "MPEG2_STARTUP_PRE_HEADER_DISCARD sessionId=$sessionId generation=$generation " +
+                        "discardedSamples=$discarded",
+                )
+            }
         }
 
         // 先行入力の完了処理が失敗した場合も、まだ受理していないsampleを返却する。
@@ -2423,8 +2457,8 @@ class PlaybackPipeline(
             if (codec == null) {
                 // 構成headerを探す間も、先に確定したstartup件数・byte予算だけで入力を保護する。
                 // 過去のHAL固定event枠を代替する3件制限は設けない。
-                val format = probeHeader(sample)
-                if (format == null) {
+                val header = probeHeader(sample)
+                if (header == null) {
                     // HEVCは元eventの先頭から開始できるpictureだけを投入する。構成表はprobeに残す。
                     if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
                         check(pendingSamples.removeLast() === sample)
@@ -2432,7 +2466,11 @@ class PlaybackPipeline(
                     }
                     return
                 }
-                codec = createBlockModelDecoder(format)
+                if (header.mpeg2BytesBeforeSample != null) {
+                    discardBeforeMpeg2Header(sample, header.mpeg2BytesBeforeSample)
+                    if (released.get()) return
+                }
+                codec = createBlockModelDecoder(header.format)
                 configurationProbe.reset()
             }
             drainPendingInput()
@@ -2452,16 +2490,23 @@ class PlaybackPipeline(
             return heldBytes + sample.size <= queueBudget.maxBytes
         }
 
-        private fun probeHeader(sample: MediaSample): MediaFormat? {
+        private fun probeHeader(sample: MediaSample): ProbedHeader? {
             val mapped = sample.block.map().duplicate()
             mapped.position(sample.offset)
             mapped.limit(sample.offset + sample.size)
             var format: MediaFormat? = null
+            var mpeg2BytesBeforeSample: Int? = null
             val input = mapped.slice()
             val original = if (discardsUndeterminedAacAtStartup()) input.asReadOnlyBuffer() else null
             var reject = false
             configurationProbe.find(input) { candidate ->
                 format = formatFromBufferedHeader(candidate)
+                if (format != null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO &&
+                    candidate is CodecHeaderProbe.Candidate.Header
+                ) {
+                    // findが受理したヘッダ末尾までの現sample内byte数から、前sampleの必要byte数を求める。
+                    mpeg2BytesBeforeSample = (candidate.bytes.size - input.position()).coerceAtLeast(0)
+                }
                 reject =
                     format == null && original != null && candidate is CodecHeaderProbe.Candidate.Header &&
                     !input.hasRemaining() && original == ByteBuffer.wrap(candidate.bytes)
@@ -2473,7 +2518,7 @@ class PlaybackPipeline(
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.INPUT_REJECTED, sample.isAudio)
                 onSampleRejected("STARTUP_AAC_CONFIGURATION_REJECTED size=${sample.size}")
             }
-            return format
+            return format?.let { ProbedHeader(it, mpeg2BytesBeforeSample) }
         }
 
         // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
