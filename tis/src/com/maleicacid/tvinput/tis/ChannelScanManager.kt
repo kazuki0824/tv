@@ -114,6 +114,7 @@ object ChannelScanManager {
 
     private val listeners = CopyOnWriteArrayList<Listener>()
     private val activeLiveSessions = CopyOnWriteArraySet<MaleicacidLiveSession>()
+    private val latestLiveSectionFilterReturnNanos = AtomicReference<Long?>(null)
     private val activePlaybackPipelines = AtomicInteger(0)
     private val sessionCreationsInProgress = AtomicInteger(0)
     private val nextGeneration = AtomicInteger(0)
@@ -147,6 +148,18 @@ object ChannelScanManager {
     fun registerLiveSession(session: MaleicacidLiveSession) {
         activeLiveSessions += session
     }
+
+    internal fun otherLiveSessions(session: MaleicacidLiveSession): List<MaleicacidLiveSession> =
+        activeLiveSessions.filterNot { it === session }
+
+    internal fun recordLiveSectionFilterReturn(returnedAtNanos: Long) {
+        latestLiveSectionFilterReturnNanos.updateAndGet { previous ->
+            if (previous == null || returnedAtNanos - previous > 0) returnedAtNanos else previous
+        }
+    }
+
+    internal fun liveSectionFilterReturnedSince(attemptStartedAtNanos: Long): Boolean =
+        latestLiveSectionFilterReturnNanos.get()?.let { it - attemptStartedAtNanos >= 0 } == true
 
     fun unregisterLiveSession(
         context: Context,

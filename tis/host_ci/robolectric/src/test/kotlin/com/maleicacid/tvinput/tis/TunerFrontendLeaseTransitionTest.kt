@@ -712,6 +712,7 @@ class TunerFrontendLeaseTransitionTest {
         var sectionFilterCount = 32
         var demuxCapabilitiesAvailable = true
         var sectionFilterCapacityReached: () -> Boolean = { false }
+        var onSectionFilterOpened: (() -> Unit)? = null
         var fullClosed = 0
         var failNextFullClose = false
         var oneShotClosed = false
@@ -866,6 +867,7 @@ class TunerFrontendLeaseTransitionTest {
             filter.setCallback(callback, executor)
             filters += filter
             filterCallbacks[filter] = callback
+            if (subtype == Filter.SUBTYPE_SECTION) onSectionFilterOpened?.invoke()
             return filter
         }
 
@@ -974,6 +976,11 @@ class TunerFrontendLeaseTransitionTest {
 
         var closes = 0
         var rejectClose = false
+        var rejectStop = false
+        var stopFailures = 0
+            private set
+        var rejectConfigure = false
+        var rejectStart = false
         var onClose: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
@@ -990,17 +997,21 @@ class TunerFrontendLeaseTransitionTest {
             configuration: FilterConfiguration,
         ): Int {
             this.configuration = configuration
-            return Tuner.RESULT_SUCCESS
+            return if (rejectConfigure) Tuner.RESULT_UNKNOWN_ERROR else Tuner.RESULT_SUCCESS
         }
 
         @Implementation
         fun nativeStartFilter(): Int {
             onStart?.invoke(actual)
-            return Tuner.RESULT_SUCCESS
+            return if (rejectStart) Tuner.RESULT_UNKNOWN_ERROR else Tuner.RESULT_SUCCESS
         }
 
         @Implementation
-        fun nativeStopFilter(): Int = Tuner.RESULT_SUCCESS
+        fun nativeStopFilter(): Int {
+            if (!rejectStop) return Tuner.RESULT_SUCCESS
+            stopFailures++
+            return Tuner.RESULT_UNKNOWN_ERROR
+        }
 
         var afterRead: ((ByteArray, Int) -> Unit)? = null
 
