@@ -31,8 +31,13 @@ object TunerSelectionPolicy {
 
     fun isSupportedAudioStreamType(streamType: Int): Boolean = streamType in audioStreamTypes
 
+    // ARIB TR-B14のモノメディア用component_tag。データ放送の音声を番組音声にしない。
+    @Suppress("MagicNumber")
+    private val monomediaTags = 0x40..0x7f
+
     fun isSupportedAudioStream(stream: AribElementaryStream): Boolean =
         isSupportedAudioStreamType(stream.streamType) && stream.codecFacts.resolved &&
+            stream.componentTag?.let { it in monomediaTags } != true &&
             stream.codec != "MPEG-4-ALS" && stream.codec != "MPEG-4-Audio" && stream.codec != "HE-AAC-v2"
 
     // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

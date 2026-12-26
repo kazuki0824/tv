@@ -103,6 +103,8 @@ TunerControllerは同一Tuner SDK instanceへ最後に要求したFrontendSettin
 
 ## サービス登録・公開・再生policy境界
 
+音声ESのうちモノメディア用component_tag（0x40〜0x7f）は番組音声候補から除く。SIの原情報を保持し、Track公開・既定選択・保存選択の復元に同じ判定を使う。タグ欠落時やワンセグの判定は維持する。
+
 `arib_si_engine_rs/DESIGN_JA.md` が定義するservice / transport単位の `ServiceSemanticFacts` を入力とし、Android channel登録、EPG公開、ライブ再生へ接続するproduct policyの算出はTISが所有する。`ServiceSemanticFacts` のfield集合、放送意味、導出条件、包含・除外境界は同SI engine設計を唯一の正本とし、本書では再定義しない。
 
 TISはcurrent `ServiceSemanticFacts`から`requiresCas`を意味事実として受け取り、SI段階では `../開発規則.md` が対象releaseで有効化したservice type / codec範囲とcurrent CAS状態から `channelRegistrationReady`、`epgPublishable`、`clearLivePlaybackStaticallyEligible`、`unsupportedCas` を算出する。`clearLivePlaybackStaticallyEligible` はdecoderを開く前の静的候補factであり、`clearLivePlaybackSupported`を表明しない。実decoder availabilityはlive playback開始時のMediaCodec選択・configure成功を正本とし、static eligibilityを満たしてもdecoderを利用できないserviceは再生成功扱いにしない。このpolicy結果はSI parserへ逆流させず、保存済みprovider-dataをcurrent policyのfallback sourceにしない。

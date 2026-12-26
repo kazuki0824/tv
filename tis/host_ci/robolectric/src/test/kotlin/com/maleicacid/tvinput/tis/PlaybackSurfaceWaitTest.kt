@@ -56,6 +56,31 @@ import java.util.concurrent.TimeUnit
 class PlaybackSurfaceWaitTest {
     @Test
     @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun monomediaAudioIsNeitherAdvertisedNorRestoredAsProgramAudio() {
+        withSurfaceWaitSession(audioOnly = false, key = ServiceKey(32397, 32397, 23656)) { session, service ->
+            val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+            val main = AribElementaryStream(TsPid(5124), 0x0f, 0x10, null, null)
+            val data = main.copy(elementaryPid = TsPid(4208), componentTag = 0x70)
+            val saved = TunerSelectionPolicy.trackIdForAudio(data)
+            for (streams in listOf(listOf(data, main), listOf(main, data), listOf(data))) {
+                val expected = main.takeIf { it in streams }
+                val tracks = controller.tracksFor(streams).filter { it.type == TvTrackInfo.TYPE_AUDIO }
+                check(tracks.map { it.pid } == listOfNotNull(expected?.elementaryPid))
+                check(controller.selectAvStreams(service.serviceKey, service.pcrPid, streams).audio == expected)
+                check(controller.selectAvStreams(service.serviceKey, service.pcrPid, streams, saved).audio == expected)
+            }
+            for (tag in listOf(0x40, 0x70, 0x7f)) {
+                check(!TunerSelectionPolicy.isSupportedAudioStream(data.copy(componentTag = tag)))
+            }
+            // 番組音声に割り当てられたタグと、タグ未取得の既存互換動作を検査する。
+            for (tag in listOf(null, 0x11, 0x2f, 0x83, 0x85)) {
+                check(TunerSelectionPolicy.isSupportedAudioStream(main.copy(componentTag = tag)))
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [PlaybackStartupCleanupTest.NativeMediaSync::class])
     fun fixedCaptionPesConnectsTunerCallbackToSessionSelectionAndOff() {
         val fixture = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")), "test.ts")
         val payloads = RealTsCaptionFactTest().captionPayloads(fixture.readBytes())
