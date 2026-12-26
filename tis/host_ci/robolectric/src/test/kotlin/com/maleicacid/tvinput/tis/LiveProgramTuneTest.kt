@@ -3336,13 +3336,13 @@ class LiveProgramTuneTest {
         private val ends = mutableListOf<Long>()
         private val sample = full.programs.events.single { it.serviceKey == key }
 
-        fun submitVersion(
+        fun receivedVersion(
             v: Int,
             split: Int,
             end: Int,
-            empty: Boolean = false,
-            following: Int? = if (v == 1) 103 else 104,
-        ) {
+            empty: Boolean,
+            following: Int?,
+        ): Pair<List<AribEvent>, List<com.maleicacid.tvinput.aribsi.EitInstanceState>> {
             val complete = following != null
             val highVersion = if (v == 3 && advancePid == TsPid.L_EIT) 2 else v
             val source = AribProgramSource(tableId = 0x4e, version = highVersion, lastSectionNumber = 1)
@@ -3372,6 +3372,17 @@ class LiveProgramTuneTest {
                         false,
                     ),
                 )
+            return events to instances
+        }
+
+        fun submitVersion(
+            v: Int,
+            split: Int,
+            end: Int,
+            empty: Boolean = false,
+            following: Int? = if (v == 1) 103 else 104,
+        ) {
+            val (events, instances) = receivedVersion(v, split, end, empty, following)
             val (received, tables) = withLowLayer(events, instances, v, advancePid)
             val data = policy.project(SiDiscoveryProfile.ISDB_T, received, tables, facts)
             ends += data.windows.singleOrNull()?.let { (it.windowEndMillis - start) / 60_000 } ?: -1L
