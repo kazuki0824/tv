@@ -1778,6 +1778,7 @@ mod tests {
         let mut owner = crate::start_frontend_demux_live_pump_from_reader(
             Arc::clone(&runtime),
             1_000_000,
+            0,
             reader,
             maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor::dvb_dvr_device(
                 1_000_000,
@@ -3302,6 +3303,183 @@ mod tests {
     }
 
     #[test]
+    fn live_reader_skips_detached_and_fenced_packets_but_delivers_after_rebind() {
+        use std::io::{self, Read};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct DispatchCount(Arc<AtomicUsize>);
+        impl FilterEventDispatcher for DispatchCount {
+            fn wake(&self) -> Result<(), HalError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn dispatch(
+                &self,
+                _: &Arc<Mutex<TunerServiceRuntime>>,
+                _: Vec<FilterEventDeliverySnapshot>,
+            ) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        struct GatedReader {
+            entered: mpsc::Sender<()>,
+            packets: mpsc::Receiver<io::Result<Vec<u8>>>,
+        }
+        impl Read for GatedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.entered.send(()).map_err(io::Error::other)?;
+                let bytes = self
+                    .packets
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .map_err(io::Error::other)??;
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+        }
+        let frontend_id = 1_000_000;
+        let mut runtime = TunerServiceRuntime::new();
+        runtime.boot_from_probe_results([available(
+            frontend_id,
+            FrontendBackendKind::Px4CharDevice,
+            FrontendSystem::IsdbT,
+            "/dev/px4video0",
+            None,
+        )]);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        runtime
+            .install_filter_event_dispatcher(Arc::new(DispatchCount(Arc::clone(&wakes))))
+            .unwrap();
+        let initial_demux = runtime.allocate_demux_runtime().unwrap();
+        runtime
+            .set_demux_frontend_data_source(initial_demux.id.0, frontend_id)
+            .unwrap();
+        let kind = maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune;
+        let generation = runtime
+            .frontend_txn()
+            .prepare_frontend_worker_generation(frontend_id, kind)
+            .unwrap();
+        runtime
+            .frontend_txn()
+            .install_frontend_live_reader_descriptor_for_generation(frontend_id, kind, generation)
+            .unwrap();
+        let descriptor = runtime
+            .query()
+            .frontend_live_reader_descriptor_for_live_pump(frontend_id)
+            .unwrap()
+            .unwrap();
+        // descriptor取得後・pump生成前の最後のDemux切断。
+        runtime
+            .unregister_demux_runtime(initial_demux.id.0)
+            .unwrap();
+        let runtime = Arc::new(Mutex::new(runtime));
+        let (entered, waiting) = mpsc::channel();
+        let (send, packets) = mpsc::channel();
+        let mut owner = start_frontend_demux_live_pump_from_reader(
+            Arc::clone(&runtime),
+            frontend_id,
+            generation,
+            Box::new(GatedReader { entered, packets }),
+            descriptor.clone(),
+        )
+        .unwrap();
+        let next_read = || {
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+        };
+        let packet = |counter: u8| {
+            let mut packet = [0xff; maleicacid_tuner_hal2_common::TS_PACKET_SIZE];
+            packet[0] = 0x47;
+            packet[1] = 0;
+            packet[2] = 200;
+            packet[3] = 0x10 | counter;
+            packet
+        };
+        let batch = (0..3).flat_map(packet).collect::<Vec<_>>();
+        next_read();
+        send.send(Ok(batch.clone())).unwrap();
+        next_read();
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        let demux = {
+            let mut guard = runtime.lock().unwrap();
+            let demux = guard.allocate_demux_runtime().unwrap();
+            guard
+                .set_demux_frontend_data_source(demux.id.0, frontend_id)
+                .unwrap();
+            demux
+        };
+        send.send(Ok(batch.clone())).unwrap();
+        next_read();
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+        // readに入ったまま最後のDemuxを切断してもpumpは停止失敗にならない。
+        runtime
+            .lock()
+            .unwrap()
+            .unregister_demux_runtime(demux.id.0)
+            .unwrap();
+        send.send(Ok(batch.clone())).unwrap();
+        next_read();
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+        {
+            let mut guard = runtime.lock().unwrap();
+            let demux = guard.allocate_demux_runtime().unwrap();
+            guard
+                .set_demux_frontend_data_source(demux.id.0, frontend_id)
+                .unwrap();
+            guard
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend_id, generation + 1)
+                .unwrap();
+            guard
+                .registry_mut_for_test()
+                .frontend_runtime_mut(FrontendRuntimeId(frontend_id))
+                .unwrap()
+                .install_live_reader_for_fenced_worker_generation(
+                    generation + 1,
+                    descriptor.clone(),
+                    kind,
+                )
+                .unwrap();
+        }
+        // 旧readの戻りは新しいDemux/世代へ流さない。
+        send.send(Ok(batch.clone())).unwrap();
+        next_read();
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        send.send(Ok(Vec::new())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let report = loop {
+            match owner.collect_if_finished() {
+                maleicacid_tuner_hal2_device::FrontendLivePumpJoinOutcome::Running => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                maleicacid_tuner_hal2_device::FrontendLivePumpJoinOutcome::Completed(result) => {
+                    break result.unwrap().unwrap()
+                }
+            }
+        };
+        assert!(report.reached_eof);
+        let mut current = FrontendDemuxPacketSink::new(
+            Arc::clone(&runtime),
+            frontend_id,
+            generation + 1,
+            Arc::new(DispatchCount(Arc::clone(&wakes))),
+        );
+        maleicacid_tuner_hal2_device::FrontendLivePacketSink::deliver_ts_packet(
+            &mut current,
+            &packet(0),
+        )
+        .unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
     fn frontend_sink_observes_shared_slot_invalidation_without_rebinding() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.boot_from_probe_results([available(
@@ -3356,6 +3534,7 @@ mod tests {
         let mut sink = FrontendDemuxPacketSink::new(
             Arc::clone(&runtime),
             1_000_000,
+            0,
             Arc::new(NoopFilterEventDispatcher),
         );
 

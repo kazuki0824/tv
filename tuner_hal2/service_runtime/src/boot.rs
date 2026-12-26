@@ -276,6 +276,7 @@ fn default_lnb_entry_for_frontend(
 pub struct FrontendDemuxPacketSink {
     runtime: Arc<Mutex<TunerServiceRuntime>>,
     frontend_id: i32,
+    frontend_generation: u64,
     dispatcher: Arc<dyn FilterEventDispatcher>,
 }
 
@@ -352,11 +353,13 @@ impl FrontendDemuxPacketSink {
     pub fn new(
         runtime: Arc<Mutex<TunerServiceRuntime>>,
         frontend_id: i32,
+        frontend_generation: u64,
         dispatcher: Arc<dyn FilterEventDispatcher>,
     ) -> Self {
         Self {
             runtime,
             frontend_id,
+            frontend_generation,
             dispatcher,
         }
     }
@@ -373,6 +376,20 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
                 self.runtime.as_ref(),
                 "frontend TS packet配送中にservice runtimeのロックが汚染されました",
             )?;
+            let frontend_key = FrontendRuntimeId(self.frontend_id);
+            let current = runtime
+                .registry
+                .frontend_runtime(frontend_key)
+                .ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "frontend runtime is missing during live TS delivery",
+                    )
+                })?;
+            // 読み込み中に選局世代が交代した場合、旧TSを現行Demuxへ配送しない。
+            if current.generation() != self.frontend_generation {
+                return Ok(());
+            }
             let requests = runtime
                 .registry
                 .descrambler_key_refresh_requests_for_frontend(FrontendRuntimeId(self.frontend_id));
@@ -382,6 +399,10 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
                 packet,
                 &packet_keys,
             )?;
+            // Demux未接続は操作障害ではない。配送先がなければ起床も不要。
+            if reports.is_empty() {
+                return Ok(());
+            }
             runtime.filter_event_delivery_snapshots(&reports)?
         };
         let wake_result = self.dispatcher.wake();
@@ -491,20 +512,20 @@ fn descrambler_pid_claim_error_to_hal(error: DescramblerPidClaimError) -> HalErr
 fn frontend_demux_live_packet_sink(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     frontend_id: i32,
+    frontend_generation: u64,
 ) -> Result<Box<dyn FrontendLivePacketSink>, HalError> {
     let dispatcher = {
         let guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
             "frontend demux live pump準備中にservice runtimeのロックが汚染されました",
         )?;
-        guard
-            .query()
-            .ensure_frontend_demux_sink_ready(frontend_id)?;
+        guard.query().frontend_demux_delivery_targets(frontend_id)?;
         guard.filter_event_dispatcher()?
     };
     Ok(Box::new(FrontendDemuxPacketSink::new(
         Arc::clone(runtime),
         frontend_id,
+        frontend_generation,
         dispatcher,
     )))
 }
@@ -512,10 +533,11 @@ fn frontend_demux_live_packet_sink(
 pub fn start_frontend_demux_live_pump_from_reader(
     runtime: Arc<Mutex<TunerServiceRuntime>>,
     frontend_id: i32,
+    frontend_generation: u64,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
 ) -> Result<FrontendLivePumpOwner, HalError> {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id)?;
+    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, frontend_generation)?;
     FrontendLivePumpOwner::start(descriptor, reader, sink)
 }
 
@@ -529,7 +551,7 @@ pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     Option<maleicacid_tuner_hal2_device::PreparedFrontendLivePump>,
     maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure,
 > {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id)
+    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, caller.generation())
         .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
     maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(descriptor, reader, sink, caller)
 }

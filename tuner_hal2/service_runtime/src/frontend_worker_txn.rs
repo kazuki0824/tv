@@ -4368,6 +4368,7 @@ fn run_frontend_backend_tune_session_worker(
                         let pump = start_frontend_demux_live_pump_from_reader(
                             Arc::clone(&runtime),
                             frontend_id,
+                            generation,
                             reader,
                             descriptor,
                         )?;

@@ -96,7 +96,7 @@ impl TunerServiceRuntime {
         packet: &[u8; TS_PACKET_SIZE],
         packet_keys: &DescramblerPacketKeys,
     ) -> Result<Vec<PipelineReport>, HalError> {
-        let demux_ids = self.query().ensure_frontend_demux_sink_ready(frontend_id)?;
+        let demux_ids = self.query().frontend_demux_delivery_targets(frontend_id)?;
         let frontend_generation = self
             .registry
             .frontend_runtime(FrontendRuntimeId(frontend_id))
