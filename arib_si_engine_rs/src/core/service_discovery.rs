@@ -1692,16 +1692,20 @@ impl ServiceDiscoveryCollector {
                             .is_some_and(|tracker| tracker.inconsistent)
                         {
                             self.engine.invalidate_table(pid, 0x02, extension);
-                        } else if self.engine.pat_programs.iter().any(
-                            |(&(tsid, sid), &mapped_pid)| {
-                                sid == extension
-                                    && mapped_pid == pid
-                                    && !self
-                                        .engine
-                                        .unresolved_pmts_by_pat
-                                        .contains_key(&(tsid, sid, pid))
-                            },
-                        ) && self.has_complete_pmt_section(pid, extension, section)
+                        } else if !malformed
+                            && self
+                                .engine
+                                .pat_programs
+                                .iter()
+                                .any(|(&(tsid, sid), &mapped_pid)| {
+                                    sid == extension
+                                        && mapped_pid == pid
+                                        && !self
+                                            .engine
+                                            .unresolved_pmts_by_pat
+                                            .contains_key(&(tsid, sid, pid))
+                                })
+                            && self.has_complete_pmt_section(pid, extension, section)
                         {
                             // PAT改版でPMTの意味factだけが失効した場合は、現PATで対応する
                             // 同一完成版の再送から再構築する。版・同版矛盾のtracker証拠は保持する。
@@ -7509,6 +7513,22 @@ mod current_version_tests {
                 .map(|mapping| mapping.pmt_pid),
             Some(0x0100)
         );
+    }
+
+    #[test]
+    fn malformed_pmt_retransmission_never_replays_an_unparsed_program() {
+        let pat =
+            |version| section_with_crc(vec![0, 0xb0, 13, 0, 0x11, version, 0, 0, 0, 1, 0xe1, 0]);
+        let broken = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 6, 0x02, 0xe1, 1, 0xf0, 0,
+        ]);
+        let mut collector = ServiceDiscoveryCollector::default();
+        let now = std::time::Instant::now();
+        assert!(collector.push_section_at(0, &pat(0xc1), now));
+        assert!(collector.push_section_at(0x100, &broken, now));
+        assert!(!collector.push_section_at(0x100, &broken, now));
+        assert!(collector.push_section_at(0, &pat(0xc3), now));
+        assert!(!collector.push_section_at(0x100, &broken, now));
     }
 
     #[test]
