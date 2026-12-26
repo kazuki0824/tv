@@ -515,7 +515,7 @@ genreを含む各TvProvider標準列への具体写像、直接設定可否、en
 
 ARIB `parental_rating_descriptor` からAndroid `TvContentRating`および`Programs.COLUMN_CONTENT_RATING`への具体写像は `ARIB_SI_EPG_TvProvider投影方針.md` を唯一の正本とする。TISの`AribRatingMapper`は同方針のruntime実装であり、Rust側の意味fact/provider-dataへAndroid投影結果を戻さない。
 
-ライブセッションは、現在番組のレーティングとsystem視聴制限設定を同期して扱う。`TvInputManager.isParentalControlsEnabled()` が true の場合、TIS は現在番組の `TvContentRating`、またはレーティング未取得時の `TvContentRating.UNRATED` を `TvInputManager.isRatingBlocked(...)` に渡して判定する。blocked の場合は video frame を表示する前に再生を停止または抑止し、`notifyContentBlocked(rating)` を呼ぶ。許可された場合は、同じ選局の初回許可と遮断から許可への遷移で `notifyContentAllowed()` を呼ぶ。同じ許可状態を維持するSI更新、視聴制限の再評価、最初の映像出力では許可通知を重複させない。選局準備で状態を未判定へ戻し、新しい選局の初回通知を抑止しない。有効な `onUnblockContent()` は指定レーティングだけを一時解除して現在番組の視聴制限を再評価する。番組全体の許可が確定した場合に許可状態を記録して通知し、遮断対象が残る場合はそのレーティングを通知して再生を抑止する。照会が失敗した場合は従前の状態を維持する。映像の利用可能通知は視聴許可通知とは独立に、既存の出力確認条件に従う。
+ライブセッションは、現在番組のレーティングとsystem視聴制限設定を同期して扱う。`TvInputManager.isParentalControlsEnabled()` が true の場合、TIS は現在番組の `TvContentRating`、またはレーティング未取得時の `TvContentRating.UNRATED` を `TvInputManager.isRatingBlocked(...)` に渡して判定する。blocked の場合は video frame を表示する前に再生を停止または抑止し、`notifyContentBlocked(rating)` を呼ぶ。許可された場合は、同じ選局の初回許可と遮断から許可への遷移で `notifyContentAllowed()` を呼ぶ。同じ許可状態を維持するSI更新、視聴制限の再評価、最初の映像出力では許可通知を重複させない。許可の再評価時に再生復旧予約がある場合は対応する失敗状態を維持し、予約の発火で再開する。遮断時の停止・予約取消と、解放・選局世代変更時の旧予約の不受理は維持する。選局準備で状態を未判定へ戻し、新しい選局の初回通知を抑止しない。有効な `onUnblockContent()` は指定レーティングだけを一時解除して現在番組の視聴制限を再評価する。番組全体の許可が確定した場合に許可状態を記録して通知し、遮断対象が残る場合はそのレーティングを通知して再生を抑止する。照会が失敗した場合は従前の状態を維持する。映像の利用可能通知は視聴許可通知とは独立に、既存の出力確認条件に従う。
 
 TIS は `TvInputManager.ACTION_BLOCKED_RATINGS_CHANGED` と `TvInputManager.ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED` を監視し、設定変更時に現在番組の視聴制限判定を即時再評価する。
 
@@ -1061,7 +1061,7 @@ MediaEvent解放の初回失敗では既存released fenceを立て、PLAYBACK_RE
 
 ### 音声PIDのみの切替
 
-音声再選択は同一実効構成かつ有効な音声Filterを保持している場合だけ副作用なしとする。同じservice/PCR/video、同じaudio codec facts・channel configuration・dual-monoでPIDだけ異なる場合は音声Filterだけを交替し、Decoder・AudioTrack・MediaSyncと映像generationを維持する。旧Filterの遅延入力はidentityで拒否する。音声入力交替では新Filterの開始成功後にactiveSelectionの音声を確定し、字幕と文字スーパーは稼働中の選択を維持する。失敗時は未解放義務を既存ResourceCleanupへ保持し映像を継続して音声失敗を返す。Sessionは旧選択を維持し、同じtrackの再選択もPipelineへ渡す。実Filter不在なら既存cleanupを再試行し、完了後にFilterを一度だけ再取得する。codec/構成変更または実出力PCM形式変更では既存の全generation再生成を使用し、既存MediaSyncへ別AudioTrackを再設定しない。
+音声再選択は同一実効構成かつ有効な音声Filterを保持している場合だけ副作用なしとする。同じservice/PCR/videoのcanonical入力構成と同じaudioのcodec構成identity・channel configuration・dual-monoでPIDだけ異なる場合は音声Filterだけを交替し、Decoder・AudioTrack・MediaSyncと映像generationを維持する。旧Filterの遅延入力はidentityで拒否する。音声入力交替では新Filterの開始成功後に音声のtrack-local PTS履歴だけを破棄し、最初の音声PTSを既存の共有基準にjoinさせる。activeSelectionの音声を確定し、字幕と文字スーパーは稼働中の選択を維持する。失敗時は未解放義務を既存ResourceCleanupへ保持し映像を継続して音声失敗を返す。Sessionは旧選択を維持し、同じtrackの再選択もPipelineへ渡す。実Filter不在なら既存cleanupを再試行し、完了後にFilterを一度だけ再取得する。codec/構成変更または実出力PCM形式変更では既存の全generation再生成を使用し、既存MediaSyncへ別AudioTrackを再設定しない。
 
 
 ### 再生診断と最終表示の観測境界

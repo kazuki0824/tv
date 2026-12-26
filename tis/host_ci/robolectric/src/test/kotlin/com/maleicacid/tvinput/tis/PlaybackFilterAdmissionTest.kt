@@ -35,6 +35,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribComponents
@@ -660,6 +661,76 @@ class PlaybackFilterAdmissionTest {
             fixture.runReservation()
             assertFalse(fixture.hasReservation())
             assertEquals(PlaybackStartState.Idle, fixture.state())
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [CurrentProgramIdentity::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun parentalReevaluationPreservesPendingRecoveryUnlessBlocked() {
+        for (block in listOf(false, true)) {
+            var controlsEnabled = false
+            val context = parentalControlsContext { controlsEnabled }
+            RetryFixture(context = context).use { fixture ->
+                val session = fixture.session
+                val key = fixture.signature.serviceKey
+                val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+                fixture.executor.callControl(5_000L) {
+                    val channel =
+                        TunerController.ResolvedChannel(
+                            null,
+                            "retry",
+                            key,
+                            1,
+                            "test",
+                            "1",
+                            "ISDB_T",
+                            FrequencyHz(473_000_000L),
+                            StreamSelector.NONE,
+                            null,
+                            null,
+                        )
+                    ReflectionHelpers.setField(session, "currentService", key)
+                    ReflectionHelpers.setField(controller, "currentTune", channel)
+                    ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                    ReflectionHelpers.setField(controller, "tuneGeneration", 1L)
+                    controller.setSurface(ReflectionHelpers.getField<Surface>(session, "surface"))
+                    val resolver =
+                        CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                            MatrixCursor(projection).apply {
+                                val now = System.currentTimeMillis()
+                                val rating = TvContentRating.createRating("test", "test", "blocked")
+                                addRow(arrayOf(1L, 1, now - 1_000L, now + 60_000L, rating.flattenToString(), byteArrayOf(1)))
+                            }
+                        }
+                    ReflectionHelpers.setField(session, "currentProgramRatingResolver", resolver)
+                    ReflectionHelpers.setField(session, "currentChannelUri", TvContract.buildChannelUri(1L))
+                    // 許可状態が既に確定している失敗世代を用いる。開始処理をここでは発火しない。
+                    reevaluateParentalControls(session)
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", liveRatingTestSnapshot(key))
+                }
+                fixture.reportFailure(7L)
+                val failed = fixture.state()
+                assertTrue(failed is PlaybackStartState.Failed)
+                val reservation = fixture.pendingTimer()
+                controlsEnabled = block
+                context.sendBroadcast(Intent(TvInputManager.ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED))
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                drainRatingData(fixture.executor)
+                if (block) {
+                    assertFalse(fixture.hasReservation())
+                    assertEquals(PlaybackStartState.Stopped, fixture.state())
+                    reservation.run()
+                    drainRatingData(fixture.executor)
+                    assertEquals(PlaybackStartState.Stopped, fixture.state())
+                } else {
+                    assertEquals(failed, fixture.state())
+                    assertTrue(reservation === fixture.pendingTimer())
+                    fixture.runReservation()
+                    assertFalse(fixture.hasReservation())
+                    assertTrue(fixture.state() is PlaybackStartState.WaitingFirstOutput)
+                }
+            }
         }
     }
 
@@ -3029,8 +3100,24 @@ class PlaybackFilterAdmissionTest {
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val key = fixture.signature.serviceKey
             val snapshot = liveRatingTestSnapshot(key)
-            val audio = AribElementaryStream(TsPid(0x102), 0x0f, 0x10, null, null, codec = "AAC")
-            val service = snapshot.services.single().let { it.copy(streams = it.streams + audio) }
+            val audio =
+                AribElementaryStream(
+                    TsPid(0x102),
+                    0x0f,
+                    0x10,
+                    null,
+                    null,
+                    codec = "AAC",
+                    codecFacts = AribCodecFacts(profileLevel = "0x50", rawDescriptorsHex = "1c0150"),
+                )
+            val service =
+                snapshot.services.single().let { current ->
+                    val video =
+                        current.streams.single().copy(
+                            codecFacts = AribCodecFacts(avc = AribAvcSignaling(0x64, 0, 0x28), rawDescriptorsHex = "28046400281f"),
+                        )
+                    current.copy(streams = listOf(video, audio))
+                }
             val facts = mapOf(key to snapshot.semanticFactsByServiceKey.getValue(key).copy(elementaryStreams = service.streams))
             val base =
                 snapshot.copy(
@@ -3154,6 +3241,31 @@ class PlaybackFilterAdmissionTest {
                 assertEquals("2/0", ReflectionHelpers.getField<String>(decoder, "channelConfiguration"))
                 assertTrue(track === ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack"))
                 assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                // 再選択は通常のSession入口から行い、PMTの表示用情報だけが変更された場合も資源を維持する。
+                val oldVideo = service.streams.first()
+                val changedAudio = audio.copy(codecFacts = audio.codecFacts.copy(profileLevel = "0x51", rawDescriptorsHex = "1c0151"))
+                val changedVideo = oldVideo.copy(codecFacts = oldVideo.codecFacts.copy(rawDescriptorsHex = "28046400289f"))
+                val metadataVariants =
+                    listOf(
+                        service.copy(streams = listOf(oldVideo, changedAudio)),
+                        service.copy(streams = listOf(changedVideo, audio)),
+                    )
+                for (updated in metadataVariants) {
+                    val changed = refined.copy(services = listOf(updated))
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", changed)
+                    assertTrue(
+                        ReflectionHelpers.callInstanceMethod<Boolean>(
+                            session,
+                            "onSelectTrackOnSessionExecutor",
+                            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, TvTrackInfo.TYPE_AUDIO),
+                            ReflectionHelpers.ClassParameter.from(String::class.java, TunerSelectionPolicy.trackIdForAudio(audio)),
+                        ),
+                    )
+                    assertEquals(PlaybackStartState.Started(waiting.signature, generation), fixture.state())
+                    assertTrue(video === ReflectionHelpers.getField<Filter>(pipeline, "videoFilter"))
+                    assertTrue(filter === ReflectionHelpers.getField<Filter>(pipeline, "audioFilter"))
+                    assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                }
                 evaluate(audioComponentSnapshot(base, audio, "3/1", false))
                 val layoutChanged = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
                 assertTrue(layoutChanged.pipelineGeneration > generation)
@@ -3506,6 +3618,61 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(fixture.selectAudio(session, newTrack), stage)
                 assertEquals(next, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"), stage)
             }
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    fun recoveredAudioPidJoinsCurrentVideoEpochAfterLongInputGap() {
+        Fixture().use { fixture ->
+            fixture.decoder(false)
+            fixture.decoder(true)
+            val video = fixture.avFilter(false)
+            val oldAudio = fixture.avFilter(true)
+            ShadowMediaCodecList.reset()
+            val videoCodec = fixture.attachCodec()
+            ShadowMediaCodecList.reset()
+            val audioCodec = fixture.attachCodec(audio = true)
+            val selection = fixture.audioSelection()
+            val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
+            val session = fixture.audioSession(selection, next)
+            val newTrack = TunerSelectionPolicy.trackIdForAudio(next.audio!!)
+
+            fun queue(
+                filter: Filter,
+                codec: MediaCodec,
+                rawPts: Long,
+            ): Long {
+                val sample = mappedMediaEvent(pts90k = rawPts)
+                deliver(filter, sample)
+                fixture.drain()
+                val native = Shadow.extract<NativeCodec>(codec)
+                // 最初のindexは通知し、以降は返却済みの同じindexへ投入する。
+                if (native.inputQueued.count != 0L) postCodecCallback(codec, 1, 0, null)
+                assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val pts = native.lastInputPtsUs
+                assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(sample).block)
+                returnCodecInputAndAwaitEventRelease(codec, sample)
+                fixture.drain()
+                return pts
+            }
+            val seed = queue(video, videoCodec, 0L)
+            assertEquals(seed, queue(oldAudio, audioCodec, 0L))
+            Shadow.extract<NativeTuner>(fixture.tuner).failNextOpenAt = "open"
+            assertFalse(fixture.selectAudio(session, newTrack))
+            // 映像は半周期未満の差で進め、半周期以上に到達してから音声を再取得する。
+            queue(video, videoCodec, 1L shl 31)
+            val now = (1L shl 32) + 90_000L
+            val videoPts = queue(video, videoCodec, now)
+            assertEquals(((1L shl 32) + now) * 1_000_000L / 90_000L, videoPts)
+            assertTrue(fixture.selectAudio(session, newTrack))
+            val recovered = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            assertEquals(videoPts, queue(recovered, audioCodec, now))
+            assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(videoPts + 1_000_000L, queue(video, videoCodec, now + 90_000L))
+            assertEquals(videoPts + 1_000_000L, queue(recovered, audioCodec, now + 90_000L))
         }
     }
 

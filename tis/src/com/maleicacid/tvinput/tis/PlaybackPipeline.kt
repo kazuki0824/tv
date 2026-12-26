@@ -1013,11 +1013,15 @@ class PlaybackPipeline(
     private fun sameDecoderInput(
         previous: AribElementaryStream?,
         next: AribElementaryStream?,
+    ): Boolean = previous?.elementaryPid == next?.elementaryPid && sameDecoderConfiguration(previous, next)
+
+    private fun sameDecoderConfiguration(
+        previous: AribElementaryStream?,
+        next: AribElementaryStream?,
     ): Boolean {
         val previousConfiguration = previous?.let { DecoderConfigurationIdentity.from(it) }
         val nextConfiguration = next?.let { DecoderConfigurationIdentity.from(it) }
-        return previous?.elementaryPid == next?.elementaryPid && previous?.streamType == next?.streamType &&
-            previousConfiguration == nextConfiguration
+        return previous?.streamType == next?.streamType && previousConfiguration == nextConfiguration
     }
 
     fun switchAudio(
@@ -1045,10 +1049,9 @@ class PlaybackPipeline(
         val previous = activeSelection
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
-                previous.pcrPid == selection.pcrPid && previous.video == selection.video
+                previous.pcrPid == selection.pcrPid && sameDecoderInput(previous.video, selection.video)
         val sameAudioCodec =
-            previous?.audio?.streamType == audio.streamType &&
-                previous.audio.codecFacts == audio.codecFacts && previous.dualMonoPresentation == selection.dualMonoPresentation
+            sameDecoderConfiguration(previous?.audio, audio) && previous?.dualMonoPresentation == selection.dualMonoPresentation
         val sameAudioFormat =
             sameAudioCodec && previous?.audioChannelConfiguration == selection.audioChannelConfiguration &&
                 previous?.audioDualMono == selection.audioDualMono
@@ -1065,6 +1068,8 @@ class PlaybackPipeline(
                 closeFilter(oldFilter)
                 resourceCleanup.requireComplete()
                 createAndStartAvFilter(tuner, audio, isAudio = true).getOrThrow()
+                // 新しい実入力の最初のPTSは現在の共有基準へjoinする。映像と共有基準は維持する。
+                ptsEpochCoordinator.resetTrack(PtsTrack.AUDIO)
                 // 開始成功した実入力と同時に選択を確定する。失敗時は同じ選択から再取得できる。
                 activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
                 AudioSwitchResult(true, listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"))
@@ -3675,6 +3680,10 @@ class PlaybackPipeline(
         fun reset() {
             tracks.clear()
             sharedReference = null
+        }
+
+        fun resetTrack(track: PtsTrack) {
+            tracks.remove(track)
         }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

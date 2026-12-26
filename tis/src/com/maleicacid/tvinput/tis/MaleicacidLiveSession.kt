@@ -1671,9 +1671,11 @@ class MaleicacidLiveSession(
 
             ContentAccessDecision.Allow -> {
                 notifyAllowedContent(unblockResponse)
-                latestService?.let { service ->
-                    playbackState = PlaybackStartTransitions.allowRetry(playbackState)
-                    maybeStartPlayback(service)
+                if (playbackRetryTask == null) {
+                    latestService?.let { service ->
+                        playbackState = PlaybackStartTransitions.allowRetry(playbackState)
+                        maybeStartPlayback(service)
+                    }
                 }
             }
 
