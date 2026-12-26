@@ -1704,20 +1704,48 @@ class TunerController(
         generation: Long = tuneGeneration,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
+        // Filterの所有単位は用途ではなくPID。用途が移るだけなら同じ受信資源を維持する。
+        val requestedPids = initialSectionPids + pmtPids + ecmPids + emmPids
+        lastCheckedCaptionPmt?.let { checked ->
+            if (checked.pid in dynamicPmtPids && checked.pid !in pmtPids) {
+                lastCheckedCaptionPmt = CaptionPmt(checked.pid, null, checked.sources)
+            }
+        }
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
             {
-                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter)) {
+                if (replaceDynamicPidSet(
+                        dynamicPmtPids,
+                        failedDynamicPmtPids,
+                        pmtPids,
+                        requestedPids,
+                        ::openProgramMapFilter,
+                    )
+                ) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter)) {
+                if (replaceDynamicPidSet(
+                        dynamicEcmPids,
+                        failedDynamicEcmPids,
+                        ecmPids,
+                        requestedPids,
+                        ::openEcmFilter,
+                    )
+                ) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter)) {
+                if (replaceDynamicPidSet(
+                        dynamicEmmPids,
+                        failedDynamicEmmPids,
+                        emmPids,
+                        requestedPids,
+                        ::openEmmFilter,
+                    )
+                ) {
                     releasedFilter = true
                 }
             },
@@ -1877,6 +1905,7 @@ class TunerController(
         current: MutableSet<TsPid>,
         failedWhileRequested: MutableSet<TsPid>,
         next: Set<TsPid>,
+        requestedPids: Set<TsPid>,
         opener: (TsPid) -> SectionFilterHandle,
     ): Boolean {
         var released = false
@@ -1884,7 +1913,7 @@ class TunerController(
             current,
             next,
             close = { pid ->
-                if (pid !in initialSectionPids) {
+                if (pid !in requestedPids) {
                     val owned = pid in sectionFilterHandles
                     closeSectionFilterOnController(pid)
                     if (owned && pid !in sectionFilterHandles) released = true

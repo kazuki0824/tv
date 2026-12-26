@@ -777,6 +777,48 @@ class PlaybackFailureCallbacksTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun sharedSectionPidSurvivesCasRoleChangesUntilLastOwnerLeaves() {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x123)
+            val sharedFilter = live.playback.create(Filter::class.java)
+            FailureTuner.nextFilter = sharedFilter
+            val shadow = Shadow.extract<FailureFilter>(sharedFilter)
+            val cat =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, shared, null)
+            val program =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, shared, null, TsPid(0x101))
+            for (metadata in listOf(listOf(cat), listOf(program), listOf(cat, program), listOf(cat), listOf(program))) {
+                val result = checkNotNull(live.controller.updateCasMetadataAndFilters(metadata, setOf(pmt), 7L, true))
+                check(result.diagnostics.isEmpty())
+                check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
+                check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                check(shadow.starts == 1 && shadow.closes == 0)
+                FailureMediaCas.Faults.calls.clear()
+                // ECM処理後のkey取得は別契約。ここでは実CAS配送先の切替を観測する。
+                FailureMediaCas.Faults.argumentFailureAt = FailureMediaCas.Operation.ECM
+                live.controller.onSection(shared, byteArrayOf(1), 7L)
+                val calls = FailureMediaCas.Faults.calls
+                check(calls.count { it == FailureMediaCas.Operation.ECM } == if (program in metadata) 1 else 0)
+                check(calls.count { it == FailureMediaCas.Operation.EMM } == if (cat in metadata) 1 else 0)
+                FailureMediaCas.Faults.argumentFailureAt = null
+            }
+            // ECMからPMTへ移っても最後の用途が消えるまでは同じFilter。
+            live.controller.updatePmtFilters(setOf(pmt, shared), 7L)
+            check(live.dynamicPids("dynamicPmtPids") == setOf(pmt, shared))
+            check(shadow.starts == 1 && shadow.closes == 0)
+            live.controller.updatePmtFilters(setOf(pmt), 7L)
+            check(shadow.closes == 1)
+            check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+        }
+    }
+
     // 既存の初回SI試験と失効試験で同じ実JNI・controller fixtureを共用する。
     // Android通知は正規生成したSessionの保留listで観測し、字幕ownerは正常に閉じる。
     private class LiveSiFixture : AutoCloseable {
