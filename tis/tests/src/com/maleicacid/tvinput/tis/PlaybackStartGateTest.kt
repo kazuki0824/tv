@@ -260,7 +260,7 @@ class PlaybackStartGateTest {
     }
 
     @Test
-    fun equivalentAudioComponentReconciliationRequiresCurrentResourceAcceptance() {
+    fun audioComponentUpdateCandidateKeepsCurrentStateUntilResourceAcceptance() {
         val original =
             signature(TsPid(0x101), TsPid(0x102)).copy(
                 audioConfiguration = DecoderConfigurationIdentity("AAC", null, null, null, null, null),
@@ -277,16 +277,15 @@ class PlaybackStartGateTest {
             PlaybackStartState.Started(original, 7L),
             PlaybackStartState.WaitingFirstOutput(original, 7L),
         )) {
-            val accepted =
-                PlaybackStartTransitions.reconcileAudioComponent(state, changed) {
-                    check(it == 7L)
-                    true
-                }
-            check(accepted::class == state::class)
-            check(PlaybackStartTransitions.signature(accepted) == changed)
-            check(PlaybackStartTransitions.acceptsGeneration(accepted, 7L))
-            check(!PlaybackStartTransitions.shouldAttempt(accepted, changed))
-            check(PlaybackStartTransitions.reconcileAudioComponent(state, changed) { false } == state)
+            val candidate = checkNotNull(PlaybackStartTransitions.audioComponentUpdateCandidate(state, changed))
+            check(candidate::class == state::class)
+            check(PlaybackStartTransitions.signature(candidate) == changed)
+            check(PlaybackStartTransitions.acceptsGeneration(candidate, 7L))
+            check(!PlaybackStartTransitions.shouldAttempt(candidate, changed))
+            // 資源更新が失敗して候補を採用しなければ、旧署名による通常の開始判断が働く。
+            check(PlaybackStartTransitions.signature(state) == original)
+            check(PlaybackStartTransitions.shouldAttempt(state, changed))
+            check(PlaybackStartTransitions.audioComponentUpdateCandidate(state, original) == null)
             for (different in listOf(
                 changed.copy(audioPid = TsPid(0x103)),
                 changed.copy(videoPid = TsPid(0x104)),
@@ -295,14 +294,12 @@ class PlaybackStartGateTest {
                     audioConfiguration = requireNotNull(changed.audioConfiguration).copy(audioConfigHex = "1210"),
                 ),
             )) {
-                val rejected =
-                    PlaybackStartTransitions.reconcileAudioComponent(state, different) { error("異なる経路を維持しました") }
-                check(rejected == state)
+                check(PlaybackStartTransitions.audioComponentUpdateCandidate(state, different) == null)
                 check(PlaybackStartTransitions.shouldAttempt(state, different))
             }
         }
         val failed = PlaybackStartState.Failed(original, 7L)
-        check(PlaybackStartTransitions.reconcileAudioComponent(failed, changed) { error("失敗世代を維持しました") } == failed)
+        check(PlaybackStartTransitions.audioComponentUpdateCandidate(failed, changed) == null)
         check(PlaybackStartTransitions.shouldAttempt(failed, changed))
     }
 

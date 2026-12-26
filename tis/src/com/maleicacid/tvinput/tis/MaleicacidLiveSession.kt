@@ -816,11 +816,14 @@ class MaleicacidLiveSession(
             tracePlaybackGate("INVALID_PLAYBACK_SIGNATURE")
             return false
         }
-        val stateBeforeAttempt =
-            PlaybackStartTransitions.reconcileAudioComponent(playbackState, signature) { generation ->
-                tunerController.refreshEquivalentAudioComponent(selection, generation)
-            }
-        playbackState = stateBeforeAttempt
+        val audioUpdateCandidate = PlaybackStartTransitions.audioComponentUpdateCandidate(playbackState, signature)
+        val updateGeneration = audioUpdateCandidate?.let(PlaybackStartTransitions::pipelineGeneration)
+        if (audioUpdateCandidate != null && updateGeneration != null &&
+            tunerController.refreshEquivalentAudioComponent(selection, updateGeneration)
+        ) {
+            playbackState = audioUpdateCandidate
+        }
+        val stateBeforeAttempt = playbackState
         if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, signature)) {
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
