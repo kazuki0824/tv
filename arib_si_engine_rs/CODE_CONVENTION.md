@@ -5,7 +5,7 @@
 ## JNIのスナップショット取得
 
 - full `snapshot_bulk_typed` と bounded `snapshot_si_collection_typed` / `try_snapshot_si_collection_typed` は共通helperで登録表から解析器参照を取得し、登録表のロックを解放してから解析器をロックする。
-- 解析器ロック内ではfull経路は `build_bulk_snapshot`、bounded collection経路は `build_si_collection_snapshot` を使い、共有意味factは同じRust projectionを正本とする。JVM object生成は行わず、snapshot確定後に解析器ロックを解放する。
+- 解析器ロック内ではfull経路は `BulkSnapshotFacts::capture`、bounded collection経路は `CollectionSnapshotFacts::capture` を使い、共有意味factは同じRust projectionを正本とする。同一時点の所有値を確定して解析器ロックを解放し、DTO/JVM object生成はロック外で行う。確定PMT照合とbounded collectionの取得は同じ解析器ロック内で一度の事実確定として行う。放送時刻だけを要求する入口は既存BroadcastClockDtoを再利用する。
 - JNI入口はロック解放後に full 経路では `jvm_snapshot_generated::snapshot_to_java`、bounded collection 経路では `jvm_snapshot_generated::si_collection_snapshot_to_java` を呼び、Rust DTOからsame-build codegen生成Kotlin DTOを直接構築する。Kotlin側はfull `BulkSnapshotDto`を`GeneratedSiSnapshotMapper.toDomainSnapshot()`で`NativeSiSnapshot`へ、bounded `SiCollectionSnapshotDto`を`GeneratedSiSnapshotMapper.toDomainServiceRegistrationSnapshot()`で`ServiceRegistrationSnapshot`へ機械的に投影する。production SI snapshot境界でJSON文字列化、`serde_json::to_value` によるdynamic object graph化、`JSONObject` / `JSONArray` の生成を行わない。
 - field集合、意味、値域、nullable条件、enum選択、cross-field不変条件はRust側のSI意味型・snapshot構築処理をSSOTとする。JVM constructionは検証済みfactの機械的投影だけに限定する。
 - PMT section-filter bootstrapのcontrol snapshotは `nativeSnapshotPmtPidsForSectionFilters()` から `IntArray` を返し、JSON文字列境界を設けない。

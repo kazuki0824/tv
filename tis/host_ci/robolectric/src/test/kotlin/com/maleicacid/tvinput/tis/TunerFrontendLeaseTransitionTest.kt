@@ -47,6 +47,7 @@ import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -1066,6 +1067,25 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun livePlaybackSnapshot(): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
             liveSnapshot ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
+
+        @Implementation
+        fun liveControlSnapshot(key: ServiceKey): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
+            liveSnapshot ?: Shadow.directlyOn(
+                engine,
+                AribSiEngine::class.java,
+                "liveControlSnapshot",
+                ClassParameter.from(ServiceKey::class.java, key),
+            )
+
+        @Implementation
+        fun publicationSnapshotReader(): () -> com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot {
+            val snapshot = liveSnapshot
+            return if (snapshot != null) {
+                { snapshot }
+            } else {
+                Shadow.directlyOn(engine, AribSiEngine::class.java, "publicationSnapshotReader")
+            }
+        }
 
         @Implementation
         fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {

@@ -19,7 +19,7 @@ use jni::objects::{JByteArray, JClass, JObject, JString, JThrowable, JValue};
 use jni::sys::{jint, jintArray, jlong, jobject, jstring};
 use jni::JNIEnv;
 use maleicacid_arib_si_engine_core::codec_probe_dto::AacConfigurationProbeDto;
-use maleicacid_arib_si_engine_core::eit_instances::EitInstances;
+use maleicacid_arib_si_engine_core::eit_instances::{EitInstanceState, EitInstances};
 use maleicacid_arib_si_engine_core::runtime_snapshot_build;
 use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
     BroadcastClockDto, BulkSnapshotDto, EitInstanceDto, MalformedCaDescriptorCountDto,
@@ -31,7 +31,9 @@ use sections::{
     parse_section_header, section_crc_valid_with_header, section_has_malformed_descriptor_loop,
     SectionHeader,
 };
-use service_discovery::{CurrentPatPmtPid, DiscoveryPublishStage, ServiceDiscoveryCollector};
+use service_discovery::{
+    CurrentPatPmtPid, DiscoveryCollectionState, DiscoveryPublishStage, ServiceDiscoveryCollector,
+};
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -287,10 +289,6 @@ impl ParserState {
         self.snapshot().services
     }
 
-    fn events(&self) -> Vec<EitEvent> {
-        self.eit_instances.events()
-    }
-
     fn sdt_actual_transport_keys(&self) -> Vec<(u16, u16)> {
         self.collector.sdt_actual_transport_keys()
     }
@@ -330,116 +328,178 @@ struct CollectionProjectionFacts {
     parser_diagnostics: Vec<ParserDiagnosticDto>,
 }
 
-fn build_collection_projection_facts(state: &mut ParserState) -> CollectionProjectionFacts {
-    state.maintain_at(Instant::now());
-    let ingest_sequence = state.sections_seen;
-    let last_status = state.last_status;
-    let collection_state = state.collector.state();
-    let discovery_stage = collection_state.publish_stage();
-    let snapshot = &collection_state.snapshot;
-    let mut parser_diagnostics = parser_diagnostics(ingest_sequence, last_status, snapshot);
-    if let Some(reason) = state.invalid_section_reason {
-        parser_diagnostics.push(reason.diagnostic());
-    }
-    let actual_transport_keys = state.sdt_actual_transport_keys();
+// 同じparser lockで確定した所有値だけを渡す。DTO投影はparser stateを参照しない。
+struct CollectionSnapshotFacts {
+    collection: DiscoveryCollectionState,
+    eit_instances: Vec<EitInstanceState>,
+    actual_transport_keys: Vec<(u16, u16)>,
+    ingest_sequence: i64,
+    last_status: jint,
+    invalid_section_reason: Option<InvalidSectionReason>,
+}
 
-    CollectionProjectionFacts {
-        discovery_stage: discovery_stage_to_jint(discovery_stage),
-        table_requirements: collection_state
-            .table_requirements
-            .iter()
-            .map(runtime_snapshot_build::table_requirement)
-            .collect(),
-        transport_semantic_facts: snapshot
-            .transports
-            .iter()
-            .map(|transport| {
-                runtime_snapshot_build::transport(
-                    transport,
-                    actual_transport_keys
-                        .contains(&(transport.transport_stream_id, transport.original_network_id)),
-                )
-            })
-            .collect(),
-        eit_instances: state
-            .eit_instances
-            .states()
-            .iter()
-            .map(runtime_snapshot_build::eit_instance)
-            .collect(),
-        service_semantic_facts: collection_state
-            .semantic_facts_by_service
-            .iter()
-            .map(runtime_snapshot_build::service_semantic_facts)
-            .collect(),
-        parser_diagnostics,
+impl CollectionSnapshotFacts {
+    fn capture(state: &mut ParserState) -> Self {
+        state.maintain_at(Instant::now());
+        Self {
+            collection: state.collector.state(),
+            eit_instances: state.eit_instances.states(),
+            actual_transport_keys: state.sdt_actual_transport_keys(),
+            ingest_sequence: state.sections_seen,
+            last_status: state.last_status,
+            invalid_section_reason: state.invalid_section_reason,
+        }
+    }
+
+    fn project(&self) -> CollectionProjectionFacts {
+        let discovery_stage = self.collection.publish_stage();
+        let snapshot = &self.collection.snapshot;
+        let mut parser_diagnostics =
+            parser_diagnostics(self.ingest_sequence, self.last_status, snapshot);
+        if let Some(reason) = self.invalid_section_reason {
+            parser_diagnostics.push(reason.diagnostic());
+        }
+        CollectionProjectionFacts {
+            discovery_stage: discovery_stage_to_jint(discovery_stage),
+            table_requirements: self
+                .collection
+                .table_requirements
+                .iter()
+                .map(runtime_snapshot_build::table_requirement)
+                .collect(),
+            transport_semantic_facts: snapshot
+                .transports
+                .iter()
+                .map(|transport| {
+                    runtime_snapshot_build::transport(
+                        transport,
+                        self.actual_transport_keys.contains(&(
+                            transport.transport_stream_id,
+                            transport.original_network_id,
+                        )),
+                    )
+                })
+                .collect(),
+            eit_instances: self
+                .eit_instances
+                .iter()
+                .map(runtime_snapshot_build::eit_instance)
+                .collect(),
+            service_semantic_facts: self
+                .collection
+                .semantic_facts_by_service
+                .iter()
+                .map(runtime_snapshot_build::service_semantic_facts)
+                .collect(),
+            parser_diagnostics,
+        }
+    }
+
+    fn into_dto(self) -> SiCollectionSnapshotDto {
+        let facts = self.project();
+        SiCollectionSnapshotDto {
+            discovery_stage: facts.discovery_stage,
+            table_requirements: facts.table_requirements,
+            transport_semantic_facts: facts.transport_semantic_facts,
+            eit_instances: facts.eit_instances,
+            service_semantic_facts: facts.service_semantic_facts,
+            parser_diagnostics: facts.parser_diagnostics,
+        }
     }
 }
 
+struct BulkSnapshotFacts {
+    collection: CollectionSnapshotFacts,
+    events: Vec<EitEvent>,
+    broadcast_clock: Option<BroadcastClockFact>,
+}
+
+impl BulkSnapshotFacts {
+    #[cfg(test)]
+    fn capture(state: &mut ParserState) -> Self {
+        Self::capture_for_live(state, None)
+    }
+
+    fn capture_for_live(state: &mut ParserState, service: Option<(u16, u16, u16)>) -> Self {
+        Self {
+            collection: CollectionSnapshotFacts::capture(state),
+            events: state.eit_instances.events_for_live(service),
+            broadcast_clock: state.latest_broadcast_clock,
+        }
+    }
+
+    fn into_dto(self) -> BulkSnapshotDto {
+        let facts = self.collection.project();
+        let snapshot = &self.collection.collection.snapshot;
+        let events = self
+            .events
+            .iter()
+            .map(|event| {
+                let stable_identity = event.timing_state.has_stable_identity().then(|| {
+                    provider_data_api::build_program_key(
+                        i32::from(event.original_network_id),
+                        i32::from(event.transport_stream_id),
+                        i32::from(event.service_id),
+                        i32::from(event.event_id),
+                    )
+                });
+                runtime_snapshot_build::event(event, stable_identity)
+            })
+            .collect();
+
+        BulkSnapshotDto {
+            ingest_sequence: self.collection.ingest_sequence,
+            discovery_stage: facts.discovery_stage,
+            broadcast_clock: self.broadcast_clock.map(broadcast_clock_dto),
+            table_requirements: facts.table_requirements,
+            cat_ca_metadata: snapshot
+                .cat_ca
+                .descriptors
+                .iter()
+                .map(|ca| {
+                    runtime_snapshot_build::ca_metadata(
+                        None,
+                        ca,
+                        None,
+                        Some(ca.ca_pid),
+                        None,
+                        "CAT",
+                    )
+                })
+                .collect(),
+            malformed_ca_descriptor_diagnostics: snapshot
+                .malformed_ca_descriptor_diagnostics
+                .iter()
+                .map(runtime_snapshot_build::malformed_ca)
+                .collect(),
+            malformed_ca_descriptor_counts: malformed_ca_descriptor_counts(
+                &snapshot.malformed_ca_descriptor_diagnostics,
+            ),
+            transport_semantic_facts: facts.transport_semantic_facts,
+            events,
+            eit_instances: facts.eit_instances,
+            service_semantic_facts: facts.service_semantic_facts,
+            parser_diagnostics: facts.parser_diagnostics,
+        }
+    }
+}
+
+fn broadcast_clock_dto(clock: BroadcastClockFact) -> BroadcastClockDto {
+    BroadcastClockDto {
+        table_id: i32::from(clock.table_id),
+        mjd: i32::from(clock.mjd),
+        millis_of_day: i64::from(clock.millis_of_day),
+    }
+}
+
+#[cfg(test)]
 fn build_si_collection_snapshot(state: &mut ParserState) -> SiCollectionSnapshotDto {
-    let facts = build_collection_projection_facts(state);
-    SiCollectionSnapshotDto {
-        discovery_stage: facts.discovery_stage,
-        table_requirements: facts.table_requirements,
-        transport_semantic_facts: facts.transport_semantic_facts,
-        eit_instances: facts.eit_instances,
-        service_semantic_facts: facts.service_semantic_facts,
-        parser_diagnostics: facts.parser_diagnostics,
-    }
+    CollectionSnapshotFacts::capture(state).into_dto()
 }
 
+#[cfg(test)]
 fn build_bulk_snapshot(state: &mut ParserState) -> BulkSnapshotDto {
-    let facts = build_collection_projection_facts(state);
-    let ingest_sequence = state.sections_seen;
-    let collection_state = state.collector.state();
-    let snapshot = &collection_state.snapshot;
-    let events = state
-        .events()
-        .iter()
-        .map(|event| {
-            let stable_identity = event.timing_state.has_stable_identity().then(|| {
-                provider_data_api::build_program_key(
-                    i32::from(event.original_network_id),
-                    i32::from(event.transport_stream_id),
-                    i32::from(event.service_id),
-                    i32::from(event.event_id),
-                )
-            });
-            runtime_snapshot_build::event(event, stable_identity)
-        })
-        .collect();
-
-    BulkSnapshotDto {
-        ingest_sequence,
-        discovery_stage: facts.discovery_stage,
-        broadcast_clock: state.latest_broadcast_clock.map(|clock| BroadcastClockDto {
-            table_id: i32::from(clock.table_id),
-            mjd: i32::from(clock.mjd),
-            millis_of_day: i64::from(clock.millis_of_day),
-        }),
-        table_requirements: facts.table_requirements,
-        cat_ca_metadata: snapshot
-            .cat_ca
-            .descriptors
-            .iter()
-            .map(|ca| {
-                runtime_snapshot_build::ca_metadata(None, ca, None, Some(ca.ca_pid), None, "CAT")
-            })
-            .collect(),
-        malformed_ca_descriptor_diagnostics: snapshot
-            .malformed_ca_descriptor_diagnostics
-            .iter()
-            .map(runtime_snapshot_build::malformed_ca)
-            .collect(),
-        malformed_ca_descriptor_counts: malformed_ca_descriptor_counts(
-            &snapshot.malformed_ca_descriptor_diagnostics,
-        ),
-        transport_semantic_facts: facts.transport_semantic_facts,
-        events,
-        eit_instances: facts.eit_instances,
-        service_semantic_facts: facts.service_semantic_facts,
-        parser_diagnostics: facts.parser_diagnostics,
-    }
+    BulkSnapshotFacts::capture(state).into_dto()
 }
 
 fn parser_diagnostics(
@@ -720,13 +780,14 @@ fn snapshot_si_collection_typed(handle: jlong) -> Result<SiCollectionSnapshotDto
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    let snapshot = build_si_collection_snapshot(&mut guard);
+    let facts = CollectionSnapshotFacts::capture(&mut guard);
     if guard.identity_exhausted {
         return Err(
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    Ok(snapshot)
+    drop(guard);
+    Ok(facts.into_dto())
 }
 
 fn try_snapshot_si_collection_typed(
@@ -746,13 +807,14 @@ fn try_snapshot_si_collection_typed(
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    let snapshot = build_si_collection_snapshot(&mut guard);
+    let facts = CollectionSnapshotFacts::capture(&mut guard);
     if guard.identity_exhausted {
         return Err(
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    Ok(Some(snapshot))
+    drop(guard);
+    Ok(Some(facts.into_dto()))
 }
 
 #[cfg(test)]
@@ -799,7 +861,10 @@ mod nonblocking_collection_snapshot_tests {
     }
 }
 
-fn snapshot_bulk_typed(handle: jlong) -> Result<BulkSnapshotDto, SiJniFailure> {
+fn snapshot_bulk_typed(
+    handle: jlong,
+    service: Option<(u16, u16, u16)>,
+) -> Result<BulkSnapshotDto, SiJniFailure> {
     let parser = snapshot_parser(handle)?;
     let mut guard = lock_snapshot_parser(&parser)?;
     if guard.identity_exhausted {
@@ -807,13 +872,14 @@ fn snapshot_bulk_typed(handle: jlong) -> Result<BulkSnapshotDto, SiJniFailure> {
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    let snapshot = build_bulk_snapshot(&mut guard);
+    let facts = BulkSnapshotFacts::capture_for_live(&mut guard, service);
     if guard.identity_exhausted {
         return Err(
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    Ok(snapshot)
+    drop(guard);
+    Ok(facts.into_dto())
 }
 
 #[no_mangle]
@@ -855,7 +921,33 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _this: JObject<'_>,
     handle: jlong,
 ) -> jobject {
-    let snapshot = match snapshot_bulk_typed(handle) {
+    let snapshot = match snapshot_bulk_typed(handle, None) {
+        Ok(snapshot) => snapshot,
+        Err(failure) => return throw_si_failure(&mut env, failure) as jobject,
+    };
+    match jvm_snapshot_generated::snapshot_to_java(&mut env, snapshot) {
+        Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeLiveControlSnapshotTyped(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    onid: jint,
+    tsid: jint,
+    sid: jint,
+) -> jobject {
+    let service = (|| {
+        Ok::<_, SiJniFailure>((
+            u16::try_from(onid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+            u16::try_from(tsid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+            u16::try_from(sid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+        ))
+    })();
+    let snapshot = match service.and_then(|service| snapshot_bulk_typed(handle, Some(service))) {
         Ok(snapshot) => snapshot,
         Err(failure) => return throw_si_failure(&mut env, failure) as jobject,
     };
@@ -1239,24 +1331,62 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeHasCompletePmtSection(
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeRegistrationForCompletePmt(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     handle: jlong,
     pid: jint,
     service_id: jint,
     section: JByteArray<'_>,
-) -> jint {
-    let matched = (|| -> Result<bool, SiJniFailure> {
-        let pid = u16::try_from(pid)
-            .ok()
-            .filter(|&pid| pid <= 0x1fff)
-            .ok_or_else(|| SiJniFailureReason::JniInput.failure("PMT PIDが範囲外です"))?;
-        let service_id = u16::try_from(service_id)
-            .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
-        let section = env
-            .convert_byte_array(section)
-            .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+) -> jobject {
+    let captured =
+        (|| -> Result<Option<CollectionSnapshotFacts>, SiJniFailure> {
+            let pid = u16::try_from(pid)
+                .ok()
+                .filter(|&pid| pid <= 0x1fff)
+                .ok_or_else(|| SiJniFailureReason::JniInput.failure("PMT PIDが範囲外です"))?;
+            let service_id = u16::try_from(service_id)
+                .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+            let section = jbytearray_to_vec(&env, section)?;
+            let parser = snapshot_parser(handle)?;
+            let mut state = lock_snapshot_parser(&parser)?;
+            if state.identity_exhausted {
+                return Err(SiJniFailureReason::IdentityExhausted
+                    .failure("SI runtime identityが枯渇しました"));
+            }
+            if !state
+                .collector
+                .has_complete_pmt_section(pid, service_id, &section)
+            {
+                return Ok(None);
+            }
+            let facts = CollectionSnapshotFacts::capture(&mut state);
+            if state.identity_exhausted {
+                return Err(SiJniFailureReason::IdentityExhausted
+                    .failure("SI runtime identityが枯渇しました"));
+            }
+            Ok(Some(facts))
+        })();
+    match captured {
+        Ok(Some(facts)) => {
+            match jvm_snapshot_generated::si_collection_snapshot_to_java(&mut env, facts.into_dto())
+            {
+                Ok(value) => value.into_raw(),
+                Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+            }
+        }
+        Ok(None) => ptr::null_mut(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeBroadcastClock(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+) -> jobject {
+    let captured = (|| -> Result<Option<BroadcastClockDto>, SiJniFailure> {
         let parser = snapshot_parser(handle)?;
         let state = lock_snapshot_parser(&parser)?;
         if state.identity_exhausted {
@@ -1264,16 +1394,15 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
                 SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
             );
         }
-        Ok(state
-            .collector
-            .has_complete_pmt_section(pid, service_id, &section))
+        Ok(state.latest_broadcast_clock.map(broadcast_clock_dto))
     })();
-    match matched {
-        Ok(value) => jint::from(value),
-        Err(failure) => {
-            throw_si_failure(&mut env, failure);
-            STATUS_JNI_ERROR
-        }
+    match captured {
+        Ok(Some(clock)) => match jvm_snapshot_generated::build_broadcast_clock(&mut env, &clock) {
+            Ok(value) => value.into_raw(),
+            Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+        },
+        Ok(None) => ptr::null_mut(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
     }
 }
 
@@ -1596,6 +1725,31 @@ mod tests {
         assert_eq!(bounded.service_semantic_facts, full.service_semantic_facts);
         assert_eq!(bounded.parser_diagnostics, full.parser_diagnostics);
         assert_eq!(bounded.eit_instances.len(), 1);
+    }
+
+    #[test]
+    fn captured_snapshot_projection_does_not_read_later_parser_state() {
+        let mut state = populated_live_parser();
+        let present = section_with_crc(vec![
+            0x4e, 0xf0, 34, 0, 1, 0xc1, 0, 1, 0, 0x11, 0, 0x22, 1, 0x4e, 0x12, 0x34, 0xee, 0, 0x12,
+            0, 0, 0, 0x30, 0, 0x80, 7, 0x55, 5, 0x4a, 0x50, 0x4e, 12, 0xaa,
+        ]);
+        assert_eq!(state.ingest_section(0x0012, &present), STATUS_OK);
+        let initial = build_bulk_snapshot(&mut state);
+        assert_eq!(initial.events.len(), 1);
+        let full_facts = BulkSnapshotFacts::capture(&mut state);
+        let collection_facts = CollectionSnapshotFacts::capture(&mut state);
+        state = ParserState::default();
+        let current = build_bulk_snapshot(&mut state);
+        let captured = full_facts.into_dto();
+        let bounded = collection_facts.into_dto();
+        assert_ne!(current.ingest_sequence, initial.ingest_sequence);
+        assert_eq!(captured, initial);
+        assert_eq!(
+            bounded.service_semantic_facts,
+            initial.service_semantic_facts
+        );
+        assert_eq!(bounded.eit_instances, initial.eit_instances);
     }
 
     #[test]

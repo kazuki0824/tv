@@ -8,6 +8,7 @@ import com.maleicacid.tvinput.aribsi.NativeSiException
 import com.maleicacid.tvinput.aribsi.NativeSiFailureReason
 import com.maleicacid.tvinput.aribsi.ServiceRegistrationSnapshot
 import com.maleicacid.tvinput.aribsi.SiStatus
+import com.maleicacid.tvinput.aribsi.generated.BroadcastClockDto
 import com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto
 import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
@@ -27,7 +28,7 @@ import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -36,16 +37,19 @@ class SiTimingDiagnosticTest {
     fun sharedLockReportsWaitSeparatelyWithoutChangingSnapshotResult() {
         AribSiEngine(RuntimeEnvironment.getApplication()).use { engine ->
             val expected = engine.serviceRegistrationSnapshot()
-            val lock = ReflectionHelpers.getField<ReentrantLock>(engine, "lock")
+            val lock = ReflectionHelpers.getField<ReentrantReadWriteLock>(engine, "lock")
             for (debug in listOf(true, false)) {
                 ShadowLog.clear()
                 ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
                 check(snapshotAfterContention(engine, lock) == expected)
                 val logs = timingLogs("SI_LOCK")
                 if (debug) {
-                    val busy = logs.single { "operation=tryServiceRegistrationSnapshot" in it }
-                    val timing = logs.single { "operation=serviceRegistrationSnapshot" in it }
-                    check("result=busy" in busy)
+                    val busy =
+                        checkNotNull(logs.singleOrNull { "operation=tryServiceRegistrationSnapshot" in it }) { logs }
+                    val timing =
+                        checkNotNull(logs.singleOrNull { "operation=serviceRegistrationSnapshot" in it }) { logs }
+                    check("result=busy" in busy && "exclusive=false " in busy)
+                    check("exclusive=false " in timing)
                     check("engine=${System.identityHashCode(engine)} " in timing)
                     check(value(timing, "waitNs") >= TimeUnit.MILLISECONDS.toNanos(1))
                     check(value(timing, "holdNs") >= 0L)
@@ -54,31 +58,73 @@ class SiTimingDiagnosticTest {
                 } else {
                     check(logs.isEmpty())
                 }
+                ShadowLog.clear()
+                // clear()はRobolectricのtag別log levelも初期化する。
+                ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
+                resetAfterContention(engine, lock)
+                val resetLogs = timingLogs("SI_LOCK")
+                if (debug) {
+                    val timing = checkNotNull(resetLogs.singleOrNull { "operation=reset" in it }) { resetLogs }
+                    check("exclusive=true " in timing)
+                    check(value(timing, "waitNs") >= TimeUnit.MILLISECONDS.toNanos(1))
+                } else {
+                    check(resetLogs.isEmpty())
+                }
             }
         }
     }
 
+    private fun awaitQueued(
+        lock: ReentrantReadWriteLock,
+        thread: Thread,
+    ) {
+        // Robolectricの仮想時計が止まっていても試験自身は有限回で失敗する。
+        repeat(5_000) {
+            if (lock.hasQueuedThread(thread)) return
+            Thread.sleep(1)
+        }
+        check(lock.hasQueuedThread(thread))
+    }
+
+    private fun resetAfterContention(
+        engine: AribSiEngine,
+        lock: ReentrantReadWriteLock,
+    ) {
+        val reset = FutureTask { engine.reset() }
+        val writer = Thread(reset)
+        lock.readLock().lock()
+        try {
+            writer.start()
+            awaitQueued(lock, writer)
+            // 実時計・仮想時計どちらでも計測対象の待ちを1ms以上に固定する。
+            Thread.sleep(5)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(5))
+        } finally {
+            lock.readLock().unlock()
+            writer.join(5_000)
+        }
+        reset.get(5, TimeUnit.SECONDS)
+    }
+
     private fun snapshotAfterContention(
         engine: AribSiEngine,
-        lock: ReentrantLock,
+        lock: ReentrantReadWriteLock,
     ): ServiceRegistrationSnapshot {
         val snapshot = FutureTask { engine.serviceRegistrationSnapshot() }
         val reader = Thread(snapshot)
-        lock.lock()
+        lock.writeLock().lock()
         try {
             reader.start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (!lock.hasQueuedThread(reader) && System.nanoTime() < deadline) {
-                Thread.sleep(1)
-            }
-            check(lock.hasQueuedThread(reader))
+            awaitQueued(lock, reader)
             // try入口は同じlockがbusyでも待たず、JNIを呼ばない従来契約を維持する。
             val trySnapshot = FutureTask { engine.tryServiceRegistrationSnapshot() }
             Thread(trySnapshot).start()
             check(trySnapshot.get(5, TimeUnit.SECONDS) == null)
+            // 実時計・仮想時計どちらでも計測対象の待ちを1ms以上に固定する。
             Thread.sleep(5)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(5))
         } finally {
-            lock.unlock()
+            lock.writeLock().unlock()
             reader.join(5_000)
         }
         return snapshot.get(5, TimeUnit.SECONDS)
@@ -94,6 +140,7 @@ class SiTimingDiagnosticTest {
 )
 class SiNativeTimingDiagnosticTest {
     @Test
+    @Suppress("LongMethod")
     fun nativeTimingPreservesResultAndReportsOnlyEnabledSlowCall() {
         AribSiEngine(RuntimeEnvironment.getApplication()).use { engine ->
             val pid = TsPid(0x100)
@@ -102,13 +149,13 @@ class SiNativeTimingDiagnosticTest {
             val operations: List<Pair<List<String>, () -> Any?>> =
                 listOf(
                     listOf("ingest") to { engine.ingestSection(pid, section) },
-                    listOf("hasCompletePmtSection", "nativeSiCollectionSnapshotTyped") to {
+                    listOf("registrationForCompletePmt") to {
                         checkNotNull(engine.registrationForCompletePmt(pid, key.serviceId, section))
                     },
-                    listOf("hasCompletePmtSection") to {
+                    listOf("registrationForCompletePmt") to {
                         check(engine.registrationForCompletePmt(pid, key.serviceId, byteArrayOf(2)) == null)
                     },
-                    listOf("hasCompletePmtSection") to {
+                    listOf("registrationForCompletePmt") to {
                         val failure =
                             runCatching {
                                 engine.registrationForCompletePmt(pid, key.serviceId, byteArrayOf(1))
@@ -121,6 +168,8 @@ class SiNativeTimingDiagnosticTest {
                     listOf("nativeSiCollectionSnapshotTyped") to { engine.serviceRegistrationSnapshot() },
                     listOf("tryCollectionSnapshot") to { engine.tryServiceRegistrationSnapshot() },
                     listOf("nativeSnapshotBulkTyped") to { engine.livePlaybackSnapshot() },
+                    listOf("nativeLiveControlSnapshotTyped") to { engine.liveControlSnapshot(key) },
+                    listOf("broadcastClockSnapshot") to { engine.broadcastClockSnapshot() },
                 )
             for ((expectedOperations, call) in operations) {
                 // JNI境界だけを遅らせ、診断が無効でも有効でも同じ本番入口・戻り値を検査する。
@@ -139,12 +188,14 @@ class SiNativeTimingDiagnosticTest {
                     check(value(timing, "startNs") + value(timing, "runNs") == value(timing, "endNs"))
                 }
                 val lockTiming = timingLogs("SI_LOCK").single()
+                check("exclusive=false " in lockTiming)
                 check(value(lockTiming, "acquiredNs") <= value(logs.first(), "startNs"))
                 check(value(logs.last(), "endNs") <= value(lockTiming, "finishedNs"))
                 val inputPid =
                     when (expectedOperations.first()) {
-                        "ingest", "hasCompletePmtSection" -> pid.value
+                        "ingest", "registrationForCompletePmt" -> pid.value
                         "pmtPidFromCurrentPat" -> TsPid.PAT.value
+                        "broadcastClockSnapshot" -> TsPid.TDT.value
                         else -> null
                     }
                 check("pid=$inputPid " in logs.first() && "pid=$inputPid " in lockTiming)
@@ -172,18 +223,25 @@ class SiNativeTimingDiagnosticTest {
         ): Int = delayed(SiStatus.OK)
 
         @Implementation
-        fun nativeHasCompletePmtSection(
+        fun nativeRegistrationForCompletePmt(
             handle: Long,
             pid: Int,
             serviceId: Int,
             section: ByteArray,
-        ): Int {
+        ): SiCollectionSnapshotDto? {
             delayed(Unit)
             if (section.contentEquals(byteArrayOf(1))) {
                 throw NativeSiException("JNI_OUTPUT", "試験用JNI異常")
             }
-            return if (section.contentEquals(byteArrayOf(2))) 0 else 1
+            return if (section.contentEquals(byteArrayOf(2))) {
+                null
+            } else {
+                SiCollectionSnapshotDto(0, emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
+            }
         }
+
+        @Implementation
+        fun nativeBroadcastClock(handle: Long): BroadcastClockDto = delayed(BroadcastClockDto(0x70, 0xea60, 0L))
 
         @Implementation
         fun nativePmtPidFromCurrentPat(
@@ -202,6 +260,14 @@ class SiNativeTimingDiagnosticTest {
 
         @Implementation
         fun nativeTrySiCollectionSnapshotTyped(handle: Long): SiCollectionSnapshotDto? = delayed(null)
+
+        @Implementation
+        fun nativeLiveControlSnapshotTyped(
+            handle: Long,
+            onid: Int,
+            tsid: Int,
+            sid: Int,
+        ): BulkSnapshotDto = nativeSnapshotBulkTyped(handle)
 
         @Implementation
         fun nativeSnapshotBulkTyped(handle: Long): BulkSnapshotDto =
