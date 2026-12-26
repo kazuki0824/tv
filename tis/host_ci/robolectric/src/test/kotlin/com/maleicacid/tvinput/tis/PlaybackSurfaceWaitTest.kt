@@ -424,7 +424,7 @@ class PlaybackSurfaceWaitTest {
         ReflectionHelpers.getField(session, "selectedSubtitleIntent")
 
     private fun subtitleIntentId(session: MaleicacidLiveSession): String? =
-        subtitleIntent(session)?.let { TunerSelectionPolicy.trackIdForSubtitle(it.input.stream, it.languageId) }
+        subtitleIntent(session)?.let { TunerSelectionPolicy.trackIdForSubtitle(it.stream, it.languageId) }
 
     private fun observeCaptionTracks(
         session: MaleicacidLiveSession,

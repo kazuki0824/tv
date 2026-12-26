@@ -761,7 +761,10 @@ class OptionalEitFilterBudgetTest {
                 if (!afterSecond) returnedAt = System.nanoTime()
                 ShadowSystemClock.advanceBy(1L, TimeUnit.MILLISECONDS)
             }
-            val result = runCatching { tuner.openProgramMapFilter(TsPid(0x101)) { returnedAt - it >= 0 } }
+            val result =
+                runCatching {
+                    tuner.openProgramMapFilter(TsPid(0x101)) { returnedAt - it.attemptStartedAtNanos >= 0 }
+                }
             check(attempts == 2 && eit.closes == 1)
             if (afterSecond) {
                 check(result.exceptionOrNull() is TunerController.SectionOpenDenied)
