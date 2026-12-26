@@ -59,6 +59,8 @@ class SiTimingDiagnosticTest {
                     check(logs.isEmpty())
                 }
                 ShadowLog.clear()
+                // clear()はRobolectricのtag別log levelも初期化する。
+                ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
                 resetAfterContention(engine, lock)
                 val resetLogs = timingLogs("SI_LOCK")
                 if (debug) {
