@@ -1773,10 +1773,15 @@ class RealTsHalSiIntegrationTest {
         owner: LifecycleSerialExecutor,
         trackSelections: MutableList<Pair<Int, String?>>,
     ) {
-        val previous = trackSelections.filter { it.second != null }.toMap()
-        assertTrue(TvTrackInfo.TYPE_VIDEO in previous && TvTrackInfo.TYPE_AUDIO in previous)
-        trackSelections.clear()
+        val handler = Handler(Looper.getMainLooper())
+        var previous = emptyMap<Int, String?>()
+        var withdrawn = emptyList<Pair<Int, String?>>()
         owner.callControl(5_000L) {
+            // Session ownerが通知をenqueueする同じLooper上で検査区間を区切る。
+            handler.post {
+                previous = trackSelections.filter { it.second != null }.toMap()
+                trackSelections.clear()
+            }
             val published = ReflectionHelpers.getField<Set<TvTrackInfo>>(session, "publishedTracks")
             val subtitle = TvTrackInfo.Builder(TvTrackInfo.TYPE_SUBTITLE, "withdrawal-subtitle").build()
             ReflectionHelpers.setField(session, "publishedTracks", published + subtitle)
@@ -1785,14 +1790,17 @@ class RealTsHalSiIntegrationTest {
             ReflectionHelpers.callInstanceMethod<Unit>(session, "retractPublishedTracks")
             assertEquals(preferred, ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId"))
             assertNull(ReflectionHelpers.getField<String?>(session, "publishedSubtitleTrackId"))
+            handler.post { withdrawn = trackSelections.toList() }
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(TvTrackInfo.TYPE_VIDEO in previous && TvTrackInfo.TYPE_AUDIO in previous)
         assertEquals(
-            setOf(TvTrackInfo.TYPE_VIDEO to null, TvTrackInfo.TYPE_AUDIO to null, TvTrackInfo.TYPE_SUBTITLE to null),
-            trackSelections.toSet(),
+            listOf(TvTrackInfo.TYPE_VIDEO to null, TvTrackInfo.TYPE_AUDIO to null, TvTrackInfo.TYPE_SUBTITLE to null),
+            withdrawn,
         )
-        trackSelections.clear()
+        var republished = emptyList<Pair<Int, String?>>()
         owner.callControl(5_000L) {
+            handler.post { trackSelections.clear() }
             val key = ReflectionHelpers.getField<ServiceKey>(session, "currentService")
             val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
             val service = snapshot.services.first { it.serviceKey == key }
@@ -1801,10 +1809,11 @@ class RealTsHalSiIntegrationTest {
                 "updateTracks",
                 ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
             )
+            handler.post { republished = trackSelections.toList() }
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(previous[TvTrackInfo.TYPE_VIDEO], trackSelections.toMap()[TvTrackInfo.TYPE_VIDEO])
-        assertEquals(previous[TvTrackInfo.TYPE_AUDIO], trackSelections.toMap()[TvTrackInfo.TYPE_AUDIO])
+        assertEquals(previous[TvTrackInfo.TYPE_VIDEO], republished.toMap()[TvTrackInfo.TYPE_VIDEO])
+        assertEquals(previous[TvTrackInfo.TYPE_AUDIO], republished.toMap()[TvTrackInfo.TYPE_AUDIO])
     }
 
     private fun reevaluateSessionRating(session: MaleicacidLiveSession) {
