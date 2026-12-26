@@ -24,14 +24,16 @@ class FrameworkFilterCallbackLockTest {
         val executor = ControllerSerialExecutor("Framework section配送試験")
         val controller = TunerController(RuntimeEnvironment.getApplication(), "framework-lock-test")
         ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor").shutdownNow()
-        TunerController::class.java
-            .getDeclaredField("sectionExecutor")
-            .apply { isAccessible = true }
-            .set(controller, executor)
+        ReflectionHelpers.setField(controller, "sectionExecutor", executor)
         val post =
             TunerController::class.java
-                .getDeclaredMethod("postOnControllerData", Function0::class.java)
-                .apply { isAccessible = true }
+                .getDeclaredMethod(
+                    "postOnControllerData",
+                    Long::class.javaPrimitiveType,
+                    ControllerSerialExecutor.LiveSection::class.java,
+                    Function0::class.java,
+                    Function0::class.java,
+                ).apply { isAccessible = true }
         val ownerStarted = CountDownLatch(1)
         val releaseOwner = CountDownLatch(1)
         val callbackStarted = CountDownLatch(1)
@@ -44,7 +46,7 @@ class FrameworkFilterCallbackLockTest {
                         events: Array<FilterEvent>,
                     ) {
                         callbackStarted.countDown()
-                        post.invoke(controller, { Unit })
+                        post.invoke(controller, 0L, ControllerSerialExecutor.LiveSection.OTHER, { Unit }, { Unit })
                     }
 
                     override fun onFilterStatusChanged(

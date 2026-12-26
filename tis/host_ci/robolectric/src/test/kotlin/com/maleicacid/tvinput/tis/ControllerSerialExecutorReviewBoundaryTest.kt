@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.tis.ControllerSerialExecutor.LiveSection
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -29,8 +30,13 @@ class ControllerSerialExecutorReviewBoundaryTest {
         val controller = controllerForRelease(executor)
         val dataCall =
             TunerController::class.java
-                .getDeclaredMethod("postOnControllerData", Function0::class.java)
-                .apply { isAccessible = true }
+                .getDeclaredMethod(
+                    "postOnControllerData",
+                    Long::class.javaPrimitiveType,
+                    LiveSection::class.java,
+                    Function0::class.java,
+                    Function0::class.java,
+                ).apply { isAccessible = true }
         try {
             executor.executeControl {
                 previous.set(Thread.currentThread())
@@ -42,7 +48,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, { Unit })
+                        dataCall.invoke(controller, 0L, LiveSection.OTHER, { Unit }, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -71,29 +77,154 @@ class ControllerSerialExecutorReviewBoundaryTest {
     }
 
     @Test
+    fun aSecondActualCanUseSharedCapacityInEitherOrder() {
+        val orders =
+            listOf(
+                LiveSection.NIT_ACTUAL to LiveSection.SDT_ACTUAL,
+                LiveSection.SDT_ACTUAL to LiveSection.NIT_ACTUAL,
+            )
+        for ((first, other) in orders) {
+            val executor = ControllerSerialExecutor("actual-shared-boundary", maxPendingDataTasks = 16)
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            try {
+                executor.executeControl {
+                    started.countDown()
+                    runCatching { release.await() }
+                }
+                check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                repeat(2) { executor.executeData(first) {} }
+                repeat(13) { executor.executeData(LiveSection.OTHER) {} }
+                check(runCatching { executor.executeData(first) {} }.exceptionOrNull() is DataCapacityExceededException)
+                executor.executeData(other) {}
+                check(executor.shutdownNow().size == 16)
+            } finally {
+                executor.shutdownNow()
+                release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun controllerSectionBurstAdmissionRemainsBoundedWithoutHardwareCapacityHeuristic() {
         val executor = ControllerSerialExecutor("section-admission-boundary", maxPendingDataTasks = 16)
         val started = CountDownLatch(1)
         val releaseControl = CountDownLatch(1)
-        val slots =
-            generateSequence<Class<*>>(executor.javaClass) { it.superclass }
-                .mapNotNull { type -> type.declaredFields.singleOrNull { it.name == "pendingDataSlots" } }
-                .first()
-                .apply { isAccessible = true }
-                .get(executor) as Semaphore
+        val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+        val shared = ReflectionHelpers.getField<Semaphore>(executor, "sharedSlots")
         try {
             executor.executeControl {
                 started.countDown()
                 runCatching { releaseControl.await() }
             }
             check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
-            repeat(16) { executor.executeData { error("未実行data taskが実行されました") } }
+            repeat(14) { executor.executeData(LiveSection.OTHER) { error("通常入力が実行されました") } }
+            val rejected = runCatching { executor.executeData(LiveSection.OTHER) {} }
+            check(rejected.exceptionOrNull() is DataCapacityExceededException)
+            check(slots.availablePermits() == 2 && shared.availablePermits() == 0)
+            executor.executeData(LiveSection.NIT_ACTUAL) { error("NITが実行されました") }
+            val duplicate = runCatching { executor.executeData(LiveSection.NIT_ACTUAL) {} }
+            check(duplicate.exceptionOrNull() is DataCapacityExceededException)
+            executor.executeData(LiveSection.SDT_ACTUAL) { error("予約入力が実行されました") }
             check(slots.availablePermits() == 0)
             check(runCatching { executor.executeData {} }.exceptionOrNull() is DataCapacityExceededException)
             check(executor.shutdownNow().size == 16)
-            check(slots.availablePermits() == 16)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
+            // shutdown後は投入自体に失敗する。この場合もどちらの枠も消費しない。
+            check(runCatching { executor.executeData(LiveSection.OTHER) {} }.isFailure)
+            check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
         } finally {
             releaseControl.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun changingTuneRetiresFullLiveSectionQueueBeforeFirstNewSection() {
+        checkFullQueueRetirement(oldLive = true)
+    }
+
+    @Test
+    fun changingTuneRetiresFullScanSectionQueueBeforeFirstNewSection() {
+        checkFullQueueRetirement(oldLive = false)
+    }
+
+    private fun checkFullQueueRetirement(oldLive: Boolean) {
+        val executor = ControllerSerialExecutor("section-generation-boundary", maxPendingDataTasks = 16)
+        val controller = controllerForRelease(executor)
+        val started = CountDownLatch(1)
+        val retune = CountDownLatch(1)
+        val finished = CountDownLatch(16)
+        val delivered = mutableListOf<Int>()
+        val drops = AtomicLong()
+        val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+        val shared = ReflectionHelpers.getField<Semaphore>(executor, "sharedSlots")
+
+        fun begin(
+            generation: Long,
+            live: Boolean,
+        ) {
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "beginTuneSectionAdmission",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, live),
+            )
+        }
+
+        fun post(
+            generation: Long,
+            section: LiveSection,
+            item: Int,
+        ) {
+            val rejected: () -> Unit = { drops.incrementAndGet() }
+            val consume: () -> Unit = {
+                delivered += item
+                if (item >= 0) finished.countDown()
+            }
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                controller,
+                "postOnControllerData",
+                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
+                ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
+                ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
+            )
+        }
+
+        try {
+            val result =
+                executor.submitControl {
+                    begin(7L, oldLive)
+                    started.countDown()
+                    check(retune.await(WAIT_SECONDS, TimeUnit.SECONDS))
+                    begin(8L, live = true)
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
+                    // 後着した旧callbackも、予約枠を含む新世代のqueueに入れない。
+                    post(7L, LiveSection.SDT_ACTUAL, item = -2)
+                    post(8L, LiveSection.SDT_ACTUAL, item = 0)
+                    for (item in 1..14) post(8L, LiveSection.OTHER, item = item)
+                    post(8L, LiveSection.NIT_ACTUAL, item = 15)
+                    post(8L, LiveSection.SDT_ACTUAL, item = 16)
+                    post(8L, LiveSection.OTHER, item = 17)
+                }
+            check(started.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            repeat(14) { post(7L, LiveSection.OTHER, item = -1) }
+            post(7L, LiveSection.SDT_ACTUAL, item = -1)
+            post(7L, LiveSection.NIT_ACTUAL, item = -1)
+            check(drops.get() == 0L && slots.availablePermits() == 0)
+            check(shared.availablePermits() == if (oldLive) 0 else 14)
+            retune.countDown()
+            result.get(WAIT_SECONDS, TimeUnit.SECONDS)
+            check(finished.await(WAIT_SECONDS, TimeUnit.SECONDS))
+            executor
+                .submitControl {
+                    check(delivered == (0..15).toList())
+                    check(slots.availablePermits() == 16 && shared.availablePermits() == 14)
+                }.get(WAIT_SECONDS, TimeUnit.SECONDS)
+            check(drops.get() == 2L)
+        } finally {
+            retune.countDown()
             executor.shutdownNow()
         }
     }

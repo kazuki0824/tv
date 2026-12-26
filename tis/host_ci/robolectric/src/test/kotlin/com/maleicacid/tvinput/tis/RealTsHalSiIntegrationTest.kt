@@ -73,6 +73,7 @@ import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1584,9 +1585,12 @@ class RealTsHalSiIntegrationTest {
         // PMTの入口だけ先に作る。PATとPMT自体は最初の放送copyが拒否されるまで入力しない。
         val pmts = sections.filter { it.bytes[0] == 0x02.toByte() }.map { TsPid(it.pid) }.toSet()
         tuner.updatePmtFilters(pmts, tune.generation)
-        val required = setOf(0, 257, 17)
+        val required = setOf(0, 257)
         val resent = mutableMapOf<Int, Long>()
         val rejected = mutableMapOf<Int, Pair<RealTsSection, Long>>()
+        val slots = ReflectionHelpers.getField<Semaphore>(owner, "pendingDataSlots")
+        val initialRejections = owner.dataCapacityRejectionCount()
+        val initialLoss = ingest.inputDeliveryLossCount
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         owner.executeControl {
@@ -1596,24 +1600,52 @@ class RealTsHalSiIntegrationTest {
         val started = System.nanoTime()
         try {
             check(entered.await(1, TimeUnit.SECONDS))
-            schedule.take(16).forEach { deliver(tuner, it) }
-            assertEquals(16, owner.queue.size)
+            // 同じPIDのSDT-otherは通常枠を使い、EITと合わせても専用の2枠には入れない。
+            val sdt = sections.first { it.pid == 17 && it.bytes[0].toInt() == 0x42 }
+            val other = sdt.bytes.clone()
+            other[0] = 0x46
+            ByteBuffer.wrap(other).putShort(3, 0x1234)
+            writeSectionCrc(other)
+            schedule.take(13).forEach { deliver(tuner, it) }
+            repeat(2) { deliver(tuner, sdt.copy(bytes = other)) }
+            // data枠と即時拒否を確認する。診断controlはdata許可枠を消費しない。
+            assertEquals(2, slots.availablePermits())
+            val nit = sections.first { it.pid == 16 && it.bytes[0].toInt() == 0x40 }
+            assertEquals(1L, owner.dataCapacityRejectionCount() - initialRejections)
+            assertEquals(initialLoss, ingest.inputDeliveryLossCount)
             for (section in sections) {
                 // 27 MHzのPCR差220998172 ticks / 93699 packets。
                 TimeUnit.NANOSECONDS.sleep(started + section.packet * 87_355L - System.nanoTime())
                 val before = owner.dataCapacityRejectionCount()
                 deliver(tuner, section)
+                if (section === nit) {
+                    assertEquals(before, owner.dataCapacityRejectionCount())
+                    assertEquals(1, slots.availablePermits())
+                    // 次のNITは固定TS内でSDTより先に再送される。追加の複製は投入しない。
+                }
+                if (section === sdt) {
+                    assertEquals(before, owner.dataCapacityRejectionCount())
+                    assertEquals(0, slots.availablePermits())
+                    // SDT-actual自身も合計16件の上限を超えられない。
+                    deliver(tuner, sdt)
+                    assertEquals(before + 1, owner.dataCapacityRejectionCount())
+                    assertEquals(0, slots.availablePermits())
+                    assertEquals(initialLoss, ingest.inputDeliveryLossCount)
+                    val expectedLoss = owner.dataCapacityRejectionCount() - initialRejections
+                    assertEquals(required, rejected.keys)
+                    resume.countDown()
+                    awaitIdle(owner)
+                    // 現行Filterへの診断帰属はowner再開後に検査する。
+                    assertEquals(expectedLoss, (ingest.inputDeliveryLossCount - initialLoss).toLong())
+                    verifyActualAdmission(ingest)
+                    check(!collectionComplete(engine))
+                }
                 if (section.pid !in required) continue
                 val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                 if (owner.dataCapacityRejectionCount() > before) {
                     rejected.putIfAbsent(section.pid, section to elapsedMs)
                 } else if (rejected[section.pid]?.first?.bytes?.contentEquals(section.bytes) == true) {
                     resent.putIfAbsent(section.pid, elapsedMs)
-                }
-                if (resume.count != 0L && rejected.keys == required) {
-                    resume.countDown()
-                    awaitIdle(owner)
-                    check(!collectionComplete(engine))
                 }
             }
         } finally {
@@ -1636,6 +1668,16 @@ class RealTsHalSiIntegrationTest {
                 "live generation=${tune.generation} pid=$pid version=$version section=${section.bytes[6]} " +
                     "rejectedMs=$rejectedMs acceptedMs=$acceptedMs\n",
             )
+        }
+    }
+
+    private fun verifyActualAdmission(ingest: SectionIngestController) {
+        assertTrue(ingest.sdtDeliveryDiagnostic().contains("sdtActualDropped=1 sdtOtherDropped=1"))
+        val nit = ingest.nitDeliveryDiagnostic()
+        assertTrue(nit, nit.contains("nitActualDropped=1 "))
+        for (table in listOf(0x40, 0x42)) {
+            val actual = ingest.diagnostics().single { it.tableId == table && it.status == SiStatus.OK }
+            assertEquals(1, actual.acceptedCount)
         }
     }
 

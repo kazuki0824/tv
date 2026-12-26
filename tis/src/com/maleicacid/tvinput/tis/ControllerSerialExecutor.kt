@@ -3,6 +3,7 @@ package com.maleicacid.tvinput.tis
 import java.util.concurrent.Callable
 import java.util.concurrent.Future
 import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -15,8 +16,18 @@ import java.util.concurrent.atomic.AtomicReference
 @Suppress("TooManyFunctions")
 internal class ControllerSerialExecutor(
     threadName: String,
-    maxPendingDataTasks: Int = DEFAULT_MAX_PENDING_DATA_TASKS,
+    private val maxPendingDataTasks: Int = DEFAULT_MAX_PENDING_DATA_TASKS,
 ) : PrioritySerialExecutor(threadName, maxPendingDataTasks) {
+    enum class LiveSection {
+        NIT_ACTUAL,
+        SDT_ACTUAL,
+        OTHER,
+    }
+
+    // それぞれのactualは専用枠を先に使う。重複や後続sectionは他方の専用枠を使わない。
+    private val sharedSlots = Semaphore((maxPendingDataTasks - RESERVED_ACTUAL_SLOTS).coerceAtLeast(0))
+    private val nitSlot = Semaphore(1)
+    private val sdtSlot = Semaphore(1)
     private val inFlightPeak = AtomicInteger()
     private val dataCapacityRejections = AtomicLong()
     private val dataTasksFinished = AtomicLong()
@@ -157,7 +168,41 @@ internal class ControllerSerialExecutor(
         enqueue(CONTROL_QUEUE_CLASS, command)
     }
 
+    // 実行中の仕事には触れず、shutdownとの競合でも実際に取り除いた仕事だけを返却する。
+    fun discardPendingSectionData() {
+        check(isOwnerThread())
+        queue.filterIsInstance<QueuedTask>().forEach { task ->
+            if (task.queueClass == DATA_QUEUE_CLASS && remove(task)) task.discardBeforeRun()
+        }
+    }
+
     fun executeData(command: Runnable) = acquireDataSlotAndEnqueue(command)
+
+    fun executeData(
+        live: LiveSection?,
+        command: Runnable,
+    ) {
+        val dedicated =
+            when (live) {
+                null -> return executeData(command)
+                LiveSection.OTHER -> null
+                LiveSection.NIT_ACTUAL -> nitSlot
+                LiveSection.SDT_ACTUAL -> sdtSlot
+            }
+        val acquired = dedicated?.takeIf { it.tryAcquire() } ?: sharedSlots.takeIf { it.tryAcquire() }
+        if (acquired == null) {
+            onDataSlotsRejected(maxPendingDataTasks - pendingDataSlots.availablePermits())
+            throw DataCapacityExceededException("予約分を除いたdata受付上限に達しました")
+        }
+        val release = {
+            pendingDataSlots.release()
+            acquired.release()
+        }
+        // 投入失敗時の総枠は共通処理が返す。受理後は終了と未実行破棄の双方で両枠を返す。
+        runCatching {
+            acquireDataSlotAndEnqueue(command, onFinished = release, onDiscarded = release)
+        }.onFailure { acquired.release() }.getOrThrow()
+    }
 
     fun <T> submitControl(
         cleanup: Boolean = false,
@@ -175,6 +220,7 @@ internal class ControllerSerialExecutor(
 
     private companion object {
         const val NANOS_PER_MICROSECOND = 1_000L
+        const val RESERVED_ACTUAL_SLOTS = 2
         const val DEFAULT_MAX_PENDING_DATA_TASKS = 1
     }
 }
