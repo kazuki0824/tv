@@ -20,6 +20,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -737,6 +738,37 @@ class OptionalEitFilterBudgetTest {
                 verifySatelliteMandatoryFilterPriority(forLive, eitOptional)
             }
         }
+        for (afterSecond in listOf(false, true)) verifyFinalOpenDenialTime(afterSecond)
+    }
+
+    private fun verifyFinalOpenDenialTime(afterSecond: Boolean) {
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _, _ ->
+            val initial = tuner.tuneForScan(satellite())
+            val channel = checkNotNull(initial.channel).copy(uri = Uri.parse("content://android.media.tv/channel/1"))
+            check(tuneResolved(tuner, channel).success)
+            val sdk = checkNotNull(NativeTuner.current)
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            val eit = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+            var attempts = 0
+            var returnedAt = 0L
+            sdk.sectionFilterCapacityReached = {
+                attempts++
+                ShadowSystemClock.advanceBy(1L, TimeUnit.MILLISECONDS)
+                if (afterSecond && attempts == 2) returnedAt = System.nanoTime()
+                true
+            }
+            eit.onClose = {
+                if (!afterSecond) returnedAt = System.nanoTime()
+                ShadowSystemClock.advanceBy(1L, TimeUnit.MILLISECONDS)
+            }
+            val result = runCatching { tuner.openProgramMapFilter(TsPid(0x101)) { returnedAt - it >= 0 } }
+            check(attempts == 2 && eit.closes == 1)
+            if (afterSecond) {
+                check(result.exceptionOrNull() is TunerController.SectionOpenDenied)
+            } else {
+                check(!result.getOrThrow().isOpen)
+            }
+        }
     }
 
     private fun verifySatelliteMandatoryFilterPriority(
@@ -756,7 +788,8 @@ class OptionalEitFilterBudgetTest {
             val sdt = filters.getValue(TsPid.SDT_BAT).single()
             var capacity = filters.values.sumOf { it.size }
             sdk.sectionFilterCapacityReached = { filters.values.sumOf { it.size } >= capacity }
-            val mandatory = listOf(tuner::openProgramMapFilter, tuner::openEcmFilter, tuner::openEmmFilter)
+            val mandatory: List<(TsPid) -> TunerController.SectionFilterHandle> =
+                listOf({ tuner.openProgramMapFilter(it) }, { tuner.openEcmFilter(it) }, { tuner.openEmmFilter(it) })
             for ((index, open) in mandatory.withIndex()) {
                 val pid = TsPid(0x101 + index)
                 val original = filters.getValue(TsPid.EIT).single()

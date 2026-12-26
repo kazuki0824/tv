@@ -619,9 +619,9 @@ class MaleicacidLiveSession(
         uri: Uri,
         returning: List<MaleicacidLiveSession>,
         denied: TunerController.SectionOpenDenied,
+        attempt: Long = denied.attemptStartedAtNanos,
     ) {
         val wait = CompletableFuture<Boolean>()
-        val attempt = denied.attemptStartedAtNanos
         val remaining = AtomicInteger(returning.size)
         val receiveReturn: (Long?) -> Unit = { returnedAt ->
             if (returnedAt != null && returnedAt - attempt >= 0) {
@@ -789,7 +789,8 @@ class MaleicacidLiveSession(
             refreshDynamicSiAndCasFiltersOnSessionExecutor()
         } catch (denied: TunerController.SectionOpenDenied) {
             val uri = currentChannelUri ?: throw denied
-            if (denied.suppressed.isNotEmpty()) {
+            val lastDenial = denied.lastCleanDenial()
+            if (lastDenial == null) {
                 handleAcceptedTuneFailure(uri, denied, retry = filterRetryUsed)
                 return
             }
@@ -798,7 +799,12 @@ class MaleicacidLiveSession(
                 tunerController.rollbackDynamicSectionDenial(currentGeneration, denied)
                 if (!denied.rollbackCompleted || filterRetryUsed) throw denied
                 prepareSessionForTune(uri)
-                retryAfterReturn(uri, returningLiveSessions(denied.attemptStartedAtNanos), denied)
+                retryAfterReturn(
+                    uri,
+                    returningLiveSessions(lastDenial.attemptStartedAtNanos),
+                    denied,
+                    lastDenial.attemptStartedAtNanos,
+                )
             } catch (failure: RuntimeException) {
                 if (failure !== denied) denied.addSuppressed(failure)
                 handleAcceptedTuneFailure(uri, denied, retry = filterRetryUsed)

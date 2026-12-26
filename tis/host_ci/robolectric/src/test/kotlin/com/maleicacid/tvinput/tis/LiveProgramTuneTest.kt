@@ -18,6 +18,7 @@ import android.media.tv.TvContract
 import android.media.tv.TvInputManager
 import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
+import android.os.Looper
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
@@ -47,6 +48,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
@@ -3412,15 +3414,22 @@ class LiveProgramTuneTest {
         FailureMediaCas.Faults.reset()
         try {
             verifyDynamicDenial(returning = true, encrypted = true)
+            FailureMediaCas.Faults.reset()
+            verifyDynamicDenial(returning = true, encrypted = true, emm = true)
+            FailureMediaCas.Faults.reset()
+            verifyDynamicDenial(returning = true, encrypted = true, emm = true, failCleanup = true)
         } finally {
             FailureMediaCas.Faults.reset()
         }
     }
 
-    @Suppress("LongMethod")
+    // 同一の選局fixtureでPMT拒否とCAS拒否・清掃失敗の対照を維持する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
     private fun verifyDynamicDenial(
         returning: Boolean,
         encrypted: Boolean,
+        emm: Boolean = false,
+        failCleanup: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("dynamic-overlap", ServiceKey(0x7fe0, 0x7fe0, 2))
@@ -3430,6 +3439,9 @@ class LiveProgramTuneTest {
         val oldSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
         val session = MaleicacidLiveSession(context, context, "dynamic-overlap", "new")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        if (encrypted) {
+            shadowOf(context).setSystemService(Context.TV_TUNER_RESOURCE_MGR_SERVICE, sdk.resourceManager())
+        }
         val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
@@ -3467,11 +3479,13 @@ class LiveProgramTuneTest {
                 ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
                 ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
                 ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
+                if (emm) ingest(TsPid.CAT, "01b00f0001c1000009040005e130dd2f07f6")
                 drainRefresh()
                 check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "dynamicPmtPids"))
                 check(FailureMediaCas.Faults.creates == 0)
             }
             if (returning) old.onRelease()
+            ShadowLog.clear()
             sdk.sectionFilterCapacityReached = {
                 (oldSdk.fullClosed == 0).also { if (it) denials.incrementAndGet() }
             }
@@ -3483,9 +3497,27 @@ class LiveProgramTuneTest {
                 ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
             }
             drainRefresh()
+            if (encrypted) {
+                // 管理MediaCasのconstructor、同じinstanceの初期容量、Controller通知、Session再評価の順に進める。
+                check(denials.get() == 0)
+                FailureMediaCas.Faults.pluginFailure = failCleanup
+                shadowOf(Looper.getMainLooper()).idle()
+                controller.currentGeneration()
+                drainRefresh()
+                assertDeniedCasPids(emm)
+            }
+            if (failCleanup) {
+                check(denials.get() >= 2)
+                check(FailureMediaCas.Faults.pluginCloses >= 1)
+                check(ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry") == null)
+                resume.countDown()
+                old.releaseAndAwait()
+                check(sdk.requested.size == 1)
+                return
+            }
             val wait =
                 owner.callControl(5_000L) {
-                    check(denials.get() > 0)
+                    check(denials.get() >= if (emm) 2 else 1)
                     check(sdk.requested.size == 1)
                     ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry")
                 }
@@ -3493,6 +3525,8 @@ class LiveProgramTuneTest {
             if (encrypted) {
                 check(FailureMediaCas.Faults.creates == 1)
                 check(FailureMediaCas.Faults.pluginCloses == 1)
+                check(FailureMediaCas.Faults.typedRequests.size == 1)
+                check(FailureMediaCas.Faults.sessionCloses == 1)
             } else if (!returning) {
                 check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "failedDynamicPmtPids"))
             }
@@ -3511,9 +3545,20 @@ class LiveProgramTuneTest {
                 owner.callControl(5_000L) { check(sdk.requested.size == 1) }
             }
         } finally {
+            FailureMediaCas.Faults.pluginFailure = false
             resume.countDown()
             old.releaseAndAwait()
             session.releaseAndAwait()
+        }
+    }
+
+    private fun assertDeniedCasPids(emm: Boolean) {
+        val denied =
+            ShadowLog
+                .getLogsForTag(LogTags.TIS)
+                .mapNotNull { it.throwable as? TunerController.SectionOpenDenied }
+        for (pid in if (emm) listOf(TsPid(0x120), TsPid(0x130)) else listOf(TsPid(0x120))) {
+            check(denied.any { it.message?.endsWith("pid=$pid") == true })
         }
     }
 

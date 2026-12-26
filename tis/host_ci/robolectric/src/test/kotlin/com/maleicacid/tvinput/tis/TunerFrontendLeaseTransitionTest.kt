@@ -709,6 +709,8 @@ class TunerFrontendLeaseTransitionTest {
 
         fun frontendHandle(): Int? = ReflectionHelpers.getField(actual, "mFrontendHandle")
 
+        fun resourceManager(): TunerResourceManager = ReflectionHelpers.getField(actual, "mTunerResourceManager")
+
         var sectionFilterCount = 32
         var demuxCapabilitiesAvailable = true
         var sectionFilterCapacityReached: () -> Boolean = { false }

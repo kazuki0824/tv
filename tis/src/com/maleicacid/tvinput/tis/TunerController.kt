@@ -259,7 +259,17 @@ class TunerController(
     internal class SectionOpenDenied(
         pid: TsPid,
         val attemptStartedAtNanos: Long,
-    ) : InitialSectionFailure("section openFilterがnullを返しました pid=$pid")
+    ) : InitialSectionFailure("section openFilterがnullを返しました pid=$pid") {
+        // 同じ更新内で複数の取得が拒否されても、解放失敗とは区別する。
+        fun lastCleanDenial(): SectionOpenDenied? {
+            var latest = this
+            for (failure in suppressed) {
+                val denial = (failure as? SectionOpenDenied)?.lastCleanDenial() ?: return null
+                if (denial.attemptStartedAtNanos - latest.attemptStartedAtNanos > 0) latest = denial
+            }
+            return latest
+        }
+    }
 
     internal class InitialSectionSetupFailed(
         message: String,
@@ -1327,36 +1337,25 @@ class TunerController(
         Log.d(LogTags.TIS, "初期 section filter を開きます inputId=$inputId pids=${sectionFilterHandles.keys} generation=$generation")
     }
 
-    fun openProgramMapFilter(pmtPid: TsPid): SectionFilterHandle = openProgramMapFilter(pmtPid, null)
-
-    private fun openProgramMapFilter(
+    fun openProgramMapFilter(
         pmtPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)?,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(pmtPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openEcmFilter(ecmPid: TsPid): SectionFilterHandle = openEcmFilter(ecmPid, null)
-
-    private fun openEcmFilter(
+    fun openEcmFilter(
         ecmPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)?,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openEmmFilter(emmPid: TsPid): SectionFilterHandle = openEmmFilter(emmPid, null)
-
-    private fun openEmmFilter(
+    fun openEmmFilter(
         emmPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)?,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(emmPid, retryableOpenDenial = retryableOpenDenial)
 
     fun openSectionFilter(
         pid: TsPid,
         generation: Long = tuneGeneration,
-    ): SectionFilterHandle = openSectionFilter(pid, generation, null)
-
-    private fun openSectionFilter(
-        pid: TsPid,
-        generation: Long = tuneGeneration,
-        retryableOpenDenial: ((Long) -> Boolean)?,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle =
         callOnController {
             openSectionFilterOnController(pid, generation, retryableOpenDenial)
@@ -1400,8 +1399,11 @@ class TunerController(
         pid: TsPid,
         callback: FilterCallback,
     ): Filter? {
+        var attemptStartedAt = 0L
+
         fun open() =
             beginSetupSdkOperation {
+                attemptStartedAt = System.nanoTime()
                 tunerInstance.openFilter(
                     Filter.TYPE_TS,
                     Filter.SUBTYPE_SECTION,
@@ -1419,7 +1421,11 @@ class TunerController(
         }
         // 初期EITを含むSDK open拒否だけを記録する。取消しは失敗として記録しない。
         if (!isSetupCancelled()) {
-            if (filter == null) sectionPidsDeniedByTuner += pid else sectionPidsDeniedByTuner -= pid
+            if (filter == null) {
+                sectionPidsDeniedByTuner += pid
+                throw SectionOpenDenied(pid, attemptStartedAt)
+            }
+            sectionPidsDeniedByTuner -= pid
         }
         return filter
     }
@@ -1483,7 +1489,6 @@ class TunerController(
         try {
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
-                val attemptStartedAt = if (requiredAtTune || retryableOpenDenial != null) System.nanoTime() else 0L
                 sectionFilterOpenInFlight = true
                 val filter =
                     try {
@@ -1494,8 +1499,7 @@ class TunerController(
                     } finally {
                         sectionFilterOpenInFlight = false
                     }
-                if (isSetupCancelled()) return handle
-                if (filter == null) throw SectionOpenDenied(pid, attemptStartedAt)
+                if (isSetupCancelled() || filter == null) return handle
                 val config =
                     TsFilterConfiguration
                         .builder()
