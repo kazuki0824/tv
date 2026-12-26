@@ -941,7 +941,15 @@ impl PipelineFilterView {
         pid: PacketPid,
         origin: crate::TsInputOrigin,
     ) -> bool {
-        if !self.started || !pid.matches_config_tpid(self.tpid) {
+        self.started && self.matches_packet_pid_from_origin(pid, origin)
+    }
+
+    pub(crate) fn matches_packet_pid_from_origin(
+        self,
+        pid: PacketPid,
+        origin: crate::TsInputOrigin,
+    ) -> bool {
+        if !pid.matches_config_tpid(self.tpid) {
             return false;
         }
         match origin {
@@ -1063,7 +1071,13 @@ impl PacketPipeline {
                 .diagnostics
                 .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
         }
-        if view.discontinuity_indicator && !null_packet {
+        let repeated_boundary = view.discontinuity_indicator
+            && view.payload.is_some()
+            && self
+                .continuity_trackers
+                .get(&origin)
+                .is_some_and(|state| state.inner.is_duplicate(pid, validated.packet_bytes()));
+        if view.discontinuity_indicator && !null_packet && !repeated_boundary {
             self.diagnostic_counters.note_continuity_discontinuity();
             report
                 .diagnostics
@@ -1662,6 +1676,17 @@ impl PacketPipeline {
         self.filter_pes_flush_generations
             .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
+    }
+
+    pub(crate) fn discard_pes_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) {
+        self.pes_assemblers.remove(&(origin, pid, filter_id));
+        self.filter_pes_flush_generations
+            .remove(&(origin, filter_id, pid));
     }
 
     pub(crate) fn reset_assembly_for_origin_pid(

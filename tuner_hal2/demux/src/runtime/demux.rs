@@ -4392,6 +4392,28 @@ impl DemuxRuntime {
         if report.accepted_packets == 0 {
             return report;
         }
+        // 停止中に受理した同じ入力のペイロードは再開時に補えない。
+        if (validated.view().payload().is_some() || validated.discontinuity_indicator())
+            && !report.assembly_suppression_reasons.contains(
+                &crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacket,
+            )
+        {
+            for (filter_id, filter) in &mut self.filters {
+                if filter.state() == FilterRuntimeState::Stopped
+                    && matches!(
+                        filter.open_kind(),
+                        PipelineOpenKind::Pes | PipelineOpenKind::Av
+                    )
+                    && filter
+                        .pipeline_view()
+                        .matches_packet_pid_from_origin(validated.pid(), origin)
+                {
+                    self.pipeline
+                        .discard_pes_for_filter(origin, validated.pid(), *filter_id);
+                    filter.reset_av_timestamp_association_for_origin(origin);
+                }
+            }
+        }
         self.observe_pcr_clock(validated, origin, &report.assembly_suppression_reasons);
         let filters = self.filter_views();
         let downstream = self
@@ -4672,7 +4694,7 @@ impl DemuxRuntime {
                 matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
                     pid: diagnostic_pid, filter_id: diagnostic_filter, reason, ..
                 } if *diagnostic_pid == pid && diagnostic_filter == filter_id
-                    && reason.counts_against_delivery())
+                    && reason.invalidates_timestamp())
             });
             if (timeline_gap || assembly_gap)
                 && filter

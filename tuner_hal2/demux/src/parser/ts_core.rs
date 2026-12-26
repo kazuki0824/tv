@@ -59,6 +59,13 @@ impl ContinuityTracker {
         }
     }
 
+    pub(crate) fn is_duplicate(&self, pid: PacketPid, packet: &[u8; TS_PACKET_SIZE]) -> bool {
+        self.states
+            .get(&pid)
+            .and_then(|state| state.last_packet.as_ref())
+            == Some(packet)
+    }
+
     pub fn reset_pid(&mut self, pid: PacketPid) {
         self.states.remove(&pid);
     }
@@ -317,6 +324,7 @@ pub enum PesDropReason {
     },
     InterruptedPes {
         discarded_pts_90khz: Option<u64>,
+        discarded_payload: bool,
     },
     OversizedPes,
     AllocationFailed,
@@ -324,6 +332,17 @@ pub enum PesDropReason {
 }
 
 impl PesDropReason {
+    pub(crate) fn invalidates_timestamp(self) -> bool {
+        self.counts_against_delivery()
+            || matches!(
+                self,
+                Self::InterruptedPes {
+                    discarded_payload: true,
+                    ..
+                }
+            )
+    }
+
     pub(crate) fn counts_against_delivery(self) -> bool {
         !matches!(
             self,
@@ -453,10 +472,11 @@ impl PesAssembler {
                     let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
                     } else {
-                        let discarded_pts_90khz =
-                            parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
+                        let summary = parse_pes_header_summary(&self.buf);
                         PesDropReason::InterruptedPes {
-                            discarded_pts_90khz,
+                            discarded_pts_90khz: summary.and_then(|pes| pes.pts_90khz),
+                            discarded_payload: summary
+                                .is_some_and(|pes| self.buf.len() > pes.payload_offset),
                         }
                     };
                     self.reset_with_drop(reason);
@@ -1148,7 +1168,8 @@ mod pes_boundary_tests {
                 assembler.take_drop_diagnostic(),
                 Some((
                     PesDropReason::InterruptedPes {
-                        discarded_pts_90khz: pts
+                        discarded_pts_90khz: pts,
+                        discarded_payload: false,
                     },
                     u64::MAX,
                 ))
@@ -1178,6 +1199,7 @@ mod pes_boundary_tests {
                 } else {
                     PesDropReason::InterruptedPes {
                         discarded_pts_90khz: None,
+                        discarded_payload: false,
                     }
                 };
                 assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
