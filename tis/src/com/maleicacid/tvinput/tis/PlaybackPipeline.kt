@@ -4234,7 +4234,7 @@ class PlaybackPipeline(
             when (channelCount) {
                 1 -> AudioFormat.CHANNEL_OUT_MONO
                 2 -> AudioFormat.CHANNEL_OUT_STEREO
-                3 -> AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_FRONT_CENTER
+                3 -> AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_LOW_FREQUENCY
                 4 -> AudioFormat.CHANNEL_OUT_QUAD
                 5 -> AudioFormat.CHANNEL_OUT_QUAD or AudioFormat.CHANNEL_OUT_FRONT_CENTER
                 6 -> AudioFormat.CHANNEL_OUT_5POINT1
