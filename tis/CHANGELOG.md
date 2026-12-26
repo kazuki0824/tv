@@ -96,6 +96,7 @@
 # 2026-12-26 ライブ制御と全番組表投影を分離
 
 - 選局世代の制御更新は現局のEITと全局のactual p/f削除根拠、同じ版のサービス・CA事実を使う。未観測のactual p/fは削除範囲を確定し直してから公開する。他局のschedule全量変換・TvProvider投影は既存番組公開workerで行う。全量読出しは旧parserのhandle/profileを固定し、世代失効後に書込・通知しない。
+- 実測映像属性に放送回の開始時刻を持たせ、同じevent IDを再利用した別放送回へ適用しない。選局時には解決済みchannelのprofileで新Filter生成前に初期化し、同一parserのprofile変更でも以前の公開readerを失効させる。規約のcapture入口を本番関数へ修正。実JNIでprofile変更と復帰時の旧reader失効、Robolectricでevent ID再利用とBS/CS110の初期profileを検査する。LiveProgramTuneTestのCI期待件数は17件から18件へ。
 - p/fの取得世代・前版範囲・削除対象の保持と、映像属性だけの更新契約を維持する。ホストJNIで旧parserの読出しを新parserへ転送しないこと、Robolectricで全量取得中に選局ownerを進めて旧公開を取消せることを検査する。実機の選局時間と製品Soongは未確認。
 
 # 2026-12-26 SI snapshotの同期範囲と放送時刻取得を縮小する（#336）

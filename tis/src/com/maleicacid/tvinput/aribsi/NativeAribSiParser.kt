@@ -35,6 +35,8 @@ class NativeSiException(
 class NativeAribSiParser : AutoCloseable {
     private var handle: Long = nativeCreate()
     private var discoveryProfile: Int = 0
+
+    @Volatile private var publicationProfileIdentity = Any()
     private val epgPublication = EpgPublicationPolicy()
 
     fun buildChannelProviderData(requestJson: String): String {
@@ -138,6 +140,8 @@ class NativeAribSiParser : AutoCloseable {
     }
 
     fun setDiscoveryProfile(profile: Int) {
+        // 旧readerと並走する場合、native側のprofile変更より先に失効させる。
+        if (discoveryProfile != profile) publicationProfileIdentity = Any()
         check(nativeSetDiscoveryProfile(handle, profile) == SiStatus.OK) {
             "SI discovery profileを設定できません profile=$profile"
         }
@@ -193,9 +197,13 @@ class NativeAribSiParser : AutoCloseable {
     internal fun publicationSnapshotReader(): () -> LivePlaybackSnapshot {
         val capturedHandle = handle
         val capturedProfile = discoveryProfile
+        val capturedProfileIdentity = publicationProfileIdentity
         return {
+            check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
             // p/fの版履歴はownerの軽量snapshotと既存publisherの削除範囲が保持する。
-            liveSnapshot(readNativeTransaction(capturedHandle), capturedProfile, EpgPublicationPolicy())
+            liveSnapshot(readNativeTransaction(capturedHandle), capturedProfile, EpgPublicationPolicy()).also {
+                check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
+            }
         }
     }
 

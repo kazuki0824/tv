@@ -291,6 +291,58 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
+    fun liveTuneInitializesSatelliteSiProfileBeforeNewFilters() {
+        for ((band, profile, smdIdentifier) in listOf(
+            Triple("BS", SiDiscoveryProfile.BS, 0x02),
+            Triple("110CS", SiDiscoveryProfile.CS110, 0x04),
+        )) {
+            verifyInitialSatelliteProfile(band, profile, smdIdentifier)
+        }
+    }
+
+    private fun verifyInitialSatelliteProfile(
+        band: String,
+        profile: Int,
+        smdIdentifier: Int,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val key = ServiceKey(0x22, 0x11, 2)
+        val inputId = "initial-si-profile"
+        val provider = ChannelOnlyProvider(inputId, key, band)
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, inputId, inputId)
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val native = TunerFrontendLeaseTransitionTest.NativeTuner
+        val reached = CountDownLatch(1)
+        native.successfulTunes = true
+        native.onTuneRequest = {
+            // 最初のNITを入力する前から放送方式が確定していることを実JNIで検査する。
+            check(engine.liveControlSnapshot(key).programs.discoveryProfile == profile)
+            val nit =
+                "40f0170022c10000f004fe020200f00600110022f00000000000"
+                    .chunked(2)
+                    .map { it.toInt(16).toByte() }
+                    .toByteArray()
+            nit[12] = smdIdentifier.toByte()
+            writeSectionCrc(nit)
+            check(engine.ingestSection(TsPid.NIT, nit).status == SiStatus.OK)
+            reached.countDown()
+        }
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            check(reached.await(5, TimeUnit.SECONDS))
+            ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor").callControl(5_000L) {
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == key)
+                check(engine.liveControlSnapshot(key).programs.discoveryProfile == profile)
+            }
+        } finally {
+            native.onTuneRequest = null
+            session.releaseAndAwait()
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun siRefreshWaitUsesTheFirstControllerGeneration() {
         val context = RuntimeEnvironment.getApplication()
         val sessionId = "si-refresh-generation-test"
@@ -2301,7 +2353,7 @@ class LiveProgramTuneTest {
                 com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
                 com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
                     .evaluateLive(full, key),
-                mapOf(firstKey to firstFormat),
+                mapOf(firstKey to ProgramVideoMetadataPolicy.Observation(first.startTimeMillis, firstFormat)),
                 videoKeys = setOf(firstKey),
             )
         val resume = CountDownLatch(1)
@@ -2350,8 +2402,9 @@ class LiveProgramTuneTest {
                 ),
             )
             if (!coalesce) awaitLivePublication()
+            val secondObservation = ProgramVideoMetadataPolicy.Observation(second.startTimeMillis, secondFormat)
             publisher.submit(
-                initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)),
+                initial.copy(video = initial.video + (secondKey to secondObservation), videoKeys = setOf(secondKey)),
             )
             resume.countDown()
             awaitLivePublication()
@@ -2418,12 +2471,9 @@ class LiveProgramTuneTest {
             if (videoOnly) {
                 val ownIdentity = checkNotNull(ownEvent.stableIdentity)
                 check(mixed.decision.registrationReady)
-                a.submit(
-                    mixed.copy(
-                        videoKeys = setOf(ownIdentity),
-                        video = mapOf(ownIdentity to PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)),
-                    ),
-                )
+                val format = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+                val observation = ProgramVideoMetadataPolicy.Observation(ownEvent.startTimeMillis, format)
+                a.submit(mixed.copy(videoKeys = setOf(ownIdentity), video = mapOf(ownIdentity to observation)))
             } else {
                 a.submit(version(3))
             }
@@ -4940,6 +4990,30 @@ class LiveProgramTuneTest {
         check(provider.writtenChannelIds == channelsBeforeVideo)
         check(provider.programRows == rowsBeforeVideo + (presentId to updatedPresent))
         check(provider.obsoleteQueries == queriesBeforeVideo)
+
+        verifyReusedEventIdentity(session, provider, present, snapshot.copy(programs = programs))
+    }
+
+    private fun verifyReusedEventIdentity(
+        session: MaleicacidLiveSession,
+        provider: ChannelOnlyProvider,
+        present: AribEvent,
+        snapshot: LivePlaybackSnapshot,
+    ) {
+        // 同じ実測値を保持したまま event_id が別の放送回に再利用された場合も、
+        // ownerとworkerの両snapshotが新しい回なら実測時の開始時刻との照合が必要。
+        val reused = present.copy(startTimeMillis = present.startTimeMillis + TimeUnit.DAYS.toMillis(2))
+        val newPrograms = snapshot.programs.copy(events = listOf(reused), updateWindows = emptyList())
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = newPrograms))
+        publishFixtureSnapshot(session)
+        awaitLivePublication()
+        val reusedRow =
+            provider.programRows.values.single {
+                it.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == reused.startTimeMillis
+            }
+        check(reusedRow.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == present.eventId)
+        check(reusedRow.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == null)
+        check(reusedRow.getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == null)
     }
 
     @Suppress("LongMethod")
@@ -5016,6 +5090,7 @@ class LiveProgramTuneTest {
     private class ChannelOnlyProvider(
         private val inputId: String,
         private val secondKey: ServiceKey = ServiceKey(4, 1, 2),
+        private val satelliteBand: String? = null,
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
@@ -5131,7 +5206,22 @@ class LiveProgramTuneTest {
                             1,
                             id.toString(),
                             "局$id",
-                            FrequencyHz(473_142_857L),
+                            FrequencyHz(
+                                when {
+                                    id != 2L || satelliteBand == null -> 473_142_857L
+                                    satelliteBand == "110CS" -> 1_613_000_000L
+                                    else -> 1_318_000_000L
+                                },
+                            ),
+                            deliverySystem =
+                                if (id == 2L &&
+                                    satelliteBand != null
+                                ) {
+                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_S
+                                } else {
+                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_T
+                                },
+                            satelliteBand = satelliteBand.takeIf { id == 2L },
                             casFactsCanonicalJson = testCasFacts(false),
                         )
                     val payload =

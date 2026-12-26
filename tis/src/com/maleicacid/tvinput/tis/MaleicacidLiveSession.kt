@@ -142,7 +142,7 @@ class MaleicacidLiveSession(
     private var latestLiveSnapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot? = null
     private val latestService: AribService?
         get() = latestLiveSnapshot?.services?.firstOrNull { it.serviceKey == currentService }
-    private val latestVideoMetadataByProgramKey = linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>()
+    private val latestVideoMetadataByProgramKey = linkedMapOf<String, ProgramVideoMetadataPolicy.Observation>()
     private var videoTrackFormat: Pair<Long, PlaybackPipeline.VideoFormatInfo>? = null
     private var preferredAudioTrackId: String? = null
     private var audioFallbackDisabled: Boolean = false
@@ -756,8 +756,14 @@ class MaleicacidLiveSession(
         retry: Boolean = false,
     ): Boolean {
         val outcome =
-            tunerController.tuneForLive(channelUri) {
-                aribSiEngine.reset()
+            tunerController.tuneForLive(channelUri) { channel ->
+                aribSiEngine.reset(
+                    when {
+                        channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
+                        channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
+                        else -> SiDiscoveryProfile.BS
+                    },
+                )
                 sectionIngestController.resetForTune()
             }
         if (!outcome.success || outcome.channel == null) {
@@ -767,13 +773,6 @@ class MaleicacidLiveSession(
             return false
         }
         currentService = outcome.channel.serviceKey
-        aribSiEngine.setDiscoveryProfile(
-            when {
-                outcome.channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
-                outcome.channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
-                else -> SiDiscoveryProfile.BS
-            },
-        )
         currentRatingProfile = AribRatingMapper.profileForDeliverySystem(outcome.channel.deliverySystem)
         currentGeneration = outcome.generation
         tracePlaybackGate(
@@ -2241,7 +2240,8 @@ class MaleicacidLiveSession(
                 .mapNotNull { event ->
                     val identity = event.stableIdentity ?: return@mapNotNull null
                     if (!ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) return@mapNotNull null
-                    latestVideoMetadataByProgramKey[identity] = info
+                    latestVideoMetadataByProgramKey[identity] =
+                        ProgramVideoMetadataPolicy.Observation(event.startTimeMillis, info)
                     identity
                 }.toSet()
         if (updatedKeys.isNotEmpty()) requestProgramPublication(updatedKeys)

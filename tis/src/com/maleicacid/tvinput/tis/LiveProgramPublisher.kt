@@ -37,7 +37,7 @@ internal class LiveProgramPublisher(
         val service: ServiceKey,
         val profile: AribRatingMapper.BroadcastProfile,
         val decision: ServicePolicyDecision,
-        val video: Map<String, PlaybackPipeline.VideoFormatInfo>,
+        val video: Map<String, ProgramVideoMetadataPolicy.Observation>,
         val videoKeys: Set<String>? = null,
         val tuneGeneration: Long = 0,
         val readSnapshot: (() -> LivePlaybackSnapshot)? = null,
@@ -340,7 +340,6 @@ internal class LiveProgramPublisher(
         return requested.copy(
             snapshot = full.programs,
             decision = ServicePolicyEvaluator.evaluateLive(full, requested.service),
-            video = videoForCurrentEvents(requested, full.programs),
         )
     }
 
@@ -381,24 +380,6 @@ internal class LiveProgramPublisher(
         observed.eitInstances.filter { it.tableId == 0x4e && it.currentNextIndicator } ==
             latest.eitInstances.filter { it.tableId == 0x4e && it.currentNextIndicator } &&
             observed.authoritativeProgramKeysByService == latest.authoritativeProgramKeysByService
-
-    private fun videoForCurrentEvents(
-        input: Input,
-        snapshot: ProgramPublishSnapshot,
-    ): Map<String, PlaybackPipeline.VideoFormatInfo> {
-        if (input.video.isEmpty()) return emptyMap()
-        val known =
-            input.snapshot.events
-                .filter { it.serviceKey == input.service && it.stableIdentity?.let(input.video::containsKey) == true }
-                .map { it.stableIdentity to it.startTimeMillis }
-                .toSet()
-        val current =
-            snapshot.events
-                .filter { it.serviceKey == input.service && (it.stableIdentity to it.startTimeMillis) in known }
-                .mapNotNull { it.stableIdentity }
-                .toSet()
-        return input.video.filterKeys { it in current }
-    }
 
     // 同一snapshotの書込範囲と結果通知を一続きの公開処理として保つ。
     @Suppress("CyclomaticComplexMethod")
