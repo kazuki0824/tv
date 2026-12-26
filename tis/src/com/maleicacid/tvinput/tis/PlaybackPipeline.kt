@@ -94,7 +94,9 @@ class PlaybackPipeline(
     private val codecCallbackThread = HandlerThread("maleicacid-codec-$inputId").apply { start() }
     private val codecCallbackHandler = Handler(codecCallbackThread.looper)
 
-    // 映像のnative入力・出力待機をplayback ownerとCodec callback配送の双方から切り離す。
+    // Surfaceへの出力待ちで、貸出済みの入力indexへの投入を止めない。各方向の順序は保つ。
+    private val videoInputThread = HandlerThread("maleicacid-video-input-$inputId").apply { start() }
+    private val videoInputHandler = Handler(videoInputThread.looper)
     private val videoRenderThread = HandlerThread("maleicacid-video-render-$inputId").apply { start() }
     private val videoRenderHandler = Handler(videoRenderThread.looper)
 
@@ -183,6 +185,10 @@ class PlaybackPipeline(
         @Volatile
         var startedNs: Long? = null
         var finishedNs: Long = 0L
+
+        // 停止時の非描画返却とは区別する。workerが描画呼出し直前に設定する。
+        @Volatile
+        var renderAttempted: Boolean = false
     }
 
     private data class CodecInputCallback(
@@ -202,6 +208,10 @@ class PlaybackPipeline(
     ) {
         val dispatchedNs = if (sample.isAudio) 0L else System.nanoTime()
     }
+
+    private class VideoInputStateFailure(
+        cause: IllegalStateException,
+    ) : IllegalStateException(cause.message, cause)
 
     private enum class VideoAvailabilityMode {
         MEDIA_SYNC_FINAL_OUTPUT_EXACT,
@@ -732,6 +742,7 @@ class PlaybackPipeline(
         generation: Long,
         reason: PlaybackUnavailableReason,
         detail: String,
+        startedRenders: List<RenderSubmission> = emptyList(),
     ) {
         if (generation != playbackGeneration) return
         // 資源解放前の累計と所有状態を残す。採取完了を待たず既存の停止へ進む。
@@ -746,15 +757,32 @@ class PlaybackPipeline(
             stopOnPlaybackExecutor()
             // Workerの完了や停止中に判明した回収を、元の再生世代へ通知する。
             val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
+            val renderError =
+                startedRenders.firstNotNullOfOrNull { submission ->
+                    (submission.completed.getNow(null) as? MediaCodec.CodecException)
+                        ?.takeIf { it.errorCode == CODEC_RENDER_NO_INIT }
+                }
             val failure =
-                if (reclaimed != null) {
-                    PlaybackUnavailable(
-                        PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
-                        reclaimed.diagnosticInfo,
-                        generation,
-                    )
-                } else {
-                    PlaybackUnavailable(reason, detail, generation)
+                when {
+                    reclaimed != null -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+                            reclaimed.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    renderError != null -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
+                            renderError.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    else -> {
+                        PlaybackUnavailable(reason, detail, generation)
+                    }
                 }
             onVideoUnavailable(failure)
         }
@@ -2663,7 +2691,7 @@ class PlaybackPipeline(
                 val submission = InputSubmission(decoder, inputIndex, sample)
                 inputSubmissions.addLast(submission)
                 if (this is VideoDecoderPipeline) {
-                    if (!videoRenderHandler.post {
+                    if (!videoInputHandler.post {
                             queueNativeInput(submission)
                             enqueuePlaybackAction {
                                 if (generation == playbackGeneration && codec === decoder) finishCodecInput()
@@ -2701,11 +2729,17 @@ class PlaybackPipeline(
                         submission.queued = true
                     }
                     null
+                } catch (error: MediaCodec.CodecException) {
+                    error
+                } catch (error: IllegalStateException) {
+                    if (submission.sample.isAudio) error else VideoInputStateFailure(error)
                 } catch (error: RuntimeException) {
-                    if (!submission.sample.isAudio) videoInputFailed.set(true)
-                    markCodecReclaimed(error)
                     error
                 }
+            if (failure != null) {
+                if (!submission.sample.isAudio) videoInputFailed.set(true)
+                markCodecReclaimed(failure)
+            }
             submission.completed.complete(failure)
         }
 
@@ -3148,6 +3182,14 @@ class PlaybackPipeline(
                 handleCodecError(error, generation, isAudio = false)
                 return
             }
+            if (error is VideoInputStateFailure) {
+                // UNKNOWN_ERRORの配送順に依存せず、同一Codecで開始済みの描画だけを停止時に照合する。
+                val startedRenders = renderSubmissions.filter { it.codec === codec && it.renderAttempted }
+                if (startedRenders.isNotEmpty()) {
+                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_CODEC_ERROR, error.message.orEmpty(), startedRenders)
+                    return
+                }
+            }
             errorSink(
                 if (error is UnsupportedCodecFormat) {
                     PlaybackUnavailableReason.UNSUPPORTED_VIDEO_STREAM
@@ -3214,6 +3256,7 @@ class PlaybackPipeline(
                                 if (renderStopping.get()) {
                                     codec.releaseOutputBuffer(index, false)
                                 } else {
+                                    submission.renderAttempted = true
                                     codec.releaseOutputBuffer(index, presentationTimeUs * 1_000L)
                                 }
                             }
@@ -4472,11 +4515,12 @@ class PlaybackPipeline(
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
             captionManagementExpiryTasks.keys.toList().forEach(::cancelCaptionManagementExpiry)
-            // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
+            // 解放失敗時は既存ownerと映像入出力workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()
             executor.shutdownNow()
             codecCallbackThread.quitSafely()
+            videoInputThread.quitSafely()
             videoRenderThread.quitSafely()
         }
     }

@@ -541,6 +541,7 @@ class PlaybackFilterAdmissionTest {
                             generation,
                             PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
                             "初回映像停止を注入",
+                            emptyList<Any>(),
                         )
                     }
                     retry.advanceClock(0L)
@@ -1643,7 +1644,7 @@ class PlaybackFilterAdmissionTest {
                     // 投入中1件も予算に含むため、模擬native完了を次のsample受付前に確定する。
                     val completed = CountDownLatch(1)
                     ReflectionHelpers
-                        .getField<android.os.Handler>(fixture.pipeline, "videoRenderHandler")
+                        .getField<android.os.Handler>(fixture.pipeline, "videoInputHandler")
                         .post { completed.countDown() }
                     assertTrue(completed.await(5, TimeUnit.SECONDS))
                 }
@@ -1695,7 +1696,7 @@ class PlaybackFilterAdmissionTest {
                     assertEquals(0, Shadow.extract<NativeMediaEvent>(events.first()).releases)
                     // ownerが完了結果を消費できない間にも、3件を元の順序で投入する。
                     resume.countDown()
-                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoInputHandler"))
                     // PTS epochの初回基準は2^32 tick。元の90 tick間隔を維持していること。
                     val expectedPts = List(3) { ((1L shl 32) + it * 90L) * 1_000_000L / 90_000L }
                     assertEquals(expectedPts, queuedPts)
@@ -1743,7 +1744,7 @@ class PlaybackFilterAdmissionTest {
                 fixture.executor.callControl(5_000L) {
                     assertEquals(3, reservedVideoInputs(fixture))
                     resume.countDown()
-                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoInputHandler"))
                     assertEquals(1, calls)
                 }
                 fixture.drain()
@@ -1828,7 +1829,7 @@ class PlaybackFilterAdmissionTest {
                 fixture.executor.callControl(5_000L) {
                     assertEquals(1, reservedVideoInputs(fixture))
                     resume.countDown()
-                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+                    awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoInputHandler"))
                     assertEquals(1, calls)
                 }
                 fixture.drain()
@@ -3744,6 +3745,14 @@ class PlaybackFilterAdmissionTest {
         verifyRenderWithQueuedInput(reclaimSecond = false)
         verifyRenderWithQueuedInput(reclaimSecond = true)
         verifyRenderWithQueuedInput(reclaimSecond = false, callbackReclaim = true)
+        verifyRenderAfterInputStateFailure(codecException(-19, 0), callbackFirst = true, expected = renderFailed)
+        verifyRenderAfterInputStateFailure(codecException(-19, 0), callbackFirst = false, expected = renderFailed)
+        verifyRenderAfterInputStateFailure(null, callbackFirst = true, expected = fatal)
+        verifyRenderAfterInputStateFailure(null, callbackFirst = false, expected = fatal)
+        verifyRenderAfterInputStateFailure(codecException(-13, 0), callbackFirst = false, expected = fatal)
+        verifyRenderAfterInputStateFailure(codecException(reclaimed, 0), callbackFirst = true, expected = resourcesReclaimed)
+        verifyRenderAfterInputStateFailure(codecException(reclaimed, 0), callbackFirst = false, expected = resourcesReclaimed)
+        verifyUnstartedRenderAfterInputStateFailure()
         verifyAsyncReclaimBeforeOwner(reclaimAudio = false)
         verifyAsyncReclaimBeforeOwner(reclaimAudio = true)
         verifyAudioReclaimDuringFailure()
@@ -3781,13 +3790,22 @@ class PlaybackFilterAdmissionTest {
                 val renderSubmitted = CountDownLatch(1)
                 fixture.executor.executeData { renderSubmitted.countDown() }
                 assertTrue(renderSubmitted.await(5, TimeUnit.SECONDS))
-                // 映像出力と入力は同じnative workerを使う。2回目の描画が並んでから入力を投入する。
+                // 回収通知が先行する条件だけ入力を保留し、通知後の未実行入力が抑止されることも検査する。
+                if (expectReclaim) {
+                    val input = ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoInputHandler")
+                    assertTrue(input.post { check(resumeOwner.await(15, TimeUnit.SECONDS)) })
+                }
                 deliver(fixture.avFilter(false), sample)
                 postCodecCallback(codec, 1, 0, null)
                 awaitHandler(callbackHandler)
                 val inputSubmitted = CountDownLatch(1)
                 fixture.executor.executeData { inputSubmitted.countDown() }
                 assertTrue(inputSubmitted.await(5, TimeUnit.SECONDS))
+                if (!expectReclaim) {
+                    // shadowで出力を保留して、TISが同じCodecの入力呼出しへ配送できること。
+                    assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                    assertEquals(0, Shadow.extract<NativeMediaEvent>(sample).releases)
+                }
                 fixture.executor.executeControl {
                     ownerWaiting.countDown()
                     check(resumeOwner.await(5, TimeUnit.SECONDS))
@@ -3814,6 +3832,92 @@ class PlaybackFilterAdmissionTest {
             assertEquals(7L, failure.generation)
             assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
             assertEquals(1, native.decoderReleases)
+        }
+    }
+
+    private fun verifyRenderAfterInputStateFailure(
+        renderFailure: RuntimeException?,
+        callbackFirst: Boolean,
+        expected: PlaybackPipeline.PlaybackUnavailableReason,
+    ) {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val renderResume = CountDownLatch(1)
+            val sample = mappedMediaEvent()
+            val sampleShadow = Shadow.extract<NativeMediaEvent>(sample)
+            sampleShadow.onRelease = { renderResume.countDown() }
+            native.onInputQueue = { throw IllegalStateException("Codecが実行状態にありません") }
+            native.onOutputRelease = {
+                check(renderResume.await(15, TimeUnit.SECONDS))
+                renderFailure?.let { throw it }
+            }
+            try {
+                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                assertTrue(native.outputReleased.await(5, TimeUnit.SECONDS))
+                if (callbackFirst) {
+                    deliverRenderErrorCallback(fixture, codec, Int.MIN_VALUE)
+                    fixture.drain()
+                    assertTrue(fixture.unavailable.isEmpty())
+                }
+                // 入力失敗をownerが消費してsampleを返却した後でだけ、描画結果を返す。
+                deliver(fixture.avFilter(false), sample)
+                postCodecCallback(codec, 1, 0, null)
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val failure = fixture.unavailable.single()
+                assertEquals(expected, failure.reason)
+                assertEquals(7L, failure.generation)
+                assertEquals(1, sampleShadow.releases)
+                assertEquals(1, native.decoderReleases)
+                if (!callbackFirst) {
+                    // 描画回収・停止通知の後に、旧Codecから遅着したUNKNOWN_ERRORも実際に届ける。
+                    deliverRenderErrorCallback(fixture, codec, Int.MIN_VALUE)
+                    fixture.drain()
+                    assertEquals(failure, fixture.unavailable.single())
+                }
+            } finally {
+                renderResume.countDown()
+            }
+        }
+    }
+
+    private fun verifyUnstartedRenderAfterInputStateFailure() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val sync = MediaSync()
+            val nativeSync = Shadow.extract<PlaybackMediaSyncReleaseTest.NativeMediaSync>(sync)
+            ReflectionHelpers.setField(fixture.pipeline, "mediaSync", sync)
+            val renderHandler = ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler")
+            assertTrue(renderHandler.post { check(nativeSync.workerGate.await(15, TimeUnit.SECONDS)) })
+            val sample = mappedMediaEvent()
+            native.onInputQueue = { throw IllegalStateException("Codecが実行状態にありません") }
+            var discarded = 0
+            native.onDiscard = {
+                discarded++
+                throw codecException(-19, 0)
+            }
+            try {
+                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                fixture.drain()
+                deliver(fixture.avFilter(false), sample)
+                postCodecCallback(codec, 1, 0, null)
+                assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                // 未開始の描画は停止時flushでworkerへ進み、非描画返却だけを実行する。
+                assertEquals(1, discarded)
+                assertEquals(1L, native.outputReleased.count)
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.unavailable.single().reason)
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
+                assertEquals(1, native.decoderReleases)
+            } finally {
+                nativeSync.workerGate.countDown()
+            }
         }
     }
 
@@ -4344,7 +4448,7 @@ class PlaybackFilterAdmissionTest {
             }
             try {
                 if (!nativeStarted) {
-                    ReflectionHelpers.getField<android.os.Handler>(fixture.pipeline, "videoRenderHandler").post {
+                    ReflectionHelpers.getField<android.os.Handler>(fixture.pipeline, "videoInputHandler").post {
                         entered.countDown()
                         check(resume.await(15, TimeUnit.SECONDS))
                     }
@@ -4393,7 +4497,7 @@ class PlaybackFilterAdmissionTest {
             assertTrue(closing.await(5, TimeUnit.SECONDS))
             // MediaSync flushより前に、未実行の全予約をworkerへ通す。
             resume.countDown()
-            awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoRenderHandler"))
+            awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "videoInputHandler"))
         } finally {
             allowClose.countDown()
         }
@@ -4428,7 +4532,7 @@ class PlaybackFilterAdmissionTest {
                 assertEquals(0, nativeEvent.releases)
                 assertFalse("release" in nativeSync.events)
                 resume.countDown()
-                for (handler in listOf("videoRenderHandler", "codecCallbackHandler")) {
+                for (handler in listOf("videoInputHandler", "codecCallbackHandler")) {
                     val completed = CountDownLatch(1)
                     ReflectionHelpers
                         .getField<android.os.Handler>(fixture.pipeline, handler)
@@ -4872,7 +4976,7 @@ class PlaybackFilterAdmissionTest {
                     if (audio) {
                         invoke("handleAudioFailure", reason, detail, true)
                     } else {
-                        invoke("failPlayback", 7L, reason, detail)
+                        invoke("failPlayback", 7L, reason, detail, emptyList<Any>())
                     }
                 }
             }
@@ -4956,7 +5060,7 @@ class PlaybackFilterAdmissionTest {
                 if (!inputPending) return
                 val nativeDone = CountDownLatch(1)
                 ReflectionHelpers
-                    .getField<android.os.Handler>(pipeline, "videoRenderHandler")
+                    .getField<android.os.Handler>(pipeline, "videoInputHandler")
                     .post { nativeDone.countDown() }
                 assertTrue(nativeDone.await(5, TimeUnit.SECONDS))
                 assertTrue(System.nanoTime() < deadline, "配送済みnative入力の完了処理が進むこと")

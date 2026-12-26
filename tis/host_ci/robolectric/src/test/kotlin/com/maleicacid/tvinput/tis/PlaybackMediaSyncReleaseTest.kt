@@ -274,9 +274,11 @@ class PlaybackMediaSyncReleaseTest {
                 assertEquals(0L, native.resumeRender.count)
                 assertTrue(native.events.indexOf("release") < native.events.indexOf("codec-stop"))
                 assertVideoReturns(0)
-                val worker = ReflectionHelpers.getField<HandlerThread>(pipeline, "videoRenderThread")
-                worker.join(2_000L)
-                assertFalse(worker.isAlive)
+                for (field in listOf("videoInputThread", "videoRenderThread")) {
+                    val worker = ReflectionHelpers.getField<HandlerThread>(pipeline, field)
+                    worker.join(2_000L)
+                    assertFalse(worker.isAlive)
+                }
                 assertVideoReturns(0)
             } finally {
                 native.resumeRender.countDown()

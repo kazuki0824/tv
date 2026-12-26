@@ -1393,6 +1393,7 @@ class PlaybackFailureCallbacksTest {
             val initialOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(pipeline, "executor")
             resources += AutoCloseable { initialOwner.shutdownNow() }
             threads += ReflectionHelpers.getField<HandlerThread>(pipeline, "codecCallbackThread")
+            threads += ReflectionHelpers.getField<HandlerThread>(pipeline, "videoInputThread")
             threads += ReflectionHelpers.getField<HandlerThread>(pipeline, "videoRenderThread")
             set("playbackGeneration", 7L)
             set("videoAvailableNotified", AtomicBoolean(!waiting))
