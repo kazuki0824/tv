@@ -1593,14 +1593,9 @@ impl ServiceDiscoveryCollector {
                                         version, number, last, section,
                                     )
                                 })
-                                && !section_has_malformed_descriptor_loop(
-                                    pid,
-                                    header.table_id,
-                                    section,
-                                    false,
-                                )
                             {
                                 // 表完成は取り消したまま、現行版で既観測の属性だけを比較する。
+                                // descriptor不正は初着時と同じ局ごとの境界で処理する。
                                 // 同じbyte列の反復と異なるlastのsectionは比較しない。
                                 self.engine.parse_sdt(section, true);
                             }
@@ -4216,6 +4211,99 @@ mod tests {
                     .is_none());
                 assert!(collector.push_section_at(0x11, &newer, t + Duration::from_secs(183)));
                 assert_recovered(&collector);
+            }
+        }
+    }
+
+    #[test]
+    fn sdt_conflicting_repeat_compares_valid_services_when_another_descriptor_is_malformed() {
+        use super::{
+            sdt_service_loop_complete, section_crc_valid, section_has_malformed_descriptor_loop,
+        };
+        for table_id in [0x42, 0x46] {
+            for onid in [4, 0x7fe0] {
+                let a = sdt_attribute_section(table_id, onid, 0, 0, 0, &[(0, b"\x0eP", b"\x0eA")]);
+                let b =
+                    sdt_attribute_section(table_id, onid, 0, 0, 0, &[(0x30, b"\x0eP", b"\x0eB")]);
+                for outer_loop_invalid in [false, true] {
+                    let mut b = b[..b.len() - 4].to_vec();
+                    // SID 2のdescriptor本体が欠ける対照と、service loopの境界自体が不正な対照。
+                    b.extend([
+                        0,
+                        2,
+                        0xff,
+                        0,
+                        if outer_loop_invalid { 3 } else { 2 },
+                        0x48,
+                        1,
+                    ]);
+                    b[2] = (b.len() + 1) as u8;
+                    let b = section_with_crc(b);
+                    assert!(section_crc_valid(&b));
+                    assert_eq!(sdt_service_loop_complete(&b), !outer_loop_invalid);
+                    assert!(section_has_malformed_descriptor_loop(
+                        0x11, table_id, &b, false
+                    ));
+                    for (first, second, malformed_first) in [(&a, &b, false), (&b, &a, true)] {
+                        let mut collector = ServiceDiscoveryCollector::default();
+                        assert_eq!(
+                            collector.push_section_at(0x11, first, std::time::Instant::now()),
+                            !outer_loop_invalid || !malformed_first
+                        );
+                        assert_eq!(
+                            collector.push_section_at(0x11, second, std::time::Instant::now()),
+                            outer_loop_invalid && malformed_first
+                        );
+                        assert_eq!(
+                            collector
+                                .table_complete_for_extension_scope(0x11, table_id, 0x11, onid),
+                            outer_loop_invalid
+                        );
+                        let state = collector.state();
+                        // 拒否した再送から局所属は追加しない。
+                        assert_eq!(
+                            state.snapshot.services.len(),
+                            if malformed_first && !outer_loop_invalid {
+                                2
+                            } else {
+                                1
+                            }
+                        );
+                        let local = state
+                            .snapshot
+                            .services
+                            .iter()
+                            .find(|s| s.service_id == 1)
+                            .unwrap();
+                        let facts = state
+                            .semantic_facts_by_service
+                            .iter()
+                            .find(|s| s.service_id == 1)
+                            .unwrap();
+                        assert_eq!(
+                            local.service_name.as_deref(),
+                            outer_loop_invalid.then_some("A")
+                        );
+                        assert_eq!(local.running_status, outer_loop_invalid.then_some(0));
+                        assert_eq!(local.free_ca_mode, outer_loop_invalid.then_some(false));
+                        assert_eq!(local.provider_name.as_deref(), (onid == 4).then_some("P"));
+                        assert_eq!(facts.name, local.service_name);
+                        assert_eq!(facts.free_ca_mode, local.free_ca_mode);
+                        for diagnostic in [
+                            "SDT_SERVICE_NAME_CONFLICT",
+                            "SDT_RUNNING_STATUS_CONFLICT",
+                            "SDT_FREE_CA_MODE_CONFLICT",
+                        ] {
+                            assert_eq!(
+                                facts.semantic_diagnostics.contains(&diagnostic),
+                                !outer_loop_invalid
+                            );
+                        }
+                        assert!(!facts
+                            .semantic_diagnostics
+                            .contains(&"SDT_PROVIDER_NAME_CONFLICT"));
+                    }
+                }
             }
         }
     }
