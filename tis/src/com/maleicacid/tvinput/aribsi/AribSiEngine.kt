@@ -6,7 +6,7 @@ import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.withLock
 
 // 同じ状態・境界を扱う操作群を一つの所有者に保つ。
@@ -14,21 +14,24 @@ import kotlin.concurrent.withLock
 class AribSiEngine(
     @Suppress("UNUSED_PARAMETER") context: Context,
 ) : AutoCloseable {
-    private val lock = ReentrantLock()
+    // parserの寿命とprofileだけを排他的に変更する。SI事実の排他はRust側の既存mutexが担う。
+    private val lock = ReentrantReadWriteLock()
     private var nativeParser = NativeAribSiParser()
 
     // 既存lockの取得前・取得直後・解放直前だけを観測する。ログ出力はlock解放後。
     private inline fun <T> withObservedLock(
         operation: String,
         pid: TsPid? = null,
+        exclusive: Boolean = false,
         block: () -> T,
     ): T {
-        if (!Log.isLoggable(LogTags.TIS, Log.DEBUG)) return lock.withLock(block)
+        val lifetimeLock = if (exclusive) lock.writeLock() else lock.readLock()
+        if (!Log.isLoggable(LogTags.TIS, Log.DEBUG)) return lifetimeLock.withLock(block)
         val requestedNs = System.nanoTime()
         var acquiredNs = requestedNs
         var finishedNs = requestedNs
         try {
-            return lock.withLock {
+            return lifetimeLock.withLock {
                 acquiredNs = System.nanoTime()
                 try {
                     block()
@@ -38,7 +41,7 @@ class AribSiEngine(
             }
         } finally {
             if (maxOf(acquiredNs - requestedNs, finishedNs - acquiredNs) >= SI_TIMING_LOG_MIN_NS) {
-                logLockTiming(operation, pid, requestedNs, acquiredNs, finishedNs)
+                logLockTiming(operation, pid, exclusive, requestedNs, acquiredNs, finishedNs)
             }
         }
     }
@@ -47,6 +50,7 @@ class AribSiEngine(
     private fun logLockTiming(
         operation: String,
         pid: TsPid?,
+        exclusive: Boolean,
         requestedNs: Long,
         acquiredNs: Long,
         finishedNs: Long,
@@ -54,6 +58,7 @@ class AribSiEngine(
         Log.d(
             LogTags.TIS,
             "SI_LOCK engine=${System.identityHashCode(this)} operation=$operation pid=${pid?.value} " +
+                "exclusive=$exclusive " +
                 "requestedNs=$requestedNs acquiredNs=$acquiredNs finishedNs=$finishedNs " +
                 "waitNs=${acquiredNs - requestedNs} holdNs=${finishedNs - acquiredNs}",
         )
@@ -77,11 +82,7 @@ class AribSiEngine(
         section: ByteArray,
     ): ServiceRegistrationSnapshot? =
         withObservedLock("registrationForCompletePmt", pid) {
-            if (nativeParser.hasCompletePmtSection(pid, serviceId, section)) {
-                nativeParser.serviceRegistrationSnapshot()
-            } else {
-                null
-            }
+            nativeParser.registrationForCompletePmt(pid, serviceId, section)
         }
 
     fun takeProgramPublishSnapshot(): ProgramPublishSnapshot =
@@ -97,12 +98,13 @@ class AribSiEngine(
     fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
         val debug = Log.isLoggable(LogTags.TIS, Log.DEBUG)
         val requestedNs = if (debug) System.nanoTime() else 0L
-        if (!lock.tryLock()) {
+        val reader = lock.readLock()
+        if (!reader.tryLock()) {
             if (debug) {
                 Log.d(
                     LogTags.TIS,
                     "SI_LOCK engine=${System.identityHashCode(this)} operation=tryServiceRegistrationSnapshot " +
-                        "requestedNs=$requestedNs result=busy",
+                        "exclusive=false requestedNs=$requestedNs result=busy",
                 )
             }
             return null
@@ -112,9 +114,9 @@ class AribSiEngine(
             nativeParser.tryServiceRegistrationSnapshot()
         } finally {
             val finishedNs = if (debug) System.nanoTime() else 0L
-            lock.unlock()
+            reader.unlock()
             if (debug && maxOf(acquiredNs - requestedNs, finishedNs - acquiredNs) >= SI_TIMING_LOG_MIN_NS) {
-                logLockTiming("tryServiceRegistrationSnapshot", null, requestedNs, acquiredNs, finishedNs)
+                logLockTiming("tryServiceRegistrationSnapshot", null, false, requestedNs, acquiredNs, finishedNs)
             }
         }
     }
@@ -145,23 +147,23 @@ class AribSiEngine(
         }
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? =
-        withObservedLock("broadcastClockSnapshot") {
+        withObservedLock("broadcastClockSnapshot", TsPid.TDT) {
             nativeParser.broadcastClockSnapshot()
         }
 
     fun reset(discoveryProfile: Int = SiDiscoveryProfile.ISDB_T) =
-        withObservedLock("reset") {
+        withObservedLock("reset", exclusive = true) {
             nativeParser.close()
             nativeParser = NativeAribSiParser()
             nativeParser.setDiscoveryProfile(discoveryProfile)
         }
 
     fun setDiscoveryProfile(discoveryProfile: Int) =
-        withObservedLock("setDiscoveryProfile") {
+        withObservedLock("setDiscoveryProfile", exclusive = true) {
             nativeParser.setDiscoveryProfile(discoveryProfile)
         }
 
-    override fun close() = withObservedLock("close") { nativeParser.close() }
+    override fun close() = withObservedLock("close", exclusive = true) { nativeParser.close() }
 }
 
 // 高頻度のSI処理で1ms未満の短い処理・待ちを省略する診断上のしきい値。

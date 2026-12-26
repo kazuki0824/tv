@@ -3,11 +3,14 @@
 
 package com.maleicacid.tvinput.aribsi
 
+import android.content.ContextWrapper
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Test
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 // 一つの契約の試験集合・時系列を保持し、検証シナリオを分断しない。
 @Suppress("LargeClass", "TooManyFunctions")
@@ -1509,6 +1512,94 @@ class NativeAribSiParserCasDiscoveryTest {
         } finally {
             parser.close()
         }
+    }
+
+    @Test
+    fun fullPublicationWaitDoesNotBlockIngestOrBoundedReadsAndResetWaitsForOldParser() {
+        AribSiEngine(ContextWrapper(null)).use { engine ->
+            check(engine.ingestSection(TsPid(PID_PAT), section(PAT_BODY)).status == SiStatus.OK)
+            val parser =
+                AribSiEngine::class.java.getDeclaredField("nativeParser").let {
+                    it.isAccessible = true
+                    it.get(engine)
+                }
+            val full = FutureTask { engine.livePlaybackSnapshot() }
+            val publisher = Thread(full).apply { isDaemon = true }
+            val ingest =
+                FutureTask {
+                    val sdt = section(SDT_SCRAMBLED_SERVICE_BODY)
+                    check(engine.ingestSection(TsPid(PID_SDT), sdt).status == SiStatus.OK)
+                    val pmt = section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)
+                    check(engine.ingestSection(TsPid(PID_PMT), pmt).status == SiStatus.OK)
+                    val registration = checkNotNull(engine.tryServiceRegistrationSnapshot())
+                    check(engine.registrationForCompletePmt(TsPid(PID_PMT), SERVICE_ID, pmt) == registration)
+                    check(engine.pmtPidsForSectionFilters() == setOf(TsPid(PID_PMT)))
+                    val tdt = byteArrayOf(0x70, 0x70, 5, 0xea.toByte(), 0x60, 0x12, 0x34, 0x56)
+                    check(engine.ingestSection(TsPid(0x14), tdt).status == SiStatus.OK)
+                    check(engine.broadcastClockSnapshot() == AribBroadcastClockFact(0x70, 0xea60, 45_296_000L))
+                }
+            val ingestThread = Thread(ingest).apply { isDaemon = true }
+            val reset = FutureTask { engine.reset() }
+            val resetThread = Thread(reset).apply { isDaemon = true }
+            synchronized(parser) {
+                // full publicationは既存の状態所有monitorを待たせる。実JNIの入力・軽量snapshotを同時に通す。
+                publisher.start()
+                awaitThreadState(publisher, Thread.State.BLOCKED)
+                ingestThread.start()
+                ingest.get(5, TimeUnit.SECONDS)
+                check(!full.isDone)
+                // 新parserへの置換は、旧parserの読み出しが終了するまで許可しない。
+                resetThread.start()
+                awaitThreadState(resetThread, Thread.State.WAITING)
+                check(!reset.isDone)
+            }
+            val old = full.get(5, TimeUnit.SECONDS)
+            reset.get(5, TimeUnit.SECONDS)
+            check(old.services.single().pmtPid == TsPid(PID_PMT))
+            check(engine.livePlaybackSnapshot().services.isEmpty())
+            check(engine.broadcastClockSnapshot() == null)
+            val pmt = section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)
+            check(engine.registrationForCompletePmt(TsPid(PID_PMT), SERVICE_ID, pmt) == null)
+        }
+    }
+
+    @Test
+    fun completePmtRegistrationAndClockUseCurrentNativeFacts() {
+        AribSiEngine(ContextWrapper(null)).use { engine ->
+            val pid = TsPid(PID_PMT)
+            val initial = section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)
+            check(engine.broadcastClockSnapshot() == null)
+            check(engine.registrationForCompletePmt(pid, SERVICE_ID, initial) == null)
+            check(engine.ingestSection(TsPid(PID_PAT), section(PAT_BODY)).status == SiStatus.OK)
+            check(engine.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)).status == SiStatus.OK)
+            check(engine.ingestSection(pid, initial).status == SiStatus.OK)
+            check(engine.registrationForCompletePmt(pid, SERVICE_ID, initial) == engine.serviceRegistrationSnapshot())
+            val nextBody = PMT_WITH_PROGRAM_AND_ES_CA_BODY.copyOf().also { it[5] = 0xc3 }
+            val replacement = section(nextBody)
+            check(engine.ingestSection(pid, replacement).status == SiStatus.OK)
+            check(engine.registrationForCompletePmt(pid, SERVICE_ID, initial) == null)
+            val expected = engine.serviceRegistrationSnapshot()
+            check(engine.registrationForCompletePmt(pid, SERVICE_ID, replacement) == expected)
+            val tot = section(intArrayOf(0x73, 0x70, 0x0b, 0xea, 0x60, 0x12, 0x34, 0x56, 0xf0, 0x00))
+            check(engine.ingestSection(TsPid(0x14), tot).status == SiStatus.OK)
+            check(engine.broadcastClockSnapshot() == AribBroadcastClockFact(0x73, 0xea60, 45_296_000L))
+            engine.close()
+            check(runCatching { engine.broadcastClockSnapshot() }.exceptionOrNull() is IllegalStateException)
+            val failure =
+                runCatching { engine.registrationForCompletePmt(pid, SERVICE_ID, replacement) }.exceptionOrNull()
+            check(failure is IllegalStateException)
+        }
+    }
+
+    private fun awaitThreadState(
+        thread: Thread,
+        state: Thread.State,
+    ) {
+        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (thread.state != state && System.nanoTime() < limit) {
+            Thread.sleep(1L)
+        }
+        check(thread.state == state)
     }
 
     companion object {
