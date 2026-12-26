@@ -1685,13 +1685,29 @@ impl ServiceDiscoveryCollector {
         if !self.track_section(pid, section, now) {
             if let Some(header) = parse_section_header(section) {
                 if let Some(extension) = header.table_id_extension {
-                    if header.table_id == 0x02
-                        && self
+                    if header.table_id == 0x02 {
+                        if self
                             .section_trackers
                             .get(&(pid, 0x02, extension, TRACKER_GLOBAL_SCOPE))
                             .is_some_and(|tracker| tracker.inconsistent)
-                    {
-                        self.engine.invalidate_table(pid, 0x02, extension);
+                        {
+                            self.engine.invalidate_table(pid, 0x02, extension);
+                        } else if self.engine.pat_programs.iter().any(
+                            |(&(tsid, sid), &mapped_pid)| {
+                                sid == extension
+                                    && mapped_pid == pid
+                                    && !self
+                                        .engine
+                                        .unresolved_pmts_by_pat
+                                        .contains_key(&(tsid, sid, pid))
+                            },
+                        ) && self.has_complete_pmt_section(pid, extension, section)
+                        {
+                            // PAT改版でPMTの意味factだけが失効した場合は、現PATで対応する
+                            // 同一完成版の再送から再構築する。版・同版矛盾のtracker証拠は保持する。
+                            self.engine.push_section(pid, section);
+                            return true;
+                        }
                     }
                 }
             }
@@ -7493,6 +7509,64 @@ mod current_version_tests {
                 .map(|mapping| mapping.pmt_pid),
             Some(0x0100)
         );
+    }
+
+    #[test]
+    fn pat_revision_reacquires_only_identical_current_pmt() {
+        // 同じPMT PIDを使う別programの存在と、版更新後の同じPMT再送を対照する。
+        let pat = |version, pid| {
+            section_with_crc(vec![
+                0, 0xb0, 0x11, 0, 0x11, version, 0, 0, 0, 1, 0xe1, pid, 0, 2, 0xe1, 0,
+            ])
+        };
+        let sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x11, 0, 0, 1, 0xfc, 0x80, 7, 0x48, 5, 2, 0,
+            2, b'T', b'1',
+        ]);
+        let pmt = |version, last_pid| {
+            section_with_crc(vec![
+                2, 0xb0, 0x2c, 0, 1, version, 0, 0, 0xe1, 1, 0xf0, 0, 3, 0xe1, 1, 0xf0, 0, 6, 0xe1,
+                0x14, 0xf0, 8, 0x52, 1, 0x31, 0xfd, 3, 0, 8, 1, 6, 0xe1, last_pid, 0xf0, 8, 0x52,
+                1, 0x32, 0xfd, 3, 0, 8, 1,
+            ])
+        };
+        let mut collector = ServiceDiscoveryCollector::default();
+        let parsed = |collector: &ServiceDiscoveryCollector| {
+            let state = collector.state();
+            state
+                .semantic_facts_by_service
+                .iter()
+                .find(|facts| facts.service_id == 1)
+                .unwrap()
+                .pmt_parsed
+        };
+        collector.push_section(0, &pat(0xc1, 0));
+        collector.push_section(0x11, &sdt);
+        collector.push_section(0x100, &pmt(0xc3, 0x15));
+        assert!(parsed(&collector));
+        collector.push_section(0, &pat(0xc3, 0));
+        assert!(!parsed(&collector));
+        collector.push_section(0x100, &pmt(0xc1, 0x15));
+        assert!(!parsed(&collector), "旧PMTを採用しない");
+        let storage = collector.section_storage();
+        assert!(collector.push_section_at(0x100, &pmt(0xc3, 0x15), std::time::Instant::now()));
+        assert!(parsed(&collector), "PAT改版後も現行PMTを再構築する");
+        assert_eq!(collector.section_storage(), storage);
+        assert!(!collector.push_section_at(0x100, &pmt(0xc3, 0x15), std::time::Instant::now()));
+        collector.push_section(0, &pat(0xc5, 0));
+        collector.push_section(0x100, &pmt(0xc3, 0x16));
+        assert!(!parsed(&collector), "同版矛盾は採用しない");
+        collector.push_section(0x100, &pmt(0xc3, 0x15));
+        assert!(!parsed(&collector), "矛盾した同版は再送しても採用しない");
+        collector.push_section(0x100, &pmt(0xc5, 0x15));
+        assert!(parsed(&collector), "正常新版で回復");
+
+        // SID 2によって旧PMT PIDは引き続き受信するが、SID 1の新所属へ読み替えない。
+        collector.push_section(0, &pat(0xc7, 1));
+        collector.push_section(0x100, &pmt(0xc5, 0x15));
+        assert!(!parsed(&collector));
+        collector.push_section(0x101, &pmt(0xc5, 0x15));
+        assert!(parsed(&collector));
     }
 
     #[test]
