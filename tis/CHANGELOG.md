@@ -1,3 +1,8 @@
+# 2026-12-27 低優先EIT返却時のstop失敗とclose結果を区別する（#344）
+
+- EITを譲渡するときにstopだけが失敗しても全Filterのclose成功後は必須Filterを既存の一度だけの再要求へ進める。stop失敗を診断に残し、close未成功の実体は従来どおり既存handleへ保持する。
+- 実SIとSDK35のFilter callbackを通してstop失敗・再open成功、再open拒否後のPAT再送、close失敗時の未返却保持を検査する。TerrestrialEitFilterBudgetTestのCI期待件数を21件へ更新した。製品Soong・実放送は未確認。
+
 # 2026-12-27 p/f削除区間の空白を保持（#344）
 
 - 同一PID・同一版内の現在/次番組と前後の完成版の時刻区間を、重なるか隣接する場合に限って結合する。間に受信根拠のない保存番組を削除しない。

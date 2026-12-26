@@ -2,6 +2,7 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
@@ -20,6 +21,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -218,6 +220,91 @@ class TerrestrialEitFilterBudgetTest {
             otherDemux = 0
             deliver(tuner, pat, PAT_ONE)
             check(filters.getValue(TsPid(0x101)).single() === pmt)
+        }
+    }
+
+    @Test
+    fun livePmtRetriesAfterEitStopFailureWhenCloseReturnsTheSlot() {
+        for (retryDenied in listOf(false, true)) {
+            withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, engine, _ ->
+                val initial = tuner.tuneForScan(terrestrial()) { engine.reset() }
+                check(initial.success)
+                val channel =
+                    checkNotNull(initial.channel).copy(
+                        uri = Uri.parse("content://android.media.tv/channel/1"),
+                        serviceKey = ServiceKey(0x22, 0x11, 1),
+                    )
+                check(tuneResolved(tuner, channel).success)
+                val sdk = checkNotNull(NativeTuner.current)
+                val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+                deliver(tuner, filters.getValue(TsPid.SDT_BAT).single(), SDT_HIGH)
+                val evicted = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+                evicted.stopResult = Tuner.RESULT_UNKNOWN_ERROR
+                val capacity = sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 }
+                var attempts = 0
+                sdk.sectionFilterCapacityReached = {
+                    attempts++
+                    val occupied = sdk.filters.count { Shadow.extract<NativeFilter>(it).closes == 0 }
+                    (retryDenied && attempts == 2) || occupied >= capacity
+                }
+                ShadowLog.clear()
+                val pat = filters.getValue(TsPid.PAT).single()
+                val pmtPid = TsPid(0x101)
+                deliver(tuner, pat, PAT_ONE)
+                check(evicted.closes == 1)
+                if (retryDenied) {
+                    check(pmtPid !in filters)
+                    check(pmtPid in ReflectionHelpers.getField<Set<TsPid>>(tuner, "sectionPidsDeniedByTuner"))
+                    // 2回目のSDK拒否も通常の一時拒否として次のPATへつなぐ。
+                    deliver(tuner, pat, PAT_ONE)
+                }
+                val pmt = filters.getValue(pmtPid).single()
+                check(pmtPid !in ReflectionHelpers.getField<Set<TsPid>>(tuner, "sectionPidsDeniedByTuner"))
+                check(
+                    ShadowLog.getLogs().any {
+                        it.msg.contains("低優先EITのstopに失敗") &&
+                            it.throwable
+                                ?.message
+                                .orEmpty()
+                                .contains("stop")
+                    },
+                )
+                repeat(2) {
+                    deliver(tuner, pat, PAT_ONE)
+                    check(filters.getValue(pmtPid).single() === pmt)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun eitCloseFailureKeepsOwnedHandleAndDoesNotRetryMandatoryOpen() {
+        withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
+            check(tuner.tuneForScan(terrestrial(), eitPfActualOnly = true) { engine.reset() }.success)
+            val sdk = checkNotNull(NativeTuner.current)
+            val handles =
+                ReflectionHelpers.getField<Map<TsPid, TunerController.SectionFilterHandle>>(
+                    tuner,
+                    "sectionFilterHandles",
+                )
+            val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
+            val owned = handles.getValue(TsPid.EIT)
+            val evicted = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+            evicted.stopResult = Tuner.RESULT_UNKNOWN_ERROR
+            evicted.rejectClose = true
+            var attempts = 0
+            sdk.sectionFilterCapacityReached = { ++attempts == 1 }
+            try {
+                check(!tuner.openProgramMapFilter(TsPid(0x101)).isOpen)
+                check(attempts == 1 && evicted.closes == 1)
+                check(handles.getValue(TsPid.EIT) === owned && !owned.isOpen)
+                check(TsPid.EIT !in filters)
+            } finally {
+                evicted.stopResult = Tuner.RESULT_SUCCESS
+                evicted.rejectClose = false
+                tuner.closeSectionFilter(TsPid.EIT)
+            }
+            check(TsPid.EIT !in handles && evicted.closes == 2)
         }
     }
 

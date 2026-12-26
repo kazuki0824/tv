@@ -1308,6 +1308,8 @@ class TunerController(
         return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) { createSectionFilter(pid, generation) }
     }
 
+    // Android SDKの異なる例外型を既存close境界から受け取り、返却済みかどうかで処理を分ける。
+    @Suppress("TooGenericExceptionCaught")
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
         val canReplaceEit =
             pid !in eitLayerPids ||
@@ -1325,7 +1327,15 @@ class TunerController(
                     optionalSatelliteEit && pid !in eitLayerPids && sectionFilterHandles[it]?.isOpen == true
                 }
             }
-        lower?.let(::closeSectionFilterOnController)
+        lower?.let {
+            try {
+                closeSectionFilterOnController(it)
+            } catch (error: RuntimeException) {
+                // stop失敗でも全artifactのclose成功で所有は終了する。解放未完了なら従来どおり失敗を伝播する。
+                if (it in sectionFilterHandles) throw error
+                Log.w(LogTags.TIS, "低優先EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$it", error)
+            }
+        }
         return lower != null
     }
 
