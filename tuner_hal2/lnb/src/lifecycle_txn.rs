@@ -49,6 +49,7 @@ pub struct PreparedLnbClose {
     lnb_id: i32,
     expected_generation: u64,
     already_closed: bool,
+    recovery: Option<LnbFailureRecord>,
 }
 
 impl PreparedLnbClose {
@@ -62,11 +63,12 @@ impl PreparedLnbClose {
 }
 
 pub fn prepare_lnb_close(runtime: &mut LnbRuntime) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    runtime.begin_close()?;
+    let recovery = runtime.begin_close()?;
     Ok(PreparedLnbClose {
         lnb_id: runtime.lnb_id(),
         expected_generation: runtime.generation(),
         already_closed: runtime.state() == LnbRuntimeState::Closed,
+        recovery,
     })
 }
 
@@ -86,6 +88,11 @@ pub fn finish_lnb_close(
     }
     if prepared.already_closed {
         return Ok(());
+    }
+    if let Some(original) = prepared.recovery {
+        if !matches!(backend_result, LnbBackendApplyOutcome::Applied) {
+            return Err(runtime.quarantine(original.kind, original.step));
+        }
     }
     match backend_result {
         LnbBackendApplyOutcome::Applied => {}

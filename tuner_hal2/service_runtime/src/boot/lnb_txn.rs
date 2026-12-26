@@ -104,6 +104,19 @@ pub(crate) struct ExecutedLnbLifecycleClose {
 }
 
 impl PreparedLnbLifecycleClose {
+    #[cfg(test)]
+    pub(crate) fn complete_for_test(
+        self,
+        backend_result: LnbBackendApplyOutcome,
+    ) -> ExecutedLnbLifecycleClose {
+        ExecutedLnbLifecycleClose {
+            lnb_key: self.lnb_key,
+            runtime_close: self.runtime_close,
+            backend_result,
+            failure_diagnostic: None,
+        }
+    }
+
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> ExecutedLnbLifecycleClose {
         let (backend_result, failure_diagnostic) = if self.runtime_close.requires_backend_io() {
             let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
@@ -366,6 +379,38 @@ impl<'a> LnbMutationContext<'a> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().lnb(lnb_key).is_none() {
             return Err(missing_lnb_error());
+        }
+        if self
+            .runtime
+            .registry()
+            .lnb_runtime(lnb_key)
+            .is_some_and(|lnb| lnb.state() == LnbRuntimeState::Quarantined)
+        {
+            for frontend_id in self.runtime.registry().lnb_rail_frontend_ids(lnb_key) {
+                let control_fd = self
+                    .runtime
+                    .registry()
+                    .frontend_runtime(frontend_id)
+                    .and_then(|frontend| frontend.px4_control_fd());
+                if let Some(control_fd) = control_fd {
+                    if control_fd.has_active_worker()? {
+                        return Err(HalError::invalid_state(
+                            HalInvalidStateKind::InvalidLifecycle,
+                            "LNB close recovery still has an active worker",
+                        ));
+                    }
+                }
+                if self
+                    .runtime
+                    .frontend_txn()
+                    .has_uncollected_frontend_cleanup(frontend_id.0)
+                {
+                    return Err(HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "LNB close recovery still has frontend cleanup obligations",
+                    ));
+                }
+            }
         }
         let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
             .map_err(|kind| {

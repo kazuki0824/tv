@@ -4,7 +4,7 @@ use maleicacid_tuner_hal2_common::{
 
 use std::sync::{Arc, Weak};
 
-use super::backend_worker::FrontendBackendSubmitFailure;
+use super::backend_worker::{FrontendBackendSubmitFailure, Px4ControlFd};
 use super::tune_txn::{BackendTuneRollbackFailure, BackendTuneStep};
 use super::{
     FrontendLivePumpProgress, FrontendLivePumpProgressSnapshot, FrontendLivePumpReport,
@@ -211,6 +211,7 @@ pub struct FrontendRuntimeSnapshot {
 pub struct FrontendRuntime {
     frontend_id: i32,
     backend_kind: FrontendBackendKind,
+    px4_control_fd: Option<Px4ControlFd>,
     state: FrontendRuntimeState,
     generation: u64,
     live_reader_descriptor: Option<FrontendLiveReaderDescriptor>,
@@ -239,9 +240,19 @@ pub struct FrontendRuntime {
 
 impl FrontendRuntime {
     pub fn new(frontend_id: i32, backend_kind: FrontendBackendKind) -> Self {
+        Self::new_with_px4_control_fd(frontend_id, backend_kind, None)
+    }
+
+    pub fn new_with_px4_control_fd(
+        frontend_id: i32,
+        backend_kind: FrontendBackendKind,
+        control_fd: Option<Px4ControlFd>,
+    ) -> Self {
         Self {
             frontend_id,
             backend_kind,
+            px4_control_fd: (backend_kind == FrontendBackendKind::Px4CharDevice)
+                .then(|| control_fd.unwrap_or_default()),
             state: FrontendRuntimeState::Idle,
             generation: 0,
             live_reader_descriptor: None,
@@ -267,6 +278,10 @@ impl FrontendRuntime {
             stream_id_list: None,
             tune_lock_qualified: false,
         }
+    }
+
+    pub fn px4_control_fd(&self) -> Option<Px4ControlFd> {
+        self.px4_control_fd.clone()
     }
 
     pub fn frontend_id(&self) -> i32 {

@@ -33,9 +33,10 @@ use maleicacid_tuner_hal2_descrambler::{
 };
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
-    finish_lnb_close, finish_lnb_state_apply, prepare_lnb_close, prepare_lnb_state_apply,
-    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep,
-    LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
+    finish_lnb_close, finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_close,
+    prepare_lnb_state_apply, prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome,
+    LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbRuntime,
+    PreparedLnbClose, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -190,6 +191,13 @@ impl LnbPhysicalIoAuthority {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FixedPowerLease {
+    lnb_id: LnbRuntimeId,
+    pending_begins: usize,
+    deferred_release_generation: Option<u64>,
+}
+
 /// 永続LNB stateと物理LNBごとのI/O直列化権限を所有する正規owner。
 #[derive(Debug, Default)]
 pub struct LnbRegistry {
@@ -200,7 +208,7 @@ pub struct LnbRegistry {
     assignment_leases: BTreeMap<FrontendRuntimeId, LnbAssignmentLease>,
     prepared_assignment_leases: BTreeMap<u64, (FrontendRuntimeId, LnbRuntimeId)>,
     pending_assignment_cleanup: BTreeMap<u64, (FrontendRuntimeId, LnbRuntimeId)>,
-    fixed_power_leases: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
+    fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
     rail_reference_counts: BTreeMap<String, usize>,
     next_assignment_lease_token: u64,
 }
@@ -236,6 +244,38 @@ impl LnbRegistry {
         self.rail_reference_counts.get(key).copied()
     }
 
+    fn rail_has_public_voltage_demand(
+        &self,
+        id: LnbRuntimeId,
+        exclude: Option<LnbRuntimeId>,
+    ) -> bool {
+        let Some(key) = self.physical_keys.get(&id) else {
+            return false;
+        };
+        self.physical_keys.iter().any(|(candidate, candidate_key)| {
+            candidate_key == key
+                && Some(*candidate) != exclude
+                && self
+                    .runtimes
+                    .get(candidate)
+                    .is_some_and(LnbRuntime::has_public_voltage_demand)
+        })
+    }
+
+    #[cfg(test)]
+    fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
+        let Some(key) = self.physical_keys.get(&id) else {
+            return false;
+        };
+        self.physical_keys.iter().any(|(candidate, candidate_key)| {
+            candidate_key == key
+                && self
+                    .runtimes
+                    .get(candidate)
+                    .is_some_and(LnbRuntime::has_confirmed_public_voltage)
+        })
+    }
+
     fn missing_runtime_failure(id: LnbRuntimeId) -> LnbFailureRecord {
         LnbFailureRecord {
             lnb_id: id.0,
@@ -248,12 +288,13 @@ impl LnbRegistry {
         &mut self,
         id: LnbRuntimeId,
         target: LnbElectricalState,
+        public_voltage: bool,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         if target.voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
             && self
                 .fixed_power_leases
                 .values()
-                .any(|fixed_power_lnb_id| *fixed_power_lnb_id == id)
+                .any(|lease| lease.lnb_id == id)
         {
             return Err(LnbFailureRecord {
                 lnb_id: id.0,
@@ -265,7 +306,30 @@ impl LnbRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        prepare_lnb_state_apply(runtime, target)
+        if public_voltage {
+            prepare_public_lnb_voltage_apply(runtime, target)
+        } else {
+            prepare_lnb_state_apply(runtime, target)
+        }
+    }
+
+    fn prepare_fixed_power_off(
+        &mut self,
+        id: LnbRuntimeId,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        if self.rail_reference_count(id) != Some(0) || self.rail_has_public_voltage_demand(id, None)
+        {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if runtime.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined {
+            prepare_fixed_power_off_recovery(runtime)
+        } else {
+            prepare_lnb_state_apply(runtime, LnbElectricalState::safe())
+        }
     }
 
     fn finish_state_apply(
@@ -282,10 +346,17 @@ impl LnbRegistry {
     }
 
     fn prepare_close(&mut self, id: LnbRuntimeId) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        if self
-            .fixed_power_leases
-            .values()
-            .any(|fixed_power_lnb_id| *fixed_power_lnb_id == id)
+        let physical_key = self
+            .physical_keys
+            .get(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        let recovering = self.runtimes.get(&id).is_some_and(|runtime| {
+            runtime.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined
+        });
+        if self.fixed_power_leases.values().any(|lease| {
+            lease.lnb_id == id
+                || (recovering && self.physical_keys.get(&lease.lnb_id) == Some(physical_key))
+        }) || (recovering && self.rail_has_public_voltage_demand(id, Some(id)))
         {
             return Err(LnbFailureRecord {
                 lnb_id: id.0,
@@ -439,7 +510,7 @@ impl LnbRegistry {
         lnb_id: LnbRuntimeId,
     ) -> Result<bool, HalError> {
         if let Some(current) = self.fixed_power_leases.get(&frontend_id).copied() {
-            if current == lnb_id {
+            if current.lnb_id == lnb_id {
                 return Ok(false);
             }
             return Err(HalError::internal(
@@ -448,17 +519,94 @@ impl LnbRegistry {
             ));
         }
         self.retain_rail_reference(lnb_id)?;
-        self.fixed_power_leases.insert(frontend_id, lnb_id);
+        self.fixed_power_leases.insert(
+            frontend_id,
+            FixedPowerLease {
+                lnb_id,
+                pending_begins: 0,
+                deferred_release_generation: None,
+            },
+        );
         Ok(true)
+    }
+
+    fn reserve_fixed_power_begin(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<(), HalError> {
+        let lease = self
+            .fixed_power_leases
+            .get_mut(&frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "missing fixed-power lease for begin",
+                )
+            })?;
+        lease.pending_begins = lease.pending_begins.checked_add(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power begin count overflow",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn finish_fixed_power_begin(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Option<u64>, HalError> {
+        let lease = self
+            .fixed_power_leases
+            .get_mut(&frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "missing fixed-power lease for completion",
+                )
+            })?;
+        lease.pending_begins = lease.pending_begins.checked_sub(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power begin count underflow",
+            )
+        })?;
+        Ok(if lease.pending_begins == 0 {
+            lease.deferred_release_generation.take()
+        } else {
+            None
+        })
+    }
+
+    fn defer_fixed_power_release_if_preparing(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> bool {
+        let Some(lease) = self.fixed_power_leases.get_mut(&frontend_id) else {
+            return false;
+        };
+        if lease.pending_begins == 0 {
+            return false;
+        }
+        lease.deferred_release_generation = Some(generation);
+        true
     }
 
     fn release_fixed_power_lease(
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Option<(LnbRuntimeId, usize)>, HalError> {
-        let Some(lnb_id) = self.fixed_power_leases.get(&frontend_id).copied() else {
+        let Some(lease) = self.fixed_power_leases.get(&frontend_id).copied() else {
             return Ok(None);
         };
+        if lease.pending_begins != 0 {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power lease has pending begins",
+            ));
+        }
+        let lnb_id = lease.lnb_id;
         let key = self.physical_keys.get(&lnb_id).cloned().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -909,7 +1057,19 @@ impl RuntimeRegistry {
         if self.frontends.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
         }
-        let runtime = FrontendRuntime::new(entry.id.0, entry.backend);
+        let control_fd = if entry.backend == FrontendBackendKind::Px4CharDevice {
+            self.frontends
+                .values()
+                .find(|existing| {
+                    existing.backend == entry.backend && existing.device_path == entry.device_path
+                })
+                .and_then(|existing| self.frontend_runtimes.get(&existing.id))
+                .and_then(FrontendRuntime::px4_control_fd)
+        } else {
+            None
+        };
+        let runtime =
+            FrontendRuntime::new_with_px4_control_fd(entry.id.0, entry.backend, control_fd);
         self.frontend_runtimes.insert(entry.id, runtime);
         self.frontend_demux_start_in_flight
             .insert(entry.id, Arc::new(AtomicBool::new(false)));
@@ -1155,12 +1315,48 @@ impl RuntimeRegistry {
         self.lnb_registry.runtimes.get_mut(&id)
     }
 
+    pub(crate) fn lnb_rail_frontend_ids(&self, id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
+        let Some(key) = self.lnb_registry.physical_keys.get(&id) else {
+            return Vec::new();
+        };
+        self.lnb_registry
+            .physical_keys
+            .iter()
+            .filter(|(_, candidate_key)| *candidate_key == key)
+            .filter_map(|(id, _)| self.lnb(*id).map(|entry| entry.owner_frontend_id))
+            .collect()
+    }
+
+    pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_has_public_voltage_demand(id, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_has_confirmed_public_voltage(id)
+    }
+
     pub(crate) fn prepare_lnb_state_apply(
         &mut self,
         id: LnbRuntimeId,
         target: LnbElectricalState,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        self.lnb_registry.prepare_state_apply(id, target)
+        self.lnb_registry.prepare_state_apply(id, target, false)
+    }
+
+    pub(crate) fn prepare_public_lnb_voltage_apply(
+        &mut self,
+        id: LnbRuntimeId,
+        target: LnbElectricalState,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        self.lnb_registry.prepare_state_apply(id, target, true)
+    }
+
+    pub(crate) fn prepare_lnb_fixed_power_off(
+        &mut self,
+        id: LnbRuntimeId,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        self.lnb_registry.prepare_fixed_power_off(id)
     }
 
     pub(crate) fn finish_lnb_state_apply(
@@ -1257,6 +1453,29 @@ impl RuntimeRegistry {
             .retain_fixed_power_lease(frontend_id, lnb_id)
     }
 
+    pub(crate) fn reserve_fixed_power_begin(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<(), HalError> {
+        self.lnb_registry.reserve_fixed_power_begin(frontend_id)
+    }
+
+    pub(crate) fn finish_fixed_power_begin(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Option<u64>, HalError> {
+        self.lnb_registry.finish_fixed_power_begin(frontend_id)
+    }
+
+    pub(crate) fn defer_fixed_power_release_if_preparing(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> bool {
+        self.lnb_registry
+            .defer_fixed_power_release_if_preparing(frontend_id, generation)
+    }
+
     pub(crate) fn release_frontend_fixed_power_lease(
         &mut self,
         frontend_id: FrontendRuntimeId,
@@ -1271,7 +1490,7 @@ impl RuntimeRegistry {
         self.lnb_registry
             .fixed_power_leases
             .get(&frontend_id)
-            .copied()
+            .map(|lease| lease.lnb_id)
     }
 
     pub fn selected_lnb_for_frontend(
@@ -2338,6 +2557,25 @@ mod single_use_contract_tests {
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn px4_frontend_aliases_share_control_fd_but_sibling_devices_do_not() {
+        let mut registry = RuntimeRegistry::default();
+        register_frontend_for_relation_test(&mut registry, FrontendRuntimeId(1));
+        register_frontend_for_relation_test(&mut registry, FrontendRuntimeId(2));
+        let mut alias = registry.frontend(FrontendRuntimeId(1)).unwrap().clone();
+        alias.id = FrontendRuntimeId(3);
+        registry.register_frontend(alias).unwrap();
+        let fd = |id| {
+            registry
+                .frontend_runtime(FrontendRuntimeId(id))
+                .unwrap()
+                .px4_control_fd()
+                .unwrap()
+        };
+        assert_eq!(fd(1), fd(3));
+        assert_ne!(fd(1), fd(2));
     }
 
     #[test]

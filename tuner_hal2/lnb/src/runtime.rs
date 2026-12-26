@@ -81,6 +81,7 @@ pub struct LnbRuntime {
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
     backend_committed_state: LnbElectricalState,
+    public_voltage_requested: Option<LnbVoltage>,
     callback_registered: bool,
     generation: u64,
     last_failure: Option<LnbFailureRecord>,
@@ -95,6 +96,7 @@ impl LnbRuntime {
             state: LnbRuntimeState::Open,
             registry_state: safe,
             backend_committed_state: safe,
+            public_voltage_requested: None,
             callback_registered: false,
             generation: 0,
             last_failure: None,
@@ -114,6 +116,15 @@ impl LnbRuntime {
     pub fn backend_committed_state(&self) -> LnbElectricalState {
         self.backend_committed_state
     }
+    pub fn has_public_voltage_demand(&self) -> bool {
+        self.public_voltage_requested.is_some()
+    }
+
+    pub fn has_confirmed_public_voltage(&self) -> bool {
+        self.state == LnbRuntimeState::Open
+            && self.public_voltage_requested == Some(self.registry_state.voltage)
+    }
+
     pub fn callback_registered(&self) -> bool {
         self.callback_registered
     }
@@ -168,10 +179,19 @@ impl LnbRuntime {
     }
 
     /// backend確認済みapplyをallocationや追加I/Oなしで完了する。
-    pub(crate) fn commit_successful_apply(&mut self, state: LnbElectricalState, generation: u64) {
+    pub(crate) fn commit_successful_apply(
+        &mut self,
+        state: LnbElectricalState,
+        generation: u64,
+        public_voltage: bool,
+    ) {
         self.backend_committed_state = state;
         self.registry_state = state;
         self.generation = generation;
+        if public_voltage {
+            self.public_voltage_requested =
+                (state.voltage != LnbVoltage::None).then_some(state.voltage);
+        }
         self.state = LnbRuntimeState::Open;
     }
 
@@ -198,12 +218,37 @@ impl LnbRuntime {
         self.quarantine(kind, step)
     }
 
+    pub(crate) fn begin_fixed_power_off_recovery(
+        &mut self,
+    ) -> Result<LnbFailureRecord, LnbFailureRecord> {
+        if self.state == LnbRuntimeState::Quarantined && self.public_voltage_requested.is_none() {
+            if let Some(record) = self.last_failure.as_ref().filter(|record| {
+                record.kind == LnbFailureKind::BackendApplyFailed
+                    && record.step == LnbFailureStep::ApplyBackend
+            }) {
+                let record = record.clone();
+                self.state = LnbRuntimeState::Applying;
+                return Ok(record);
+            }
+        }
+        Err(LnbFailureRecord {
+            lnb_id: self.lnb_id,
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        })
+    }
+
     pub(crate) fn begin_apply(&mut self) -> Result<(), LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open => {
                 self.state = LnbRuntimeState::Applying;
                 Ok(())
             }
+            LnbRuntimeState::Quarantined => Err(LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            }),
             _ => {
                 Err(self
                     .record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState))
@@ -211,13 +256,29 @@ impl LnbRuntime {
         }
     }
 
-    pub(crate) fn begin_close(&mut self) -> Result<(), LnbFailureRecord> {
+    pub(crate) fn begin_close(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open | LnbRuntimeState::Failed => {
                 self.state = LnbRuntimeState::Closing;
-                Ok(())
+                Ok(None)
             }
-            LnbRuntimeState::Closed => Ok(()),
+            LnbRuntimeState::Closed => Ok(None),
+            LnbRuntimeState::Quarantined => {
+                if let Some(record) = self.last_failure.as_ref().filter(|record| {
+                    record.kind == LnbFailureKind::BackendApplyFailed
+                        && record.step == LnbFailureStep::ApplyBackend
+                }) {
+                    let record = record.clone();
+                    self.state = LnbRuntimeState::Closing;
+                    Ok(Some(record))
+                } else {
+                    Err(LnbFailureRecord {
+                        lnb_id: self.lnb_id,
+                        kind: LnbFailureKind::InvalidState,
+                        step: LnbFailureStep::MarkClosing,
+                    })
+                }
+            }
             _ => {
                 Err(self.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::MarkClosing))
             }
@@ -229,6 +290,7 @@ impl LnbRuntime {
         self.backend_committed_state = state;
         self.registry_state = state;
         self.state = LnbRuntimeState::Closed;
+        self.public_voltage_requested = None;
         self.callback_registered = false;
     }
 
