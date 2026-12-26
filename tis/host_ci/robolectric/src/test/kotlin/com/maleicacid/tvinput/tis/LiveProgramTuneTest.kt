@@ -100,51 +100,84 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 30_000)
+    @Config(shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class])
     fun deferredPublicationCanRetuneWhileOldSnapshotIsBlocked() {
         val context = RuntimeEnvironment.getApplication()
         val inputId = "deferred-publication"
-        val provider = ChannelOnlyProvider(inputId)
+        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val session = MaleicacidLiveSession(context, context, inputId, inputId)
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
-        val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val si = Shadow.extract<TunerFrontendLeaseTransitionTest.SiEngineBoundary>(engine)
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
-        val snapshot = snapshotForBothStations()
-        val key = ServiceKey(4, 1, 2)
+        val native = TunerFrontendLeaseTransitionTest.NativeTuner
+        val old = publicationSnapshotForStation(ServiceKey(4, 2, 1))
+        val fresh = publicationSnapshotForStation(ServiceKey(4, 1, 2))
+        si.liveSnapshot = old.copy(programs = old.programs.copy(events = emptyList()))
+        native.successfulTunes = true
         try {
+            check(session.onTune(TvContract.buildChannelUri(1L)))
             owner.callControl(5_000L) {
-                ReflectionHelpers.setField(session, "currentService", key)
-                ReflectionHelpers.setField(session, "currentGeneration", 1L)
-                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
-                val read: () -> LivePlaybackSnapshot = {
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+            }
+            awaitLivePublication()
+            check(provider.writtenChannelIds.isEmpty())
+
+            // 実ControllerのSI受理通知からSession→公開workerへ進め、全量読出しだけを停止する。
+            si.liveSnapshot = old
+            si.beforePublicationRead = { snapshot ->
+                if (snapshot === old) {
                     entered.countDown()
                     check(resume.await(10, TimeUnit.SECONDS))
-                    snapshot
                 }
-                ReflectionHelpers.callInstanceMethod<Unit>(
-                    session,
-                    "requestProgramPublication",
-                    ClassParameter.from(Set::class.java, null),
-                    ClassParameter.from(Function0::class.java, read),
-                )
             }
+            val oldGeneration = controller.currentGeneration()
+            controller.onSection(TsPid.NIT, byteArrayOf(0x41), oldGeneration)
             check(entered.await(5, TimeUnit.SECONDS))
+
+            si.liveSnapshot = fresh
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            // 停止解除前の実SDK受付と選局世代の成立を検査する。Sessionの状態は変更しない。
             owner.callControl(5_000L) {
-                publisher.reset()
-                ReflectionHelpers.setField(session, "currentGeneration", 2L)
-                val fresh = snapshot.copy(programs = snapshot.programs.copy(events = emptyList()))
-                ReflectionHelpers.setField(session, "latestLiveSnapshot", fresh)
-                publishFixtureSnapshot(session)
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
+                check(checkNotNull(native.current).requested.size == 2)
+                val generation = controller.currentGeneration()
+                check(generation != oldGeneration)
+                check(ReflectionHelpers.getField<Long>(session, "currentGeneration") == generation)
+                check(provider.writtenChannelIds.isEmpty())
             }
             resume.countDown()
             awaitLivePublication()
-            check(provider.writtenChannelIds.isEmpty())
+            check(provider.writtenChannelIds.isNotEmpty() && provider.writtenChannelIds.all { it == 2L })
+            val event = fresh.programs.events.single()
+            check(
+                provider.programRows.values
+                    .single()
+                    .getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == event.eventId,
+            )
         } finally {
             resume.countDown()
             session.releaseAndAwait()
         }
+    }
+
+    private fun publicationSnapshotForStation(key: ServiceKey): LivePlaybackSnapshot {
+        val full = snapshotForBothStations()
+        val snapshot =
+            full.copy(
+                programs = full.programs.copy(events = full.programs.events.filter { it.serviceKey == key }),
+                services = full.services.map { it.copy(serviceKey = key) },
+            )
+        check(
+            com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                .evaluateLive(snapshot, key)
+                .registrationReady,
+        )
+        return snapshot
     }
 
     // 同一の取得版で進行するscheduleと、p/fの改版を対照する。

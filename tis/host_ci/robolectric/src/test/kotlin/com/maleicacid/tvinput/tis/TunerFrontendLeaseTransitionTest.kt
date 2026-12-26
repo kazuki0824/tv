@@ -1077,10 +1077,12 @@ class TunerFrontendLeaseTransitionTest {
         @RealObject private lateinit var engine: AribSiEngine
 
         var liveSnapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot? = null
+        var beforePublicationRead: ((com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot) -> Unit)? = null
 
         @Implementation
         fun livePlaybackSnapshot(): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
-            liveSnapshot ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
+            liveSnapshot?.also { beforePublicationRead?.invoke(it) }
+                ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
 
         @Implementation
         fun liveControlSnapshot(key: ServiceKey): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
@@ -1095,7 +1097,10 @@ class TunerFrontendLeaseTransitionTest {
         fun publicationSnapshotReader(): () -> com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot {
             val snapshot = liveSnapshot
             return if (snapshot != null) {
-                { snapshot }
+                {
+                    beforePublicationRead?.invoke(snapshot)
+                    snapshot
+                }
             } else {
                 Shadow.directlyOn(engine, AribSiEngine::class.java, "publicationSnapshotReader")
             }
