@@ -1556,10 +1556,13 @@ class MaleicacidLiveSession(
         }
         val wanted = selectedSubtitleIntent
         val pmtParsed = latestLiveSnapshot?.semanticFactsByServiceKey?.get(service.serviceKey)?.pmtParsed == true
-        // 同一局再試行の切り離した希望は、現PMTで入力の有無を確認するまで失効させない。
+        // PMT未確定は入力退役の根拠にしない。既に退役した入力は再結合しない。
         val pending =
-            wanted != null && wanted.awaitsManagement() &&
-                (wanted.currentStream(service.streams) != null || (wanted.input == null && !pmtParsed))
+            wanted != null &&
+                (
+                    (!pmtParsed && wanted.input?.isCurrent != false) ||
+                        (wanted.awaitsManagement() && wanted.currentStream(service.streams) != null)
+                )
         val selected =
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {
