@@ -31,7 +31,7 @@ use sections::{
     parse_section_header, section_crc_valid_with_header, section_has_malformed_descriptor_loop,
     SectionHeader,
 };
-use service_discovery::{DiscoveryPublishStage, ServiceDiscoveryCollector};
+use service_discovery::{CurrentPatPmtPid, DiscoveryPublishStage, ServiceDiscoveryCollector};
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -861,6 +861,40 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     };
     match jvm_snapshot_generated::snapshot_to_java(&mut env, snapshot) {
         Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativePmtPidFromCurrentPat(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    tsid: jint,
+    service_id: jint,
+    section: JByteArray<'_>,
+) -> jobject {
+    let matched = (|| -> Result<CurrentPatPmtPid, SiJniFailure> {
+        let tsid =
+            u16::try_from(tsid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+        let service_id = u16::try_from(service_id)
+            .map_err(|error| SiJniFailureReason::JniInput.failure(error))?;
+        let section = jbytearray_to_vec(&env, section)?;
+        let parser = snapshot_parser(handle)?;
+        let state = lock_snapshot_parser(&parser)?;
+        if state.identity_exhausted {
+            return Err(
+                SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
+            );
+        }
+        Ok(state
+            .collector
+            .pmt_pid_from_current_pat(tsid, service_id, &section))
+    })();
+    match matched
+        .and_then(|value| jvm_snapshot_generated::current_pat_pmt_pid_to_java(&mut env, value))
+    {
+        Ok(result) => result.into_raw(),
         Err(failure) => throw_si_failure(&mut env, failure) as jobject,
     }
 }

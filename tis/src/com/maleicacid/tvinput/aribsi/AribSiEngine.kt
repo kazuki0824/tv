@@ -2,7 +2,9 @@ package com.maleicacid.tvinput.aribsi
 
 import android.content.Context
 import android.util.Log
+import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.common.LogTags
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -65,6 +67,11 @@ class AribSiEngine(
         lock.withLock {
             nativeParser.casDiscoverySnapshot()
         }
+
+    internal fun pmtPidFromCurrentPat(
+        key: ServiceKey,
+        section: ByteArray,
+    ): CurrentPatPmtPid = lock.withLock { nativeParser.pmtPidFromCurrentPat(key, section) }
 
     fun pmtPidsForSectionFilters(): Set<TsPid> =
         lock.withLock {

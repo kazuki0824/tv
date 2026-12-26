@@ -15,7 +15,9 @@ import android.media.tv.ITvInputManager
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
+import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.frontend.OnTuneEventListener
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -34,12 +36,14 @@ import com.maleicacid.tvinput.aribsi.CaDescriptorScope
 import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.NativeSiException
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
 import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiStatus
+import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
@@ -54,6 +58,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContentResolver
 import org.robolectric.shadows.ShadowLog
@@ -70,14 +77,17 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35],
+    instrumentedPackages = ["com.maleicacid.tvinput.aribsi.SectionIngestController"],
     shadows = [
         TunerFrontendLeaseTransitionTest.NativeTuner::class,
         TunerFrontendLeaseTransitionTest.NativeTrm::class,
         TunerFrontendLeaseTransitionTest.NativeFilter::class,
+        RealTsHalSiIntegrationTest.PatLookupBoundary::class,
     ],
 )
 // 同じ録画のHAL入力・SI・Provider検証でFilterと入出力形式を共有する。
@@ -217,6 +227,349 @@ class RealTsHalSiIntegrationTest {
         writeSectionCrc(section)
         return section
     }
+
+    // 同じ録画から先行PIDだけを作り、新世代でのPAT・PMT受理と実Filterの寿命を通す。
+    @Suppress("LongMethod")
+    @Test(timeout = 60000)
+    fun sameTransportWarmsPmtOnlyAfterFreshPat() {
+        val directory = File(checkNotNull(System.getProperty("realTs.fixtureDirectory")))
+        val expected = JSONObject(File(directory, "expected.json").readText())
+        val wanted = setOf(0, 16, 17, 257, 258)
+        val references = objects(expected.getJSONArray("section_reference")).filter { it.getInt("pid") in wanted }
+        val sections = runHal(File(directory, expected.getString("fixture")), expected, references)
+        val service = ServiceKey(32739, 32739, 1048)
+        val pmtPid = TsPid(257)
+        val pat = sections.first { it.pid == 0 }
+        val pmt = sections.first { it.pid == pmtPid.value }
+        val nextPid = TsPid(258)
+        val nextPmt = sections.first { it.pid == nextPid.value }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val provider = LiveProgramProvider(service, includeOtherTransportDetail = true)
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        AribSiEngine(context).use { engine ->
+            val tuner = TunerFrontendLeaseTransitionTest.controller()
+            val ingest = SectionIngestController(engine)
+            tuner.setSectionIngestController(ingest)
+            tuner.setOnTuneEventCallback { _, _ -> }
+            TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+            val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
+
+            fun tune(id: Long = 7L): Long =
+                tuner
+                    .tuneForLive(TvContract.buildChannelUri(id)) {
+                        engine.reset()
+                        ingest.resetForTune()
+                    }.also { check(it.success) { it.message } }
+                    .generation
+
+            fun assertNoPmt() {
+                assertFalse(pmtPid in filters(tuner))
+                assertNull(ingest.registrationForCompletePmt(pmtPid, service.serviceId, pmt.bytes))
+            }
+
+            fun seed(generation: Long) {
+                replay(tuner, owner, sections.filter { it.pid != pmtPid.value && it.pid != nextPid.value })
+                tuner.updatePmtFilters(engine.livePlaybackSnapshot().pmtPidsFor(service), generation)
+                replay(tuner, owner, listOf(pmt))
+                checkNotNull(ingest.registrationForCompletePmt(pmtPid, service.serviceId, pmt.bytes))
+                dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
+            }
+            try {
+                verifyWarmPmtAdmission(tuner, owner, pat, pmtPid) { tune() }
+                seed(tune())
+                val old = filters(tuner).getValue(pmtPid).single()
+                val oldHandle = handles(tuner).getValue(pmtPid)
+                val current = tune()
+                assertNoPmt()
+                replay(tuner, owner, listOf(pat))
+                val warm = filters(tuner).getValue(pmtPid).single()
+                assertFalse(old === warm)
+                deliverStale(tuner, old, oldHandle, pmt)
+                awaitIdle(owner)
+                assertNull(ingest.registrationForCompletePmt(pmtPid, service.serviceId, pmt.bytes))
+                replay(tuner, owner, listOf(pmt))
+                checkNotNull(ingest.registrationForCompletePmt(pmtPid, service.serviceId, pmt.bytes))
+                assertFalse(
+                    engine.serviceRegistrationSnapshot().tableRequirements.any {
+                        it.component in setOf("NIT", "SDT") && it.complete
+                    },
+                )
+                seed(current)
+                assertTrue(warm === filters(tuner).getValue(pmtPid).single())
+
+                tune()
+                replay(tuner, owner, listOf(patWithDifferentService(pat, service.serviceId)))
+                assertNoPmt()
+                val newerPat = patAtNextVersion(pat)
+                val (first, second) = splitPat(newerPat, service.serviceId)
+                replay(tuner, owner, listOf(first))
+                assertNoPmt()
+                replay(tuner, owner, listOf(second))
+                assertNoPmt()
+                replay(tuner, owner, listOf(newerPat))
+                val warmAfterUpdate = filters(tuner).getValue(pmtPid).single()
+                replay(tuner, owner, listOf(pat))
+                assertTrue(warmAfterUpdate === filters(tuner)[pmtPid]?.singleOrNull())
+
+                val returned = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(warmAfterUpdate)
+                returned.rejectStop = true
+                val missing = patWithDifferentService(patAtNextVersion(newerPat), service.serviceId)
+                val (splitFirst, splitLast) = splitPat(missing, 0x1234)
+                val invalidSyntax =
+                    missing.copy(
+                        bytes =
+                            missing.bytes.copyOf().apply {
+                                this[1] = (this[1].toInt() and 0x7f).toByte()
+                                writeSectionCrc(this)
+                            },
+                    )
+                replay(tuner, owner, listOf(splitFirst, splitLast, invalidSyntax))
+                assertTrue(warmAfterUpdate === filters(tuner)[pmtPid]?.singleOrNull())
+                assertEquals(0, returned.closes)
+                val patEvents = AtomicLong()
+                tuner.setOnSectionIngestedCallback { pid, _, _ -> if (pid == TsPid.PAT) patEvents.incrementAndGet() }
+                replay(tuner, owner, listOf(missing))
+                assertNoPmt()
+                assertEquals(1L, patEvents.get())
+                assertEquals(1, returned.closes)
+                assertFalse(pmtPid in handles(tuner))
+                val restored = patAtNextVersion(patAtNextVersion(newerPat))
+                replay(tuner, owner, listOf(restored))
+
+                val unreturned =
+                    Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(
+                        filters(tuner).getValue(pmtPid).single(),
+                    )
+                unreturned.rejectClose = true
+                try {
+                    dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOST_LOCK)
+                    assertNoPmt()
+                    assertTrue(pmtPid in handles(tuner))
+                    assertFalse(handles(tuner).getValue(pmtPid).isOpen)
+                    assertEquals(1, unreturned.closes)
+                } finally {
+                    unreturned.rejectClose = false
+                }
+                dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
+                replay(tuner, owner, listOf(restored))
+                assertNoPmt()
+                tune()
+                assertEquals(2, unreturned.closes)
+                replay(tuner, owner, listOf(pat))
+                assertNoPmt()
+
+                seed(tune())
+                tune(9L)
+                replay(tuner, owner, listOf(pat))
+                assertNoPmt()
+
+                seed(tune())
+                val switched = tune(8L)
+                assertFalse(nextPid in filters(tuner))
+                replay(tuner, owner, listOf(pat))
+                assertNoPmt()
+                val next = filters(tuner).getValue(nextPid).single()
+                replay(tuner, owner, listOf(nextPmt))
+                checkNotNull(ingest.registrationForCompletePmt(nextPid, 1049, nextPmt.bytes))
+
+                val stopped = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(next)
+                stopped.rejectStop = true
+                tuner.updatePmtFilters(setOf(pmtPid), switched)
+                assertEquals(1, stopped.closes)
+                assertFalse(nextPid in handles(tuner))
+                assertTrue(pmtPid in filters(tuner))
+
+                dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
+                tune(8L)
+                replay(tuner, owner, listOf(pat))
+                val signalStop =
+                    Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(
+                        filters(tuner).getValue(nextPid).single(),
+                    )
+                signalStop.rejectStop = true
+                val lostEvents = AtomicLong()
+                tuner.setOnTuneEventCallback { _, event ->
+                    if (event == OnTuneEventListener.SIGNAL_LOST_LOCK) lostEvents.incrementAndGet()
+                }
+                dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOST_LOCK)
+                assertEquals(1L, lostEvents.get())
+                assertEquals(1, signalStop.closes)
+                assertFalse(nextPid in handles(tuner))
+                seed(tune())
+                tune()
+                replay(tuner, owner, listOf(pat))
+                val replacement = patAtNextVersion(patWithDifferentService(pat, service.serviceId))
+                verifyWarmPmtLookupFailure(tuner, owner, replacement, pmtPid)
+            } finally {
+                tuner.release()
+            }
+            assertTrue(filters(tuner).isEmpty())
+        }
+    }
+
+    private fun verifyWarmPmtAdmission(
+        tuner: TunerController,
+        owner: ControllerSerialExecutor,
+        pat: RealTsSection,
+        pid: TsPid,
+        tune: () -> Long,
+    ) {
+        tune()
+        tune()
+        val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        replay(tuner, owner, listOf(pat))
+        assertFalse(pid in handles(tuner))
+
+        for (reportedLimitReached in listOf(true, false)) {
+            dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
+            val generation = tune()
+            val eit = filters(tuner).getValue(TsPid.EIT).single()
+            val attempts = AtomicInteger()
+            try {
+                if (reportedLimitReached) sdk.sectionFilterCount = 7
+                sdk.sectionFilterCapacityReached = {
+                    attempts.incrementAndGet()
+                    true
+                }
+                replay(tuner, owner, List(3) { pat })
+                assertFalse(pid in handles(tuner))
+                assertTrue(eit === filters(tuner)[TsPid.EIT]?.singleOrNull())
+                // 公開能力は空き枠ではなく、実open拒否でのみ先行取得を見送る。
+                assertEquals(1, attempts.get())
+            } finally {
+                sdk.sectionFilterCount = 8
+                sdk.sectionFilterCapacityReached = { false }
+            }
+            tuner.updatePmtFilters(setOf(pid), generation)
+            assertTrue(pid in filters(tuner))
+            assertTrue(eit === filters(tuner)[TsPid.EIT]?.singleOrNull())
+        }
+    }
+
+    private fun verifyWarmPmtLookupFailure(
+        tuner: TunerController,
+        owner: ControllerSerialExecutor,
+        replacement: RealTsSection,
+        pid: TsPid,
+    ) {
+        val old = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filters(tuner).getValue(pid).single())
+        val notifications = AtomicLong()
+        tuner.setOnSectionIngestedCallback { source, _, _ -> if (source == TsPid.PAT) notifications.incrementAndGet() }
+        PatLookupBoundary.failNext.set(true)
+        try {
+            replay(tuner, owner, listOf(replacement))
+            assertFalse(PatLookupBoundary.failNext.get())
+            assertEquals(1L, notifications.get())
+            assertEquals(1, old.closes)
+            assertFalse(pid in handles(tuner))
+        } finally {
+            PatLookupBoundary.failNext.set(false)
+        }
+    }
+
+    @Implements(SectionIngestController::class, isInAndroidSdk = false)
+    class PatLookupBoundary {
+        @RealObject private lateinit var ingest: SectionIngestController
+
+        @Implementation
+        fun pmtPidFromCurrentPat(
+            key: ServiceKey,
+            section: ByteArray,
+        ): CurrentPatPmtPid {
+            if (failNext.getAndSet(false)) throw NativeSiException("JNI_INPUT", "先行PMT照会の障害注入")
+            return Shadow.directlyOn(
+                ingest,
+                SectionIngestController::class.java,
+                "pmtPidFromCurrentPat",
+                ReflectionHelpers.ClassParameter.from(ServiceKey::class.java, key),
+                ReflectionHelpers.ClassParameter.from(ByteArray::class.java, section),
+            )
+        }
+
+        companion object {
+            val failNext = AtomicBoolean()
+        }
+    }
+
+    private fun dispatchTuneEvent(
+        tuner: TunerController,
+        owner: ControllerSerialExecutor,
+        event: Int,
+    ) {
+        val uncaught = AtomicReference<Throwable>()
+        val (thread, previousHandler) =
+            owner
+                .submitControl {
+                    val worker = Thread.currentThread()
+                    val handler = worker.uncaughtExceptionHandler
+                    worker.uncaughtExceptionHandler =
+                        Thread.UncaughtExceptionHandler { _, failure -> uncaught.set(failure) }
+                    worker to handler
+                }.get(5, TimeUnit.SECONDS)
+        try {
+            // 実SDKのJNI入口で、FutureTaskに包まれない製品listenerを実行する。
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                ReflectionHelpers.getField<Tuner>(tuner, "tuner"),
+                "onFrontendEvent",
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, event),
+            )
+            val remainingWorker = owner.submitControl { Thread.currentThread() }.get(5, TimeUnit.SECONDS)
+            assertTrue("tune eventで所有threadが異常終了: ${uncaught.get()}", thread === remainingWorker)
+        } finally {
+            thread.uncaughtExceptionHandler = previousHandler
+        }
+    }
+
+    private fun patWithDifferentService(
+        pat: RealTsSection,
+        serviceId: Int,
+    ): RealTsSection {
+        val bytes = pat.bytes.copyOf()
+        val offset = patServiceOffset(bytes, serviceId)
+        // 元のPIDを別SIDへ移す。PID集合は変化しない。
+        ByteBuffer.wrap(bytes).putShort(offset, 0x1234.toShort())
+        writeSectionCrc(bytes)
+        return pat.copy(bytes = bytes)
+    }
+
+    private fun patAtNextVersion(pat: RealTsSection): RealTsSection {
+        val bytes = pat.bytes.copyOf()
+        val old = bytes[5].toInt()
+        bytes[5] = ((old and 0xc1) or ((old + 2) and 0x3e)).toByte()
+        writeSectionCrc(bytes)
+        return pat.copy(bytes = bytes)
+    }
+
+    private fun splitPat(
+        pat: RealTsSection,
+        serviceId: Int,
+    ): Pair<RealTsSection, RealTsSection> {
+        val bytes = pat.bytes
+        val offset = patServiceOffset(bytes, serviceId)
+
+        fun section(
+            number: Int,
+            entries: ByteArray,
+        ): RealTsSection {
+            val result = bytes.copyOfRange(0, 8) + entries + ByteArray(4)
+            ByteBuffer.wrap(result).putShort(1, (((bytes[1].toInt() and 0xf0) shl 8) or (result.size - 3)).toShort())
+            result[6] = number.toByte()
+            result[7] = 1
+            writeSectionCrc(result)
+            return pat.copy(bytes = result)
+        }
+        return section(0, bytes.copyOfRange(8, offset) + bytes.copyOfRange(offset + 4, bytes.size - 4)) to
+            section(1, bytes.copyOfRange(offset, offset + 4))
+    }
+
+    private fun patServiceOffset(
+        bytes: ByteArray,
+        serviceId: Int,
+    ): Int =
+        (8 until bytes.size - 4 step 4).single {
+            (ByteBuffer.wrap(bytes).getShort(it).toInt() and 0xffff) == serviceId
+        }
 
     // 通常setupで初回SDTを失った候補が、録画の次のSDTで登録まで進むことを検査する。
     @Suppress("LongMethod", "NestedBlockDepth")
@@ -819,6 +1172,7 @@ class RealTsHalSiIntegrationTest {
 
     private class LiveProgramProvider(
         private val key: ServiceKey,
+        private val includeOtherTransportDetail: Boolean = false,
     ) : ContentProvider() {
         val rows = mutableListOf<ContentValues>()
 
@@ -832,7 +1186,11 @@ class RealTsHalSiIntegrationTest {
             sortOrder: String?,
         ): MatrixCursor =
             MatrixCursor(checkNotNull(projection)).apply {
-                if (uri == TvContract.buildChannelUri(7L)) {
+                val other = includeOtherTransportDetail && uri == TvContract.buildChannelUri(9L)
+                val sameTransport = includeOtherTransportDetail && uri == TvContract.buildChannelUri(8L)
+                if (uri == TvContract.buildChannelUri(7L) || other || sameTransport) {
+                    val tsid = if (other) 0x7777 else key.transportStreamId
+                    val sid = if (sameTransport) 1049 else key.serviceId
                     val data =
                         JSONObject()
                             .put("schema", "maleicacid.tv.channel")
@@ -841,8 +1199,8 @@ class RealTsHalSiIntegrationTest {
                                 "serviceKey",
                                 JSONObject()
                                     .put("originalNetworkId", key.originalNetworkId)
-                                    .put("transportStreamId", key.transportStreamId)
-                                    .put("serviceId", key.serviceId),
+                                    .put("transportStreamId", tsid)
+                                    .put("serviceId", sid),
                             ).put(
                                 "tune",
                                 JSONObject()
@@ -855,8 +1213,8 @@ class RealTsHalSiIntegrationTest {
                         arrayOf(
                             "lease-integration-test",
                             key.originalNetworkId,
-                            key.transportStreamId,
-                            key.serviceId,
+                            tsid,
+                            sid,
                             "TBS1",
                             "061",
                             "1",
