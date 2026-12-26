@@ -1256,6 +1256,7 @@ class PlaybackFilterAdmissionTest {
         rejected: MediaEvent,
     ) {
         Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
             fixture.decoder(videoKind = kind)
             val filter = fixture.avFilter(false, kind)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
@@ -1306,6 +1307,7 @@ class PlaybackFilterAdmissionTest {
 
     private fun assertAudioMaterializationLossStops(rejected: MediaEvent) {
         Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
             fixture.decoder(audio = true)
             fixture.attachCodec(audio = true)
             val filter = fixture.avFilter(true)
@@ -1339,6 +1341,7 @@ class PlaybackFilterAdmissionTest {
 
     private fun assertMpeg2ContractRejectionDoesNotRequestInputLossRecovery() {
         Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
             val kind = PlaybackPipeline.VideoCodecKind.MPEG2
             fixture.decoder(videoKind = kind)
             fixture.attachCodec(videoKind = kind)
