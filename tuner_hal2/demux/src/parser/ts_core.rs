@@ -358,20 +358,40 @@ fn reached_short_pes_length(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-std::thread_local! {
-    static FAIL_NEXT_PES_PAYLOAD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PesReservationForTest {
+    Payload,
+    NextHeader,
 }
 
 #[cfg(test)]
-pub(super) fn with_failed_next_pes_payload_reservation_for_test<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+std::thread_local! {
+    static FAIL_NEXT_PES_RESERVATION: std::cell::Cell<Option<PesReservationForTest>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_failed_next_pes_reservation_for_test<T>(
+    reservation: PesReservationForTest,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<PesReservationForTest>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            FAIL_NEXT_PES_PAYLOAD_RESERVATION.set(self.0);
+            FAIL_NEXT_PES_RESERVATION.set(self.0);
         }
     }
-    let _restore = Restore(FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(true));
+    let _restore = Restore(FAIL_NEXT_PES_RESERVATION.replace(Some(reservation)));
     run()
+}
+
+#[cfg(test)]
+fn fail_pes_reservation_for_test(reservation: PesReservationForTest) -> bool {
+    if FAIL_NEXT_PES_RESERVATION.get() == Some(reservation) {
+        FAIL_NEXT_PES_RESERVATION.set(None);
+        true
+    } else {
+        false
+    }
 }
 
 impl PesAssembler {
@@ -455,6 +475,14 @@ impl PesAssembler {
             // 次のPESヘッダーが分割されても、検証前に旧PESを完成へ昇格しない。
             // 固定9バイトと最大255バイトの追加ヘッダーだけを別に保持する。
             let copied = (264 - header.len()).min(payload.len());
+            #[cfg(test)]
+            let force_failure = fail_pes_reservation_for_test(PesReservationForTest::NextHeader);
+            #[cfg(not(test))]
+            let force_failure = false;
+            if force_failure || header.try_reserve(copied).is_err() {
+                self.reset_with_drop(PesDropReason::AllocationFailed);
+                return out;
+            }
             header.extend_from_slice(&payload[..copied]);
             match parse_pes_header_status(&header) {
                 PesHeaderParseStatus::Incomplete => {
@@ -600,7 +628,7 @@ impl PesAssembler {
         let payload_bytes = &raw_bytes[summary.payload_offset.min(raw_bytes.len())..];
         let mut payload = Vec::new();
         #[cfg(test)]
-        let force_failure = FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(false);
+        let force_failure = fail_pes_reservation_for_test(PesReservationForTest::Payload);
         #[cfg(not(test))]
         let force_failure = false;
         if force_failure || payload.try_reserve_exact(payload_bytes.len()).is_err() {

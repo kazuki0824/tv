@@ -3426,6 +3426,16 @@ mod pes_observation_tests {
         packet: &[u8; TS_PACKET_SIZE],
         enabled: bool,
     ) -> PipelineReport {
+        feed_filter(pipeline, generation, packet, enabled, PipelineOpenKind::Pes)
+    }
+
+    fn feed_filter(
+        pipeline: &mut PacketPipeline,
+        generation: u64,
+        packet: &[u8; TS_PACKET_SIZE],
+        enabled: bool,
+        open_kind: PipelineOpenKind,
+    ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
         let preflight = pipeline.push_validated_ts_packet(
             &validated,
@@ -3441,7 +3451,7 @@ mod pes_observation_tests {
                 tpid: Some(0x0100),
                 started: true,
                 source_filter: None,
-                open_kind: PipelineOpenKind::Pes,
+                open_kind,
                 section_raw: false,
                 pes_raw: false,
                 wants_record_index: false,
@@ -3544,8 +3554,81 @@ mod pes_observation_tests {
     }
 
     #[test]
+    fn next_pes_header_reservation_failure_reports_overflow_and_recovers() {
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
+
+        for kind in [PipelineOpenKind::Pes, PipelineOpenKind::Av] {
+            for split in [false, true] {
+                let old = packet(0x100, 3, true, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55]);
+                let valid = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64];
+                let mut pipeline = PacketPipeline::default();
+                let mut feed = |packet: &[u8; TS_PACKET_SIZE]| {
+                    feed_filter(&mut pipeline, 1, packet, true, kind)
+                };
+                assert!(feed(&old).diagnostics.is_empty());
+                if split {
+                    assert!(feed(&packet(0x100, 4, true, &valid[..2]))
+                        .diagnostics
+                        .is_empty());
+                }
+                let detected_cc = if split { 5 } else { 4 };
+                let next = packet(
+                    0x100,
+                    detected_cc,
+                    !split,
+                    if split { &valid[2..] } else { &valid },
+                );
+                let report = with_failed_next_pes_reservation_for_test(
+                    PesReservationForTest::NextHeader,
+                    || feed(&next),
+                );
+                assert_eq!(report.dropped_packets, 1);
+                assert_eq!(
+                    report.drop_reasons,
+                    vec![PipelineDropReason::PesAssemblerOverflow]
+                );
+                assert!(report.diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    PipelineDiagnostic::PesAssemblerDrop {
+                        filter_id: 1,
+                        reason: PesDropReason::AllocationFailed,
+                        ..
+                    }
+                )));
+                let observed = boundary(&report).expect("確保失敗の破棄境界");
+                assert_eq!(observed.start.unwrap().input.cc, 3);
+                assert_eq!(observed.next_start.unwrap().input.cc, 4);
+                assert_eq!(observed.detected.input.cc, detected_cc);
+                assert_eq!(
+                    report
+                        .generated_events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            PipelineGeneratedEvent::FilterStatus {
+                                filter_id: 1,
+                                status: crate::runtime::FilterStatusEvent::Overflow
+                            }
+                        ))
+                        .count(),
+                    1
+                );
+                assert!(!report
+                    .generated_events
+                    .iter()
+                    .any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { .. })));
+                let recovered = feed(&packet(0x100, detected_cc + 1, true, &valid));
+                assert!(recovered.diagnostics.is_empty());
+                assert!(recovered.generated_events.iter().any(|event| matches!(event,
+                    PipelineGeneratedEvent::PesPacketReady { packet, .. } if packet.raw_bytes == valid
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn old_pes_allocation_failure_preserves_next_start_boundary_and_delivery() {
-        use crate::ts_core::with_failed_next_pes_payload_reservation_for_test;
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
 
         for split in [false, true] {
             let mut outcomes = Vec::new();
@@ -3567,9 +3650,10 @@ mod pes_observation_tests {
                     !split,
                     if split { &valid[2..] } else { &valid },
                 );
-                let mut report = with_failed_next_pes_payload_reservation_for_test(|| {
-                    feed(&mut pipeline, 1, &tail, enabled)
-                });
+                let mut report = with_failed_next_pes_reservation_for_test(
+                    PesReservationForTest::Payload,
+                    || feed(&mut pipeline, 1, &tail, enabled),
+                );
                 let observation = report
                     .diagnostics
                     .iter_mut()
