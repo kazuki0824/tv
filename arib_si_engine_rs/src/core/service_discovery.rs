@@ -2004,7 +2004,7 @@ impl ServiceDiscoveryCollector {
         // 複数のPAT programの所属が競合すると、個別表が完成していても現在TSは未確定。
         for (&tsid, _) in actual_onids.iter().filter(|(_, onid)| onid.is_none()) {
             table_requirements.push(TableRequirementStatus {
-                component: "SDT",
+                component: TableComponent::SdtActual,
                 original_network_id: None,
                 transport_stream_id: Some(tsid),
                 service_id: None,
@@ -2108,7 +2108,7 @@ impl ServiceDiscoveryCollector {
                     && Self::is_current_transport(&actual_onids, tsid, mapping.original_network_id)
             }) {
                 table_requirements.push(TableRequirementStatus {
-                    component: "PMT",
+                    component: TableComponent::Pmt,
                     original_network_id: None,
                     transport_stream_id: Some(tsid),
                     service_id: Some(sid),
@@ -3471,7 +3471,15 @@ mod tests {
                 let required_actual: Vec<_> = state
                     .table_requirements
                     .iter()
-                    .filter(|row| row.required && matches!(row.component, "SDT" | "NIT" | "PMT"))
+                    .filter(|row| {
+                        row.required
+                            && matches!(
+                                row.component,
+                                TableComponent::SdtActual
+                                    | TableComponent::NitActual
+                                    | TableComponent::Pmt
+                            )
+                    })
                     .collect();
                 assert_eq!(required_actual.len(), 3);
                 assert!(required_actual.iter().all(|row| {
@@ -3536,7 +3544,7 @@ mod tests {
                         state.missing_components_by_scope()
                     );
                     assert!(state.table_requirements.iter().any(|row| {
-                        row.component == "SDT-other"
+                        row.component == TableComponent::SdtOther
                             && row.original_network_id == Some(other)
                             && row.transport_stream_id == Some(tsid)
                             && row.complete
@@ -3576,7 +3584,7 @@ mod tests {
         assert!(state
             .table_requirements
             .iter()
-            .any(|row| row.component == "PMT"
+            .any(|row| row.component == TableComponent::Pmt
                 && row.original_network_id.is_none()
                 && row.transport_stream_id == Some(0x11)
                 && row.service_id == Some(2)
@@ -3619,11 +3627,11 @@ mod tests {
             let state = collector.state();
             assert_eq!(state.snapshot.pmt_pids_by_service.len(), 2);
             assert!(!state.is_complete());
-            assert!(state.component_complete("SDT"));
-            assert!(state.component_complete("NIT"));
-            assert!(!state.component_complete("PMT"));
+            assert!(state.component_complete(TableComponent::SdtActual));
+            assert!(state.component_complete(TableComponent::NitActual));
+            assert!(!state.component_complete(TableComponent::Pmt));
             assert!(state.table_requirements.iter().any(|row| {
-                row.component == "PMT"
+                row.component == TableComponent::Pmt
                     && row.original_network_id.is_none()
                     && row.service_id == Some(2)
                     && row.required
@@ -3654,9 +3662,9 @@ mod tests {
         collector.push_section(0x102, &foreign_pmt);
         let state = collector.state();
         assert_eq!(state.snapshot.pmt_pids_by_service.len(), 2);
-        assert!(state.component_complete("PMT"));
-        assert!(state.component_complete("NIT"));
-        assert!(!state.component_complete("SDT"));
+        assert!(state.component_complete(TableComponent::Pmt));
+        assert!(state.component_complete(TableComponent::NitActual));
+        assert!(!state.component_complete(TableComponent::SdtActual));
         assert!(!state.is_complete());
     }
 
