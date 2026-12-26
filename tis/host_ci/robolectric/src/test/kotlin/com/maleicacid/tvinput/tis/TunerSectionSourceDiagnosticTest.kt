@@ -105,6 +105,38 @@ class TunerSectionSourceDiagnosticTest {
     }
 
     @Test
+    fun sdkEcmReadFaultsKeepAdmissionDiagnosticsWithAndWithoutDebug() {
+        Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
+            val bridge = DiagnosticCasBridge()
+            val source = fixture.configureEcm(TsPid(0x123), bridge)
+            for ((index, debug) in listOf(true, false).withIndex()) {
+                ShadowLog.clear()
+                ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
+                fixture.sdkReadFaults(source, full = false)
+                fixture.sdkReadFaults(source, full = true)
+                check(fixture.ingest.inputDeliveryLossCount == 5 * (index + 1))
+                check(bridge.calls == 0)
+                val logs = ecmLogs()
+                if (!debug) {
+                    check(logs.isEmpty())
+                } else {
+                    check(logs.size == 10)
+                    for (accepted in listOf(true, false)) {
+                        for (status in listOf("MALFORMED", "OVERSIZED", "INCOMPLETE_DRAIN")) {
+                            check(logs.count { "accepted=$accepted readStatus=$status" in it } == 1)
+                        }
+                        check(logs.count { "accepted=$accepted readStatus=READ_ERROR" in it } == 2)
+                    }
+                    for (entry in logs) {
+                        check(timestamp(entry, "readNs") <= timestamp(entry, "enqueueNs"))
+                        check(timestamp(entry, "enqueueNs") <= timestamp(entry, "decisionNs"))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun retiredEcmHandleAndNewGenericFilterDoNotReportEcmDelivery() {
         Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
             val pid = TsPid(0x123)
@@ -325,6 +357,54 @@ class TunerSectionSourceDiagnosticTest {
                     ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, length),
                 )
             invoke("handleSectionFilterEvent", source.filter, event, source.handle)
+        }
+
+        fun sdkReadFaults(
+            source: Source,
+            full: Boolean,
+        ) {
+            val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+            val permits = if (full) slots.availablePermits() else 0
+            if (full) check(permits > 0 && slots.tryAcquire(permits))
+            try {
+                sdkEvent(source, 0, ByteArray(0))
+                sdkEvent(source, 1, ByteArray(0))
+                sdkEvent(source, 1, byteArrayOf(0x82.toByte()), failRead = true)
+                sdkEvent(source, 4097, ByteArray(4097))
+                sdkEvent(source, 4097, ByteArray(0))
+                executor.submitControl {}.get(5, TimeUnit.SECONDS)
+            } finally {
+                slots.release(permits)
+            }
+            awaitData()
+        }
+
+        private fun sdkEvent(
+            source: Source,
+            length: Long,
+            bytes: ByteArray,
+            failRead: Boolean = false,
+        ) {
+            val boundary = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(source.filter)
+            boundary.offer(bytes)
+            if (failRead) boundary.afterRead = { _, _ -> error("read failure") }
+            try {
+                val event =
+                    ReflectionHelpers.callConstructor(
+                        SectionEvent::class.java,
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, length),
+                    )
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    source.filter,
+                    "onFilterEvent",
+                    ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+                )
+            } finally {
+                boundary.afterRead = null
+            }
         }
 
         fun deliver(

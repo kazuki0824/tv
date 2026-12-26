@@ -1755,6 +1755,8 @@ class TunerController(
                     postOnControllerData(
                         handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.MALFORMED) },
+                        onAdmission =
+                            ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), SectionReadFault.MALFORMED.name),
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionMalformedDrop(pid, "dataLength=$length")
@@ -1769,6 +1771,7 @@ class TunerController(
                     postOnControllerData(
                         handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = fault) },
+                        onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), fault.name),
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionOversizedDrop(pid, length)
@@ -1802,6 +1805,8 @@ class TunerController(
                 postOnControllerData(
                     handle,
                     onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.READ_ERROR) },
+                    onAdmission =
+                        ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), SectionReadFault.READ_ERROR.name),
                 ) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                     recordSectionReadError(
@@ -1841,7 +1846,7 @@ class TunerController(
         pid: TsPid,
         generation: Long,
         readNs: Long?,
-        decision: SectionFilterPolicy.ReadDecision,
+        readStatus: String,
     ): ((Boolean, Long, Long) -> Unit)? =
         readNs?.let { receivedNs ->
             { accepted, enqueueNs, decisionNs ->
@@ -1849,7 +1854,7 @@ class TunerController(
                     LogTags.TIS,
                     "ECM_FILTER_DELIVERY sessionId=$tvInputSessionId tuneGeneration=$generation " +
                         "pid=${pid.value} readNs=$receivedNs enqueueNs=$enqueueNs decisionNs=$decisionNs " +
-                        "accepted=$accepted readStatus=$decision",
+                        "accepted=$accepted readStatus=$readStatus",
                 )
             }
         }
@@ -1874,7 +1879,7 @@ class TunerController(
                 handle = handle,
                 section = input,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, sectionReadFault(decision)) },
-                onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadNs, decision),
+                onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadNs, decision.name),
             ) {
                 if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                 when (decision) {
