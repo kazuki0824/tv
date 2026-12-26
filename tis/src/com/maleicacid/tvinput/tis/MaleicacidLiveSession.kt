@@ -1614,29 +1614,14 @@ class MaleicacidLiveSession(
         authority: CurrentProgramRatingResolver.EitAuthority,
         programs: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
     ): ContentAccessDecision {
-        val mayAwaitSchedule =
-            when (authority) {
-                CurrentProgramRatingResolver.EitAuthority.Unconfirmed -> {
-                    true
-                }
-
-                CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast -> {
-                    ratingSet.source == CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM
-                }
-
-                else -> {
-                    false
-                }
-            }
         val pending =
-            if (mayAwaitSchedule && programs != null) {
+            programs?.let {
                 currentProgramRatingResolver.unpublishedScheduleRating(
                     ratingSet,
-                    programs.events,
+                    it.events,
                     currentRatingProfile,
+                    authority,
                 )
-            } else {
-                null
             }
         // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。
         // 異なる放送回では旧回の一時解除を使用しない。

@@ -348,15 +348,21 @@ class CurrentProgramRatingResolver internal constructor(
         current: CurrentProgramRatingSet,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
+        authority: EitAuthority = EitAuthority.Unconfirmed,
     ): CurrentProgramRatingSet? {
+        val mayAwaitSchedule =
+            authority == EitAuthority.Unconfirmed ||
+                (authority == EitAuthority.PfNotBroadcast && current.source == Source.TV_PROVIDER_CURRENT_PROGRAM)
+        if (!mayAwaitSchedule) return null
         val nowMillis = System.currentTimeMillis()
         val scheduled = fromLatestEit(current.serviceKey, latestEvents, ratingProfile, nowMillis, pfNotBroadcast = true)
         // 同じ放送回の明示的な短縮で保存行が現在時刻を覆わなくなる場合だけ、未掲載の根拠にする。
-        if (current.shortenedBy(latestEvents, nowMillis)) {
-            return scheduled ?: unresolvedRatingFallback(current.serviceKey)
-        }
-        return scheduled?.takeIf {
-            !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it)
+        return if (current.shortenedBy(latestEvents, nowMillis)) {
+            scheduled ?: unresolvedRatingFallback(current.serviceKey)
+        } else {
+            scheduled?.takeIf {
+                !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it)
+            }
         }
     }
 

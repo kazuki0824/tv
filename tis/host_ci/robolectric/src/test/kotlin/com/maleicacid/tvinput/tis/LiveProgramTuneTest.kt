@@ -690,7 +690,10 @@ class LiveProgramTuneTest {
         val shortened = original.copy(durationMillis = 780_000L, source = original.source.copy(version = 1))
         val facts =
             full.semanticFactsByServiceKey.getValue(key).let {
-                it.copy(eitPresentFollowing = pfBroadcast, smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+                it.copy(
+                    eitPresentFollowing = pfBroadcast,
+                    smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS),
+                )
             }
         val snapshot =
             full.copy(
