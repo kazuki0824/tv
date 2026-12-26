@@ -3963,6 +3963,12 @@ mod tests {
         collector.set_discovery_profile(DiscoveryProfile::IsdbT);
         collector.push_section(0, &pat);
         collector.push_section(0x100, &pmt);
+        let mut trailing = nit(&[0xfe, 2, 3, 0], &[]);
+        trailing.push(0);
+        let (changed, malformed) =
+            collector.push_section_at_with_diagnostics(0x10, &trailing, std::time::Instant::now());
+        assert!(!changed && malformed);
+        assert!(!ready(&collector));
         let no_smd = nit(&[], &[]);
         assert!(collector.push_section_at(0x10, &no_smd, std::time::Instant::now()));
         assert!(collector.has_complete_actual_section(0x10, &no_smd));
