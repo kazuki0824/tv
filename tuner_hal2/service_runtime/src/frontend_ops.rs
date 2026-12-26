@@ -49,10 +49,11 @@ pub struct FrontendWorkerTerminalEvent {
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
     cleanup_succeeded: bool,
+    terminal_diagnostic_receipt: std::sync::Arc<std::sync::OnceLock<()>>,
 }
 
 impl FrontendWorkerTerminalEvent {
-    pub const fn new(
+    pub fn new(
         frontend_id: i32,
         owner_generation: u64,
         worker_kind: FrontendWorkerKind,
@@ -65,7 +66,16 @@ impl FrontendWorkerTerminalEvent {
             worker_kind,
             terminal_result,
             cleanup_succeeded,
+            terminal_diagnostic_receipt: std::sync::Arc::default(),
         }
+    }
+
+    pub(crate) fn terminal_diagnostic_receipt(&self) -> std::sync::Arc<std::sync::OnceLock<()>> {
+        std::sync::Arc::clone(&self.terminal_diagnostic_receipt)
+    }
+
+    pub(crate) fn claim_terminal_diagnostic(&self) -> bool {
+        self.terminal_diagnostic_receipt.set(()).is_ok()
     }
 
     pub const fn frontend_id(&self) -> i32 {
@@ -133,19 +143,21 @@ impl FrontendWorkerTerminalEvent {
                 generation,
                 result,
                 exit,
+                terminal_diagnostic_receipt,
                 cleanup_result,
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                match (exit, result) {
+            } => Some(Self {
+                frontend_id: *frontend_id,
+                owner_generation: *generation,
+                worker_kind: *kind,
+                terminal_result: match (exit, result) {
                     (WorkerExit::PanicOrJoinFailure, _) => WorkerTerminalResult::PanicOrJoinFailure,
                     (_, Err(error)) => WorkerTerminalResult::RuntimeFailure(error.clone()),
                     (WorkerExit::StopRequested(_), Ok(())) => WorkerTerminalResult::StopRequested,
                     (_, Ok(())) => WorkerTerminalResult::Normal(()),
                 },
-                cleanup_result.is_ok(),
-            )),
+                cleanup_succeeded: cleanup_result.is_ok(),
+                terminal_diagnostic_receipt: std::sync::Arc::clone(terminal_diagnostic_receipt),
+            }),
         }
     }
 }
@@ -1146,6 +1158,7 @@ mod terminal_tests {
                 exit,
                 cleanup_result: result.clone(),
                 result,
+                terminal_diagnostic_receipt: std::sync::Arc::default(),
             };
             let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
             assert_eq!(event.frontend_id(), 1);

@@ -866,9 +866,14 @@ mod tests {
         };
 
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            for (stale, cleanup_fail) in
-                [(false, false), (false, true), (true, false), (true, true)]
-            {
+            for (stale, fence_after_accept, cleanup_fail) in [
+                (false, false, false),
+                (false, false, true),
+                (true, false, false),
+                (true, false, true),
+                (false, true, false),
+                (false, true, true),
+            ] {
                 let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
                 let worker_runtime = Arc::clone(&runtime);
                 let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
@@ -912,20 +917,21 @@ mod tests {
                         generation,
                         move |_ctx| {
                             let error = HalError::Unsupported("worker operation failure");
-                            let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
-                                &worker_runtime,
-                                FrontendWorkerTerminalEvent::new(
-                                    1_000_000,
-                                    generation,
-                                    kind,
-                                    WorkerTerminalResult::RuntimeFailure(error.clone()),
-                                    !cleanup_fail,
-                                ),
-                            )
-                            .unwrap();
+                            let event = FrontendWorkerTerminalEvent::new(
+                                1_000_000,
+                                generation,
+                                kind,
+                                WorkerTerminalResult::RuntimeFailure(error.clone()),
+                                !cleanup_fail,
+                            );
+                            let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
+                            let acceptance =
+                                FrontendTuneScanTxn::accept_worker_terminal(&worker_runtime, event)
+                                    .unwrap();
                             accepted_tx.send(acceptance).unwrap();
                             FrontendWorkerCompletion {
                                 result: Err(error),
+                                terminal_diagnostic_receipt,
                                 cleanup_result: if cleanup_fail {
                                     Err(HalError::Unsupported("worker cleanup failure"))
                                 } else {
@@ -951,15 +957,26 @@ mod tests {
                         FrontendWorkerTerminalEventAcceptance::Accepted
                     }
                 );
-                let snapshot = runtime
-                    .lock()
-                    .unwrap()
-                    .query()
-                    .frontend_runtime_snapshot(1_000_000)
-                    .unwrap();
-                if !stale {
-                    assert_eq!(snapshot.state, FrontendRuntimeState::Failed);
-                }
+                let snapshot = {
+                    let mut guard = runtime.lock().unwrap();
+                    if !stale {
+                        assert_eq!(
+                            guard
+                                .query()
+                                .frontend_runtime_snapshot(1_000_000)
+                                .unwrap()
+                                .state,
+                            FrontendRuntimeState::Failed
+                        );
+                    }
+                    if fence_after_accept {
+                        guard
+                            .frontend_txn()
+                            .fence_frontend_worker_replacement_generation(1_000_000, generation + 1)
+                            .unwrap();
+                    }
+                    guard.query().frontend_runtime_snapshot(1_000_000).unwrap()
+                };
                 let mut next = None;
                 for _ in 0..100 {
                     match runtime
@@ -984,15 +1001,13 @@ mod tests {
                     let after = guard.query().frontend_runtime_snapshot(1_000_000).unwrap();
                     assert_eq!(after.generation, snapshot.generation);
                     assert_eq!(after.state, snapshot.state);
-                    assert!(guard
-                        .frontend_worker_cleanup_diagnostics()
-                        .unwrap()
-                        .records()
-                        .iter()
-                        .any(|record| {
-                            record.public_error()
-                                == Some(&HalError::Unsupported("worker operation failure"))
-                        }));
+                    assert_eq!(
+                        guard.frontend_worker_cleanup_diagnostics().unwrap().records().iter()
+                            .filter(|record| {
+                                record.kind() == crate::frontend_worker_txn::FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+                                    && record.public_error() == Some(&HalError::Unsupported("worker operation failure"))
+                            }).count(), 1
+                    );
                     guard.frontend_txn().request_worker_stop_for_join(
                         1_000_000,
                         kind,
@@ -1004,6 +1019,18 @@ mod tests {
                     assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
                         generation: owner_generation, cleanup_result: Err(HalError::Unsupported("worker cleanup failure")), ..
                     } if owner_generation == generation));
+                    let guard = runtime.lock().unwrap();
+                    crate::frontend_worker_txn::record_reaped_frontend_operation_failure(
+                        &guard, &outcome,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        guard.frontend_worker_cleanup_diagnostics().unwrap().records().iter()
+                            .filter(|record| {
+                                record.kind() == crate::frontend_worker_txn::FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+                                    && record.public_error() == Some(&HalError::Unsupported("worker operation failure"))
+                            }).count(), 1
+                    );
                 } else {
                     assert_eq!(outcome, FrontendWorkerStopOutcome::NotRunning);
                 }
@@ -1407,6 +1434,7 @@ mod tests {
                     cancel_seen_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     maleicacid_tuner_hal2_device::FrontendWorkerCompletion {
+                        terminal_diagnostic_receipt: Arc::default(),
                         result: if fail {
                             Err(HalError::Unsupported("worker operation failure"))
                         } else {

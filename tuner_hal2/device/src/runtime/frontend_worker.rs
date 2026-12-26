@@ -54,6 +54,7 @@ pub enum FrontendWorkerStartError {
         generation: u64,
         exit: WorkerExit,
         error: HalError,
+        terminal_diagnostic_receipt: Arc<OnceLock<()>>,
     },
     SpawnFailed {
         error: HalError,
@@ -70,6 +71,8 @@ pub enum FrontendWorkerStartError {
 pub struct FrontendWorkerCompletion {
     pub result: Result<(), HalError>,
     pub cleanup_result: Result<(), HalError>,
+    // 操作終端の診断受付証跡は物理回収票の再取得・複製でも共有する。
+    pub terminal_diagnostic_receipt: Arc<OnceLock<()>>,
 }
 
 impl From<Result<(), HalError>> for FrontendWorkerCompletion {
@@ -78,6 +81,7 @@ impl From<Result<(), HalError>> for FrontendWorkerCompletion {
         Self {
             cleanup_result: result.clone(),
             result,
+            terminal_diagnostic_receipt: Arc::default(),
         }
     }
 }
@@ -111,6 +115,7 @@ pub enum FrontendWorkerStopOutcome {
         exit: WorkerExit,
         result: Result<(), HalError>,
         cleanup_result: Result<(), HalError>,
+        terminal_diagnostic_receipt: Arc<OnceLock<()>>,
     },
 }
 
@@ -129,6 +134,7 @@ impl FrontendWorkerStopOutcome {
                 exit: WorkerExit::Normal,
                 result: Ok(()),
                 cleanup_result: Ok(()),
+                terminal_diagnostic_receipt: Arc::default(),
             },
             Err(failure) => Self::BackendSubmitFailed {
                 frontend_id,
@@ -158,6 +164,7 @@ impl FrontendWorkerDetachedJoin {
             exit,
             result: completion.result,
             cleanup_result: completion.cleanup_result,
+            terminal_diagnostic_receipt: completion.terminal_diagnostic_receipt,
         }
     }
 
@@ -170,6 +177,7 @@ impl FrontendWorkerDetachedJoin {
             exit,
             result: completion.result,
             cleanup_result: completion.cleanup_result,
+            terminal_diagnostic_receipt: completion.terminal_diagnostic_receipt,
         })
     }
 
@@ -344,6 +352,7 @@ fn cleanup_authority_failure(
         exit,
         result: Err(error.clone()),
         cleanup_result: Err(error),
+        terminal_diagnostic_receipt: Arc::default(),
     }
 }
 
@@ -1039,6 +1048,7 @@ impl FrontendWorkerRegistry {
                     FrontendWorkerCompletion {
                         result: Ok(()),
                         cleanup_result: Ok(()),
+                        ..
                     },
                     _exit,
                 )) => {
@@ -1059,6 +1069,8 @@ impl FrontendWorkerRegistry {
                                 "frontend worker completion mismatch",
                             )
                         });
+                    let terminal_diagnostic_receipt =
+                        Arc::clone(&completion.terminal_diagnostic_receipt);
                     slot.pending_completed = Some((completion, exit));
                     return Err(FrontendWorkerStartError::CompletedFailurePending {
                         frontend_id,
@@ -1066,6 +1078,7 @@ impl FrontendWorkerRegistry {
                         generation,
                         exit,
                         error,
+                        terminal_diagnostic_receipt,
                     });
                 }
                 None => {
@@ -1411,6 +1424,7 @@ impl FrontendWorkerRegistry {
             exit,
             result: completion.result,
             cleanup_result: completion.cleanup_result,
+            terminal_diagnostic_receipt: completion.terminal_diagnostic_receipt,
         })
     }
 
@@ -1433,6 +1447,7 @@ impl FrontendWorkerRegistry {
                     FrontendWorkerCompletion {
                         result: Ok(()),
                         cleanup_result: Ok(()),
+                        ..
                     },
                     _exit,
                 )) => Some(*key),
@@ -1511,6 +1526,7 @@ mod tests {
                     FrontendWorkerCompletion {
                         result: Err(error),
                         cleanup_result: Ok(()),
+                        terminal_diagnostic_receipt: Arc::default(),
                     }
                 })
                 .unwrap();
@@ -2337,6 +2353,7 @@ mod tests {
                 generation: 12,
                 exit,
                 error: error.clone(),
+                terminal_diagnostic_receipt: Arc::default(),
             })
         );
         assert_eq!(
@@ -2348,6 +2365,7 @@ mod tests {
                 exit,
                 result: Err(error.clone()),
                 cleanup_result: Err(error),
+                terminal_diagnostic_receipt: Arc::default(),
             })
         );
     }

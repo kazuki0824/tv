@@ -157,16 +157,15 @@ fn finish_frontend_worker_execution(
         Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
     };
     let cleanup_proof = cleanup_proof.unwrap_or_else(|| result.clone());
-    let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
-        runtime,
-        FrontendWorkerTerminalEvent::new(
-            ctx.frontend_id(),
-            ctx.generation(),
-            ctx.kind(),
-            terminal_result,
-            cleanup_proof.is_ok(),
-        ),
+    let event = FrontendWorkerTerminalEvent::new(
+        ctx.frontend_id(),
+        ctx.generation(),
+        ctx.kind(),
+        terminal_result,
+        cleanup_proof.is_ok(),
     );
+    let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
+    let acceptance = FrontendTuneScanTxn::accept_worker_terminal(runtime, event);
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
@@ -188,6 +187,7 @@ fn finish_frontend_worker_execution(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
+        terminal_diagnostic_receipt,
     }
 }
 
@@ -1953,6 +1953,7 @@ fn map_frontend_worker_start_error(
             generation,
             exit,
             error,
+            terminal_diagnostic_receipt,
         } => {
             let outcome = FrontendWorkerStopOutcome::Completed {
                 frontend_id,
@@ -1961,8 +1962,12 @@ fn map_frontend_worker_start_error(
                 exit,
                 result: Err(error.clone()),
                 cleanup_result: Err(error.clone()),
+                terminal_diagnostic_receipt,
             };
             if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
+                if !event.claim_terminal_diagnostic() {
+                    return error;
+                }
                 if let Some((category, _)) = WorkerFailureClassifier::classify_terminal(
                     event.into_terminal_result(),
                     "frontend worker previous failure is pending",
@@ -2141,6 +2146,7 @@ fn frontend_worker_body_completion(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
+        terminal_diagnostic_receipt: Arc::default(),
     }
 }
 
@@ -4537,6 +4543,9 @@ pub(crate) fn record_reaped_frontend_operation_failure(
         return Ok(());
     };
     if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
+        if !event.claim_terminal_diagnostic() {
+            return Ok(());
+        }
         if let Some((category, error)) = WorkerFailureClassifier::classify_terminal(
             event.into_terminal_result(),
             "frontend worker completed with operation failure",
@@ -9134,6 +9143,7 @@ mod scan_contract_tests {
                 generation: 12,
                 exit,
                 error: error.clone(),
+                terminal_diagnostic_receipt: Arc::default(),
             },
         );
         assert_eq!(mapped, error);

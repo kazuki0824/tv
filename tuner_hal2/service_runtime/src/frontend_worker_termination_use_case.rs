@@ -30,6 +30,8 @@ impl FrontendWorkerTerminationUseCase {
             return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
         }
 
+        let record_terminal = event.claim_terminal_diagnostic();
+
         let frontend_id = event.frontend_id();
         let owner_generation = event.owner_generation();
         let worker_kind = event.worker_kind();
@@ -39,17 +41,22 @@ impl FrontendWorkerTerminationUseCase {
         )
         .into_failure();
 
-        if let Some((category, error)) = terminal_failure.as_ref() {
-            // 診断store失敗はcounterへ残るが、正本state受理やcleanup資源寿命へ昇格させない。
-            let _diagnostic_result = record_frontend_worker_terminal_failure(
-                runtime,
-                frontend_id,
-                worker_kind,
-                owner_generation,
-                *category,
-                error.clone(),
-            );
+        if record_terminal {
+            if let Some((category, error)) = terminal_failure.as_ref() {
+                // 診断store失敗はcounterへ残るが、正本state受理やcleanup資源寿命へ昇格させない。
+                let _diagnostic_result = record_frontend_worker_terminal_failure(
+                    runtime,
+                    frontend_id,
+                    worker_kind,
+                    owner_generation,
+                    *category,
+                    error.clone(),
+                );
+            }
         }
+
+        // 診断を先に受け取った経路があっても、現行操作の状態更新を省かない。
+        // 状態更新の一回性は従来どおり現在世代とTuning/Scanningの判定で保つ。
 
         if matches!(
             snapshot.state,
