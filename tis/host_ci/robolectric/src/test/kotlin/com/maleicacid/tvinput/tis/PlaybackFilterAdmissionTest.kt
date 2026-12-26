@@ -1619,13 +1619,13 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
-    fun codecInputAvailabilityInsideAFilterBatchPreventsArtificialFortyEightSampleOverflow() {
+    fun codecInputAvailabilityInsideAFilterBatchPreventsArtificialVideoOverflow() {
         Fixture().use { fixture ->
             fixture.decoder(videoKind = PlaybackPipeline.VideoCodecKind.MPEG2)
             val codec = fixture.attachCodec(videoKind = PlaybackPipeline.VideoCodecKind.MPEG2)
-            val filter = fixture.avFilter(false)
+            val filter = fixture.avFilter(false, videoKind = PlaybackPipeline.VideoCodecKind.MPEG2)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
-            val samples = List(49) { mappedMediaEvent() }
+            val samples = List(65) { mappedMediaEvent() }
             Shadow.extract<NativeMediaEvent>(samples.first()).onBlockRead = {
                 // Codecの公開callbackをAndroid標準の非同期配送で発火する。
                 // ownerが次eventの予算判定に入る前に、index到着を確認する。
@@ -1652,13 +1652,79 @@ class PlaybackFilterAdmissionTest {
             deliver(filter, samples.toTypedArray())
             fixture.drain()
             assertEquals(0L, fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
-            assertEquals(48, fixture.pendingEvents(false).size)
+            assertEquals(64, fixture.pendingEvents(false).size)
             assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
             assertTrue(fixture.unavailable.isEmpty())
             assertTrue(fixture.failures.isEmpty())
             assertEquals(0, Shadow.extract<NativeFilter>(filter).closes)
             fixture.pipeline.stop()
             samples.forEach { assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases) }
+        }
+    }
+
+    @Test
+    fun mpeg2BurstDrainsInOrderWithoutChangingGeneration() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            val codec = fixture.attachCodec(videoKind = kind)
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val samples = List(64) { mappedMediaEvent(pts90k = (it + 1L) * 3_003L) }
+            deliver(filter, samples.toTypedArray())
+            fixture.drain()
+            assertEquals(samples, fixture.pendingEvents(false))
+
+            // 返却されたindexを使い回し、先頭から順に元のblockを渡す。投入中の1件はまだ解放しない。
+            val native = Shadow.extract<NativeCodec>(codec)
+            postCodecCallback(codec, 1, 0, null)
+            assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+            for (sample in samples) {
+                fixture.drain()
+                val event = Shadow.extract<NativeMediaEvent>(sample)
+                assertTrue(native.lastInputBlock === event.block)
+                assertEquals(0, event.releases)
+                returnCodecInputAndAwaitEventRelease(codec, sample)
+            }
+            fixture.drain()
+            assertEquals(64L, fixture.progress().count(PlaybackDataPathProgress.Stage.CODEC_INPUT, false))
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertTrue(fixture.unavailable.isEmpty())
+            fixture.pipeline.stop()
+            samples.forEach { assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases) }
+        }
+    }
+
+    @Test
+    fun configuredMpeg2StopsAtEitherPendingLimit() {
+        // 同じ長さのpayloadを共有しても、別々のMediaEventの保持量として加算する。
+        val large = ByteArray(6 * 1024 * 1024)
+        checkMpeg2PendingLimit(List(6) { mappedMediaEvent(large) }, byteLimit = true)
+        checkMpeg2PendingLimit(List(64) { mappedMediaEvent() }, byteLimit = false)
+    }
+
+    private fun checkMpeg2PendingLimit(
+        accepted: List<MediaEvent>,
+        byteLimit: Boolean,
+    ) {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            fixture.attachCodec(videoKind = kind)
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            val filter = fixture.avFilter(false, videoKind = kind)
+            for (event in accepted) {
+                deliver(filter, event)
+                fixture.drain()
+            }
+            assertEquals(accepted, fixture.pendingEvents(false))
+            val extra = mappedMediaEvent()
+            deliver(filter, extra)
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.COMPRESSED_INPUT_LOSS, failure.reason)
+            assertTrue(failure.detail.contains("sampleLimitExceeded=${!byteLimit}"))
+            assertTrue(failure.detail.contains("byteLimitExceeded=$byteLimit"))
+            fixture.assertStoppedVideo(decoder, filter, accepted + extra)
         }
     }
 

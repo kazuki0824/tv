@@ -4,6 +4,11 @@
 - `tis/Android.bp` の端末試験 `MaleicacidTvInputAcceptanceTests` に `tests/device/**/*.kt` を追加し、ホスト試験は従来どおり `tests/src` を対象とする。`kotlin-quality-ci.yml` で端末試験の両globと各Kotlinファイルのビルド所有者を確認する。
 - 製品Soongと実機での試験結果・残数は未確認。
 
+# 2026-12-26 構成済み映像の未投入件数を共通化
+
+- MPEG-2は構成後の保持件数だけを48件から既存の映像共通上限64件へ変更した。構成前・単一event・合計byteの上限、投入中の課金、超過時の停止は維持する。
+- PlaybackFilterAdmissionTestで同じ再生世代での順次投入と件数・byteの両境界を検査し、CI期待件数を88件から90件に更新した。製品Soongと実波での滞留・再生成頻度は未確認。
+
 # 2026-12-26 映像出力待ちとCodec入力投入を分離
 
 - 映像入力専用の直列workerを使い、shadowで出力のnative呼出しが戻る前にTISが入力呼出しへ配送できることと回収通知後の未実行入力抑止を同じCodecで検査する。停止時の借用保護と解放時の両worker終了も確認対象とする。
