@@ -388,22 +388,22 @@ impl TunerServiceRuntime {
             if is_filter_fmq_payload {
                 self.packet_delivery_failure_totals.record(diagnostic);
             }
-            let (recorded_unix_us, frontend_input) = *input_sample.get_or_insert_with(|| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
-                (now, packet.map(crate::FrontendPacketHeader::from_validated))
-            });
-            self.packet_pipeline_diagnostics.push(
+            self.packet_pipeline_diagnostics.push_with(|| {
+                let (recorded_unix_us, frontend_input) = *input_sample.get_or_insert_with(|| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .and_then(|elapsed| u64::try_from(elapsed.as_micros()).ok());
+                    (now, packet.map(crate::FrontendPacketHeader::from_validated))
+                });
                 crate::diagnostics::PacketPipelineDiagnosticRecord {
                     demux_id,
                     demux_generation,
                     diagnostic: diagnostic.clone(),
                     recorded_unix_us,
                     frontend_input,
-                },
-            );
+                }
+            });
         }
         let records = self
             .registry
