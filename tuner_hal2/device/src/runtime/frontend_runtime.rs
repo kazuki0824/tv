@@ -548,7 +548,6 @@ impl FrontendRuntime {
         generation: u64,
         reader: FrontendLiveReaderDescriptor,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation
             || self.live_reader_descriptor.is_some()
@@ -559,7 +558,7 @@ impl FrontendRuntime {
                 "scan commit requires the matching fenced frontend generation",
             ));
         }
-        let session = FrontendScanSession::start(generation, scan_request, candidates)?;
+        let session = FrontendScanSession::start(generation, scan_request)?;
         self.live_reader_descriptor = Some(reader);
         self.active_tune_request = None;
         self.scan_session = Some(session);
@@ -893,7 +892,6 @@ impl FrontendRuntime {
         &mut self,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation {
             return Err(HalError::internal(
@@ -901,7 +899,7 @@ impl FrontendRuntime {
                 "scan session generation must match frontend runtime generation",
             ));
         }
-        let session = FrontendScanSession::start(generation, scan_request, candidates)?;
+        let session = FrontendScanSession::start(generation, scan_request)?;
         self.mark_scanning(generation);
         self.scan_session = Some(session);
         Ok(())
@@ -1008,14 +1006,11 @@ impl FrontendRuntime {
         Ok(())
     }
 
-    pub fn advance_scan_session_after_candidate(
-        &mut self,
-        generation: u64,
-    ) -> Result<bool, HalError> {
+    pub fn complete_scan_session(&mut self, generation: u64) -> Result<(), HalError> {
         if !self.should_accept_terminal_event(generation) {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
-                "stale scan session candidate generation cannot be advanced",
+                "stale scan session generation cannot complete",
             ));
         }
         let Some(session) = self.scan_session.as_mut() else {
@@ -1030,17 +1025,16 @@ impl FrontendRuntime {
                 "active scan session generation mismatch",
             ));
         }
-        let has_next = session.advance_after_candidate()?.is_some();
+        session.ensure_running()?;
+        session.complete();
         self.set_signal_state(FrontendSignalState::Unknown);
-        if !has_next {
-            self.record_terminal_event(FrontendTerminalEvent {
-                generation,
-                kind: FrontendTerminalEventKind::ScanEnd,
-                reason: FrontendTerminalEventReason::End,
-            });
-            self.state = FrontendRuntimeState::Idle;
-        }
-        Ok(has_next)
+        self.record_terminal_event(FrontendTerminalEvent {
+            generation,
+            kind: FrontendTerminalEventKind::ScanEnd,
+            reason: FrontendTerminalEventReason::End,
+        });
+        self.state = FrontendRuntimeState::Idle;
+        Ok(())
     }
 
     pub fn mark_scan_session_locked_reported(&mut self, generation: u64) -> Result<(), HalError> {
@@ -1073,7 +1067,6 @@ impl FrontendRuntime {
         &mut self,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let previous_generation = self.generation;
         let is_matching_continuation = self.scan_session.as_ref().is_some_and(|session| {
@@ -1092,7 +1085,7 @@ impl FrontendRuntime {
             FrontendWorkerCancelReason::SupersededByNewRequest,
         )?;
         self.commit_generation(generation)?;
-        self.begin_scan_session(generation, scan_request, candidates)?;
+        self.begin_scan_session(generation, scan_request)?;
         let session = self.scan_session.as_mut().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -1115,7 +1108,6 @@ impl FrontendRuntime {
         &mut self,
         generation: u64,
         scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         if generation != self.generation
             || !self.scan_session.as_ref().is_some_and(|session| {
@@ -1128,7 +1120,7 @@ impl FrontendRuntime {
                 "fenced scan continuation requires the matching locked-report session",
             ));
         }
-        let mut session = FrontendScanSession::start(generation, scan_request, candidates)?;
+        let mut session = FrontendScanSession::start(generation, scan_request)?;
         session.complete();
         self.scan_session = Some(session);
         self.record_terminal_event(FrontendTerminalEvent {
@@ -1665,7 +1657,7 @@ mod tests {
                 errno: 5,
             };
             let rollback_failure = BackendTuneRollbackFailure {
-                step: crate::BackendTuneRollbackStep::RollbackRestorePreviousState,
+                step: crate::BackendTuneRollbackStep::RollbackStopStreaming,
                 error: HalError::IoctlFailed {
                     backend: if backend == FrontendBackendKind::Px4CharDevice {
                         "px4"
@@ -1709,7 +1701,7 @@ mod tests {
                 rollback_succeeded: false,
                 step: Some(BackendTuneStep::ApplyChannel),
                 rollback_failure: Some(BackendTuneRollbackFailure {
-                    step: crate::BackendTuneRollbackStep::RollbackRestorePreviousState,
+                    step: crate::BackendTuneRollbackStep::RollbackStopStreaming,
                     error: HalError::cleanup_failed("rollback", "secondary"),
                 }),
             };
@@ -1842,7 +1834,7 @@ mod tests {
         assert!(runtime.record_stream_id_list(1, vec![0x4030]).is_err());
         runtime.record_stream_id_list(2, vec![0x4030]).unwrap();
         assert_eq!(runtime.stream_id_list(), Some(&[0x4030][..]));
-        runtime.advance_scan_session_after_candidate(2).ok();
+        runtime.complete_scan_session(2).ok();
     }
 
     #[test]
@@ -1943,8 +1935,7 @@ mod tests {
                 (
                     maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                     request.clone()
-                ),
-                vec![request]
+                )
             )
             .is_err());
     }
@@ -2046,7 +2037,6 @@ mod tests {
                     maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                     request.clone(),
                 ),
-                vec![request],
             )
             .unwrap();
         runtime
