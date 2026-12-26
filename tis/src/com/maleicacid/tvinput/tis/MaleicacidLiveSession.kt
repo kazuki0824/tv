@@ -920,6 +920,8 @@ class MaleicacidLiveSession(
             casResult.diagnostics
                 .filter { it.state == CasController.State.ERROR }
                 .map { "${it.errorCode}:system=${it.caSystemId}:pid=${it.pid?.value}" }
+        // 再取得したSI/CASが準備済みなら、その局で不要になった旧PIDの再試行義務も終了する。
+        if (casErrors.isEmpty() && (!decision.requiresCas || casLinkageReady)) retryPendingPids = emptySet()
         val casUnavailableReason = casGateUnavailableReason(decision, casLinkageReady, casErrors.isNotEmpty())
         if (casUnavailableReason != null) {
             tracePlaybackGate(
