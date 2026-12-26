@@ -541,7 +541,7 @@ class PlaybackFilterAdmissionTest {
                             generation,
                             PlaybackPipeline.PlaybackUnavailableReason.FIRST_FRAME_TIMEOUT,
                             "初回映像停止を注入",
-                            null,
+                            emptyList<Any>(),
                         )
                     }
                     retry.advanceClock(0L)
@@ -3746,9 +3746,13 @@ class PlaybackFilterAdmissionTest {
         verifyRenderWithQueuedInput(reclaimSecond = true)
         verifyRenderWithQueuedInput(reclaimSecond = false, callbackReclaim = true)
         verifyRenderAfterInputStateFailure(codecException(-19, 0), callbackFirst = true, expected = renderFailed)
-        verifyRenderAfterInputStateFailure(codecException(-19, 0), callbackFirst = false, expected = fatal)
+        verifyRenderAfterInputStateFailure(codecException(-19, 0), callbackFirst = false, expected = renderFailed)
         verifyRenderAfterInputStateFailure(null, callbackFirst = true, expected = fatal)
+        verifyRenderAfterInputStateFailure(null, callbackFirst = false, expected = fatal)
+        verifyRenderAfterInputStateFailure(codecException(-13, 0), callbackFirst = false, expected = fatal)
         verifyRenderAfterInputStateFailure(codecException(reclaimed, 0), callbackFirst = true, expected = resourcesReclaimed)
+        verifyRenderAfterInputStateFailure(codecException(reclaimed, 0), callbackFirst = false, expected = resourcesReclaimed)
+        verifyUnstartedRenderAfterInputStateFailure()
         verifyAsyncReclaimBeforeOwner(reclaimAudio = false)
         verifyAsyncReclaimBeforeOwner(reclaimAudio = true)
         verifyAudioReclaimDuringFailure()
@@ -3868,8 +3872,51 @@ class PlaybackFilterAdmissionTest {
                 assertEquals(7L, failure.generation)
                 assertEquals(1, sampleShadow.releases)
                 assertEquals(1, native.decoderReleases)
+                if (!callbackFirst) {
+                    // 描画回収・停止通知の後に、旧Codecから遅着したUNKNOWN_ERRORも実際に届ける。
+                    deliverRenderErrorCallback(fixture, codec, Int.MIN_VALUE)
+                    fixture.drain()
+                    assertEquals(failure, fixture.unavailable.single())
+                }
             } finally {
                 renderResume.countDown()
+            }
+        }
+    }
+
+    private fun verifyUnstartedRenderAfterInputStateFailure() {
+        Fixture().use { fixture ->
+            fixture.decoder()
+            val codec = fixture.attachCodec()
+            val native = Shadow.extract<NativeCodec>(codec)
+            val sync = MediaSync()
+            val nativeSync = Shadow.extract<PlaybackMediaSyncReleaseTest.NativeMediaSync>(sync)
+            ReflectionHelpers.setField(fixture.pipeline, "mediaSync", sync)
+            val renderHandler = ReflectionHelpers.getField<Handler>(fixture.pipeline, "videoRenderHandler")
+            assertTrue(renderHandler.post { check(nativeSync.workerGate.await(15, TimeUnit.SECONDS)) })
+            val sample = mappedMediaEvent()
+            native.onInputQueue = { throw IllegalStateException("Codecが実行状態にありません") }
+            var discarded = 0
+            native.onDiscard = {
+                discarded++
+                throw codecException(-19, 0)
+            }
+            try {
+                postCodecCallback(codec, 2, 0, MediaCodec.BufferInfo().apply { set(0, 1, 0L, 0) })
+                awaitHandler(ReflectionHelpers.getField(fixture.pipeline, "codecCallbackHandler"))
+                fixture.drain()
+                deliver(fixture.avFilter(false), sample)
+                postCodecCallback(codec, 1, 0, null)
+                assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                // 未開始の描画は停止時flushでworkerへ進み、非描画返却だけを実行する。
+                assertEquals(1, discarded)
+                assertEquals(1L, native.outputReleased.count)
+                assertEquals(PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR, fixture.unavailable.single().reason)
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(sample).releases)
+                assertEquals(1, native.decoderReleases)
+            } finally {
+                nativeSync.workerGate.countDown()
             }
         }
     }
@@ -4929,7 +4976,7 @@ class PlaybackFilterAdmissionTest {
                     if (audio) {
                         invoke("handleAudioFailure", reason, detail, true)
                     } else {
-                        invoke("failPlayback", 7L, reason, detail, null)
+                        invoke("failPlayback", 7L, reason, detail, emptyList<Any>())
                     }
                 }
             }
@@ -5024,7 +5071,7 @@ class PlaybackFilterAdmissionTest {
         @Suppress("SpreadOperator")
         fun invoke(
             name: String,
-            vararg arguments: Any?,
+            vararg arguments: Any,
         ): Any? =
             PlaybackPipeline::class.java.declaredMethods
                 .single { it.name == name || it.name.startsWith("$name-") }

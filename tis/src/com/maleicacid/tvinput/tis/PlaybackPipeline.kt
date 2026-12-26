@@ -185,6 +185,10 @@ class PlaybackPipeline(
         @Volatile
         var startedNs: Long? = null
         var finishedNs: Long = 0L
+
+        // 停止時の非描画返却とは区別する。workerが描画呼出し直前に設定する。
+        @Volatile
+        var renderAttempted: Boolean = false
     }
 
     private data class CodecInputCallback(
@@ -738,7 +742,7 @@ class PlaybackPipeline(
         generation: Long,
         reason: PlaybackUnavailableReason,
         detail: String,
-        deferredRender: RenderSubmission? = null,
+        startedRenders: List<RenderSubmission> = emptyList(),
     ) {
         if (generation != playbackGeneration) return
         // 資源解放前の累計と所有状態を残す。採取完了を待たず既存の停止へ進む。
@@ -753,7 +757,11 @@ class PlaybackPipeline(
             stopOnPlaybackExecutor()
             // Workerの完了や停止中に判明した回収を、元の再生世代へ通知する。
             val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
-            val renderError = deferredRender?.completed?.getNow(null) as? MediaCodec.CodecException
+            val renderError =
+                startedRenders.firstNotNullOfOrNull { submission ->
+                    (submission.completed.getNow(null) as? MediaCodec.CodecException)
+                        ?.takeIf { it.errorCode == CODEC_RENDER_NO_INIT }
+                }
             val failure =
                 when {
                     reclaimed != null -> {
@@ -764,7 +772,7 @@ class PlaybackPipeline(
                         )
                     }
 
-                    renderError?.errorCode == CODEC_RENDER_NO_INIT -> {
+                    renderError != null -> {
                         PlaybackUnavailable(
                             PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
                             renderError.diagnosticInfo,
@@ -3175,10 +3183,10 @@ class PlaybackPipeline(
                 return
             }
             if (error is VideoInputStateFailure) {
-                // Surface喪失通知の後に入力が状態例外を返した場合、停止時に対応する描画結果を確認する。
-                val deferredRender = renderSubmissions.firstOrNull { it.deferredFatal != null }
-                if (deferredRender != null) {
-                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_CODEC_ERROR, error.message.orEmpty(), deferredRender)
+                // UNKNOWN_ERRORの配送順に依存せず、同一Codecで開始済みの描画だけを停止時に照合する。
+                val startedRenders = renderSubmissions.filter { it.codec === codec && it.renderAttempted }
+                if (startedRenders.isNotEmpty()) {
+                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_CODEC_ERROR, error.message.orEmpty(), startedRenders)
                     return
                 }
             }
@@ -3248,6 +3256,7 @@ class PlaybackPipeline(
                                 if (renderStopping.get()) {
                                     codec.releaseOutputBuffer(index, false)
                                 } else {
+                                    submission.renderAttempted = true
                                     codec.releaseOutputBuffer(index, presentationTimeUs * 1_000L)
                                 }
                             }
