@@ -18,8 +18,8 @@ internal class EpgPublicationPolicy {
     private data class VersionBounds(
         val version: Int,
         val acquisitionSequence: Long,
-        val current: Pair<Long, Long>?,
-        val previous: Pair<Long, Long>?,
+        val current: List<Pair<Long, Long>>,
+        val previous: List<Pair<Long, Long>>,
     )
 
     private val observedBounds = linkedMapOf<ServiceKey, Map<TsPid, VersionBounds>>()
@@ -58,14 +58,13 @@ internal class EpgPublicationPolicy {
             if (!complete || !current.all(::preservesIdentity)) return@forEach
             val keys = current.map(::identity).toSet()
             authoritative[key] = keys
-            val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
-            val bounds = unionBounds(ranges)
-            if (bounds != null) {
+            val ranges = bySource.values.flatMap { it.current + it.previous }
+            for ((startMillis, endMillis) in unionBounds(ranges)) {
                 windows +=
                     AribEpgUpdateWindow(
                         serviceKey = key,
-                        windowStartMillis = bounds.first,
-                        windowEndMillis = bounds.second,
+                        windowStartMillis = startMillis,
+                        windowEndMillis = endMillis,
                         validProgramStableIdentities = keys.toList().sorted(),
                         deletionAuthoritative = true,
                     )
@@ -216,16 +215,25 @@ internal class EpgPublicationPolicy {
                 if (!EpgSectionPolicy.isComplete(profile, table) || !events.all(::preservesIdentity)) {
                     return@mapNotNull prior?.let { table.pid to it }
                 }
-                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }
+                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }.orEmpty()
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
                 table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
             }.toMap()
     }
 
-    private fun unionBounds(ranges: List<Pair<Long, Long>>): Pair<Long, Long>? =
-        ranges.takeIf { it.isNotEmpty() }?.let {
-            it.minOf { range -> range.first } to it.maxOf { range -> range.second }
+    // 版内・版間ともに空白を削除根拠に変えず、重なるか隣接する区間だけを結合する。
+    private fun unionBounds(ranges: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for (range in ranges.sortedBy { it.first }) {
+            val prior = merged.lastOrNull()
+            if (prior != null && range.first <= prior.second) {
+                merged[merged.lastIndex] = prior.first to maxOf(prior.second, range.second)
+            } else {
+                merged += range
+            }
         }
+        return merged
+    }
 
     companion object {
         private const val EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID = 0x4e

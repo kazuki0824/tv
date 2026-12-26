@@ -740,6 +740,8 @@ class NativeAribSiParserCasDiscoveryTest {
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
         verifyUnannouncedEitRequiresReacquisition()
         verifyStoppedScheduleKeepsActualPfHistory()
+        verifyPfSectionsKeepDisjointIntervals(0x12)
+        verifyPfSectionsKeepDisjointIntervals(0x13)
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -820,10 +822,50 @@ class NativeAribSiParserCasDiscoveryTest {
             sdt[13] = 0xf1
             check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
             val updated = parser.takeProgramPublishSnapshot()
-            val window = updated.updateWindows.single()
+            val windows = updated.updateWindows
             check(updated.eitInstances.none { it.tableId == 0x50 })
-            check(window.deletionAuthoritative && window.windowStartMillis == initial.windowStartMillis)
-            check(window.windowEndMillis - window.windowStartMillis == 5_400_000L)
+            check(windows.all { it.deletionAuthoritative })
+            check(
+                windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                    listOf(
+                        initial.windowStartMillis to initial.windowEndMillis,
+                        (initial.windowStartMillis + 3_600_000L) to (initial.windowEndMillis + 3_600_000L),
+                    ),
+            )
+        }
+    }
+
+    private fun verifyPfSectionsKeepDisjointIntervals(nextHour: Int) {
+        // 実際のCRC付き同版p/f・同一PIDを受信し、現在と次番組の間隔だけを変える。
+        NativeAribSiParser().use { parser ->
+            announcePfLayers(parser, 4)
+            val present =
+                eitWithDescriptors(emptyList()).apply {
+                    this[7] = 1
+                    this[22] = 0x20
+                }
+            val following =
+                present.copyOf().apply {
+                    this[6] = 1
+                    this[15] = 0x35
+                    this[18] = nextHour
+                    this[19] = if (nextHour == 0x12) 0x20 else 0
+                    this[22] = 0x10
+                }
+            check(parser.ingestSection(TsPid.EIT, section(present)) == SiStatus.OK)
+            check(parser.takeProgramPublishSnapshot().updateWindows.isEmpty())
+            check(parser.ingestSection(TsPid.EIT, section(following)) == SiStatus.OK)
+            val snapshot = parser.takeProgramPublishSnapshot()
+            val start = snapshot.events.single { it.eventId == 0x1234 }.startTimeMillis
+            val expected =
+                if (nextHour == 0x12) {
+                    listOf(start to start + 1_800_000L)
+                } else {
+                    listOf(start to start + 1_200_000L, start + 3_600_000L to start + 4_200_000L)
+                }
+            check(snapshot.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected)
+            check(snapshot.updateWindows.all { it.deletionAuthoritative })
+            check(snapshot.updateWindows.all { it.validProgramStableIdentities.size == 2 })
         }
     }
 

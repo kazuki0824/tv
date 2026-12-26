@@ -2011,8 +2011,13 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(high.copy(version = revised.source.version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             )
-        check(after.windows.single().windowStartMillis == prior.startTimeMillis)
-        check(after.windows.single().windowEndMillis == revised.startTimeMillis + revised.durationMillis)
+        check(
+            after.windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                listOf(
+                    prior.startTimeMillis to prior.startTimeMillis + prior.durationMillis,
+                    revised.startTimeMillis to revised.startTimeMillis + revised.durationMillis,
+                ),
+        )
         check(after.authoritativeProgramKeysByService.keys == setOf(key))
     }
 
@@ -2188,13 +2193,80 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(complete.copy(version = version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             ).windows
-            .single()
-        check(publish(1, 1000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        val third = publish(3, 3000)
-        check(third.windowStartMillis == 2000L && third.windowEndMillis == 3100L)
+            .map { it.windowStartMillis to it.windowEndMillis }
+        check(publish(1, 1000) == listOf(1000L to 1100L))
+        val second = listOf(1000L to 1100L, 2000L to 2100L)
+        check(publish(2, 2000) == second)
+        check(publish(2, 2000) == second)
+        val third = listOf(2000L to 2100L, 3000L to 3100L)
         check(publish(3, 3000) == third)
+        check(publish(3, 3000) == third)
+        verifyPfDeletionPreservesGapProgram()
+    }
+
+    private fun verifyPfDeletionPreservesGapProgram() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        check(
+            writer
+                .upsertChannels(
+                    listOf(
+                        ChannelRecord(
+                            key,
+                            1,
+                            "101",
+                            "試験局",
+                            FrequencyHz(473_142_857L),
+                            casFactsCanonicalJson = testCasFacts(),
+                        ),
+                    ),
+                ).failures
+                .isEmpty(),
+        )
+        val start = 1_700_000_000_000L
+
+        fun schedule(
+            id: Int,
+            minute: Int,
+        ) = program(key).copy(
+            eventId = id,
+            stableIdentity = ProviderDataBridge.buildProgramKey(key, id),
+            startTimeMillis = start + minute * 60_000L,
+            durationMillis = 600_000L,
+            source = program(key).source.copy(tableId = 0x50),
+        )
+        check(writer.upsertPrograms(listOf(schedule(105, 40), schedule(106, 10))).failures.isEmpty())
+        val present = aribEvent().copy(durationMillis = 1_200_000L, source = aribEvent().source.copy(version = 1))
+        val following =
+            present.copy(
+                eventId = 2,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 2),
+                startTimeMillis = start + 3_600_000L,
+                durationMillis = 600_000L,
+                source = present.source.copy(sectionNumber = 1),
+            )
+        val facts = mapOf(key to semanticFacts().copy(eitLayerFlags = 4))
+        val projected =
+            EpgPublicationPolicy().project(
+                SiDiscoveryProfile.ISDB_T,
+                listOf(present, following),
+                listOf(eitInstance(key)),
+                facts,
+            )
+        val result =
+            ProgramPublishCoordinator(writer).publishWithUpdates(
+                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                allPrograms = EventModelMapper().toProgramRecords(projected.events, SiDiscoveryProfile.ISDB_T, facts),
+                updateWindows = projected.windows.map(ProgramPublishCoordinator::EpgUpdateWindow),
+                allowedServiceKeys = setOf(key),
+            )
+        check(result.failures.isEmpty())
+        check(result.deleted == 1)
+        check(
+            store.programs.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet() == setOf(1, 2, 105),
+        )
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
