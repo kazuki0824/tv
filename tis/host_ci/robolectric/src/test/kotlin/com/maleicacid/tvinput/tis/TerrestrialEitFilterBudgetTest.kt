@@ -299,14 +299,22 @@ class TerrestrialEitFilterBudgetTest {
             sdk.sectionFilterCount = 16
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(tuner, "sectionFilters")
             var otherDemux = 9
+            var openAttempts = 0
             sdk.sectionFilterCapacityReached = {
+                openAttempts++
                 otherDemux + filters.values.sumOf { it.size } >= sdk.sectionFilterCount
             }
             val pat = filters.getValue(TsPid.PAT).single()
             deliver(tuner, pat, PAT_TWO)
             val first = filters.getValue(TsPid(0x101)).single()
             check(TsPid(0x102) !in filters)
+            val attemptsBeforeRecovery = openAttempts
             otherDemux = 0
+            for (malformed in malformedPatTwo) {
+                deliver(tuner, pat, malformed)
+                check(TsPid(0x102) !in filters)
+                check(openAttempts == attemptsBeforeRecovery)
+            }
             deliver(tuner, pat, PAT_TWO)
             check(filters.getValue(TsPid(0x101)).single() === first)
             check(TsPid(0x102) in filters)
@@ -332,6 +340,11 @@ class TerrestrialEitFilterBudgetTest {
             check(TsPid(0x102) !in filters && TsPid.EIT !in filters)
             val attemptsBeforeRecovery = openAttempts
             otherDemux = 0
+            for (malformed in malformedPatTwo) {
+                deliver(tuner, pat, malformed)
+                check(TsPid(0x102) !in filters)
+                check(openAttempts == attemptsBeforeRecovery)
+            }
             deliver(tuner, pat, PAT_TWO)
             check(openAttempts == attemptsBeforeRecovery + 1)
             check(filters.getValue(TsPid(0x101)).single() === first)
@@ -542,6 +555,14 @@ class TerrestrialEitFilterBudgetTest {
             "00b02d0011c100000001e1010002e1020003e1030004e1040005e105" +
                 "0006e1060007e1070008e1080009e109579f4b87"
         private const val PAT_TWO = "00b0110011c300000001e1010002e102831b8492"
+
+        // CRCは正常だが、単一sectionの規定を満たさないPAT。
+        private val malformedPatTwo =
+            listOf(
+                "00b0110011c300010001e1010002e102711b2ef4",
+                "00b0110011c301010001e1010002e102f18b8e93",
+                "00b0110011c301000001e1010002e102038b24f5",
+            )
         private const val SDT_TEN =
             "42f03e0011c100000022ff0001ff80000002ff80000003ff80000004ff800000" +
                 "05ff80000006ff80000007ff80000008ff80000009ff8000000aff800059ae4775"

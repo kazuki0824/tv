@@ -1580,7 +1580,7 @@ pub enum CurrentPatPmtPid {
     Current { pid: Option<i32> },
 }
 
-fn valid_arib_pat(section: &[u8]) -> bool {
+pub fn valid_arib_pat(section: &[u8]) -> bool {
     // PATはlong section形式の0/0の1セクション。program loopは4バイト単位。
     section.len() >= 12
         && section[1] & 0x80 != 0
@@ -1630,7 +1630,36 @@ impl ServiceDiscoveryCollector {
             return true;
         }
         let total = self.section_storage();
-        total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1
+        let projected = (total.0 - old.0 + new.0, total.1 - old.1 + new.1);
+        if projected.0 <= limits.0 && projected.1 <= limits.1 {
+            return true;
+        }
+        // 採用するPAT改版で退役するPMTは、置換後の保持量に含めない。
+        let Some(header) = parse_section_header(section) else {
+            return false;
+        };
+        if pid != 0
+            || header.table_id != 0
+            || !valid_arib_pat(section)
+            || !valid_current_section(section)
+            || !self.accepts_section_version(pid, section, now)
+            || !self.section_version_changed(pid, section, now)
+        {
+            return false;
+        }
+        let Some(tsid) = header.table_id_extension else {
+            return false;
+        };
+        let retained = self.retained_pmts_after_pat(tsid, section);
+        let retired = self
+            .section_trackers
+            .iter()
+            .filter(|((pmt_pid, table_id, sid, _), _)| {
+                *table_id == 0x02 && !retained.contains(&(*sid, *pmt_pid))
+            })
+            .map(|(_, tracker)| tracker.storage())
+            .fold((0, 0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
+        projected.0 - retired.0 <= limits.0 && projected.1 - retired.1 <= limits.1
     }
 
     pub fn section_storage(&self) -> (usize, usize) {
@@ -2428,6 +2457,12 @@ impl ServiceDiscoveryCollector {
         self.sdt_actual_transport_scopes.iter().cloned().collect()
     }
 
+    fn retained_pmts_after_pat(&self, tsid: u16, section: &[u8]) -> BTreeSet<(u16, u16)> {
+        pat_program_associations(section)
+            .filter(|(sid, pid)| self.engine.pat_programs.get(&(tsid, *sid)) == Some(pid))
+            .collect()
+    }
+
     fn invalidate_changed_table(&mut self, pid: u16, section: &[u8]) {
         let Some(header) = parse_section_header(section) else {
             return;
@@ -2443,11 +2478,7 @@ impl ServiceDiscoveryCollector {
         match (pid, header.table_id) {
             (0x0000, 0x00) => {
                 // 0/0の新PATに同じSID・PIDがある場合のみ、同じTSのPMTの版と受理内容を保持する。
-                let retained: BTreeSet<(u16, u16)> = pat_program_associations(section)
-                    .filter(|(sid, pid)| {
-                        self.engine.pat_programs.get(&(table_extension, *sid)) == Some(pid)
-                    })
-                    .collect();
+                let retained = self.retained_pmts_after_pat(table_extension, section);
                 self.section_trackers.retain(|(pid, table, sid, _), _| {
                     *table != 0x02 || retained.contains(&(*sid, *pid))
                 });
@@ -4617,6 +4648,58 @@ mod tests {
         let snapshot = collector.state().snapshot;
         assert_eq!(snapshot.services[0].pmt_pid, Some(0x102));
         assert!(!snapshot.services[0].pmt_parsed);
+    }
+
+    #[test]
+    fn pat_replacement_admission_accounts_for_only_retired_pmts() {
+        let initial_pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let now = std::time::Instant::now();
+        for (primary_pid, expected) in [(2, (20, 1)), (0, (41, 2))] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            assert!(collector.push_section_at(0, &initial_pat, now));
+            assert!(collector.push_section_at(0x100, &pmt, now));
+            assert_eq!(collector.section_storage(), (37, 2));
+            let replacement = section_with_crc(vec![
+                0,
+                0xb0,
+                17,
+                0,
+                0x11,
+                0xc3,
+                0,
+                0,
+                0,
+                1,
+                0xe1,
+                primary_pid,
+                0,
+                2,
+                0xe1,
+                3,
+            ]);
+            assert_eq!(
+                collector.admits_section_at(0, &replacement, now, (37, 2)),
+                primary_pid == 2,
+            );
+            assert!(collector.admits_section_at(0, &replacement, now, expected));
+            assert!(!collector.admits_section_at(
+                0,
+                &replacement,
+                now,
+                (expected.0 - 1, expected.1),
+            ));
+            assert!(!collector.admits_section_at(
+                0,
+                &replacement,
+                now,
+                (expected.0, expected.1 - 1),
+            ));
+            assert!(collector.push_section_at(0, &replacement, now));
+            assert_eq!(collector.section_storage(), expected);
+        }
     }
 
     #[test]

@@ -85,6 +85,7 @@ enum InvalidSectionReason {
     Length,
     Clock,
     Crc,
+    PatShape,
 }
 
 impl InvalidSectionReason {
@@ -97,6 +98,10 @@ impl InvalidSectionReason {
             Self::Length => ("SECTION_LENGTH_MISMATCH", "section長が入力長と一致しません"),
             Self::Clock => ("BROADCAST_CLOCK_INVALID", "放送時刻sectionが不正です"),
             Self::Crc => ("SECTION_CRC_MISMATCH", "section CRCが一致しません"),
+            Self::PatShape => (
+                "PAT_STRUCTURE_INVALID",
+                "PATの単一section形式またはprogram loop長が不正です",
+            ),
         };
         ParserDiagnosticDto {
             code: code.to_string(),
@@ -223,6 +228,11 @@ impl ParserState {
             if header.syntax && !section_crc_valid_with_header(section, &header) {
                 self.last_status = STATUS_INVALID_SECTION;
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
+                return STATUS_INVALID_SECTION;
+            }
+            if pid == 0 && table_id == 0 && !service_discovery::valid_arib_pat(section) {
+                self.last_status = STATUS_INVALID_SECTION;
+                self.invalid_section_reason = Some(InvalidSectionReason::PatShape);
                 return STATUS_INVALID_SECTION;
             }
             // 不正descriptor loopは診断付き入力として扱い、意味解析前に
@@ -2227,6 +2237,47 @@ mod tests {
         assert_eq!(state.ingest_section(0x0000, &pat), STATUS_OK);
         assert_eq!(state.sections_seen, 1);
         assert_eq!(state.snapshot().services.len(), 0);
+    }
+
+    #[test]
+    fn malformed_pat_does_not_count_as_normal_retransmission() {
+        let body = vec![0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0];
+        let good = section_with_crc(body.clone());
+        let mut state = ParserState::default();
+        let mut malformed = Vec::new();
+        for (number, last) in [(0, 1), (1, 1), (1, 0)] {
+            let mut bytes = body.clone();
+            bytes[6] = number;
+            bytes[7] = last;
+            malformed.push(section_with_crc(bytes));
+        }
+        let mut short_syntax = body.clone();
+        short_syntax[1] &= 0x7f;
+        malformed.push(section_with_crc(short_syntax));
+        for length in 1..=3 {
+            let mut bytes = body.clone();
+            bytes[2] += length;
+            bytes.extend(std::iter::repeat(0).take(usize::from(length)));
+            malformed.push(section_with_crc(bytes));
+        }
+        for section in &malformed {
+            assert_eq!(state.ingest_section(0, section), STATUS_INVALID_SECTION);
+            assert!(state.collector.pmt_pids_for_section_filters().is_empty());
+        }
+        assert_eq!(state.ingest_section(0, &good), STATUS_OK);
+        for section in &malformed {
+            assert_eq!(state.ingest_section(0, section), STATUS_INVALID_SECTION);
+            assert!(build_bulk_snapshot(&mut state)
+                .parser_diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "PAT_STRUCTURE_INVALID"));
+            assert_eq!(state.collector.pmt_pids_for_section_filters(), [0x100]);
+        }
+        assert_eq!(state.ingest_section(0, &good), STATUS_OK);
+        assert!(!build_bulk_snapshot(&mut state)
+            .parser_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "PAT_STRUCTURE_INVALID"));
     }
 
     #[test]

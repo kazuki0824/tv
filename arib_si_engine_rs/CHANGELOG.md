@@ -114,8 +114,8 @@
 # 2026-12-19 現在の完全PATから対象サービスのPMT PIDを照会
 
 - PATのsection syntax indicatorが0の入力を採用せず、既存の先行PMT Filterを維持する。
-- 分割PATとprogram loopの端数は版交替前に除外する。PIDが競合するSIDとNULL PIDでは先行候補を返さず、後続の正常な0/0で復帰することをホスト試験で検査する。
-- PAT改版で同一TS・SID・PMT PIDに残る表の版と内容を保持する。解析済みPMTの派生情報が失効した場合だけ、同版同内容の再送で一度復元する。不正PMTの再送、旧版・差16・同版矛盾、PID変更、前進版を区別する。
+- 分割PATとprogram loopの端数は版交替前に除外し、section syntax indicatorが不正なものと合わせてJNIのINVALID_SECTIONおよびPAT_STRUCTURE_INVALID診断へ反映する。採用するPAT改版で退役するPMTの保持量は上限判定から差し引く。PIDが競合するSIDとNULL PIDでは先行候補を返さず、後続の正常な0/0で復帰することをホスト試験で検査する。
+- PAT改版で同一TS・SID・PMT PIDに残る表の版と内容を保持する。解析済みPMTの派生情報が失効した場合だけ、既存のSID・PID対応と解析済み根拠に従い同版同内容の再送で一度復元する。不正PMTの再送、旧版・差16・同版矛盾、PID変更、前進版を区別する。
 - `CurrentPatPmtPid` の生成とJNI・Kotlinへの公開、設計書、`complete_pat_identifies_pmt_by_transport_and_service` の対照を更新した。PAT改版で失効したPMTは同版の再送で再取得できる。PMTの改版では所属確定前もPID・SIDで旧CA診断を退役させる。
 - 同一TSでのPMT Filter先行取得用に、受理済みの版とTSID・SIDを照合する。未完成や別TS、PIDが別SIDに残る条件は候補なしとし、採用されなかった旧版PATは現在の対応を失効させない。
 
