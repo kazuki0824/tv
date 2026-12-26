@@ -82,7 +82,8 @@ jobs:
                   'name: "MaleicacidTvInput"',
                   'srcs: ["src/**/*.kt"]',
                   'name: "MaleicacidTvInputAcceptanceTests"',
-                  'srcs: ["tests/src/**/*.kt"]',
+                  '"tests/src/**/*.kt"',
+                  '"tests/device/**/*.kt"',
               ),
               "tis/arib_parental_rating/Android.bp": (
                   'name: "AribContentRatings"',
@@ -150,7 +151,7 @@ jobs:
           mapfile -t sources < <(jq -r '.[]' <<<"$FILES_JSON")
           for source in "${sources[@]}"; do
             case "$source" in
-              tis/src/*.kt|tis/tests/src/*.kt|\
+              tis/src/*.kt|tis/tests/src/*.kt|tis/tests/device/*.kt|\
               tis/arib_parental_rating/src/*.kt|tis/arib_parental_rating/tests/src/*.kt|\
               tis/host_ci/kotlin/*.kt|\
               tis/host_ci/robolectric/src/test/kotlin/*.kt|\

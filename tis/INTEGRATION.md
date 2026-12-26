@@ -261,6 +261,18 @@ m MaleicacidTvInput
 
 patchを適用した構成の実機ではprivate listenerのJava/JNI/native型接続と、`DESIGN_JA.md`がExact modeに要求する観測を確認する。TIS host CIはstock APIでの静的compileとrepository内契約を確認するものであり、このplatform patchのnative実行時確認を代替しない。未パッチ構成では公開Codec callbackを近似Compatibilityとして使用する。利用不能なprivate callbackだけを理由に正常視聴を停止させず、最終出力の厳密な継続監視は表明しない。未パッチ構成のruntime結果をExact modeの確認結果として扱わない。これらは任意patchを採用する製品の統合・検証gateなので`future_work/r53`へ重複配置しない。
 
+## MediaSyncの解放試験（#334）
+
+LineageOS 22.1のframeworks/avに対する循環参照と待機解除の修正、およびframeworks/baseのJNI解放処理からその待機解除を呼ぶ修正は、[android_device_maleicacid_androidtv_tools #33](https://github.com/kazuki0824/android_device_maleicacid_androidtv_tools/pull/33) が提供する。同修正を含むtoolsの `get_android_qcow2.sh` では、`patches/lineage-22.1/apply_patches.sh` が同じディレクトリの `frameworks_av_mediasync_listener_lifetime.patch` を診断パッチの直後に適用し、続けて `frameworks_base_mediasync_listener_lifetime.patch` を適用する。ビルドログの `MediaSync listener lifetime` と `MediaSync release lifetime` がともに `APPLIED` または `PRESENT` であることを確認する。
+
+libstagefrightとJNIの変更を含むシステムイメージで起動し、この試験を含むtvのツリーから次を実行する。
+
+```bash
+atest MaleicacidTvInputAcceptanceTests:com.maleicacid.tvinput.tis.MediaSyncLifetimeTest
+```
+
+MediaSyncとAudioTrackを1組ずつ、出力接続を維持した正常解放、事前の出力切断、接続したまま`SurfaceTexture.release()`で出力consumerを破棄してからの解放の各経路で独立に48回生成・解放し、全回で初期化が成功することを確認する。別の端末試験ではAudioTrackを接続したrate 0のMediaSyncへ実際に入力Surfaceからframeを配送し、buffer返却待ちの入力呼出しがflushなしのreleaseで完了し、AudioTrackのJava側のreleaseも完了することを確認する。待機中の入力を解放したケースのnative Track残数は端末試験単独では直接計測しない。実放送では選局・復旧を繰り返し、再生停止後にMediaSyncの生成数と破棄数の差、およびAudioFlingerの当該UIDのTrack残数が累積しないことも確認する。
+
 ## 黒画面・停止不能・旧映像の診断採取
 
 通常の理由ログは、再生不能理由・圧縮入力欠落・Codec error・停止段階を識別する。control待機超過時のowner Java stackはnative内部の待機相手を示さない。旧映像の所属世代を調べる場合も、Compatibility通知を最終表示の証拠にしてはならない。この節の採取は診断専用であり、再生期限・容量・回復方針を変更しない。
@@ -386,7 +398,7 @@ atest \
   MaleicacidTvInputAcceptanceTests
 ```
 
-`maleicacid_arib_si_engine_rs_test` は `arib_si_engine_rs/src/lib.rs` を試験用 crate として使う。`libmaleicacid_arib_caption_jni_test` は `tis/arib_caption_jni/src/lib.rs` を試験用 crate として使う。`MaleicacidTvInputAcceptanceTests` は `tis/tests/src/**/*.kt` と `tis/tests/assets` を確認対象とする。
+`maleicacid_arib_si_engine_rs_test` は `arib_si_engine_rs/src/lib.rs` を試験用 crate として使う。`libmaleicacid_arib_caption_jni_test` は `tis/arib_caption_jni/src/lib.rs` を試験用 crate として使う。`MaleicacidTvInputAcceptanceTests` は `tis/tests/src/**/*.kt`、端末専用の `tis/tests/device/**/*.kt` と `tis/tests/assets` を確認対象とする。
 
 ### 実TS結合試験のホストCI接続設計
 
