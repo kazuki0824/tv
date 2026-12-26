@@ -169,11 +169,11 @@ jobs:
             arib_si_engine_rs/testdata/descriptor_diagnostic_v1/malformed_length.json \
             tis/tests/assets/descriptor_diagnostic_v1/malformed_length.json
           cmp \
-            arib_si_engine_rs/testdata/program_provider_data_v1/minimal_clear_program.json \
-            tis/tests/assets/program_provider_data_v1/minimal_clear_program.json
+            arib_si_engine_rs/testdata/program_provider_data_v2/minimal_clear_program.json \
+            tis/tests/assets/program_provider_data_v2/minimal_clear_program.json
           cmp \
-            arib_si_engine_rs/testdata/program_provider_data_v1/unsupported_codec_program.json \
-            tis/tests/assets/program_provider_data_v1/unsupported_codec_program.json
+            arib_si_engine_rs/testdata/program_provider_data_v2/unsupported_codec_program.json \
+            tis/tests/assets/program_provider_data_v2/unsupported_codec_program.json
           cmp \
-            arib_si_engine_rs/testdata/provider_data_boundary_v1/cases.json \
-            tis/tests/assets/provider_data_boundary_v1/cases.json
+            arib_si_engine_rs/testdata/provider_data_boundary/cases.json \
+            tis/tests/assets/provider_data_boundary/cases.json
