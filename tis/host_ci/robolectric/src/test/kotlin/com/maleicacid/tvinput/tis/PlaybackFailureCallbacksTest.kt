@@ -1472,7 +1472,7 @@ class PlaybackFailureCallbacksTest {
 
                     MaleicacidLiveSession::class.java -> {
                         MaleicacidLiveSession(context, context, "failure-test", "failure-test").also {
-                            resources += AutoCloseable { it.onRelease() }
+                            resources += AutoCloseable { it.releaseAndAwait() }
                             resources += ReflectionHelpers.getField<TunerController>(it, "tunerController")
                             val engine =
                                 ReflectionHelpers.getField<AribSiEngine>(it, "aribSiEngine")
