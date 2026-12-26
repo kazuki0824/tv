@@ -1420,6 +1420,10 @@ impl ServiceDiscoveryEngine {
         let onid = u16::from_be_bytes([section[8], section[9]]);
         let body_end = 3 + section_len(section) - 4;
         let mut cursor = 11usize;
+        // 局のない正常sectionでも、固定欄で観測したTSを保持する。
+        if body_end == cursor {
+            self.transport_entry_mut(tsid, onid);
+        }
         while cursor + 5 <= body_end {
             let service_id = u16::from_be_bytes([section[cursor], section[cursor + 1]]);
             let running_status = (section[cursor + 3] >> 5) & 0x07;
@@ -4575,38 +4579,99 @@ mod tests {
         second[11] = (second.len() - 12) as u8;
         second[2] = (second.len() + 1) as u8;
         let second = section_with_crc(second);
-        for empty_first in [false, true] {
+        for previously_observed in [false, true] {
+            for empty_first in [false, true] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.set_discovery_profile(DiscoveryProfile::Bs);
+                for (pid, section) in [
+                    (0, &pat),
+                    (0x100, &pmt),
+                    (0x10, &actual_nit),
+                    (0x11, &actual_sdt),
+                    (0x11, &other0),
+                ] {
+                    collector.push_section(pid, section);
+                }
+                if previously_observed {
+                    collector.push_section(0x11, &other1);
+                }
+                collector.push_section(0x10, &second);
+                if empty_first {
+                    collector.push_section(0x11, &empty_new);
+                }
+                collector.push_section(0x10, &first);
+                if !empty_first {
+                    collector.push_section(0x11, &empty_new);
+                }
+                let state = collector.state();
+                assert!(
+                    !state.is_complete(),
+                    "previous={previously_observed} empty_first={empty_first}"
+                );
+                assert!(state.table_requirements.iter().any(|row| {
+                    row.component == "SDT-other"
+                        && row.original_network_id == Some(0x7fe0)
+                        && row.transport_stream_id == Some(0x7fe1)
+                        && row.required
+                        && !row.complete
+                }));
+                assert!(state.snapshot.transports.iter().any(|ts| {
+                    ts.original_network_id == 0x7fe0
+                        && ts.transport_stream_id == 0x7fe1
+                        && ts.services.is_empty()
+                }));
+                collector.push_section(0x11, &final_new);
+                assert!(
+                    collector.state().is_complete(),
+                    "previous={previously_observed} empty_first={empty_first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_sdt_observes_transport_without_inventing_services() {
+        let now = std::time::Instant::now();
+        for table_id in [0x42, 0x46] {
+            let make = |version: u8, number, last| {
+                section_with_crc(vec![
+                    table_id,
+                    0xf0,
+                    0x0c,
+                    0,
+                    0x11,
+                    0xc1 | (version << 1),
+                    number,
+                    last,
+                    0,
+                    4,
+                    0xff,
+                ])
+            };
+            let first = make(1, 0, 1);
+            let mut malformed = first[..first.len() - 4].to_vec();
+            malformed[2] = 0x0d;
+            malformed.push(0);
+            let malformed = section_with_crc(malformed);
             let mut collector = ServiceDiscoveryCollector::default();
-            collector.set_discovery_profile(DiscoveryProfile::Bs);
-            for (pid, section) in [
-                (0, &pat),
-                (0x100, &pmt),
-                (0x10, &actual_nit),
-                (0x11, &actual_sdt),
-                (0x11, &other0),
-                (0x11, &other1),
-                (0x10, &second),
-            ] {
-                collector.push_section(pid, section);
-            }
-            if empty_first {
-                collector.push_section(0x11, &empty_new);
-            }
-            collector.push_section(0x10, &first);
-            if !empty_first {
-                collector.push_section(0x11, &empty_new);
-            }
+            assert!(!collector.push_section_at(0x11, &malformed, now));
+            assert!(collector.state().snapshot.transports.is_empty());
+            assert!(collector.push_section_at(0x11, &first, now));
+            assert!(!collector.push_section_at(0x11, &first, now));
+            assert!(!collector.push_section_at(0x11, &make(0, 0, 0), now));
             let state = collector.state();
-            assert!(!state.is_complete(), "empty_first={empty_first}");
-            assert!(state.table_requirements.iter().any(|row| {
-                row.component == "SDT-other"
-                    && row.original_network_id == Some(0x7fe0)
-                    && row.transport_stream_id == Some(0x7fe1)
-                    && row.required
-                    && !row.complete
-            }));
-            collector.push_section(0x11, &final_new);
-            assert!(collector.state().is_complete(), "empty_first={empty_first}");
+            assert_eq!(state.snapshot.transports.len(), 1);
+            let transport = &state.snapshot.transports[0];
+            assert_eq!(
+                (transport.transport_stream_id, transport.original_network_id),
+                (0x11, 4)
+            );
+            assert!(transport.services.is_empty());
+            assert!(state.snapshot.services.is_empty());
+            assert!(!collector.table_complete_for_extension_scope(0x11, table_id, 0x11, 4));
+            assert!(collector.push_section_at(0x11, &make(1, 1, 1), now));
+            assert!(collector.table_complete_for_extension_scope(0x11, table_id, 0x11, 4));
+            assert!(collector.state().snapshot.services.is_empty());
         }
     }
 
