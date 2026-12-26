@@ -280,6 +280,23 @@ class PlaybackSurfaceWaitTest {
             ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine").reset()
             ReflectionHelpers.getField<SectionIngestController>(session, "sectionIngestController").resetForTune()
             prepareCaptionPmtUpdates(session, controller, channel, pmtPid, audioOnly = true)
+            // 再選局済みのPMT購読には、PID集合だけでなく開始済みfilterの所有が必要。
+            // AVのnative開始は行わず、section handleの公開契約だけをfixtureで満たす。
+            val handles =
+                ReflectionHelpers.getField<MutableMap<TsPid, TunerController.SectionFilterHandle>>(
+                    controller,
+                    "sectionFilterHandles",
+                )
+            handles[pmtPid] =
+                object : TunerController.SectionFilterHandle {
+                    override val pid = pmtPid
+                    override var isOpen = true
+
+                    override fun close() {
+                        isOpen = false
+                        handles.remove(pid)
+                    }
+                }
             set(controller, "tuneGeneration", generation)
             owner.executeControl {
                 ReflectionHelpers.callInstanceMethod<Unit>(
@@ -315,6 +332,13 @@ class PlaybackSurfaceWaitTest {
         }
         awaitSession(session)
         awaitSession(session)
+        check(controller.unopenedSectionPids(setOf(pmtPid)).isEmpty())
+        check(
+            ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot").services.any {
+                it.serviceKey ==
+                    channel.serviceKey
+            },
+        )
         if (retireBeforeManagement) {
             check(subtitleIntent(session)?.input !== current)
         } else {
