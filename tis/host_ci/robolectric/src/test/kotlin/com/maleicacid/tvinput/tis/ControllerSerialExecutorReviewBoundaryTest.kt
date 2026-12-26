@@ -35,6 +35,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                     Long::class.javaPrimitiveType,
                     LiveSection::class.java,
                     Function0::class.java,
+                    Function3::class.java,
                     Function0::class.java,
                 ).apply { isAccessible = true }
         try {
@@ -48,7 +49,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, 0L, LiveSection.OTHER, { Unit }, { Unit })
+                        dataCall.invoke(controller, 0L, LiveSection.OTHER, { Unit }, null, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -188,6 +189,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
+                ReflectionHelpers.ClassParameter.from(Function3::class.java, null),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
             )
         }

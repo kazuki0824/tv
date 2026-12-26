@@ -5,10 +5,15 @@ package com.maleicacid.tvinput.tis
 
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.SectionEvent
+import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribSiEngine
+import com.maleicacid.tvinput.aribsi.CaMetadata
+import com.maleicacid.tvinput.aribsi.CaMetadataSource
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.WellKnownSectionPid
 import com.maleicacid.tvinput.common.FrequencyHz
+import com.maleicacid.tvinput.common.LogTags
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.tis.TunerController.SectionFilterHandle
@@ -18,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -46,6 +52,109 @@ class TunerSectionSourceDiagnosticTest {
 
     @Test
     fun oldGenerationCannotIncrementInputDeliveryLoss() = checkDeliveryLoss(retune = true)
+
+    @Test
+    fun ecmDiagnosticFollowsFilterRoleAndDoesNotChangeAdmissionOrDispatch() {
+        Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
+            val ecmPid = TsPid(0x123)
+            val otherPid = TsPid(0x124)
+            val bridge = DiagnosticCasBridge()
+            val preexisting = fixture.open(ecmPid)
+            val source = fixture.configureEcm(ecmPid, bridge)
+            // 既存handleがECM用途へ再利用される場合にも同じsourceへ帰属する。
+            check(source.filter === preexisting.filter)
+            val unrelated = fixture.open(otherPid)
+            for ((index, debug) in listOf(true, false).withIndex()) {
+                ShadowLog.clear()
+                ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
+                fixture.deliver(unrelated, tableId = 0x82)
+                fixture.deliver(source, tableId = 0x82)
+                fixture.deliver(source, read = 1, expected = 2, tableId = 0x82)
+                fixture.deliver(source, read = 0, expected = 2, tableId = 0x82)
+                fixture.awaitData()
+                check(bridge.calls == index + 1)
+                fixture.rejectData(source)
+                fixture.rejectData(source, read = 1, expected = 2)
+                fixture.rejectData(source, read = 0, expected = 2)
+                check(fixture.ingest.inputDeliveryLossCount == 3 * (index + 1))
+                fixture.checkReadCounts(errors = 2 * (index + 1), short = 2 * (index + 1), pid = ecmPid)
+                check(bridge.calls == index + 1)
+                if (debug) verifyEcmLogs(source.generation) else check(ecmLogs().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun retiredEcmHandleAndNewGenericFilterDoNotReportEcmDelivery() {
+        Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
+            val pid = TsPid(0x123)
+            val bridge = DiagnosticCasBridge()
+            val source = fixture.configureEcm(pid, bridge)
+            // ECM要求を退役させ、同じPIDを別用途として取得し直す。
+            val generic = fixture.retireEcmAndOpen(pid)
+            check(generic.filter !== source.filter)
+            ShadowLog.clear()
+            ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+            fixture.deliver(source, tableId = 0x82)
+            fixture.deliver(generic, tableId = 0x82)
+            fixture.awaitData()
+            check(ecmLogs().isEmpty())
+            check(bridge.calls == 0)
+        }
+    }
+
+    private fun verifyEcmLogs(generation: Long) {
+        val logs = ecmLogs()
+        check(logs.size == 7)
+        val deliveries = logs.filter { it.startsWith("ECM_FILTER_DELIVERY ") }
+        for (accepted in listOf(true, false)) {
+            for (status in listOf("INGEST", "SHORT_READ", "READ_ERROR")) {
+                check(deliveries.count { "accepted=$accepted readStatus=$status" in it } == 1)
+            }
+        }
+        val receipt = deliveries.single { "accepted=true readStatus=INGEST" in it }
+        val processed = logs.single { it.startsWith("ECM_DISPATCH_COMPLETE ") }
+        for (log in logs) {
+            check("sessionId=ecm-diagnostic tuneGeneration=$generation pid=291 " in log)
+        }
+        for (entry in deliveries) {
+            check(timestamp(entry, "readNs") <= timestamp(entry, "enqueueNs"))
+            check(timestamp(entry, "enqueueNs") <= timestamp(entry, "decisionNs"))
+        }
+        check(timestamp(receipt, "readNs") == timestamp(processed, "readNs"))
+        check(timestamp(receipt, "enqueueNs") <= timestamp(processed, "startNs"))
+        check(timestamp(processed, "startNs") <= timestamp(processed, "completeNs"))
+        check("controllerPresent=true diagnostics=1" in processed)
+    }
+
+    private fun ecmLogs(): List<String> =
+        ShadowLog.getLogsForTag(LogTags.TIS).map { it.msg }.filter {
+            it.startsWith("ECM_FILTER_DELIVERY ") || it.startsWith("ECM_DISPATCH_COMPLETE ")
+        }
+
+    private fun timestamp(
+        message: String,
+        name: String,
+    ): Long = requireNotNull(Regex("""\b$name=(\d+)""").find(message)).groupValues[1].toLong()
+
+    private class DiagnosticCasBridge :
+        CasController.MediaCasBridge,
+        CasController.MediaCasSessionBridge {
+        var calls = 0
+
+        override fun setPrivateData(privateData: ByteArray): Result<Unit> = Result.success(Unit)
+
+        override fun openSession(): Result<CasController.MediaCasSessionBridge> = Result.success(this)
+
+        override fun processEmm(section: ByteArray): Result<Unit> = Result.success(Unit)
+
+        override fun processEcm(section: ByteArray): Result<EcmProcessResult> {
+            calls++
+            return Result.success(EcmProcessResult.DiagnosticOnly("test"))
+        }
+
+        override fun close() = Unit
+    }
 
     private fun checkEvents(retune: Boolean) {
         Fixture(retune).use { fixture ->
@@ -97,6 +206,7 @@ class TunerSectionSourceDiagnosticTest {
 
     private class Fixture(
         retune: Boolean,
+        sessionId: String? = null,
     ) : AutoCloseable {
         private val pid = WellKnownSectionPid.SDT_BAT
         private val engine = AribSiEngine(RuntimeEnvironment.getApplication())
@@ -111,7 +221,8 @@ class TunerSectionSourceDiagnosticTest {
             NativeTuner.current = null
             NativeTuner.successfulTunes = true
             NativeTuner.failNextConstruction = false
-            controller = TunerController(RuntimeEnvironment.getApplication(), "section-source-test")
+            val context = RuntimeEnvironment.getApplication()
+            controller = TunerController(context, "section-source-test", sessionId = sessionId)
             executor = ReflectionHelpers.getField(controller, "sectionExecutor")
             controller.setSectionIngestController(ingest)
             val candidate =
@@ -129,7 +240,7 @@ class TunerSectionSourceDiagnosticTest {
             check((stale.generation != current.generation) == retune)
         }
 
-        private fun source(): Source {
+        private fun source(pid: TsPid = this.pid): Source {
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
             val handles =
                 ReflectionHelpers.getField<Map<TsPid, SectionFilterHandle>>(controller, "sectionFilterHandles")
@@ -159,14 +270,75 @@ class TunerSectionSourceDiagnosticTest {
             source: Source,
             read: Int = 1,
             expected: Int = 1,
+            tableId: Int = 0x42,
         ) {
-            val data = ByteArray(expected).apply { this[0] = 0x42 }
+            val data = ByteArray(expected).apply { this[0] = tableId.toByte() }
             invoke("deliverSectionRead", source.filter, data, read, source.handle)
+        }
+
+        fun open(pid: TsPid): Source {
+            check(controller.openSectionFilter(pid).isOpen)
+            return source(pid)
+        }
+
+        fun configureEcm(
+            pid: TsPid,
+            bridge: DiagnosticCasBridge,
+        ): Source {
+            val cas =
+                CasController(
+                    mediaCasFactory =
+                        object : CasController.MediaCasBridgeFactory {
+                            override fun create(caSystemId: Int) = Result.success<CasController.MediaCasBridge>(bridge)
+                        },
+                )
+            controller.setCasController(cas)
+            val service = ServiceKey(4, 16625, 101)
+            val metadata = CaMetadata(service, 5, pid, null, null, byteArrayOf(), CaMetadataSource.PROGRAM)
+            val result =
+                controller.updateCasMetadataAndFilters(
+                    listOf(metadata),
+                    emptySet(),
+                    controller.currentGeneration(),
+                    casDecisionReady = true,
+                )
+            check(checkNotNull(result).ecmPids == setOf(pid))
+            check(result.diagnostics.isEmpty())
+            return source(pid)
+        }
+
+        fun retireEcmAndOpen(pid: TsPid): Source {
+            val result =
+                controller.updateCasMetadataAndFilters(
+                    emptyList(),
+                    emptySet(),
+                    controller.currentGeneration(),
+                    casDecisionReady = true,
+                )
+            check(result?.ecmPids?.isEmpty() == true)
+            return open(pid)
+        }
+
+        fun rejectData(
+            source: Source,
+            read: Int = 1,
+            expected: Int = 1,
+        ) {
+            val slots = ReflectionHelpers.getField<Semaphore>(executor, "pendingDataSlots")
+            val permits = slots.availablePermits()
+            check(permits > 0 && slots.tryAcquire(permits))
+            try {
+                deliver(source, read, expected, tableId = 0x82)
+                executor.submitControl {}.get(5, TimeUnit.SECONDS)
+            } finally {
+                slots.release(permits)
+            }
         }
 
         fun checkReadCounts(
             errors: Int,
             short: Int,
+            pid: TsPid = this.pid,
         ) {
             val errorCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
             val shortCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionShortReadCounters")

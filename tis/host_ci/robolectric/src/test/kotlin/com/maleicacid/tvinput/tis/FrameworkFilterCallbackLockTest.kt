@@ -32,6 +32,7 @@ class FrameworkFilterCallbackLockTest {
                     Long::class.javaPrimitiveType,
                     ControllerSerialExecutor.LiveSection::class.java,
                     Function0::class.java,
+                    Function3::class.java,
                     Function0::class.java,
                 ).apply { isAccessible = true }
         val ownerStarted = CountDownLatch(1)
@@ -46,7 +47,14 @@ class FrameworkFilterCallbackLockTest {
                         events: Array<FilterEvent>,
                     ) {
                         callbackStarted.countDown()
-                        post.invoke(controller, 0L, ControllerSerialExecutor.LiveSection.OTHER, { Unit }, { Unit })
+                        post.invoke(
+                            controller,
+                            0L,
+                            ControllerSerialExecutor.LiveSection.OTHER,
+                            { Unit },
+                            null,
+                            { Unit },
+                        )
                     }
 
                     override fun onFilterStatusChanged(
