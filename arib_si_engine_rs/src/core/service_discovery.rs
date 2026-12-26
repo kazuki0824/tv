@@ -459,7 +459,7 @@ impl NitServices {
         }
     }
 
-    fn uses_satellite_network_name(&self, onid: u16) -> bool {
+    fn confirmed_satellite_network(&self, onid: u16) -> bool {
         is_satellite_original_network(onid)
             || matches!(
                 self.system_management.broadcast_system,
@@ -476,7 +476,7 @@ impl NitServices {
             .satellite_network_name
             .name
             .as_ref()
-            .filter(|_| self.uses_satellite_network_name(onid));
+            .filter(|_| self.confirmed_satellite_network(onid));
         satellite_name.or(self.network_name.name.as_ref())
     }
 
@@ -614,8 +614,7 @@ impl ServiceDiscoveryEngine {
     }
 
     fn snapshot(&self) -> DiscoverySnapshot {
-        let mut transports: Vec<DiscoveredTransport> = self.transports.values().cloned().collect();
-        transports.sort_by_key(|t| (t.original_network_id, t.transport_stream_id));
+        let mut transports = self.transports.clone();
         let mut services: BTreeMap<_, _> = self
             .services
             .iter()
@@ -628,7 +627,7 @@ impl ServiceDiscoveryEngine {
             })
             .map(|(key, service)| (*key, service.clone()))
             .collect();
-        for transport in &mut transports {
+        for transport in transports.values_mut() {
             let tsid = transport.transport_stream_id;
             let onid = transport.original_network_id;
             transport
@@ -637,21 +636,31 @@ impl ServiceDiscoveryEngine {
         }
         // 最小のbouquet_idを代表名とし、別のサービスの追加や受信順で切り替えない。
         for bouquet in self.bouquets.values() {
-            let Some(name) = &bouquet.name else {
-                continue;
-            };
-            for key in &bouquet.services {
-                if let Some(service) = services.get_mut(key) {
-                    if service.bouquet_name.is_none() && !name.value.is_empty() {
-                        service.bouquet_name = Some(name.value.clone());
+            for &(tsid, onid, sid) in &bouquet.services {
+                if let Some(service) = services.get_mut(&(tsid, onid, sid)) {
+                    transports
+                        .entry((tsid, onid))
+                        .or_insert_with(|| DiscoveredTransport {
+                            transport_stream_id: tsid,
+                            original_network_id: onid,
+                            ..DiscoveredTransport::default()
+                        })
+                        .services
+                        .insert(sid);
+                    if let Some(name) = &bouquet.name {
+                        if service.bouquet_name.is_none() && !name.value.is_empty() {
+                            service.bouquet_name = Some(name.value.clone());
+                        }
+                        retain_text_decode_diagnostic(
+                            &mut service.text_decode_diagnostics,
+                            name.diagnostic.clone(),
+                        );
                     }
-                    retain_text_decode_diagnostic(
-                        &mut service.text_decode_diagnostics,
-                        name.diagnostic.clone(),
-                    );
                 }
             }
         }
+        let mut transports: Vec<_> = transports.into_values().collect();
+        transports.sort_by_key(|t| (t.original_network_id, t.transport_stream_id));
         let mut services: Vec<DiscoveredService> = services.into_values().collect();
         services.sort_by_key(|s| (s.original_network_id, s.transport_stream_id, s.service_id));
         let mut pmt_pids_by_service = Vec::new();
@@ -1171,7 +1180,7 @@ impl ServiceDiscoveryEngine {
         for section in sections {
             self.parse_nit(section, true);
         }
-        // 再投影で対象外になったTSを、他の現行表に根拠がなければ残さない。
+        // NIT・SDTに根拠のないTSは退役する。BATの所属はsnapshotで別に投影する。
         for (tsid, onid) in previous_transports {
             if ![0x40, 0x41].into_iter().any(|table| {
                 self.nit_members
@@ -1180,7 +1189,9 @@ impl ServiceDiscoveryEngine {
             }) && !self
                 .services
                 .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
-                .any(|(key, service)| self.sdt_or_bat_contains(key, service))
+                .any(|(_, service)| {
+                    service.actual_sdt_eit_flags.is_observed() || service.other_sdt_member
+                })
             {
                 self.transports.remove(&(tsid, onid));
             }
@@ -1776,7 +1787,7 @@ impl ServiceDiscoveryCollector {
                             Some(diagnostic.clone()),
                         );
                     }
-                    if nit.uses_satellite_network_name(key.1) {
+                    if nit.confirmed_satellite_network(key.1) {
                         for diagnostic in &facts.satellite_network_name.diagnostics {
                             retain_text_decode_diagnostic(
                                 &mut transport.text_decode_diagnostics,
@@ -1796,7 +1807,7 @@ impl ServiceDiscoveryCollector {
             let nit = tables.get(&(tsid, onid));
             let facts = nit.and_then(|nit| nit.transport_facts.get(&(tsid, onid)));
             let satellite = is_satellite_original_network(onid)
-                || nit.is_some_and(|nit| nit.satellite_network)
+                || nit.is_some_and(|nit| nit.confirmed_satellite_network(onid))
                 || facts.is_some_and(|facts| facts.satellite_delivery);
             if let (Some(nit), Some(facts)) = (nit, facts) {
                 service.network_name = nit
@@ -4417,53 +4428,97 @@ mod tests {
         bat[14..18].copy_from_slice(&[0x7f, 0xe2, 0x7f, 0xe0]);
         let bat = section_with_crc(bat);
         let now = Instant::now();
-        let mut collector = ServiceDiscoveryCollector::default();
-        for (pid, section) in [
-            (0, &pat),
-            (0x100, &pmt(1)),
-            (0x101, &pmt(2)),
-            (0x11, &sdt_other),
-            (0x11, &bat),
-        ] {
-            assert!(collector.push_section_at(pid, section, now));
-        }
-        assert!(collector.push_section_at(0x10, &transports(0), now));
-        let provisional = collector.state().snapshot;
-        assert_eq!(provisional.pmt_pids_by_service.len(), 2);
-        assert!(collector.push_section_at(0x10, &first, now));
-        let check = |collector: &ServiceDiscoveryCollector| {
-            let snapshot = collector.state().snapshot;
-            assert_eq!(snapshot.pmt_pids_by_service.len(), 1);
-            assert_eq!(snapshot.pmt_pids_by_service[0].service_id, 1);
-            assert_eq!(collector.pmt_pids_for_section_filters(), [0x100, 0x101]);
-            assert_eq!(snapshot.transports.len(), 3);
-            assert_eq!(snapshot.services.len(), 3);
-            assert_eq!(snapshot.services[0].service_id, 1);
-            assert!(snapshot.services[0].pmt_parsed);
-            for (service, tsid, sid) in [
-                (&snapshot.services[1], network + 1, 3),
-                (&snapshot.services[2], network + 2, 4),
-            ] {
-                assert_eq!(service.transport_stream_id, tsid);
-                assert_eq!(service.service_id, sid);
-                assert_eq!(service.system_management.broadcast_system, None);
+        for sdt_first in [false, true] {
+            for bat_first in [false, true] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for (pid, section) in [(0, &pat), (0x100, &pmt(1)), (0x101, &pmt(2))] {
+                    assert!(collector.push_section_at(pid, section, now));
+                }
+                if sdt_first {
+                    assert!(collector.push_section_at(0x11, &sdt_other, now));
+                }
+                if bat_first {
+                    assert!(collector.push_section_at(0x11, &bat, now));
+                }
+                assert!(collector.push_section_at(0x10, &transports(0), now));
+                let provisional = collector.state().snapshot;
+                assert_eq!(provisional.pmt_pids_by_service.len(), 2);
+                assert!(collector.push_section_at(0x10, &first, now));
+                if !sdt_first {
+                    assert!(collector.push_section_at(0x11, &sdt_other, now));
+                }
+                if !bat_first {
+                    assert!(collector.push_section_at(0x11, &bat, now));
+                }
+                let check = |collector: &ServiceDiscoveryCollector| {
+                    let snapshot = collector.state().snapshot;
+                    assert_eq!(snapshot.pmt_pids_by_service.len(), 1);
+                    assert_eq!(snapshot.pmt_pids_by_service[0].service_id, 1);
+                    assert_eq!(collector.pmt_pids_for_section_filters(), [0x100, 0x101]);
+                    assert_eq!(snapshot.transports.len(), 3);
+                    for (transport, tsid, sid) in [
+                        (&snapshot.transports[1], network + 1, 3),
+                        (&snapshot.transports[2], network + 2, 4),
+                    ] {
+                        assert_eq!(transport.transport_stream_id, tsid);
+                        assert_eq!(
+                            transport.services.iter().copied().collect::<Vec<_>>(),
+                            [sid]
+                        );
+                        assert_eq!(transport.system_management.broadcast_system, None);
+                        assert!(transport.network_name.is_none());
+                        assert!(transport.ts_name.is_none());
+                    }
+                    for tsid in [network + 1, network + 2] {
+                        assert!(collector
+                            .state()
+                            .table_requirements
+                            .iter()
+                            .any(|status| status.component == "SDT-other"
+                                && status.transport_stream_id == Some(tsid)));
+                    }
+                    assert_eq!(snapshot.services.len(), 3);
+                    assert_eq!(snapshot.services[0].service_id, 1);
+                    assert!(snapshot.services[0].pmt_parsed);
+                    for (service, tsid, sid) in [
+                        (&snapshot.services[1], network + 1, 3),
+                        (&snapshot.services[2], network + 2, 4),
+                    ] {
+                        assert_eq!(service.transport_stream_id, tsid);
+                        assert_eq!(service.service_id, sid);
+                        assert_eq!(service.system_management.broadcast_system, None);
+                    }
+                };
+                check(&collector);
+                // 同版同番号の矛盾では完成根拠を失い、再取得時に既存trackerから正しく再投影する。
+                let conflicting = split_nit_section(network, 0, 0, 1, &[0xfe, 2, 2, 0], None);
+                assert!(!collector.push_section_at(0x10, &conflicting, now));
+                assert!(!collector.nit_complete_for_transport(0x40, network, network));
+                let later = now + Duration::from_secs(60);
+                assert!(collector.push_section_at(0x10, &transports(0), later));
+                assert!(collector.push_section_at(0x10, &first, later));
+                check(&collector);
+                // 新版の完成時にも仮の所属を再評価し、旧版の媒体を引き継がない。
+                assert!(collector.push_section_at(0x10, &transports(1), later));
+                assert!(!collector.nit_complete_for_transport(0x40, network, network));
+                let new_first = split_nit_section(network, 1, 0, 1, &[0xfe, 2, 3, 0], None);
+                assert!(collector.push_section_at(0x10, &new_first, later));
+                check(&collector);
+                let mut empty_bat = bat_with_services(1, 1, &[], b"");
+                empty_bat.truncate(empty_bat.len() - 4);
+                empty_bat[14..18].copy_from_slice(&[0x7f, 0xe2, 0x7f, 0xe0]);
+                assert!(collector.push_section_at(0x11, &section_with_crc(empty_bat), later));
+                let retired = collector.state().snapshot;
+                assert!(retired
+                    .transports
+                    .iter()
+                    .all(|ts| ts.transport_stream_id != network + 2));
+                assert!(retired
+                    .services
+                    .iter()
+                    .all(|service| service.service_id != 4));
             }
-        };
-        check(&collector);
-        // 同版同番号の矛盾では完成根拠を失い、再取得時に既存trackerから正しく再投影する。
-        let conflicting = split_nit_section(network, 0, 0, 1, &[0xfe, 2, 2, 0], None);
-        assert!(!collector.push_section_at(0x10, &conflicting, now));
-        assert!(!collector.nit_complete_for_transport(0x40, network, network));
-        let later = now + Duration::from_secs(60);
-        assert!(collector.push_section_at(0x10, &transports(0), later));
-        assert!(collector.push_section_at(0x10, &first, later));
-        check(&collector);
-        // 新版の完成時にも仮の所属を再評価し、旧版の媒体を引き継がない。
-        assert!(collector.push_section_at(0x10, &transports(1), later));
-        assert!(!collector.nit_complete_for_transport(0x40, network, network));
-        let new_first = split_nit_section(network, 1, 0, 1, &[0xfe, 2, 3, 0], None);
-        assert!(collector.push_section_at(0x10, &new_first, later));
-        check(&collector);
+        }
     }
 
     #[test]
@@ -5036,6 +5091,64 @@ mod tests {
         assert!(state.snapshot.services[0]
             .text_decode_diagnostics
             .is_empty());
+    }
+
+    #[test]
+    fn conflicting_completed_smd_does_not_establish_satellite_service_attributes() {
+        for onid in [0x11u16, 4] {
+            for delivery in [false, true] {
+                for name in [&b"\x0eA"[..], &b"\xf4"[..]] {
+                    let mut descriptors = vec![0x41, 3, 0, 1, 0xa8];
+                    if delivery {
+                        descriptors.extend([0x43, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    }
+                    let a = split_nit_section(onid, 0, 0, 1, &[0xfe, 2, 2, 0], Some(&descriptors));
+                    let b = split_nit_section(onid, 0, 1, 1, &[0xfe, 2, 3, 0], None);
+                    let mut sdt = sdt_with_service_names(onid, 0, 0xa8, b"\x0eP", name);
+                    sdt.truncate(sdt.len() - 4);
+                    sdt[3..5].copy_from_slice(&onid.to_be_bytes());
+                    let sdt = section_with_crc(sdt);
+                    let satellite = onid == 4 || delivery;
+                    let expected_name = if name.len() == 2 { "A" } else { "�" };
+                    for inputs in [
+                        [(0x10, &a), (0x10, &b), (0x11, &sdt)],
+                        [(0x10, &b), (0x10, &a), (0x11, &sdt)],
+                        [(0x11, &sdt), (0x10, &a), (0x10, &b)],
+                        [(0x11, &sdt), (0x10, &b), (0x10, &a)],
+                    ] {
+                        let mut collector = ServiceDiscoveryCollector::default();
+                        for (pid, section) in inputs {
+                            collector.push_section(pid, section);
+                        }
+                        let snapshot = collector.state().snapshot;
+                        let service = &snapshot.services[0];
+                        assert_eq!(
+                            service.system_management.diagnostic,
+                            Some("SMD_DESCRIPTOR_CONFLICT")
+                        );
+                        assert_eq!(service.system_management.broadcast_system, None);
+                        assert_eq!(service.service_type, satellite.then_some(0xa8));
+                        assert_eq!(
+                            service.service_name.as_deref(),
+                            satellite.then_some(expected_name)
+                        );
+                        assert_eq!(service.provider_name.as_deref(), satellite.then_some("P"));
+                        assert_eq!(
+                            service.text_decode_diagnostics.len(),
+                            usize::from(satellite && name.len() == 1)
+                        );
+                        let next =
+                            split_nit_section(onid, 1, 0, 0, &[0xfe, 2, 4, 0], Some(&descriptors));
+                        collector.push_section(0x10, &next);
+                        let snapshot = collector.state().snapshot;
+                        let service = &snapshot.services[0];
+                        assert_eq!(service.service_type, Some(0xa8));
+                        assert_eq!(service.service_name.as_deref(), Some(expected_name));
+                        assert_eq!(service.provider_name.as_deref(), Some("P"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
