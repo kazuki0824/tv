@@ -289,10 +289,6 @@ impl ParserState {
         self.snapshot().services
     }
 
-    fn events(&self) -> Vec<EitEvent> {
-        self.eit_instances.events()
-    }
-
     fn sdt_actual_transport_keys(&self) -> Vec<(u16, u16)> {
         self.collector.sdt_actual_transport_keys()
     }
@@ -419,10 +415,15 @@ struct BulkSnapshotFacts {
 }
 
 impl BulkSnapshotFacts {
+    #[cfg(test)]
     fn capture(state: &mut ParserState) -> Self {
+        Self::capture_for_live(state, None)
+    }
+
+    fn capture_for_live(state: &mut ParserState, service: Option<(u16, u16, u16)>) -> Self {
         Self {
             collection: CollectionSnapshotFacts::capture(state),
-            events: state.events(),
+            events: state.eit_instances.events_for_live(service),
             broadcast_clock: state.latest_broadcast_clock,
         }
     }
@@ -860,7 +861,10 @@ mod nonblocking_collection_snapshot_tests {
     }
 }
 
-fn snapshot_bulk_typed(handle: jlong) -> Result<BulkSnapshotDto, SiJniFailure> {
+fn snapshot_bulk_typed(
+    handle: jlong,
+    service: Option<(u16, u16, u16)>,
+) -> Result<BulkSnapshotDto, SiJniFailure> {
     let parser = snapshot_parser(handle)?;
     let mut guard = lock_snapshot_parser(&parser)?;
     if guard.identity_exhausted {
@@ -868,7 +872,7 @@ fn snapshot_bulk_typed(handle: jlong) -> Result<BulkSnapshotDto, SiJniFailure> {
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
         );
     }
-    let facts = BulkSnapshotFacts::capture(&mut guard);
+    let facts = BulkSnapshotFacts::capture_for_live(&mut guard, service);
     if guard.identity_exhausted {
         return Err(
             SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
@@ -917,7 +921,33 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _this: JObject<'_>,
     handle: jlong,
 ) -> jobject {
-    let snapshot = match snapshot_bulk_typed(handle) {
+    let snapshot = match snapshot_bulk_typed(handle, None) {
+        Ok(snapshot) => snapshot,
+        Err(failure) => return throw_si_failure(&mut env, failure) as jobject,
+    };
+    match jvm_snapshot_generated::snapshot_to_java(&mut env, snapshot) {
+        Ok(value) => value.into_raw(),
+        Err(failure) => throw_si_failure(&mut env, failure) as jobject,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nativeLiveControlSnapshotTyped(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    handle: jlong,
+    onid: jint,
+    tsid: jint,
+    sid: jint,
+) -> jobject {
+    let service = (|| {
+        Ok::<_, SiJniFailure>((
+            u16::try_from(onid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+            u16::try_from(tsid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+            u16::try_from(sid).map_err(|error| SiJniFailureReason::JniInput.failure(error))?,
+        ))
+    })();
+    let snapshot = match service.and_then(|service| snapshot_bulk_typed(handle, Some(service))) {
         Ok(snapshot) => snapshot,
         Err(failure) => return throw_si_failure(&mut env, failure) as jobject,
     };

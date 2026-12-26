@@ -1,3 +1,7 @@
+# 2026-12-26 ライブ制御用snapshotのEIT抽出
+
+- 現局のEITと全局のactual p/fを同じ受信版から抽出し、他局scheduleのeventをJNI変換しない。他局scheduleの保持、全量snapshot、サービス・CA意味事実は変更しない。選択範囲をRust試験で検査する。
+
 # 2026-12-26 SI snapshotの同期範囲と放送時刻取得を縮小する
 
 - 既存mutex内で同一時点の所有値を確定後、DTOとJNI objectの構築を同期範囲外で行う。全量snapshot内の重複collector state取得を除去する。完成PMT照合と登録snapshotを同一transactionにし、時計専用入口は既存DTOだけを返す。実JNIの関連試験を追加。製品Soong・実機は未確認。

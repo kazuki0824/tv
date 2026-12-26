@@ -146,6 +146,16 @@ class AribSiEngine(
             nativeParser.livePlaybackSnapshot()
         }
 
+    fun liveControlSnapshot(key: ServiceKey): LivePlaybackSnapshot =
+        withObservedLock("liveControlSnapshot") {
+            nativeParser.liveControlSnapshot(key)
+        }
+
+    fun publicationSnapshotReader(): () -> LivePlaybackSnapshot =
+        withObservedLock("publicationSnapshotReader") {
+            nativeParser.publicationSnapshotReader()
+        }
+
     fun broadcastClockSnapshot(): AribBroadcastClockFact? =
         withObservedLock("broadcastClockSnapshot", TsPid.TDT) {
             nativeParser.broadcastClockSnapshot()

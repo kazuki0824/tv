@@ -72,6 +72,160 @@ import java.util.concurrent.atomic.AtomicInteger
 // 選局・番組公開の同一fixtureと時系列対照を保持する。
 @Suppress("LargeClass")
 class LiveProgramTuneTest {
+    private fun publishFixtureSnapshot(session: MaleicacidLiveSession) {
+        val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        val readSnapshot: () -> LivePlaybackSnapshot = { snapshot }
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "requestProgramPublication",
+            ClassParameter.from(Set::class.java, null),
+            ClassParameter.from(Function0::class.java, readSnapshot),
+        )
+    }
+
+    @Test(timeout = 30_000)
+    fun deferredPublicationCanRetuneWhileOldSnapshotIsBlocked() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "deferred-publication"
+        val provider = ChannelOnlyProvider(inputId)
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, inputId, inputId)
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val snapshot = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        try {
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "currentService", key)
+                ReflectionHelpers.setField(session, "currentGeneration", 1L)
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
+                val read: () -> LivePlaybackSnapshot = {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                    snapshot
+                }
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "requestProgramPublication",
+                    ClassParameter.from(Set::class.java, null),
+                    ClassParameter.from(Function0::class.java, read),
+                )
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            owner.callControl(5_000L) {
+                publisher.reset()
+                ReflectionHelpers.setField(session, "currentGeneration", 2L)
+                val fresh = snapshot.copy(programs = snapshot.programs.copy(events = emptyList()))
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", fresh)
+                publishFixtureSnapshot(session)
+            }
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.writtenChannelIds.isEmpty())
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+        }
+    }
+
+    // 同一の取得版で進行するscheduleと、p/fの改版を対照する。
+    @Suppress("LongMethod")
+    @Test(timeout = 30_000)
+    fun deferredPublicationWaitsForObservedPfButAcceptsNewSchedule() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "deferred-pf"
+        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val stale = AtomicInteger()
+        val publisher =
+            LiveProgramPublisher(
+                context,
+                inputId,
+                AtomicBoolean(),
+                AtomicBoolean(),
+                onOutdated = { stale.incrementAndGet() },
+            )
+        val original = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val instance =
+            com.maleicacid.tvinput.aribsi.EitInstanceState(
+                key,
+                0x4e,
+                1,
+                true,
+                0,
+                listOf(0),
+                emptyList(),
+                listOf(0),
+                true,
+                false,
+            )
+        val observed = original.copy(programs = original.programs.copy(eitInstances = listOf(instance)))
+        val newPf = observed.copy(programs = observed.programs.copy(eitInstances = listOf(instance.copy(version = 2))))
+        val input =
+            LiveProgramPublisher.Input(
+                observed.programs,
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(observed, key),
+                emptyMap(),
+                readSnapshot = { newPf },
+            )
+        val sample = newPf.programs.events.single { it.serviceKey == key }
+
+        fun withSchedule(
+            id: Int,
+            sequence: Long,
+        ): LivePlaybackSnapshot {
+            val event =
+                sample.copy(
+                    eventId = id,
+                    stableIdentity = ProviderDataBridge.buildProgramKey(key, id),
+                    startTimeMillis = sample.startTimeMillis + sample.durationMillis * (id - 102),
+                    source = sample.source.copy(tableId = 0x50),
+                )
+            return newPf.copy(
+                programs = newPf.programs.copy(ingestSequence = sequence, events = newPf.programs.events + event),
+                ingestSequence = sequence,
+            )
+        }
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        try {
+            publisher.submit(input)
+            awaitLivePublication()
+            check(stale.get() == 1)
+            check(provider.writtenChannelIds.isEmpty())
+            publisher.submit(
+                input.copy(
+                    snapshot = newPf.programs,
+                    readSnapshot = {
+                        entered.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                        withSchedule(103, 2L)
+                    },
+                ),
+            )
+            check(entered.await(5, TimeUnit.SECONDS))
+            // 先行全量変換中に後続scheduleを提出しても、受信版が後続したことだけで公開を飛ばさない。
+            val newest = withSchedule(104, 3L)
+            publisher.submit(input.copy(snapshot = newest.programs, readSnapshot = { newest }))
+            resume.countDown()
+            awaitLivePublication()
+            check(stale.get() == 1)
+            val ids = provider.programRows.values.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+            check(103 in ids && 104 in ids)
+        } finally {
+            resume.countDown()
+            publisher.reset()
+        }
+    }
+
     @Suppress("LongMethod")
     @Test(timeout = 60_000)
     fun bothTunesReachFrontendAndPublishOnlyCurrentService() {
@@ -105,7 +259,7 @@ class LiveProgramTuneTest {
                 check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
                 // 選局中の局と登録済みの別TSを通常のライブ公開入口へ渡す。
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                publishFixtureSnapshot(session)
                 awaitLivePublication()
             }
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
@@ -230,12 +384,12 @@ class LiveProgramTuneTest {
                 check(session.onTune(TvContract.buildChannelUri(2L)))
                 executor.executeControl {
                     ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
-                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                    publishFixtureSnapshot(session)
                 }
                 check(blocked.await(5, TimeUnit.SECONDS))
                 check(session.onSetSurface(null))
                 executor.callControl(5_000L) {
-                    repeat(128) { ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot") }
+                    repeat(128) { publishFixtureSnapshot(session) }
                 }
                 val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
                 val worker =
@@ -289,7 +443,7 @@ class LiveProgramTuneTest {
                     "latestLiveSnapshot",
                     snapshot.copy(programs = snapshot.programs.copy(events = events)),
                 )
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                publishFixtureSnapshot(session)
                 val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
                 ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
                 val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
@@ -501,7 +655,7 @@ class LiveProgramTuneTest {
                     provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
                 }
                 if (!videoUpdate) provider.beforeInsert = blockInsertion
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                publishFixtureSnapshot(session)
             }
             if (videoUpdate) {
                 awaitPublicationNotification(owner)
@@ -522,7 +676,7 @@ class LiveProgramTuneTest {
                 owner.callControl(5_000L) {
                     check(provider.ratingRow == null)
                     provider.beforeInsert = blockInsertion
-                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                    publishFixtureSnapshot(session)
                 }
             }
             check(blocked.await(5, TimeUnit.SECONDS))
@@ -2480,7 +2634,7 @@ class LiveProgramTuneTest {
                 snapshot.copy(semanticFactsByServiceKey = current, programs = programs),
             )
             provider.writtenChannelIds.clear()
-            ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            publishFixtureSnapshot(session)
             awaitLivePublication()
             check(provider.writtenChannelIds == listOf(1L))
         }
@@ -2516,7 +2670,7 @@ class LiveProgramTuneTest {
             )
         val programs = snapshot.programs.copy(events = listOf(present, schedule), updateWindows = listOf(window))
         ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = programs))
-        ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+        publishFixtureSnapshot(session)
         awaitLivePublication()
         check(provider.obsoleteQueries > queriesBeforeFull)
         val queriesBeforeVideo = provider.obsoleteQueries

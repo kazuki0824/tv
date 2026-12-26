@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import android.content.ContextWrapper
+import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 import org.json.JSONArray
@@ -1511,6 +1512,21 @@ class NativeAribSiParserCasDiscoveryTest {
             check(providerVideo.getString("sourceDescriptor") == "component_descriptor")
         } finally {
             parser.close()
+        }
+    }
+
+    @Test
+    fun deferredPublicationReaderCannotReadReplacementParser() {
+        AribSiEngine(ContextWrapper(null)).use { engine ->
+            check(engine.ingestSection(TsPid(PID_PAT), section(PAT_BODY)).status == SiStatus.OK)
+            val read = engine.publicationSnapshotReader()
+            val key = ServiceKey(4, 0x11, SERVICE_ID)
+            val before = engine.liveControlSnapshot(key)
+            check(before.ingestSequence == read().ingestSequence)
+            engine.reset()
+            val failure = runCatching { read() }.exceptionOrNull()
+            check(failure is NativeSiException && failure.reason == NativeSiFailureReason.INVALID_HANDLE)
+            check(engine.liveControlSnapshot(key).services.isEmpty())
         }
     }
 

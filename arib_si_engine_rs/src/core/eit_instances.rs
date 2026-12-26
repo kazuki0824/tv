@@ -320,10 +320,20 @@ impl EitInstances {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn events(&self) -> Vec<EitEvent> {
+        self.events_for_live(None)
+    }
+
+    pub fn events_for_live(&self, service: Option<(u16, u16, u16)>) -> Vec<EitEvent> {
         self.instances
             .iter()
-            .filter(|((key, _), _)| key.4)
+            .filter(|((key, _), _)| {
+                key.4
+                    && service.map_or(true, |service| {
+                        key.0 == 0x4e || (key.1, key.2, key.3) == service
+                    })
+            })
             .flat_map(|(_, value)| value.sections.values().flatten().cloned())
             .collect()
     }
@@ -449,6 +459,27 @@ mod tests {
         conflict.extend_from_slice(&crc32_mpeg(&conflict).to_be_bytes());
         store.ingest(&conflict);
         assert!(store.states()[0].inconsistent);
+    }
+
+    #[test]
+    fn live_events_keep_selected_service_schedule_and_all_actual_pf() {
+        let mut store = EitInstances::default();
+        for (table, sid, event_id) in [(0x4e, 1, 1), (0x4e, 2, 2), (0x50, 1, 3), (0x50, 2, 4)] {
+            let mut bytes = section(1, true, 0, 0);
+            bytes.truncate(14);
+            bytes[0] = table;
+            bytes[4] = sid;
+            bytes[13] = table;
+            bytes.extend_from_slice(&[0, event_id, 0xee, 0, 0x12, 0, 0, 1, 0, 0, 0xf0, 0]);
+            bytes[2] = (bytes.len() + 1) as u8;
+            bytes.extend_from_slice(&crc32_mpeg(&bytes).to_be_bytes());
+            store.ingest(&bytes);
+        }
+        assert_eq!(store.events().len(), 4);
+        let live = store.events_for_live(Some((34, 17, 1)));
+        let ids: BTreeSet<_> = live.iter().map(|event| event.event_id).collect();
+        assert_eq!(ids, BTreeSet::from([1, 2, 3]));
+        assert_eq!(store.states().len(), 4);
     }
 
     #[test]

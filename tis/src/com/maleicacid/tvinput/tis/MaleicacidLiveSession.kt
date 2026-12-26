@@ -69,7 +69,19 @@ class MaleicacidLiveSession(
     private val programProviderDirty = AtomicBoolean(false)
     private val programRatingRefreshQueued = AtomicBoolean(false)
     private val programPublisher =
-        LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
+        LiveProgramPublisher(
+            serviceContext,
+            inputId,
+            releaseOnce,
+            programProviderDirty,
+            onOutdated = { input ->
+                enqueueSessionAction(control = true) {
+                    if (input.tuneGeneration == currentGeneration && currentService == input.service) {
+                        requestSiRefresh(input.tuneGeneration)
+                    }
+                }
+            },
+        ) { input ->
             enqueueSessionAction(control = true) {
                 if (input.tuneGeneration == currentGeneration && currentService == input.service) {
                     reevaluateProviderRating()
@@ -831,7 +843,7 @@ class MaleicacidLiveSession(
     private fun refreshDynamicSiAndCasFiltersOnSessionExecutor() {
         val serviceKey = currentService ?: return
         val previouslyPending = initialLiveSiPending(currentServicePolicy())
-        val transaction = aribSiEngine.livePlaybackSnapshot()
+        val transaction = aribSiEngine.liveControlSnapshot(serviceKey)
         latestLiveSnapshot = transaction
         val service = transaction.services.firstOrNull { it.serviceKey == serviceKey }
         val pmtPids = transaction.pmtPidsFor(serviceKey)
@@ -2179,9 +2191,28 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun publishLiveProgramSnapshot() = requestProgramPublication(null)
+    // JNI/domain snapshotの実行失敗を従来のsession終了経路へ一貫して渡す。
+    @Suppress("TooGenericExceptionCaught")
+    private fun publishLiveProgramSnapshot() {
+        val generation = currentGeneration
+        val reader = aribSiEngine.publicationSnapshotReader()
+        requestProgramPublication(null) {
+            try {
+                reader()
+            } catch (error: RuntimeException) {
+                // 旧parserの終了等は現世代に伝播させない。現行snapshot失敗は従来の終了経路へ渡す。
+                enqueueSessionAction(control = true) {
+                    if (currentGeneration == generation) handleSubmissionFailure(error)
+                }
+                throw error
+            }
+        }
+    }
 
-    private fun requestProgramPublication(videoKeys: Set<String>?) {
+    private fun requestProgramPublication(
+        videoKeys: Set<String>?,
+        readSnapshot: (() -> com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot)? = null,
+    ) {
         programPublisher.submit(
             LiveProgramPublisher.Input(
                 snapshot = latestLiveSnapshot?.programs ?: return,
@@ -2191,6 +2222,7 @@ class MaleicacidLiveSession(
                 video = latestVideoMetadataByProgramKey.toMap(),
                 videoKeys = videoKeys,
                 tuneGeneration = currentGeneration,
+                readSnapshot = readSnapshot,
             ),
         )
     }
