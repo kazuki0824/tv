@@ -820,10 +820,16 @@ class NativeAribSiParserCasDiscoveryTest {
             sdt[13] = 0xf1
             check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
             val updated = parser.takeProgramPublishSnapshot()
-            val window = updated.updateWindows.single()
+            val windows = updated.updateWindows
             check(updated.eitInstances.none { it.tableId == 0x50 })
-            check(window.deletionAuthoritative && window.windowStartMillis == initial.windowStartMillis)
-            check(window.windowEndMillis - window.windowStartMillis == 5_400_000L)
+            check(windows.all { it.deletionAuthoritative })
+            check(
+                windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                    listOf(
+                        initial.windowStartMillis to initial.windowEndMillis,
+                        (initial.windowStartMillis + 3_600_000L) to (initial.windowEndMillis + 3_600_000L),
+                    ),
+            )
         }
     }
 
