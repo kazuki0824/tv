@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import android.util.Log
+import com.maleicacid.tvinput.aribsi.generated.BroadcastClockDto
 import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.LogTags
@@ -96,24 +97,23 @@ class NativeAribSiParser : AutoCloseable {
         return observedNativeCall("ingest", pid) { nativeIngestSection(handle, pid.value, section) }
     }
 
-    internal fun hasCompletePmtSection(
+    internal fun registrationForCompletePmt(
         pid: TsPid,
         serviceId: Int,
         section: ByteArray,
-    ): Boolean {
+    ): ServiceRegistrationSnapshot? {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        val result =
-            observedNativeCall("hasCompletePmtSection", pid) {
-                nativeHasCompletePmtSection(handle, pid.value, serviceId, section)
-            }
-        if (result !in 0..1) throw NativeSiException("JNI_OUTPUT", "PMT sectionの照合結果を受信できませんでした")
-        return result == 1
+        return observedNativeCall("registrationForCompletePmt", pid) {
+            nativeRegistrationForCompletePmt(handle, pid.value, serviceId, section)
+        }?.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
-    fun broadcastClockSnapshot(): AribBroadcastClockFact? = readNativeTransaction().broadcastClock
+    fun broadcastClockSnapshot(): AribBroadcastClockFact? {
+        check(handle != 0L) { "ネイティブ解析器は終了済みです" }
+        return observedNativeCall("broadcastClockSnapshot", TsPid.TDT) { nativeBroadcastClock(handle) }
+            ?.let { AribBroadcastClockFact(it.tableId, it.mjd, it.millisOfDay) }
+    }
 
-    @Synchronized
     fun pmtPidsForSectionFilters(): Set<TsPid> {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val values =
@@ -126,7 +126,6 @@ class NativeAribSiParser : AutoCloseable {
         }
     }
 
-    @Synchronized
     internal fun pmtPidFromCurrentPat(
         key: ServiceKey,
         section: ByteArray,
@@ -150,7 +149,6 @@ class NativeAribSiParser : AutoCloseable {
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    @Synchronized
     fun serviceRegistrationSnapshot(): ServiceRegistrationSnapshot {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val snapshot =
@@ -159,7 +157,6 @@ class NativeAribSiParser : AutoCloseable {
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
     fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val snapshot =
@@ -167,7 +164,6 @@ class NativeAribSiParser : AutoCloseable {
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
     fun casDiscoverySnapshot(): CasDiscoverySnapshot {
         val snapshot = readNativeTransaction()
         return CasDiscoverySnapshot(
@@ -326,12 +322,14 @@ class NativeAribSiParser : AutoCloseable {
         section: ByteArray,
     ): Int
 
-    private external fun nativeHasCompletePmtSection(
+    private external fun nativeRegistrationForCompletePmt(
         handle: Long,
         pid: Int,
         serviceId: Int,
         section: ByteArray,
-    ): Int
+    ): SiCollectionSnapshotDto?
+
+    private external fun nativeBroadcastClock(handle: Long): BroadcastClockDto?
 
     private external fun nativeSetDiscoveryProfile(
         handle: Long,

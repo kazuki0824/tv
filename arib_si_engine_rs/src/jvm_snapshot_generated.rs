@@ -312,7 +312,7 @@ fn build_service_key<'local>(
     )
 }
 
-fn build_broadcast_clock<'local>(
+pub(super) fn build_broadcast_clock<'local>(
     env: &mut JNIEnv<'local>,
     value: &BroadcastClockDto,
 ) -> Result<JObject<'local>, SiJniFailure> {
