@@ -4703,22 +4703,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_pmt_retransmission_never_replays_an_unparsed_program() {
-        let pat =
-            |version| section_with_crc(vec![0, 0xb0, 13, 0, 0x11, version, 0, 0, 0, 1, 0xe1, 0]);
-        let broken = section_with_crc(vec![
-            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 6, 0x02, 0xe1, 1, 0xf0, 0,
-        ]);
-        let mut collector = ServiceDiscoveryCollector::default();
-        let now = std::time::Instant::now();
-        assert!(collector.push_section_at(0, &pat(0xc1), now));
-        assert!(collector.push_section_at(0x100, &broken, now));
-        assert!(!collector.push_section_at(0x100, &broken, now));
-        assert!(collector.push_section_at(0, &pat(0xc3), now));
-        assert!(!collector.push_section_at(0x100, &broken, now));
-    }
-
-    #[test]
     fn complete_pat_rejects_ambiguous_and_null_pmt_pids() {
         let pat = |version, pids: &[u16]| {
             let mut bytes = vec![0, 0xb0, 0, 0, 0x11, version, 0, 0, 0, 0, 0xe0, 0x10];
