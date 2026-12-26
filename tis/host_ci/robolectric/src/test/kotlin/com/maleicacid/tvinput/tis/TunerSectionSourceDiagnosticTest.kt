@@ -114,7 +114,9 @@ class TunerSectionSourceDiagnosticTest {
                 ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
                 fixture.sdkReadFaults(source, full = false)
                 fixture.sdkReadFaults(source, full = true)
-                check(fixture.ingest.inputDeliveryLossCount == 5 * (index + 1))
+                // 長さ不正・過大は元々配送対象外。読み取り失敗した通常長の2件だけを配送喪失に数える。
+                check(fixture.ingest.inputDeliveryLossCount == 2 * (index + 1))
+                fixture.checkSdkReadFaultCounts(TsPid(0x123), index + 1)
                 check(bridge.calls == 0)
                 if (debug) verifyFaultLogs() else check(ecmLogs().isEmpty())
             }
@@ -474,6 +476,18 @@ class TunerSectionSourceDiagnosticTest {
             } finally {
                 slots.release(permits)
             }
+        }
+
+        fun checkSdkReadFaultCounts(
+            pid: TsPid,
+            rounds: Int,
+        ) {
+            val errors = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
+            val malformed = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionMalformedCounters")
+            val oversized = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionOversizedCounters")
+            check(errors[pid] == 6 * rounds)
+            check(malformed[pid] == 2 * rounds)
+            check(oversized[pid] == 4 * rounds)
         }
 
         fun checkReadCounts(
