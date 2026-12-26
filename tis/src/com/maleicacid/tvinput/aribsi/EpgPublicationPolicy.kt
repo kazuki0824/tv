@@ -59,12 +59,12 @@ internal class EpgPublicationPolicy {
             val keys = current.map(::identity).toSet()
             authoritative[key] = keys
             val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
-            for (bounds in mergeAdjacentBounds(ranges)) {
+            for ((startMillis, endMillis) in mergeAdjacentBounds(ranges)) {
                 windows +=
                     AribEpgUpdateWindow(
                         serviceKey = key,
-                        windowStartMillis = bounds.first,
-                        windowEndMillis = bounds.second,
+                        windowStartMillis = startMillis,
+                        windowEndMillis = endMillis,
                         validProgramStableIdentities = keys.toList().sorted(),
                         deletionAuthoritative = true,
                     )
