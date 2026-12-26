@@ -76,9 +76,8 @@ object ServicePolicyEvaluator {
     ): ServicePolicyDecision {
         val facts = snapshot?.semanticFactsByServiceKey?.get(key)
         val system = snapshot?.programs?.discoveryProfile?.let(::expectedSmdBroadcastSystem)
-        val earlySdtException =
-            snapshot != null && key != null && facts != null && system != null &&
-                facts.onlySdtActualMissing && canUseCurrentServiceBeforeSdt(snapshot, key)
+        // Rustがactualの所属網を一意に判定済み。補完表の局は競合として数えない。
+        val earlySdtException = facts?.onlySdtActualMissing == true && system != null
         return evaluateWithTablePolicy(
             facts,
             key,
@@ -88,14 +87,6 @@ object ServicePolicyEvaluator {
             earlySdtException = earlySdtException,
         )
     }
-
-    private fun canUseCurrentServiceBeforeSdt(
-        snapshot: LivePlaybackSnapshot,
-        key: ServiceKey,
-    ): Boolean =
-        snapshot.semanticFactsByServiceKey.keys.none {
-            it.transportStreamId == key.transportStreamId && it.serviceId == key.serviceId && it != key
-        }
 
     fun evaluate(
         facts: ServiceSemanticFacts?,

@@ -222,8 +222,9 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(parser.ingestSection(TsPid(0x102), pmt(2)) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 0, listOf(firstSid))) == SiStatus.OK)
                 check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
-                check(parser.ingestSection(TsPid.NIT, nit(0x41, secondOnid, 0, listOf(secondSid))) == SiStatus.OK)
-                check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+                val supplementaryNit = nit(0x41, secondOnid, 0, listOf(firstSid, secondSid))
+                check(parser.ingestSection(TsPid.NIT, supplementaryNit) == SiStatus.OK)
+                verifySupplementarySdtDoesNotChangeEarlyInput(parser, first, secondOnid)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 0, listOf(secondSid))) == SiStatus.OK)
                 val ambiguous = parser.livePlaybackSnapshot()
                 check(ambiguous.semanticFactsByServiceKey.keys.containsAll(listOf(first, second)))
@@ -235,7 +236,7 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 1, emptyList())) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 1, listOf(1, 2))) == SiStatus.OK)
                 check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
-                // 同一SIDのother補完が残る既存の保守的判定は変更しない。
+                // other補完が残っていても現局のactual所属が一意なら早期入力できる。
                 check(parser.ingestSection(TsPid.NIT, nit(0x41, secondOnid, 1, emptyList())) == SiStatus.OK)
                 val recovered = parser.livePlaybackSnapshot()
                 for (sid in listOf(1, 2)) {
@@ -246,6 +247,54 @@ class NativeAribSiParserCasDiscoveryTest {
                 }
             }
         }
+    }
+
+    private fun verifySupplementarySdtDoesNotChangeEarlyInput(
+        parser: NativeAribSiParser,
+        first: com.maleicacid.tvinput.common.ServiceKey,
+        secondOnid: Int,
+    ) {
+        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+        // 同一TSID/SIDの補完SDTもactualの所属判定を上書きしない。
+        val otherSdt =
+            section(
+                intArrayOf(
+                    0x46,
+                    0xf0,
+                    0x18,
+                    0x30,
+                    0x10,
+                    0xc1,
+                    0,
+                    0,
+                    0,
+                    secondOnid,
+                    0xff,
+                    0,
+                    first.serviceId,
+                    0xfc,
+                    0xe0,
+                    7,
+                    0x48,
+                    5,
+                    1,
+                    0,
+                    2,
+                    0x54,
+                    0x31,
+                ),
+            )
+        check(parser.ingestSection(TsPid.SDT_BAT, otherSdt) == SiStatus.OK)
+        val supplemented = parser.livePlaybackSnapshot()
+        val other =
+            com.maleicacid.tvinput.common
+                .ServiceKey(secondOnid, 0x3010, first.serviceId)
+        check(supplemented.semanticFactsByServiceKey.keys.containsAll(listOf(first, other)))
+        check(ServicePolicyEvaluator.evaluateLive(supplemented, first).earlyLiveInputVerified)
+        check(!ServicePolicyEvaluator.evaluateLive(supplemented, other).earlyLiveInputVerified)
+        val retiredSdt = section(intArrayOf(0x46, 0xf0, 0x0c, 0x30, 0x10, 0xc3, 0, 0, 0, secondOnid, 0xff))
+        check(parser.ingestSection(TsPid.SDT_BAT, retiredSdt) == SiStatus.OK)
+        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
     }
 
     @Test
