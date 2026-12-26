@@ -299,6 +299,8 @@ impl LnbRuntime {
 
     /// 他のendpointがレールを使用中なら電圧の確定値を捏造せず、このendpointだけを閉じる。
     pub(crate) fn commit_logical_close(&mut self) {
+        // endpointの制御候補は安全値に戻す。物理レールの最後の実適用証跡は別に残す。
+        self.registry_state = LnbElectricalState::safe();
         self.state = LnbRuntimeState::Closed;
         self.public_voltage_requested = None;
         self.callback_registered = false;

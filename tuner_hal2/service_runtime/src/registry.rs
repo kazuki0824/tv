@@ -332,10 +332,16 @@ impl LnbRegistry {
     }
 
     fn prepare_close(&mut self, id: LnbRuntimeId) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        if !self.physical_keys.contains_key(&id) || self.rail_has_fixed_power_demand(id) {
+        if !self.physical_keys.contains_key(&id)
+            || self
+                .fixed_power_leases
+                .values()
+                .any(|lease| lease.lnb_id == id)
+        {
             return Err(Self::missing_runtime_failure(id));
         }
-        let retain_shared_rail = self.rail_has_public_voltage_demand(id, Some(id));
+        let retain_shared_rail = self.rail_has_fixed_power_demand(id)
+            || self.rail_has_public_voltage_demand(id, Some(id));
         let runtime = self
             .runtimes
             .get_mut(&id)
@@ -1301,6 +1307,17 @@ impl RuntimeRegistry {
             .filter(|(_, candidate_key)| *candidate_key == key)
             .filter_map(|(id, _)| self.lnb(*id).map(|entry| entry.owner_frontend_id))
             .collect()
+    }
+
+    pub(crate) fn lnb_requested_rail_voltage(
+        &self,
+        id: LnbRuntimeId,
+    ) -> maleicacid_tuner_hal2_lnb::LnbVoltage {
+        self.lnb_registry.rail_requested_voltage(id)
+    }
+
+    pub(crate) fn lnb_rail_has_other_indeterminate_endpoint(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_has_other_indeterminate_endpoint(id)
     }
 
     pub(crate) fn lnb_rail_is_shared(&self, id: LnbRuntimeId) -> bool {

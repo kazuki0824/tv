@@ -179,11 +179,14 @@ impl LnbControlTxn<'_> {
         &self,
         lnb_key: LnbRuntimeId,
     ) -> Result<maleicacid_tuner_hal2_lnb::LnbElectricalState, HalError> {
-        self.runtime
-            .registry()
+        let registry = self.runtime.registry();
+        let mut state = registry
             .lnb_runtime(lnb_key)
             .map(|runtime| runtime.registry_state())
-            .ok_or_else(missing_lnb_error)
+            .ok_or_else(missing_lnb_error)?;
+        // 論理endpointの過去の電圧を無関係な制御操作で再適用しない。
+        state.voltage = registry.lnb_requested_rail_voltage(lnb_key);
+        Ok(state)
     }
 
     fn prepare_candidate(

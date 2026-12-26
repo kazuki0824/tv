@@ -7232,6 +7232,13 @@ fn stop_frontend_object_without_join(
         }
         FrontendWorkerReaperPendingState::Replacement(_) => true,
     };
+    #[cfg(test)]
+    if let Some((ready, proceed)) =
+        STOP_AFTER_PENDING_LOOKUP.with(|barrier| barrier.borrow_mut().take())
+    {
+        ready.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
     let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
     // Idleに移った直後も現世代の別種ワーカーは終端通知・後片付けを行い得る。
     // 種別・世代の照合から停止対象の世代遮断まで同じ状態ロックで確定する。
@@ -10621,15 +10628,23 @@ mod scan_contract_tests {
         };
 
         for replacement in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            for (after_timeout, complete_before_timeout, cleanup_failed, public_voltage) in [
-                (false, false, false, false),
-                (false, false, false, true),
-                (false, false, true, false),
-                (true, false, false, false),
-                (true, false, false, true),
-                (true, false, true, false),
-                (false, true, false, true),
-                (false, true, true, false),
+            for (
+                after_timeout,
+                complete_before_timeout,
+                complete_before_stop,
+                cleanup_failed,
+                public_voltage,
+            ) in [
+                (false, false, false, false, false),
+                (false, false, false, false, true),
+                (false, false, false, true, false),
+                (true, false, false, false, false),
+                (true, false, false, false, true),
+                (true, false, false, true, false),
+                (false, true, false, false, true),
+                (false, true, false, true, false),
+                (false, false, true, false, true),
+                (false, false, true, true, true),
             ] {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
@@ -10672,14 +10687,12 @@ mod scan_contract_tests {
                     move |_| {
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
-                        FrontendWorkerCompletion {
-                            result: Ok(()),
-                            cleanup_result: if cleanup_failed {
-                                Err(HalError::Unsupported("injected worker cleanup failure"))
-                            } else {
-                                Ok(())
-                            },
+                        let mut completion = FrontendWorkerCompletion::from(Ok(()));
+                        if cleanup_failed {
+                            completion.cleanup_result =
+                                Err(HalError::Unsupported("injected worker cleanup failure"));
                         }
+                        completion
                     },
                 )
                 .unwrap();
@@ -10690,7 +10703,14 @@ mod scan_contract_tests {
                 let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                 let begin_runtime = runtime.clone();
                 let (begin_done_tx, begin_done_rx) = mpsc::channel();
+                let (finish_ready_tx, finish_ready_rx) = mpsc::channel();
+                let (finish_resume_tx, finish_resume_rx) = mpsc::channel();
                 let begin = std::thread::spawn(move || {
+                    if complete_before_stop {
+                        REPLACEMENT_BEFORE_FALLBACK_RELEASE.with(|barrier| {
+                            *barrier.borrow_mut() = Some((finish_ready_tx, finish_resume_rx))
+                        });
+                    }
                     let result = ObjectMethodUseCase::execute_shared_after_live(
                         &begin_runtime,
                         object_id,
@@ -10767,6 +10787,75 @@ mod scan_contract_tests {
                         );
                         std::thread::yield_now();
                     }
+                }
+                if complete_before_stop {
+                    release_tx.send(()).unwrap();
+                    finish_ready_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    assert_eq!(
+                        reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                        if cleanup_failed {
+                            FrontendWorkerReaperPendingState::Replacement(replacement)
+                        } else {
+                            FrontendWorkerReaperPendingState::NotPending
+                        }
+                    );
+                    let stop_runtime = runtime.clone();
+                    let (stop_ready_tx, stop_ready_rx) = mpsc::channel();
+                    let (stop_resume_tx, stop_resume_rx) = mpsc::channel();
+                    let stop = std::thread::spawn(move || {
+                        STOP_AFTER_PENDING_LOOKUP.with(|barrier| {
+                            *barrier.borrow_mut() = Some((stop_ready_tx, stop_resume_rx))
+                        });
+                        stop_operation_for_test(
+                            &stop_runtime,
+                            object_id,
+                            object_generation,
+                            replacement,
+                        )
+                    });
+                    stop_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    finish_resume_tx.send(()).unwrap();
+                    // fallback release must not remove the pending group while stop holds the state lock.
+                    if cleanup_failed {
+                        assert!(matches!(
+                            begin_done_rx.recv_timeout(Duration::from_millis(40)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ));
+                        assert_eq!(
+                            reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                            FrontendWorkerReaperPendingState::Replacement(replacement)
+                        );
+                    }
+                    stop_resume_tx.send(()).unwrap();
+                    stop.join().unwrap().unwrap();
+                    let result = begin_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(result.is_err(), cleanup_failed);
+                    begin.join().unwrap();
+                    reaper
+                        .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                        .unwrap();
+                    let mut guard = runtime.lock().unwrap();
+                    assert!(!guard.failure_state().snapshot().service_critical);
+                    assert_eq!(
+                        guard
+                            .query()
+                            .frontend_runtime_snapshot(frontend_id.0)
+                            .unwrap()
+                            .generation,
+                        2
+                    );
+                    assert!(!guard
+                        .frontend_txn()
+                        .is_frontend_worker_running_for_generation(frontend_id.0, replacement, 1));
+                    if cleanup_failed {
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
+                    }
+                    continue;
                 }
                 let other = if replacement == FrontendWorkerKind::Tune {
                     FrontendWorkerKind::Scan

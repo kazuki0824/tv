@@ -1494,6 +1494,46 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(last.state(), LnbRuntimeState::Closed);
             assert_eq!(last.registry_state(), LnbElectricalState::safe());
             assert!(!last.has_public_voltage_demand());
+            let first = guard
+                .registry()
+                .lnb_runtime(LnbRuntimeId(first_id))
+                .unwrap();
+            assert_eq!(
+                first.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
+            assert_eq!(first.registry_state(), LnbElectricalState::safe());
+            guard
+                .lnb_mutation_context()
+                .open_lnb_for_public_id(first_id)
+                .unwrap();
+            for position in [false, true] {
+                let prepared = if position {
+                    guard.lnb_control_txn().prepare_satellite_position(
+                        first_id,
+                        maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
+                            position: 0,
+                        },
+                    )
+                } else {
+                    guard.lnb_control_txn().prepare_tone(
+                        first_id,
+                        maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
+                    )
+                }
+                .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let first = guard
+                    .registry()
+                    .lnb_runtime(LnbRuntimeId(first_id))
+                    .unwrap();
+                assert_eq!(first.registry_state().voltage, LnbVoltage::None);
+                assert_eq!(first.backend_committed_state().voltage, LnbVoltage::None);
+                assert!(!first.has_public_voltage_demand());
+            }
         }
     }
 
