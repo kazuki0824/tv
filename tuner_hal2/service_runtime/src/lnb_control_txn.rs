@@ -78,6 +78,12 @@ impl TunerServiceRuntime {
     }
 }
 
+enum ApplyOrigin {
+    PublicVoltage,
+    Internal,
+    FixedPowerOff,
+}
+
 impl LnbControlTxn<'_> {
     pub(crate) fn prepare_voltage(
         &mut self,
@@ -102,7 +108,15 @@ impl LnbControlTxn<'_> {
             .ok_or_else(missing_lnb_error)?;
         let mut candidate = self.current_state(lnb_key)?;
         candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
-        self.prepare_candidate(lnb_key, candidate, public_voltage)
+        self.prepare_candidate(
+            lnb_key,
+            candidate,
+            if public_voltage {
+                ApplyOrigin::PublicVoltage
+            } else {
+                ApplyOrigin::Internal
+            },
+        )
     }
 
     pub(crate) fn prepare_internal_fixed_15v(
@@ -116,7 +130,12 @@ impl LnbControlTxn<'_> {
         &mut self,
         lnb_id: i32,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        self.prepare_voltage_with_origin(lnb_id, LnbVoltageRequest::None, false)
+        let lnb_key = LnbRuntimeId(lnb_id);
+        self.prepare_candidate(
+            lnb_key,
+            maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
+            ApplyOrigin::FixedPowerOff,
+        )
     }
 
     pub(crate) fn prepare_tone(
@@ -127,7 +146,7 @@ impl LnbControlTxn<'_> {
         let lnb_key = LnbRuntimeId(lnb_id);
         let mut candidate = self.current_state(lnb_key)?;
         candidate.tone = validate_tone_for_profile(request)?;
-        self.prepare_candidate(lnb_key, candidate, false)
+        self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
     }
 
     pub(crate) fn prepare_satellite_position(
@@ -138,7 +157,7 @@ impl LnbControlTxn<'_> {
         let lnb_key = LnbRuntimeId(lnb_id);
         let mut candidate = self.current_state(lnb_key)?;
         candidate.satellite_position = validate_position_for_profile(request)?;
-        self.prepare_candidate(lnb_key, candidate, false)
+        self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
     }
 
     pub(crate) fn finish(&mut self, completed: CompletedLnbControlTxn) -> Result<(), HalError> {
@@ -171,7 +190,7 @@ impl LnbControlTxn<'_> {
         &mut self,
         lnb_key: LnbRuntimeId,
         candidate: maleicacid_tuner_hal2_lnb::LnbElectricalState,
-        public_voltage: bool,
+        origin: ApplyOrigin,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
             .map_err(|kind| {
@@ -182,10 +201,12 @@ impl LnbControlTxn<'_> {
                 })
             })?;
         let registry = self.runtime.registry_mut();
-        let runtime_apply = if public_voltage {
-            registry.prepare_public_lnb_voltage_apply(lnb_key, candidate)
-        } else {
-            registry.prepare_lnb_state_apply(lnb_key, candidate)
+        let runtime_apply = match origin {
+            ApplyOrigin::PublicVoltage => {
+                registry.prepare_public_lnb_voltage_apply(lnb_key, candidate)
+            }
+            ApplyOrigin::Internal => registry.prepare_lnb_state_apply(lnb_key, candidate),
+            ApplyOrigin::FixedPowerOff => registry.prepare_lnb_fixed_power_off(lnb_key),
         }
         .map_err(map_lnb_failure)?;
         Ok(PreparedLnbControlTxn {

@@ -26,6 +26,7 @@ pub struct PreparedLnbStateApply {
     next_generation: u64,
     target_state: LnbElectricalState,
     public_voltage: bool,
+    recovery: Option<LnbFailureRecord>,
 }
 
 impl PreparedLnbStateApply {
@@ -45,6 +46,7 @@ impl PreparedLnbStateApply {
             next_generation,
             target_state,
             public_voltage,
+            recovery: None,
         })
     }
 
@@ -89,6 +91,22 @@ fn prepare_lnb_state_apply_with_origin(
     )
 }
 
+/// 固定給電の後片付けに限り、結果不明の適用を安全状態へ復帰させる。
+pub fn prepare_fixed_power_off_recovery(
+    runtime: &mut LnbRuntime,
+) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+    let next_generation = runtime.checked_next_generation()?;
+    let recovery = runtime.begin_fixed_power_off_recovery()?;
+    Ok(PreparedLnbStateApply {
+        lnb_id: runtime.lnb_id(),
+        expected_generation: runtime.generation(),
+        next_generation,
+        target_state: LnbElectricalState::safe(),
+        public_voltage: false,
+        recovery: Some(recovery),
+    })
+}
+
 pub fn finish_lnb_state_apply(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbStateApply,
@@ -101,6 +119,11 @@ pub fn finish_lnb_state_apply(
         return Err(
             runtime.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState)
         );
+    }
+    if let Some(original) = prepared.recovery {
+        if !matches!(backend_result, LnbBackendApplyOutcome::Applied) {
+            return Err(runtime.quarantine(original.kind, original.step));
+        }
     }
     match backend_result {
         LnbBackendApplyOutcome::Applied => {}

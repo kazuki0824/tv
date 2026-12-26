@@ -325,7 +325,6 @@ enum FrontendWorkerStopWaitOutcome {
 
 struct FrontendWorkerReaperJob {
     keys: Vec<(i32, FrontendWorkerKind)>,
-    continuation_kind: Option<FrontendWorkerKind>,
     tickets: FrontendWorkerReaperTicketGroup,
     accepted_completed: usize,
     acceptance_failure: Option<HalError>,
@@ -620,13 +619,13 @@ impl FrontendWorkerReaperHandle {
         })
     }
 
+    #[cfg(test)]
     fn enqueue(&self, job: FrontendWorkerReaperJob) -> Result<(), HalError> {
-        let continuation = job.continuation_kind;
         let reservations = job
             .keys
             .iter()
             .copied()
-            .map(|key| (key, continuation))
+            .map(|key| (key, None))
             .collect::<Vec<_>>();
         self.runtime.enqueue_reserved(job, reservations)
     }
@@ -823,7 +822,7 @@ fn transfer_frontend_replacement_wait_failure(
             (target.frontend_id(), FrontendWorkerKind::Tune),
             (target.frontend_id(), FrontendWorkerKind::Scan),
         ],
-        continuation_kind: None,
+
         tickets,
         accepted_completed: 0,
         acceptance_failure: None,
@@ -6295,6 +6294,12 @@ fn stop_frontend_object_without_join(
             FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
             FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
         };
+        // 別種の回収義務が残る間は旧世代を維持し、その完了に給電解放を任せる。
+        if reaper.pending_state(frontend_id, other_kind)?
+            == FrontendWorkerReaperPendingState::CleanupOnly
+        {
+            return Ok(());
+        }
         let other_operation_current = match (kind, snapshot.state) {
             (FrontendWorkerKind::Tune, FrontendRuntimeState::Scanning { .. })
             | (FrontendWorkerKind::Scan, FrontendRuntimeState::Tuning { .. }) => true,
@@ -6485,6 +6490,24 @@ fn stop_frontend_object_without_join(
     } else {
         Vec::new()
     };
+    // 回収予約を世代遮断と同じ状態ロック内で公開し、別種stopが
+    // worker移管から予約までの間に世代を更新しないようにする。
+    let reservation = if tickets.is_err() {
+        match reaper
+            .runtime
+            .reserve_pending([((frontend_id, kind), None)])
+        {
+            Ok(reservation) => Some(reservation),
+            Err(error) => {
+                guard.mark_service_critical();
+                drop(guard);
+                drop(tickets);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     drop(guard);
 
     match tickets {
@@ -6505,7 +6528,7 @@ fn stop_frontend_object_without_join(
             let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
             let job = FrontendWorkerReaperJob {
                 keys: vec![(frontend_id, kind)],
-                continuation_kind: None,
+
                 tickets,
                 accepted_completed: 0,
                 acceptance_failure: None,
@@ -6533,7 +6556,14 @@ fn stop_frontend_object_without_join(
                     );
                 }),
             };
-            if let Err(error) = reaper.enqueue(job) {
+            let reservation = reservation.ok_or_else(|| {
+                TunerServiceRuntime::mark_shared_service_critical(&runtime);
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend stop reaper reservation missing",
+                )
+            })?;
+            if let Err(error) = reaper.runtime.enqueue_with_reservation(job, reservation) {
                 TunerServiceRuntime::mark_shared_service_critical(&runtime);
                 return Err(error);
             }
@@ -7445,6 +7475,145 @@ mod scan_contract_tests {
             assert!(after.live_reader_descriptor.is_none());
             assert!(reaper.has_pending_frontend(frontend_id).unwrap());
             reaper.release_replacement_reservation(reservation).unwrap();
+        }
+    }
+
+    #[test]
+    fn opposite_stop_preserves_fixed_power_until_pending_stop_completes() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
+        };
+
+        for (active, other) in [
+            (FrontendWorkerKind::Tune, FrontendWorkerKind::Scan),
+            (FrontendWorkerKind::Scan, FrontendWorkerKind::Tune),
+        ] {
+            for (cleanup_failed, powered) in [(false, false), (false, true), (true, true)] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                let object = service
+                    .root_open_txn()
+                    .open_frontend_root_object_for_id(
+                        frontend_id.0,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenFrontendById,
+                        },
+                    )
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap();
+                if powered {
+                    let prepared = registry
+                        .prepare_lnb_state_apply(
+                            lnb_id,
+                            LnbElectricalState {
+                                voltage: LnbVoltage::Voltage15V,
+                                ..LnbElectricalState::safe()
+                            },
+                        )
+                        .unwrap();
+                    registry
+                        .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                }
+                let generation = service
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id.0)
+                    .unwrap()
+                    .generation;
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                start_frontend_worker_fixture(
+                    &mut service,
+                    frontend_id.0,
+                    active,
+                    generation,
+                    move |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        FrontendWorkerCompletion {
+                            result: Ok(()),
+                            cleanup_result: if cleanup_failed {
+                                Err(HalError::Unsupported("injected worker cleanup failure"))
+                            } else {
+                                Ok(())
+                            },
+                        }
+                    },
+                )
+                .unwrap();
+                started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                stop_operation_for_test(&runtime, object.object_id(), object.generation(), active)
+                    .unwrap();
+                let before = runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id.0)
+                    .unwrap();
+                assert_eq!(
+                    reaper.pending_state(frontend_id.0, active).unwrap(),
+                    FrontendWorkerReaperPendingState::CleanupOnly
+                );
+                for requested in [active, other] {
+                    stop_operation_for_test(
+                        &runtime,
+                        object.object_id(),
+                        object.generation(),
+                        requested,
+                    )
+                    .unwrap();
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard
+                            .query()
+                            .frontend_runtime_snapshot(frontend_id.0)
+                            .unwrap(),
+                        before
+                    );
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        Some(lnb_id)
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                }
+                release_tx.send(()).unwrap();
+                reaper
+                    .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                    .unwrap();
+                let guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                    if powered || cleanup_failed {
+                        Some(lnb_id)
+                    } else {
+                        None
+                    },
+                );
+                // 給電中は回収成功後のOFF試行だけが /dev/null で失敗し、LNBを隔離する。
+                assert_eq!(
+                    guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                    if powered && !cleanup_failed {
+                        LnbRuntimeState::Quarantined
+                    } else {
+                        LnbRuntimeState::Open
+                    },
+                );
+            }
         }
     }
 
@@ -9252,7 +9421,7 @@ mod scan_contract_tests {
                     (frontend_id, FrontendWorkerKind::Tune),
                     (frontend_id, FrontendWorkerKind::Scan),
                 ],
-                continuation_kind: None,
+
                 tickets: FrontendWorkerReaperTicketGroup::new(vec![
                     (FrontendWorkerKind::Tune, tune),
                     (FrontendWorkerKind::Scan, scan),
@@ -9567,7 +9736,7 @@ mod scan_contract_tests {
                     (frontend_id, FrontendWorkerKind::Scan),
                     (frontend_id, FrontendWorkerKind::Tune),
                 ],
-                continuation_kind: None,
+
                 tickets,
                 accepted_completed: 0,
                 acceptance_failure: None,
@@ -9674,7 +9843,7 @@ mod scan_contract_tests {
         let (completed_tx, completed_rx) = mpsc::channel();
         let job = FrontendWorkerReaperJob {
             keys: vec![(43, FrontendWorkerKind::Tune)],
-            continuation_kind: None,
+
             tickets: FrontendWorkerReaperTicketGroup::new(vec![(FrontendWorkerKind::Tune, ticket)]),
             accepted_completed: 0,
             acceptance_failure: None,

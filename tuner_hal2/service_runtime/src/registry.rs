@@ -33,9 +33,10 @@ use maleicacid_tuner_hal2_descrambler::{
 };
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
-    finish_lnb_close, finish_lnb_state_apply, prepare_lnb_close, prepare_lnb_state_apply,
-    prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
+    finish_lnb_close, finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_close,
+    prepare_lnb_state_apply, prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome,
+    LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbRuntime,
+    PreparedLnbClose, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -290,6 +291,24 @@ impl LnbRegistry {
             prepare_public_lnb_voltage_apply(runtime, target)
         } else {
             prepare_lnb_state_apply(runtime, target)
+        }
+    }
+
+    fn prepare_fixed_power_off(
+        &mut self,
+        id: LnbRuntimeId,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        if self.rail_reference_count(id) != Some(0) || self.rail_has_confirmed_public_voltage(id) {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if runtime.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined {
+            prepare_fixed_power_off_recovery(runtime)
+        } else {
+            prepare_lnb_state_apply(runtime, LnbElectricalState::safe())
         }
     }
 
@@ -1287,6 +1306,13 @@ impl RuntimeRegistry {
         target: LnbElectricalState,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         self.lnb_registry.prepare_state_apply(id, target, true)
+    }
+
+    pub(crate) fn prepare_lnb_fixed_power_off(
+        &mut self,
+        id: LnbRuntimeId,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        self.lnb_registry.prepare_fixed_power_off(id)
     }
 
     pub(crate) fn finish_lnb_state_apply(

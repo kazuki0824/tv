@@ -275,7 +275,7 @@ impl FrontendBackendSession {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: FrontendDevicePath::new("/dev/test-px4"),
             },
-            file,
+            file: Arc::new(BackendSessionFile::from(file)),
             initial_signal_state: FrontendSignalState::Locked,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1776,6 +1776,49 @@ mod tests {
         drop(executor);
         let next = FrontendBackendTuneExecutor::open(plan, None).unwrap();
         assert_eq!(next.file_fd().unwrap(), fd);
+    }
+
+    #[test]
+    fn px4_off_retry_reuses_retained_fd_until_success() {
+        let control = Px4ControlFd::default();
+        let mut fd = None;
+        assert_eq!(
+            control.apply_voltage(
+                FrontendLnbVoltage::Voltage15V,
+                || Ok(File::open("/dev/null").unwrap()),
+                |file| {
+                    fd = Some(file.as_raw_fd());
+                    Ok(())
+                },
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        for succeed in [false, false, true] {
+            let result = control.apply_voltage(
+                FrontendLnbVoltage::None,
+                || panic!("OFF retry must not reopen the powered device"),
+                |file| {
+                    assert_eq!(Some(file.as_raw_fd()), fd);
+                    if succeed {
+                        Ok(())
+                    } else {
+                        Err(HalError::Unsupported("injected OFF failure"))
+                    }
+                },
+            );
+            assert_eq!(
+                result,
+                if succeed {
+                    FrontendBackendLnbApplyOutcome::Applied
+                } else {
+                    FrontendBackendLnbApplyOutcome::Indeterminate(HalError::Unsupported(
+                        "injected OFF failure",
+                    ))
+                },
+            );
+            assert_eq!(control.lock().unwrap().retained_power.is_some(), !succeed);
+        }
+        assert!(control.lock().unwrap().file.upgrade().is_none());
     }
 
     #[test]

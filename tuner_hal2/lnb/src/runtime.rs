@@ -214,12 +214,37 @@ impl LnbRuntime {
         self.quarantine(kind, step)
     }
 
+    pub(crate) fn begin_fixed_power_off_recovery(
+        &mut self,
+    ) -> Result<LnbFailureRecord, LnbFailureRecord> {
+        if self.state == LnbRuntimeState::Quarantined && self.public_voltage_requested.is_none() {
+            if let Some(record) = self.last_failure.as_ref().filter(|record| {
+                record.kind == LnbFailureKind::BackendApplyFailed
+                    && record.step == LnbFailureStep::ApplyBackend
+            }) {
+                let record = record.clone();
+                self.state = LnbRuntimeState::Applying;
+                return Ok(record);
+            }
+        }
+        Err(LnbFailureRecord {
+            lnb_id: self.lnb_id,
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        })
+    }
+
     pub(crate) fn begin_apply(&mut self) -> Result<(), LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open => {
                 self.state = LnbRuntimeState::Applying;
                 Ok(())
             }
+            LnbRuntimeState::Quarantined => Err(LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            }),
             _ => {
                 Err(self
                     .record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState))
@@ -234,6 +259,11 @@ impl LnbRuntime {
                 Ok(())
             }
             LnbRuntimeState::Closed => Ok(()),
+            LnbRuntimeState::Quarantined => Err(LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::MarkClosing,
+            }),
             _ => {
                 Err(self.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::MarkClosing))
             }

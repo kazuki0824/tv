@@ -791,6 +791,90 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn fixed_power_off_unknown_retries_preserve_quarantine_until_safe_state_is_confirmed() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbFailureStep, LnbVoltage,
+        };
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let registry = service.registry_mut_for_test();
+        registry
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let original = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let prepared = registry.prepare_lnb_state_apply(lnb_id, original).unwrap();
+        registry
+            .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
+        for _ in 0..3 {
+            assert!(
+                FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+                    &runtime,
+                    frontend_id
+                )
+                .is_err()
+            );
+            let guard = runtime.lock().unwrap();
+            let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+            assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+            assert_eq!(lnb.registry_state(), original);
+            assert_eq!(
+                lnb.last_failure().unwrap().kind,
+                LnbFailureKind::BackendApplyFailed
+            );
+            assert_eq!(
+                lnb.last_failure().unwrap().step,
+                LnbFailureStep::ApplyBackend
+            );
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+        }
+        let mut guard = runtime.lock().unwrap();
+        // 通常の公開操作・closeは保持された回収義務を迂回できない。
+        assert!(guard
+            .lnb_control_txn()
+            .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+            .is_err());
+        assert!(guard
+            .registry_mut_for_test()
+            .prepare_lnb_close(lnb_id)
+            .is_err());
+        assert_eq!(
+            guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+            LnbRuntimeState::Quarantined
+        );
+        // 既存の回収transactionへ成功結果を注入し、確認時だけsafe-stateになる。
+        assert_eq!(
+            guard
+                .registry_mut_for_test()
+                .release_frontend_fixed_power_lease(frontend_id)
+                .unwrap(),
+            Some((lnb_id, 0))
+        );
+        let prepared = guard
+            .lnb_control_txn()
+            .prepare_internal_fixed_off(lnb_id.0)
+            .unwrap();
+        guard
+            .lnb_control_txn()
+            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+        assert_eq!(lnb.state(), LnbRuntimeState::Open);
+        assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+        assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+    }
+
+    #[test]
     fn explicit_public_voltage_survives_fixed_tune_stop_and_can_be_cleared() {
         use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbVoltage};
