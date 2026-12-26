@@ -1170,6 +1170,7 @@ impl ServiceDiscoveryEngine {
         &mut self,
         subtable: NitSubtable,
         sections: impl Iterator<Item = &'a [u8]>,
+        has_sdt_scope: impl Fn((u16, u16)) -> bool,
     ) {
         let Some(nit) = self.nit_members.get(&subtable) else {
             return;
@@ -1186,12 +1187,7 @@ impl ServiceDiscoveryEngine {
                 self.nit_members
                     .get(&(table, onid))
                     .is_some_and(|nit| nit.transport_facts.contains_key(&(tsid, onid)))
-            }) && !self
-                .services
-                .range((tsid, onid, u16::MIN)..=(tsid, onid, u16::MAX))
-                .any(|(_, service)| {
-                    service.actual_sdt_eit_flags.is_observed() || service.other_sdt_member
-                })
+            }) && !has_sdt_scope((tsid, onid))
             {
                 self.transports.remove(&(tsid, onid));
             }
@@ -1656,7 +1652,11 @@ impl ServiceDiscoveryCollector {
                     .get(&(pid, subtable.0, subtable.1, TRACKER_GLOBAL_SCOPE))
                     .and_then(SectionTracker::complete_payloads)
                 {
-                    self.engine.reproject_terrestrial_nit(subtable, sections);
+                    self.engine
+                        .reproject_terrestrial_nit(subtable, sections, |scope| {
+                            self.sdt_actual_transport_scopes.contains(&scope)
+                                || self.sdt_other_transport_scopes.contains(&scope)
+                        });
                 }
             }
         } else {
@@ -4522,6 +4522,95 @@ mod tests {
     }
 
     #[test]
+    fn terrestrial_nit_reprojection_preserves_updating_sdt_other_scope() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let actual_nit = section_with_crc(vec![
+            0x40, 0xf0, 0x18, 0, 4, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0x0b, 0, 0x11, 0, 4, 0xf0, 5, 0x41,
+            3, 0, 1, 1,
+        ]);
+        let sdt = |table: u8,
+                   tsid: u16,
+                   onid: u16,
+                   version: u8,
+                   number: u8,
+                   last: u8,
+                   sid: Option<u8>| {
+            let [th, tl] = tsid.to_be_bytes();
+            let [nh, nl] = onid.to_be_bytes();
+            let mut body = vec![
+                table,
+                0xf0,
+                0,
+                th,
+                tl,
+                0xc1 | (version << 1),
+                number,
+                last,
+                nh,
+                nl,
+                0xff,
+            ];
+            if let Some(sid) = sid {
+                body.extend([0, sid, 0xfc, 0xe0, 7, 0x48, 5, 1, 0, 2, b'?', b'M']);
+            }
+            body[2] = (body.len() + 1) as u8;
+            section_with_crc(body)
+        };
+        let actual_sdt = sdt(0x42, 0x11, 4, 0, 0, 0, Some(1));
+        let other0 = sdt(0x46, 0x7fe0, 0x7fe0, 0, 0, 0, Some(2));
+        let other1 = sdt(0x46, 0x7fe1, 0x7fe0, 0, 0, 0, Some(3));
+        let empty_new = sdt(0x46, 0x7fe1, 0x7fe0, 1, 0, 1, None);
+        let final_new = sdt(0x46, 0x7fe1, 0x7fe0, 1, 1, 1, Some(3));
+        let mut first = split_nit_section(0x7fe0, 0, 0, 1, &[0xfe, 2, 3, 0], None);
+        first.truncate(first.len() - 4);
+        first[0] = 0x41;
+        let first = section_with_crc(first);
+        let mut second = split_nit_section(0x7fe0, 0, 1, 1, &[], Some(b"\x41\x03\0\x02\x01"));
+        second.truncate(second.len() - 4);
+        second[0] = 0x41;
+        second.extend([0x7f, 0xe1, 0x7f, 0xe0, 0xf0, 5, 0x41, 3, 0, 3, 1]);
+        second[11] = (second.len() - 12) as u8;
+        second[2] = (second.len() + 1) as u8;
+        let second = section_with_crc(second);
+        for empty_first in [false, true] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::Bs);
+            for (pid, section) in [
+                (0, &pat),
+                (0x100, &pmt),
+                (0x10, &actual_nit),
+                (0x11, &actual_sdt),
+                (0x11, &other0),
+                (0x11, &other1),
+                (0x10, &second),
+            ] {
+                collector.push_section(pid, section);
+            }
+            if empty_first {
+                collector.push_section(0x11, &empty_new);
+            }
+            collector.push_section(0x10, &first);
+            if !empty_first {
+                collector.push_section(0x11, &empty_new);
+            }
+            let state = collector.state();
+            assert!(!state.is_complete(), "empty_first={empty_first}");
+            assert!(state.table_requirements.iter().any(|row| {
+                row.component == "SDT-other"
+                    && row.original_network_id == Some(0x7fe0)
+                    && row.transport_stream_id == Some(0x7fe1)
+                    && row.required
+                    && !row.complete
+            }));
+            collector.push_section(0x11, &final_new);
+            assert!(collector.state().is_complete(), "empty_first={empty_first}");
+        }
+    }
+
+    #[test]
     fn split_nit_preserves_satellite_transport_network_name_precedence() {
         for (identifier, expected) in [(2, "X"), (3, "N")] {
             let network = 0x22;
@@ -6048,8 +6137,8 @@ mod tests {
         let sections = [(0, &pat), (0x10, &nit), (0x11, &sdt), (0x100, &pmt)];
         for sid in [1, 4] {
             let bat = section_with_crc(vec![
-                0x4a, 0xf0, 0x18, 0, 1, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0x0b, 0, 0x11, 0,
-                0x23, 0xf0, 0x05, 0x41, 0x03, 0, sid, 0x01,
+                0x4a, 0xf0, 0x18, 0, 1, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0x0b, 0, 0x11, 0, 0x23, 0xf0,
+                0x05, 0x41, 0x03, 0, sid, 0x01,
             ]);
             for position in 0..=sections.len() {
                 let mut collector = ServiceDiscoveryCollector::default();
@@ -6065,9 +6154,10 @@ mod tests {
                 }
                 let state = collector.state();
                 assert!(state.is_complete(), "SID={sid} position={position}");
-                assert!(state.table_requirements.iter().all(|row| {
-                    !row.required || row.original_network_id != Some(0x23)
-                }));
+                assert!(state
+                    .table_requirements
+                    .iter()
+                    .all(|row| { !row.required || row.original_network_id != Some(0x23) }));
                 assert!(state.snapshot.services.iter().any(|service| {
                     service.original_network_id == 0x23
                         && service.transport_stream_id == 0x11
