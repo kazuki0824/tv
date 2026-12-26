@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PROVIDER_SCHEMA_VERSION: i64 = 1;
+pub const PROGRAM_SCHEMA_VERSION: i64 = 2;
+const PROGRAM_REQUEST_SCHEMA_VERSION: i64 = 1;
 const PROGRAM_SCHEMA_NAME: &str = "maleicacid.tv.program";
 const CHANNEL_SCHEMA_NAME: &str = "maleicacid.tv.channel";
 const PROGRAM_REQUEST_SCHEMA_NAME: &str = "maleicacid.tv.programRequest";
 const CHANNEL_REQUEST_SCHEMA_NAME: &str = "maleicacid.tv.channelRequest";
-const CHANNEL_SCHEMA_VERSION: i64 = 1;
+pub const CHANNEL_SCHEMA_VERSION: i64 = 1;
 const SOFT_LIMIT_BYTES: usize = 16 * 1024;
 const HARD_LIMIT_BYTES: usize = 32 * 1024;
 
@@ -83,7 +84,7 @@ struct ScheduleLanguageObservationV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ScheduleDetailSourceV1 {
+struct ScheduleDetailSourceV2 {
     pid: i64,
     table_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +97,7 @@ struct ScheduleDetailSourceV1 {
     present_language_cycles: BTreeMap<String, i64>,
 }
 
-impl ScheduleDetailSourceV1 {
+impl ScheduleDetailSourceV2 {
     fn is_valid(&self) -> bool {
         (0..=8191).contains(&self.pid)
             && matches!(self.table_id, 0x58..=0x5f | 0x68..=0x6f)
@@ -227,7 +228,7 @@ impl ScheduleDetailSourceV1 {
     }
 }
 
-impl From<&SourceV1> for ScheduleDetailSourceV1 {
+impl From<&SourceV1> for ScheduleDetailSourceV2 {
     fn from(source: &SourceV1) -> Self {
         Self {
             pid: source.pid,
@@ -268,8 +269,8 @@ struct ScheduleDetailObservationV1 {
 }
 
 impl ScheduleDetailObservationV1 {
-    fn source(&self) -> ScheduleDetailSourceV1 {
-        ScheduleDetailSourceV1 {
+    fn source(&self) -> ScheduleDetailSourceV2 {
+        ScheduleDetailSourceV2 {
             pid: self.pid,
             table_id: self.table_id,
             section_number: self.section_number,
@@ -287,7 +288,7 @@ impl ScheduleDetailObservationV1 {
         self.table_complete && self.complete && !self.language_coverage_incomplete
     }
 
-    fn replaces(&self, previous: &ScheduleDetailSourceV1, language: &str) -> bool {
+    fn replaces(&self, previous: &ScheduleDetailSourceV2, language: &str) -> bool {
         let source = self.source();
         self.can_confirm_absence()
             && !self.incomplete(language)
@@ -735,7 +736,7 @@ struct DiagnosticsV1 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProgramProviderDataV1 {
+struct ProgramProviderDataV2 {
     schema: String,
     schema_version: i64,
     program_key: ProgramKeyV1,
@@ -754,7 +755,7 @@ struct ProgramProviderDataV1 {
     extended_texts: Vec<ExtendedTextV1>,
     extended_items: Vec<ExtendedItemV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    schedule_detail_sources: Option<BTreeMap<String, ScheduleDetailSourceV1>>,
+    schedule_detail_sources: Option<BTreeMap<String, ScheduleDetailSourceV2>>,
     components: ComponentsV1,
     diagnostics: DiagnosticsV1,
     #[serde(default, flatten)]
@@ -907,18 +908,18 @@ pub fn build_program_provider_data(
             return failure_result(
                 "PROGRAM_REQUEST_PARSE_FAILED",
                 format!("Program provider-data request JSONの解析に失敗しました: {err}"),
-                PROVIDER_SCHEMA_VERSION,
+                PROGRAM_SCHEMA_VERSION,
             )
         }
     };
     let existing = match existing {
-        Some(bytes) => match serde_json::from_slice::<ProgramProviderDataV1>(bytes) {
+        Some(bytes) => match serde_json::from_slice::<ProgramProviderDataV2>(bytes) {
             Ok(data) => Some(data),
             Err(err) => {
                 return failure_result(
                     "PROGRAM_REQUEST_INVALID",
                     format!("保存済み番組BLOBの解析に失敗しました: {err}"),
-                    PROVIDER_SCHEMA_VERSION,
+                    PROGRAM_SCHEMA_VERSION,
                 )
             }
         },
@@ -932,7 +933,7 @@ pub fn build_program_provider_data(
         return failure_result(
             "PROGRAM_REQUEST_PARSE_FAILED",
             "番組詳細の観測が不正です".to_string(),
-            PROVIDER_SCHEMA_VERSION,
+            PROGRAM_SCHEMA_VERSION,
         );
     };
     let mut data = match program_data_from_request(request) {
@@ -943,7 +944,7 @@ pub fn build_program_provider_data(
                 format!(
                     "Program provider-data requestがschema v1の不変条件を満たしません: {reason}"
                 ),
-                PROVIDER_SCHEMA_VERSION,
+                PROGRAM_SCHEMA_VERSION,
             )
         }
     };
@@ -957,12 +958,12 @@ pub fn build_program_provider_data(
             return failure_result(
                 "PROGRAM_REQUEST_INVALID",
                 "保存済みの番組情報が不正か、番組キーが一致しません".to_string(),
-                PROVIDER_SCHEMA_VERSION,
+                PROGRAM_SCHEMA_VERSION,
             );
         };
-        let previous_source = ScheduleDetailSourceV1::from(&previous.source);
+        let previous_source = ScheduleDetailSourceV2::from(&previous.source);
         if previous.schedule_detail_sources.is_none() && previous_source.is_valid() {
-            // 旧v1で行そのものが拡張scheduleなら、保存済み詳細の出所が分かる。
+            // 詳細出所が未記録で行そのものが拡張scheduleなら、保存済み詳細の出所が分かる。
             previous.schedule_detail_sources = Some(
                 detail_languages(&previous)
                     .into_iter()
@@ -1112,20 +1113,20 @@ pub fn build_program_provider_data(
 }
 
 fn detail_language_rank<'a>(
-    sources: Option<&BTreeMap<String, ScheduleDetailSourceV1>>,
+    sources: Option<&BTreeMap<String, ScheduleDetailSourceV2>>,
     language: &'a str,
 ) -> (std::cmp::Reverse<(bool, Option<i64>)>, &'a str) {
     let source = sources.and_then(|sources| sources.get(language));
     (
         std::cmp::Reverse((
             source.is_some(),
-            source.and_then(ScheduleDetailSourceV1::cycle),
+            source.and_then(ScheduleDetailSourceV2::cycle),
         )),
         language,
     )
 }
 
-fn order_extended_details(data: &mut ProgramProviderDataV1) {
+fn order_extended_details(data: &mut ProgramProviderDataV2) {
     let sources = data.schedule_detail_sources.as_ref();
     // 詳細本文と項目の順序を受信順から切り離し、同じ言語内の項目順は保つ。
     let compare = |left: &str, right: &str| {
@@ -1137,7 +1138,7 @@ fn order_extended_details(data: &mut ProgramProviderDataV1) {
         .sort_by(|left, right| compare(&left.language_code, &right.language_code));
 }
 
-fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
+fn description_language(data: &ProgramProviderDataV2) -> Option<&str> {
     data.short_events
         .first()
         .map(|text| text.language_code.as_str())
@@ -1166,7 +1167,7 @@ fn description_language(data: &ProgramProviderDataV1) -> Option<&str> {
         })
 }
 
-fn legacy_extended_text_may_be_shortened(data: &ProgramProviderDataV1, language: &str) -> bool {
+fn legacy_extended_text_may_be_shortened(data: &ProgramProviderDataV2, language: &str) -> bool {
     // 旧v1では後ろの拡張本文を空にしてから前の本文へ進む。最後の空でない本文より前は完全。
     let texts = &data.extended_texts;
     let first_possible = texts
@@ -1178,7 +1179,7 @@ fn legacy_extended_text_may_be_shortened(data: &ProgramProviderDataV1, language:
         .any(|text| text.language_code == language)
 }
 
-fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
+fn detail_languages(data: &ProgramProviderDataV2) -> BTreeSet<String> {
     data.extended_texts
         .iter()
         .map(|text| text.language_code.clone())
@@ -1193,7 +1194,7 @@ fn detail_languages(data: &ProgramProviderDataV1) -> BTreeSet<String> {
 fn select_detail_candidates(
     request: &mut ProgramProviderDataRequestV1,
     observed: &mut Vec<ScheduleDetailObservationV1>,
-) -> Option<BTreeMap<String, ScheduleDetailSourceV1>> {
+) -> Option<BTreeMap<String, ScheduleDetailSourceV2>> {
     if observed.is_empty() {
         return Some(BTreeMap::new());
     }
@@ -1272,8 +1273,8 @@ fn select_detail_candidates(
 
 fn schedule_coverage(
     observed: &[ScheduleDetailObservationV1],
-) -> BTreeMap<String, ScheduleDetailSourceV1> {
-    let mut result = BTreeMap::<_, ScheduleDetailSourceV1>::new();
+) -> BTreeMap<String, ScheduleDetailSourceV2> {
+    let mut result = BTreeMap::<_, ScheduleDetailSourceV2>::new();
     for observation in observed {
         let source = observation.source();
         let present = &observation.present_languages;
@@ -1284,7 +1285,7 @@ fn schedule_coverage(
             continue;
         };
         let coverage = if observation.can_confirm_absence() {
-            ScheduleDetailSourceV1 {
+            ScheduleDetailSourceV2 {
                 languages_not_withdrawn: present
                     .union(&observation.incomplete_languages)
                     .cloned()
@@ -1305,7 +1306,7 @@ fn schedule_coverage(
             if present_language_cycles.is_empty() {
                 continue;
             }
-            ScheduleDetailSourceV1 {
+            ScheduleDetailSourceV2 {
                 section_number: None,
                 present_language_cycles,
                 ..source
@@ -1320,9 +1321,9 @@ fn schedule_coverage(
 }
 
 fn register_schedule_detail_sources(
-    data: &mut ProgramProviderDataV1,
+    data: &mut ProgramProviderDataV2,
     observed: &[ScheduleDetailObservationV1],
-    mut sources: BTreeMap<String, ScheduleDetailSourceV1>,
+    mut sources: BTreeMap<String, ScheduleDetailSourceV2>,
 ) {
     for observation in observed {
         for language in &observation.languages {
@@ -1333,8 +1334,8 @@ fn register_schedule_detail_sources(
 }
 
 fn updated_detail_languages(
-    incoming: &mut ProgramProviderDataV1,
-    stored: Option<&ProgramProviderDataV1>,
+    incoming: &mut ProgramProviderDataV2,
+    stored: Option<&ProgramProviderDataV2>,
     observed: &[ScheduleDetailObservationV1],
 ) -> BTreeSet<String> {
     let mut updated = detail_languages(incoming);
@@ -1343,7 +1344,7 @@ fn updated_detail_languages(
     let details = incoming
         .schedule_detail_sources
         .get_or_insert_with(BTreeMap::new);
-    let complete = |source: &ScheduleDetailSourceV1, language: &str| {
+    let complete = |source: &ScheduleDetailSourceV2, language: &str| {
         observed.iter().any(|observation| {
             observation.table_complete
                 && observation.languages.contains(language)
@@ -1455,7 +1456,7 @@ fn updated_detail_languages(
     updated
 }
 
-fn description_supplement_facts(data: &ProgramProviderDataV1) -> serde_json::Value {
+fn description_supplement_facts(data: &ProgramProviderDataV2) -> serde_json::Value {
     serde_json::json!({
         "videoTexts": data.components.video.iter().filter_map(|component| component.text.as_deref()).collect::<Vec<_>>(),
         "audioTexts": data.components.audio.iter().filter_map(|component| component.text.as_deref()).collect::<Vec<_>>(),
@@ -1487,7 +1488,7 @@ pub fn build_channel_provider_data(request_json: &str) -> ProviderDataResult {
 
 pub fn extract_program_key_result(raw_bytes: &[u8]) -> Option<ProgramKeyResult> {
     let text = std::str::from_utf8(raw_bytes).ok()?;
-    let data = serde_json::from_str::<ProgramProviderDataV1>(text.trim()).ok()?;
+    let data = serde_json::from_str::<ProgramProviderDataV2>(text.trim()).ok()?;
     let data = normalize_program_extensions(data)?;
     if !valid_program_provider_data(&data) {
         return None;
@@ -1546,10 +1547,10 @@ pub fn decode_channel_provider_data(provider_data: &[u8]) -> String {
 
 fn program_data_from_request(
     request: ProgramProviderDataRequestV1,
-) -> Result<ProgramProviderDataV1, &'static str> {
+) -> Result<ProgramProviderDataV2, &'static str> {
     require_valid(request.schema == PROGRAM_REQUEST_SCHEMA_NAME, "schema")?;
     require_valid(
-        request.schema_version == PROVIDER_SCHEMA_VERSION,
+        request.schema_version == PROGRAM_REQUEST_SCHEMA_VERSION,
         "schemaVersion",
     )?;
     require_valid(
@@ -1586,9 +1587,9 @@ fn program_data_from_request(
         }
         None => return Err("casFactsCanonicalJson.missing"),
     };
-    let data = ProgramProviderDataV1 {
+    let data = ProgramProviderDataV2 {
         schema: PROGRAM_SCHEMA_NAME.to_string(),
-        schema_version: PROVIDER_SCHEMA_VERSION,
+        schema_version: PROGRAM_SCHEMA_VERSION,
         program_key: request.program_key,
         timing: TimingV1 {
             start_utc_millis: request.timing.start_utc_millis,
@@ -1668,7 +1669,7 @@ fn channel_data_from_request(
     valid_channel_provider_data(&data).then_some(data)
 }
 
-fn normalize_program_extensions(mut data: ProgramProviderDataV1) -> Option<ProgramProviderDataV1> {
+fn normalize_program_extensions(mut data: ProgramProviderDataV2) -> Option<ProgramProviderDataV2> {
     if !data.diagnostics.publish_diagnostics.is_empty()
         || data
             .diagnostics
@@ -1832,7 +1833,7 @@ fn shorten_utf8_tail(value: &mut String, requested_bytes: usize, keep_one_scalar
     removed
 }
 
-fn shorten_program_long_text(data: &mut ProgramProviderDataV1, requested_bytes: usize) -> usize {
+fn shorten_program_long_text(data: &mut ProgramProviderDataV2, requested_bytes: usize) -> usize {
     for item in data.short_events.iter_mut().rev() {
         if !item.text.is_empty() {
             return shorten_utf8_tail(&mut item.text, requested_bytes, false);
@@ -1908,7 +1909,7 @@ fn shorten_program_long_text(data: &mut ProgramProviderDataV1, requested_bytes: 
 }
 
 fn serialize_program_with_truncation_metadata(
-    data: &mut ProgramProviderDataV1,
+    data: &mut ProgramProviderDataV2,
     counts: &BTreeMap<String, i64>,
 ) -> Result<String, serde_json::Error> {
     data.diagnostics.provider_data_dropped_count = Some(total_dropped(counts));
@@ -1993,14 +1994,14 @@ fn require_valid(condition: bool, reason: &'static str) -> Result<(), &'static s
     condition.then_some(()).ok_or(reason)
 }
 
-fn valid_program_provider_data(data: &ProgramProviderDataV1) -> bool {
+fn valid_program_provider_data(data: &ProgramProviderDataV2) -> bool {
     validate_program_provider_data(data).is_ok()
 }
 
-fn validate_program_provider_data(data: &ProgramProviderDataV1) -> Result<(), &'static str> {
+fn validate_program_provider_data(data: &ProgramProviderDataV2) -> Result<(), &'static str> {
     require_valid(data.schema == PROGRAM_SCHEMA_NAME, "schema")?;
     require_valid(
-        data.schema_version == PROVIDER_SCHEMA_VERSION,
+        data.schema_version == PROGRAM_SCHEMA_VERSION,
         "schemaVersion",
     )?;
     require_valid(data.program_key.kind == "arib-event-v1", "programKey.kind")?;
@@ -2386,12 +2387,12 @@ fn success_result(
     }
 }
 
-fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
+fn finalize_program(mut data: ProgramProviderDataV2) -> ProviderDataResult {
     if !valid_program_provider_data(&data) {
         return failure_result(
             "PROGRAM_PROVIDER_DATA_INVALID",
-            "Program provider-data JSON v1の不変条件を満たしません".to_string(),
-            PROVIDER_SCHEMA_VERSION,
+            "Program provider-data JSON v2の不変条件を満たしません".to_string(),
+            PROGRAM_SCHEMA_VERSION,
         );
     }
     let mut counts = data
@@ -2411,12 +2412,12 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
             return failure_result(
                 "PROGRAM_PROVIDER_DATA_SERIALIZE_FAILED",
                 format!("Program provider-dataのserializationに失敗しました: {err}"),
-                PROVIDER_SCHEMA_VERSION,
+                PROGRAM_SCHEMA_VERSION,
             )
         }
     };
     if text.len() <= HARD_LIMIT_BYTES && counts.is_empty() {
-        return success_result(text, PROVIDER_SCHEMA_VERSION, false, 0);
+        return success_result(text, PROGRAM_SCHEMA_VERSION, false, 0);
     }
 
     data.diagnostics.provider_data_truncated = Some(true);
@@ -2430,14 +2431,14 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
                 return failure_result(
                     "PROGRAM_PROVIDER_DATA_SERIALIZE_FAILED",
                     format!("切詰め後Program provider-dataのserializationに失敗しました: {err}"),
-                    PROVIDER_SCHEMA_VERSION,
+                    PROGRAM_SCHEMA_VERSION,
                 )
             }
         };
         if encoded.len() <= HARD_LIMIT_BYTES {
             return success_result(
                 encoded,
-                PROVIDER_SCHEMA_VERSION,
+                PROGRAM_SCHEMA_VERSION,
                 true,
                 total_dropped(&counts),
             );
@@ -2519,7 +2520,7 @@ fn finalize_program(mut data: ProgramProviderDataV1) -> ProviderDataResult {
                 HARD_LIMIT_BYTES,
                 encoded.len()
             ),
-            PROVIDER_SCHEMA_VERSION,
+            PROGRAM_SCHEMA_VERSION,
         );
     }
 }
@@ -2644,7 +2645,7 @@ mod provider_data_tests {
         value["cas"]["requiresCas"] = serde_json::json!(true);
         value["casFacts"] = serde_json::json!({"pmtPid":256,"parseStatus":"CA_UNRESOLVED","sdtFreeCaMode":true,
             "descriptors":[{"scope":"ES","esPid":273,"caSystemId":5,"caPid":500,"rawDescriptorHex":"09040005e1f4"}]});
-        let data: ProgramProviderDataV1 = serde_json::from_value(value.clone()).unwrap();
+        let data: ProgramProviderDataV2 = serde_json::from_value(value.clone()).unwrap();
         let result = finalize_program(data);
         assert!(result.success);
         let output: serde_json::Value = serde_json::from_str(&result.json).unwrap();
@@ -3364,6 +3365,8 @@ mod provider_data_tests {
             let initial = request(&[old_japanese.as_slice(), english.as_slice()].concat());
             let stored = build_schedule_fixture(&initial, None);
             assert!(stored.success, "{stored:?}");
+            assert_eq!(stored.schema_version, PROGRAM_SCHEMA_VERSION);
+            assert!(extract_program_key_result(stored.json.as_bytes()).is_some());
             let known = request(&new_japanese)["extendedItems"][0].clone();
             let retained = request(&english)["extendedItems"][0].clone();
             for order in [[&new_japanese, &unknown], [&unknown, &new_japanese]] {
@@ -3373,6 +3376,22 @@ mod provider_data_tests {
                     true
                 );
                 let updated = build_schedule_fixture(&input, Some(stored.json.as_bytes()));
+                assert_eq!(updated.schema_version, PROGRAM_SCHEMA_VERSION);
+                let mut updated_json: serde_json::Value =
+                    serde_json::from_str(&updated.json).unwrap();
+                assert_eq!(updated_json["schemaVersion"], 2);
+                assert!(updated.json.contains("presentLanguageCycles"));
+                assert!(extract_program_key_result(updated.json.as_bytes()).is_some());
+                for row in [&stored.json, &updated.json] {
+                    let mut old: serde_json::Value = serde_json::from_str(row).unwrap();
+                    old["schemaVersion"] = serde_json::json!(1);
+                    let old = old.to_string();
+                    assert!(extract_program_key_result(old.as_bytes()).is_none());
+                    assert!(!build_schedule_fixture(&input, Some(old.as_bytes())).success);
+                }
+                // 同じv2でも未知の入れ子は受理しない。
+                updated_json["scheduleDetailSources"]["jpn"]["unknown"] = serde_json::json!(true);
+                assert!(extract_program_key_result(updated_json.to_string().as_bytes()).is_none());
                 assert_eq!(
                     stored_items(updated.clone()),
                     serde_json::json!([retained, known])
@@ -3907,7 +3926,7 @@ mod provider_data_tests {
             accepted: bool,
         }
         let cases: Vec<Case> = serde_json::from_str(include_str!(
-            "../../testdata/provider_data_boundary_v1/cases.json"
+            "../../testdata/provider_data_boundary/cases.json"
         ))
         .unwrap();
         for case in cases {
@@ -3968,7 +3987,7 @@ mod provider_data_tests {
         format!(
             r#"{{
             "schema":"maleicacid.tv.program",
-            "schemaVersion":1,
+            "schemaVersion":2,
             "programKey":{{"kind":"arib-event-v1","originalNetworkId":4,"transportStreamId":16400,"serviceId":101,"eventId":12345}},
             "timing":{{"startUtcMillis":1730000000000,"durationMillis":1800000}},
             "source":{{"pid":18,"tableId":78,"version":12,"sectionNumber":0,"lastSectionNumber":1}},
@@ -3995,6 +4014,7 @@ mod provider_data_tests {
         let mut value =
             serde_json::from_str::<serde_json::Value>(&minimal_program_json("")).unwrap();
         value["schema"] = serde_json::json!("maleicacid.tv.programRequest");
+        value["schemaVersion"] = serde_json::json!(PROGRAM_REQUEST_SCHEMA_VERSION);
         value.as_object_mut().unwrap().remove("casFacts");
         value["casFactsCanonicalJson"] = serde_json::json!(
             r#"{"pmtPid":null,"parseStatus":"PMT_UNRESOLVED","sdtFreeCaMode":null,"descriptors":[]}"#
@@ -4016,7 +4036,7 @@ mod provider_data_tests {
                 success: false,
                 description_merge: None,
                 json: String::new(),
-                schema_version: 1,
+                schema_version: PROGRAM_SCHEMA_VERSION,
                 truncated: false,
                 diagnostics_dropped_count: 0,
                 error_code: "PROGRAM_REQUEST_INVALID".to_string(),
@@ -4316,7 +4336,7 @@ mod provider_data_tests {
         assert!(result.success, "{}", result.error_message);
         let actual: serde_json::Value = serde_json::from_str(&result.json).unwrap();
         let expected: serde_json::Value = serde_json::from_str(include_str!(
-            "../../testdata/program_provider_data_v1/minimal_clear_program.json"
+            "../../testdata/program_provider_data_v2/minimal_clear_program.json"
         ))
         .unwrap();
         assert_eq!(actual, expected);
@@ -4549,7 +4569,7 @@ mod provider_data_tests {
 
     #[test]
     fn oversized_program_provider_data_records_truncation_diagnostic() {
-        let mut data: ProgramProviderDataV1 =
+        let mut data: ProgramProviderDataV2 =
             serde_json::from_str(&minimal_program_json("")).unwrap();
         data.extended_items = (0..200)
             .map(|i| ExtendedItemV1 {

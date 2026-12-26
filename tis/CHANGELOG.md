@@ -7,6 +7,10 @@
 
 - 署名候補の判定から実資源の更新を分離する。Sessionが現世代の資源更新を行い、成功時だけ候補を採用する。更新失敗時には旧署名から通常の再構成判断へ進む。既存の実資源を用いた開始境界試験と、純粋候補判定試験で確認する。
 
+# 2026-12-27 ライブ初回NITの媒体設定（#344）
+
+- 解決済み選局先のprofileを新Filter受信前の既存初期化callbackで設定し、選局後の媒体再設定を廃止する。Program保存形式v2に合わせてJNI結果の対象schema versionを検証する。製品Soong、atest、実機は未確認。
+
 # 2026-12-26 MediaSync解放後のAudioTrack枯渇を検出する端末試験を追加（#334）
 
 - MediaSyncとAudioTrackの正常解放・事前出力切断・接続したまま出力consumerを破棄する経路をそれぞれ独立に48回繰り返す端末試験、AudioTrackを接続したrate 0のMediaSyncへのframe投入が返却待ちになったときにMediaSyncのreleaseで復帰しAudioTrackのJava側を解放する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。

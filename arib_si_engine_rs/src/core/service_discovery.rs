@@ -6453,10 +6453,11 @@ mod semantic_facts_coverage_tests {
 
         let canonical = serde_json::to_string(&CasFactsV1::from(facts)).unwrap();
         let mut program: serde_json::Value = serde_json::from_str(include_str!(
-            "../../testdata/program_provider_data_v1/minimal_clear_program.json"
+            "../../testdata/program_provider_data_v2/minimal_clear_program.json"
         ))
         .unwrap();
         program["schema"] = serde_json::json!("maleicacid.tv.programRequest");
+        program["schemaVersion"] = serde_json::json!(1);
         program.as_object_mut().unwrap().remove("casFacts");
         program["casFactsCanonicalJson"] = serde_json::json!(canonical);
         program["cas"]["requiresCas"] = serde_json::json!(facts.requires_cas);

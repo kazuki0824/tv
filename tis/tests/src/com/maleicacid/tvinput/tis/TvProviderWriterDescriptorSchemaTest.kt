@@ -29,11 +29,11 @@ class TvProviderWriterDescriptorSchemaTest {
     }
 
     @Test fun programProviderDataAssetFixtureUsesDescriptorDiagnosticsArrayUnderDiagnostics() {
-        val fixture = assetText("program_provider_data_v1/minimal_clear_program.json")
+        val fixture = assetText("program_provider_data_v2/minimal_clear_program.json")
         val providerData = JSONObject(fixture)
 
         check(providerData.getString("schema") == "maleicacid.tv.program")
-        check(providerData.getInt("schemaVersion") == 1)
+        check(providerData.getInt("schemaVersion") == 2)
         check(!providerData.has("descriptorDiagnostics"))
 
         val diagnostics = providerData.getJSONObject("diagnostics")

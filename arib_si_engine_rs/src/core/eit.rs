@@ -744,6 +744,51 @@ mod eit_scope_contract_tests {
     }
 
     #[test]
+    fn extended_item_internal_length_is_structural_but_missing_continuation_is_not() {
+        use crate::{descriptors::extended_item, eit_instances::EitInstances};
+        use std::time::Instant;
+        let english = extended_item(0, b"eng", b"\x0eA", b"\x0eB");
+        let missing = extended_item(0, b"jpn", b"", b"\x0eC");
+        let mut broken = extended_item(0, b"jpn", b"\x0eA", b"\x0eB");
+        broken[10] = 3; // item_length: 2 -> 3, 外枠・項目領域長・text_length は変更しない。
+        for onid in [4, 0x7fe0] {
+            for (japanese, expected_safe) in [(&broken, false), (&missing, true)] {
+                for order in [[japanese, &english], [&english, japanese]] {
+                    let descriptors = [order[0].as_slice(), order[1].as_slice()].concat();
+                    let mut section = extended_event_section(onid, &descriptors);
+                    section.truncate(section.len() - 4);
+                    let mut next = extended_event_section(onid, b"\x4d\x07jpn\x02\x0eD\x00");
+                    next[14..16].copy_from_slice(&[0x12, 0x35]);
+                    section.extend_from_slice(&next[14..next.len() - 4]);
+                    let section_length = 0xf000 | (section.len() as u16 + 1);
+                    section[1..3].copy_from_slice(&section_length.to_be_bytes());
+                    section.extend_from_slice(&crc32_mpeg(&section).to_be_bytes());
+                    let facts = parse_eit_section_facts(H_EIT_PID, &section);
+                    assert_eq!(facts.events.len(), 2);
+                    assert_eq!(
+                        facts.events[0].descriptors.extended_items[0].language_code,
+                        "eng"
+                    );
+                    assert_eq!(facts.events[1].descriptors.title, "D");
+                    assert_eq!(
+                        facts.events[0]
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.parse_status == DescriptorParseStatus::MalformedLength),
+                        !expected_safe
+                    );
+                    let mut store = EitInstances::default();
+                    store.ingest_at(H_EIT_PID, &section, Instant::now(), 0);
+                    assert_eq!(
+                        store.states()[0].safe_sections,
+                        if expected_safe { vec![0] } else { vec![] }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_component_fields_do_not_publish_their_text() {
         let video = b"\x50\x08\xf1\xb3\x01jpn\x0eB";
         let audio = b"\xc4\x0b\xf2\x03\x10\x0f\xff\x4feng\x0eB";

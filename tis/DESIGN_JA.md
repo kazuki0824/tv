@@ -507,7 +507,7 @@ TvProvider公開モードは `PublishMode` で channel row 追加を setup scan 
 
 ## ARIB SI/EPG のTvProvider投影
 
-ARIB SI/EPG の標準列投影は tv直下の `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、`internal_provider_data` の具体 schema / canonical encode は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。TISは、同文書で標準列投影が固定された項目だけを TvProvider 標準列へ出し、標準列へ自然対応しないARIB意味情報は JSON v1 `internal_provider_data` のみに構造化保存する。TIS/product policy結果やruntime track identityはinternal_provider_dataへ戻さない。
+ARIB SI/EPG の標準列投影は tv直下の `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、`internal_provider_data` の具体 schema / canonical encode は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。TISは、同文書で標準列投影が固定された項目だけを TvProvider 標準列へ出し、標準列へ自然対応しないARIB意味情報は現行schemaのJSON `internal_provider_data` のみに構造化保存する。TIS/product policy結果やruntime track identityはinternal_provider_dataへ戻さない。
 
 genreを含む各TvProvider標準列への具体写像、直接設定可否、encode形式、写像不能時の扱いは `ARIB_SI_EPG_TvProvider投影方針.md` を唯一の正本とする。TISは同方針から得た投影結果を`ContentValues`へ適用するだけとし、Rust provider-dataへAndroid投影結果を戻さない。
 
@@ -620,7 +620,7 @@ TIS は `components.video[]`、`components.audio[]`、`components.subtitle[]`、
 
 現在番組 resolver は `TvContract.buildProgramsUriForChannel(channelUri, now, now + 1ms)` の時間範囲URIを使用し、TvProvider queryのSQL `selection` / `selectionArgs` は渡さない。このURIが `END_TIME_UTC_MILLIS > now AND START_TIME_UTC_MILLIS < now + 1ms` のoverlapへ絞るため、整数ms時刻では現在番組の `START_TIME_UTC_MILLIS <= now AND END_TIME_UTC_MILLIS > now` と一致する。sort order は `START_TIME_UTC_MILLIS DESC, END_TIME_UTC_MILLIS ASC, _ID DESC` に固定する。サービス照合を通過した行は保存済み `table_id` でp/f actual、p/f other、scheduleなどの順に優先する。同じ優先度ではTvProviderのcursor順を維持する。部分EITの受信で番組行が重なっても、上位p/fの年齢制限を採用する。
 
-ARIB `event_id` は `COLUMN_EVENT_ID` と JSON v1 `programKey.eventId` で扱う。
+ARIB `event_id` は `COLUMN_EVENT_ID` と 現行Program JSON `programKey.eventId` で扱う。
 
 ## CA descriptor / provider-data 直列化
 
@@ -677,13 +677,13 @@ Rust JNIのclosed envelopeは`arib_si_engine_rs/DESIGN_JA.md`を正とし、faca
 
 `inputJson` は Rust builder への入力 DTO であり、TvProvider に保存する provider-data schema ではない。最終JSONバイト列、正規化、安定キー抽出はRustが行う。provider-data単体のdigestまたはsignatureは返さない。
 
-`rawBytes` は任意バイナリではなく、既存 TvProvider に保存済みの JSON v1 UTF-8 バイト列を指す。Kotlin は `String(rawBytes)` などで再解釈してから Rust へ渡してはならず、TvProvider から取得した `COLUMN_INTERNAL_PROVIDER_DATA` の BLOB バイト列をそのまま Rust JNI 境界へ渡す。TvProvider が文字列として返した場合の互換補助は、UTF-8 バイト列へ戻すだけに限定し、Kotlin側でJSON構造を解釈・再構築してはならない。
+`rawBytes` は任意バイナリではなく、既存 TvProvider に保存済みの現行JSON UTF-8 バイト列を指す。Kotlin は `String(rawBytes)` などで再解釈してから Rust へ渡してはならず、TvProvider から取得した `COLUMN_INTERNAL_PROVIDER_DATA` の BLOB バイト列をそのまま Rust JNI 境界へ渡す。TvProvider が文字列として返した場合の互換補助は、UTF-8 バイト列へ戻すだけに限定し、Kotlin側でJSON構造を解釈・再構築してはならない。
 
 `extractProgramKey(rawBytes)`、`decodeChannelProviderData(rawBytes)`は、invalid UTF-8またはmalformed JSONをKotlin側で修復しない。Rustは診断付き失敗、key抽出失敗、またはchannel decode失敗へ落とし、通常実行経路で例外やpanicに変換しない。provider-data bytesだけのdigest APIと`ProviderDataResult.signature` / `contentDigest`は設けない。
 
 ### 診断情報 schema
 
-Descriptor診断の機械検証規則は `arib_si_engine_rs` のRust serde型・Rust validationを正とする。TIS は `ProgramProviderDataV1.diagnostics.descriptorDiagnostics[]` 配下のオブジェクトを別 schema へ変換せず、Rust JNI が返した provider-data JSON 内の診断情報を保存する。ARIB視聴年齢制限は`ratings[]`にraw構造化値を残し、Android対応可否や写像結果はprovider-dataへ戻さない。TIS Kotlin は descriptor diagnostic JSON を独自生成しない。
+Descriptor診断の機械検証規則は `arib_si_engine_rs` のRust serde型・Rust validationを正とする。TIS は `ProgramProviderDataV2.diagnostics.descriptorDiagnostics[]` 配下のオブジェクトを別 schema へ変換せず、Rust JNI が返した provider-data JSON 内の診断情報を保存する。ARIB視聴年齢制限は`ratings[]`にraw構造化値を残し、Android対応可否や写像結果はprovider-dataへ戻さない。TIS Kotlin は descriptor diagnostic JSON を独自生成しない。
 
 ### provider-data 保存上限
 
@@ -922,7 +922,7 @@ product側でシステムTVアプリにgrant可能な場合、SetupActivityは�
 
 ### Provider-data SSOT
 
-`TvContract.Channels/Programs.COLUMN_INTERNAL_PROVIDER_DATA` の新規書き込みは `arib_si_engine_rs` の provider-data JNI API が返す JSON v1 bytes をそのまま保存する。TIS Kotlin は TvProvider 標準列を詰める接着層であり、provider-data 本体、program stable key、descriptor 診断情報 schema、provider-data digestまたは署名を独自JSON schemaとして再構築してはならない。
+`TvContract.Channels/Programs.COLUMN_INTERNAL_PROVIDER_DATA` の新規書き込みは `arib_si_engine_rs` の provider-data JNI API が返す 現行schemaのJSON bytes をそのまま保存する。TIS Kotlin は TvProvider 標準列を詰める接着層であり、provider-data 本体、program stable key、descriptor 診断情報 schema、provider-data digestまたは署名を独自JSON schemaとして再構築してはならない。
 
 Channel provider-data の新規書き込み・読み取り正形式は JSON v1 のみとする。`key=value;...` 形式、旧 flat provider-data、旧 provider-data 断片は読み取り互換入力としても残さない。JSON v1 は `schema="maleicacid.tv.channel"` / `schemaVersion=1` を持ち、保存項目と正規化は`arib_si_engine_rs/DESIGN_JA.md`とRust provider-data APIを正とする。表示名の正本は`Channels.COLUMN_DISPLAY_NAME`とし、provider-dataへ重複保存しない。`inputId`はprovider-dataへ重複保存せず、channel rowのrequired `TvContract.Channels.COLUMN_INPUT_ID`をSSOTとする。`channelRegistrationReady`、`epgPublishable`、`unsupportedCas`、`clearLivePlaybackSupported`等のTIS policyを保存しない。
 
@@ -1095,3 +1095,5 @@ live Sessionは最初の選局からreleaseまでChannels/ProgramsのContentObse
 ### ライブ再選局のSI初期化順序
 
 ライブ選局でも既存ControllerのresetBeforeTuneが旧Section Filterを停止・失効させた後、新Filterを生成する前に、同じController ownerでAribSiEngine.resetとSectionIngestController.resetForTuneを実行する。Sessionは既存tuneForLiveへ初期化処理を渡し、旧callbackが有効な間にSIを先行resetしない。旧Filter解放失敗・Tuner不可逆close失敗では初期化と新Filter生成へ進まず、既存の選局失敗へ接続する。Sessionの再生状態は引き続きSession ownerが管理し、初期化callbackからSessionへ同期再入しない。scanと同じ切替入口を使い、別のSI owner・世代台帳・queueは追加しない。
+
+ライブ選局時のSI初期化は解決済みchannelの媒体profileを用いて旧Filter解放後・新Filter受信開始前の既存初期化callback内で行う。選局成功後にprofileを切り替えず、同版NITの最初の受信から正しい媒体条件で解析する。

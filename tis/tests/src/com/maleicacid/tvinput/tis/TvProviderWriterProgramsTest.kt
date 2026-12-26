@@ -132,6 +132,32 @@ class TvProviderWriterProgramsTest {
     }
 
     @Test
+    fun oldProgramV1IsReplacedByNormalAuthoritativePublication() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blob = TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA
+        val old = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == first.title }
+        val v1 = org.json.JSONObject(old.getAsByteArray(blob).toString(Charsets.UTF_8)).put("schemaVersion", 1)
+        old.put(blob, v1.toString().toByteArray())
+        check(ProviderDataBridge.extractProgramKeyResult(old.getAsByteArray(blob)) == null)
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                first.startTimeMillis,
+                first.startTimeMillis + first.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first)),
+                deletionAuthoritative = true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(first.copy(title = "更新済み")), listOf(window))
+        check(result.failures.isEmpty() && result.inserted == 1 && result.deleted == 1) { result.toString() }
+        val current = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "更新済み" }
+        check(org.json.JSONObject(current.getAsByteArray(blob).toString(Charsets.UTF_8)).getInt("schemaVersion") == 2)
+        check(store.programs.size == 2)
+        check(store.programs.values.any { it.getAsString(TvContract.Programs.COLUMN_TITLE) == second.title })
+    }
+
+    @Test
     fun concurrentLiveAndDailyPublicationKeepsOnePresentRow() {
         val store = FakeStore()
         val live = TvProviderWriter("input.test", store, testOnly = true)

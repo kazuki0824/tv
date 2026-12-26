@@ -16,17 +16,21 @@ import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
+import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.StreamSelector
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import org.junit.Test
@@ -97,6 +101,53 @@ class LiveProgramTuneTest {
             }
         } finally {
             TunerFrontendLeaseTransitionTest.NativeTuner.onTuneRequest = null
+            session.onRelease()
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun firstSatelliteNitIsAcceptedBeforeLiveTuneReturns() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "first-bs-nit"
+        val provider = ChannelOnlyProvider(inputId, satellite = true)
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, inputId, inputId)
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val ingest = ReflectionHelpers.getField<SectionIngestController>(session, "sectionIngestController")
+
+        fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val nit = bytes("40b01c0004c10000f004fe020200f00b00020004f0054103000101820c880b")
+        val first = CountDownLatch(1)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        TunerFrontendLeaseTransitionTest.NativeFilter.onStart = {
+            if (first.count == 1L) {
+                // 実JNIへの最初のNITを、選局処理が戻るより先に到着させる。
+                check(ingest.onSection(TsPid.NIT, nit).status == SiStatus.OK)
+                first.countDown()
+            }
+        }
+        try {
+            check(session.onTune(TvContract.buildChannelUri(1L)))
+            check(first.await(5, TimeUnit.SECONDS))
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            executor.callControl(5_000L) {
+                check(ingest.onSection(TsPid.PAT, bytes("00b00d0002c100000001e100041b3b23")).status == SiStatus.OK)
+                repeat(30) { check(ingest.onSection(TsPid.NIT, nit).status == SiStatus.OK) }
+                val sdt = bytes("42f0180002c100000004000001fce00748050100020e4111c47078")
+                val pmt = bytes("02b0120001c10000e101f00002e101f000c4f2539c")
+                check(ingest.onSection(TsPid.SDT_BAT, sdt).status == SiStatus.OK)
+                check(ingest.onSection(TsPid(0x100), pmt).status == SiStatus.OK)
+                val key = ServiceKey(4, 2, 1)
+                val snapshot = engine.serviceRegistrationSnapshot()
+                val facts = snapshot.semanticFactsByServiceKey.getValue(key)
+                check(facts.smd.broadcastSystem == BroadcastSystem.ISDB_S_BS)
+                check(facts.pmtParsed && facts.serviceType == 1)
+                check(snapshot.tableRequirements.any { it.component == "NIT" && it.complete })
+            }
+        } finally {
+            TunerFrontendLeaseTransitionTest.NativeFilter.onStart = null
+            TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = false
             session.onRelease()
         }
     }
@@ -328,6 +379,7 @@ class LiveProgramTuneTest {
 
     private class ChannelOnlyProvider(
         private val inputId: String,
+        private val satellite: Boolean = false,
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
@@ -367,7 +419,16 @@ class LiveProgramTuneTest {
                             1,
                             id.toString(),
                             "局$id",
-                            FrequencyHz(473_142_857L),
+                            FrequencyHz(if (satellite) 1_049_480_000L else 473_142_857L),
+                            deliverySystem =
+                                if (satellite) {
+                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_S
+                                } else {
+                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_T
+                                },
+                            streamSelector =
+                                if (satellite) StreamSelector.tsid(key.transportStreamId) else StreamSelector.NONE,
+                            satelliteBand = if (satellite) "BS" else null,
                             casFactsCanonicalJson = testCasFacts(false),
                         )
                     val payload =

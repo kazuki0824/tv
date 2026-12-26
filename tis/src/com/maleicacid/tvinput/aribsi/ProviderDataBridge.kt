@@ -89,6 +89,9 @@ object ProviderDataBridge {
         }
     }
 
+    private const val CHANNEL_SCHEMA_VERSION = 1
+    private const val PROGRAM_SCHEMA_VERSION = 2
+
     private val native by lazy { NativeAribSiParser() }
 
     fun buildChannelProviderData(channel: ChannelRecord): ProviderDataResult {
@@ -96,7 +99,7 @@ object ProviderDataBridge {
             runCatching { channelRequest(channel) }.getOrElse { error ->
                 return Failure("CHANNEL_REQUEST_INVALID", error.message ?: "Invalid channel request")
             }
-        return parseResult(native.buildChannelProviderData(request))
+        return parseResult(native.buildChannelProviderData(request), CHANNEL_SCHEMA_VERSION)
     }
 
     private fun channelRequest(channel: ChannelRecord): String {
@@ -163,9 +166,13 @@ object ProviderDataBridge {
                     .getOrElse { error -> throw IllegalArgumentException("program timing overflow", error) }
                 programRequest(program, updateOnlyExtended, retainMissingShortEvents)
             }.getOrElse { error ->
-                return Failure("PROGRAM_REQUEST_INVALID", error.message ?: "Invalid program request")
+                return Failure(
+                    "PROGRAM_REQUEST_INVALID",
+                    error.message ?: "Invalid program request",
+                    PROGRAM_SCHEMA_VERSION,
+                )
             }
-        return parseResult(native.buildProgramProviderData(request, existing))
+        return parseResult(native.buildProgramProviderData(request, existing), PROGRAM_SCHEMA_VERSION)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -368,8 +375,11 @@ object ProviderDataBridge {
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("CyclomaticComplexMethod", "MaxLineLength", "ReturnCount")
-    internal fun parseResult(raw: String): ProviderDataResult {
-        val invalid = Failure("PROVIDER_DATA_RESULT_INVALID", "provider-data JNI result envelope is invalid")
+    internal fun parseResult(
+        raw: String,
+        expectedVersion: Int,
+    ): ProviderDataResult {
+        val invalid = Failure("PROVIDER_DATA_RESULT_INVALID", "provider-data JNI result envelope is invalid", expectedVersion)
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return invalid
         val fields = setOf("success", "bytes", "schemaVersion", "truncated", "diagnosticsDroppedCount", "errorCode", "errorMessage")
         val merge =
@@ -386,7 +396,7 @@ object ProviderDataBridge {
         val dropped = obj.opt("diagnosticsDroppedCount") as? Int ?: return invalid
         val code = obj.opt("errorCode") as? String ?: return invalid
         val message = obj.opt("errorMessage") as? String ?: return invalid
-        if (version != 1 || dropped < 0) return invalid
+        if (version != expectedVersion || dropped < 0) return invalid
         return if (success) {
             val invalidSuccessEnvelope =
                 json.isBlank() || json == "{}" || code.isNotEmpty() || message.isNotEmpty()

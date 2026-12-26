@@ -173,7 +173,7 @@ EIT event fixed フィールド、start_time BCD、duration BCD、descriptor_loo
 
 TvProvider に自然に入らない descriptor は構造化した内部データとして `internal_provider_data` に保存し、診断 API にも出す。EIT event ごとの診断文字列には、content、component、音声コンポーネント、視聴年齢制限、series、イベントグループ、linkage、未知 descriptor の数と主要値を含める。
 
-provider-data JSON v1 は `provider-data / 診断情報 Rust SSOT` 節の `ProgramProviderDataV1` を唯一の正式 schema とする。少なくとも `series`、`eventGroups`、`linkage`、`freeCaMode`、`ratings`、`genres`、`extendedItems`、`components`、`diagnostics` を最上位フィールドとして保持する。番組identityは`programKey`だけ、時刻は`timing.startUtcMillis + durationMillis`だけを正本とし、重複する`serviceKey`、`endUtcMillis`、`audioLanguages`はcanonical保存しない。音声言語は`components.audio[].language / secondLanguage`に保持する。`eventGroups` は `event_group_descriptor` をdescriptor単位で保持する。各要素はraw `groupType`、共通の`events[] { serviceId, eventId }`、`groupType=0x4/0x5`でだけ存在する`otherNetworkEvents[] { originalNetworkId, transportStreamId, serviceId, eventId }`、それ以外のgroup typeで残余byteを保持する`privateDataHex`、`parseStatus`を持つ。`kind`のように`groupType`から導出できる値はcanonical保存しない。通常の`series`は構文的に有効な記述子が一意な場合だけ出力する。複数件を先頭1件へ縮約せず、通常値はnullとする。bulk snapshotでは全series候補を `seriesCandidates[]` の構造化factとして渡し、Kotlin JNI decode境界で `List<AribSeries>` へ変換する。`seriesCandidatesCanonicalJson` はprovider-data透過保存用のopaque canonical文字列としてだけ保持し、TvProvider投影判断のためにKotlin側で再parseしてはならない。builderは同じ`SeriesV1`型で全件を検証し、`seriesDescriptorFacts`というrawProviderDataExtensions項目へ保存する。通常値と複数候補の同時指定は拒否する。記述子の対応するID・話数・その他の値を保持し、標準列の選択規則は投影方針だけで定める。
+Program provider-data JSON v2 は `provider-data / 診断情報 Rust SSOT` 節の `ProgramProviderDataV2` を唯一の正式 schema とする。少なくとも `series`、`eventGroups`、`linkage`、`freeCaMode`、`ratings`、`genres`、`extendedItems`、`components`、`diagnostics` を最上位フィールドとして保持する。番組identityは`programKey`だけ、時刻は`timing.startUtcMillis + durationMillis`だけを正本とし、重複する`serviceKey`、`endUtcMillis`、`audioLanguages`はcanonical保存しない。音声言語は`components.audio[].language / secondLanguage`に保持する。`eventGroups` は `event_group_descriptor` をdescriptor単位で保持する。各要素はraw `groupType`、共通の`events[] { serviceId, eventId }`、`groupType=0x4/0x5`でだけ存在する`otherNetworkEvents[] { originalNetworkId, transportStreamId, serviceId, eventId }`、それ以外のgroup typeで残余byteを保持する`privateDataHex`、`parseStatus`を持つ。`kind`のように`groupType`から導出できる値はcanonical保存しない。通常の`series`は構文的に有効な記述子が一意な場合だけ出力する。複数件を先頭1件へ縮約せず、通常値はnullとする。bulk snapshotでは全series候補を `seriesCandidates[]` の構造化factとして渡し、Kotlin JNI decode境界で `List<AribSeries>` へ変換する。`seriesCandidatesCanonicalJson` はprovider-data透過保存用のopaque canonical文字列としてだけ保持し、TvProvider投影判断のためにKotlin側で再parseしてはならない。builderは同じ`SeriesV1`型で全件を検証し、`seriesDescriptorFacts`というrawProviderDataExtensions項目へ保存する。通常値と複数候補の同時指定は拒否する。記述子の対応するID・話数・その他の値を保持し、標準列の選択規則は投影方針だけで定める。
 
 `series` は series_id、repeat_label、program_pattern、expire_date、episode_number、last_episode_number、series_name を保持する。
 
@@ -194,11 +194,11 @@ Kotlin/JNI のサービス意味境界は、channel registrationやplayback poli
 
 PAT は ONID を持たないため、`(transport_stream_id, service_id) -> pmt_pid` をそのまま公開可能サービス識別子として扱わない。SDT/NIT/BAT 等で ONID が一意に解決できた場合だけ `(original_network_id, transport_stream_id, service_id, pmt_pid)` へ昇格し、ONID が曖昧な場合は意味objectへの昇格を抑止または欠落診断に留める。
 
-EIT event の stable key は `DEFINED` または `UNDEFINED_TIME` の場合だけ `original_network_id / transport_stream_id / service_id / event_id` とし、開始時刻は表示・更新用フィールドとして別に扱う。`BOTH_TIMING_UNDEFINED` はARIB上の`event_id` field自体を否定せず、誤相関・誤削除を避ける本製品ポリシーとしてpersistent stable keyを割り当てず、bulk snapshot DTO から `ProgramProviderDataV1.programKey` を必要とする公開対象へ昇格させない。TIS/TvProvider は `event_id + start_time` に依存した stable key を作らず、`BOTH_TIMING_UNDEFINED` の raw event_id だけからstable keyを作らない。旧 indexed JNI getterである `nativeGetEventStableIdentity()` は提供しない。
+EIT event の stable key は `DEFINED` または `UNDEFINED_TIME` の場合だけ `original_network_id / transport_stream_id / service_id / event_id` とし、開始時刻は表示・更新用フィールドとして別に扱う。`BOTH_TIMING_UNDEFINED` はARIB上の`event_id` field自体を否定せず、誤相関・誤削除を避ける本製品ポリシーとしてpersistent stable keyを割り当てず、bulk snapshot DTO から `ProgramProviderDataV2.programKey` を必要とする公開対象へ昇格させない。TIS/TvProvider は `event_id + start_time` に依存した stable key を作らず、`BOTH_TIMING_UNDEFINED` の raw event_id だけからstable keyを作らない。旧 indexed JNI getterである `nativeGetEventStableIdentity()` は提供しない。
 
 開始時刻変更によって TvProvider row を削除・再作成する場合でも、TIS / arib_si_engine_rs の stable identity は変更しない。`event_id + start_time` は表示・検索・provider row 再作成補助には使ってよいが、event identity の SSOT にしてはならない。
 
-記述子診断は bulk snapshot DTO と `ProgramProviderDataV1.diagnostics.descriptorDiagnostics[]` で渡し、TIS が provider-data として保存できる構造化factを提供する。旧 indexed JNI getter である `nativeGetEventDiagnosticDescriptorJson()` は提供しない。TvProvider標準列、LONG_DESCRIPTION、一般UI本文へどのfactを投影するかは `ARIB_SI_EPG_TvProvider投影方針.md` を唯一の正本とし、本crateはその列選択・表示整形を定義しない。provider-dataへ保持するschemaは本書の各descriptor契約を正とする。
+記述子診断は bulk snapshot DTO と `ProgramProviderDataV2.diagnostics.descriptorDiagnostics[]` で渡し、TIS が provider-data として保存できる構造化factを提供する。旧 indexed JNI getter である `nativeGetEventDiagnosticDescriptorJson()` は提供しない。TvProvider標準列、LONG_DESCRIPTION、一般UI本文へどのfactを投影するかは `ARIB_SI_EPG_TvProvider投影方針.md` を唯一の正本とし、本crateはその列選択・表示整形を定義しない。provider-dataへ保持するschemaは本書の各descriptor契約を正とする。
 
 自前 ARIB 文字列 decoder は字幕以外の SI/EPG 文字列だけを対象にする。未対応 escape、切り詰め escape、切り詰め漢字、置換文字数は診断要約として観測できる。字幕は `libaribcaption` の責務である。
 
@@ -216,14 +216,14 @@ EIT event の stable key は `DEFINED` または `UNDEFINED_TIME` の場合だ�
 
 種別は現在のPATが示すTSとONIDに適用できる完成済み表から決める。NITとSDTの同版矛盾や外枠の不整合を確定値に使わない。NITの正しい一覧に対象局がいない場合はSDTで復活させず、種別が未確定の掲載局だけSDTで補完する。地上では有効なサービス一覧が欠落または不正の場合も種別を保留し、正常に受信したTS属性は保持する。地上NITの第2ループは先頭TS項だけを採用する。SDT-otherは他TSの補完に使う。公開する局のSMD・名称・キー・部分受信は種別の検索に使う適用可能な完成NITと同じ表から選ぶ。現在TSの局が完成SDT actualに不在なら登録を保留する。同じ版の送出フラグが矛盾した局はEITの非送出を確定しない。BS・110度CSではp/fとscheduleの送出ビットを比較し、地上専用の層別ビットは確定を妨げない。同じ表・版・局で規定内の種別が食い違った場合、その表の種別は未確定とする。部分受信記述子による局判定は地上波でのみ使う。既知の衛星ONID、衛星を示すシステム管理記述子、衛星配送記述子のいずれかがあるTSの部分受信指定は採用しない。完成表の同版内でSMDが衛星を示す場合は網全体に、衛星配送記述子がある場合は対象TSに適用し、先に受信した部分受信指定も失効させる。部分受信欄への記載と、現行のサービス一覧への掲載は独立して判断する。種別検査には、地上の [TR-B14 6.5-E1 表30-4-3-3・30-4-3-4](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v6_5-4p5-E1.pdf#page=281) と [表31-33](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v6_5-4p5-E1.pdf#page=317)、衛星の [TR-B15 4.6-E1 表31-16・31-17](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=248) と [表31-56](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=278) を照合する。両媒体の共通値は `0x01`、`0x02`、`0xA1`〜`0xA4`、`0xAA`、`0xC0` とする。`0xA8` は表31-16に記載のある衛星の受信済みデータとの互換のため受ける。既知の衛星ONID、完成NITの矛盾のない衛星SMD、または対象TSの配送記述子で衛星が判明するまで `0xA8` の候補を保持し、地上では公開せず共通種別の一致判定にも使わない。SDTの名称・復号診断も同じ媒体判定を使う。媒体確認前の衛星用の名称は現行SDTに属する候補として保持し、同じ媒体確定条件で公開する。部分受信を抑止するための過去の同版衛星SMD観測だけでは、競合後の衛星種別やSDT名称・診断を確定しない。掲出の受信表にない値の互換許容は設けない。現行日本語原文との版差は未確認。
 
-`extended_event_descriptor` は同一event内で `ISO_639_language_code` ごとに独立したdescriptor setとして扱う。各language setについてだけ、全fragmentの`last_descriptor_number`が一致し、`descriptor_number`が0から`last_descriptor_number`まで重複なく連続して揃うことをcomplete条件とする。異なるlanguage set間で同じ`descriptor_number`が存在しても重複とみなさず、一方のlanguage setの欠番・重複・`last_descriptor_number`不一致によって、独立してcompleteな別language setをinvalidにしない。completeなlanguage setは`descriptor_number`順に処理する。[TR-B15 第4編 表32-3・§32.1.2.1.1–3](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=337) と [TR-B14 第4編 表31-89および直後の運用規定](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v6_5-4p5-E1.pdf#page=368) に従い、1記述子に1項目、同じ項目は連番2記述子までとする。項目名は16バイト・標準8文字分、`item_char` は記述子ごとにBS・110度CSが200バイト、地上が220バイトまでを復号に使う。本文は地上では連結後の合計200文字分、BS・110度CSでは記述子ごとに100文字分、連結後200文字分までとする。衛星では記述子境界で文字幅の残りだけを更新する。表示上限を超えた符号も次の符号位置と指示・呼出状態を確定するために読み、表示や診断には含めない。BS・110度CSはEITの送出元の`original_network_id`で識別する。2番目の記述子で`item_description_length == 0`を受けた場合は、上限内の`item_char`をバイト単位で連結し、指示・呼出状態を継承した1つの文字列として復号する。上限で切れた未完の符号は省き、実際に途切れた符号は厳密復号エラーにする。続きが正常なバイト境界で始まる場合は、既存の指示・呼出状態で復号を続ける。失敗した符号の開始が属する記述子の番号と受信バイトを診断に残す。欄・符号の位置は記述子ループ先頭、文字復号診断の相対位置は連結本文先頭を基準とする。別項目・別言語は所定の初期状態から復号する。未使用欄`text_char`は長さと記述子境界だけを検査する。項目や番号列の異常で言語が判明している場合はその言語の不完全記録を残し、正常な別言語・別番組の公開を維持する。記述子のバイト境界やセクションの破損は従来の構造異常として扱う。字幕/文字スーパーPES、caption management/statement data、字幕本文、DRCS/外字レンダリング、組版制御、BMLは本crateの対象外であり、caption runtime境界は`../tis/DESIGN_JA.md`を正とする。
+`extended_event_descriptor` は同一event内で `ISO_639_language_code` ごとに独立したdescriptor setとして扱う。各language setについてだけ、全fragmentの`last_descriptor_number`が一致し、`descriptor_number`が0から`last_descriptor_number`まで重複なく連続して揃うことをcomplete条件とする。異なるlanguage set間で同じ`descriptor_number`が存在しても重複とみなさず、一方のlanguage setの欠番・重複・`last_descriptor_number`不一致によって、独立してcompleteな別language setをinvalidにしない。completeなlanguage setは`descriptor_number`順に処理する。[TR-B15 第4編 表32-3・§32.1.2.1.1–3](https://www.arib.or.jp/english/html/overview/doc/8-TR-B15v4_6-2p4-E1.pdf#page=337) と [TR-B14 第4編 表31-89および直後の運用規定](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v6_5-4p5-E1.pdf#page=368) に従い、1記述子に1項目、同じ項目は連番2記述子までとする。項目名は16バイト・標準8文字分、`item_char` は記述子ごとにBS・110度CSが200バイト、地上が220バイトまでを復号に使う。本文は地上では連結後の合計200文字分、BS・110度CSでは記述子ごとに100文字分、連結後200文字分までとする。衛星では記述子境界で文字幅の残りだけを更新する。表示上限を超えた符号も次の符号位置と指示・呼出状態を確定するために読み、表示や診断には含めない。BS・110度CSはEITの送出元の`original_network_id`で識別する。2番目の記述子で`item_description_length == 0`を受けた場合は、上限内の`item_char`をバイト単位で連結し、指示・呼出状態を継承した1つの文字列として復号する。上限で切れた未完の符号は省き、実際に途切れた符号は厳密復号エラーにする。続きが正常なバイト境界で始まる場合は、既存の指示・呼出状態で復号を続ける。失敗した符号の開始が属する記述子の番号と受信バイトを診断に残す。欄・符号の位置は記述子ループ先頭、文字復号診断の相対位置は連結本文先頭を基準とする。別項目・別言語は所定の初期状態から復号する。未使用欄`text_char`は長さと記述子境界だけを検査する。長さ整合がある項目や番号列の異常で言語が判明している場合はその言語の不完全記録を残し、正常な別言語・別番組の公開を維持する。記述子外枠だけでなく、`length_of_items` 内の `item_description_length` / `item_length` の超過や `text_length` の不整合も `MalformedLength` の構造異常であり、復号できた別言語・別番組があっても当該EIT sectionをsafe_sectionsに含めない。字幕/文字スーパーPES、caption management/statement data、字幕本文、DRCS/外字レンダリング、組版制御、BMLは本crateの対象外であり、caption runtime境界は`../tis/DESIGN_JA.md`を正とする。
 
 
 ## ARIB 文字列 decoder 入力境界と TvProvider 連携境界
 
 ARIB SI/EPG文字デコードの仕様固定に使う入力形態は、実波 TS ファイルを必須形式にせず、descriptor byte array / section builder を主入力とする。対象は SDT サービス名、EIT short_event、extended_event fragment、長形式イベント項目、component、audio_component、series、従来8単位符号のunsupported escape、truncated text、replacement 診断である。APR / SP / MSZ / NSZは正常系回帰試験に含め、APRの改行、SPの空白、MSZ→NSZの文字サイズ状態遷移、およびMSZ適用対象外入力のstrict/lossy境界を確認する。XCSの回帰試験では、割当済みの `2e 21` に続く代替を読み飛ばして「俱人」とし、未割当の `24 7c` に続く代替を置換復号で「ALT人」とする。後者は診断1件、replacement_count=0で、厳密復号はエラーとする。代替列を含む入力と同じ本文を直書きした入力で、APRと表示幅の打ち切りも照合する。切り詰めまたは構文不正のCSI/XCSはstrict APIで失敗し、lossy APIではoffset・理由付き診断と置換になることを確認する。extended_eventについては、言語別complete set、通常fieldの初期化、連続するdescriptorで`item_description_length == 0`となる規定継続時の状態継承と2バイト文字・ESCの分割、継続条件外でstateを持ち越さないこと、継続元のない長さ0の項目を正常項目へ採用せず、言語と記述子番号を診断に残すことを入力契約と試験対象に含める。別coding systemの入力試験を追加する場合は、対象放送方式のSI運用profileが当該fieldについてそのcoding systemを許可・signalingすることを先に設計契約へ固定し、汎用STD-B24 capabilityだけを根拠に試験対象へ加えない。
 
-Rust descriptorモデルからKotlin/TvProviderへ渡す通常境界は、`ProgramProviderDataV1` とTvProvider投影に必要な構造化DTOだけにする。series候補はRustのbulk snapshotからJNI construction境界で`List<AribSeries>`として直接構築し、TvProvider writerはそのtyped factだけを投影判断へ使用する。provider-data保存用のcanonical JSON文字列を標準列投影の入力として再解釈しない。Rust snapshotからJVM typed objectを構築できない場合は正常なfactなしへ丸めず、JNI/SI境界のtyped failureとして当該publicationを停止する。Kotlin側に候補fieldの第二validatorを置かない。旧来の `eventGroupText`、`freeCaText`、`seriesName` のような表示用flatフィールドは通常境界では使わず、放送factは本書のprovider-data schemaに従って構造化する。title / description / long descriptionその他の標準列や一般UI本文への最終投影は `ARIB_SI_EPG_TvProvider投影方針.md` をSSOTとし、本crateでは具体列への採否を再掲しない。
+Rust descriptorモデルからKotlin/TvProviderへ渡す通常境界は、`ProgramProviderDataV2` とTvProvider投影に必要な構造化DTOだけにする。series候補はRustのbulk snapshotからJNI construction境界で`List<AribSeries>`として直接構築し、TvProvider writerはそのtyped factだけを投影判断へ使用する。provider-data保存用のcanonical JSON文字列を標準列投影の入力として再解釈しない。Rust snapshotからJVM typed objectを構築できない場合は正常なfactなしへ丸めず、JNI/SI境界のtyped failureとして当該publicationを停止する。Kotlin側に候補fieldの第二validatorを置かない。旧来の `eventGroupText`、`freeCaText`、`seriesName` のような表示用flatフィールドは通常境界では使わず、放送factは本書のprovider-data schemaに従って構造化する。title / description / long descriptionその他の標準列や一般UI本文への最終投影は `ARIB_SI_EPG_TvProvider投影方針.md` をSSOTとし、本crateでは具体列への採否を再掲しない。
 
 設計書は現行仕様中心にし、過去の経緯は CHANGELOG.md に分離する。
 
@@ -246,7 +246,7 @@ Program requestの変換・検証で不変条件に違反した場合は、既�
 
 保存用 JSON の schema、正規化、識別子抽出、サイズ上限処理は Rust が単独で所有する。TIS は保存用 JSON を直接生成してはならない。ただしこの所有は保存表現の機械的SSOTに限り、TIS/product policyの算出責務を意味しない。
 
-受け渡し用形式の schema 名は `maleicacid.tv.programRequest` / `maleicacid.tv.channelRequest` とし、保存用 schema 名 `maleicacid.tv.program` / `maleicacid.tv.channel` と分離する。
+受け渡し用形式の schema 名は `maleicacid.tv.programRequest` / `maleicacid.tv.channelRequest` とし、保存用 schema 名 `maleicacid.tv.program` / `maleicacid.tv.channel` と分離する。Programの保存形式はv2のみとし、`scheduleDetailSources` 内の `presentLanguageCycles` を現行の閉じた入れ子に含む。旧Program v1は項目の有無を問わず拒否し、現行EITの公開で通常の置換対象とする。Channel・DescriptorDiagnosticと同一build内の要求DTOは変更せずv1とする。
 
 受け渡し用形式と保存用形式は別物である。受け渡し用形式を `Programs.COLUMN_INTERNAL_PROVIDER_DATA` / `Channels.COLUMN_INTERNAL_PROVIDER_DATA` に保存してはならない。
 
@@ -254,7 +254,7 @@ required field 欠落時に `0`、`false`、`jpn`、`UNKNOWN`、空文字で補�
 
 `DescriptorDiagnosticV1` は Rust が生成した正規 JSON を正とする。TIS から戻ってくる場合も、TIS が項目単位で再構築した JSON ではなく、Rust が生成した正規 JSON を透過保持したものだけを受ける。
 
-`arib_si_engine_rs` は SI/EIT 意味解析に加えて、TvProvider `internal_provider_data` JSON v1 の構造SSOTを持つ。実装上は `provider_data` module に Rust `serde` struct を置き、JSON canonical encode、正規化、安定キー抽出をこの module に閉じる。
+`arib_si_engine_rs` は SI/EIT 意味解析に加えて、TvProvider `internal_provider_data`（Program v2 / Channel v1）の構造SSOTを持つ。実装上は `provider_data` module に Rust `serde` struct を置き、JSON canonical encode、正規化、安定キー抽出をこの module に閉じる。
 
 Programs / Channels のprovider-dataには、放送由来の意味事実だけを保存する。CASについて保存してよいのはCA descriptor/free_CA_mode等から導出した「CASを要する信号が存在するか」とその根拠・parse状態であり、`unsupportedCas`、`clearLivePlaybackSupported`、`channelRegistrationReady`、`epgPublishable`、`publishStateSource`のような現在の製品能力・TIF判断を保存しない。保存済みprovider-dataをcurrent policyのfallback sourceにしない。現在のchannel登録、EPG公開、CAS対応、ライブ再生可否はTISがcurrent `ServiceSemanticFacts`とcurrent product capabilityから決定する。
 
@@ -271,9 +271,9 @@ TIS Kotlin は provider-data schema を定義しない。TIS は Rust JNI が返
 ```rust
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProgramProviderDataV1 {
+pub struct ProgramProviderDataV2 {
     pub schema: String,                  // "maleicacid.tv.program"
-    pub schema_version: u32,             // 1
+    pub schema_version: u32,             // 2
     pub program_key: ProgramKeyV1,
     pub timing: ProgramTimingV1,
     pub source: ProgramSourceV1,
@@ -288,6 +288,7 @@ pub struct ProgramProviderDataV1 {
     pub short_events: Vec<ShortEventV1>,
     pub extended_texts: Vec<ExtendedTextV1>,
     pub extended_items: Vec<ExtendedItemV1>,
+    pub schedule_detail_sources: Option<BTreeMap<String, ScheduleDetailSourceV2>>,
     pub components: ComponentsV1,
     pub diagnostics: DiagnosticsV1,
 }
@@ -309,11 +310,11 @@ pub struct ProgramKeyV1 {
 
 ### JSON 表現規則
 
-JSON は正規表現ではなく、Rust `serde` / Rust validation / Kotlin JSON parser によって読み書き・検証する。`ProgramProviderDataV1` の canonical JSON では、任意の単一オブジェクトは値が無い場合 `null`、繰り返し要素は空の場合 `[]`、常設containerは空でもオブジェクトとして出力する。具体的には、`series`、`freeCaMode` は未取得時 `null`、`ratings`、`genres`、`eventGroups`、`linkage`、`shortEvents`、`extendedTexts`、`extendedItems` は未取得時 `[]`、`components` は常にオブジェクトとし、内部の `video`、`audio`、`subtitle`、`data` は空でも `[]` とする。runtimeで選択したmain `audio` / `video`要約をtop-levelへ保存しない。
+JSON は正規表現ではなく、Rust `serde` / Rust validation / Kotlin JSON parser によって読み書き・検証する。`ProgramProviderDataV2` の canonical JSON では、任意の単一オブジェクトは値が無い場合 `null`、繰り返し要素は空の場合 `[]`、常設containerは空でもオブジェクトとして出力する。具体的には、`series`、`freeCaMode` は未取得時 `null`、`ratings`、`genres`、`eventGroups`、`linkage`、`shortEvents`、`extendedTexts`、`extendedItems` は未取得時 `[]`、`components` は常にオブジェクトとし、内部の `video`、`audio`、`subtitle`、`data` は空でも `[]` とする。runtimeで選択したmain `audio` / `video`要約をtop-levelへ保存しない。
 
 Rust serde型とvalidationはcanonical出力を検証し、`shortEvents`と`extendedTexts`を必須配列とする。現行Program保存形式では両配列を必ず出力し、欠落を空配列として補完しない。旧入力のschema不適合を正規化成功へ変換する互換処理を設けない。必須識別子や未知nested値も補完しない。
 
-未知のtop-level keyを読み込んだ場合は、無言で破棄せず`diagnostics.rawProviderDataExtensions[]`へ正規化する。version 1のnested DTOはclosedとし、未知nested keyはschema不一致として拒否する。これによりbuilder requestはstrict DTOへ1回だけdeserializeでき、`Value`走査による第二validatorを持たない。nested構造を拡張する場合はschema versionを更新する。`JSONObject` の手書き構築や文字列連結によるcanonical JSON生成を禁止する。
+未知のtop-level keyを読み込んだ場合は、無言で破棄せず`diagnostics.rawProviderDataExtensions[]`へ正規化する。各versionのnested DTOはclosedとし、未知nested keyはschema不一致として拒否する。これによりbuilder requestはstrict DTOへ1回だけdeserializeでき、`Value`走査による第二validatorを持たない。nested構造を拡張する場合はschema versionを更新する。`JSONObject` の手書き構築や文字列連結によるcanonical JSON生成を禁止する。
 
 `series` は series_id、repeat_label、program_pattern、expire_date_valid、expire_date、episode_number、last_episode_number、series_name、parse_status を保持する。series name は番組表 title を置換する値ではない。
 
@@ -329,15 +330,15 @@ PMT / 音声コンポーネントdescriptor から取得できるISO639言語は
 
 `ratings` はparental_rating_descriptorのcountry_code、raw_rating_byte、parse_statusだけを保持する。Android ratingへの導出・未対応値の扱いは `ARIB_SI_EPG_TvProvider投影方針.md` を正とし、`supported`や`mappedTvContentRating`等の投影結果をprovider-dataへ保存しない。
 
-`components.video[]` は ES PID、stream_type、component_tag、component_type、codec signaling、解像度、走査方式、aspect、profile / level、根拠 descriptor を ES/component単位で保持する。`components.audio[]` は ES PID、stream_type、component_tag、component_type、codec signaling、primary/secondary ISO639 language、channel configuration、sampling info、根拠 descriptor を ES/component単位で保持する。EIT の component descriptor 事実に対応する PMT component_tag が無い場合も descriptor 事実は保持し、PMT からだけ確定できる ES PID / stream_type / codec は `null` とする。PAT 等の sentinel PIDや推測値を入れない。`components.subtitle[]` は ES PID、component_tag、data_component_id、PMT Data Component Descriptorから得たDMF/Timing/service-kind fact、parse_statusを保持し、Android/TIS runtimeの`trackId`を保持しない。caption management data由来ISO639 languageはPES runtime factであり、本crateがgeneric PMT ISO639 descriptorから代用・捏造してprovider-dataへ保存しない。現行v1の`components.subtitle[].language`は互換用の予約欄として必須の`null`だけを受理し、文字列入力をbuilder・key抽出の共通validationで拒否する。PES runtimeで得たlanguage setを永続provider-dataへ戻す場合は別の明示的なpublication input契約を先に設計する。`components.data[]` はデータcomponentのメタデータを保持するが、BML / data broadcast実行状態やUI状態は保持しない。
+`components.video[]` は ES PID、stream_type、component_tag、component_type、codec signaling、解像度、走査方式、aspect、profile / level、根拠 descriptor を ES/component単位で保持する。`components.audio[]` は ES PID、stream_type、component_tag、component_type、codec signaling、primary/secondary ISO639 language、channel configuration、sampling info、根拠 descriptor を ES/component単位で保持する。EIT の component descriptor 事実に対応する PMT component_tag が無い場合も descriptor 事実は保持し、PMT からだけ確定できる ES PID / stream_type / codec は `null` とする。PAT 等の sentinel PIDや推測値を入れない。`components.subtitle[]` は ES PID、component_tag、data_component_id、PMT Data Component Descriptorから得たDMF/Timing/service-kind fact、parse_statusを保持し、Android/TIS runtimeの`trackId`を保持しない。caption management data由来ISO639 languageはPES runtime factであり、本crateがgeneric PMT ISO639 descriptorから代用・捏造してprovider-dataへ保存しない。現行の`components.subtitle[].language`は互換用の予約欄として必須の`null`だけを受理し、文字列入力をbuilder・key抽出の共通validationで拒否する。PES runtimeで得たlanguage setを永続provider-dataへ戻す場合は別の明示的なpublication input契約を先に設計する。`components.data[]` はデータcomponentのメタデータを保持するが、BML / data broadcast実行状態やUI状態は保持しない。
 
-codec metadataの認識はライブviewable / playable対応宣言を意味しない。`ProgramProviderDataV1.components.video[]` / `components.audio[]` にrelease固有またはruntime capability判定の `r51PlaybackSupported` / `liveViewableClaim` を保存せず、再生可否とtrack選択はTIS runtimeの製品policyとdecoder capability判定に閉じる。
+codec metadataの認識はライブviewable / playable対応宣言を意味しない。`ProgramProviderDataV2.components.video[]` / `components.audio[]` にrelease固有またはruntime capability判定の `r51PlaybackSupported` / `liveViewableClaim` を保存せず、再生可否とtrack選択はTIS runtimeの製品policyとdecoder capability判定に閉じる。
 
 現在の公開可否・再生能力・登録可否の診断はTISの実行中診断に閉じ、永続化しない。現行Program保存形式の`diagnostics.publishDiagnostics`は必須空配列とし、builder requestの非空配列を拒否する。旧releaseの非空値を読取り正規化やkey抽出で受理しない。放送構文の診断は既存のdescriptor/parser診断の型に従う。
 
 ### DescriptorDiagnosticV1
 
-Descriptor診断情報は Rust が生成し、Kotlin はその JSONオブジェクトを別 schema に変換してはならない。`DescriptorDiagnosticV1` は `ProgramProviderDataV1.diagnostics.descriptorDiagnostics[]` の要素 schema であり、provider-data 全体の schema ではない。TvProvider `internal_provider_data` 全体の唯一の schema は `ProgramProviderDataV1` とする。
+Descriptor診断情報は Rust が生成し、Kotlin はその JSONオブジェクトを別 schema に変換してはならない。`DescriptorDiagnosticV1` は `ProgramProviderDataV2.diagnostics.descriptorDiagnostics[]` の要素 schema であり、provider-data 全体の schema ではない。TvProvider `internal_provider_data` 全体の唯一の schema は `ProgramProviderDataV2` とする。
 
 ```rust
 #[derive(Serialize, Deserialize)]
@@ -421,7 +422,7 @@ ProviderDataResult {
 }
 ```
 
-要求の `updateOnlyExtended` が真の詳細だけの後着更新では、今回受信した言語の拡張本文・項目を置き換え、受信していない言語は既存BLOBから保持する。`providerDataDetailDrops` は詳細が不足している言語を示す。空の内訳は過去の更新で失われた内容が残っていることを示し、件数・バイト数は今回の切り詰めからだけ記録する。旧v1の集計は標準列を保持できる場合に限り保持判断に用いる。
+要求の `updateOnlyExtended` が真の詳細だけの後着更新では、今回受信した言語の拡張本文・項目を置き換え、受信していない言語は既存BLOBから保持する。`providerDataDetailDrops` は詳細が不足している言語を示す。空の内訳は過去の更新で失われた内容が残っていることを示し、件数・バイト数は今回の切り詰めからだけ記録する。同じ現行形式の既存集計は標準列を保持できる場合に限り保持判断に用いる。
 
 要求の `retainMissingShortEvents` が真で短形式候補を未受信の場合は、同一放送回の既存BLOBの短形式候補を元の順で保持する。この指定はTISが既存の番組名・概要列を維持する部分更新で行う。
 
@@ -444,13 +445,13 @@ TvProviderへの公開が収集をまたぐ場合、5 bit版番号、Filter読�
 
 build成功時は`success=true`、`bytes`を非空canonical JSON、`schemaVersion`を対象schema version、`truncated`と`diagnosticsDroppedCount`を実処理結果、`errorCode/errorMessage`を空文字とする。UTF-8/JSON/schema/値域/32 KiB上限などの失敗時は`success=false`、`bytes=""`、`truncated=false`、`diagnosticsDroppedCount=0`とし、安定した非空`errorCode`と診断用の非空`errorMessage`を返す。失敗を`{}`、成功形の空bytes、panic、JNI nullへ丸めない。Kotlinは`success=false`を保存可能データとして扱わず、`errorCode/errorMessage`をprovider書込み失敗診断へ渡す。field追加・削除・意味変更はJNI契約変更としてRust/Kotlin/設計を同時更新する。
 
-`rawBytes` は任意バイナリではなく、既存 TvProvider に保存済みの JSON v1 UTF-8 バイト列を指す。JNI 呼び出し元は provider-data を `String` 化して渡してはならず、保存済み BLOB バイト列をそのまま渡す。互換上 TvProvider が文字列として返す場合も、呼び出し元は UTF-8 バイト列へ戻すだけに限定し、provider-data JSON を Kotlin 側で解釈・再構築しない。
+`rawBytes` は任意バイナリではなく、既存 TvProvider に保存済みの現行JSON UTF-8 バイト列を指す。JNI 呼び出し元は provider-data を `String` 化して渡してはならず、保存済み BLOB バイト列をそのまま渡す。互換上 TvProvider が文字列として返す場合も、呼び出し元は UTF-8 バイト列へ戻すだけに限定し、provider-data JSON を Kotlin 側で解釈・再構築しない。
 
 Rust は `rawBytes` が invalid UTF-8 または malformed JSON の場合、通常実行経路では panic せず、key 抽出失敗またはchannel decode失敗へ落とす。provider-data bytesだけのdigest APIは設けない。TvProviderへの書込み抑止の正本は [TIS設計](../tis/DESIGN_JA.md) とし、Rust builderの責務はcanonical bytesの生成までとする。
 
 ### current-program 診断情報
 
-TvProvider row idやprocess内のquery結果に依存する現在番組選択の診断情報は、`ProgramProviderDataV1`へ保存せず、provider-data identityとcanonical bytesの入力にも使わない。TISの状態保持方針は`../tis/DESIGN_JA.md`の「未使用の診断状態と試験専用関数」を正とする。Rust provider-data schema と JNI に `diagnostics.currentProgram` および `appendCurrentProgramDiagnostics()` を設けない。
+TvProvider row idやprocess内のquery結果に依存する現在番組選択の診断情報は、`ProgramProviderDataV2`へ保存せず、provider-data identityとcanonical bytesの入力にも使わない。TISの状態保持方針は`../tis/DESIGN_JA.md`の「未使用の診断状態と試験専用関数」を正とする。Rust provider-data schema と JNI に `diagnostics.currentProgram` および `appendCurrentProgramDiagnostics()` を設けない。
 
 ### ChannelProviderDataV1
 
@@ -468,7 +469,7 @@ Channel provider-data の正形式は JSON v1 のみとし、schema は `maleica
 
 ### 現行実装との関係
 
-文書上の正式schemaは本節を正とする。既存実装にflat JSON生成、`eventGroupText`、`freeCaText`、`seriesName`、`canonicalGenres`、indexed JNI getter、TIS runtime `trackId`、product capability field、selected main-track summaryなどの旧境界が残っている場合、それは実装未達であり完成済み仕様として扱わない。旧境界は互換経路として残さず削除する。本節は文書・schema・回帰試験データの整合を固定する。`provider_data.rs` は serde_json ベースの ProgramProviderDataV1 / ChannelProviderDataV1 構造を通常経路とし、canonical JSON生成と安定キー抽出をこの境界へ閉じる。既存のprovider-data `signature`フィールド/API、SHA-256計算、JSON断片のraw流用、flat event DTO、indexed JNI getterも実装未達として扱い、リリース物へ残してはならない。
+文書上の正式schemaは本節を正とする。既存実装にflat JSON生成、`eventGroupText`、`freeCaText`、`seriesName`、`canonicalGenres`、indexed JNI getter、TIS runtime `trackId`、product capability field、selected main-track summaryなどの旧境界が残っている場合、それは実装未達であり完成済み仕様として扱わない。旧境界は互換経路として残さず削除する。本節は文書・schema・回帰試験データの整合を固定する。`provider_data.rs` は serde_json ベースの ProgramProviderDataV2 / ChannelProviderDataV1 構造を通常経路とし、canonical JSON生成と安定キー抽出をこの境界へ閉じる。既存のprovider-data `signature`フィールド/API、SHA-256計算、JSON断片のraw流用、flat event DTO、indexed JNI getterも実装未達として扱い、リリース物へ残してはならない。
 
 ## event_group_descriptor の provider-data 契約
 

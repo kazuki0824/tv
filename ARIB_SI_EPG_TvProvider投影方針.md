@@ -22,12 +22,12 @@ TIS内部だけが使う情報:
 現行仕様でTvProvider標準列へ非投影または部分投影にする情報:
   自然対応できる一部の値だけを標準列へ投影する。
   自然対応できない値は標準列や一般ユーザー向け UI 本文へ投影しない。
-  完全な構造は JSON v1 internal_provider_data へ構造化保存する。
+  完全な構造は 現行Program JSON internal_provider_data へ構造化保存する。
 ```
 
-`internal_provider_data` は、本TISが内部で使う私的データであり、システムTVアプリや他アプリが解釈する前提にしない。保存形式は JSON v1 とし、具体 schema、正規化、安定キー抽出、保存上限は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。
+`internal_provider_data` は、本TISが内部で使う私的データであり、システムTVアプリや他アプリが解釈する前提にしない。保存形式は現行Program JSON・Channel JSON（各versionはSI engine正本を参照）とし、具体 schema、正規化、安定キー抽出、保存上限は `arib_si_engine_rs` の Rust provider-data serde構造体を SSOT とする。
 
-TvProvider 標準列へ投影する ARIB descriptor 由来値は、Rust parser が構文的に有効な descriptor / event と判定したものに限る。不正 descriptor、fragment 欠落、length 不整合、不正 EIT event 由来の値を title / description / genre / audio / レーティング / long description の正常フィールドとして投影してはならない。これらは JSON v1 診断情報にのみ保持する。
+TvProvider 標準列へ投影する ARIB descriptor 由来値は、Rust parser が構文的に有効な descriptor / event と判定したものに限る。不正 descriptor、fragment 欠落、length 不整合、不正 EIT event 由来の値を title / description / genre / audio / レーティング / long description の正常フィールドとして投影してはならない。これらは 現行Program JSON 診断情報にのみ保持する。
 
 ### Channels.COLUMN_TYPE の投影境界
 
@@ -122,18 +122,18 @@ freeCA / isFree UI補足:
 
 ## 5. 現行仕様で標準列非投影または部分投影にするもの
 
-以下は、Android TvProvider の標準列または一般ユーザー向け UI 本文へ機械的に全量投影してはならない情報である。自然対応できる一部の値だけを標準列へ投影し、それ以外は `internal_provider_data` の JSON v1 schema と Rust provider-data serde構造体に従って構造化保存する。
+以下は、Android TvProvider の標準列または一般ユーザー向け UI 本文へ機械的に全量投影してはならない情報である。自然対応できる一部の値だけを標準列へ投影し、それ以外は `internal_provider_data` の 現行Program JSON schema と Rust provider-data serde構造体に従って構造化保存する。
 
 | データ・判断 | 現行仕様の扱い | 境界を設ける理由 |
 |---|---|---|
-| series_descriptor series_name | JSON v1 `internal_provider_data` の series 構造に保存する。`COLUMN_TITLE` や `COLUMN_EPISODE_TITLE` へ機械的に入れない。 | EIT `event_name_char` の番組表表示名を壊さないため |
+| series_descriptor series_name | 現行Program JSON `internal_provider_data` の series 構造に保存する。`COLUMN_TITLE` や `COLUMN_EPISODE_TITLE` へ機械的に入れない。 | EIT `event_name_char` の番組表表示名を壊さないため |
 | series episode/count / series id | 構文的に有効なseries記述子が1件だけの場合、その`series_id`を`COLUMN_SERIES_ID`へ出す。複数の有効なseries記述子から複数の`series_id`が得られる場合は、重複を除きdescriptor順を維持してcomma-separatedで`COLUMN_MULTI_SERIES_ID`へ出し、`COLUMN_SERIES_ID`は設定しない。話数列は単一seriesの場合だけ投影し、複数seriesの異なるepisode値から代表値を選ばない。`episode_number=1..4095` は10進文字列として `COLUMN_EPISODE_DISPLAY_NUMBER` へ出し、`0` は話数未定義として列を設定しない。`last_episode_number` は通常の `Programs` に自然対応する標準列がないため標準列へ出さない。完全なseries事実の保存形式は `arib_si_engine_rs/DESIGN_JA.md` のcanonical provider-data schemaを正とする。 | AOSP `COLUMN_MULTI_SERIES_ID` が複数series ID用の標準列を提供しているため、複数IDを私的データだけへ退避せず標準列へ損失なく投影する。話数はseriesごとに異なり得るため複数series時に推測で単一値へ縮約しない。 |
 | linkage_descriptor | 標準列・一般 UI 本文へは投影しない。保存する完全構造、診断prefix、保存上限は `arib_si_engine_rs/DESIGN_JA.md` のcanonical provider-data schemaを正とし、本書ではfield集合を再掲しない。 | Android標準列に自然対応せず、投影判断とARIB-native保存schemaを分離するため |
 | event_group_descriptor | 標準列・一般 UI 本文へは投影しない。完全構造の保存形式は `arib_si_engine_rs/DESIGN_JA.md` のcanonical provider-data schemaを正とし、本書ではfield集合を再掲しない。 | Android標準列に自然対応しないARIB-native構造であるため |
-| multi-lingual event text の候補列 | `short_event_descriptor` はdescriptor順で最初に受理した言語を標準 `TITLE` / `SHORT_DESCRIPTION` の選択言語とし、同じ言語の `extended_event_descriptor` / extended itemだけを `LONG_DESCRIPTION` へ使う。short候補がない場合はextended候補、さらにない場合はextended itemの先頭言語を選択する。異なる言語を1文字列へ連結しない。候補列は `shortEvents[] / extendedTexts[] / extendedItems[]` として JSON v1 `internal_provider_data` に保存する。 | Android標準title/descriptionは単一表示値である一方、ARIBは異なる言語のshort/extended descriptorを複数許可するため |
-| 復号診断 | JSON v1 `diagnostics.parserDiagnostics` または `diagnostics.descriptorDiagnostics` に保存し、標準列へは出さない。 | 一般ユーザー向けUI情報ではないため |
+| multi-lingual event text の候補列 | `short_event_descriptor` はdescriptor順で最初に受理した言語を標準 `TITLE` / `SHORT_DESCRIPTION` の選択言語とし、同じ言語の `extended_event_descriptor` / extended itemだけを `LONG_DESCRIPTION` へ使う。short候補がない場合はextended候補、さらにない場合はextended itemの先頭言語を選択する。異なる言語を1文字列へ連結しない。候補列は `shortEvents[] / extendedTexts[] / extendedItems[]` として 現行Program JSON `internal_provider_data` に保存する。 | Android標準title/descriptionは単一表示値である一方、ARIBは異なる言語のshort/extended descriptorを複数許可するため |
+| 復号診断 | 現行Program JSON `diagnostics.parserDiagnostics` または `diagnostics.descriptorDiagnostics` に保存し、標準列へは出さない。 | 一般ユーザー向けUI情報ではないため |
 | 公開可否診断 | 現在のTIS実行中診断へ保持し、provider-data・標準列へ保存しない。 | 放送事実と現在の製品判断を分離するため |
-| 元記述子バイト列 | JSON v1 診断情報の `rawPrefixHex` または descriptor 構造に上限内で保存し、標準列へは出さない。 | UI表示情報ではなく、標準列を肥大化させるため |
+| 元記述子バイト列 | 現行Program JSON 診断情報の `rawPrefixHex` または descriptor 構造に上限内で保存し、標準列へは出さない。 | UI表示情報ではなく、標準列を肥大化させるため |
 
 `LONG_DESCRIPTION`標準列には本書の順序で組み立てた追加本文の全長を投影し、独自の文字数・byte上限による切詰めを行わない。provider-data BLOBの32 KiB上限を標準列へ適用しない。 既存BLOBに表示言語の詳細が不足し、部分更新でその言語の訂正が確定しない間は旧長文列全体を維持する。補足はその言語または表示言語が更新された時点で本文と一緒に再生成する。TvProvider書込みが拒否された場合は既存の書込み失敗・再試行処理へ渡す。
 
@@ -200,7 +200,7 @@ Programs.COLUMN_LONG_DESCRIPTION のUI補足:
   イベントグループは LONG_DESCRIPTION に出さない
 
 Programs.COLUMN_INTERNAL_PROVIDER_DATA:
-  SI engine正本が生成したcanonical JSON v1 UTF-8 bytesを保存する。schema、nested key、canonical encode、正規化、安定キー抽出は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を唯一の正本とし、本書では再定義しない。
+  SI engine正本が生成したcanonical 現行Program JSON UTF-8 bytesを保存する。schema、nested key、canonical encode、正規化、安定キー抽出は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を唯一の正本とし、本書では再定義しない。
   TvProvider標準列への投影結果、TISのcurrent product policy、runtime診断をprovider-data schemaへ逆流させない。最終保存値の比較による書込み抑止とruntime診断は `tis/DESIGN_JA.md` を正とする。
 
 Channels.COLUMN_TYPE:
@@ -223,9 +223,9 @@ Channels.COLUMN_TYPE:
 8. freeCA が `Programs.COLUMN_SCRAMBLED` と provider-data JSON に反映され、UI補足を出す場合は `放送種別: ...` として LONG_DESCRIPTION に出る。この値は無料/有料区分であり、TS component の実スクランブル状態とは別軸である。
 9. `country_code=JPN` の parental_rating_descriptor は、STD-B10 の `0x01..0x0F` を `age=rating+3` で `ISDB_4..ISDB_18` へ変換し、TR-B15対象のBS/CSでは `0x10..0x11` も `ISDB_19..ISDB_20` へ変換して `Programs.COLUMN_CONTENT_RATING` に `TvContentRating.flattenToString()` 形式で出る。
 10. `rating=0x00` と未対応 country_code はAndroid ratingを捏造せず `COLUMN_CONTENT_RATING` に出さない。明示的なJPN `0x12..0xFF` は `com.maleicacid.tv.ratings / ARIB_EXCEPTIONAL / BROADCASTER_DEFINED` として `COLUMN_CONTENT_RATING` に出し、raw値と元記述子を `internal_provider_data` に残す。TR-B14対象の地上デジタルでは parental_rating_descriptor から rating を生成しない。
-11. `episode_number=1..4095` は `COLUMN_EPISODE_DISPLAY_NUMBER` へ出て、`0` は列を設定しない。`last_episode_number` は `0` を含め標準列へ出ず、JSON v1 internal_provider_data の series 構造に残る。
-12. `series_name` は `COLUMN_TITLE` / `COLUMN_EPISODE_TITLE` / `LONG_DESCRIPTION` へ機械的に出ず、JSON v1 internal_provider_data の series 構造に残る。
-13. 診断情報は標準列へ出ず、JSON v1 internal_provider_data の 診断情報 構造に残る。
+11. `episode_number=1..4095` は `COLUMN_EPISODE_DISPLAY_NUMBER` へ出て、`0` は列を設定しない。`last_episode_number` は `0` を含め標準列へ出ず、現行Program JSON internal_provider_data の series 構造に残る。
+12. `series_name` は `COLUMN_TITLE` / `COLUMN_EPISODE_TITLE` / `LONG_DESCRIPTION` へ機械的に出ず、現行Program JSON internal_provider_data の series 構造に残る。
+13. 診断情報は標準列へ出ず、現行Program JSON internal_provider_data の 診断情報 構造に残る。
 14. EIT timingの未定義値・不正値・stable identity・後続eventとの相関可否は `arib_si_engine_rs/DESIGN_JA.md` を正とする。本書では、同正本が投影可能とした具体時刻だけをUTC epoch millisとして標準列へ反映し、投影不能timingから架空の開始・終了時刻や既存Program削除根拠を作らない。
 15. channel insertの`COLUMN_TYPE`が本書のdelivery system対応表と一致し、ISDB-Tの部分受信サービスだけが`TYPE_1SEG`となる。CATV帯という理由だけで`TYPE_ISDB_C`へ変わらず、ISDB-Cとdelivery system不明時はchannel登録しない。
 ```
@@ -246,11 +246,11 @@ Channels.COLUMN_TYPE:
 
 `internal_provider_data` の具体 schema、正規化、安定キー抽出、保存上限、診断情報 schema は `arib_si_engine_rs` のRust serde型・Rust validationと `arib_si_engine_rs/DESIGN_JA.md` を正とする。本書は TvProvider 標準列への投影規則、一般ユーザー向け本文への補足出力規則、標準列非投影または部分投影の境界だけを固定する。
 
-標準列へ自然対応しない完全構造は JSON v1 `internal_provider_data` に保存する。ただし、そのフィールド定義、正規化、切り詰め、診断情報の詳細を本書で再定義してはならない。
+標準列へ自然対応しない完全構造は 現行Program JSON `internal_provider_data` に保存する。ただし、そのフィールド定義、正規化、切り詰め、診断情報の詳細を本書で再定義してはならない。
 
 ## 10. 不正 descriptor / EIT 投影規則
 
-- 新規 provider-data 書き込みでは `arib_si_engine_rs` の `ProgramProviderDataV1` を provider-data 全体の唯一の schema とする。descriptor 診断情報 schema v1 は `diagnostics.descriptorDiagnostics[]` 配下の要素 schema であり、provider-data 全体の schema ではない。
+- 新規 provider-data 書き込みでは `arib_si_engine_rs` の `ProgramProviderDataV2` を provider-data 全体の唯一の schema とする。descriptor 診断情報 schema v1 は `diagnostics.descriptorDiagnostics[]` 配下の要素 schema であり、provider-data 全体の schema ではない。
 - extended-event item は `description/text` として書き込む。`key/value` と `itemDescription/itemText` の旧入力形式は受け付けない。
 - 不正な short / extended / content / audio_component / event_group descriptor は、通常の title、description、長形式イベント項目、genre、audio、event-group フィールドとして部分投影してはならない。
 - EIT timingの未定義値・不正値・stable identity・valid-event-setの意味は `arib_si_engine_rs/DESIGN_JA.md` を正とする。本書では、その正本で投影可能とされた具体時刻だけを標準列へ反映し、投影不能なtimingを架空値や既存Program削除の根拠へ変換しない。
