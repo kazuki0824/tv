@@ -13,7 +13,7 @@ FRONTEND_ID = {"ISDBT": "FE_ISDBT_0", "ISDBS": "FE_ISDBS_0"}
 LNB_VOLTAGES = {"NONE", "VOLTAGE_11V", "VOLTAGE_15V"}
 
 _TOP = {"schema_version", "target", "vts", "frontend", "region", "service", "flows", "queues", "lnb"}
-_TARGET = {"hal", "product", "backend"}
+_TARGET = {"hal", "product", "backend", "frontend_count"}
 _VTS = {"contract", "source_ref", "variant"}
 _FRONTEND = {
     "type", "is_software_frontend", "frequency_hz", "physical_channel",
@@ -80,6 +80,12 @@ def natural_number(value: Any, name: str) -> int:
     return value
 
 
+def validate_frontend_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 256:
+        raise ProfileError("target.frontend_count must be an integer in 1..256")
+    return value
+
+
 def load_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -130,6 +136,9 @@ def validate_profile(profile: dict[str, Any], *, require_resolved: bool = False)
     for key in ("product", "backend"):
         if not isinstance(target.get(key), str) or not target[key].strip():
             raise ProfileError(f"target.{key} is required")
+
+    if "frontend_count" in target:
+        validate_frontend_count(target["frontend_count"])
 
     vts = require_dict(profile.get("vts"), "vts")
     reject_unknown(vts, _VTS, "vts")

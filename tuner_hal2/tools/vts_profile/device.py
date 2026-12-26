@@ -8,7 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
-from .model import ProfileError, save_profile, validate_pid, validate_profile
+from .model import ProfileError, save_profile, validate_frontend_count, validate_pid, validate_profile
 
 DEFAULT_REMOTE_AGENT = "/vendor/bin/maleicacid_tuner_hal2_vts_agent"
 PUSHED_REMOTE_AGENT = "/data/local/tmp/maleicacid_tuner_hal2_vts_agent"
@@ -175,6 +175,12 @@ class _AgentSession:
         if ready.get("status") != "ready" or int(ready.get("frequency_hz", 0)) != frequency:
             self._terminate()
             raise ProfileError("VTS device agentが要求されたdevice sessionを確立できませんでした")
+        try:
+            self.frontend_count = validate_frontend_count(ready.get("frontend_count"))
+        except ProfileError:
+            self._terminate()
+            raise
+
 
     def _read_stdout(self) -> None:
         assert self._process.stdout is not None
@@ -403,17 +409,20 @@ def _resolve_frequency(
         pmts = [session.section(pid, 0x02) for pid in pmt_pids]
         sdt_actual = session.section(0x0011, 0x42)
         semantics = _si_query(si_host, [pat, *pmts, sdt_actual])
+        frontend_count = session.frontend_count
 
     services = semantics.get("services")
     if not isinstance(services, list) or not services:
         raise ProfileError("arib_si_engine_rs produced no service with a parsed PMT")
-    return _select_service_for_flows(
+    resolved = _select_service_for_flows(
         profile,
         services,
         frequency,
         requested_service_id=requested_service_id,
         service_selector=service_selector,
     )
+    resolved["frontend_count"] = frontend_count
+    return resolved
 
 def _single_stream(
     streams: list[dict[str, Any]], mapping: dict[int, int], label: str
@@ -440,6 +449,8 @@ def _apply(profile: dict[str, Any], resolved: dict[str, Any]) -> dict[str, Any]:
     elementary_pids = sorted(
         {validate_pid(stream.get("pid"), "resolved elementary pid") for stream in streams}
     )
+    if "frontend_count" in resolved:
+        updated["target"]["frontend_count"] = validate_frontend_count(resolved["frontend_count"])
     updated["frontend"]["frequency_hz"] = frequency
     updated["service"] = {"service_id": service_id}
     record = updated["flows"]["record"]

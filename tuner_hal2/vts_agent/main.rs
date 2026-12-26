@@ -376,6 +376,7 @@ struct DeviceSession {
     frontend: Strong<dyn IFrontend>,
     demux: Strong<dyn IDemux>,
     tuned: bool,
+    frontend_count: usize,
 }
 
 fn compose_cleanup_result<T>(
@@ -421,6 +422,7 @@ impl DeviceSession {
         let ids = tuner
             .getFrontendIds()
             .map_err(|e| format!("getFrontendIds failed: {e:?}"))?;
+        let frontend_count = ids.len();
         let wanted = frontend_type(&args);
         let frontend_id = ids
             .into_iter()
@@ -489,6 +491,7 @@ impl DeviceSession {
             frontend,
             demux,
             tuned: false,
+            frontend_count,
         })
     }
 
@@ -627,6 +630,7 @@ fn run(args: Args) -> Result<(), String> {
         write_response(json!({
             "status": "ready",
             "frequency_hz": session.args.frequency_hz,
+            "frontend_count": session.frontend_count,
         }))?;
 
         let stdin = std::io::stdin();

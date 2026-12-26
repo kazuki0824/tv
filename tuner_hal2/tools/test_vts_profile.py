@@ -329,6 +329,7 @@ class VtsProfileTest(unittest.TestCase):
             }
             session = MagicMock()
             session.__enter__.return_value = session
+            session.frontend_count = 7
             session.section.side_effect = [(0x0000, b"pat"), (0x0100, b"pmt"), (0x0011, b"sdt")]
             with (
                 patch("vts_profile.device._prepare_agent", return_value=("/data/local/tmp/agent", False)),
@@ -343,6 +344,7 @@ class VtsProfileTest(unittest.TestCase):
                 [call(0x0000, 0x00), call(0x0100, 0x02), call(0x0011, 0x42)],
             )
             self.assertEqual(updated["service"]["service_id"], 100)
+            self.assertEqual(updated["target"]["frontend_count"], 7)
             self.assertEqual(updated["flows"]["record"]["pid"], 272)
             self.assertEqual(updated["flows"]["clear_live"]["video_pid"], 272)
             self.assertEqual(updated["flows"]["clear_live"]["audio_pid"], 273)
@@ -377,6 +379,7 @@ class VtsProfileTest(unittest.TestCase):
             }
             session = MagicMock()
             session.__enter__.return_value = session
+            session.frontend_count = 7
             session.section.side_effect = [(0x0000, b"pat"), (0x0100, b"pmt"), (0x0011, b"sdt")]
             with (
                 patch("vts_profile.device._prepare_agent", return_value=("/data/local/tmp/agent", False)),
@@ -398,6 +401,7 @@ class VtsProfileTest(unittest.TestCase):
             save_profile(path, original)
             session = MagicMock()
             session.__enter__.return_value = session
+            session.frontend_count = 7
             session.section.side_effect = ProfileError("no lock")
             with (
                 patch("vts_profile.device._prepare_agent", return_value=("/data/local/tmp/agent", False)),
@@ -407,6 +411,29 @@ class VtsProfileTest(unittest.TestCase):
                 with self.assertRaises(ProfileError):
                     resolve_device(path)
             self.assertEqual(json.loads(path.read_text()), original)
+
+    def test_device_agent_ready_requires_observed_frontend_count(self) -> None:
+        profile = self.profile()
+        frequency = profile["frontend"]["frequency_hz"]
+        for count in (7, None, 0, True, "7", 257):
+            with (
+                self.subTest(frontend_count=count),
+                patch("vts_profile.device.subprocess.Popen"),
+                patch("vts_profile.device.threading.Thread"),
+                patch.object(_AgentSession, "_terminate") as terminate,
+                patch.object(_AgentSession, "_receive", return_value={
+                    "status": "ready", "frequency_hz": frequency, "frontend_count": count,
+                }),
+            ):
+                if count == 7:
+                    session = _AgentSession(profile, frequency, adb="adb", serial=None,
+                                            remote_agent="agent", timeout_ms=5000)
+                    self.assertEqual(session.frontend_count, 7)
+                else:
+                    with self.assertRaises(ProfileError):
+                        _AgentSession(profile, frequency, adb="adb", serial=None,
+                                      remote_agent="agent", timeout_ms=5000)
+                    terminate.assert_called_once()
 
     def test_agent_close_requires_successful_process_cleanup(self) -> None:
         for outcome in (0, 2, subprocess.TimeoutExpired("agent", 1)):
