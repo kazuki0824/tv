@@ -983,6 +983,8 @@ class TunerFrontendLeaseTransitionTest {
             private set
         var rejectConfigure = false
         var rejectStart = false
+        var startFailures = 0
+            private set
         var onClose: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
@@ -1005,7 +1007,9 @@ class TunerFrontendLeaseTransitionTest {
         @Implementation
         fun nativeStartFilter(): Int {
             onStart?.invoke(actual)
-            return if (rejectStart) Tuner.RESULT_UNKNOWN_ERROR else Tuner.RESULT_SUCCESS
+            if (!rejectStart) return Tuner.RESULT_SUCCESS
+            startFailures++
+            return Tuner.RESULT_UNKNOWN_ERROR
         }
 
         @Implementation

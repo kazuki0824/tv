@@ -128,20 +128,30 @@ class TunerController(
         internal fun subtitleIntent(): SubtitleIntent? {
             val input = captionInput
             val languageId = captionLanguageId
-            return if (input != null && languageId != null) SubtitleIntent(input, languageId) else null
+            return if (input != null && languageId != null) SubtitleIntent(input.stream, languageId, input) else null
         }
 
         internal fun matchesSubtitleIntent(wanted: SubtitleIntent?): Boolean =
             wanted != null && captionLanguageId == wanted.languageId &&
-                captionInput === wanted.input && wanted.input.isCurrent
+                captionInput?.let { input ->
+                    input.isCurrent &&
+                        (
+                            input === wanted.input ||
+                                (wanted.input == null && input.stream.sameCaptionSource(wanted.stream))
+                        )
+                } == true
     }
 
     internal data class SubtitleIntent(
-        val input: PlaybackPipeline.CaptionInput,
+        val stream: AribElementaryStream,
         val languageId: Int,
+        val input: PlaybackPipeline.CaptionInput?,
     ) {
         fun currentStream(streams: List<AribElementaryStream>): AribElementaryStream? =
-            if (input.isCurrent) streams.firstOrNull { it.sameCaptionSource(input.stream) } else null
+            if (input?.isCurrent != false) streams.firstOrNull { it.sameCaptionSource(stream) } else null
+
+        fun awaitsManagement(tracks: List<TisTrack>): Boolean =
+            input?.languages?.isEmpty() ?: tracks.none { it.captionInput?.stream?.sameCaptionSource(stream) == true }
     }
 
     private data class SectionFilterArtifact(
@@ -257,9 +267,15 @@ class TunerController(
     }
 
     internal class SectionOpenDenied(
-        pid: TsPid,
+        val pid: TsPid,
         val attemptStartedAtNanos: Long,
     ) : InitialSectionFailure("section openFilterがnullを返しました pid=$pid") {
+        fun deniedPids(): Set<TsPid> =
+            setOf(pid) +
+                suppressed
+                    .filterIsInstance<SectionOpenDenied>()
+                    .flatMap { it.deniedPids() }
+
         // 同じ更新内で複数の取得が拒否されても、解放失敗とは区別する。
         fun lastCleanDenial(): SectionOpenDenied? {
             var latest = this
@@ -1337,25 +1353,25 @@ class TunerController(
         Log.d(LogTags.TIS, "初期 section filter を開きます inputId=$inputId pids=${sectionFilterHandles.keys} generation=$generation")
     }
 
-    fun openProgramMapFilter(
+    internal fun openProgramMapFilter(
         pmtPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(pmtPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openEcmFilter(
+    internal fun openEcmFilter(
         ecmPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openEmmFilter(
+    internal fun openEmmFilter(
         emmPid: TsPid,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle = openSectionFilter(emmPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openSectionFilter(
+    internal fun openSectionFilter(
         pid: TsPid,
         generation: Long = tuneGeneration,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle =
         callOnController {
             openSectionFilterOnController(pid, generation, retryableOpenDenial)
@@ -1365,7 +1381,7 @@ class TunerController(
     private fun openSectionFilterOnController(
         pid: TsPid,
         generation: Long = tuneGeneration,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle {
         if (!tuneAccepted) return UnavailableSectionFilterHandle(pid, "tune未受付")
         return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
@@ -1437,7 +1453,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
         requiredAtTune: Boolean = false,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): SectionFilterHandle {
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
@@ -1557,11 +1573,11 @@ class TunerController(
         pid: TsPid,
         error: RuntimeException,
         requiredAtTune: Boolean,
-        retryableOpenDenial: ((Long) -> Boolean)?,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)?,
     ): SectionFilterHandle {
         // 必須初期化、または旧ライブ返却と重なる動的必須取得だけ拒否理由を伝える。
         val retryableDenial =
-            error is SectionOpenDenied && retryableOpenDenial?.invoke(error.attemptStartedAtNanos) == true
+            error is SectionOpenDenied && retryableOpenDenial?.invoke(error) == true
         val initialFailure = requiredAtTune && (error is SectionOpenDenied || error is InitialSectionSetupFailed)
         if (retryableDenial || initialFailure) throw error
         return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
@@ -1823,36 +1839,51 @@ class TunerController(
         ecmPids: Set<TsPid>,
         emmPids: Set<TsPid>,
         generation: Long = tuneGeneration,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         var releasedFilter = false
-        SectionFilterPolicy.completeCleanup(
-            {
-                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) {
-                        openProgramMapFilter(it, retryableOpenDenial)
-                    }
-                ) {
-                    releasedFilter = true
+        // 同じ更新で個別には再試行対象外だった拒否も、他の必須拒否を伝える際の時刻照合に含める。
+        val otherDenials = mutableListOf<SectionOpenDenied>()
+        val observeDenial =
+            retryableOpenDenial?.let { shouldPropagate ->
+                { denied: SectionOpenDenied ->
+                    val propagate = shouldPropagate(denied)
+                    if (!propagate) otherDenials += denied
+                    propagate
                 }
-            },
-            {
-                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) {
-                        openEcmFilter(it, retryableOpenDenial)
+            }
+        try {
+            SectionFilterPolicy.completeCleanup(
+                {
+                    if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) {
+                            openProgramMapFilter(it, observeDenial)
+                        }
+                    ) {
+                        releasedFilter = true
                     }
-                ) {
-                    releasedFilter = true
-                }
-            },
-            {
-                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) {
-                        openEmmFilter(it, retryableOpenDenial)
+                },
+                {
+                    if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) {
+                            openEcmFilter(it, observeDenial)
+                        }
+                    ) {
+                        releasedFilter = true
                     }
-                ) {
-                    releasedFilter = true
-                }
-            },
-        )
+                },
+                {
+                    if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) {
+                            openEmmFilter(it, observeDenial)
+                        }
+                    ) {
+                        releasedFilter = true
+                    }
+                },
+            )
+        } catch (failure: SectionOpenDenied) {
+            otherDenials.forEach(failure::addSuppressed)
+            throw failure
+        }
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT || optionalSatelliteEit) {
             if (releasedFilter) failedEitPids.removeAll(sectionPidsDeniedByTuner)
             updateEitFilters(generation)
@@ -1932,12 +1963,12 @@ class TunerController(
     }
 
     @Suppress("MaxLineLength", "TooGenericExceptionCaught")
-    fun updateCasMetadataAndFilters(
+    internal fun updateCasMetadataAndFilters(
         metadata: List<CaMetadata>,
         pmtPids: Set<TsPid>,
         generation: Long,
         casDecisionReady: Boolean,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): CasController.UpdateResult? =
         callOnController {
             val controller = casController ?: return@callOnController null
@@ -1992,10 +2023,10 @@ class TunerController(
             }
         }
 
-    fun updatePmtFilters(
+    internal fun updatePmtFilters(
         pmtPids: Set<TsPid>,
         generation: Long,
-        retryableOpenDenial: ((Long) -> Boolean)? = null,
+        retryableOpenDenial: ((SectionOpenDenied) -> Boolean)? = null,
     ): Unit =
         callOnController {
             if (tuneAccepted && generation == tuneGeneration) {
@@ -2008,6 +2039,9 @@ class TunerController(
                 )
             }
         }
+
+    internal fun unopenedSectionPids(pids: Set<TsPid>): Set<TsPid> =
+        callOnController { pids.filterTo(linkedSetOf()) { sectionFilterHandles[it]?.isOpen != true } }
 
     internal fun rollbackDynamicSectionDenial(
         generation: Long,
@@ -2273,7 +2307,7 @@ class TunerController(
             preferredSubtitleIntent
                 ?.takeUnless { subtitleExplicitlyDisabled }
                 ?.takeIf { intent ->
-                    val languages = intent.input.languages
+                    val languages = intent.input?.languages.orEmpty()
                     languages.isEmpty() || languages.any { it.languageTag + 1 == intent.languageId }
                 }?.currentStream(streams)
                 ?: TunerSelectionPolicy.selectCaption(streams, defaultComponentGroupTags)

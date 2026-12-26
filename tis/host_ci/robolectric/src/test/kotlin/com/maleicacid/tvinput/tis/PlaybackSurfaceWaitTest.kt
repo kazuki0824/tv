@@ -213,6 +213,7 @@ class PlaybackSurfaceWaitTest {
             check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, TunerSelectionPolicy.trackIdForSubtitle(wanted)))
             awaitSession(session)
             check(selected.last() == TunerSelectionPolicy.trackIdForSubtitle(wanted))
+            val retryIntent = checkNotNull(subtitleIntent(session)).copy(input = null)
 
             controller.onSection(pmtPid, sectionBytes("02b01f0001c30000e101f00003e101f00006e114f008520131fd03000801b51e5a18"))
             controller.onSection(
@@ -228,6 +229,12 @@ class PlaybackSurfaceWaitTest {
             val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
             check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 2)
             check(selected.last() == otherId)
+            // 同一選局の内部再試行時だけ、parserを持たない希望から新しい字幕入力へ再結合する。
+            set(session, "selectedSubtitleIntent", retryIntent)
+            session.onSetCaptionEnabled(true)
+            awaitSession(session)
+            check(selected.last() == TunerSelectionPolicy.trackIdForSubtitle(wanted))
+            check(subtitleIntent(session)?.input === returned)
         }
     }
 

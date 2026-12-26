@@ -23,6 +23,7 @@ import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiParseStatus
 import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -60,6 +61,7 @@ class MaleicacidLiveSession(
 
     private var filterRetry: CompletableFuture<*>? = null
     private var filterRetryUsed = false
+    private var retryPendingPids = emptySet<TsPid>()
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
 
@@ -585,6 +587,7 @@ class MaleicacidLiveSession(
         if (channelUri == null) return false
         cancelFilterRetry()
         filterRetryUsed = false
+        retryPendingPids = emptySet()
         prepareSessionForTune(channelUri)
         return try {
             tuneLiveChannel(channelUri)
@@ -608,6 +611,15 @@ class MaleicacidLiveSession(
 
     private fun hasReturningLiveSession(attempt: Long): Boolean =
         returningLiveSessions(attempt).isNotEmpty() || ChannelScanManager.liveSectionFilterReturnedSince(attempt)
+
+    private fun propagateDynamicDenial(denied: TunerController.SectionOpenDenied): Boolean =
+        denied.pid in retryPendingPids || hasReturningLiveSession(denied.attemptStartedAtNanos)
+
+    private fun recordSectionReacquired() {
+        if (retryPendingPids.isNotEmpty()) {
+            retryPendingPids = tunerController.unopenedSectionPids(retryPendingPids)
+        }
+    }
 
     private fun cancelFilterRetry() {
         val previous = filterRetry
@@ -736,7 +748,10 @@ class MaleicacidLiveSession(
         return true
     }
 
-    private fun prepareSessionForTune(channelUri: Uri) {
+    private fun prepareSessionForTune(
+        channelUri: Uri,
+        retry: Boolean = false,
+    ) {
         programPublisher.reset()
         lastPlaybackGateDiagnostic = null
         notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_TUNING)
@@ -755,13 +770,18 @@ class MaleicacidLiveSession(
         lastBlockedRating = null
         lastAllowedProgram = null
         registerProgramProviderObserver()
-        preferredAudioTrackId = null
-        audioFallbackDisabled = false
-        dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
+        if (!retry) {
+            preferredAudioTrackId = null
+            audioFallbackDisabled = false
+            dualMonoPresentation = PlaybackPipeline.DualMonoPresentation.MAIN
+            selectedSubtitleIntent = null
+            subtitleExplicitlyDisabled = false
+        } else {
+            // 同じ局の選択希望だけ残す。旧世代の字幕入力やparserは再利用しない。
+            selectedSubtitleIntent = selectedSubtitleIntent?.copy(input = null)
+        }
         frontendSignalUnavailable = false
-        selectedSubtitleIntent = null
         publishedSubtitleTrackId = null
-        subtitleExplicitlyDisabled = false
         captionController.setEnabled(captionEnabled)
         captionController.selectTrack(null)
         superimposeController.setEnabled(true)
@@ -798,7 +818,8 @@ class MaleicacidLiveSession(
             try {
                 tunerController.rollbackDynamicSectionDenial(currentGeneration, denied)
                 if (!denied.rollbackCompleted || filterRetryUsed) throw denied
-                prepareSessionForTune(uri)
+                retryPendingPids = denied.deniedPids()
+                prepareSessionForTune(uri, retry = true)
                 retryAfterReturn(
                     uri,
                     returningLiveSessions(lastDenial.attemptStartedAtNanos),
@@ -837,7 +858,8 @@ class MaleicacidLiveSession(
                 "SI_PENDING servicePresent=${service != null} pmtPids=$pmtPids " +
                     "state=${decision.state} reasons=${decision.reasons}$nitDelivery$sdtDelivery",
             )
-            tunerController.updatePmtFilters(pmtPids, currentGeneration, ::hasReturningLiveSession)
+            tunerController.updatePmtFilters(pmtPids, currentGeneration, ::propagateDynamicDenial)
+            recordSectionReacquired()
             publishLiveProgramSnapshot()
             return
         }
@@ -850,7 +872,7 @@ class MaleicacidLiveSession(
                     pmtPids,
                     currentGeneration,
                     decision.casDecisionReady,
-                    ::hasReturningLiveSession,
+                    ::propagateDynamicDenial,
                 )
             } catch (denied: TunerController.SectionOpenDenied) {
                 throw denied
@@ -867,6 +889,7 @@ class MaleicacidLiveSession(
                 }
                 throw failure
             }
+        recordSectionReacquired()
         publishLiveProgramSnapshot()
         if (casResult == null) {
             tracePlaybackGate("CAS_FILTER_UPDATE_UNAVAILABLE state=${decision.state} reasons=${decision.reasons}")
@@ -1457,7 +1480,7 @@ class MaleicacidLiveSession(
             return
         }
         val wanted = selectedSubtitleIntent
-        val pending = wanted?.takeIf { it.input.languages.isEmpty() }?.currentStream(streams) != null
+        val pending = wanted?.takeIf { it.awaitsManagement(tracks) }?.currentStream(streams) != null
         val selected =
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {
@@ -1466,7 +1489,7 @@ class MaleicacidLiveSession(
                     null
                 }
         // 管理の再取得中は公開選択を解除し、同じ入力での選択意図は保持する。
-        if (!pending) selectedSubtitleIntent = selected?.subtitleIntent()
+        if (selected != null || !pending) selectedSubtitleIntent = selected?.subtitleIntent()
         captionController.selectTrack(selected)
         val effective = selected?.id.takeIf { captionEnabled }
         if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)

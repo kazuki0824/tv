@@ -16,6 +16,7 @@ import android.media.tv.ITvInputManager
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
+import android.media.tv.TvTrackInfo
 import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
 import android.os.Looper
@@ -3406,6 +3407,7 @@ class LiveProgramTuneTest {
     @Test(timeout = 60_000)
     fun dynamicPmtDenialRetriesOnlyAfterReturningLiveTuner() {
         for (returning in listOf(false, true)) verifyDynamicDenial(returning, encrypted = false)
+        verifyDynamicDenial(returning = true, encrypted = false, denyAgain = true)
     }
 
     @Test(timeout = 60_000)
@@ -3418,18 +3420,22 @@ class LiveProgramTuneTest {
             verifyDynamicDenial(returning = true, encrypted = true, emm = true)
             FailureMediaCas.Faults.reset()
             verifyDynamicDenial(returning = true, encrypted = true, emm = true, failCleanup = true)
+            FailureMediaCas.Faults.reset()
+            verifyDynamicDenial(returning = true, encrypted = true, emm = true, returnBetweenDenials = true)
         } finally {
             FailureMediaCas.Faults.reset()
         }
     }
 
     // 同一の選局fixtureでPMT拒否とCAS拒否・清掃失敗の対照を維持する。
-    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "LongParameterList")
     private fun verifyDynamicDenial(
         returning: Boolean,
         encrypted: Boolean,
         emm: Boolean = false,
         failCleanup: Boolean = false,
+        denyAgain: Boolean = false,
+        returnBetweenDenials: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("dynamic-overlap", ServiceKey(0x7fe0, 0x7fe0, 2))
@@ -3458,7 +3464,7 @@ class LiveProgramTuneTest {
             check(entered.await(5, TimeUnit.SECONDS))
             check(session.onTune(TvContract.buildChannelUri(2L)))
             owner.callControl(5_000L) { check(sdk.requested.size == 1) }
-            val generation = controller.currentGeneration()
+            var generation = controller.currentGeneration()
 
             // 対象局のCRC付きPSI/SIを実JNIに投入し、通常のSI更新callbackから必須Filterを要求する。
             fun ingest(
@@ -3475,6 +3481,26 @@ class LiveProgramTuneTest {
                     check(drained.await(5, TimeUnit.SECONDS))
                 }
             }
+
+            fun verifyReturnBetweenDenials() {
+                val eitPids = ReflectionHelpers.getField<List<TsPid>>(controller, "requestedEitPids").toSet()
+                // 最初のECMの最終SDK open中に旧Sessionが返却を完了する。後続EMMはそれでも拒否する。
+                val lastEcmAttempt = if (controller.unopenedSectionPids(eitPids) == eitPids) 1 else 2
+                val unknown = countUnknownNotifications(session)
+                sdk.sectionFilterCapacityReached = {
+                    if (denials.incrementAndGet() == lastEcmAttempt) {
+                        resume.countDown()
+                        old.releaseAndAwait()
+                    }
+                    true
+                }
+                shadowOf(Looper.getMainLooper()).idle()
+                check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                shadowOf(Looper.getMainLooper()).idle()
+                assertDeniedCasPids(emm)
+                check(denials.get() > lastEcmAttempt && oldSdk.fullClosed == 1)
+                check(unknown.get() == 1 && sdk.requested.size == 1 && sdk.fullClosed == 1)
+            }
             if (encrypted) {
                 ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
                 ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
@@ -3490,8 +3516,8 @@ class LiveProgramTuneTest {
                 (oldSdk.fullClosed == 0).also { if (it) denials.incrementAndGet() }
             }
             if (encrypted) {
-                // program CA descriptorのECM PID 0x120、映像/音声ESの準備済みPMTを更新する。
-                ingest(TsPid(0x101), "02b01d0002c10000e102f00609040005e1201be102f0000fe103f000e4ba9e7b")
+                // program CA descriptorのECM PID 0x120、映像と二つの音声ESの準備済みPMTを更新する。
+                ingest(TsPid(0x101), "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc")
             } else {
                 ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
                 ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
@@ -3500,7 +3526,25 @@ class LiveProgramTuneTest {
             if (encrypted) {
                 // 管理MediaCasのconstructor、同じinstanceの初期容量、Controller通知、Session再評価の順に進める。
                 check(denials.get() == 0)
+                if (!failCleanup && !returnBetweenDenials) {
+                    check(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
+                    session.onSetCaptionEnabled(true)
+                    check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
+                    owner.callControl(5_000L) {
+                        // 縮退済みの状態も別の対照で維持する。
+                        ReflectionHelpers.setField(session, "audioFallbackDisabled", emm)
+                        ReflectionHelpers.setField(
+                            session,
+                            "dualMonoPresentation",
+                            PlaybackPipeline.DualMonoPresentation.SUB,
+                        )
+                    }
+                }
                 FailureMediaCas.Faults.pluginFailure = failCleanup
+                if (returnBetweenDenials) {
+                    verifyReturnBetweenDenials()
+                    return
+                }
                 shadowOf(Looper.getMainLooper()).idle()
                 controller.currentGeneration()
                 drainRefresh()
@@ -3540,6 +3584,47 @@ class LiveProgramTuneTest {
                 owner.callControl(5_000L) {
                     check(sdk.requested.size == 2)
                     check(controller.currentGeneration() != generation)
+                    if (encrypted) {
+                        assertRetrySelection(session, emm)
+                        val presentation =
+                            ReflectionHelpers.getField<PlaybackPipeline.DualMonoPresentation>(
+                                session,
+                                "dualMonoPresentation",
+                            )
+                        check(presentation == PlaybackPipeline.DualMonoPresentation.SUB)
+                    }
+                }
+                if (encrypted) {
+                    generation = controller.currentGeneration()
+                    ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+                    ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
+                    ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
+                    drainRefresh()
+                    ingest(TsPid(0x101), "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc")
+                    drainRefresh()
+                    owner.callControl(5_000L) {
+                        assertRetrySelection(session, emm)
+                    }
+                }
+                if (denyAgain) {
+                    generation = controller.currentGeneration()
+                    val unknown = countUnknownNotifications(session)
+                    val before = denials.get()
+                    sdk.sectionFilterCapacityReached = {
+                        denials.incrementAndGet()
+                        true
+                    }
+                    ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+                    check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                    shadowOf(Looper.getMainLooper()).idle()
+                    check(unknown.get() == 1)
+                    check(denials.get() > before && sdk.requested.size == 2)
+                    check(
+                        sdk.filters.all {
+                            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1
+                        },
+                    )
+                    check(sdk.fullClosed == 1)
                 }
             } else {
                 owner.callControl(5_000L) { check(sdk.requested.size == 1) }
@@ -3550,6 +3635,15 @@ class LiveProgramTuneTest {
             old.releaseAndAwait()
             session.releaseAndAwait()
         }
+    }
+
+    private fun assertRetrySelection(
+        session: MaleicacidLiveSession,
+        audioDisabled: Boolean,
+    ) {
+        check(ReflectionHelpers.getField<String>(session, "preferredAudioTrackId") == "audio:${TsPid(0x104)}")
+        check(ReflectionHelpers.getField<Boolean>(session, "audioFallbackDisabled") == audioDisabled)
+        check(ReflectionHelpers.getField<Boolean>(session, "subtitleExplicitlyDisabled"))
     }
 
     private fun assertDeniedCasPids(emm: Boolean) {
@@ -4242,9 +4336,13 @@ class LiveProgramTuneTest {
                     owner.callControl(5_000L) {
                         check(attempts.get() == 3)
                         check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
-                        if (failedTimeFilters.isNotEmpty()) {
+                        if (action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_PAT_STOP_FAILURE ||
+                            action == AfterDenial.REPLACE_AFTER_RETRY_START_AND_STOP_FAILURE
+                        ) {
+                            check(failedTimeFilters.size == 2)
                             check(failedTimeFilters.all { it.closes == 1 })
                             check(failedTimeFilters.first().stopFailures == 1)
+                            check(failedTimeFilters.last().startFailures == 1)
                         }
                     }
                 }
