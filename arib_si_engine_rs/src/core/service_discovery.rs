@@ -2287,9 +2287,10 @@ impl ServiceDiscoveryCollector {
                 free_ca_mode: service.free_ca_mode,
                 system_management: service.system_management.clone(),
                 only_sdt_actual_missing: missing_for_service == [TableComponent::SdtActual]
-                    // PATのTSが複数なら現PMTの帰属が一意でなく、登録前の早期開始には使えない。
+                    // PATのTSとactualの所属網が一意でなければ、登録前の早期開始には使えない。
                     && actual_tsids.len() == 1
-                    && actual_tsids.contains(&service.transport_stream_id)
+                    && actual_onids.get(&service.transport_stream_id)
+                        == Some(&Some(service.original_network_id))
                     && !self.sdt_actual_complete_for_transport(
                         service.original_network_id,
                         service.transport_stream_id,
@@ -3826,6 +3827,97 @@ mod tests {
                     .iter()
                     .any(|facts| facts.only_sdt_actual_missing),
                 verified,
+            );
+        }
+    }
+
+    #[test]
+    fn early_start_requires_one_actual_onid_across_pat_programs() {
+        let pat = section_with_crc(vec![
+            0, 0xb0, 17, 0x30, 0x10, 0xc1, 0, 0, 0, 1, 0xe1, 1, 0, 2, 0xe1, 2,
+        ]);
+        let pmt = |sid| {
+            section_with_crc(vec![
+                2, 0xb0, 0x12, 0, sid, 0xc1, 0, 0, 0xe1, sid, 0xf0, 0, 0x1b, 0xe1, sid, 0xf0, 0,
+            ])
+        };
+        let nit = |table, onid, version: u8, sids: &[u8]| {
+            let mut body = vec![
+                table,
+                0xf0,
+                0,
+                0,
+                onid,
+                0xc1 | version << 1,
+                0,
+                0,
+                0xf0,
+                4,
+                0xfe,
+                2,
+                4,
+                0,
+                0xf0,
+                6,
+                0x30,
+                0x10,
+                0,
+                onid,
+                0xf0,
+                0,
+            ];
+            if !sids.is_empty() {
+                let len = 3 * sids.len() as u8;
+                body[15] += len + 2;
+                body[21] = len + 2;
+                body.extend([0x41, len]);
+                for sid in sids {
+                    body.extend([0, *sid, 1]);
+                }
+            }
+            body[2] = (body.len() + 1) as u8;
+            section_with_crc(body)
+        };
+        for (first_onid, first_sid, second_onid, second_sid) in [(6, 1, 7, 2), (7, 2, 6, 1)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::Cs110);
+            collector.push_section(0, &pat);
+            collector.push_section(0x101, &pmt(1));
+            collector.push_section(0x102, &pmt(2));
+            let verify = |collector: &ServiceDiscoveryCollector, expected: &[(u16, u16)]| {
+                let state = collector.state();
+                let mut early: Vec<_> = state
+                    .semantic_facts_by_service
+                    .iter()
+                    .filter(|f| f.only_sdt_actual_missing)
+                    .map(|f| (f.original_network_id, f.service_id))
+                    .collect();
+                early.sort_unstable();
+                assert_eq!(early, expected);
+            };
+            collector.push_section(0x10, &nit(0x40, first_onid, 0, &[first_sid]));
+            verify(&collector, &[(u16::from(first_onid), u16::from(first_sid))]);
+            // 補完表はactual網の競合を作らない。
+            collector.push_section(0x10, &nit(0x41, second_onid, 0, &[second_sid]));
+            verify(&collector, &[(u16::from(first_onid), u16::from(first_sid))]);
+            collector.push_section(0x10, &nit(0x40, second_onid, 0, &[second_sid]));
+            let state = collector.state();
+            assert_eq!(
+                state
+                    .semantic_facts_by_service
+                    .iter()
+                    .filter(|f| f.pmt_parsed)
+                    .count(),
+                2
+            );
+            assert!(!state.is_complete());
+            verify(&collector, &[]);
+            // 新版でactual所属を一つの網へ戻せば両局が早期開始可能になる。
+            collector.push_section(0x10, &nit(0x40, second_onid, 1, &[]));
+            collector.push_section(0x10, &nit(0x40, first_onid, 1, &[1, 2]));
+            verify(
+                &collector,
+                &[(u16::from(first_onid), 1), (u16::from(first_onid), 2)],
             );
         }
     }
