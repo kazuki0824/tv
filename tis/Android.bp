@@ -46,7 +46,10 @@ prebuilt_etc {
 android_test {
     name: "MaleicacidTvInputAcceptanceTests",
     system_ext_specific: true,
-    srcs: ["tests/src/**/*.kt"],
+    srcs: [
+        "tests/src/**/*.kt",
+        "tests/device/**/*.kt",
+    ],
     asset_dirs: ["tests/assets"],
     manifest: "tests/AndroidManifest.xml",
     platform_apis: true,

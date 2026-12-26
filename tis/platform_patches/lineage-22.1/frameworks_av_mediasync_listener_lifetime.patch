@@ -1,0 +1,62 @@
+diff --git a/media/libstagefright/MediaSync.cpp b/media/libstagefright/MediaSync.cpp
+index a3f55da..a2967f3 100644
+--- a/media/libstagefright/MediaSync.cpp
++++ b/media/libstagefright/MediaSync.cpp
+@@ -816,3 +816,6 @@ MediaSync::InputListener::~InputListener() {}
+ void MediaSync::InputListener::onFrameAvailable(const BufferItem &/* item */) {
+-    mSync->onFrameAvailableFromInput();
++    sp<MediaSync> sync = mSync.promote();
++    if (sync != nullptr) {
++        sync->onFrameAvailableFromInput();
++    }
+ }
+@@ -826,4 +829,8 @@ void MediaSync::InputListener::onSidebandStreamChanged() {
+ void MediaSync::InputListener::binderDied(const wp<IBinder> &/* who */) {
+-    Mutex::Autolock lock(mSync->mMutex);
+-    mSync->onAbandoned_l(true /* isInput */);
++    sp<MediaSync> sync = mSync.promote();
++    if (sync == nullptr) {
++        return;
++    }
++    Mutex::Autolock lock(sync->mMutex);
++    sync->onAbandoned_l(true /* isInput */);
+ }
+@@ -838,3 +845,7 @@ MediaSync::OutputListener::~OutputListener() {}
+ void MediaSync::OutputListener::onBufferReleased() {
+-    mSync->onBufferReleasedByOutput(mOutput);
++    sp<MediaSync> sync = mSync.promote();
++    sp<IGraphicBufferProducer> output = mOutput.promote();
++    if (sync != nullptr && output != nullptr) {
++        sync->onBufferReleasedByOutput(output);
++    }
+ }
+@@ -842,4 +853,11 @@ void MediaSync::OutputListener::onBufferReleased() {
+ void MediaSync::OutputListener::binderDied(const wp<IBinder> &/* who */) {
+-    Mutex::Autolock lock(mSync->mMutex);
+-    mSync->onAbandoned_l(false /* isInput */);
++    sp<MediaSync> sync = mSync.promote();
++    sp<IGraphicBufferProducer> output = mOutput.promote();
++    if (sync == nullptr || output == nullptr) {
++        return;
++    }
++    Mutex::Autolock lock(sync->mMutex);
++    if (output == sync->mOutput) {
++        sync->onAbandoned_l(false /* isInput */);
++    }
+ }
+diff --git a/media/libstagefright/include/media/stagefright/MediaSync.h b/media/libstagefright/include/media/stagefright/MediaSync.h
+index ef8cb23..f6a86f4 100644
+--- a/media/libstagefright/include/media/stagefright/MediaSync.h
++++ b/media/libstagefright/include/media/stagefright/MediaSync.h
+@@ -165,3 +165,3 @@ private:
+     private:
+-        sp<MediaSync> mSync;
++        wp<MediaSync> mSync;
+     };
+@@ -183,4 +183,4 @@ private:
+     private:
+-        sp<MediaSync> mSync;
+-        sp<IGraphicBufferProducer> mOutput;
++        wp<MediaSync> mSync;
++        wp<IGraphicBufferProducer> mOutput;
+     };
