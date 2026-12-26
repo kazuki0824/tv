@@ -94,7 +94,9 @@ class PlaybackPipeline(
     private val codecCallbackThread = HandlerThread("maleicacid-codec-$inputId").apply { start() }
     private val codecCallbackHandler = Handler(codecCallbackThread.looper)
 
-    // 映像のnative入力・出力待機をplayback ownerとCodec callback配送の双方から切り離す。
+    // Surfaceへの出力待ちで、貸出済みの入力indexへの投入を止めない。各方向の順序は保つ。
+    private val videoInputThread = HandlerThread("maleicacid-video-input-$inputId").apply { start() }
+    private val videoInputHandler = Handler(videoInputThread.looper)
     private val videoRenderThread = HandlerThread("maleicacid-video-render-$inputId").apply { start() }
     private val videoRenderHandler = Handler(videoRenderThread.looper)
 
@@ -2663,7 +2665,7 @@ class PlaybackPipeline(
                 val submission = InputSubmission(decoder, inputIndex, sample)
                 inputSubmissions.addLast(submission)
                 if (this is VideoDecoderPipeline) {
-                    if (!videoRenderHandler.post {
+                    if (!videoInputHandler.post {
                             queueNativeInput(submission)
                             enqueuePlaybackAction {
                                 if (generation == playbackGeneration && codec === decoder) finishCodecInput()
@@ -4472,11 +4474,12 @@ class PlaybackPipeline(
         wakeBlockedVideoOutputBeforeStop()
         runOnPlaybackExecutorBlocking(cleanup = true) {
             captionManagementExpiryTasks.keys.toList().forEach(::cancelCaptionManagementExpiry)
-            // 解放失敗時は既存ownerとrender workerを維持し、未解放義務を再試行できるようにする。
+            // 解放失敗時は既存ownerと映像入出力workerを維持し、未解放義務を再試行できるようにする。
             stopOnPlaybackExecutor()
             resourceCleanup.requireComplete()
             executor.shutdownNow()
             codecCallbackThread.quitSafely()
+            videoInputThread.quitSafely()
             videoRenderThread.quitSafely()
         }
     }
