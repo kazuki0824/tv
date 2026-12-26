@@ -4755,6 +4755,13 @@ mod tests {
             }
             section_with_crc(data)
         };
+        let sdt = |tsid: u16, sid| {
+            let [hi, lo] = tsid.to_be_bytes();
+            section_with_crc(vec![
+                0x42, 0xf0, 0x18, hi, lo, 0xc1, 0, 0, hi, lo, 0xff, 0, sid, 0xfc, 0xe0, 7, 0x48, 5,
+                1, 0, 2, b'T', b'1',
+            ])
+        };
         for (a, b) in [(0x7fe0, 0x7fe1), (0x7fe1, 0x7fe0)] {
             for malformed_ca in [false, true] {
                 let mut collector = ServiceDiscoveryCollector::default();
@@ -4762,6 +4769,8 @@ mod tests {
                 let b_current = pmt(2, 1, false);
                 assert!(collector.push_section_at(0, &pat(a, 0, &[(1, 1)]), now));
                 assert!(collector.push_section_at(0, &pat(b, 0, &[(2, 2)]), now));
+                assert!(collector.push_section_at(0x11, &sdt(a, 1), now));
+                assert!(collector.push_section_at(0x11, &sdt(b, 2), now));
                 assert!(collector.push_section_at(0x101, &a_current, now));
                 assert!(collector.push_section_at(0x102, &b_current, now));
                 let storage = collector.section_storage();
@@ -4778,6 +4787,15 @@ mod tests {
                 assert_eq!(collector.section_storage(), expected);
                 assert_eq!(collector.engine.pat_programs.get(&(a, 1)), Some(&0x101));
                 assert!(collector.has_complete_pmt_section(0x101, 1, &a_current));
+                let snapshot = collector.state().snapshot;
+                let unaffected = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.transport_stream_id == a && service.service_id == 1)
+                    .unwrap();
+                assert_eq!(unaffected.pmt_pid, Some(0x101));
+                assert!(unaffected.pmt_parsed);
+                assert_eq!(unaffected.pcr_pid, Some(0x101));
                 assert_eq!(
                     collector
                         .state()
