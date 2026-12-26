@@ -787,17 +787,12 @@ impl FrontendWorkerSlot {
         Ok(())
     }
 
-    fn is_running(&mut self) -> bool {
-        if self.pending_completed.is_some() {
-            return false;
-        }
-        match self.completed_result() {
-            Some(completed) => {
-                self.pending_completed = Some(completed);
-                false
-            }
-            None => true,
-        }
+    fn is_running(&self) -> bool {
+        self.pending_completed.is_none()
+            && self
+                .thread_result
+                .as_ref()
+                .is_some_and(|owner| !owner.is_thread_finished())
     }
 
     fn completed_result(&mut self) -> Option<(FrontendWorkerCompletion, WorkerExit)> {
@@ -1425,7 +1420,7 @@ impl FrontendWorkerRegistry {
         kind: FrontendWorkerKind,
     ) -> Option<u64> {
         let key = FrontendWorkerKey { frontend_id, kind };
-        let slot = self.slots.get_mut(&key)?;
+        let slot = self.slots.get(&key)?;
         slot.is_running().then_some(slot.generation)
     }
 
@@ -1456,6 +1451,55 @@ impl FrontendWorkerRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn running_generation_does_not_join_thread_local_teardown() {
+        struct Teardown(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        thread_local! {
+            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut registry = FrontendWorkerRegistry::default();
+        registry
+            .start(1, FrontendWorkerKind::Tune, 2, move |_| {
+                TEARDOWN.with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
+                Ok(())
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let query = std::thread::spawn(move || {
+            let result = registry.running_generation(1, FrontendWorkerKind::Tune);
+            result_tx.send(result).unwrap();
+            registry
+        });
+        let result = result_rx.recv_timeout(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        let mut registry = query.join().unwrap();
+        assert_eq!(result.unwrap(), None);
+        assert!(matches!(
+            registry
+                .request_stop_for_join(
+                    1,
+                    FrontendWorkerKind::Tune,
+                    FrontendWorkerCancelReason::StopRequested
+                )
+                .complete(),
+            FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn worker_operation_failure_does_not_retain_completed_cleanup() {
         for collect in [false, true] {

@@ -79,6 +79,10 @@ where
         Ok(Self { owner, name })
     }
 
+    pub(crate) fn is_thread_finished(&self) -> bool {
+        self.owner.is_thread_finished()
+    }
+
     pub(crate) fn request_stop(&self) {
         self.owner.request_stop()
     }

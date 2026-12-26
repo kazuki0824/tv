@@ -730,7 +730,10 @@ fn ensure_frontend_worker_reaper(
 fn release_pending_replacement_reservation(
     reaper: &FrontendWorkerReaperHandle,
     tickets: Result<
-        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+        (
+            Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+            FrontendWorkerReplacementReservation,
+        ),
         (
             FrontendWorkerReaperTicketGroup,
             FrontendWorkerReplacementReservation,
@@ -738,7 +741,7 @@ fn release_pending_replacement_reservation(
     >,
 ) -> Result<(), HalError> {
     match tickets {
-        Ok(_) => Ok(()),
+        Ok((_, reservation)) => reaper.release_replacement_reservation(reservation),
         Err((tickets, reservation)) => {
             drop(tickets);
             reaper.release_replacement_reservation(reservation)
@@ -749,10 +752,12 @@ fn release_pending_replacement_reservation(
 fn finish_replacement_with_reservation<T>(
     runtime: &SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
-    reservation: FrontendWorkerReplacementReservation,
+    reservation: Option<FrontendWorkerReplacementReservation>,
     result: Result<T, HalError>,
 ) -> Result<T, HalError> {
-    let release_result = reaper.release_replacement_reservation(reservation);
+    let release_result = reservation.map_or(Ok(()), |reservation| {
+        reaper.release_replacement_reservation(reservation)
+    });
     match (result, release_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
@@ -2999,6 +3004,18 @@ thread_local! {
     static SIGNAL_BEFORE_LOCK: std::cell::Cell<Option<mpsc::Sender<()>>> =
         const { std::cell::Cell::new(None) };
 
+    static START_AFTER_PUBLICATION: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static START_WORKER_TEST_BARRIER: std::cell::RefCell<
+        Option<(mpsc::Receiver<()>, mpsc::Sender<bool>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static START_BEFORE_PUBLICATION: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
     static STOP_BEFORE_LOCK: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -4746,7 +4763,16 @@ fn finish_committed_tune_replacement(
     transition: CommittedTuneReplacement,
     outcomes: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
     deadline_elapsed: bool,
+    reaper: &FrontendWorkerReaperHandle,
+    reservation: &mut Option<FrontendWorkerReplacementReservation>,
 ) -> Result<(), HalError> {
+    #[cfg(test)]
+    if let Some((entered, resume)) =
+        START_BEFORE_PUBLICATION.with(|barrier| barrier.borrow_mut().take())
+    {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
     let terminal_acceptance_result = accept_frontend_worker_terminal_outcomes(runtime, &outcomes);
     let frontend_id = transition.frontend_id;
     let generation = transition.generation;
@@ -4823,7 +4849,14 @@ fn finish_committed_tune_replacement(
         let backend = transition.entry.backend;
         let tune_notifier = transition.tune_notifier;
         let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
-        let worker_job = move |ctx, ticket| {
+        #[cfg(test)]
+        let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
+        let worker_job = move |ctx: FrontendWorkerContext, ticket| {
+            #[cfg(test)]
+            if let Some((resume, cancelled)) = worker_barrier {
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                cancelled.send(ctx.cancel_pending()).unwrap();
+            }
             let mut cleanup_proof = None;
             let result = match activation_receiver.recv() {
                 Ok(FrontendTuneWorkerActivation::Run) => run_frontend_backend_tune_submit_worker(
@@ -4914,7 +4947,17 @@ fn finish_committed_tune_replacement(
             return Err(error);
         }
         match activation_sender.send(FrontendTuneWorkerActivation::Run) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(reservation) = reservation.take() {
+                    reaper
+                        .release_replacement_reservation(reservation)
+                        .map_err(|error| {
+                            guard.mark_service_critical();
+                            error
+                        })?;
+                }
+                Ok(())
+            }
             Err(error) => match error.0 {
                 FrontendTuneWorkerActivation::Run => Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -4927,6 +4970,13 @@ fn finish_committed_tune_replacement(
             },
         }
     })();
+    #[cfg(test)]
+    if let Some((entered, resume)) =
+        START_AFTER_PUBLICATION.with(|barrier| barrier.borrow_mut().take())
+    {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
     if let Err(cleanup) = terminal_acceptance_result {
         result = match result {
             Ok(()) => Err(cleanup),
@@ -5012,6 +5062,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
     }
 
     let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    let reservation = reaper.reserve_replacement(frontend_id, kind)?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
@@ -5115,7 +5166,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
                     return Err(public_error);
                 }
             }
-            Ok(outcomes)
+            Ok((outcomes, reservation))
         }
         Err(tickets) => {
             if let Some(error) = tickets
@@ -5138,14 +5189,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
                 drop(tickets);
                 return Err(public_error);
             }
-            let reservation = match reaper.reserve_replacement(frontend_id, kind) {
-                Ok(reservation) => reservation,
-                Err(error) => {
-                    guard.mark_service_critical();
-                    drop(tickets);
-                    return Err(error);
-                }
-            };
             Err((tickets, reservation))
         }
     };
@@ -5230,12 +5273,18 @@ pub(crate) fn start_frontend_backend_tune_worker(
     };
 
     match tickets {
-        Ok(outcomes) => finish_committed_tune_replacement(
-            &runtime,
-            transition(cleanup_diagnostic_sink),
-            outcomes,
-            false,
-        ),
+        Ok((outcomes, reservation)) => {
+            let mut reservation = Some(reservation);
+            let result = finish_committed_tune_replacement(
+                &runtime,
+                transition(cleanup_diagnostic_sink),
+                outcomes,
+                false,
+                &reaper,
+                &mut reservation,
+            );
+            finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
+        }
         Err((tickets, reservation)) => {
             let wait_started_at = Instant::now();
             let wait_outcome = match wait_started_at.checked_add(worker_reaper_deadline) {
@@ -5250,11 +5299,14 @@ pub(crate) fn start_frontend_backend_tune_worker(
             };
             match wait_outcome {
                 FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
+                    let mut reservation = Some(reservation);
                     let result = finish_committed_tune_replacement(
                         &runtime,
                         transition(cleanup_diagnostic_sink),
                         outcomes,
                         false,
+                        &reaper,
+                        &mut reservation,
                     );
                     finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
                 }
@@ -5556,6 +5608,8 @@ fn finish_committed_scan_replacement(
     transition: CommittedScanReplacement,
     outcomes: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
     deadline_elapsed: bool,
+    reaper: &FrontendWorkerReaperHandle,
+    reservation: &mut Option<FrontendWorkerReplacementReservation>,
 ) -> Result<(), HalError> {
     let terminal_acceptance_result = accept_frontend_worker_terminal_outcomes(runtime, &outcomes);
     let frontend_id = transition.frontend_id;
@@ -5632,6 +5686,14 @@ fn finish_committed_scan_replacement(
                     transition.scan_request,
                     transition.candidates,
                 )?;
+            if let Some(reservation) = reservation.take() {
+                reaper
+                    .release_replacement_reservation(reservation)
+                    .map_err(|error| {
+                        guard.mark_service_critical();
+                        error
+                    })?;
+            }
             drop(guard);
             deliver_committed_scan_notification(
                 runtime,
@@ -5762,7 +5824,17 @@ fn finish_committed_scan_replacement(
             return Err(error);
         }
         match activation_sender.send(FrontendScanWorkerActivation::Run) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(reservation) = reservation.take() {
+                    reaper
+                        .release_replacement_reservation(reservation)
+                        .map_err(|error| {
+                            guard.mark_service_critical();
+                            error
+                        })?;
+                }
+                Ok(())
+            }
             Err(error) => match error.0 {
                 FrontendScanWorkerActivation::Run => Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -5850,6 +5922,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             session.phase() == FrontendScanPhase::LockedReported
                 && session.scan_request() == &scan_request
         });
+    let reservation = reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan)?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
@@ -5941,7 +6014,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
                     return Err(public_error);
                 }
             }
-            Ok(outcomes)
+            Ok((outcomes, reservation))
         }
         Err(tickets) => {
             if let Some(error) = tickets
@@ -5964,15 +6037,6 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
                 drop(tickets);
                 return Err(public_error);
             }
-            let reservation =
-                match reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        guard.mark_service_critical();
-                        drop(tickets);
-                        return Err(error);
-                    }
-                };
             Err((tickets, reservation))
         }
     };
@@ -6064,12 +6128,18 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     };
 
     match tickets {
-        Ok(outcomes) => finish_committed_scan_replacement(
-            &runtime,
-            transition(cleanup_diagnostic_sink),
-            outcomes,
-            false,
-        ),
+        Ok((outcomes, reservation)) => {
+            let mut reservation = Some(reservation);
+            let result = finish_committed_scan_replacement(
+                &runtime,
+                transition(cleanup_diagnostic_sink),
+                outcomes,
+                false,
+                &reaper,
+                &mut reservation,
+            );
+            finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
+        }
         Err((tickets, reservation)) => {
             let wait_started_at = Instant::now();
             let wait_outcome = match wait_started_at.checked_add(worker_reaper_deadline) {
@@ -6084,11 +6154,14 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             };
             match wait_outcome {
                 FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
+                    let mut reservation = Some(reservation);
                     let result = finish_committed_scan_replacement(
                         &runtime,
                         transition(cleanup_diagnostic_sink),
                         outcomes,
                         false,
+                        &reaper,
+                        &mut reservation,
                     );
                     finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
                 }
@@ -7435,6 +7508,115 @@ mod scan_contract_tests {
             false,
             Some(StopKindTerminalStage::TuneNoSignal),
         );
+    }
+
+    #[test]
+    fn initial_tune_reserves_kind_before_publication() {
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+        let frontend_id = 7;
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (object_id, object_generation) = open_stop_kind_test_frontend(&runtime, frontend_id);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (published_tx, published_rx) = mpsc::channel();
+        let (return_tx, return_rx) = mpsc::channel();
+        let (worker_resume_tx, worker_resume_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let tune_runtime = Arc::clone(&runtime);
+        let tune = std::thread::spawn(move || {
+            START_BEFORE_PUBLICATION
+                .with(|barrier| *barrier.borrow_mut() = Some((entered_tx, resume_rx)));
+            START_AFTER_PUBLICATION
+                .with(|barrier| *barrier.borrow_mut() = Some((published_tx, return_rx)));
+            START_WORKER_TEST_BARRIER
+                .with(|barrier| *barrier.borrow_mut() = Some((worker_resume_rx, cancelled_tx)));
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbT,
+                frequency: 473_142_857,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: Some(6_000_000),
+                symbol_rate: None,
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            ObjectMethodUseCase::execute_shared_after_live(
+                &tune_runtime,
+                object_id,
+                object_generation,
+                AidlObjectKind::Frontend,
+                || {
+                    Ok::<_, HalError>((
+                        AidlMethodCall::FrontendTune(request.clone()),
+                        FrontendSettingsRequest {
+                            request,
+                            requested_settings: Vec::new(),
+                        },
+                    ))
+                },
+                |shared, token, converted| {
+                    FrontendTuneScanTxn::begin_tune(
+                        shared,
+                        object_id,
+                        object_generation,
+                        converted,
+                        FrontendWorkerKind::Tune,
+                        Arc::new(|_, _, _| Ok(())),
+                        token,
+                    )
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let before = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .frontend_runtime_snapshot(frontend_id)
+            .unwrap();
+        assert!(ensure_frontend_worker_reaper(&runtime)
+            .unwrap()
+            .has_pending_frontend(frontend_id)
+            .unwrap());
+        stop_operation_for_test(
+            &runtime,
+            object_id,
+            object_generation,
+            FrontendWorkerKind::Scan,
+        )
+        .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap(),
+            before
+        );
+        resume_tx.send(()).unwrap();
+        published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!ensure_frontend_worker_reaper(&runtime)
+            .unwrap()
+            .has_pending_frontend(frontend_id)
+            .unwrap());
+        stop_operation_for_test(
+            &runtime,
+            object_id,
+            object_generation,
+            FrontendWorkerKind::Tune,
+        )
+        .unwrap();
+        worker_resume_tx.send(()).unwrap();
+        assert!(cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        return_tx.send(()).unwrap();
+        tune.join().unwrap().unwrap();
+        ensure_frontend_worker_reaper(&runtime)
+            .unwrap()
+            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+            .unwrap();
     }
 
     #[test]
