@@ -823,6 +823,8 @@ class NativeAribSiParserCasDiscoveryTest {
             val windows = updated.updateWindows
             check(updated.eitInstances.none { it.tableId == 0x50 })
             check(windows.all { it.deletionAuthoritative })
+            check(windows.first().currentVersionBounds == emptyList<Pair<Long, Long>>())
+            check(windows.last().currentVersionBounds == null)
             check(
                 windows.map { it.windowStartMillis to it.windowEndMillis } ==
                     listOf(

@@ -1176,8 +1176,10 @@ class LiveProgramTuneTest {
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT_ONLY)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_WIDER)
     }
 
@@ -1297,14 +1299,18 @@ class LiveProgramTuneTest {
 
     private enum class DeletionQueueMode(
         val inFlight: Boolean = false,
+        val repeatOnly: Boolean = false,
+        val failDeletion: Boolean = false,
     ) {
         SERIAL,
         COALESCED,
         REPLAY_COMMITTED,
         IN_FLIGHT(true),
         IN_FLIGHT_REPEAT(true),
+        IN_FLIGHT_REPEAT_ONLY(inFlight = true, repeatOnly = true),
         IN_FLIGHT_UPSERT_FAILURE(true),
-        IN_FLIGHT_DELETE_FAILURE(true),
+        IN_FLIGHT_DELETE_FAILURE(inFlight = true, failDeletion = true),
+        IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY(inFlight = true, repeatOnly = true, failDeletion = true),
         IN_FLIGHT_WIDER(true),
     }
 
@@ -1315,16 +1321,46 @@ class LiveProgramTuneTest {
         submit: (Int, Int, Int) -> Unit,
     ) {
         check(provider.saved == null)
-        dirty.set(true)
-        submit(2, 15, 20)
-        awaitLivePublication()
-        submit(2, 15, 20)
-        awaitLivePublication()
-        check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+        // 別セッションが、既に削除を終えたAだけの区間に新しい番組を保存する。
+        publishOtherProgramAfterShortening()
+        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+        for (providerChanged in listOf(true, false, true)) {
+            dirty.set(providerChanged)
+            submit(2, 15, 20)
+            awaitLivePublication()
+            check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+            check(provider.ranges.last() == 20L)
+            check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+        }
         dirty.set(true)
         submit(3, 16, 20)
         awaitLivePublication()
+        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
         check(provider.ranges.last() == 20L)
+    }
+
+    private fun publishOtherProgramAfterShortening() {
+        val context = RuntimeEnvironment.getApplication()
+        val publisher = LiveProgramPublisher(context, "window", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val sample = full.programs.events.single { it.serviceKey == key }
+        val event = windowEvent(sample, sample.source.copy(tableId = 0x50), 105, 1_700_000_000_000L, 30 until 60)
+        try {
+            publisher.submit(
+                LiveProgramPublisher.Input(
+                    full.programs.copy(events = listOf(event), updateWindows = emptyList()),
+                    key,
+                    AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                    com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                        .evaluateLive(full, key),
+                    emptyMap(),
+                ),
+            )
+            awaitLivePublication()
+        } finally {
+            publisher.reset()
+        }
     }
 
     // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
@@ -1424,7 +1460,7 @@ class LiveProgramTuneTest {
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
             if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
             if (queueMode.inFlight) {
-                return verifyInFlightDeletion(provider, resume, queueMode) { v, split, end ->
+                return verifyInFlightDeletion(provider, resume, queueMode, dirty) { v, split, end ->
                     submitVersion(v, split, end)
                 }
             }
@@ -1477,6 +1513,7 @@ class LiveProgramTuneTest {
         provider: ChannelOnlyProvider,
         resume: CountDownLatch,
         mode: DeletionQueueMode,
+        dirty: AtomicBoolean,
         submit: (Int, Int, Int) -> Unit,
     ) {
         val entered = CountDownLatch(1)
@@ -1490,14 +1527,18 @@ class LiveProgramTuneTest {
         val deleteAttempts = AtomicInteger()
         if (mode != DeletionQueueMode.IN_FLIGHT) submit(2, 15, 20)
         if (mode == DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE) failNextProgramBatch(provider)
-        if (mode == DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE) {
+        if (mode.failDeletion) {
             provider.beforeDelete = {
                 // Bの失敗では旧行を残し、Cの再試行時にも同じ行が存在することを確認する。
                 check(provider.saved != null)
                 if (deleteAttempts.incrementAndGet() == 1) error("一時的な旧番組削除失敗")
             }
         }
-        submit(3, 16, if (mode == DeletionQueueMode.IN_FLIGHT_WIDER) 80 else 20)
+        if (mode.repeatOnly) {
+            dirty.set(true)
+        } else {
+            submit(3, 16, if (mode == DeletionQueueMode.IN_FLIGHT_WIDER) 80 else 20)
+        }
         resume.countDown()
         awaitLivePublication()
         check(provider.saved == null) { "版Aの次番組103が残る" }
@@ -1509,13 +1550,15 @@ class LiveProgramTuneTest {
                 // Bの削除失敗に続き、CでBの範囲を再試行してからC自身の範囲を照合する。
                 DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE -> listOf(60L, 60L, 20L)
 
+                DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY -> listOf(60L, 60L)
+
                 DeletionQueueMode.IN_FLIGHT_WIDER -> listOf(60L, 80L)
 
                 else -> listOf(60L, 20L)
             }
         val actual = provider.ranges.drop(rangesBeforeB)
         check(actual == expected) { "mode=$mode 削除照会範囲=$actual expected=$expected" }
-        if (mode == DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE) check(deleteAttempts.get() == 2)
+        if (mode.failDeletion) check(deleteAttempts.get() == 2)
     }
 
     private fun pauseProgramPublication(resume: CountDownLatch) {
@@ -1884,7 +1927,7 @@ class LiveProgramTuneTest {
         ): Uri? {
             beforeInsert()
             val program = checkNotNull(values)
-            if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 103) {
+            if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) in setOf(103, 105)) {
                 saved = ContentValues(program)
             }
             if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)

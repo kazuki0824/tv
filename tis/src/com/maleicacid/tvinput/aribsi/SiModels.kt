@@ -413,6 +413,8 @@ data class AribEpgUpdateWindow(
     val windowEndMillis: Long,
     val validProgramStableIdentities: List<String>,
     val deletionAuthoritative: Boolean = false,
+    // nullは区間全体が現行版。空リストは旧版だけに由来する区間。
+    val currentVersionBounds: List<Pair<Long, Long>>? = null,
 )
 
 typealias EpgUpdateWindow = AribEpgUpdateWindow

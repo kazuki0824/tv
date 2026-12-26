@@ -59,6 +59,10 @@ internal class LiveProgramPublisher(
     private val deletionCoverage = linkedSetOf<DeletionCoverage>()
     private var writingDeletionCoverage = emptySet<DeletionCoverage>()
 
+    // 現行版を再提出しても旧版由来の区間を追加し直さない。未成功区間の所有者はdeletionCoverageのまま。
+    private var submittedDeletionProfile: Int? = null
+    private val submittedDeletionSources = mutableMapOf<ServiceKey, Map<TsPid, EitInstanceState>>()
+
     // 以下は公開スレッドだけが参照・更新する。
     private var active: Any? = null
     private val mapper = EventModelMapper()
@@ -71,6 +75,8 @@ internal class LiveProgramPublisher(
         generation = Any()
         pending = null
         deletionCoverage.clear()
+        submittedDeletionProfile = null
+        submittedDeletionSources.clear()
         writingDeletionCoverage = emptySet()
         queued?.let(worker::remove)
         queued = null
@@ -120,7 +126,12 @@ internal class LiveProgramPublisher(
                 prior.sources.mapValues { it.value.acquisitionSequence } !=
                 sourcesByService[prior.window.serviceKey]?.mapValues { it.value.acquisitionSequence }
         }
-        latest.updateWindows.filter { it.deletionAuthoritative }.forEach { incoming ->
+        val changed = changedDeletionVersions(latest, sourcesByService)
+        val incomingWindows =
+            latest.updateWindows.filter { it.deletionAuthoritative }.flatMap { window ->
+                if (window.serviceKey in changed) listOf(window) else currentVersionWindows(window)
+            }
+        incomingWindows.forEach { incoming ->
             val sources = sourcesByService[incoming.serviceKey] ?: return@forEach
             // 書込み中と同じ版・同じ範囲の再提出は、成功なら既存の根拠と一緒に消費される。
             // 失敗した根拠は既存の集合に残るため、別の削除範囲を作る必要はない。
@@ -146,6 +157,7 @@ internal class LiveProgramPublisher(
                     windowStartMillis = start,
                     windowEndMillis = end,
                     validProgramStableIdentities = emptyList(),
+                    currentVersionBounds = null,
                 )
             val coverage = DeletionCoverage(latest.discoveryProfile, sources, merged)
             deletionCoverage.add(coverage)
@@ -154,6 +166,30 @@ internal class LiveProgramPublisher(
             }
         }
     }
+
+    private fun changedDeletionVersions(
+        latest: ProgramPublishSnapshot,
+        sourcesByService: Map<ServiceKey, Map<TsPid, EitInstanceState>>,
+    ): Set<ServiceKey> {
+        if (submittedDeletionProfile != latest.discoveryProfile) {
+            submittedDeletionSources.clear()
+            submittedDeletionProfile = latest.discoveryProfile
+        }
+        submittedDeletionSources.entries.removeAll { (service, prior) ->
+            prior.mapValues { it.value.acquisitionSequence } !=
+                sourcesByService[service]?.mapValues { it.value.acquisitionSequence }
+        }
+        return latest.authoritativeProgramKeysByService.keys.filterTo(mutableSetOf()) { key ->
+            val sources = sourcesByService[key] ?: return@filterTo false
+            val prior = submittedDeletionSources.put(key, sources)
+            prior?.mapValues { it.value.version } != sources.mapValues { it.value.version }
+        }
+    }
+
+    private fun currentVersionWindows(window: AribEpgUpdateWindow): List<AribEpgUpdateWindow> =
+        window.currentVersionBounds?.map { (start, end) ->
+            window.copy(windowStartMillis = start, windowEndMillis = end, currentVersionBounds = null)
+        } ?: listOf(window)
 
     private fun withRetainedWindows(
         input: Input,
@@ -166,12 +202,12 @@ internal class LiveProgramPublisher(
                 val validKeys = latest.authoritativeProgramKeysByService.getValue(key).sorted()
                 ranges.map { it.window.copy(validProgramStableIdentities = validKeys) }
             }
-        return input.copy(
-            snapshot =
-                latest.copy(
-                    updateWindows = latest.updateWindows.filterNot { it.serviceKey in retained } + windows,
-                ),
-        )
+        // 書込中に再提出した版は、その書込が完了すると保持区間を持たない場合がある。
+        val current =
+            latest.updateWindows
+                .filterNot { it.serviceKey in retained }
+                .flatMap(::currentVersionWindows)
+        return input.copy(snapshot = latest.copy(updateWindows = current + windows))
     }
 
     private fun retireCommittedWindows(
@@ -216,7 +252,7 @@ internal class LiveProgramPublisher(
             if (!canWrite()) return
             runCatching {
                 if (providerDirty.getAndSet(false)) coordinator.invalidateProviderState()
-                val effective = if (attempted.isNotEmpty()) withRetainedWindows(input, attempted) else input
+                val effective = if (input.videoKeys == null) withRetainedWindows(input, attempted) else input
                 publish(effective)?.let { result ->
                     if (attempted.isNotEmpty()) retireCommittedWindows(attempted, result)
                 }
