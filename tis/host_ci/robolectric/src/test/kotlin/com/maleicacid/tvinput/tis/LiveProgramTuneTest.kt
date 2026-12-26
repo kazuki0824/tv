@@ -99,87 +99,6 @@ class LiveProgramTuneTest {
         )
     }
 
-    @Test(timeout = 30_000)
-    @Config(shadows = [TunerFrontendLeaseTransitionTest.SiEngineBoundary::class])
-    fun deferredPublicationCanRetuneWhileOldSnapshotIsBlocked() {
-        val context = RuntimeEnvironment.getApplication()
-        val inputId = "deferred-publication"
-        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
-        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
-        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
-        val session = MaleicacidLiveSession(context, context, inputId, inputId)
-        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
-        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
-        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
-        val si = Shadow.extract<TunerFrontendLeaseTransitionTest.SiEngineBoundary>(engine)
-        val entered = CountDownLatch(1)
-        val resume = CountDownLatch(1)
-        val native = TunerFrontendLeaseTransitionTest.NativeTuner
-        val old = publicationSnapshotForStation(ServiceKey(4, 2, 1))
-        val fresh = publicationSnapshotForStation(ServiceKey(4, 1, 2))
-        si.liveSnapshot = old.copy(programs = old.programs.copy(events = emptyList()))
-        native.successfulTunes = true
-        try {
-            check(session.onTune(TvContract.buildChannelUri(1L)))
-            owner.callControl(5_000L) {
-                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
-            }
-            awaitLivePublication()
-            check(provider.writtenChannelIds.isEmpty())
-
-            // 実ControllerのSI受理通知からSession→公開workerへ進め、全量読出しだけを停止する。
-            si.liveSnapshot = old
-            si.beforePublicationRead = { snapshot ->
-                if (snapshot === old) {
-                    entered.countDown()
-                    check(resume.await(10, TimeUnit.SECONDS))
-                }
-            }
-            val oldGeneration = controller.currentGeneration()
-            controller.onSection(TsPid.NIT, byteArrayOf(0x41), oldGeneration)
-            check(entered.await(5, TimeUnit.SECONDS))
-
-            si.liveSnapshot = fresh
-            check(session.onTune(TvContract.buildChannelUri(2L)))
-            // 停止解除前の実SDK受付と選局世代の成立を検査する。Sessionの状態は変更しない。
-            owner.callControl(5_000L) {
-                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
-                check(checkNotNull(native.current).requested.size == 2)
-                val generation = controller.currentGeneration()
-                check(generation != oldGeneration)
-                check(ReflectionHelpers.getField<Long>(session, "currentGeneration") == generation)
-                check(provider.writtenChannelIds.isEmpty())
-            }
-            resume.countDown()
-            awaitLivePublication()
-            check(provider.writtenChannelIds.isNotEmpty() && provider.writtenChannelIds.all { it == 2L })
-            val event = fresh.programs.events.single()
-            check(
-                provider.programRows.values
-                    .single()
-                    .getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == event.eventId,
-            )
-        } finally {
-            resume.countDown()
-            session.releaseAndAwait()
-        }
-    }
-
-    private fun publicationSnapshotForStation(key: ServiceKey): LivePlaybackSnapshot {
-        val full = snapshotForBothStations()
-        val snapshot =
-            full.copy(
-                programs = full.programs.copy(events = full.programs.events.filter { it.serviceKey == key }),
-                services = full.services.map { it.copy(serviceKey = key) },
-            )
-        check(
-            com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                .evaluateLive(snapshot, key)
-                .registrationReady,
-        )
-        return snapshot
-    }
-
     // 同一の取得版で進行するscheduleと、p/fの改版を対照する。
     @Suppress("LongMethod")
     @Test(timeout = 30_000)
@@ -5048,346 +4967,439 @@ class LiveProgramTuneTest {
         check(reusedRow.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == null)
         check(reusedRow.getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == null)
     }
+}
 
-    @Suppress("LongMethod")
-    private fun snapshotForBothStations(): LivePlaybackSnapshot {
-        val key = ServiceKey(4, 1, 2)
-        val otherKey = ServiceKey(4, 2, 1)
-        val video = AribElementaryStream(TsPid(0x101), 0x1b, null, null, null)
-        val facts =
-            ServiceSemanticFacts(
-                serviceKey = key,
-                serviceType = 1,
-                pmtPidResolved = true,
-                pmtParsed = true,
-                pcrPidResolved = true,
-                elementaryStreams = listOf(video),
-                requiresCas = false,
-                caDescriptorsResolved = true,
-                freeCaMode = false,
-                smd =
-                    SmdSemanticFacts(
-                        descriptorPresent = true,
-                        syntaxValid = true,
-                        systemManagementId = 0,
-                        broadcastingFlag = 0,
-                        broadcastingIdentifier = 0,
-                        broadcastSystem = BroadcastSystem.ISDB_T,
-                        additionalBroadcastingIdentification = 0,
-                        additionalIdentificationInfoHex = "",
-                        semanticState = SmdSemanticState.SUPPORTED_BROADCAST,
-                        diagnostic = null,
-                    ),
-                missingComponents = emptyList(),
-                semanticDiagnostics = emptyList(),
-                casFactsCanonicalJson = testCasFacts(false),
-            )
-        val factsByService = mapOf(key to facts, otherKey to facts.copy(serviceKey = otherKey))
-        val events =
-            (1..2).map { id ->
-                val eventKey = if (id == 1) otherKey else key
-                AribEvent(
-                    serviceKey = eventKey,
-                    stableIdentity = ProviderDataBridge.buildProgramKey(eventKey, 100 + id),
-                    eventId = 100 + id,
-                    startTimeMillis = 1_700_000_000_000L,
-                    durationMillis = 60_000L,
-                    title = "局$id の番組",
-                    description = "現在番組",
-                    source = AribProgramSource(tableId = if (id == 1) 0x4f else 0x4e),
-                )
+// JNIをロードするSI shadow構成はforkEveryによる独立JVMの単位に分ける。
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [35],
+    shadows = [
+        TunerFrontendLeaseTransitionTest.NativeTuner::class,
+        TunerFrontendLeaseTransitionTest.NativeFilter::class,
+        TunerFrontendLeaseTransitionTest.NativeTrm::class,
+        TunerFrontendLeaseTransitionTest.SiEngineBoundary::class,
+    ],
+)
+class LiveDeferredPublicationRetuneTest {
+    @Test(timeout = 30_000)
+    fun deferredPublicationCanRetuneWhileOldSnapshotIsBlocked() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "deferred-publication"
+        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, inputId, inputId)
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val si = Shadow.extract<TunerFrontendLeaseTransitionTest.SiEngineBoundary>(engine)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val native = TunerFrontendLeaseTransitionTest.NativeTuner
+        val old = publicationSnapshotForStation(ServiceKey(4, 2, 1))
+        val fresh = publicationSnapshotForStation(ServiceKey(4, 1, 2))
+        si.liveSnapshot = old.copy(programs = old.programs.copy(events = emptyList()))
+        native.successfulTunes = true
+        try {
+            check(session.onTune(TvContract.buildChannelUri(1L)))
+            owner.callControl(5_000L) {
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
             }
-        val programs =
-            ProgramPublishSnapshot(
-                discoveryProfile = SiDiscoveryProfile.ISDB_T,
-                ingestSequence = 1L,
-                events = events,
-                updateWindows = emptyList(),
-                semanticFactsByServiceKey = factsByService,
-                descriptorDiagnostics = emptyList(),
-                parserDiagnostics = emptyList(),
+            awaitLivePublication()
+            check(provider.writtenChannelIds.isEmpty())
+
+            // 実ControllerのSI受理通知からSession→公開workerへ進め、全量読出しだけを停止する。
+            si.liveSnapshot = old
+            si.beforePublicationRead = { snapshot ->
+                if (snapshot === old) {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+            }
+            val oldGeneration = controller.currentGeneration()
+            controller.onSection(TsPid.NIT, byteArrayOf(0x41), oldGeneration)
+            check(entered.await(5, TimeUnit.SECONDS))
+
+            si.liveSnapshot = fresh
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            // 停止解除前の実SDK受付と選局世代の成立を検査する。Sessionの状態は変更しない。
+            owner.callControl(5_000L) {
+                check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
+                check(checkNotNull(native.current).requested.size == 2)
+                val generation = controller.currentGeneration()
+                check(generation != oldGeneration)
+                check(ReflectionHelpers.getField<Long>(session, "currentGeneration") == generation)
+                check(provider.writtenChannelIds.isEmpty())
+            }
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.writtenChannelIds.isNotEmpty() && provider.writtenChannelIds.all { it == 2L })
+            val event = fresh.programs.events.single()
+            check(
+                provider.programRows.values
+                    .single()
+                    .getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == event.eventId,
             )
-        return LivePlaybackSnapshot(
-            programs = programs,
+        } finally {
+            resume.countDown()
+            session.releaseAndAwait()
+        }
+    }
+
+    private fun publicationSnapshotForStation(key: ServiceKey): LivePlaybackSnapshot {
+        val full = snapshotForBothStations()
+        val snapshot =
+            full.copy(
+                programs = full.programs.copy(events = full.programs.events.filter { it.serviceKey == key }),
+                services = full.services.map { it.copy(serviceKey = key) },
+            )
+        check(
+            com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                .evaluateLive(snapshot, key)
+                .registrationReady,
+        )
+        return snapshot
+    }
+}
+
+@Suppress("LongMethod")
+private fun snapshotForBothStations(): LivePlaybackSnapshot {
+    val key = ServiceKey(4, 1, 2)
+    val otherKey = ServiceKey(4, 2, 1)
+    val video = AribElementaryStream(TsPid(0x101), 0x1b, null, null, null)
+    val facts =
+        ServiceSemanticFacts(
+            serviceKey = key,
+            serviceType = 1,
+            pmtPidResolved = true,
+            pmtParsed = true,
+            pcrPidResolved = true,
+            elementaryStreams = listOf(video),
+            requiresCas = false,
+            caDescriptorsResolved = true,
+            freeCaMode = false,
+            smd =
+                SmdSemanticFacts(
+                    descriptorPresent = true,
+                    syntaxValid = true,
+                    systemManagementId = 0,
+                    broadcastingFlag = 0,
+                    broadcastingIdentifier = 0,
+                    broadcastSystem = BroadcastSystem.ISDB_T,
+                    additionalBroadcastingIdentification = 0,
+                    additionalIdentificationInfoHex = "",
+                    semanticState = SmdSemanticState.SUPPORTED_BROADCAST,
+                    diagnostic = null,
+                ),
+            missingComponents = emptyList(),
+            semanticDiagnostics = emptyList(),
+            casFactsCanonicalJson = testCasFacts(false),
+        )
+    val factsByService = mapOf(key to facts, otherKey to facts.copy(serviceKey = otherKey))
+    val events =
+        (1..2).map { id ->
+            val eventKey = if (id == 1) otherKey else key
+            AribEvent(
+                serviceKey = eventKey,
+                stableIdentity = ProviderDataBridge.buildProgramKey(eventKey, 100 + id),
+                eventId = 100 + id,
+                startTimeMillis = 1_700_000_000_000L,
+                durationMillis = 60_000L,
+                title = "局$id の番組",
+                description = "現在番組",
+                source = AribProgramSource(tableId = if (id == 1) 0x4f else 0x4e),
+            )
+        }
+    val programs =
+        ProgramPublishSnapshot(
+            discoveryProfile = SiDiscoveryProfile.ISDB_T,
             ingestSequence = 1L,
-            services = listOf(AribService(key, "局2", serviceType = 1, streams = listOf(video))),
-            caMetadata = emptyList(),
-            pmtPids = emptyMap(),
-            catEmmPids = emptyList(),
+            events = events,
+            updateWindows = emptyList(),
             semanticFactsByServiceKey = factsByService,
             descriptorDiagnostics = emptyList(),
             parserDiagnostics = emptyList(),
         )
+    return LivePlaybackSnapshot(
+        programs = programs,
+        ingestSequence = 1L,
+        services = listOf(AribService(key, "局2", serviceType = 1, streams = listOf(video))),
+        caMetadata = emptyList(),
+        pmtPids = emptyMap(),
+        catEmmPids = emptyList(),
+        semanticFactsByServiceKey = factsByService,
+        descriptorDiagnostics = emptyList(),
+        parserDiagnostics = emptyList(),
+    )
+}
+
+private class ChannelOnlyProvider(
+    private val inputId: String,
+    private val secondKey: ServiceKey = ServiceKey(4, 1, 2),
+    private val satelliteBand: String? = null,
+) : ContentProvider() {
+    val channelReads = AtomicInteger()
+    val writtenChannelIds = mutableListOf<Long>()
+    val intervals = mutableListOf<Pair<Int, Long>>()
+    var recordIntervals = false
+    var retainOldProgram = false
+    var trackBatchRows = false
+    var trackProgramRows = false
+    var programRatingSatellite = false
+    var secondChannelKey = secondKey
+    val programRows = mutableMapOf<Long, ContentValues>()
+    val previewRanges = mutableListOf<Pair<Long, Long>>()
+    val batchRows = mutableMapOf<Long, ByteArray>()
+    var beforeBatch: (Int) -> Unit = {}
+
+    override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+        beforeBatch(operations.size)
+        return super.applyBatch(operations)
     }
 
-    private class ChannelOnlyProvider(
-        private val inputId: String,
-        private val secondKey: ServiceKey = ServiceKey(4, 1, 2),
-        private val satelliteBand: String? = null,
-    ) : ContentProvider() {
-        val channelReads = AtomicInteger()
-        val writtenChannelIds = mutableListOf<Long>()
-        val intervals = mutableListOf<Pair<Int, Long>>()
-        var recordIntervals = false
-        var retainOldProgram = false
-        var trackBatchRows = false
-        var trackProgramRows = false
-        var programRatingSatellite = false
-        var secondChannelKey = secondKey
-        val programRows = mutableMapOf<Long, ContentValues>()
-        val previewRanges = mutableListOf<Pair<Long, Long>>()
-        val batchRows = mutableMapOf<Long, ByteArray>()
-        var beforeBatch: (Int) -> Unit = {}
+    var saved: ContentValues? = null
+    var retainCurrentRating = false
+    var notifyProgramWrites = false
+    var ratingRow: ContentValues? = null
+    val ranges = mutableListOf<Long>()
+    var beforeProgramQuery: () -> Unit = {}
+    var beforeInsert: () -> Unit = {}
+    var beforeDelete: () -> Unit = {}
+    var obsoleteQueries = 0
+    var lastVideoWidth: Int? = null
+    val videoWidthsByEvent = mutableMapOf<Int, Int?>()
 
-        override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
-            beforeBatch(operations.size)
-            return super.applyBatch(operations)
-        }
+    override fun onCreate() = true
 
-        var saved: ContentValues? = null
-        var retainCurrentRating = false
-        var notifyProgramWrites = false
-        var ratingRow: ContentValues? = null
-        val ranges = mutableListOf<Long>()
-        var beforeProgramQuery: () -> Unit = {}
-        var beforeInsert: () -> Unit = {}
-        var beforeDelete: () -> Unit = {}
-        var obsoleteQueries = 0
-        var lastVideoWidth: Int? = null
-        val videoWidthsByEvent = mutableMapOf<Int, Int?>()
-
-        override fun onCreate() = true
-
-        // Providerのクエリ種類ごとの応答を同一の試験記録で照合する。
-        @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
-        override fun query(
-            uri: Uri,
-            projection: Array<out String>?,
-            selection: String?,
-            selectionArgs: Array<out String>?,
-            sortOrder: String?,
-        ): Cursor {
-            if (uri.pathSegments.firstOrNull() != "channel") {
-                beforeProgramQuery()
-                if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
+    // Providerのクエリ種類ごとの応答を同一の試験記録で照合する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor {
+        if (uri.pathSegments.firstOrNull() != "channel") {
+            beforeProgramQuery()
+            if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
+                return MatrixCursor(projection.toList().toTypedArray()).apply {
+                    ratingRow?.let { row ->
+                        addRow(
+                            projection
+                                .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }
+                                .toTypedArray(),
+                        )
+                    }
+                }
+            }
+            if (projection?.toList() ==
+                listOf(
+                    TvContract.Programs._ID,
+                    TvContract.Programs.COLUMN_PACKAGE_NAME,
+                    TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+                )
+            ) {
+                obsoleteQueries++
+                requireNotNull(uri.getQueryParameter("start_time"))
+                requireNotNull(uri.getQueryParameter("end_time"))
+                if (trackProgramRows) {
+                    val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
+                    ranges += (end - 1_700_000_000_000L) / 60_000L
+                }
+                if (trackBatchRows) {
                     return MatrixCursor(projection.toList().toTypedArray()).apply {
-                        ratingRow?.let { row ->
+                        batchRows.forEach { (id, bytes) ->
+                            addRow(arrayOf<Any?>(id, RuntimeEnvironment.getApplication().packageName, bytes))
+                        }
+                    }
+                }
+                if (retainOldProgram) {
+                    val start = requireNotNull(uri.getQueryParameter("start_time")).toLong()
+                    val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
+                    ranges += (end - 1_700_000_000_000L) / 60_000L
+                    return MatrixCursor(projection.toList().toTypedArray()).apply {
+                        val program = saved
+                        if (program != null &&
+                            program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end &&
+                            program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) > start
+                        ) {
                             addRow(
-                                projection
-                                    .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }
-                                    .toTypedArray(),
+                                arrayOf<Any?>(
+                                    1002L,
+                                    RuntimeEnvironment.getApplication().packageName,
+                                    program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
+                                ),
                             )
                         }
                     }
                 }
-                if (projection?.toList() ==
-                    listOf(
-                        TvContract.Programs._ID,
-                        TvContract.Programs.COLUMN_PACKAGE_NAME,
-                        TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
-                    )
-                ) {
-                    obsoleteQueries++
-                    requireNotNull(uri.getQueryParameter("start_time"))
-                    requireNotNull(uri.getQueryParameter("end_time"))
-                    if (trackProgramRows) {
-                        val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
-                        ranges += (end - 1_700_000_000_000L) / 60_000L
-                    }
-                    if (trackBatchRows) {
-                        return MatrixCursor(projection.toList().toTypedArray()).apply {
-                            batchRows.forEach { (id, bytes) ->
-                                addRow(arrayOf<Any?>(id, RuntimeEnvironment.getApplication().packageName, bytes))
-                            }
-                        }
-                    }
-                    if (retainOldProgram) {
-                        val start = requireNotNull(uri.getQueryParameter("start_time")).toLong()
-                        val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
-                        ranges += (end - 1_700_000_000_000L) / 60_000L
-                        return MatrixCursor(projection.toList().toTypedArray()).apply {
-                            val program = saved
-                            if (program != null &&
-                                program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end &&
-                                program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) > start
+            }
+            if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection), sortOrder)
+            return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
+        }
+        channelReads.incrementAndGet()
+        return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
+            val ids =
+                uri.lastPathSegment?.toLongOrNull()?.let {
+                    listOf(it).filter { id -> id in 1L..2L }
+                } ?: listOf(1L, 2L)
+            ids.forEach { id ->
+                val key = if (id == 1L) ServiceKey(4, 2, 1) else secondChannelKey
+                val channel =
+                    ChannelRecord(
+                        key,
+                        1,
+                        id.toString(),
+                        "局$id",
+                        FrequencyHz(
+                            when {
+                                id != 2L || satelliteBand == null -> 473_142_857L
+                                satelliteBand == "110CS" -> 1_613_000_000L
+                                else -> 1_318_000_000L
+                            },
+                        ),
+                        deliverySystem =
+                            if (id == 2L &&
+                                satelliteBand != null
                             ) {
-                                addRow(
-                                    arrayOf<Any?>(
-                                        1002L,
-                                        RuntimeEnvironment.getApplication().packageName,
-                                        program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection), sortOrder)
-                return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
-            }
-            channelReads.incrementAndGet()
-            return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
-                val ids =
-                    uri.lastPathSegment?.toLongOrNull()?.let {
-                        listOf(it).filter { id -> id in 1L..2L }
-                    } ?: listOf(1L, 2L)
-                ids.forEach { id ->
-                    val key = if (id == 1L) ServiceKey(4, 2, 1) else secondChannelKey
-                    val channel =
-                        ChannelRecord(
-                            key,
-                            1,
-                            id.toString(),
-                            "局$id",
-                            FrequencyHz(
-                                when {
-                                    id != 2L || satelliteBand == null -> 473_142_857L
-                                    satelliteBand == "110CS" -> 1_613_000_000L
-                                    else -> 1_318_000_000L
-                                },
-                            ),
-                            deliverySystem =
-                                if (id == 2L &&
-                                    satelliteBand != null
-                                ) {
-                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_S
-                                } else {
-                                    ChannelRecord.DELIVERY_SYSTEM_ISDB_T
-                                },
-                            satelliteBand = satelliteBand.takeIf { id == 2L },
-                            casFactsCanonicalJson = testCasFacts(false),
-                        )
-                    val payload =
-                        (ProviderDataBridge.buildChannelProviderData(channel) as ProviderDataBridge.Success).bytes
-                    val values =
-                        mapOf(
-                            TvContract.Channels._ID to id,
-                            TvContract.Channels.COLUMN_INPUT_ID to inputId,
-                            TvContract.Channels.COLUMN_TYPE to
-                                TvContract.Channels.TYPE_ISDB_S.takeIf { programRatingSatellite },
-                            TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to key.originalNetworkId,
-                            TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to key.transportStreamId,
-                            TvContract.Channels.COLUMN_SERVICE_ID to id,
-                            TvContract.Channels.COLUMN_DISPLAY_NAME to "局$id",
-                            TvContract.Channels.COLUMN_DISPLAY_NUMBER to id.toString(),
-                            TvContract.Channels.COLUMN_SERVICE_TYPE to 1,
-                            TvContract.Channels.COLUMN_INTERNAL_PROVIDER_DATA to payload,
-                        )
-                    addRow(checkNotNull(projection).map(values::get).toTypedArray())
-                }
+                                ChannelRecord.DELIVERY_SYSTEM_ISDB_S
+                            } else {
+                                ChannelRecord.DELIVERY_SYSTEM_ISDB_T
+                            },
+                        satelliteBand = satelliteBand.takeIf { id == 2L },
+                        casFactsCanonicalJson = testCasFacts(false),
+                    )
+                val payload =
+                    (ProviderDataBridge.buildChannelProviderData(channel) as ProviderDataBridge.Success).bytes
+                val values =
+                    mapOf(
+                        TvContract.Channels._ID to id,
+                        TvContract.Channels.COLUMN_INPUT_ID to inputId,
+                        TvContract.Channels.COLUMN_TYPE to
+                            TvContract.Channels.TYPE_ISDB_S.takeIf { programRatingSatellite },
+                        TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to key.originalNetworkId,
+                        TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to key.transportStreamId,
+                        TvContract.Channels.COLUMN_SERVICE_ID to id,
+                        TvContract.Channels.COLUMN_DISPLAY_NAME to "局$id",
+                        TvContract.Channels.COLUMN_DISPLAY_NUMBER to id.toString(),
+                        TvContract.Channels.COLUMN_SERVICE_TYPE to 1,
+                        TvContract.Channels.COLUMN_INTERNAL_PROVIDER_DATA to payload,
+                    )
+                addRow(checkNotNull(projection).map(values::get).toTypedArray())
             }
         }
+    }
 
-        private fun queryProgramRows(
-            uri: Uri,
-            projection: Array<out String>,
-            sortOrder: String?,
-        ): Cursor =
-            MatrixCursor(projection.toList().toTypedArray()).apply {
-                val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
-                val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
-                val channelId = uri.getQueryParameter("channel")?.toLongOrNull()
-                if (TvContract.Programs.COLUMN_PACKAGE_NAME in projection &&
-                    TvContract.Programs.COLUMN_CONTENT_RATING in projection
-                ) {
-                    previewRanges += start to end
-                }
-                val rows =
-                    if (sortOrder?.startsWith(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == true) {
-                        programRows.entries.sortedWith(
-                            compareByDescending<Map.Entry<Long, ContentValues>> {
-                                it.value.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                            }.thenBy { it.value.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) }
-                                .thenByDescending { it.key },
-                        )
-                    } else {
-                        programRows.entries
-                    }
-                rows.forEach { (id, program) ->
-                    if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
-                        return@forEach
-                    }
-                    if (start >= program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ||
-                        end <= program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                    ) {
-                        return@forEach
-                    }
-                    val row =
-                        ContentValues(program).apply {
-                            put(TvContract.Programs._ID, id)
-                            val owner = getAsString(TvContract.Programs.COLUMN_PACKAGE_NAME)
-                            put(TvContract.Programs.COLUMN_PACKAGE_NAME, owner ?: checkNotNull(context).packageName)
-                        }
-                    addRow(projection.map(row::get).toTypedArray())
-                }
+    private fun queryProgramRows(
+        uri: Uri,
+        projection: Array<out String>,
+        sortOrder: String?,
+    ): Cursor =
+        MatrixCursor(projection.toList().toTypedArray()).apply {
+            val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
+            val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
+            val channelId = uri.getQueryParameter("channel")?.toLongOrNull()
+            if (TvContract.Programs.COLUMN_PACKAGE_NAME in projection &&
+                TvContract.Programs.COLUMN_CONTENT_RATING in projection
+            ) {
+                previewRanges += start to end
             }
-
-        override fun getType(uri: Uri): String? = null
-
-        override fun insert(
-            uri: Uri,
-            values: ContentValues?,
-        ): Uri? {
-            beforeInsert()
-            val program = checkNotNull(values)
-            if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) in setOf(103, 105)) {
-                saved = ContentValues(program)
-            }
-            if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
-            writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
-            if (recordIntervals) {
-                val duration =
-                    program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
-                        program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                intervals += program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) to duration
-            }
-            lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
-            videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
-            val next = 1000L + writtenChannelIds.size
-            val id = if (trackProgramRows) maxOf(next, (programRows.keys.maxOrNull() ?: 1000L) + 1L) else next
-            if (trackProgramRows) programRows[id] = ContentValues(program)
-            if (trackBatchRows) {
-                batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
-            }
-            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id).also { programUri ->
-                if (notifyProgramWrites) requireNotNull(context).contentResolver.notifyChange(programUri, null)
-            }
-        }
-
-        override fun update(
-            uri: Uri,
-            values: ContentValues?,
-            selection: String?,
-            selectionArgs: Array<out String>?,
-        ): Int {
-            check(trackProgramRows) { "現在局の新規Programだけを書き込むはずです" }
-            val stored = programRows.getValue(ContentUris.parseId(uri))
-            stored.putAll(checkNotNull(values))
-            return 1
-        }
-
-        override fun delete(
-            uri: Uri,
-            selection: String?,
-            selectionArgs: Array<out String>?,
-        ): Int {
-            val tracked =
-                if (trackProgramRows) {
-                    programRows
-                } else if (trackBatchRows) {
-                    batchRows
+            val rows =
+                if (sortOrder?.startsWith(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == true) {
+                    programRows.entries.sortedWith(
+                        compareByDescending<Map.Entry<Long, ContentValues>> {
+                            it.value.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                        }.thenBy { it.value.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) }
+                            .thenByDescending { it.key },
+                    )
                 } else {
-                    null
+                    programRows.entries
                 }
-            if (tracked != null) {
-                beforeDelete()
-                return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
+            rows.forEach { (id, program) ->
+                if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
+                    return@forEach
+                }
+                if (start >= program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ||
+                    end <= program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                ) {
+                    return@forEach
+                }
+                val row =
+                    ContentValues(program).apply {
+                        put(TvContract.Programs._ID, id)
+                        val owner = getAsString(TvContract.Programs.COLUMN_PACKAGE_NAME)
+                        put(TvContract.Programs.COLUMN_PACKAGE_NAME, owner ?: checkNotNull(context).packageName)
+                    }
+                addRow(projection.map(row::get).toTypedArray())
             }
-            check(retainOldProgram && uri.lastPathSegment == "1002")
-            beforeDelete()
-            saved = null
-            return 1
         }
+
+    override fun getType(uri: Uri): String? = null
+
+    override fun insert(
+        uri: Uri,
+        values: ContentValues?,
+    ): Uri? {
+        beforeInsert()
+        val program = checkNotNull(values)
+        if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) in setOf(103, 105)) {
+            saved = ContentValues(program)
+        }
+        if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
+        writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+        if (recordIntervals) {
+            val duration =
+                program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
+                    program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+            intervals += program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) to duration
+        }
+        lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
+        videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
+        val next = 1000L + writtenChannelIds.size
+        val id = if (trackProgramRows) maxOf(next, (programRows.keys.maxOrNull() ?: 1000L) + 1L) else next
+        if (trackProgramRows) programRows[id] = ContentValues(program)
+        if (trackBatchRows) {
+            batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
+        }
+        return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id).also { programUri ->
+            if (notifyProgramWrites) requireNotNull(context).contentResolver.notifyChange(programUri, null)
+        }
+    }
+
+    override fun update(
+        uri: Uri,
+        values: ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+    ): Int {
+        check(trackProgramRows) { "現在局の新規Programだけを書き込むはずです" }
+        val stored = programRows.getValue(ContentUris.parseId(uri))
+        stored.putAll(checkNotNull(values))
+        return 1
+    }
+
+    override fun delete(
+        uri: Uri,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+    ): Int {
+        val tracked =
+            if (trackProgramRows) {
+                programRows
+            } else if (trackBatchRows) {
+                batchRows
+            } else {
+                null
+            }
+        if (tracked != null) {
+            beforeDelete()
+            return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
+        }
+        check(retainOldProgram && uri.lastPathSegment == "1002")
+        beforeDelete()
+        saved = null
+        return 1
     }
 }
 
