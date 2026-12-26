@@ -90,11 +90,9 @@ struct ScheduleDetailSourceV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     section_number: Option<i64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    languages_not_withdrawn: BTreeSet<String>,
+    known_present_languages: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    undecoded_languages: BTreeMap<String, Option<ScheduleLanguageObservationV1>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    present_language_cycles: BTreeMap<String, i64>,
+    language_overrides: BTreeMap<String, Option<ScheduleLanguageObservationV1>>,
 }
 
 impl ScheduleDetailSourceV2 {
@@ -138,93 +136,85 @@ impl ScheduleDetailSourceV2 {
     }
 
     fn confirmed_language(&self, language: &str) -> Option<ScheduleLanguageObservationV1> {
-        let complete = self.confirmed_complete_language(language);
-        match self.present_language_cycles.get(language) {
-            Some(&cycle) if complete.map_or(true, |fact| cycle >= fact.cycle) => {
-                Some(ScheduleLanguageObservationV1 {
-                    cycle,
-                    present: true,
-                })
-            }
-            _ => complete,
-        }
-    }
-
-    fn confirmed_complete_language(&self, language: &str) -> Option<ScheduleLanguageObservationV1> {
-        if let Some(last_confirmed) = self.undecoded_languages.get(language) {
-            return *last_confirmed;
+        if let Some(observation) = self.language_overrides.get(language) {
+            return *observation;
         }
         Some(ScheduleLanguageObservationV1 {
             cycle: self.cycle()?,
-            present: self.languages_not_withdrawn.contains(language),
+            present: self.known_present_languages.contains(language),
         })
     }
 
-    fn fill_undecoded_languages(&mut self, other: &Self) {
-        // 破損した言語だけは、その言語を最後に判定できた完全表までさかのぼる。
-        for (language, confirmed) in &mut self.undecoded_languages {
-            if let Some(candidate) = other.confirmed_complete_language(language) {
-                if confirmed.map_or(true, |current| candidate.cycle >= current.cycle) {
-                    *confirmed = Some(candidate);
-                }
-            }
-        }
-    }
-
     fn merge_coverage(&mut self, incoming: &Self) {
-        // 一覧の欠落を確定できない観測からは、掲載を確認した言語だけ引き継ぐ。
-        let mut present_cycles = std::mem::take(&mut self.present_language_cycles);
-        present_cycles.retain(|language, cycle| {
-            incoming
-                .confirmed_complete_language(language)
-                .map_or(true, |fact| fact.cycle < *cycle)
-        });
-        for (language, cycle) in &incoming.present_language_cycles {
-            let confirmed = present_cycles.entry(language.clone()).or_insert(*cycle);
-            *confirmed = (*confirmed).max(*cycle);
-        }
-        if incoming
+        // 完全表の基準周期を更新し、その周期と異なる言語の確定事実だけを例外として残す。
+        let basis = if incoming
             .cycle()
             .is_some_and(|cycle| self.cycle().map_or(true, |current| cycle >= current))
         {
-            let mut newer = incoming.clone();
-            newer.fill_undecoded_languages(self);
-            *self = newer;
+            incoming
         } else {
-            self.fill_undecoded_languages(incoming);
+            &*self
+        };
+        let mut merged = Self {
+            pid: basis.pid,
+            table_id: basis.table_id,
+            section_number: basis.section_number,
+            known_present_languages: BTreeSet::new(),
+            language_overrides: BTreeMap::new(),
+        };
+        let languages: BTreeSet<_> = self
+            .known_present_languages
+            .iter()
+            .chain(self.language_overrides.keys())
+            .chain(incoming.known_present_languages.iter())
+            .chain(incoming.language_overrides.keys())
+            .collect();
+        for language in languages {
+            let previous = self.confirmed_language(language);
+            let latest = incoming
+                .confirmed_language(language)
+                .filter(|fact| previous.map_or(true, |prior| fact.cycle >= prior.cycle))
+                .or(previous);
+            match (merged.cycle(), latest) {
+                (Some(basis_cycle), Some(fact)) if basis_cycle == fact.cycle => {
+                    if fact.present {
+                        merged.known_present_languages.insert(language.clone());
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    merged.language_overrides.insert(language.clone(), latest);
+                }
+            }
         }
-        present_cycles.retain(|language, cycle| {
-            self.confirmed_complete_language(language)
-                .map_or(true, |fact| fact.cycle <= *cycle)
-        });
-        self.present_language_cycles = present_cycles;
+        *self = merged;
     }
 
     fn valid_coverage(&self) -> bool {
-        if !self
-            .present_language_cycles
-            .iter()
-            .all(|(language, cycle)| valid_iso639(language) && (-31..=0).contains(cycle))
+        if !self.known_present_languages.iter().all(|language| {
+            valid_iso639(language) && !self.language_overrides.contains_key(language)
+        }) {
+            return false;
+        }
+        let basis = self.cycle();
+        if basis.is_none()
+            && (!self.known_present_languages.is_empty() || self.language_overrides.is_empty())
         {
             return false;
         }
-        let Some(cycle) = self.cycle() else {
-            return !self.present_language_cycles.is_empty()
-                && self.languages_not_withdrawn.is_empty()
-                && self.undecoded_languages.is_empty();
-        };
-        self.languages_not_withdrawn
-            .iter()
-            .all(|language| valid_iso639(language))
-            && self
-                .undecoded_languages
-                .iter()
-                .all(|(language, confirmed)| {
-                    self.languages_not_withdrawn.contains(language)
-                        && confirmed.map_or(true, |observation| {
-                            (-31..=cycle).contains(&observation.cycle)
-                        })
-                })
+        self.language_overrides.iter().all(|(language, fact)| {
+            valid_iso639(language)
+                && match (basis, fact) {
+                    (None, Some(fact)) => fact.present && (-31..=0).contains(&fact.cycle),
+                    (None, None) => false,
+                    (Some(_), None) => true,
+                    (Some(basis), Some(fact)) => {
+                        (-31..=0).contains(&fact.cycle)
+                            && fact.cycle != basis
+                            && (fact.present || fact.cycle < basis)
+                    }
+                }
+        })
     }
 }
 
@@ -234,9 +224,8 @@ impl From<&SourceV1> for ScheduleDetailSourceV2 {
             pid: source.pid,
             table_id: source.table_id,
             section_number: Some(source.section_number),
-            languages_not_withdrawn: BTreeSet::new(),
-            undecoded_languages: BTreeMap::new(),
-            present_language_cycles: BTreeMap::new(),
+            known_present_languages: BTreeSet::new(),
+            language_overrides: BTreeMap::new(),
         }
     }
 }
@@ -274,9 +263,8 @@ impl ScheduleDetailObservationV1 {
             pid: self.pid,
             table_id: self.table_id,
             section_number: self.section_number,
-            languages_not_withdrawn: BTreeSet::new(),
-            undecoded_languages: BTreeMap::new(),
-            present_language_cycles: BTreeMap::new(),
+            known_present_languages: BTreeSet::new(),
+            language_overrides: BTreeMap::new(),
         }
     }
 
@@ -1286,11 +1274,11 @@ fn schedule_coverage(
         };
         let coverage = if observation.can_confirm_absence() {
             ScheduleDetailSourceV2 {
-                languages_not_withdrawn: present
-                    .union(&observation.incomplete_languages)
+                known_present_languages: present
+                    .difference(&observation.incomplete_languages)
                     .cloned()
                     .collect(),
-                undecoded_languages: observation
+                language_overrides: observation
                     .incomplete_languages
                     .iter()
                     .cloned()
@@ -1299,16 +1287,24 @@ fn schedule_coverage(
                 ..source
             }
         } else {
-            let present_language_cycles: BTreeMap<_, _> = present
+            let language_overrides: BTreeMap<_, _> = present
                 .difference(&observation.incomplete_languages)
-                .map(|language| (language.clone(), cycle))
+                .map(|language| {
+                    (
+                        language.clone(),
+                        Some(ScheduleLanguageObservationV1 {
+                            cycle,
+                            present: true,
+                        }),
+                    )
+                })
                 .collect();
-            if present_language_cycles.is_empty() {
+            if language_overrides.is_empty() {
                 continue;
             }
             ScheduleDetailSourceV2 {
                 section_number: None,
-                present_language_cycles,
+                language_overrides,
                 ..source
             }
         };
@@ -2104,9 +2100,9 @@ fn validate_program_provider_data(data: &ProgramProviderDataV2) -> Result<(), &'
                         source.valid_coverage()
                     } else {
                         valid_iso639(key)
-                            && source.languages_not_withdrawn.is_empty()
-                            && source.undecoded_languages.is_empty()
-                            && source.present_language_cycles.is_empty()
+                            && source.section_number.is_some()
+                            && source.known_present_languages.is_empty()
+                            && source.language_overrides.is_empty()
                     }
             }),
         "scheduleDetailSources.invalid",
@@ -3474,6 +3470,93 @@ mod provider_data_tests {
     }
 
     #[test]
+    fn schedule_coverage_keeps_one_disjoint_fact_per_language() {
+        let parse = |value: serde_json::Value| {
+            serde_json::from_value::<ScheduleDetailSourceV2>(value).unwrap()
+        };
+        let mut coverage = parse(serde_json::json!({
+            "pid":18,"tableId":0x58,
+            "languageOverrides":{"jpn":{"cycle":-1,"present":true}}
+        }));
+        assert!(coverage.valid_coverage());
+        assert_eq!(coverage.confirmed_language("eng"), None);
+        let complete = parse(serde_json::json!({
+            "pid":18,"tableId":0x58,"sectionNumber":0,
+            "knownPresentLanguages":["eng"],"languageOverrides":{"jpn":null}
+        }));
+        assert!(complete.valid_coverage());
+        coverage.merge_coverage(&complete);
+        assert_eq!(
+            serde_json::to_value(&coverage).unwrap(),
+            serde_json::json!({
+                "pid":18,"tableId":0x58,"sectionNumber":0,
+                "knownPresentLanguages":["eng"],"languageOverrides":{"jpn":{"cycle":-1,"present":true}}
+            })
+        );
+        let older_complete = parse(serde_json::json!({
+            "pid":18,"tableId":0x58,"sectionNumber":64
+        }));
+        coverage.merge_coverage(&older_complete);
+        assert_eq!(
+            coverage.confirmed_language("jpn"),
+            Some(ScheduleLanguageObservationV1 {
+                cycle: -1,
+                present: false
+            })
+        );
+        assert!(coverage.valid_coverage());
+        let delayed_positive = parse(serde_json::json!({
+            "pid":18,"tableId":0x58,"languageOverrides":{"jpn":{"cycle":-1,"present":true}}
+        }));
+        coverage.merge_coverage(&delayed_positive);
+        assert_eq!(
+            coverage.confirmed_language("jpn"),
+            Some(ScheduleLanguageObservationV1 {
+                cycle: -1,
+                present: true
+            })
+        );
+        let refreshed = parse(serde_json::json!({
+            "pid":18,"tableId":0x58,"sectionNumber":0,"knownPresentLanguages":["jpn"]
+        }));
+        coverage.merge_coverage(&refreshed);
+        assert_eq!(coverage, refreshed);
+        assert_eq!(
+            coverage.confirmed_language("eng"),
+            Some(ScheduleLanguageObservationV1 {
+                cycle: 0,
+                present: false
+            })
+        );
+        assert!(coverage.valid_coverage());
+
+        // 同じ言語の二重記録・基準周期の冗長な例外・根拠のない未掲載を拒否する。
+        for invalid in [
+            serde_json::json!({"pid":18,"tableId":0x58,"sectionNumber":0,
+                "knownPresentLanguages":["jpn"],"languageOverrides":{"jpn":null}}),
+            serde_json::json!({"pid":18,"tableId":0x58,"sectionNumber":0,
+                "languageOverrides":{"jpn":{"cycle":0,"present":true}}}),
+            serde_json::json!({"pid":18,"tableId":0x58,
+                "languageOverrides":{"jpn":null}}),
+            serde_json::json!({"pid":18,"tableId":0x58,
+                "languageOverrides":{"jpn":{"cycle":-1,"present":false}}}),
+            serde_json::json!({"pid":18,"tableId":0x58,"sectionNumber":64,
+                "languageOverrides":{"jpn":{"cycle":0,"present":false}}}),
+        ] {
+            assert!(!parse(invalid).valid_coverage());
+        }
+        for field in [
+            "presentLanguageCycles",
+            "undecodedLanguages",
+            "languagesNotWithdrawn",
+        ] {
+            let mut old = serde_json::json!({"pid":18,"tableId":0x58,"sectionNumber":0});
+            old[field] = serde_json::json!({});
+            assert!(serde_json::from_value::<ScheduleDetailSourceV2>(old).is_err());
+        }
+    }
+
+    #[test]
     fn unknown_extended_language_preserves_unobserved_details_and_updates_known_languages() {
         use crate::descriptors::{extended_item, parse_event_descriptors};
         let old_japanese = extended_item(0, b"jpn", b"\x0eA", b"\x0eB");
@@ -3522,7 +3605,13 @@ mod provider_data_tests {
                 let mut updated_json: serde_json::Value =
                     serde_json::from_str(&updated.json).unwrap();
                 assert_eq!(updated_json["schemaVersion"], 2);
-                assert!(updated.json.contains("presentLanguageCycles"));
+                // 同周期で掲載済みの言語は例外に重複せず基準集合へ統合する。
+                let coverage = &updated_json["scheduleDetailSources"]["18:5"];
+                assert_eq!(
+                    coverage["knownPresentLanguages"],
+                    serde_json::json!(["eng", "jpn"])
+                );
+                assert!(coverage.get("languageOverrides").is_none());
                 assert!(extract_program_key_result(updated.json.as_bytes()).is_some());
                 for row in [&stored.json, &updated.json] {
                     let mut old: serde_json::Value = serde_json::from_str(row).unwrap();
