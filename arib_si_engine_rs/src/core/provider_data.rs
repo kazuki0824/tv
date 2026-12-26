@@ -979,7 +979,7 @@ pub fn build_program_provider_data(
             .as_ref()
             .map_or(true, |drops| drops.contains_key(""));
         let previous_display = if legacy_detail_drops {
-            // 公開済みv1の本文は短形式がなければ日本語を優先した。
+            // 詳細言語別の欠落内訳がない保存行では短形式がなければ日本語を優先する。
             // 空の本文も保存上限で本文を失った言語の手掛かりになる。
             previous
                 .short_events
@@ -1427,7 +1427,7 @@ fn updated_detail_languages(
                 .cloned(),
         );
     }
-    // 旧v1の標準列にも短形式が示す言語の詳細が残り得る。
+    // 保存済みの標準列にも短形式が示す言語の詳細が残り得る。
     if let Some(short) = stored.and_then(|row| row.short_events.first()) {
         stored_languages.insert(short.language_code.clone());
     }
