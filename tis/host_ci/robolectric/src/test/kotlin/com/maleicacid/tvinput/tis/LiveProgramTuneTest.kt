@@ -3,18 +3,27 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentProvider
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.media.tv.ITvInputManager
+import android.media.tv.TvContentRating
 import android.media.tv.TvContract
+import android.media.tv.TvInputManager
 import android.net.Uri
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribProgramSource
+import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
@@ -29,6 +38,7 @@ import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.db.ProgramRecord
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -40,6 +50,9 @@ import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -53,6 +66,8 @@ import java.util.concurrent.atomic.AtomicInteger
         TunerFrontendLeaseTransitionTest.NativeTrm::class,
     ],
 )
+// 選局・番組公開の同一fixtureと時系列対照を保持する。
+@Suppress("LargeClass")
 class LiveProgramTuneTest {
     @Suppress("LongMethod")
     @Test(timeout = 60_000)
@@ -88,6 +103,7 @@ class LiveProgramTuneTest {
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
                 // 選局中の局と登録済みの別TSを通常のライブ公開入口へ渡す。
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                awaitLivePublication()
             }
             check(ReflectionHelpers.getField<Uri>(session, "currentChannelUri") == TvContract.buildChannelUri(2L))
             check(provider.writtenChannelIds.size == 2 && provider.writtenChannelIds.toSet() == setOf(1L, 2L))
@@ -187,6 +203,1162 @@ class LiveProgramTuneTest {
         controller.onSection(TsPid.PAT, bytes, generation)
     }
 
+    @Test(timeout = 60_000)
+    fun blockedProgramQueryAndBatchAllowRetuneWithoutLaterOldWrites() {
+        for (blockInsert in listOf(false, true)) {
+            val context = RuntimeEnvironment.getApplication()
+            val provider = ChannelOnlyProvider("blocked")
+            provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+            ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+            val session = MaleicacidLiveSession(context, context, "blocked", "blocked")
+            val executor = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+            val blocked = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val hold = {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            if (blockInsert) provider.beforeInsert = hold else provider.beforeProgramQuery = hold
+            val invalidated = AtomicBoolean()
+            val lateQueries = AtomicInteger()
+            if (blockInsert) provider.beforeProgramQuery = { if (invalidated.get()) lateQueries.incrementAndGet() }
+            TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+            try {
+                check(session.onTune(TvContract.buildChannelUri(2L)))
+                executor.executeControl {
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshotForBothStations())
+                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                }
+                check(blocked.await(5, TimeUnit.SECONDS))
+                check(session.onSetSurface(null))
+                executor.callControl(5_000L) {
+                    repeat(128) { ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot") }
+                }
+                val publisher = ReflectionHelpers.getField<LiveProgramPublisher>(session, "programPublisher")
+                val worker =
+                    ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
+                check(worker.queue.single() === ReflectionHelpers.getField<Runnable>(publisher, "queued"))
+                check(session.onTune(TvContract.buildChannelUri(1L)))
+                executor.callControl(5_000L) {
+                    check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 2, 1))
+                }
+                invalidated.set(true)
+                resume.countDown()
+                awaitLivePublication()
+                check(provider.writtenChannelIds.size == if (blockInsert) 1 else 0)
+                check(lateQueries.get() == 0)
+            } finally {
+                resume.countDown()
+                session.onRelease()
+                check(executor.awaitTermination(5, TimeUnit.SECONDS))
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun coalescedFullThenVideoStillPublishesBothStations() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("coalesce")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val session = MaleicacidLiveSession(context, context, "coalesce", "coalesce")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        val resume = CountDownLatch(1)
+        val blocked = CountDownLatch(1)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) { Unit }
+            awaitLivePublication()
+            worker.execute {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(blocked.await(5, TimeUnit.SECONDS))
+            owner.callControl(5_000L) {
+                val snapshot = snapshotForBothStations()
+                val key = ServiceKey(4, 1, 2)
+                val now = System.currentTimeMillis()
+                val events = snapshot.programs.events.map { it.copy(startTimeMillis = now - 1000L) }
+                ReflectionHelpers.setField(
+                    session,
+                    "latestLiveSnapshot",
+                    snapshot.copy(programs = snapshot.programs.copy(events = events)),
+                )
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+                val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateCurrentProgramVideoMetadata",
+                    ClassParameter.from(Long::class.javaPrimitiveType, 7L),
+                    ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
+                )
+            }
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.writtenChannelIds.size == 2 && provider.writtenChannelIds.toSet() == setOf(1L, 2L)) {
+                "登録済み局の書込みに欠落または重複 ${provider.writtenChannelIds}"
+            }
+            check(provider.videoWidthsByEvent[102] == 1920)
+        } finally {
+            resume.countDown()
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun publicationCompletionReevaluatesBlockedUnratedProgram() {
+        for (publication in RatingPublication.entries) verifyPublicationRating(publication)
+        verifyPublicationRating(RatingPublication.NEW_PROGRAM, blockRated = true)
+        verifyUnrelatedProviderNotificationWithParentalControlsDisabled()
+        for (replacement in RatingReplacement.entries) {
+            for (blockRated in listOf(false, true)) {
+                verifyPublicationRating(RatingPublication.COMPLETE, replacement, blockRated)
+            }
+        }
+    }
+
+    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE, NEW_PROGRAM }
+
+    private enum class RatingReplacement { RETUNE, NEW_SESSION }
+
+    // 公開前後の同じ選局と通知順序を一つの試験として維持する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth")
+    private fun verifyPublicationRating(
+        publication: RatingPublication,
+        replacement: RatingReplacement? = null,
+        blockRated: Boolean = publication == RatingPublication.VIDEO,
+    ) {
+        val partialFailure = publication == RatingPublication.PARTIAL
+        val fromUnknown = publication == RatingPublication.UNKNOWN
+        val videoUpdate = publication == RatingPublication.VIDEO
+        val fillDataQueue = publication == RatingPublication.FULL_QUEUE
+        val newProgram = publication == RatingPublication.NEW_PROGRAM
+        val application = RuntimeEnvironment.getApplication()
+        val provider =
+            ChannelOnlyProvider("rating").apply {
+                retainCurrentRating = true
+                notifyProgramWrites = replacement != null || fillDataQueue
+            }
+        val batches = AtomicInteger()
+        if (partialFailure) {
+            provider.beforeBatch = {
+                if (batches.incrementAndGet() > 1) throw android.content.OperationApplicationException("後続バッチ失敗")
+            }
+        }
+        provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val manager =
+            TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<android.media.tv.TvInputInfo> = emptyList()
+
+                    override fun isParentalControlsEnabled(userId: Int) = true
+
+                    override fun isRatingBlocked(
+                        rating: String,
+                        userId: Int,
+                    ) = if (blockRated) {
+                        TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
+                    } else {
+                        rating == TvContentRating.UNRATED.flattenToString()
+                    }
+                },
+                0,
+            )
+        val context =
+            object : ContextWrapper(application) {
+                override fun getApplicationContext(): Context = this
+
+                override fun getSystemServiceName(serviceClass: Class<*>): String? =
+                    if (serviceClass == TvInputManager::class.java) {
+                        Context.TV_INPUT_SERVICE
+                    } else {
+                        super.getSystemServiceName(serviceClass)
+                    }
+
+                override fun getSystemService(name: String): Any? =
+                    if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
+            }
+        val session = MaleicacidLiveSession(context, context, "rating", "rating")
+        var active = session
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val blocked = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val blockInsertion: () -> Unit = {
+            blocked.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        val key = ServiceKey(4, 1, 2)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val texture = android.graphics.SurfaceTexture(0)
+        val surface = android.view.Surface(texture)
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) {
+                val full = snapshotForBothStations()
+                val sample = full.programs.events.single { it.serviceKey == key }
+                val now = System.currentTimeMillis()
+                val event =
+                    sample.copy(
+                        startTimeMillis = now - 1_000L,
+                        source = sample.source.copy(tableId = 0x50),
+                        descriptors = sample.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 9))),
+                    )
+                val facts =
+                    full.semanticFactsByServiceKey.getValue(key).let {
+                        it.copy(
+                            eitPresentFollowing = true,
+                            smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS),
+                        )
+                    }
+                val events =
+                    if (partialFailure) {
+                        listOf(event) +
+                            List(64) { index ->
+                                event.copy(
+                                    eventId = 200 + index,
+                                    stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
+                                    startTimeMillis = event.startTimeMillis + (index + 1) * event.durationMillis,
+                                )
+                            }
+                    } else {
+                        listOf(event)
+                    }
+                val programs =
+                    full.programs.copy(
+                        discoveryProfile = SiDiscoveryProfile.BS,
+                        events = events,
+                        semanticFactsByServiceKey = mapOf(key to facts),
+                    )
+                ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+                if (newProgram) allowPreviousProgramWhileWaitingForReplacement(session, provider, event, surface)
+                ReflectionHelpers.setField(
+                    session,
+                    "latestLiveSnapshot",
+                    full.copy(
+                        programs = programs,
+                        semanticFactsByServiceKey =
+                            mapOf(key to facts),
+                    ),
+                )
+                if (fromUnknown) {
+                    check(surface.isValid)
+                    ReflectionHelpers.setField(session, "surface", surface)
+                    provider.beforeProgramQuery = { error("初回の現在番組照会失敗") }
+                    ReflectionHelpers.callInstanceMethod<Boolean>(
+                        session,
+                        "maybeStartPlayback",
+                        ClassParameter.from(AribService::class.java, full.services.single()),
+                    )
+                    provider.beforeProgramQuery = {}
+                    check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "UNKNOWN")
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state == PlaybackStartState.Idle)
+                } else {
+                    if (videoUpdate) {
+                        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+                        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+                    }
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, videoUpdate || newProgram),
+                    )
+                    val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                    val expected =
+                        when {
+                            newProgram && !blockRated -> "ALLOWED"
+                            blockRated -> "UNKNOWN"
+                            else -> "BLOCKED"
+                        }
+                    check(access == expected)
+                    if (newProgram) {
+                        val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                        if (blockRated) {
+                            check(state == PlaybackStartState.Stopped)
+                        } else {
+                            check(state is PlaybackStartState.Started)
+                        }
+                    }
+                }
+                if (videoUpdate) {
+                    provider.beforeBatch = { throw android.content.OperationApplicationException("全体更新失敗") }
+                }
+                if (!videoUpdate) provider.beforeInsert = blockInsertion
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            }
+            if (videoUpdate) {
+                awaitPublicationNotification(owner)
+                owner.callControl(5_000L) {
+                    check(provider.ratingRow == null)
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state is PlaybackStartState.Started)
+                    provider.beforeBatch = {}
+                    val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "updateCurrentProgramVideoMetadata",
+                        ClassParameter.from(Long::class.javaPrimitiveType, 7L),
+                        ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
+                    )
+                }
+                awaitLivePublication()
+                owner.callControl(5_000L) {
+                    check(provider.ratingRow == null)
+                    provider.beforeInsert = blockInsertion
+                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                }
+            }
+            check(blocked.await(5, TimeUnit.SECONDS))
+            if (newProgram) {
+                owner.callControl(5_000L) {
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                    )
+                    val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                    check(access == if (blockRated) "UNKNOWN" else "ALLOWED")
+                    provider.ratingRow = null
+                }
+            }
+            val currentOwner =
+                if (replacement == null) {
+                    owner
+                } else {
+                    val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+                    if (replacement == RatingReplacement.NEW_SESSION) {
+                        session.onRelease()
+                        check(owner.awaitTermination(5, TimeUnit.SECONDS))
+                        active = MaleicacidLiveSession(context, context, "rating", "rating-new")
+                    }
+                    check(active.onTune(TvContract.buildChannelUri(2L)))
+                    val activeOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(active, "sessionExecutor")
+                    activeOwner.callControl(5_000L) {
+                        check(provider.ratingRow == null)
+                        ReflectionHelpers.setField(active, "latestLiveSnapshot", snapshot)
+                        ReflectionHelpers.setField(
+                            active,
+                            "currentRatingProfile",
+                            AribRatingMapper.BroadcastProfile.BS_CS,
+                        )
+                        ReflectionHelpers.callInstanceMethod<Unit>(
+                            active,
+                            "reevaluateParentalControls",
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                        )
+                        val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
+                        check(access == if (blockRated) "UNKNOWN" else "BLOCKED")
+                    }
+                    activeOwner
+                }
+            if (fillDataQueue) {
+                withFullDataQueue(active, currentOwner) {
+                    resume.countDown()
+                    awaitLivePublication()
+                    check(!ReflectionHelpers.getField<AtomicBoolean>(active, "releaseOnce").get())
+                }
+            } else {
+                resume.countDown()
+            }
+            awaitPublicationNotification(currentOwner)
+            currentOwner.callControl(5_000L) {
+                if (partialFailure) check(batches.get() > 1 && provider.writtenChannelIds.size in 1 until 65)
+                check(
+                    provider.ratingRow
+                        ?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING)
+                        ?.contains("ISDB_12") == true,
+                )
+                val access = ReflectionHelpers.getField<Any>(active, "lastParentalAccessState").toString()
+                check(access == if (blockRated) "BLOCKED" else "ALLOWED")
+                if (replacement != null) check(provider.writtenChannelIds == listOf(2L))
+                if (videoUpdate) {
+                    check(provider.lastVideoWidth == 1920)
+                    val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                    check(state == PlaybackStartState.Stopped)
+                }
+                if (fromUnknown) {
+                    val diagnostic = ReflectionHelpers.getField<String>(session, "lastPlaybackGateDiagnostic")
+                    check("START_RESULT" in diagnostic) { diagnostic }
+                }
+            }
+            if (blockRated) verifyRepeatedProviderNotificationsDoNotStopAgain(active, currentOwner)
+            if (publication == RatingPublication.COMPLETE && replacement == null) {
+                verifyProviderNotificationsPreserveDataOrder(active, currentOwner, provider)
+            }
+        } finally {
+            resume.countDown()
+            active.onRelease()
+            val activeOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(active, "sessionExecutor")
+            check(activeOwner.awaitTermination(5, TimeUnit.SECONDS))
+            surface.release()
+            texture.release()
+        }
+    }
+
+    private fun allowPreviousProgramWhileWaitingForReplacement(
+        session: MaleicacidLiveSession,
+        provider: ChannelOnlyProvider,
+        replacement: AribEvent,
+        surface: android.view.Surface,
+    ) {
+        val key = replacement.serviceKey
+        val priorId = replacement.eventId + 1
+        val priorStart = replacement.startTimeMillis - 60_000L
+        val priorEnd = replacement.startTimeMillis + replacement.durationMillis
+        val record =
+            ProgramRecord(
+                key,
+                priorId,
+                ProviderDataBridge.buildProgramKey(key, priorId),
+                priorStart,
+                priorEnd - priorStart,
+                "前の番組",
+                "",
+                source = replacement.source,
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val encoded = ProviderDataBridge.buildProgramProviderData(record) as ProviderDataBridge.Success
+        provider.ratingRow =
+            ContentValues().apply {
+                put(TvContract.Programs.COLUMN_EVENT_ID, priorId)
+                put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, priorStart)
+                put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, priorEnd)
+                put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/ISDB_6")
+                put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
+            }
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "reevaluateParentalControls",
+            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+        )
+        check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
+        ReflectionHelpers.setField(session, "surface", surface)
+        val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+        ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+    }
+
+    private fun verifyUnrelatedProviderNotificationWithParentalControlsDisabled() {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("provider-queue")
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val session = MaleicacidLiveSession(context, context, "provider-queue", "provider-queue")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) { Unit }
+            withFullDataQueue(session, owner) {
+                context.contentResolver.notifyChange(TvContract.buildChannelUri(1L), null)
+                check(!ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+            }
+            awaitPublicationNotification(owner)
+            check(session.onTune(TvContract.buildChannelUri(1L)))
+        } finally {
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun verifyProviderNotificationsPreserveDataOrder(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        provider: ChannelOnlyProvider,
+    ) {
+        val resolver = RuntimeEnvironment.getApplication().contentResolver
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            for (uri in listOf(TvContract.buildChannelUri(1), TvContract.buildProgramUri(3001))) {
+                val drained = CountDownLatch(1)
+                val queueSizes = mutableListOf<Int>()
+                provider.beforeProgramQuery = {
+                    queueSizes += owner.queue.size
+                    if (queueSizes.size <= 65) {
+                        caller
+                            .submit {
+                                session.onAppPrivateCommand("fill-data-queue", null)
+                                resolver.notifyChange(uri, null)
+                            }.get(5, TimeUnit.SECONDS)
+                    } else {
+                        drained.countDown()
+                    }
+                }
+                resolver.notifyChange(uri, null)
+                check(drained.await(8, TimeUnit.SECONDS))
+                owner.callControl(5_000L) {
+                    check(queueSizes.size == 66 && queueSizes.all { it == 0 }) { "待ち件数=$queueSizes" }
+                    check(!ReflectionHelpers.getField<AtomicBoolean>(session, "releaseOnce").get())
+                    provider.beforeProgramQuery = {}
+                }
+            }
+        } finally {
+            caller.shutdownNow()
+        }
+    }
+
+    private fun withFullDataQueue(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        whileBlocked: () -> Unit,
+    ) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        owner.executeControl {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        val drained = CountDownLatch(1)
+        try {
+            check(entered.await(5, TimeUnit.SECONDS))
+            repeat(63) { session.onAppPrivateCommand("fill-data-queue", null) }
+            owner.execute { drained.countDown() }
+            whileBlocked()
+        } finally {
+            resume.countDown()
+        }
+        check(drained.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun verifyRepeatedProviderNotificationsDoNotStopAgain(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+    ) {
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val generation = pipeline.currentPlaybackGenerationForTest()
+        val resolver = RuntimeEnvironment.getApplication().contentResolver
+        repeat(2) {
+            resolver.notifyChange(TvContract.buildChannelUri(1), null)
+            resolver.notifyChange(TvContract.buildProgramUri(3001), null)
+            awaitPublicationNotification(owner)
+            owner.callControl(5_000L) {
+                check(pipeline.currentPlaybackGenerationForTest() == generation)
+                val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                check(state == PlaybackStartState.Stopped)
+            }
+        }
+    }
+
+    private fun awaitPublicationNotification(owner: LifecycleSerialExecutor) {
+        awaitLivePublication()
+        val notificationDrained = CountDownLatch(1)
+        owner.execute { notificationDrained.countDown() }
+        check(notificationDrained.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test(timeout = 60_000)
+    fun cancellationStopsLaterBatchesWithinOneService() {
+        for (deleting in listOf(false, true)) {
+            for (cancel in listOf(false, true)) {
+                verifyBatchCancellation(deleting, cancel)
+            }
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyBatchCancellation(
+        deleting: Boolean,
+        cancel: Boolean,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("batch").apply { trackBatchRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "batch", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val sample = full.programs.events.single { it.serviceKey == key }
+        val count = 70
+        val events =
+            List(count) { index ->
+                sample.copy(
+                    eventId = 200 + index,
+                    stableIdentity = ProviderDataBridge.buildProgramKey(key, 200 + index),
+                    startTimeMillis = sample.startTimeMillis + index * sample.durationMillis,
+                    source = sample.source.copy(tableId = 0x50),
+                )
+            }
+        val initial =
+            LiveProgramPublisher.Input(
+                full.programs.copy(events = events),
+                key,
+                com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        var firstSize = 0
+        val batches = AtomicInteger()
+        try {
+            if (deleting) {
+                publisher.submit(initial)
+                awaitLivePublication()
+                check(provider.batchRows.size == count)
+            }
+            provider.beforeBatch = { size ->
+                if (batches.incrementAndGet() == 1) {
+                    firstSize = size
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+            }
+            val input =
+                if (deleting) {
+                    val window =
+                        AribEpgUpdateWindow(
+                            serviceKey = key,
+                            windowStartMillis = sample.startTimeMillis,
+                            windowEndMillis = sample.startTimeMillis + count * sample.durationMillis,
+                            validProgramStableIdentities = emptyList(),
+                            deletionAuthoritative = true,
+                        )
+                    initial.copy(snapshot = initial.snapshot.copy(events = emptyList(), updateWindows = listOf(window)))
+                } else {
+                    initial
+                }
+            publisher.submit(input)
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(firstSize in 1 until count)
+            if (cancel) publisher.reset()
+            resume.countDown()
+            awaitLivePublication()
+            val completed = if (deleting) count - provider.batchRows.size else provider.batchRows.size
+            check(
+                completed == if (cancel) firstSize else count,
+            ) { "deleting=$deleting cancel=$cancel completed=$completed first=$firstSize" }
+            check((batches.get() == 1) == cancel)
+        } finally {
+            resume.countDown()
+            publisher.reset()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun coalescedVideoUpdatesRetainBothProgramKeys() {
+        for (correction in ProgramCorrection.entries) {
+            verifyCoalescedVideoPreservesNewEit(correction, coalesce = true)
+            if (correction.replacesEvent) verifyCoalescedVideoPreservesNewEit(correction, coalesce = false)
+        }
+        verifyPublicationOrderAcrossSessions(videoOnly = false)
+        verifyPublicationOrderAcrossSessions(videoOnly = true)
+    }
+
+    private enum class ProgramCorrection(
+        val replacesEvent: Boolean = false,
+    ) {
+        END_ONLY,
+        START_MOVED,
+        REPLACED(replacesEvent = true),
+        ENDS_AT_OLD_START(replacesEvent = true),
+        VACANCY(replacesEvent = true),
+    }
+
+    // 同じ公開順で訂正済みの行と、訂正が空けた区間にあった削除済みの行を確認する。
+    @Suppress("LongMethod")
+    private fun verifyCoalescedVideoPreservesNewEit(
+        correction: ProgramCorrection,
+        coalesce: Boolean,
+    ) {
+        val duration = 30_000L
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("video-keys").apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "video-keys", AtomicBoolean(), AtomicBoolean())
+        val other = LiveProgramPublisher(context, "video-keys", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val first = full.programs.events.single { it.serviceKey == key }
+        val second =
+            first.copy(
+                eventId = 103,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 103),
+                startTimeMillis = first.startTimeMillis + first.durationMillis,
+                source = first.source.copy(tableId = 0x50),
+            )
+        val snapshot = full.programs.copy(events = listOf(first, second))
+        val firstKey = checkNotNull(first.stableIdentity)
+        val secondKey = checkNotNull(second.stableIdentity)
+        val firstFormat = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
+        val secondFormat = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
+        val initial =
+            LiveProgramPublisher.Input(
+                snapshot,
+                key,
+                com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                mapOf(firstKey to firstFormat),
+                videoKeys = setOf(firstKey),
+            )
+        val resume = CountDownLatch(1)
+        try {
+            publisher.submit(initial.copy(video = emptyMap(), videoKeys = null))
+            awaitLivePublication()
+            check(provider.programRows.size == 2)
+            if (coalesce) pauseProgramPublication(resume)
+            publisher.submit(initial)
+            if (!coalesce) awaitLivePublication()
+            val correctedId = if (correction.replacesEvent) 104 else first.eventId
+            val correctedKey = checkNotNull(ProviderDataBridge.buildProgramKey(key, correctedId))
+            val corrected =
+                first.copy(
+                    eventId = correctedId,
+                    stableIdentity = correctedKey,
+                    startTimeMillis =
+                        when (correction) {
+                            ProgramCorrection.START_MOVED -> first.startTimeMillis + 1000
+                            ProgramCorrection.ENDS_AT_OLD_START -> first.startTimeMillis - duration
+                            else -> first.startTimeMillis
+                        },
+                    durationMillis = duration,
+                    title = "訂正された番組",
+                )
+            val correctedEvents = listOfNotNull(corrected.takeUnless { correction == ProgramCorrection.VACANCY })
+            val windows =
+                if (correction.replacesEvent) {
+                    listOf(
+                        AribEpgUpdateWindow(
+                            serviceKey = key,
+                            windowStartMillis = first.startTimeMillis,
+                            windowEndMillis = first.startTimeMillis + first.durationMillis,
+                            validProgramStableIdentities = correctedEvents.map { checkNotNull(it.stableIdentity) },
+                            deletionAuthoritative = true,
+                        ),
+                    )
+                } else {
+                    emptyList()
+                }
+            other.submit(
+                initial.copy(
+                    snapshot = snapshot.copy(events = correctedEvents, updateWindows = windows),
+                    video = emptyMap(),
+                    videoKeys = null,
+                ),
+            )
+            if (!coalesce) awaitLivePublication()
+            publisher.submit(
+                initial.copy(video = initial.video + (secondKey to secondFormat), videoKeys = setOf(secondKey)),
+            )
+            resume.countDown()
+            awaitLivePublication()
+            val rows = provider.programRows.values.associateBy { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+            check(rows.keys == (correctedEvents.map { it.eventId } + 103).toSet())
+            check(provider.programRows.size == rows.size)
+            val widths = rows.mapValues { it.value.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) }
+            check(widths.getValue(103) == 1280)
+            correctedEvents.singleOrNull()?.let {
+                val row = rows.getValue(correctedId)
+                check(row.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == it.startTimeMillis)
+                val expectedEnd = it.startTimeMillis + it.durationMillis
+                check(row.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) == expectedEnd)
+                check(row.getAsString(TvContract.Programs.COLUMN_TITLE) == it.title)
+                val expectedWidth = if (correction == ProgramCorrection.END_ONLY) 1920 else null
+                check(widths.getValue(correctedId) == expectedWidth)
+            }
+        } finally {
+            resume.countDown()
+            publisher.reset()
+            other.reset()
+        }
+    }
+
+    private fun verifyPublicationOrderAcrossSessions(videoOnly: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("fifo").apply { recordIntervals = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val a = LiveProgramPublisher(context, "fifo", AtomicBoolean(), AtomicBoolean())
+        val b = LiveProgramPublisher(context, "fifo", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val ownEvent = full.programs.events.single { it.serviceKey == key }
+        val sample = if (videoOnly) full.programs.events.single { it.serviceKey != key } else ownEvent
+        val initial =
+            LiveProgramPublisher.Input(
+                full.programs,
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+
+        fun version(minutes: Long): LiveProgramPublisher.Input {
+            val event = sample.copy(durationMillis = minutes * 60_000L)
+            return initial.copy(snapshot = full.programs.copy(events = listOf(event)))
+        }
+
+        val worker = ReflectionHelpers.getStaticField<ThreadPoolExecutor>(LiveProgramPublisher::class.java, "worker")
+        val blocked = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        try {
+            worker.execute {
+                blocked.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(blocked.await(5, TimeUnit.SECONDS))
+            val first = version(1)
+            val mixed = first.copy(snapshot = first.snapshot.copy(events = first.snapshot.events + ownEvent))
+            a.submit(if (videoOnly) mixed else first)
+            b.submit(version(2))
+            if (videoOnly) {
+                val ownIdentity = checkNotNull(ownEvent.stableIdentity)
+                check(mixed.decision.registrationReady)
+                a.submit(
+                    mixed.copy(
+                        videoKeys = setOf(ownIdentity),
+                        video = mapOf(ownIdentity to PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)),
+                    ),
+                )
+            } else {
+                a.submit(version(3))
+            }
+            check(worker.queue.size == 2)
+            resume.countDown()
+            awaitLivePublication()
+            val written =
+                provider.intervals.mapNotNull { (id, duration) -> if (id == sample.eventId) duration else null }
+            val expected = if (videoOnly) listOf(60_000L, 120_000L) else listOf(120_000L, 180_000L)
+            check(written == expected) { "公開順=$written" }
+            if (videoOnly) check(provider.videoWidthsByEvent[ownEvent.eventId] == 1920)
+        } finally {
+            resume.countDown()
+            a.reset()
+            b.reset()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun coalescedVersionRetainsUnpublishedDeletionWindow() {
+        verifyBounds(DeletionQueueMode.SERIAL)
+        verifyBounds(DeletionQueueMode.COALESCED)
+        verifyBounds(DeletionQueueMode.COALESCED, partial = true)
+        verifyBounds(DeletionQueueMode.COALESCED, empty = true)
+        verifyBounds(DeletionQueueMode.COALESCED, partial = true, publishPartial = true)
+        verifySeparateDeletionWindows()
+        verifySeparateDeletionWindows(bounded = true)
+        verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
+        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT)
+    }
+
+    // 保留・公開と削除後の同じProvider行を一続きで確認する。
+    @Suppress("LongMethod")
+    private fun verifySeparateDeletionWindows(bounded: Boolean = false) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("disjoint").apply { retainOldProgram = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "disjoint", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val start = 1_700_000_000_000L
+        val scheduled =
+            full.programs.events.single { it.serviceKey == key }.copy(
+                eventId = 103,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 103),
+                startTimeMillis = start + 75 * 60_000L,
+                durationMillis = 15 * 60_000L,
+            )
+        val input =
+            LiveProgramPublisher.Input(
+                full.programs.copy(events = listOf(scheduled)),
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+        val startPublish = CountDownLatch(1)
+        val workerPaused = CountDownLatch(1)
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        try {
+            publisher.submit(input)
+            awaitLivePublication()
+            check(provider.saved != null)
+            worker.execute {
+                workerPaused.countDown()
+                check(startPublish.await(10, TimeUnit.SECONDS))
+            }
+            check(workerPaused.await(5, TimeUnit.SECONDS))
+            val limit = ProgramPublishCoordinator.MAX_DIRTY_WINDOWS
+            val windows = if (bounded) limit + 2 else 2
+            for (index in 0 until windows) {
+                val version = index % 32
+                val range = index * 120 to index * 120 + 60
+                val (first, last) = range
+                val instance =
+                    com.maleicacid.tvinput.aribsi.EitInstanceState(
+                        key,
+                        0x4e,
+                        version,
+                        true,
+                        1,
+                        listOf(0, 1),
+                        emptyList(),
+                        listOf(0, 1),
+                        true,
+                        false,
+                    )
+                val window =
+                    AribEpgUpdateWindow(
+                        serviceKey = key,
+                        windowStartMillis = start + first * 60_000L,
+                        windowEndMillis = start + last * 60_000L,
+                        validProgramStableIdentities = emptyList(),
+                        deletionAuthoritative = true,
+                    )
+                publisher.submit(
+                    input.copy(
+                        snapshot =
+                            input.snapshot.copy(
+                                events = emptyList(),
+                                updateWindows = listOf(window),
+                                eitInstances = listOf(instance),
+                                authoritativeProgramKeysByService = mapOf(key to emptySet()),
+                            ),
+                    ),
+                )
+            }
+            val coverage = ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage")
+            check(coverage.size == minOf(limit, windows))
+            startPublish.countDown()
+            awaitLivePublication()
+            val ranges = (maxOf(0, windows - limit) until windows).map { it * 120L + 60L }
+            check(provider.ranges == ranges)
+            check(provider.saved != null)
+        } finally {
+            startPublish.countDown()
+            publisher.reset()
+        }
+    }
+
+    private fun failNextProgramBatch(provider: ChannelOnlyProvider) {
+        val fail = AtomicBoolean(true)
+        provider.beforeBatch = {
+            if (fail.compareAndSet(true, false)) throw android.content.OperationApplicationException("一時的な保存失敗")
+        }
+    }
+
+    private enum class DeletionQueueMode { SERIAL, COALESCED, REPLAY_COMMITTED, IN_FLIGHT }
+
+    private fun verifyCommittedDeletionSkipped(
+        publisher: LiveProgramPublisher,
+        provider: ChannelOnlyProvider,
+        dirty: AtomicBoolean,
+        submit: (Int, Int, Int) -> Unit,
+    ) {
+        check(provider.saved == null)
+        dirty.set(true)
+        submit(2, 15, 20)
+        awaitLivePublication()
+        submit(2, 15, 20)
+        awaitLivePublication()
+        check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+        dirty.set(true)
+        submit(3, 16, 20)
+        awaitLivePublication()
+        check(provider.ranges.last() == 20L)
+    }
+
+    // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
+    @Suppress("CyclomaticComplexMethod")
+    private fun verifyBounds(
+        queueMode: DeletionQueueMode,
+        partial: Boolean = false,
+        empty: Boolean = false,
+        publishPartial: Boolean = false,
+        failFirstC: Boolean = false,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val dirty = AtomicBoolean()
+        val publisher = LiveProgramPublisher(context, "window", AtomicBoolean(), dirty)
+        val policy =
+            com.maleicacid.tvinput.aribsi
+                .EpgPublicationPolicy()
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val facts =
+            mapOf(
+                key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true),
+            )
+        val start = 1_700_000_000_000L
+        val ends = mutableListOf<Long>()
+
+        val sample = full.programs.events.single { it.serviceKey == key }
+
+        fun submitVersion(
+            v: Int,
+            split: Int,
+            end: Int,
+            complete: Boolean = true,
+        ) {
+            val source = AribProgramSource(tableId = 0x4e, version = v, lastSectionNumber = 1)
+            val events =
+                if (empty && v != 1) {
+                    emptyList()
+                } else {
+                    val following =
+                        when {
+                            v == 1 -> 103
+                            queueMode == DeletionQueueMode.IN_FLIGHT && v == 3 -> 106
+                            else -> 104
+                        }
+                    buildList {
+                        add(windowEvent(sample, source, 102, start, 0 until split))
+                        if (complete) {
+                            add(windowEvent(sample, source.copy(sectionNumber = 1), following, start, split until end))
+                        }
+                    }
+                }
+            val instances =
+                listOf(
+                    com.maleicacid.tvinput.aribsi.EitInstanceState(
+                        key,
+                        0x4e,
+                        v,
+                        true,
+                        1,
+                        if (complete) listOf(0, 1) else listOf(0),
+                        if (complete) emptyList() else listOf(1),
+                        if (complete) listOf(0, 1) else listOf(0),
+                        complete,
+                        false,
+                    ),
+                )
+            val data = policy.project(SiDiscoveryProfile.ISDB_T, events, instances, facts)
+            ends += data.windows.singleOrNull()?.let { (it.windowEndMillis - start) / 60_000 } ?: -1L
+            val snap =
+                full.programs.copy(
+                    ingestSequence = v.toLong(),
+                    events = data.events,
+                    updateWindows = data.windows,
+                    semanticFactsByServiceKey = facts,
+                    eitInstances = instances,
+                    authoritativeProgramKeysByService = data.authoritativeProgramKeysByService,
+                )
+            publisher.submit(
+                LiveProgramPublisher.Input(
+                    snap,
+                    key,
+                    com.maleicacid.tvinput.aribsi.AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                    com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                        .evaluateLive(full, key),
+                    emptyMap(),
+                ),
+            )
+        }
+        val resume = CountDownLatch(1)
+        try {
+            submitVersion(1, 30, 60)
+            awaitLivePublication()
+            check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
+            if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
+            if (queueMode == DeletionQueueMode.IN_FLIGHT) {
+                return verifyInFlightDeletion(provider, resume) { v, split, end -> submitVersion(v, split, end) }
+            }
+            submitVersion(2, 15, 20)
+            if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
+            if (queueMode == DeletionQueueMode.REPLAY_COMMITTED) {
+                return verifyCommittedDeletionSkipped(publisher, provider, dirty) { v, split, end ->
+                    submitVersion(v, split, end)
+                }
+            }
+            if (partial) {
+                submitVersion(3, 16, 20, complete = false)
+                if (publishPartial) {
+                    resume.countDown()
+                    awaitLivePublication()
+                    check(provider.saved != null)
+                }
+            }
+            if (failFirstC) failNextProgramBatch(provider)
+            submitVersion(3, 16, 20)
+            resume.countDown()
+            awaitLivePublication()
+            if (failFirstC) check(provider.saved != null)
+            submitVersion(3, 16, 20)
+            awaitLivePublication()
+            checkBoundsResult(ends, partial, empty, provider.saved)
+        } finally {
+            resume.countDown()
+            publisher.reset()
+        }
+    }
+
+    private fun windowEvent(
+        sample: AribEvent,
+        source: AribProgramSource,
+        id: Int,
+        start: Long,
+        minutes: IntRange,
+    ): AribEvent =
+        sample.copy(
+            eventId = id,
+            stableIdentity = ProviderDataBridge.buildProgramKey(sample.serviceKey, id),
+            startTimeMillis = start + minutes.first * 60_000L,
+            durationMillis = (minutes.last + 1 - minutes.first) * 60_000L,
+            title = "番組$id",
+            source = source,
+        )
+
+    private fun verifyInFlightDeletion(
+        provider: ChannelOnlyProvider,
+        resume: CountDownLatch,
+        submit: (Int, Int, Int) -> Unit,
+    ) {
+        val entered = CountDownLatch(1)
+        provider.beforeProgramQuery = {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        submit(2, 15, 20)
+        check(entered.await(5, TimeUnit.SECONDS))
+        submit(3, 16, 20)
+        resume.countDown()
+        awaitLivePublication()
+        check(provider.saved == null)
+        check(provider.ranges.takeLast(2) == listOf(60L, 20L))
+    }
+
+    private fun pauseProgramPublication(resume: CountDownLatch) {
+        val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+        val blocked = CountDownLatch(1)
+        worker.execute {
+            blocked.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        check(blocked.await(5, TimeUnit.SECONDS))
+    }
+
+    private fun checkBoundsResult(
+        ends: List<Long>,
+        partial: Boolean,
+        empty: Boolean,
+        saved: ContentValues?,
+    ) {
+        val finalEnd = if (empty) -1L else 20L
+        val expected = listOf(60L, 60L) + (if (partial) listOf(-1L) else emptyList()) + listOf(finalEnd, finalEnd)
+        check(ends == expected) { "ends=$ends expected=$expected" }
+        check(saved == null) { "版Aの次番組 103 が残る" }
+    }
+
     private fun verifyRejectedServicePublication(
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
@@ -207,6 +1379,7 @@ class LiveProgramTuneTest {
             )
             provider.writtenChannelIds.clear()
             ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            awaitLivePublication()
             check(provider.writtenChannelIds == listOf(1L))
         }
     }
@@ -215,6 +1388,8 @@ class LiveProgramTuneTest {
         session: MaleicacidLiveSession,
         provider: ChannelOnlyProvider,
     ) {
+        provider.trackProgramRows = true
+        val queriesBeforeFull = provider.obsoleteQueries
         val snapshot = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
         val now = System.currentTimeMillis()
@@ -233,15 +1408,24 @@ class LiveProgramTuneTest {
             AribEpgUpdateWindow(
                 serviceKey = key,
                 windowStartMillis = present.startTimeMillis,
-                windowEndMillis = schedule.startTimeMillis + schedule.durationMillis,
+                windowEndMillis = present.startTimeMillis + present.durationMillis,
                 validProgramStableIdentities = listOf(checkNotNull(present.stableIdentity)),
                 deletionAuthoritative = true,
             )
         val programs = snapshot.programs.copy(events = listOf(present, schedule), updateWindows = listOf(window))
         ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot.copy(programs = programs))
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
-        check(provider.obsoleteQueries > 0)
+        awaitLivePublication()
+        check(provider.obsoleteQueries > queriesBeforeFull)
         val queriesBeforeVideo = provider.obsoleteQueries
+        val channelsBeforeVideo = provider.writtenChannelIds.toList()
+        val rowsBeforeVideo = provider.programRows.mapValues { ContentValues(it.value) }
+        val presentId =
+            rowsBeforeVideo.entries
+                .single {
+                    it.value.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == present.eventId
+                }.key
+        check(rowsBeforeVideo.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == schedule.eventId })
         val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
         ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
         val video = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1920, 1080)
@@ -251,7 +1435,14 @@ class LiveProgramTuneTest {
             ClassParameter.from(Long::class.javaPrimitiveType, 7L),
             ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, video),
         )
-        check(provider.lastVideoWidth == 1920)
+        awaitLivePublication()
+        val updatedPresent =
+            ContentValues(rowsBeforeVideo.getValue(presentId)).apply {
+                put(TvContract.Programs.COLUMN_VIDEO_WIDTH, video.width)
+                put(TvContract.Programs.COLUMN_VIDEO_HEIGHT, video.height)
+            }
+        check(provider.writtenChannelIds == channelsBeforeVideo)
+        check(provider.programRows == rowsBeforeVideo + (presentId to updatedPresent))
         check(provider.obsoleteQueries == queriesBeforeVideo)
     }
 
@@ -331,12 +1522,35 @@ class LiveProgramTuneTest {
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
+        val intervals = mutableListOf<Pair<Int, Long>>()
+        var recordIntervals = false
+        var retainOldProgram = false
+        var trackBatchRows = false
+        var trackProgramRows = false
+        val programRows = mutableMapOf<Long, ContentValues>()
+        val batchRows = mutableMapOf<Long, ByteArray>()
+        var beforeBatch: (Int) -> Unit = {}
+
+        override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+            beforeBatch(operations.size)
+            return super.applyBatch(operations)
+        }
+
+        var saved: ContentValues? = null
+        var retainCurrentRating = false
+        var notifyProgramWrites = false
+        var ratingRow: ContentValues? = null
+        val ranges = mutableListOf<Long>()
+        var beforeProgramQuery: () -> Unit = {}
+        var beforeInsert: () -> Unit = {}
         var obsoleteQueries = 0
         var lastVideoWidth: Int? = null
+        val videoWidthsByEvent = mutableMapOf<Int, Int?>()
 
         override fun onCreate() = true
 
-        @Suppress("LongMethod")
+        // Providerのクエリ種類ごとの応答を同一の試験記録で照合する。
+        @Suppress("LongMethod", "CyclomaticComplexMethod", "NestedBlockDepth", "ReturnCount")
         override fun query(
             uri: Uri,
             projection: Array<out String>?,
@@ -345,6 +1559,18 @@ class LiveProgramTuneTest {
             sortOrder: String?,
         ): Cursor {
             if (uri.pathSegments.firstOrNull() != "channel") {
+                beforeProgramQuery()
+                if (retainCurrentRating && projection?.contains(TvContract.Programs.COLUMN_CONTENT_RATING) == true) {
+                    return MatrixCursor(projection.toList().toTypedArray()).apply {
+                        ratingRow?.let { row ->
+                            addRow(
+                                projection
+                                    .map { if (it == TvContract.Programs._ID) 1001L else row.get(it) }
+                                    .toTypedArray(),
+                            )
+                        }
+                    }
+                }
                 if (projection?.toList() ==
                     listOf(
                         TvContract.Programs._ID,
@@ -353,7 +1579,37 @@ class LiveProgramTuneTest {
                     )
                 ) {
                     obsoleteQueries++
+                    requireNotNull(uri.getQueryParameter("start_time"))
+                    requireNotNull(uri.getQueryParameter("end_time"))
+                    if (trackBatchRows) {
+                        return MatrixCursor(projection.toList().toTypedArray()).apply {
+                            batchRows.forEach { (id, bytes) ->
+                                addRow(arrayOf<Any?>(id, RuntimeEnvironment.getApplication().packageName, bytes))
+                            }
+                        }
+                    }
+                    if (retainOldProgram) {
+                        val start = requireNotNull(uri.getQueryParameter("start_time")).toLong()
+                        val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
+                        ranges += (end - 1_700_000_000_000L) / 60_000L
+                        return MatrixCursor(projection.toList().toTypedArray()).apply {
+                            val program = saved
+                            if (program != null &&
+                                program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) < end &&
+                                program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) > start
+                            ) {
+                                addRow(
+                                    arrayOf<Any?>(
+                                        1002L,
+                                        RuntimeEnvironment.getApplication().packageName,
+                                        program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                 }
+                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection))
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
             channelReads.incrementAndGet()
@@ -389,16 +1645,61 @@ class LiveProgramTuneTest {
             }
         }
 
+        private fun queryProgramRows(
+            uri: Uri,
+            projection: Array<out String>,
+        ): Cursor =
+            MatrixCursor(projection.toList().toTypedArray()).apply {
+                val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
+                val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
+                val channelId = uri.getQueryParameter("channel")?.toLongOrNull()
+                programRows.forEach { (id, program) ->
+                    if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
+                        return@forEach
+                    }
+                    if (start >= program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) ||
+                        end <= program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    ) {
+                        return@forEach
+                    }
+                    val row =
+                        ContentValues(program).apply {
+                            put(TvContract.Programs._ID, id)
+                            put(TvContract.Programs.COLUMN_PACKAGE_NAME, checkNotNull(context).packageName)
+                        }
+                    addRow(projection.map(row::get).toTypedArray())
+                }
+            }
+
         override fun getType(uri: Uri): String? = null
 
         override fun insert(
             uri: Uri,
             values: ContentValues?,
         ): Uri? {
+            beforeInsert()
             val program = checkNotNull(values)
+            if (retainOldProgram && program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 103) {
+                saved = ContentValues(program)
+            }
+            if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
             writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+            if (recordIntervals) {
+                val duration =
+                    program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
+                        program.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                intervals += program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) to duration
+            }
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
-            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, 1000L + writtenChannelIds.size)
+            videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
+            val id = 1000L + writtenChannelIds.size
+            if (trackProgramRows) programRows[id] = ContentValues(program)
+            if (trackBatchRows) {
+                batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))
+            }
+            return ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id).also { programUri ->
+                if (notifyProgramWrites) requireNotNull(context).contentResolver.notifyChange(programUri, null)
+            }
         }
 
         override fun update(
@@ -407,7 +1708,10 @@ class LiveProgramTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            error("現在局の新規Programだけを書き込むはずです")
+            check(trackProgramRows) { "現在局の新規Programだけを書き込むはずです" }
+            val stored = programRows.getValue(ContentUris.parseId(uri))
+            stored.putAll(checkNotNull(values))
+            return 1
         }
 
         override fun delete(
@@ -415,7 +1719,24 @@ class LiveProgramTuneTest {
             selection: String?,
             selectionArgs: Array<out String>?,
         ): Int {
-            error("現在局の新規Programだけを書き込むはずです")
+            val tracked =
+                if (trackProgramRows) {
+                    programRows
+                } else if (trackBatchRows) {
+                    batchRows
+                } else {
+                    null
+                }
+            if (tracked != null) return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
+            check(retainOldProgram && uri.lastPathSegment == "1002")
+            saved = null
+            return 1
         }
     }
+}
+
+internal fun awaitLivePublication() {
+    val worker =
+        ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
+    worker.submit {}.get(10, TimeUnit.SECONDS)
 }

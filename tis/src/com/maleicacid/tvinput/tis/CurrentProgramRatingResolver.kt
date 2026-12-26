@@ -67,7 +67,29 @@ class CurrentProgramRatingResolver internal constructor(
         val eventId: Int?,
         val startTimeMillis: Long?,
         val endTimeMillis: Long?,
+        val providerTableId: Int? = null,
     ) {
+        fun sameOccurrence(other: CurrentProgramRatingSet): Boolean =
+            hasCurrentRowSelection() &&
+                serviceKey == other.serviceKey && eventId == other.eventId && startTimeMillis == other.startTimeMillis
+
+        internal fun takesPrecedenceOverSchedule(scheduled: CurrentProgramRatingSet): Boolean {
+            val oldStart = startTimeMillis ?: return false
+            val newStart = checkNotNull(scheduled.startTimeMillis)
+            return when {
+                providerTableId?.let { it in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER } == true -> true
+                eventId == scheduled.eventId -> false
+                oldStart != newStart -> oldStart > newStart
+                else -> checkNotNull(endTimeMillis) < checkNotNull(scheduled.endTimeMillis)
+            }
+        }
+
+        internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
+            val changedRating = scheduled.ratingsForBlocking().toSet() != ratingsForBlocking().toSet()
+            if (!sameOccurrence(scheduled)) return hasCurrentRowSelection() || changedRating
+            return changedRating && scheduled.ratings.isNotEmpty()
+        }
+
         fun ratingsForBlocking(): List<TvContentRating> = ratings.ifEmpty { listOf(AribRatingMapper.unrated()) }
 
         fun hasCurrentRowSelection(): Boolean = eventId != null && startTimeMillis != null && endTimeMillis != null
@@ -250,6 +272,7 @@ class CurrentProgramRatingResolver internal constructor(
                 eventId = selected.eventId,
                 startTimeMillis = selected.start,
                 endTimeMillis = selected.end,
+                providerTableId = selected.sourceTableId,
             )
         return TvProviderLookupResult.Success(ratingSet)
     }
@@ -300,6 +323,21 @@ class CurrentProgramRatingResolver internal constructor(
         if (nowMillis !in start until end) return null
         return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN), key.tableId)
     }
+
+    internal fun unpublishedScheduleRating(
+        current: CurrentProgramRatingSet,
+        latestEvents: List<AribEvent>,
+        ratingProfile: AribRatingMapper.BroadcastProfile,
+    ): CurrentProgramRatingSet? =
+        fromLatestEit(
+            current.serviceKey,
+            latestEvents,
+            ratingProfile,
+            System.currentTimeMillis(),
+            pfNotBroadcast = true,
+        )?.takeIf { scheduled ->
+            !current.takesPrecedenceOverSchedule(scheduled) && current.needsSchedulePublication(scheduled)
+        }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
@@ -358,6 +396,8 @@ class CurrentProgramRatingResolver internal constructor(
     }
 
     companion object {
+        private const val EIT_PF_ACTUAL = 0x4e
+
         private const val EVENT_ID_COLUMN = 1
         private const val START_TIME_COLUMN = 2
         private const val END_TIME_COLUMN = 3

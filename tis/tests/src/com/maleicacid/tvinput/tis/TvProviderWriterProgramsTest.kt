@@ -2002,7 +2002,8 @@ class TvProviderWriterProgramsTest {
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
+    // 同一の公開前後で形式と保存値の連続性を検査する。
+    @Suppress("MaxLineLength", "LongMethod")
     @Test
     fun liveVideoMetadataSurvivesLaterEitProgramPublish() {
         val store = FakeStore()
@@ -2022,7 +2023,7 @@ class TvProviderWriterProgramsTest {
                         .testCasFacts(false),
             )
         val info = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
-        val metadata = mapOf(ProgramVideoMetadataPolicy.key(p) to info)
+        val metadata = mapOf(p.stableIdentity to info)
 
         writer.upsertChannels(
             listOf(
@@ -2041,6 +2042,16 @@ class TvProviderWriterProgramsTest {
         val withVideoMetadata = ProgramVideoMetadataPolicy.merge(listOf(p), metadata)
         val first = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, withVideoMetadata, allowedServiceKeys = null)
         check(first.inserted == 1)
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == 1280,
+        )
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == 720,
+        )
         var providerData =
             store.programs.values
                 .single()
@@ -2052,6 +2063,16 @@ class TvProviderWriterProgramsTest {
         val mergedLaterEit = ProgramVideoMetadataPolicy.merge(listOf(laterEitRecord), metadata)
         val updated = coordinator.publish(ChannelScanController.PublishMode.LIVE_TUNE_REFRESH, mergedLaterEit, allowedServiceKeys = null)
         check(updated.updated == 1)
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH) == 1280,
+        )
+        check(
+            store.programs.values
+                .single()
+                .getAsInteger(TvContract.Programs.COLUMN_VIDEO_HEIGHT) == 720,
+        )
         providerData =
             store.programs.values
                 .single()

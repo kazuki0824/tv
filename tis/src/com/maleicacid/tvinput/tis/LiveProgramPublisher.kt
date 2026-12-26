@@ -1,0 +1,287 @@
+package com.maleicacid.tvinput.tis
+
+import android.content.Context
+import android.util.Log
+import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
+import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.EventModelMapper
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
+import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
+import com.maleicacid.tvinput.aribsi.ServicePolicyState
+import com.maleicacid.tvinput.common.LogTags
+import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.common.TsPid
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 視聴中の全セッションで公開を直列化する。待機中はセッションごとに最新の一件だけを残す。 */
+internal class LiveProgramPublisher(
+    context: Context,
+    inputId: String,
+    private val released: AtomicBoolean,
+    private val providerDirty: AtomicBoolean,
+    private val onPublished: (Input) -> Unit = {},
+) {
+    data class Input(
+        val snapshot: ProgramPublishSnapshot,
+        val service: ServiceKey,
+        val profile: AribRatingMapper.BroadcastProfile,
+        val decision: ServicePolicyDecision,
+        val video: Map<String, PlaybackPipeline.VideoFormatInfo>,
+        val videoKeys: Set<String>? = null,
+        val tuneGeneration: Long = 0,
+    )
+
+    @Volatile private var generation = Any()
+    private var pending: Input? = null
+    private var queued: Runnable? = null
+
+    private class DeletionCoverage(
+        val profile: Int,
+        val acquisitions: Map<TsPid, Long>,
+        val window: AribEpgUpdateWindow,
+    )
+
+    // 未確定範囲はCoordinatorの失敗履歴と同じ上限。空白を結合せず、超過時は古い提出から破棄する。
+    private val deletionCoverage = linkedSetOf<DeletionCoverage>()
+    private var writingDeletionCoverage = emptySet<DeletionCoverage>()
+
+    // 以下は公開スレッドだけが参照・更新する。
+    private var active: Any? = null
+    private val mapper = EventModelMapper()
+    private val coordinator = ProgramPublishCoordinator(TvProviderWriter(context, inputId, ::canWrite))
+
+    private fun canWrite(): Boolean = !released.get() && active === generation
+
+    @Synchronized
+    fun reset() {
+        generation = Any()
+        pending = null
+        deletionCoverage.clear()
+        writingDeletionCoverage = emptySet()
+        queued?.let(worker::remove)
+        queued = null
+    }
+
+    @Synchronized
+    fun submit(input: Input) {
+        if (released.get() || (input.videoKeys != null && !input.decision.registrationReady)) return
+        val previous = pending
+        // 映像属性だけでは番組表の受信順を進めず、待機中の全体更新の位置と受信事実を保つ。
+        if (previous != null && previous.videoKeys == null && input.videoKeys != null) {
+            pending = previous.copy(video = previous.video + input.video)
+            return
+        }
+        pending =
+            when {
+                previous?.videoKeys != null && input.videoKeys != null -> {
+                    input.copy(videoKeys = previous.videoKeys + input.videoKeys)
+                }
+
+                else -> {
+                    input
+                }
+            }
+        if (input.videoKeys == null) rememberDeletionWindows(input.snapshot)
+        // 置換後の入力は提出し直した順序に置き、先に並んだ他Sessionの入力を追い越さない。
+        queued?.let(worker::remove)
+        val task =
+            object : Runnable {
+                override fun run() = publishPending(this)
+            }
+        queued = task
+        worker.execute(task)
+    }
+
+    // 完成したactual p/fだけを削除根拠とする。不完全版は範囲を保持するだけとする。
+    // actual p/fの表IDは規格値として直接照合する。
+    @Suppress("MagicNumber")
+    private fun rememberDeletionWindows(latest: ProgramPublishSnapshot) {
+        val acquisitions =
+            latest.eitInstances
+                .filter { it.tableId == 0x4e && it.currentNextIndicator && !it.inconsistent }
+                .groupBy { it.serviceKey }
+                .mapValues { (_, instances) -> instances.associate { it.pid to it.acquisitionSequence } }
+        deletionCoverage.removeAll { prior ->
+            prior.profile != latest.discoveryProfile || prior.acquisitions != acquisitions[prior.window.serviceKey]
+        }
+        latest.updateWindows.filter { it.deletionAuthoritative }.forEach { incoming ->
+            val sources = acquisitions[incoming.serviceKey] ?: return@forEach
+            val overlaps =
+                deletionCoverage.filter { prior ->
+                    val window = prior.window
+                    prior !in writingDeletionCoverage && window.serviceKey == incoming.serviceKey &&
+                        window.windowStartMillis <= incoming.windowEndMillis &&
+                        incoming.windowStartMillis <= window.windowEndMillis
+                }
+            deletionCoverage.removeAll(overlaps.toSet())
+            val start =
+                overlaps.fold(incoming.windowStartMillis) { first, range ->
+                    minOf(first, range.window.windowStartMillis)
+                }
+            val end =
+                overlaps.fold(incoming.windowEndMillis) { last, range ->
+                    maxOf(last, range.window.windowEndMillis)
+                }
+            val merged =
+                incoming.copy(
+                    windowStartMillis = start,
+                    windowEndMillis = end,
+                    validProgramStableIdentities = emptyList(),
+                )
+            val coverage = DeletionCoverage(latest.discoveryProfile, sources, merged)
+            deletionCoverage.add(coverage)
+            if (deletionCoverage.size > ProgramPublishCoordinator.MAX_DIRTY_WINDOWS) {
+                deletionCoverage.remove(deletionCoverage.first())
+            }
+        }
+    }
+
+    private fun withRetainedWindows(
+        input: Input,
+        attempted: List<DeletionCoverage>,
+    ): Input {
+        val latest = input.snapshot
+        val retained = attempted.groupBy { it.window.serviceKey }
+        val windows =
+            retained.flatMap { (key, ranges) ->
+                val validKeys = latest.authoritativeProgramKeysByService.getValue(key).sorted()
+                ranges.map { it.window.copy(validProgramStableIdentities = validKeys) }
+            }
+        return input.copy(
+            snapshot =
+                latest.copy(
+                    updateWindows = latest.updateWindows.filterNot { it.serviceKey in retained } + windows,
+                ),
+        )
+    }
+
+    private fun retireCommittedWindows(
+        attempted: List<DeletionCoverage>,
+        result: ProgramPublishCoordinator.ProgramPublishResult,
+    ) {
+        if (result.committedDeletionWindows.isEmpty()) return
+        val byRange = attempted.groupBy { ProgramPublishCoordinator.EpgUpdateWindow(it.window) }
+        val committed =
+            result.committedDeletionWindows
+                .flatMap { window ->
+                    byRange[window.copy(validProgramKeys = emptySet())].orEmpty()
+                }.toSet()
+        synchronized(this) {
+            if (canWrite()) deletionCoverage.removeAll(committed)
+        }
+    }
+
+    private fun publishPending(task: Runnable) {
+        val (input, attempted) =
+            synchronized(this) {
+                // queueから取得済みでも、未着手のうちに置換されたtaskなら何もしない。
+                if (queued !== task) return
+                val next = checkNotNull(pending)
+                queued = null
+                pending = null
+                if (active !== generation) {
+                    coordinator.reset()
+                    active = generation
+                }
+                val coverage =
+                    if (next.videoKeys == null) {
+                        val services = next.snapshot.authoritativeProgramKeysByService.keys
+                        deletionCoverage.filter { it.window.serviceKey in services }
+                    } else {
+                        emptyList()
+                    }
+                writingDeletionCoverage = coverage.toSet()
+                next to coverage
+            }
+        try {
+            if (!canWrite()) return
+            runCatching {
+                if (providerDirty.getAndSet(false)) coordinator.invalidateProviderState()
+                val effective = if (attempted.isNotEmpty()) withRetainedWindows(input, attempted) else input
+                publish(effective)?.let { result ->
+                    if (attempted.isNotEmpty()) retireCommittedWindows(attempted, result)
+                }
+            }.onFailure {
+                coordinator.invalidateProviderState()
+                Log.w(LogTags.TIS, "ライブ番組表を更新できません", it)
+            }
+        } finally {
+            synchronized(this) { writingDeletionCoverage = emptySet() }
+        }
+    }
+
+    // 同一snapshotの書込範囲と結果通知を一続きの公開処理として保つ。
+    @Suppress("CyclomaticComplexMethod")
+    private fun publish(input: Input): ProgramPublishCoordinator.ProgramPublishResult? {
+        val snapshot = input.snapshot
+        val key = input.service
+        val events =
+            input.videoKeys?.let { keys ->
+                snapshot.events.filter { it.serviceKey == key && it.stableIdentity in keys }
+            } ?: snapshot.events
+        val profiles =
+            events
+                .map { it.serviceKey }
+                .filter {
+                    it.originalNetworkId == key.originalNetworkId && it.transportStreamId == key.transportStreamId
+                }.associateWith { input.profile }
+        val records =
+            mapper.toProgramRecords(
+                profile = snapshot.discoveryProfile,
+                events = events,
+                semanticFactsByServiceKey = snapshot.semanticFactsByServiceKey,
+                malformedCaDescriptorCountByServiceKey = snapshot.malformedCaDescriptorCountByServiceKey,
+                ratingProfileByServiceKey = profiles,
+            )
+        if (!canWrite() || (input.videoKeys != null && records.isEmpty())) return null
+        val state = input.decision.state
+        val allowed =
+            when {
+                input.videoKeys != null -> {
+                    setOf(key)
+                }
+
+                state == ServicePolicyState.UNSUPPORTED || state == ServicePolicyState.INVALID -> {
+                    (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey }).toSet() - key
+                }
+
+                else -> {
+                    null
+                }
+            }
+        val result =
+            coordinator.publishWithUpdates(
+                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                allPrograms = ProgramVideoMetadataPolicy.merge(records, input.video),
+                updateWindows =
+                    if (input.videoKeys == null) {
+                        snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow)
+                    } else {
+                        emptyList()
+                    },
+                allowedServiceKeys = allowed,
+                pfNotBroadcast =
+                    snapshot.semanticFactsByServiceKey.filterValues { it.eitPresentFollowing == false }.keys,
+                videoOnly = input.videoKeys != null,
+            )
+        if (result.failures.isNotEmpty()) Log.w(LogTags.TIS, "live Programs 更新失敗=${result.failures}")
+        // 後続バッチが失敗しても、視聴中の局には先行バッチが反映済みの場合がある。
+        val possiblyPartial =
+            result.failures.any {
+                it.serviceKey == key && it.operation in setOf("program-insert", "program-update", "program-batch")
+            }
+        val needsReevaluation = result.changed > 0 || possiblyPartial
+        if (needsReevaluation && canWrite()) onPublished(input)
+        return result
+    }
+
+    private companion object {
+        val worker =
+            ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue()) { task ->
+                Thread(task, "maleicacid-live-programs")
+            }
+    }
+}
