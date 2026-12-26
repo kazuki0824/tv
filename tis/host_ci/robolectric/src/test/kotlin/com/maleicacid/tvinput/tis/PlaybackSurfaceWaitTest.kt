@@ -69,10 +69,11 @@ class PlaybackSurfaceWaitTest {
                 check(controller.selectAvStreams(service.serviceKey, service.pcrPid, streams).audio == expected)
                 check(controller.selectAvStreams(service.serviceKey, service.pcrPid, streams, saved).audio == expected)
             }
-            for (tag in listOf(0x40, 0x7f)) {
+            for (tag in listOf(0x40, 0x70, 0x7f)) {
                 check(!TunerSelectionPolicy.isSupportedAudioStream(data.copy(componentTag = tag)))
             }
-            for (tag in listOf(null, 0x11, 0x3f, 0x80, 0x83, 0x85)) {
+            // 番組音声に割り当てられたタグと、タグ未取得の既存互換動作を検査する。
+            for (tag in listOf(null, 0x11, 0x2f, 0x83, 0x85)) {
                 check(TunerSelectionPolicy.isSupportedAudioStream(main.copy(componentTag = tag)))
             }
         }
