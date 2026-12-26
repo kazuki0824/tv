@@ -6029,6 +6029,55 @@ mod tests {
     }
 
     #[test]
+    fn bat_only_other_network_same_tsid_does_not_expand_required_tables() {
+        let pat = section_with_crc(vec![
+            0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00,
+        ]);
+        let nit = section_with_crc(vec![
+            0x40, 0xf0, 0x18, 0x00, 0x22, 0xc1, 0x00, 0x00, 0xf0, 0x00, 0xf0, 0x0b, 0x00, 0x11,
+            0x00, 0x22, 0xf0, 0x05, 0x41, 0x03, 0x00, 0x01, 0x01,
+        ]);
+        let sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0x00, 0x11, 0xc1, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x01, 0xfc,
+            0xe0, 0x07, 0x48, 0x05, 0x01, 0x00, 0x02, b'T', b'1',
+        ]);
+        let pmt = section_with_crc(vec![
+            0x02, 0xb0, 0x17, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b, 0xe1,
+            0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x02, 0xf0, 0x00,
+        ]);
+        let sections = [(0, &pat), (0x10, &nit), (0x11, &sdt), (0x100, &pmt)];
+        for sid in [1, 4] {
+            let bat = section_with_crc(vec![
+                0x4a, 0xf0, 0x18, 0, 1, 0xc1, 0, 0, 0xf0, 0, 0xf0, 0x0b, 0, 0x11, 0,
+                0x23, 0xf0, 0x05, 0x41, 0x03, 0, sid, 0x01,
+            ]);
+            for position in 0..=sections.len() {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for (index, (pid, section)) in sections.iter().enumerate() {
+                    if index == position {
+                        assert!(collector.push_section_at(0x11, &bat, std::time::Instant::now()));
+                    }
+                    collector.push_section(*pid, section);
+                }
+                if position == sections.len() {
+                    assert!(collector.state().is_complete());
+                    assert!(collector.push_section_at(0x11, &bat, std::time::Instant::now()));
+                }
+                let state = collector.state();
+                assert!(state.is_complete(), "SID={sid} position={position}");
+                assert!(state.table_requirements.iter().all(|row| {
+                    !row.required || row.original_network_id != Some(0x23)
+                }));
+                assert!(state.snapshot.services.iter().any(|service| {
+                    service.original_network_id == 0x23
+                        && service.transport_stream_id == 0x11
+                        && service.service_id == u16::from(sid)
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn collector_reports_complete_only_after_pat_nit_sdt_and_required_pmts() {
         let pat = section_with_crc(vec![
             0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00,
