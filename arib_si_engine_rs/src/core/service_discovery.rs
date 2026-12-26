@@ -453,6 +453,12 @@ impl<T: Eq> ObservedValue<T> {
         }
     }
 
+    fn observe_sdt_attribute(&mut self, candidate: T, conflicting_repeat: bool) {
+        if !conflicting_repeat || !matches!(self, Self::Unspecified) {
+            self.observe(candidate);
+        }
+    }
+
     fn resolved(self) -> Option<T> {
         match self {
             Self::Known(kind) => Some(kind),
@@ -1387,8 +1393,12 @@ impl ServiceDiscoveryEngine {
                 };
                 let metadata_applies = actual || !entry.actual_sdt_eit_flags.is_observed();
                 if metadata_applies {
-                    entry.sdt_running_status.observe(running_status);
-                    entry.sdt_free_ca_mode.observe(free_ca_mode);
+                    entry
+                        .sdt_running_status
+                        .observe_sdt_attribute(running_status, conflicting_repeat);
+                    entry
+                        .sdt_free_ca_mode
+                        .observe_sdt_attribute(free_ca_mode, conflicting_repeat);
                     entry.running_status = entry.sdt_running_status.resolved();
                     entry.free_ca_mode = entry.sdt_free_ca_mode.resolved();
                 }
@@ -1439,6 +1449,7 @@ impl ServiceDiscoveryEngine {
                                 valid_service_type(service_type, false),
                                 &section[provider_start..provider_end],
                                 &section[name_start..body_end],
+                                conflicting_repeat,
                             );
                         }
                     }
@@ -1568,20 +1579,29 @@ impl ServiceDiscoveryCollector {
                     {
                         self.engine.invalidate_table(pid, 0x02, extension);
                     } else if matches!((pid, header.table_id), (0x11, 0x42 | 0x46)) {
-                        if let (Some(scope), Some(version), Some(number)) = (
+                        if let (Some(scope), Some(version), Some(number), Some(last)) = (
                             tracker_scope_extension(&header, section),
                             header.version,
                             header.section_number,
+                            header.last_section_number,
                         ) {
                             if self
                                 .section_trackers
                                 .get(&(pid, header.table_id, extension, scope))
                                 .is_some_and(|tracker| {
-                                    tracker.payload_conflicts(version, number, section)
+                                    tracker.is_rejected_distinct_payload(
+                                        version, number, last, section,
+                                    )
                                 })
+                                && !section_has_malformed_descriptor_loop(
+                                    pid,
+                                    header.table_id,
+                                    section,
+                                    false,
+                                )
                             {
-                                // 表完成は取り消したまま、同版同番号の属性観測だけを比較する。
-                                // 同じbyte列の反復や未受理の別sectionは比較対象ではない。
+                                // 表完成は取り消したまま、現行版で既観測の属性だけを比較する。
+                                // 同じbyte列の反復と異なるlastのsectionは比較しない。
                                 self.engine.parse_sdt(section, true);
                             }
                         }
@@ -2983,7 +3003,14 @@ impl DiscoveredService {
         common_type: bool,
         provider: &[u8],
         name: &[u8],
+        conflicting_repeat: bool,
     ) {
+        if conflicting_repeat
+            && self.sdt_names == SdtNames::default()
+            && self.satellite_sdt_names.is_none()
+        {
+            return;
+        }
         let mut provider_value =
             (provider.len() <= 20).then(|| decode_si_text_lossy(SiTextField::Provider, provider));
         let mut name_value =
@@ -2999,10 +3026,14 @@ impl DiscoveredService {
                     .satellite_sdt_names
                     .get_or_insert_with(|| Box::new(self.sdt_names.clone()));
                 if let Some(value) = provider_value.as_ref() {
-                    candidate.provider.observe(value.clone());
+                    candidate
+                        .provider
+                        .observe_sdt_attribute(value.clone(), conflicting_repeat);
                 }
                 if let Some(value) = name_value.as_ref() {
-                    candidate.service.observe(value.clone());
+                    candidate
+                        .service
+                        .observe_sdt_attribute(value.clone(), conflicting_repeat);
                 }
                 if satellite_provider {
                     provider_value = None;
@@ -3013,10 +3044,14 @@ impl DiscoveredService {
             }
         }
         if let Some(value) = provider_value {
-            self.sdt_names.provider.observe(value);
+            self.sdt_names
+                .provider
+                .observe_sdt_attribute(value, conflicting_repeat);
         }
         if let Some(value) = name_value {
-            self.sdt_names.service.observe(value);
+            self.sdt_names
+                .service
+                .observe_sdt_attribute(value, conflicting_repeat);
         }
     }
 }
@@ -4181,6 +4216,205 @@ mod tests {
                     .is_none());
                 assert!(collector.push_section_at(0x11, &newer, t + Duration::from_secs(183)));
                 assert_recovered(&collector);
+            }
+        }
+    }
+
+    #[test]
+    fn sdt_mixed_same_and_different_number_conflicts_are_order_independent() {
+        use std::time::{Duration, Instant};
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let permutations = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for table_id in [0x42, 0x46] {
+            for onid in [4, 0x7fe0] {
+                for (first_flags, last_flags) in [(0, 0x30), (0x30, 0)] {
+                    let a = sdt_attribute_section(
+                        table_id,
+                        onid,
+                        0,
+                        0,
+                        1,
+                        &[(first_flags, b"\x0eP", b"\x0eA")],
+                    );
+                    let mut b = a[..a.len() - 4].to_vec();
+                    b[13] = 0xfe; // 同じ番組属性、異なるEITフラグによる同番号不整合。
+                    let b = section_with_crc(b);
+                    let c = sdt_attribute_section(
+                        table_id,
+                        onid,
+                        0,
+                        1,
+                        1,
+                        &[(last_flags, b"\x0eP", b"\x0eB")],
+                    );
+                    let sections = [&a, &b, &c];
+                    let actual =
+                        sdt_attribute_section(0x42, onid, 0, 0, 0, &[(0x20, b"\x0eR", b"\x0eX")]);
+                    for order in permutations {
+                        let t = Instant::now();
+                        let mut collector = ServiceDiscoveryCollector::default();
+                        collector.push_section_at(0, &pat, t);
+                        for i in order {
+                            collector.push_section_at(0x11, sections[i], t);
+                        }
+                        collector.push_section_at(0x100, &pmt, t);
+                        // 異なるlast・旧版・不正service loop・未観測局は比較根拠にしない。
+                        let wrong_last = sdt_attribute_section(
+                            table_id,
+                            onid,
+                            0,
+                            1,
+                            2,
+                            &[(0, b"\x0eQ", b"\x0eC")],
+                        );
+                        let older = sdt_attribute_section(
+                            table_id,
+                            onid,
+                            31,
+                            1,
+                            1,
+                            &[(0, b"\x0eQ", b"\x0eC")],
+                        );
+                        let mut malformed = c[..c.len() - 4].to_vec();
+                        malformed[15] += 1;
+                        let malformed = section_with_crc(malformed);
+                        let mut unrelated = c[..c.len() - 4].to_vec();
+                        unrelated[12] = 2;
+                        let unrelated = section_with_crc(unrelated);
+                        for section in [&wrong_last, &older, &malformed, &unrelated, &a] {
+                            assert!(!collector.push_section_at(0x11, section, t));
+                        }
+                        assert!(!collector
+                            .table_complete_for_extension_scope(0x11, table_id, 0x11, onid));
+                        let state = collector.state();
+                        assert_eq!(state.snapshot.services.len(), 1);
+                        let service = &state.snapshot.services[0];
+                        let facts = &state.semantic_facts_by_service[0];
+                        assert_eq!(service.service_name, None);
+                        assert_eq!(service.running_status, None);
+                        assert_eq!(service.free_ca_mode, None);
+                        assert_eq!(service.provider_name.as_deref(), (onid == 4).then_some("P"));
+                        for diagnostic in [
+                            "SDT_SERVICE_NAME_CONFLICT",
+                            "SDT_RUNNING_STATUS_CONFLICT",
+                            "SDT_FREE_CA_MODE_CONFLICT",
+                        ] {
+                            assert!(facts.semantic_diagnostics.contains(&diagnostic));
+                        }
+                        assert!(!facts
+                            .semantic_diagnostics
+                            .contains(&"SDT_PROVIDER_NAME_CONFLICT"));
+                        assert!(!facts
+                            .semantic_diagnostics
+                            .contains(&"FREE_CA_MODE_WITHOUT_CA_DESCRIPTOR"));
+
+                        let recovered = sdt_attribute_section(
+                            table_id,
+                            onid,
+                            0,
+                            0,
+                            0,
+                            &[(last_flags, b"\x0eP", b"\x0eB")],
+                        );
+                        assert!(collector.push_section_at(
+                            0x11,
+                            &recovered,
+                            t + Duration::from_secs(60)
+                        ));
+                        assert!(collector
+                            .table_complete_for_extension_scope(0x11, table_id, 0x11, onid));
+                        assert_eq!(
+                            collector.state().snapshot.services[0]
+                                .service_name
+                                .as_deref(),
+                            Some("B")
+                        );
+
+                        if table_id == 0x46 {
+                            // otherの不整合は、どの順序でも正常actualの権威を変えない。
+                            for actual_position in 0..=3 {
+                                let mut collector = ServiceDiscoveryCollector::default();
+                                let mut inputs = order.map(|i| sections[i]).to_vec();
+                                inputs.insert(actual_position, &actual);
+                                for section in inputs {
+                                    collector.push_section_at(0x11, section, t);
+                                }
+                                let state = collector.state();
+                                assert_eq!(
+                                    state.snapshot.services[0].service_name.as_deref(),
+                                    Some("X")
+                                );
+                                assert_eq!(
+                                    state.snapshot.services[0].provider_name.as_deref(),
+                                    (onid == 4).then_some("R")
+                                );
+                                assert_eq!(state.snapshot.services[0].running_status, Some(1));
+                                assert_eq!(state.snapshot.services[0].free_ca_mode, Some(false));
+                                assert!(!state.semantic_facts_by_service[0]
+                                    .semantic_diagnostics
+                                    .iter()
+                                    .any(|d| d.ends_with("_CONFLICT")));
+                                assert!(collector.has_complete_actual_section(0x11, &actual));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_other_repeat_does_not_restore_attributes_retired_with_actual() {
+        for onid in [4, 0x7fe0] {
+            let other_a = sdt_attribute_section(0x46, onid, 0, 0, 0, &[(0, b"\x0eP", b"\x0eA")]);
+            let other_b = sdt_attribute_section(0x46, onid, 0, 0, 0, &[(0x30, b"\x0eQ", b"\x0eB")]);
+            let actual = sdt_attribute_section(0x42, onid, 0, 0, 0, &[(0x20, b"\x0eR", b"\x0eX")]);
+            let removed = sdt_attribute_section(0x42, onid, 1, 0, 0, &[(0x20, b"\x0eR", b"\x0eX")]);
+            let mut removed = removed[..removed.len() - 4].to_vec();
+            removed[12] = 2;
+            let removed = section_with_crc(removed);
+            for (a, b) in [(&other_a, &other_b), (&other_b, &other_a)] {
+                let t = std::time::Instant::now();
+                let mut collector = ServiceDiscoveryCollector::default();
+                for section in [a, &actual, &removed] {
+                    assert!(collector.push_section_at(0x11, section, t));
+                }
+                assert!(!collector.push_section_at(0x11, b, t));
+                let state = collector.state();
+                let service = state
+                    .snapshot
+                    .services
+                    .iter()
+                    .find(|s| s.service_id == 1)
+                    .unwrap();
+                assert_eq!(service.service_name, None);
+                assert_eq!(service.provider_name, None);
+                assert_eq!(service.running_status, None);
+                assert_eq!(service.free_ca_mode, None);
+                let newer =
+                    sdt_attribute_section(0x46, onid, 1, 0, 0, &[(0x30, b"\x0eQ", b"\x0eB")]);
+                assert!(collector.push_section_at(0x11, &newer, t));
+                let state = collector.state();
+                let service = state
+                    .snapshot
+                    .services
+                    .iter()
+                    .find(|s| s.service_id == 1)
+                    .unwrap();
+                assert_eq!(service.service_name.as_deref(), Some("B"));
+                assert_eq!(service.provider_name.as_deref(), (onid == 4).then_some("Q"));
+                assert_eq!(service.running_status, Some(1));
+                assert_eq!(service.free_ca_mode, Some(true));
             }
         }
     }

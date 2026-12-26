@@ -154,12 +154,22 @@ impl SectionTracker {
         self.seen_sections.insert(section_number);
     }
 
-    pub(crate) fn payload_conflicts(&self, version: u8, number: u8, payload: &[u8]) -> bool {
-        self.version == Some(version)
+    /// 不整合による拒否のうち、現行版・同じlastの正常な番号の新しい証拠だけを比較する。
+    pub(crate) fn is_rejected_distinct_payload(
+        &self,
+        version: u8,
+        number: u8,
+        last: u8,
+        payload: &[u8],
+    ) -> bool {
+        self.inconsistent
+            && self.version == Some(version)
+            && self.last_section_number == Some(last)
+            && number <= last
             && self
                 .payloads
                 .get(&number)
-                .is_some_and(|bytes| bytes != payload)
+                .map_or(true, |bytes| bytes != payload)
     }
 
     pub(crate) fn has_complete_payload(&self, version: u8, number: u8, payload: &[u8]) -> bool {
