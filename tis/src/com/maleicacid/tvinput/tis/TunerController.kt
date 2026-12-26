@@ -1327,27 +1327,51 @@ class TunerController(
         Log.d(LogTags.TIS, "初期 section filter を開きます inputId=$inputId pids=${sectionFilterHandles.keys} generation=$generation")
     }
 
-    fun openProgramMapFilter(pmtPid: TsPid): SectionFilterHandle = openSectionFilter(pmtPid)
+    fun openProgramMapFilter(pmtPid: TsPid): SectionFilterHandle = openProgramMapFilter(pmtPid, null)
 
-    fun openEcmFilter(ecmPid: TsPid): SectionFilterHandle = openSectionFilter(ecmPid)
+    private fun openProgramMapFilter(
+        pmtPid: TsPid,
+        retryableOpenDenial: ((Long) -> Boolean)?,
+    ): SectionFilterHandle = openSectionFilter(pmtPid, retryableOpenDenial = retryableOpenDenial)
 
-    fun openEmmFilter(emmPid: TsPid): SectionFilterHandle = openSectionFilter(emmPid)
+    fun openEcmFilter(ecmPid: TsPid): SectionFilterHandle = openEcmFilter(ecmPid, null)
+
+    private fun openEcmFilter(
+        ecmPid: TsPid,
+        retryableOpenDenial: ((Long) -> Boolean)?,
+    ): SectionFilterHandle = openSectionFilter(ecmPid, retryableOpenDenial = retryableOpenDenial)
+
+    fun openEmmFilter(emmPid: TsPid): SectionFilterHandle = openEmmFilter(emmPid, null)
+
+    private fun openEmmFilter(
+        emmPid: TsPid,
+        retryableOpenDenial: ((Long) -> Boolean)?,
+    ): SectionFilterHandle = openSectionFilter(emmPid, retryableOpenDenial = retryableOpenDenial)
 
     fun openSectionFilter(
         pid: TsPid,
         generation: Long = tuneGeneration,
+    ): SectionFilterHandle = openSectionFilter(pid, generation, null)
+
+    private fun openSectionFilter(
+        pid: TsPid,
+        generation: Long = tuneGeneration,
+        retryableOpenDenial: ((Long) -> Boolean)?,
     ): SectionFilterHandle =
         callOnController {
-            openSectionFilterOnController(pid, generation)
+            openSectionFilterOnController(pid, generation, retryableOpenDenial)
         }
 
     @Suppress("MaxLineLength")
     private fun openSectionFilterOnController(
         pid: TsPid,
         generation: Long = tuneGeneration,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle {
         if (!tuneAccepted) return UnavailableSectionFilterHandle(pid, "tune未受付")
-        return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) { createSectionFilter(pid, generation) }
+        return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) {
+            createSectionFilter(pid, generation, retryableOpenDenial = retryableOpenDenial)
+        }
     }
 
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
@@ -1407,6 +1431,7 @@ class TunerController(
         generation: Long,
         eitPfActualOnly: Boolean = false,
         requiredAtTune: Boolean = false,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): SectionFilterHandle {
         sectionPidsDeniedByTuner.remove(pid)
         val tunerInstance = tuner ?: return UnavailableSectionFilterHandle(pid, "Tuner利用不可")
@@ -1458,7 +1483,7 @@ class TunerController(
         try {
             // 同じPIDで複数のFilterを持つ場合も、取得済み分を通常の解放経路に残す。
             for (settings in sectionSettingsForPid(pid, eitPfActualOnly)) {
-                val attemptStartedAt = if (requiredAtTune) System.nanoTime() else 0L
+                val attemptStartedAt = if (requiredAtTune || retryableOpenDenial != null) System.nanoTime() else 0L
                 sectionFilterOpenInFlight = true
                 val filter =
                     try {
@@ -1491,7 +1516,7 @@ class TunerController(
             if (!handle.isClosed) throw error
             sectionFilterHandles.remove(pid)
             Log.w(LogTags.TIS, "section filter群の準備に失敗しました inputId=$inputId pid=$pid", error)
-            return unavailableSectionFilter(pid, error, requiredAtTune)
+            return unavailableSectionFilter(pid, error, requiredAtTune, retryableOpenDenial)
         }
     }
 
@@ -1528,9 +1553,13 @@ class TunerController(
         pid: TsPid,
         error: RuntimeException,
         requiredAtTune: Boolean,
+        retryableOpenDenial: ((Long) -> Boolean)?,
     ): SectionFilterHandle {
-        // PIDではなく、初期化の成立に必要な取得かどうかで拒否理由を伝える。
-        if (requiredAtTune && (error is SectionOpenDenied || error is InitialSectionSetupFailed)) throw error
+        // 必須初期化、または旧ライブ返却と重なる動的必須取得だけ拒否理由を伝える。
+        val retryableDenial =
+            error is SectionOpenDenied && retryableOpenDenial?.invoke(error.attemptStartedAtNanos) == true
+        val initialFailure = requiredAtTune && (error is SectionOpenDenied || error is InitialSectionSetupFailed)
+        if (retryableDenial || initialFailure) throw error
         return UnavailableSectionFilterHandle(pid, error.message.orEmpty())
     }
 
@@ -1790,22 +1819,32 @@ class TunerController(
         ecmPids: Set<TsPid>,
         emmPids: Set<TsPid>,
         generation: Long = tuneGeneration,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
             {
-                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter)) {
+                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids) {
+                        openProgramMapFilter(it, retryableOpenDenial)
+                    }
+                ) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter)) {
+                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids) {
+                        openEcmFilter(it, retryableOpenDenial)
+                    }
+                ) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter)) {
+                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids) {
+                        openEmmFilter(it, retryableOpenDenial)
+                    }
+                ) {
                     releasedFilter = true
                 }
             },
@@ -1894,6 +1933,7 @@ class TunerController(
         pmtPids: Set<TsPid>,
         generation: Long,
         casDecisionReady: Boolean,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): CasController.UpdateResult? =
         callOnController {
             val controller = casController ?: return@callOnController null
@@ -1916,7 +1956,13 @@ class TunerController(
                     },
                     commitFilters = { result ->
                         try {
-                            updateDynamicSectionFiltersOnController(pmtPids, result.ecmPids, result.emmPids, generation)
+                            updateDynamicSectionFiltersOnController(
+                                pmtPids,
+                                result.ecmPids,
+                                result.emmPids,
+                                generation,
+                                retryableOpenDenial,
+                            )
                             check((pmtPids + result.ecmPids + result.emmPids).all { sectionFilterHandles[it]?.isOpen == true }) {
                                 "CAS/SI filter集合を開始できません"
                             }
@@ -1945,10 +1991,28 @@ class TunerController(
     fun updatePmtFilters(
         pmtPids: Set<TsPid>,
         generation: Long,
+        retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): Unit =
         callOnController {
             if (tuneAccepted && generation == tuneGeneration) {
-                updateDynamicSectionFiltersOnController(pmtPids, emptySet(), emptySet(), generation)
+                updateDynamicSectionFiltersOnController(
+                    pmtPids,
+                    emptySet(),
+                    emptySet(),
+                    generation,
+                    retryableOpenDenial,
+                )
+            }
+        }
+
+    internal fun rollbackDynamicSectionDenial(
+        generation: Long,
+        denied: SectionOpenDenied,
+    ): Unit =
+        callOnController {
+            if (tuneAccepted && generation == tuneGeneration) {
+                resetBeforeTune(initializationRollback = true)
+                denied.rollbackCompleted = true
             }
         }
 
