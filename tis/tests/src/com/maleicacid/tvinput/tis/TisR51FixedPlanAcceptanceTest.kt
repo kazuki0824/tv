@@ -2236,7 +2236,10 @@ class TisR51FixedPlanAcceptanceTest {
             source = program(key).source.copy(tableId = 0x50),
         )
         check(writer.upsertPrograms(listOf(schedule(105, 40), schedule(106, 10))).failures.isEmpty())
-        val present = aribEvent().copy(durationMillis = 1_200_000L, source = aribEvent().source.copy(version = 1))
+        val present =
+            aribEvent().let {
+                it.copy(durationMillis = 1_200_000L, source = it.source.copy(version = 1, lastSectionNumber = 1))
+            }
         val following =
             present.copy(
                 eventId = 2,
@@ -2260,7 +2263,7 @@ class TisR51FixedPlanAcceptanceTest {
                 updateWindows = projected.windows.map(ProgramPublishCoordinator::EpgUpdateWindow),
                 allowedServiceKeys = setOf(key),
             )
-        check(result.failures.isEmpty())
+        check(result.failures.isEmpty()) { result.failures.toString() }
         check(result.deleted == 1)
         check(
             store.programs.values
