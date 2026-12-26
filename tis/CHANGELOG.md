@@ -111,6 +111,7 @@
 
 - PCM出力のチャンネル数だけで決める3ch fallbackをAOSP実装に従いFL/FR/LFEとする。明示的なdecoder mask、SIの3/0配置は変更しない。
 - 字幕表示の取消し・消去要求をrendererのflush/解放より先に行う。終了時の既存ownerと資源解放の再試行を維持し、同根の字幕再初期化経路でも表示消去を先にする。
+- 試験期待値は3ch count-only fallbackをFL/FR/FCからFL/FR/LFEへ、字幕終了の順を解放→消去要求→停止から消去要求→解放→停止へ変更した。main Looperの待機中に実Controllerをcloseして、旧描画要求が無効となり、main Looperの消去要求実行時だけoverlayが消えることをRobolectricで検査する。CaptionPresentationCapacityTestのCI期待件数を5件から6件に更新した。
 - 製品Soongビルド、実機は未確認。
 
 # 2026-12-23 構成済み映像入力のowner往復待ちを削減

@@ -3,12 +3,14 @@
 
 package com.maleicacid.tvinput.tis
 
+import android.os.Looper
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.util.PriorityQueue
 
@@ -60,6 +62,35 @@ class CaptionPresentationCapacityTest {
         repeat(2) {
             check(runCatching { next.invoke(controller) }.exceptionOrNull()?.cause is IllegalStateException)
         }
+    }
+
+    @Test
+    fun terminalFenceRejectsQueuedFrameBeforeMainThreadClearsOverlay() {
+        val overlay = CaptionOverlayView(RuntimeEnvironment.getApplication())
+        val controller = AribCaptionController(overlay, { null }).also(createdControllers::add)
+        val main = shadowOf(Looper.getMainLooper())
+        val viewport = AribCaptionController.CaptionViewport(1, 1, 0, 0, 1, 1)
+        val image = NativeAribCaptionRenderer.RenderedCaptionImage(0, 0, 1, 1, 4, ByteArray(4))
+        val frame = NativeAribCaptionRenderer.RenderedCaptionFrame(0L, null, listOf(image))
+        val layers = CaptionOverlayView::class.java.getDeclaredField("layers").apply { isAccessible = true }
+
+        fun displayedLayer() = (layers.get(overlay) as Map<*, *>)["caption"]
+
+        check(overlay.showCaptionFrame("caption", listOf(image), 0, 0))
+        val displayed = checkNotNull(displayedLayer())
+        main.idle()
+        val postFrame =
+            AribCaptionController::class.java
+                .getDeclaredMethod("postFrame", frame.javaClass, viewport.javaClass)
+                .apply { isAccessible = true }
+        postFrame.invoke(controller, frame, viewport)
+        controller.close()
+        // mainがまだ動いていなくてもcloseは完了し、旧epochの描画権は既にない。
+        check(displayedLayer() === displayed)
+        main.runOneTask()
+        check(displayedLayer() === displayed)
+        main.idle()
+        check(displayedLayer() == null)
     }
 
     private val createdControllers = mutableListOf<AribCaptionController>()

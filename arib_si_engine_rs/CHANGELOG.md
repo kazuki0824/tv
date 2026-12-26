@@ -46,7 +46,7 @@
 
 # CATのsection番号を放送規格に合わせる
 
-- CATはsection_numberとlast_section_numberがともに0の場合だけ受理し、不正な番号を持つ新版で旧有効版を失効させない。前段の修正済み期待値で不正番号と正常な新版を対照する。
+- CATはsection_numberとlast_section_numberがともに0の場合だけ受理し、不正な番号を持つ新版で旧有効版を失効させない。旧試験の複数section CATからCA PIDを合成する期待値を撤回し、section番号・最終番号の各不正（0/1、1/0、1/1）では旧PIDを維持し、0/0の正常な新版でのみ置換する期待値へ変更した。
 - 製品Soongビルド、atest、実機は未確認。
 
 # 2026-12-20 NITのTS情報記述子で伝送種別とサービス一覧を検査

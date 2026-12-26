@@ -21,7 +21,7 @@
 # 設計契約に合うRECORD設定と試験専用状態
 
 - RECORDのSC NONEではunionの未使用tagに関係なくmaskが0の場合を受理し、非0は従来どおり拒否する。イベントのcanonical表現は変更しない。
-- 削除済み識別子を残す試験専用の別状態を削除し、試験fixtureで参照経路の利用可否を明示する。本番の失効・拒否契約は変更しない。Android AIDL単体試験、製品Soongビルド・実機VTSは未確認。
+- 削除済み識別子を残す試験専用の別状態を削除し、試験fixtureで参照経路の利用可否を明示する。本番の失効・拒否契約は変更しない。試験期待値はSC NONEの未使用union tagを拒否から許容へ、登録経路が利用可能な削除済みtokenの診断をKeyTokenExpiredからKeyTokenUnknown（InvalidArgument）へ変更した。旧Frontend ID bitpack専用の2試験を削除し、登録・照会fixtureの旧bitpack値を物理id配置に依存しない1および2へ変更した。Android AIDL単体試験、製品Soongビルド・実機VTSは未確認。
 
 # 2026-12-23 Frontendの操作失敗と物理後片付けの結果を分離
 

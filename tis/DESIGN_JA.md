@@ -427,7 +427,7 @@ CaptionPresentationEpoch:
   current rendered frame
 ```
 
-状態変更はsession/subtitleのserial executor上に直列化し、旧epoch callback/result/eventはepoch不一致で破棄する。
+状態変更はsession/subtitleのserial executor上に直列化し、旧epoch callback/result/eventはepoch不一致で破棄する。 overlayの即時clearとは、ownerでpresentation epochを失効し、renderer flush/解放の前にmain Looperへ表示消去を配送することを指す。Viewの物理的な消去はmain Looperで実行し、ownerはUI完了を待たない。main Looper待機中でも旧epochの描画要求は無効とする。
 
 字幕がenabledかつsubtitle trackが選択され、current playback generationと有効viewportが揃った場合だけnative renderer pathをactiveにする。新subtitle generation開始時はcontext/decoder/rendererを既知の初期状態から構築し、renderer initialize後にcurrent viewportで `aribcc_renderer_set_frame_size()` を成功させてからcaption inputを受け入れる。
 
