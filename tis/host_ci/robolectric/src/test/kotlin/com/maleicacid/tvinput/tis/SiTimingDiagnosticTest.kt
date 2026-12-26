@@ -140,6 +140,7 @@ class SiTimingDiagnosticTest {
 )
 class SiNativeTimingDiagnosticTest {
     @Test
+    @Suppress("LongMethod")
     fun nativeTimingPreservesResultAndReportsOnlyEnabledSlowCall() {
         AribSiEngine(RuntimeEnvironment.getApplication()).use { engine ->
             val pid = TsPid(0x100)
@@ -167,6 +168,7 @@ class SiNativeTimingDiagnosticTest {
                     listOf("nativeSiCollectionSnapshotTyped") to { engine.serviceRegistrationSnapshot() },
                     listOf("tryCollectionSnapshot") to { engine.tryServiceRegistrationSnapshot() },
                     listOf("nativeSnapshotBulkTyped") to { engine.livePlaybackSnapshot() },
+                    listOf("nativeLiveControlSnapshotTyped") to { engine.liveControlSnapshot(key) },
                     listOf("broadcastClockSnapshot") to { engine.broadcastClockSnapshot() },
                 )
             for ((expectedOperations, call) in operations) {
@@ -258,6 +260,14 @@ class SiNativeTimingDiagnosticTest {
 
         @Implementation
         fun nativeTrySiCollectionSnapshotTyped(handle: Long): SiCollectionSnapshotDto? = delayed(null)
+
+        @Implementation
+        fun nativeLiveControlSnapshotTyped(
+            handle: Long,
+            onid: Int,
+            tsid: Int,
+            sid: Int,
+        ): BulkSnapshotDto = nativeSnapshotBulkTyped(handle)
 
         @Implementation
         fun nativeSnapshotBulkTyped(handle: Long): BulkSnapshotDto =
