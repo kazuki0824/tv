@@ -1,6 +1,6 @@
 # 2026-12-26 MediaSync解放後のAudioTrack枯渇を検出する端末試験を追加（#334）
 
-- MediaSyncとAudioTrackの生成・解放を48回繰り返す端末試験、rate 0のMediaSyncへのframe投入が返却待ちになったときにreleaseで復帰する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。製品Soongと実機での試験結果・残数は未確認。
+- MediaSyncとAudioTrackの生成・解放を48回繰り返す端末試験、AudioTrackを接続したrate 0のMediaSyncへのframe投入が返却待ちになったときにMediaSyncのreleaseで復帰しAudioTrackのJava側を解放する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。製品Soongと実機での試験結果・残数は未確認。
 
 # 2026-12-26 映像出力待ちとCodec入力投入を分離
 

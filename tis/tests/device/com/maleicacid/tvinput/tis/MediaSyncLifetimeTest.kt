@@ -19,13 +19,7 @@ import java.util.concurrent.TimeoutException
 class MediaSyncLifetimeTest {
     @Test
     fun releasedGraphsDoNotExhaustPlaybackTracks() {
-        val format =
-            AudioFormat
-                .Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                .setSampleRate(48000)
-                .build()
+        val format = stereoPcmFormat()
         // 同一UID・同一出力で観測した上限40本を超える。各回の所有は常に1本。
         repeat(48) { index ->
             val texture = SurfaceTexture(false)
@@ -50,18 +44,27 @@ class MediaSyncLifetimeTest {
             }
         var input: Surface? = null
         try {
-            val sync = MediaSync()
-            val waiting =
-                try {
-                    sync.setSurface(output)
-                    val createdInput = sync.createInputSurface()
-                    input = createdInput
-                    // MediaSyncの初期rateは0。flushや出力切断で待機を解除せずreleaseそのものを検証する。
-                    waitForPausedFramePost(createdInput, producer)
-                } finally {
-                    sync.release()
-                }
-            waiting.get(5, TimeUnit.SECONDS)
+            val track = AudioTrack.Builder().setAudioFormat(stereoPcmFormat()).build()
+            try {
+                check(track.state == AudioTrack.STATE_INITIALIZED)
+                val sync = MediaSync()
+                val waiting =
+                    try {
+                        sync.setSurface(output)
+                        val createdInput = sync.createInputSurface()
+                        input = createdInput
+                        sync.setAudioTrack(track)
+                        // 初期rateは0。flushや出力切断で待機を解除せずreleaseそのものを検証する。
+                        waitForPausedFramePost(createdInput, producer)
+                    } finally {
+                        sync.release()
+                    }
+                waiting.get(5, TimeUnit.SECONDS)
+            } finally {
+                track.release()
+            }
+            // Java側の解放確認とnative Trackの残数確認を区別する。
+            check(track.state == AudioTrack.STATE_UNINITIALIZED)
         } finally {
             producer.shutdown()
             // Surface.release()も実行中のunlockCanvasAndPostと同じlockを取る。
@@ -100,6 +103,14 @@ class MediaSyncLifetimeTest {
         }
         error("停止中のMediaSyncで入力frameの返却待ちに到達していません")
     }
+
+    private fun stereoPcmFormat(): AudioFormat =
+        AudioFormat
+            .Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .setSampleRate(48000)
+            .build()
 
     private fun verifyGraph(
         format: AudioFormat,
