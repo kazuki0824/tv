@@ -1356,6 +1356,8 @@ class TvProviderWriter private constructor(
                 out
             }
 
+        // 同じCursorの所有者・形式・時刻の照合を一つの読取境界に保つ。
+        @Suppress("LongMethod")
         override fun indexExistingProgramEntriesForWindow(
             channelId: Long,
             windowStartMs: Long,
@@ -1388,7 +1390,8 @@ class TvProviderWriter private constructor(
                     val eventIdIndex = rows.getColumnIndexOrThrow(TvContract.Programs.COLUMN_EVENT_ID)
                     while (rows.moveToNext()) {
                         if (rows.getString(ownerIndex) != context.packageName) continue
-                        val key = ProviderDataBridge.extractProgramKeyResult(providerDataBytes(rows, PROGRAM_PROVIDER_DATA_COLUMN_INDEX))
+                        val data = providerDataBytes(rows, PROGRAM_PROVIDER_DATA_COLUMN_INDEX)
+                        val key = ProviderDataBridge.extractProgramKeyResult(data)
                         if (key == null) {
                             if (!rows.isNull(eventIdIndex) && !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX)) {
                                 invalidRows +=
@@ -1398,26 +1401,26 @@ class TvProviderWriter private constructor(
                                         rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
                                     )
                             }
-                            continue
+                        } else {
+                            val hasDefinedTiming =
+                                !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) &&
+                                    !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
+                            check(hasDefinedTiming) {
+                                "TvProvider program index rowの時刻が未定義です " +
+                                    "id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
+                            }
+                            out.getOrPut(key.key) { mutableListOf() } +=
+                                ExistingProgramIndexEntry(
+                                    programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
+                                    sourceTableId = key.tableId,
+                                    startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
+                                    endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
+                                    values =
+                                        ContentValues().also { values ->
+                                            android.database.DatabaseUtils.cursorRowToContentValues(rows, values)
+                                        },
+                                )
                         }
-                        val hasDefinedTiming =
-                            !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) &&
-                                !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
-                        check(hasDefinedTiming) {
-                            "TvProvider program index rowの時刻が未定義です " +
-                                "id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
-                        }
-                        out.getOrPut(key.key) { mutableListOf() } +=
-                            ExistingProgramIndexEntry(
-                                programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
-                                sourceTableId = key.tableId,
-                                startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
-                                endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
-                                values =
-                                    ContentValues().also { values ->
-                                        android.database.DatabaseUtils.cursorRowToContentValues(rows, values)
-                                    },
-                            )
                     }
                 }
                 ExistingProgramIndex(out, invalidRows)
@@ -1523,7 +1526,10 @@ class TvProviderWriter private constructor(
                 out
             }
 
-        override fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> = runCatching { deleteProgramRows(programIds) }
+        override fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> =
+            runCatching {
+                deleteProgramRows(programIds)
+            }
 
         private fun deleteProgramRows(programIds: Collection<Long>): Int {
             var deleted = 0

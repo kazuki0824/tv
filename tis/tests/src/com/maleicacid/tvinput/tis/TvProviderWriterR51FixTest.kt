@@ -440,7 +440,9 @@ class TvProviderWriterR51FixTest {
                 TvProviderWriter.ExistingProgramIndex(
                     programs.entries
                         .mapNotNull { (id, values) ->
-                            if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@mapNotNull null
+                            if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
+                                return@mapNotNull null
+                            }
                             val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
                             val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
                             if (end <= windowStartMs || start >= windowEndMs) return@mapNotNull null

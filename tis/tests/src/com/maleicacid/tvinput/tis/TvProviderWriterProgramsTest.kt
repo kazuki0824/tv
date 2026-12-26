@@ -172,9 +172,9 @@ class TvProviderWriterProgramsTest {
         old.put(blob, v1.toString().toByteArray())
         old.put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
         val duplicate = ContentValues(old)
-        store.programs[100L] = duplicate
-        store.programs[101L] = ContentValues(old).apply { put(TvContract.Programs.COLUMN_EVENT_ID, second.eventId) }
-        store.programs[102L] =
+        store.programs[10_000L] = duplicate
+        store.programs[10_001L] = ContentValues(old).apply { put(TvContract.Programs.COLUMN_EVENT_ID, second.eventId) }
+        store.programs[10_002L] =
             ContentValues(old).apply {
                 put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, first.startTimeMillis - 1L)
             }
@@ -190,12 +190,13 @@ class TvProviderWriterProgramsTest {
         check(failed.failures.single().operation == "program-replace-invalid")
         check(failed.inserted == 1 && failed.deleted == 0)
         val retried = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
-        check(retried.failures.isEmpty() && retried.inserted == 0 && retried.deleted == 2)
-        check(firstId !in store.programs && 100L !in store.programs)
-        check(101L in store.programs && 102L in store.programs)
+        check(retried.failures.isEmpty() && retried.inserted == 0 && retried.deleted == 2) { retried.toString() }
+        check(firstId !in store.programs && 10_000L !in store.programs)
+        check(10_001L in store.programs && 10_002L in store.programs)
         val current = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "schedule" }
         check(current.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING) == null)
-        check(current.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) == first.startTimeMillis + schedule.durationMillis)
+        val end = current.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+        check(end == first.startTimeMillis + schedule.durationMillis)
     }
 
     @Test

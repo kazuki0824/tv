@@ -161,6 +161,8 @@ class TvProviderVisibilityTransactionTest {
         check(result.deleted == 3)
     }
 
+    // 同じSQLite保存先で所有者・局・開始時刻の対照をまとめて検査する。
+    @Suppress("LongMethod")
     @Test
     fun scheduleOnlyReplacesOwnInvalidExactOccurrenceWithoutDeletingOtherRows() {
         val key = ServiceKey(4, 16625, 101)
@@ -215,7 +217,8 @@ class TvProviderVisibilityTransactionTest {
         val result = writer.upsertPreparedPrograms(publication)
         check(result.failures.isEmpty() && result.inserted == 1 && result.deleted == 2) { result.toString() }
         val remaining = mutableSetOf<Int>()
-        provider.database.rawQuery("SELECT _id,title,content_rating,end_time_utc_millis FROM programs", null).use { cursor ->
+        val query = "SELECT _id,title,content_rating,end_time_utc_millis FROM programs"
+        provider.database.rawQuery(query, null).use { cursor ->
             while (cursor.moveToNext()) {
                 remaining += cursor.getInt(0)
                 if (cursor.getString(1) == "schedule") {
