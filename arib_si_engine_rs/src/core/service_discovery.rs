@@ -790,18 +790,22 @@ impl ServiceDiscoveryEngine {
                 .any(|bouquet| bouquet.services.contains(key))
     }
 
+    fn has_actual_membership(&self, key: &ServiceKey, service: &DiscoveredService) -> bool {
+        service.actual_sdt_eit_flags.is_observed()
+            || self
+                .nit_members
+                .get(&(0x40, key.1))
+                .is_some_and(|nit| nit.contains_service(key))
+    }
+
     fn resolved_onid_for_pat_program(&self, tsid: u16, service_id: u16) -> Option<u16> {
         let candidates = self
             .services
             .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
             .filter(|(_, service)| service.service_id == service_id);
-        let mut actual = candidates.clone().filter(|(key, service)| {
-            service.actual_sdt_eit_flags.is_observed()
-                || self
-                    .nit_members
-                    .get(&(0x40, key.1))
-                    .is_some_and(|nit| nit.contains_service(key))
-        });
+        let mut actual = candidates
+            .clone()
+            .filter(|(key, service)| self.has_actual_membership(key, service));
         if let Some(((_, onid, _), _)) = actual.next() {
             return actual.next().is_none().then_some(*onid);
         }
@@ -1739,15 +1743,19 @@ impl ServiceDiscoveryCollector {
             .map(|(_, _, tsid, _)| *tsid)
             .collect();
         let mut snapshot = self.engine.snapshot();
-        // PATの所属は既存のPMT対応の解決結果を正本とし、別網の観測だけで増やさない。
+        // PMT対応と同じactual所属根拠を使い、補完表による所属は現在TSの根拠にしない。
         let actual_onids: BTreeMap<_, _> = actual_tsids
             .iter()
             .map(|&tsid| {
-                let mut onids = snapshot
-                    .pmt_pids_by_service
-                    .iter()
-                    .filter(|mapping| mapping.transport_stream_id == tsid)
-                    .map(|mapping| mapping.original_network_id);
+                let mut onids = self
+                    .engine
+                    .services
+                    .range((tsid, 0, 0)..=(tsid, u16::MAX, u16::MAX))
+                    .filter(|(key, service)| {
+                        self.engine.pat_programs.contains_key(&(tsid, key.2))
+                            && self.engine.has_actual_membership(key, service)
+                    })
+                    .map(|(key, _)| key.1);
                 let resolved = onids
                     .next()
                     .filter(|first| onids.all(|onid| onid == *first));
@@ -1890,11 +1898,11 @@ impl ServiceDiscoveryCollector {
         }
         // 未解決のPAT programを既知の別局によるPMT完成で隠さない。
         for &(tsid, sid) in self.engine.pat_programs.keys() {
-            if !snapshot
-                .pmt_pids_by_service
-                .iter()
-                .any(|mapping| mapping.transport_stream_id == tsid && mapping.service_id == sid)
-            {
+            if !snapshot.pmt_pids_by_service.iter().any(|mapping| {
+                mapping.transport_stream_id == tsid
+                    && mapping.service_id == sid
+                    && Self::is_current_transport(&actual_onids, tsid, mapping.original_network_id)
+            }) {
                 table_requirements.push(TableRequirementStatus {
                     component: "PMT",
                     original_network_id: None,
@@ -3404,7 +3412,62 @@ mod tests {
             .missing_components
             .is_empty());
 
-        // 各programのPMTが個別に完成しても、同じPATでONIDが分かれた状態は完成ではない。
+        // 補完表だけでは、別SIDの所属を解決しても現在TSの必須表を増やせない。
+        for (pid, section) in [
+            (0x11, {
+                let mut sdt = sdt_with_service_names(0x23, 0, 2, b"", b"\x0eB");
+                sdt.truncate(sdt.len() - 4);
+                sdt[0] = 0x46;
+                section_with_crc(sdt)
+            }),
+            (0x10, {
+                let mut nit = nit_with_transport_descriptors(0x23, b"\x41\x03\x00\x02\x01");
+                nit.truncate(nit.len() - 4);
+                nit[0] = 0x41;
+                section_with_crc(nit)
+            }),
+            (0x11, {
+                let mut bat = bat_with_services(1, 0, &[2], b"");
+                bat.truncate(bat.len() - 4);
+                bat[16..18].copy_from_slice(&0x23u16.to_be_bytes());
+                section_with_crc(bat)
+            }),
+        ] {
+            let mut collector = collector_with_pmt(&[], &[], 0x101);
+            collector.push_section(0x10, &nit);
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            collector.push_section(pid, &section);
+            collector.push_section(
+                0x102,
+                &section_with_crc(vec![0x02, 0xb0, 0x0d, 0, 2, 0xc1, 0, 0, 0xe1, 3, 0xf0, 0]),
+            );
+            let state = collector.state();
+            assert_eq!(state.snapshot.pmt_pids_by_service.len(), 2);
+            assert!(!state.is_complete());
+            assert!(state.component_complete("SDT"));
+            assert!(state.component_complete("NIT"));
+            assert!(!state.component_complete("PMT"));
+            assert!(state.table_requirements.iter().any(|row| {
+                row.component == "PMT"
+                    && row.original_network_id.is_none()
+                    && row.service_id == Some(2)
+                    && row.required
+                    && !row.complete
+            }));
+            assert!(!state
+                .table_requirements
+                .iter()
+                .any(|row| { row.required && row.original_network_id == Some(0x23) }));
+            let current = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|facts| facts.original_network_id == 0x22 && facts.service_id == 1)
+                .unwrap();
+            assert!(current.missing_components.is_empty());
+        }
+
+        // 各programのPMTが個別に完成しても、actual同士でONIDが分かれた状態は完成ではない。
         let foreign_sdt = section_with_crc(vec![
             0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x23, 0, 0, 2, 0xfc, 0xe0, 7, 0x48, 5, 1, 0,
             2, b'T', b'2',
