@@ -44,8 +44,10 @@ class SiTimingDiagnosticTest {
                 check(snapshotAfterContention(engine, lock) == expected)
                 val logs = timingLogs("SI_LOCK")
                 if (debug) {
-                    val busy = logs.single { "operation=tryServiceRegistrationSnapshot" in it }
-                    val timing = logs.single { "operation=serviceRegistrationSnapshot" in it }
+                    val busy =
+                        checkNotNull(logs.singleOrNull { "operation=tryServiceRegistrationSnapshot" in it }) { logs }
+                    val timing =
+                        checkNotNull(logs.singleOrNull { "operation=serviceRegistrationSnapshot" in it }) { logs }
                     check("result=busy" in busy && "exclusive=false " in busy)
                     check("exclusive=false " in timing)
                     check("engine=${System.identityHashCode(engine)} " in timing)
@@ -60,7 +62,7 @@ class SiTimingDiagnosticTest {
                 resetAfterContention(engine, lock)
                 val resetLogs = timingLogs("SI_LOCK")
                 if (debug) {
-                    val timing = resetLogs.single { "operation=reset" in it }
+                    val timing = checkNotNull(resetLogs.singleOrNull { "operation=reset" in it }) { resetLogs }
                     check("exclusive=true " in timing)
                     check(value(timing, "waitNs") >= TimeUnit.MILLISECONDS.toNanos(1))
                 } else {
@@ -68,6 +70,18 @@ class SiTimingDiagnosticTest {
                 }
             }
         }
+    }
+
+    private fun awaitQueued(
+        lock: ReentrantReadWriteLock,
+        thread: Thread,
+    ) {
+        // Robolectricの仮想時計が止まっていても試験自身は有限回で失敗する。
+        repeat(5_000) {
+            if (lock.hasQueuedThread(thread)) return
+            Thread.sleep(1)
+        }
+        check(lock.hasQueuedThread(thread))
     }
 
     private fun resetAfterContention(
@@ -79,12 +93,10 @@ class SiTimingDiagnosticTest {
         lock.readLock().lock()
         try {
             writer.start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (!lock.hasQueuedThread(writer) && System.nanoTime() < deadline) {
-                Thread.sleep(1)
-            }
-            check(lock.hasQueuedThread(writer))
+            awaitQueued(lock, writer)
+            // 実時計・仮想時計どちらでも計測対象の待ちを1ms以上に固定する。
             Thread.sleep(5)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(5))
         } finally {
             lock.readLock().unlock()
             writer.join(5_000)
@@ -101,16 +113,14 @@ class SiTimingDiagnosticTest {
         lock.writeLock().lock()
         try {
             reader.start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (!lock.hasQueuedThread(reader) && System.nanoTime() < deadline) {
-                Thread.sleep(1)
-            }
-            check(lock.hasQueuedThread(reader))
+            awaitQueued(lock, reader)
             // try入口は同じlockがbusyでも待たず、JNIを呼ばない従来契約を維持する。
             val trySnapshot = FutureTask { engine.tryServiceRegistrationSnapshot() }
             Thread(trySnapshot).start()
             check(trySnapshot.get(5, TimeUnit.SECONDS) == null)
+            // 実時計・仮想時計どちらでも計測対象の待ちを1ms以上に固定する。
             Thread.sleep(5)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(5))
         } finally {
             lock.writeLock().unlock()
             reader.join(5_000)
