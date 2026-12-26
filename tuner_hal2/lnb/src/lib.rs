@@ -8,9 +8,9 @@ pub use apply_txn::{
     PreparedLnbStateApply,
 };
 pub use lifecycle_txn::{
-    close_lnb_lifecycle, finish_lnb_close, prepare_lnb_close, record_lnb_drop_leak_lifecycle,
-    LnbLifecycleOutcome, LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep,
-    PreparedLnbClose,
+    close_lnb_lifecycle, finish_lnb_close, prepare_lnb_close,
+    prepare_lnb_close_preserving_shared_rail, record_lnb_drop_leak_lifecycle, LnbLifecycleOutcome,
+    LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep, PreparedLnbClose,
 };
 pub use runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,

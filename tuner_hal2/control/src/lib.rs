@@ -1552,6 +1552,26 @@ where
         self.enqueue_with_reservation(job, reservation).map(|_| ())
     }
 
+    /// 既存グループの所有権と容量を維持したまま全キーの分類を変更する。
+    pub fn update_pending_group_value(
+        &self,
+        key: &K,
+        value: V,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.pending.lock_state()?;
+        let group_id = state
+            .groups
+            .iter()
+            .find_map(|(id, keys)| keys.contains(key).then_some(*id))
+            .ok_or_else(|| {
+                maleicacid_tuner_hal2_common::HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "ワーカー回収予約グループが見つかりません",
+                )
+            })?;
+        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, group_id, value)
+    }
+
     pub fn pending_value(
         &self,
         key: &K,

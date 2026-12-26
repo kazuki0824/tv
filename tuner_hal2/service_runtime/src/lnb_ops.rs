@@ -1324,6 +1324,180 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn earth_pt1_conflicting_voltage_is_rejected_only_on_the_same_rail() {
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        for same_rail in [true, false] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+            let mut other = service
+                .registry()
+                .frontend(FrontendRuntimeId(1))
+                .unwrap()
+                .clone();
+            other.id = FrontendRuntimeId(2);
+            service
+                .registry_mut_for_test()
+                .register_frontend(other)
+                .unwrap();
+            let original = LnbRuntimeId(10001);
+            let other_lnb = LnbRuntimeId(10002);
+            service
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: other_lnb,
+                    name: Some(if same_rail { "test-lnb" } else { "another-lnb" }.into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile: LnbRegistryProfile::EarthPt1FixedLnb,
+                })
+                .unwrap();
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage11V)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let retain = service
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original);
+            assert_eq!(retain.is_err(), same_rail);
+            if retain.is_ok() {
+                service
+                    .registry_mut_for_test()
+                    .release_frontend_fixed_power_lease(FrontendRuntimeId(1))
+                    .unwrap();
+            }
+            assert_eq!(
+                service
+                    .registry()
+                    .lnb_runtime(other_lnb)
+                    .unwrap()
+                    .public_voltage_demand(),
+                Some(LnbVoltage::Voltage11V)
+            );
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(other_lnb.0, LnbVoltageRequest::None)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original)
+                .unwrap();
+            let result = service
+                .lnb_control_txn()
+                .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage11V);
+            assert_eq!(result.is_err(), same_rail);
+            if let Ok(prepared) = result {
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn matching_shared_public_voltage_demands_can_close_in_either_order() {
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+
+        for (first_id, last_id) in [(10001, 10002), (10002, 10001)] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+            let mut other = service
+                .registry()
+                .frontend(FrontendRuntimeId(1))
+                .unwrap()
+                .clone();
+            other.id = FrontendRuntimeId(2);
+            service
+                .registry_mut_for_test()
+                .register_frontend(other)
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: LnbRuntimeId(10002),
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile: LnbRegistryProfile::EarthPt1FixedLnb,
+                })
+                .unwrap();
+            for id in [10001, 10002] {
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(id, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
+            assert!(service
+                .lnb_control_txn()
+                .prepare_voltage(first_id, LnbVoltageRequest::Voltage11V)
+                .is_err());
+            assert!(service
+                .lnb_control_txn()
+                .prepare_voltage(first_id, LnbVoltageRequest::None)
+                .is_err());
+            let runtime = Arc::new(Mutex::new(service));
+            let authority = super::lnb_io_authority_for_runtime_id(&runtime, first_id).unwrap();
+            super::close_lnb_runtime_with_authority(
+                &runtime,
+                first_id,
+                authority,
+                LnbLifecycleReason::PublicClose,
+            )
+            .unwrap();
+            {
+                let guard = runtime.lock().unwrap();
+                let first = guard
+                    .registry()
+                    .lnb_runtime(LnbRuntimeId(first_id))
+                    .unwrap();
+                let last = guard.registry().lnb_runtime(LnbRuntimeId(last_id)).unwrap();
+                assert_eq!(first.state(), LnbRuntimeState::Closed);
+                assert!(!first.has_public_voltage_demand());
+                assert_eq!(
+                    first.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert!(last.has_confirmed_public_voltage());
+            }
+            let authority = super::lnb_io_authority_for_runtime_id(&runtime, last_id).unwrap();
+            assert!(
+                super::close_lnb_runtime_with_authority(
+                    &runtime,
+                    last_id,
+                    authority,
+                    LnbLifecycleReason::PublicClose
+                )
+                .is_err(),
+                "last owner must attempt OFF on /dev/null"
+            );
+            let mut guard = runtime.lock().unwrap();
+            let prepared = guard
+                .lnb_mutation_context()
+                .prepare_lnb_lifecycle_close(last_id, LnbLifecycleReason::PublicClose)
+                .unwrap();
+            guard
+                .lnb_mutation_context()
+                .finish_lnb_lifecycle_close(
+                    prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                )
+                .unwrap();
+            let last = guard.registry().lnb_runtime(LnbRuntimeId(last_id)).unwrap();
+            assert_eq!(last.state(), LnbRuntimeState::Closed);
+            assert_eq!(last.registry_state(), LnbElectricalState::safe());
+            assert!(!last.has_public_voltage_demand());
+        }
+    }
+
+    #[test]
     fn public_power_demand_is_scoped_to_the_existing_physical_rail() {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);

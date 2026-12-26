@@ -50,6 +50,7 @@ pub struct PreparedLnbClose {
     expected_generation: u64,
     already_closed: bool,
     recovery: Option<LnbFailureRecord>,
+    retain_shared_rail: bool,
 }
 
 impl PreparedLnbClose {
@@ -58,17 +59,39 @@ impl PreparedLnbClose {
     }
 
     pub const fn requires_backend_io(&self) -> bool {
-        !self.already_closed
+        !self.already_closed && !self.retain_shared_rail
     }
 }
 
 pub fn prepare_lnb_close(runtime: &mut LnbRuntime) -> Result<PreparedLnbClose, LnbFailureRecord> {
+    prepare_lnb_close_with_shared_rail(runtime, false)
+}
+
+/// LNB registryが他endpointの給電需要を確認した場合に限る論理close。
+pub fn prepare_lnb_close_preserving_shared_rail(
+    runtime: &mut LnbRuntime,
+) -> Result<PreparedLnbClose, LnbFailureRecord> {
+    prepare_lnb_close_with_shared_rail(runtime, true)
+}
+
+fn prepare_lnb_close_with_shared_rail(
+    runtime: &mut LnbRuntime,
+    retain_shared_rail: bool,
+) -> Result<PreparedLnbClose, LnbFailureRecord> {
+    if retain_shared_rail && runtime.state() == LnbRuntimeState::Quarantined {
+        return Err(LnbFailureRecord {
+            lnb_id: runtime.lnb_id(),
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        });
+    }
     let recovery = runtime.begin_close()?;
     Ok(PreparedLnbClose {
         lnb_id: runtime.lnb_id(),
         expected_generation: runtime.generation(),
         already_closed: runtime.state() == LnbRuntimeState::Closed,
         recovery,
+        retain_shared_rail,
     })
 }
 
@@ -105,8 +128,11 @@ pub fn finish_lnb_close(
             );
         }
     }
-    let safe = LnbElectricalState::safe();
-    runtime.commit_successful_close(safe);
+    if prepared.retain_shared_rail {
+        runtime.commit_logical_close();
+    } else {
+        runtime.commit_successful_close(LnbElectricalState::safe());
+    }
     Ok(())
 }
 

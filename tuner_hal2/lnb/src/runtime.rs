@@ -116,6 +116,10 @@ impl LnbRuntime {
     pub fn backend_committed_state(&self) -> LnbElectricalState {
         self.backend_committed_state
     }
+    pub fn public_voltage_demand(&self) -> Option<LnbVoltage> {
+        self.public_voltage_requested
+    }
+
     pub fn has_public_voltage_demand(&self) -> bool {
         self.public_voltage_requested.is_some()
     }
@@ -290,6 +294,11 @@ impl LnbRuntime {
     pub(crate) fn commit_successful_close(&mut self, state: LnbElectricalState) {
         self.backend_committed_state = state;
         self.registry_state = state;
+        self.commit_logical_close();
+    }
+
+    /// 他のendpointがレールを使用中なら電圧の確定値を捏造せず、このendpointだけを閉じる。
+    pub(crate) fn commit_logical_close(&mut self) {
         self.state = LnbRuntimeState::Closed;
         self.public_voltage_requested = None;
         self.callback_registered = false;

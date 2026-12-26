@@ -34,9 +34,9 @@ use maleicacid_tuner_hal2_descrambler::{
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
     finish_lnb_close, finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_close,
-    prepare_lnb_state_apply, prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome,
-    LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbRuntime,
-    PreparedLnbClose, PreparedLnbStateApply,
+    prepare_lnb_close_preserving_shared_rail, prepare_lnb_state_apply,
+    prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind,
+    LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -276,17 +276,17 @@ impl LnbRegistry {
         target: LnbElectricalState,
         public_voltage: bool,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        if target.voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
-            && self
-                .fixed_power_leases
-                .values()
-                .any(|lease| lease.lnb_id == id)
+        if (target.voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
+            && self.rail_has_fixed_power_demand(id))
+            || (target.voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::None
+                && self.rail_has_other_indeterminate_endpoint(id))
+            || self.rail_has_incompatible_public_voltage(
+                id,
+                public_voltage.then_some(id),
+                target.voltage,
+            )
         {
-            return Err(LnbFailureRecord {
-                lnb_id: id.0,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::ValidateState,
-            });
+            return Err(Self::missing_runtime_failure(id));
         }
         let runtime = self
             .runtimes
@@ -332,29 +332,19 @@ impl LnbRegistry {
     }
 
     fn prepare_close(&mut self, id: LnbRuntimeId) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        let physical_key = self
-            .physical_keys
-            .get(&id)
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        let recovering = self.runtimes.get(&id).is_some_and(|runtime| {
-            runtime.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined
-        });
-        if self.fixed_power_leases.values().any(|lease| {
-            lease.lnb_id == id
-                || (recovering && self.physical_keys.get(&lease.lnb_id) == Some(physical_key))
-        }) || (recovering && self.rail_has_public_voltage_demand(id, Some(id)))
-        {
-            return Err(LnbFailureRecord {
-                lnb_id: id.0,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::ValidateState,
-            });
+        if !self.physical_keys.contains_key(&id) || self.rail_has_fixed_power_demand(id) {
+            return Err(Self::missing_runtime_failure(id));
         }
+        let retain_shared_rail = self.rail_has_public_voltage_demand(id, Some(id));
         let runtime = self
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        prepare_lnb_close(runtime)
+        if retain_shared_rail {
+            prepare_lnb_close_preserving_shared_rail(runtime)
+        } else {
+            prepare_lnb_close(runtime)
+        }
     }
 
     fn finish_close(
@@ -1313,6 +1303,10 @@ impl RuntimeRegistry {
             .collect()
     }
 
+    pub(crate) fn lnb_rail_is_shared(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_is_shared(id)
+    }
+
     pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry.rail_has_public_voltage_demand(id, None)
     }
@@ -1428,6 +1422,16 @@ impl RuntimeRegistry {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
                 "LNB does not belong to the fixed-power frontend",
+            ));
+        }
+        if self.lnb_registry.rail_has_incompatible_public_voltage(
+            lnb_id,
+            None,
+            maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V,
+        ) {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "fixed 15V conflicts with an existing public LNB voltage demand",
             ));
         }
         self.lnb_registry

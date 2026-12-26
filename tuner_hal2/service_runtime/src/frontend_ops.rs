@@ -494,11 +494,14 @@ impl FrontendTuneScanTxn {
                 let newly_retained = guard
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
-                let already_applied = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
-                    lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
-                        && lnb.registry_state().voltage
-                            == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
-                });
+                // 別IDのI/Oはこのendpointの過去の確定値を変更しない。
+                // 共有レールではローカルの15Vだけから再適用不要とは証明できない。
+                let already_applied = !guard.registry().lnb_rail_is_shared(lnb_id)
+                    && guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
+                        lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+                            && lnb.registry_state().voltage
+                                == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
+                    });
                 if already_applied {
                     guard
                         .registry_mut()
@@ -1182,6 +1185,202 @@ mod fixed_power_begin_tests {
     use maleicacid_tuner_hal2_lnb::{
         LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
     };
+
+    #[test]
+    fn earth_pt1_public_voltage_conflict_rejects_fixed_admission_before_mutation() {
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use std::sync::{Arc, Mutex};
+
+        for (request, voltage) in [
+            (LnbVoltageRequest::Voltage11V, LnbVoltage::Voltage11V),
+            (LnbVoltageRequest::Voltage15V, LnbVoltage::Voltage15V),
+        ] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+            let frontend_id = FrontendRuntimeId(1);
+            let lnb_id = LnbRuntimeId(10001);
+            let object = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(
+                    frontend_id.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenFrontendById,
+                    },
+                )
+                .unwrap();
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, request)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                &runtime,
+                object.object_id(),
+                object.generation(),
+            );
+            if voltage == LnbVoltage::Voltage11V {
+                assert!(matches!(preparation, Err(HalError::InvalidState { .. })));
+            } else {
+                let preparation = preparation.unwrap();
+                FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, Ok(()))
+                    .unwrap();
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    frontend_id,
+                    0,
+                )
+                .unwrap();
+            }
+            let guard = runtime.lock().unwrap();
+            let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+            assert_eq!(lnb.registry_state().voltage, voltage);
+            assert_eq!(lnb.backend_committed_state().voltage, voltage);
+            assert_eq!(lnb.public_voltage_demand(), Some(voltage));
+            assert!(lnb.has_confirmed_public_voltage());
+            assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+            assert_eq!(
+                guard.registry().lnb_registry().rail_reference_count(lnb_id),
+                Some(0)
+            );
+            assert_eq!(lnb.generation(), 1, "no extra backend apply or commit");
+        }
+    }
+
+    #[test]
+    fn shared_rail_other_id_off_or_close_invalidates_fixed_begin_shortcut() {
+        use crate::registry::LnbRegistryEntry;
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use std::sync::{Arc, Mutex};
+
+        for close in [false, true] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let frontend_id = FrontendRuntimeId(1);
+            let lnb_id = LnbRuntimeId(10001);
+            let other_id = LnbRuntimeId(10002);
+            let mut other = service.registry().frontend(frontend_id).unwrap().clone();
+            other.id = FrontendRuntimeId(2);
+            service
+                .registry_mut_for_test()
+                .register_frontend(other)
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: other_id,
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile: LnbRegistryProfile::Px4Device15VOnly,
+                })
+                .unwrap();
+            let object = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(
+                    frontend_id.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenFrontendById,
+                    },
+                )
+                .unwrap();
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                .unwrap();
+            let prepared = registry
+                .prepare_lnb_state_apply(
+                    lnb_id,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    },
+                )
+                .unwrap();
+            registry
+                .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(other_id.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            // 他方のOFFとcloseは現役固定給電を解除できない。
+            assert!(service
+                .lnb_control_txn()
+                .prepare_voltage(other_id.0, LnbVoltageRequest::None)
+                .is_err());
+            assert!(service
+                .registry_mut_for_test()
+                .prepare_lnb_close(other_id)
+                .is_err());
+            let runtime = Arc::new(Mutex::new(service));
+            FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                &runtime,
+                frontend_id,
+                0,
+            )
+            .unwrap();
+            {
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                if close {
+                    let prepared = guard
+                        .registry_mut_for_test()
+                        .prepare_lnb_close(other_id)
+                        .unwrap();
+                    guard
+                        .registry_mut_for_test()
+                        .finish_lnb_close(other_id, prepared, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                } else {
+                    let prepared = guard
+                        .lnb_control_txn()
+                        .prepare_voltage(other_id.0, LnbVoltageRequest::None)
+                        .unwrap();
+                    guard
+                        .lnb_control_txn()
+                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                }
+                assert_eq!(
+                    guard
+                        .registry()
+                        .lnb_runtime(lnb_id)
+                        .unwrap()
+                        .registry_state()
+                        .voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert_eq!(
+                    guard
+                        .registry()
+                        .lnb_runtime(other_id)
+                        .unwrap()
+                        .registry_state()
+                        .voltage,
+                    LnbVoltage::None
+                );
+            }
+            // 現物I/Oが必要なら /dev/null の適用失敗に到達する。古い個別状態を用いた成功は不可。
+            assert!(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                &runtime,
+                object.object_id(),
+                object.generation()
+            )
+            .is_err());
+            let guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                LnbRuntimeState::Quarantined
+            );
+        }
+    }
 
     #[test]
     fn failed_begin_honors_deferred_current_terminal_cleanup_before_worker_returns() {
