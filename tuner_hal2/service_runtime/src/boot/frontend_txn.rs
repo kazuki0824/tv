@@ -1044,6 +1044,12 @@ impl<'a> FrontendTxn<'a> {
             .start_with_prepared_submit(ticket, job)
     }
 
+    pub(crate) fn has_uncollected_frontend_cleanup(&self, frontend_id: i32) -> bool {
+        self.runtime
+            .frontend_workers
+            .has_uncollected_frontend_cleanup(frontend_id)
+    }
+
     pub(crate) fn has_frontend_cleanup_obligations(
         &mut self,
         frontend_id: i32,

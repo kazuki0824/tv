@@ -380,7 +380,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .register_frontend(FrontendRegistryEntry {
                 id: FrontendRuntimeId(1),
-                backend: FrontendBackendKind::Px4CharDevice,
+                backend: if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                    FrontendBackendKind::LinuxDvb
+                } else {
+                    FrontendBackendKind::Px4CharDevice
+                },
                 system: FrontendSystem::IsdbS,
                 device_path: "/dev/null".into(),
                 lnb_profile: Some(profile),
@@ -875,11 +879,249 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn public_lnb_unknown_voltage_recovers_through_close_or_owner_loss() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbRuntimeState,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for reason in [
+            LnbLifecycleReason::PublicClose,
+            LnbLifecycleReason::OwnerLoss,
+        ] {
+            for prior_public_with_fixed in [false, true] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                service
+                    .lnb_mutation_context()
+                    .open_lnb_for_public_id(lnb_id.0)
+                    .unwrap();
+                if prior_public_with_fixed {
+                    let prepared = service
+                        .lnb_control_txn()
+                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                        .unwrap();
+                    service
+                        .lnb_control_txn()
+                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                        .unwrap();
+                }
+                // 本物のbackend呼出しで /dev/null の ioctl を失敗させる。
+                assert!(service
+                    .apply_lnb_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .is_err());
+                let original = service
+                    .registry()
+                    .lnb_runtime(lnb_id)
+                    .unwrap()
+                    .last_failure()
+                    .unwrap()
+                    .clone();
+                assert_eq!(original.kind, LnbFailureKind::BackendApplyFailed);
+                if prior_public_with_fixed {
+                    assert!(service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                        .is_err());
+                }
+                let runtime = Arc::new(Mutex::new(service));
+                if prior_public_with_fixed {
+                    FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                        &runtime,
+                        frontend_id,
+                        0,
+                    )
+                    .unwrap();
+                }
+                for _ in 0..2 {
+                    let authority =
+                        super::lnb_io_authority_for_runtime_id(&runtime, lnb_id.0).unwrap();
+                    assert!(super::close_lnb_runtime_with_authority(
+                        &runtime, lnb_id.0, authority, reason
+                    )
+                    .is_err());
+                    let guard = runtime.lock().unwrap();
+                    let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                    assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                    assert_eq!(lnb.last_failure(), Some(&original));
+                    assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                }
+                let mut guard = runtime.lock().unwrap();
+                assert!(guard
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                    .is_err());
+                // close経路の同じ一回実行権限に結果を注入して成功・明示拒否を照合する。
+                let prepared = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                    .unwrap();
+                assert!(guard
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(prepared.complete_for_test(
+                        LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+                    ))
+                    .is_err());
+                assert_eq!(
+                    guard.registry().lnb_runtime(lnb_id).unwrap().last_failure(),
+                    Some(&original)
+                );
+                let prepared = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                    .unwrap();
+                guard
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(
+                        prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                    )
+                    .unwrap();
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(lnb.state(), LnbRuntimeState::Closed);
+                assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+                assert!(!lnb.has_public_voltage_demand());
+            }
+        }
+    }
+
+    #[test]
+    fn lnb_close_recovery_does_not_override_other_rail_demand_or_worker() {
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
+        use std::sync::mpsc;
+
+        let lnb_id = LnbRuntimeId(10001);
+        let other_lnb = LnbRuntimeId(10002);
+        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let mut other = service
+            .registry()
+            .frontend(FrontendRuntimeId(1))
+            .unwrap()
+            .clone();
+        other.id = FrontendRuntimeId(2);
+        service
+            .registry_mut_for_test()
+            .register_frontend(other)
+            .unwrap();
+        service
+            .registry_mut_for_test()
+            .register_lnb(LnbRegistryEntry {
+                id: other_lnb,
+                name: Some("test-lnb".into()),
+                owner_frontend_id: FrontendRuntimeId(2),
+                profile: LnbRegistryProfile::Px4Device15VOnly,
+            })
+            .unwrap();
+        let prepared = service
+            .lnb_control_txn()
+            .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage15V)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        assert!(service
+            .apply_lnb_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+            .is_err());
+        let original = service
+            .registry()
+            .lnb_runtime(lnb_id)
+            .unwrap()
+            .last_failure()
+            .unwrap()
+            .clone();
+        let reason = LnbLifecycleReason::PublicClose;
+        assert!(service
+            .lnb_mutation_context()
+            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .is_err());
+        let prepared = service
+            .lnb_control_txn()
+            .prepare_voltage(other_lnb.0, LnbVoltageRequest::None)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        service
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), other_lnb)
+            .unwrap();
+        assert!(service
+            .lnb_mutation_context()
+            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .is_err());
+        service
+            .registry_mut_for_test()
+            .release_frontend_fixed_power_lease(FrontendRuntimeId(2))
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        start_frontend_worker_fixture(&mut service, 2, FrontendWorkerKind::Tune, 0, move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        started_rx.recv().unwrap();
+        assert!(service
+            .lnb_mutation_context()
+            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .is_err());
+        assert_eq!(
+            service
+                .registry()
+                .lnb_runtime(lnb_id)
+                .unwrap()
+                .last_failure(),
+            Some(&original)
+        );
+        let ticket = service.frontend_txn().request_worker_stop_for_join(
+            2,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
+        );
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            ticket.complete(),
+            maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+        let prepared = service
+            .lnb_mutation_context()
+            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .unwrap();
+        service
+            .lnb_mutation_context()
+            .finish_lnb_lifecycle_close(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        assert_eq!(
+            service.registry().lnb_runtime(lnb_id).unwrap().state(),
+            LnbRuntimeState::Closed
+        );
+    }
+
+    #[test]
     fn explicit_public_voltage_survives_fixed_tune_stop_and_can_be_cleared() {
         use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbVoltage};
-        for public_before_fixed in [false, true] {
-            let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        for (profile, public_before_fixed) in [
+            (LnbRegistryProfile::Px4Device15VOnly, false),
+            (LnbRegistryProfile::Px4Device15VOnly, true),
+            (LnbRegistryProfile::EarthPt1FixedLnb, false),
+            (LnbRegistryProfile::EarthPt1FixedLnb, true),
+        ] {
+            let mut runtime = runtime_with_lnb(profile);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             if public_before_fixed {

@@ -244,6 +244,25 @@ impl LnbRegistry {
         self.rail_reference_counts.get(key).copied()
     }
 
+    fn rail_has_public_voltage_demand(
+        &self,
+        id: LnbRuntimeId,
+        exclude: Option<LnbRuntimeId>,
+    ) -> bool {
+        let Some(key) = self.physical_keys.get(&id) else {
+            return false;
+        };
+        self.physical_keys.iter().any(|(candidate, candidate_key)| {
+            candidate_key == key
+                && Some(*candidate) != exclude
+                && self
+                    .runtimes
+                    .get(candidate)
+                    .is_some_and(LnbRuntime::has_public_voltage_demand)
+        })
+    }
+
+    #[cfg(test)]
     fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
         let Some(key) = self.physical_keys.get(&id) else {
             return false;
@@ -298,7 +317,8 @@ impl LnbRegistry {
         &mut self,
         id: LnbRuntimeId,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        if self.rail_reference_count(id) != Some(0) || self.rail_has_confirmed_public_voltage(id) {
+        if self.rail_reference_count(id) != Some(0) || self.rail_has_public_voltage_demand(id, None)
+        {
             return Err(Self::missing_runtime_failure(id));
         }
         let runtime = self
@@ -326,10 +346,17 @@ impl LnbRegistry {
     }
 
     fn prepare_close(&mut self, id: LnbRuntimeId) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        if self
-            .fixed_power_leases
-            .values()
-            .any(|lease| lease.lnb_id == id)
+        let physical_key = self
+            .physical_keys
+            .get(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        let recovering = self.runtimes.get(&id).is_some_and(|runtime| {
+            runtime.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined
+        });
+        if self.fixed_power_leases.values().any(|lease| {
+            lease.lnb_id == id
+                || (recovering && self.physical_keys.get(&lease.lnb_id) == Some(physical_key))
+        }) || (recovering && self.rail_has_public_voltage_demand(id, Some(id)))
         {
             return Err(LnbFailureRecord {
                 lnb_id: id.0,
@@ -1288,6 +1315,23 @@ impl RuntimeRegistry {
         self.lnb_registry.runtimes.get_mut(&id)
     }
 
+    pub(crate) fn lnb_rail_frontend_ids(&self, id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
+        let Some(key) = self.lnb_registry.physical_keys.get(&id) else {
+            return Vec::new();
+        };
+        self.lnb_registry
+            .physical_keys
+            .iter()
+            .filter(|(_, candidate_key)| *candidate_key == key)
+            .filter_map(|(id, _)| self.lnb(*id).map(|entry| entry.owner_frontend_id))
+            .collect()
+    }
+
+    pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
+        self.lnb_registry.rail_has_public_voltage_demand(id, None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry.rail_has_confirmed_public_voltage(id)
     }

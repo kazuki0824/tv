@@ -116,6 +116,10 @@ impl LnbRuntime {
     pub fn backend_committed_state(&self) -> LnbElectricalState {
         self.backend_committed_state
     }
+    pub fn has_public_voltage_demand(&self) -> bool {
+        self.public_voltage_requested.is_some()
+    }
+
     pub fn has_confirmed_public_voltage(&self) -> bool {
         self.state == LnbRuntimeState::Open
             && self.public_voltage_requested == Some(self.registry_state.voltage)
@@ -252,18 +256,29 @@ impl LnbRuntime {
         }
     }
 
-    pub(crate) fn begin_close(&mut self) -> Result<(), LnbFailureRecord> {
+    pub(crate) fn begin_close(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open | LnbRuntimeState::Failed => {
                 self.state = LnbRuntimeState::Closing;
-                Ok(())
+                Ok(None)
             }
-            LnbRuntimeState::Closed => Ok(()),
-            LnbRuntimeState::Quarantined => Err(LnbFailureRecord {
-                lnb_id: self.lnb_id,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::MarkClosing,
-            }),
+            LnbRuntimeState::Closed => Ok(None),
+            LnbRuntimeState::Quarantined => {
+                if let Some(record) = self.last_failure.as_ref().filter(|record| {
+                    record.kind == LnbFailureKind::BackendApplyFailed
+                        && record.step == LnbFailureStep::ApplyBackend
+                }) {
+                    let record = record.clone();
+                    self.state = LnbRuntimeState::Closing;
+                    Ok(Some(record))
+                } else {
+                    Err(LnbFailureRecord {
+                        lnb_id: self.lnb_id,
+                        kind: LnbFailureKind::InvalidState,
+                        step: LnbFailureStep::MarkClosing,
+                    })
+                }
+            }
             _ => {
                 Err(self.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::MarkClosing))
             }

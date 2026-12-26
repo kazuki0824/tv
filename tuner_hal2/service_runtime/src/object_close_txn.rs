@@ -831,6 +831,24 @@ impl QuarantineCleanupReport {
 }
 
 impl ObjectDropLeakQuarantinePlan {
+    #[cfg(test)]
+    pub(crate) fn execute_frontend_domain_for_test(
+        mut self,
+        runtime: crate::SharedFrontendRuntime,
+    ) -> Result<(), HalError> {
+        let command = self
+            .domain_cleanup_commands
+            .pop()
+            .expect("frontend cleanup command");
+        assert!(self.domain_cleanup_commands.is_empty());
+        crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+            runtime,
+            command,
+            maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
+        )?
+        .cleanup_result
+    }
+
     pub fn execute_terminalization_report_with_executor<R, D, A>(
         self,
         runtime_executor: &mut R,
@@ -3435,6 +3453,142 @@ mod frontend_root_reopen_tests {
             .open_frontend_root_object_for_id(frontend_id, open_method())
             .expect("Closed後にfrontendを再openできる");
         assert_ne!(reopened.object_id(), first.object_id());
+    }
+
+    #[test]
+    fn lnb_indeterminate_close_remains_reissuable_for_public_close_and_frontend_owner_loss() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::FrontendWorkerTerminationUseCase;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbRuntimeState};
+        use std::sync::{Arc, Mutex};
+
+        for (owner_loss, prior_public_with_fixed) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let lnb_id = LnbRuntimeId(10001);
+            let object = if owner_loss {
+                service
+                    .root_open_txn()
+                    .open_frontend_root_object_for_id(1, open_method())
+                    .unwrap()
+            } else {
+                service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(
+                        lnb_id.0,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenLnbById,
+                        },
+                    )
+                    .unwrap()
+            };
+            if prior_public_with_fixed {
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(
+                        crate::registry::FrontendRuntimeId(1),
+                        lnb_id,
+                    )
+                    .unwrap();
+            }
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            assert!(service
+                .lnb_control_txn()
+                .finish(
+                    prepared.complete_for_test(LnbBackendApplyOutcome::Indeterminate(
+                        LnbFailureKind::BackendApplyFailed
+                    ))
+                )
+                .is_err());
+            let original = service
+                .registry()
+                .lnb_runtime(lnb_id)
+                .unwrap()
+                .last_failure()
+                .unwrap()
+                .clone();
+            let runtime = Arc::new(Mutex::new(service));
+            if prior_public_with_fixed && !owner_loss {
+                crate::frontend_ops::FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime, crate::registry::FrontendRuntimeId(1), 0,
+                ).unwrap();
+            }
+            for _ in 0..2 {
+                let mut attempt = {
+                    let mut service = runtime.lock().unwrap();
+                    let (kind, method) = if owner_loss {
+                        (AidlObjectKind::Frontend, AidlMethodCall::FrontendClose)
+                    } else {
+                        (AidlObjectKind::Lnb, AidlMethodCall::LnbClose)
+                    };
+                    close_object_use_case(
+                        &mut service,
+                        object.object_id(),
+                        object.generation(),
+                        kind,
+                        method,
+                    )
+                    .unwrap()
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap()
+                };
+                let command = attempt.domain_cleanup_commands.pop().unwrap();
+                assert!(attempt.domain_cleanup_commands.is_empty());
+                let outcome = if owner_loss {
+                    FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                        runtime.clone(),
+                        command,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    )
+                    .unwrap()
+                    .cleanup_result
+                } else {
+                    crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                        runtime.clone(),
+                        command.object_id(),
+                        command.generation(),
+                    )
+                };
+                let error = outcome.expect_err("/dev/null fails actual OFF ioctl");
+                let mut service = runtime.lock().unwrap();
+                assert!(finish_object_close_use_case(
+                    &mut service,
+                    attempt.completion,
+                    Err(ObjectCloseCleanupFailure::new(
+                        CleanupStep::ReleaseBackend,
+                        error
+                    )),
+                )
+                .is_err());
+                let lnb = service.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                assert_eq!(lnb.last_failure(), Some(&original));
+                assert!(matches!(
+                    service
+                        .object_table()
+                        .entry(object.object_id())
+                        .unwrap()
+                        .lifecycle,
+                    crate::RuntimeObjectLifecycle::CleanupPending { .. }
+                ));
+            }
+        }
     }
 
     #[test]

@@ -1112,6 +1112,30 @@ where
     K: Ord + Clone,
     V: Clone,
 {
+    /// 未投入の同一予約グループの値だけを変更する。容量と所有者は変えない。
+    pub fn update_group_value(
+        &mut self,
+        value: V,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.pending.lock_state()?;
+        let keys = state.groups.get(&self.group_id).cloned().ok_or_else(|| {
+            maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約グループが見つかりません",
+            )
+        })?;
+        if keys.iter().any(|key| !state.entries.contains_key(key)) {
+            return Err(maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約キーが見つかりません",
+            ));
+        }
+        for key in keys {
+            state.entries.insert(key, value.clone());
+        }
+        Ok(())
+    }
+
     fn release(mut self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         // 明示的な解放失敗は呼出元へ返し、Dropから二重実行しない。
         self.transferred = true;

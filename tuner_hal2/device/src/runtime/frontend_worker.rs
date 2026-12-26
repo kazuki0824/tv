@@ -897,6 +897,21 @@ impl FrontendWorkerRegistry {
         !self.slots.is_empty() || self.cleanup.iter().any(|(_, _, owner)| owner.is_pending())
     }
 
+    /// 未回収の所有権を参照するだけで、サービス状態ロック下のjoinは行わない。
+    pub fn has_uncollected_frontend_cleanup(&self, frontend_id: i32) -> bool {
+        self.cleanup
+            .iter()
+            .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
+            || self.slots.iter().any(|(key, slot)| {
+                key.frontend_id == frontend_id
+                    && (slot.quarantined_live_pump.get().is_some()
+                        || !slot
+                            .pending_completed
+                            .as_ref()
+                            .is_some_and(|(completion, _)| completion.cleanup_result.is_ok()))
+            })
+    }
+
     pub fn has_frontend_cleanup_obligations(
         &mut self,
         frontend_id: i32,
