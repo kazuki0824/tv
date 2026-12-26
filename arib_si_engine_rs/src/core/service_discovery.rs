@@ -2458,8 +2458,14 @@ impl ServiceDiscoveryCollector {
     }
 
     fn retained_pmts_after_pat(&self, tsid: u16, section: &[u8]) -> BTreeSet<(u16, u16)> {
-        pat_program_associations(section)
-            .filter(|(sid, pid)| self.engine.pat_programs.get(&(tsid, *sid)) == Some(pid))
+        self.engine
+            .pat_programs
+            .iter()
+            .filter_map(|(&(other_tsid, sid), &pid)| (other_tsid != tsid).then_some((sid, pid)))
+            .chain(
+                pat_program_associations(section)
+                    .filter(|(sid, pid)| self.engine.pat_programs.get(&(tsid, *sid)) == Some(pid)),
+            )
             .collect()
     }
 
@@ -2477,11 +2483,19 @@ impl ServiceDiscoveryCollector {
             .remove(&(pid, header.table_id, table_extension, scope_extension));
         match (pid, header.table_id) {
             (0x0000, 0x00) => {
-                // 0/0の新PATに同じSID・PIDがある場合のみ、同じTSのPMTの版と受理内容を保持する。
+                // 別TSの参照と、改版TSで継続するSID・PIDだけがPMTの証拠を所有する。
                 let retained = self.retained_pmts_after_pat(table_extension, section);
                 self.section_trackers.retain(|(pid, table, sid, _), _| {
                     *table != 0x02 || retained.contains(&(*sid, *pid))
                 });
+                self.engine
+                    .malformed_ca_descriptor_diagnostics
+                    .retain(|diagnostic| {
+                        diagnostic.table_id != 0x02
+                            || diagnostic
+                                .service_id
+                                .is_some_and(|sid| retained.contains(&(sid, diagnostic.pid)))
+                    });
             }
             (0x0011, 0x42 | 0x46) => {
                 let tsid = table_extension;
@@ -4699,6 +4713,113 @@ mod tests {
             ));
             assert!(collector.push_section_at(0, &replacement, now));
             assert_eq!(collector.section_storage(), expected);
+        }
+    }
+
+    #[test]
+    fn pat_replacement_keeps_other_transport_pmt_evidence_and_storage() {
+        let now = std::time::Instant::now();
+        let pat = |tsid: u16, version: u8, pairs: &[(u8, u8)]| {
+            let [hi, lo] = tsid.to_be_bytes();
+            let mut data = vec![0, 0xb0, 0, hi, lo, 0xc1 | version << 1, 0, 0];
+            for &(sid, pid) in pairs {
+                data.extend([0, sid, 0xe1, pid]);
+            }
+            data[2] = (data.len() + 1) as u8;
+            section_with_crc(data)
+        };
+        let pmt = |sid: u8, version: u8, malformed_ca: bool| {
+            let mut data = vec![
+                2,
+                0xb0,
+                0x12,
+                0,
+                sid,
+                0xc1 | version << 1,
+                0,
+                0,
+                0xe1,
+                sid,
+                0xf0,
+                0,
+                0x1b,
+                0xe1,
+                sid,
+                0xf0,
+                0,
+            ];
+            if malformed_ca {
+                data[2] += 5;
+                data[11] = 5;
+                data.splice(12..12, [9, 3, 0, 5, 0xe1]);
+            }
+            section_with_crc(data)
+        };
+        for (a, b) in [(0x7fe0, 0x7fe1), (0x7fe1, 0x7fe0)] {
+            for malformed_ca in [false, true] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                let a_current = pmt(1, 1, malformed_ca);
+                let b_current = pmt(2, 1, false);
+                assert!(collector.push_section_at(0, &pat(a, 0, &[(1, 1)]), now));
+                assert!(collector.push_section_at(0, &pat(b, 0, &[(2, 2)]), now));
+                assert!(collector.push_section_at(0x101, &a_current, now));
+                assert!(collector.push_section_at(0x102, &b_current, now));
+                let storage = collector.section_storage();
+                let revised_b = pat(b, 1, &[(2, 2), (3, 3)]);
+                let expected = (storage.0 + 4, storage.1);
+                assert!(collector.admits_section_at(0, &revised_b, now, expected));
+                assert!(!collector.admits_section_at(
+                    0,
+                    &revised_b,
+                    now,
+                    (expected.0 - 1, expected.1)
+                ));
+                assert!(collector.push_section_at(0, &revised_b, now));
+                assert_eq!(collector.section_storage(), expected);
+                assert_eq!(collector.engine.pat_programs.get(&(a, 1)), Some(&0x101));
+                assert!(collector.has_complete_pmt_section(0x101, 1, &a_current));
+                assert_eq!(
+                    collector
+                        .state()
+                        .snapshot
+                        .malformed_ca_descriptor_diagnostics
+                        .len(),
+                    usize::from(malformed_ca)
+                );
+                // AのPATも対応不変で改版した後に旧PMTを受理してはならない。
+                assert!(collector.push_section_at(0, &pat(a, 1, &[(1, 1)]), now));
+                assert!(!collector.push_section_at(0x101, &pmt(1, 0, false), now));
+                assert!(collector.push_section_at(0, &pat(a, 2, &[(1, 4)]), now));
+                assert!(collector
+                    .state()
+                    .snapshot
+                    .malformed_ca_descriptor_diagnostics
+                    .is_empty());
+                assert!(collector.has_complete_pmt_section(0x102, 2, &b_current));
+
+                // trackerはSID/PID共有。片方のPATから外れても他方が所有する証拠・診断を保持する。
+                let mut shared = ServiceDiscoveryCollector::default();
+                assert!(shared.push_section_at(0, &pat(a, 0, &[(1, 1)]), now));
+                assert!(shared.push_section_at(0, &pat(b, 0, &[(1, 1)]), now));
+                assert!(shared.push_section_at(0x101, &a_current, now));
+                assert!(shared.push_section_at(0, &pat(b, 1, &[(1, 2)]), now));
+                assert!(shared.has_complete_pmt_section(0x101, 1, &a_current));
+                assert_eq!(
+                    shared
+                        .state()
+                        .snapshot
+                        .malformed_ca_descriptor_diagnostics
+                        .len(),
+                    usize::from(malformed_ca)
+                );
+                assert!(shared.push_section_at(0, &pat(a, 1, &[(1, 3)]), now));
+                assert!(!shared.has_complete_pmt_section(0x101, 1, &a_current));
+                assert!(shared
+                    .state()
+                    .snapshot
+                    .malformed_ca_descriptor_diagnostics
+                    .is_empty());
+            }
         }
     }
 
