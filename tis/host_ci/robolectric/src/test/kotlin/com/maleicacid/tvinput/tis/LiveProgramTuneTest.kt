@@ -162,8 +162,33 @@ class LiveProgramTuneTest {
                 ingestSequence = sequence,
             )
         }
+
+        fun withPf(
+            id: Int,
+            version: Int,
+            sequence: Long,
+        ): LivePlaybackSnapshot {
+            val event =
+                sample.copy(
+                    eventId = id,
+                    stableIdentity = ProviderDataBridge.buildProgramKey(key, id),
+                    source = sample.source.copy(version = version),
+                )
+            return newPf.copy(
+                programs =
+                    newPf.programs.copy(
+                        ingestSequence = sequence,
+                        events = newPf.programs.events.filterNot { it.serviceKey == key } + event,
+                        eitInstances = listOf(instance.copy(version = version)),
+                        authoritativeProgramKeysByService = mapOf(key to setOf(checkNotNull(event.stableIdentity))),
+                    ),
+                ingestSequence = sequence,
+            )
+        }
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
+        val pfEntered = CountDownLatch(1)
+        val pfResume = CountDownLatch(1)
         try {
             publisher.submit(input)
             awaitLivePublication()
@@ -188,8 +213,27 @@ class LiveProgramTuneTest {
             check(stale.get() == 1)
             val ids = provider.programRows.values.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
             check(103 in ids && 104 in ids)
+
+            // 同一の選局で、全量読出しの前後はv2のままでも、読出し中にv3が提出されたらv2は書かない。
+            val oldPf = withPf(105, 2, 4L)
+            val latestPf = withPf(106, 3, 5L)
+            publisher.submit(
+                input.copy(snapshot = oldPf.programs, readSnapshot = {
+                    pfEntered.countDown()
+                    check(pfResume.await(10, TimeUnit.SECONDS))
+                    oldPf
+                }),
+            )
+            check(pfEntered.await(5, TimeUnit.SECONDS))
+            publisher.submit(input.copy(snapshot = latestPf.programs, readSnapshot = { latestPf }))
+            pfResume.countDown()
+            awaitLivePublication()
+            // 最終rowだけでなく、insert/update後の削除で失われない書込履歴で検査する。
+            check(105 !in provider.writtenProgramEventIds && 106 in provider.writtenProgramEventIds)
+            check(provider.programRows.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 106 })
         } finally {
             resume.countDown()
+            pfResume.countDown()
             publisher.reset()
         }
     }
@@ -5140,6 +5184,7 @@ private class ChannelOnlyProvider(
 ) : ContentProvider() {
     val channelReads = AtomicInteger()
     val writtenChannelIds = mutableListOf<Long>()
+    val writtenProgramEventIds = mutableListOf<Int>()
     val intervals = mutableListOf<Pair<Int, Long>>()
     var recordIntervals = false
     var retainOldProgram = false
@@ -5348,6 +5393,7 @@ private class ChannelOnlyProvider(
         }
         if (retainCurrentRating && ratingRow == null) ratingRow = ContentValues(program)
         writtenChannelIds += program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID)
+        program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)?.let(writtenProgramEventIds::add)
         if (recordIntervals) {
             val duration =
                 program.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) -
@@ -5376,6 +5422,7 @@ private class ChannelOnlyProvider(
         check(trackProgramRows) { "現在局の新規Programだけを書き込むはずです" }
         val stored = programRows.getValue(ContentUris.parseId(uri))
         stored.putAll(checkNotNull(values))
+        stored.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)?.let(writtenProgramEventIds::add)
         return 1
     }
 
