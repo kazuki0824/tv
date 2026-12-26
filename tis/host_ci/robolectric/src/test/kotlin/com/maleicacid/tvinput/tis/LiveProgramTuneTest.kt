@@ -812,6 +812,8 @@ class LiveProgramTuneTest {
                 shortened.copy(source = shortened.source.copy(tableId = 0x58)),
             )
         check(resolver.unpublishedScheduleRating(stored, emptyList(), profile) == null)
+        val originalEnd = original.startTimeMillis + original.durationMillis
+        check(!stored.shortenedBy(listOf(original), originalEnd))
         unrelated.forEach {
             check(resolver.unpublishedScheduleRating(stored, listOf(it), profile) == null)
         }

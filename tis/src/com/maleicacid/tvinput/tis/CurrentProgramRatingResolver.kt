@@ -88,8 +88,9 @@ class CurrentProgramRatingResolver internal constructor(
             events: List<AribEvent>,
             nowMillis: Long,
         ): Boolean {
+            val previousEnd = endTimeMillis
             if (source != Source.TV_PROVIDER_CURRENT_PROGRAM ||
-                providerTableId?.let(::isBasicSchedule) != true || !hasCurrentRowSelection()
+                providerTableId?.let(::isBasicSchedule) != true || previousEnd == null
             ) {
                 return false
             }
@@ -100,7 +101,7 @@ class CurrentProgramRatingResolver internal constructor(
                 if (!sameOccurrence || !isBasicSchedule(event.source.tableId)) return@any false
                 if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@any false
                 val end = runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
-                end != null && end <= nowMillis
+                end != null && end < previousEnd && end <= nowMillis
             }
         }
 
