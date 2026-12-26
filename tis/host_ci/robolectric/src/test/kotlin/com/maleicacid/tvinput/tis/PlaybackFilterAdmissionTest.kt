@@ -1305,6 +1305,10 @@ class PlaybackFilterAdmissionTest {
     }
 
     private fun materializationFailures(): List<MediaEvent> {
+        val getterFailure =
+            mediaEvent(2L).also {
+                Shadow.extract<NativeMediaEvent>(it).onBlockRead = { throw IllegalStateException("injected LinearBlock getter failure") }
+            }
         val missing = mediaEvent(2L)
         val unmappable =
             mappedMediaEvent(byteArrayOf(1, 2)).also {
@@ -1318,7 +1322,7 @@ class PlaybackFilterAdmissionTest {
                     .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
                     .data = byteArrayOf(1)
             }
-        return listOf(missing, unmappable, outOfBounds)
+        return listOf(getterFailure, missing, unmappable, outOfBounds)
     }
 
     private fun assertVideoMaterializationLossStops(
@@ -1367,6 +1371,7 @@ class PlaybackFilterAdmissionTest {
             val events = listOfNotNull(headers, empty, rejected, late)
             fixture.assertStoppedVideo(decoder, filter, events)
             assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
             val failedBlock = Shadow.extract<NativeMediaEvent>(rejected).block
             if (failedBlock != null) assertEquals(1, Shadow.extract<NativeLinearBlock>(failedBlock).recycles)
             if (kind == PlaybackPipeline.VideoCodecKind.HEVC) {
@@ -1404,6 +1409,7 @@ class PlaybackFilterAdmissionTest {
             listOf(empty, rejected, late, stale).forEach {
                 assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
             }
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
             Shadow.extract<NativeMediaEvent>(rejected).block?.let {
                 assertEquals(1, Shadow.extract<NativeLinearBlock>(it).recycles)
             }

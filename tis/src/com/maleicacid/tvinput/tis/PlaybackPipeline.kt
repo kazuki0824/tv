@@ -2067,8 +2067,8 @@ class PlaybackPipeline(
         }
     }
 
-    // 入力・資源寿命を保ちながら、既存の入力拒否を発生点で返す。
-    @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod")
+    // 入力・資源寿命を保ちながら、既存の入力拒否を発生点で返す。SDKの取得例外は型を限定せず取得箇所で扱う。
+    @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod", "TooGenericExceptionCaught")
     private fun sampleFromEvent(
         event: MediaEvent,
         isAudio: Boolean,
@@ -2091,7 +2091,12 @@ class PlaybackPipeline(
             return MediaSampleResult.ContractRejected
         }
         val block =
-            event.linearBlock ?: run {
+            try {
+                event.linearBlock
+            } catch (error: RuntimeException) {
+                Log.w(LogTags.TIS, "MediaEvent LinearBlock の取得に失敗しました", error)
+                null
+            } ?: run {
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MISSING_LINEAR_BLOCK, isAudio)
                 return MediaSampleResult.InputLost
             }
