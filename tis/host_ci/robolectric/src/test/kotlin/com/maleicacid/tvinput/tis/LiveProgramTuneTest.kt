@@ -399,6 +399,7 @@ class LiveProgramTuneTest {
         val surface = android.view.Surface(texture)
         try {
             check(session.onTune(TvContract.buildChannelUri(2L)))
+            if (fromUnknown) verifyInitialProviderNotificationKeepsTuning(session, owner, provider)
             owner.callControl(5_000L) {
                 val full = snapshotForBothStations()
                 val sample = full.programs.events.single { it.serviceKey == key }
@@ -645,6 +646,48 @@ class LiveProgramTuneTest {
         ReflectionHelpers.setField(session, "surface", surface)
         val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
         ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+    }
+
+    private fun verifyInitialProviderNotificationKeepsTuning(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        provider: ChannelOnlyProvider,
+    ) {
+        owner.callControl(5_000L) {
+            check(ReflectionHelpers.getField<ServiceKey>(session, "currentService") == ServiceKey(4, 1, 2))
+            check(ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == PlaybackStartState.Idle)
+        }
+        val unavailable = mutableListOf<Int>()
+        val callbackType = Class.forName("android.media.tv.ITvInputSessionCallback")
+        val callback =
+            java.lang.reflect.Proxy.newProxyInstance(
+                callbackType.classLoader,
+                arrayOf(callbackType),
+            ) { _, method, args ->
+                if (method.name == "onVideoUnavailable") unavailable += args[0] as Int
+                null
+            }
+        ReflectionHelpers.setField(session, "mSessionCallback", callback)
+        ReflectionHelpers.setField(session, "mHandler", android.os.Handler(android.os.Looper.getMainLooper()))
+        val queries = AtomicInteger()
+        provider.beforeProgramQuery = {
+            queries.incrementAndGet()
+            error("初回SI未確定時の照会失敗")
+        }
+        try {
+            val resolver = RuntimeEnvironment.getApplication().contentResolver
+            for (uri in listOf(TvContract.buildChannelUri(1L), TvContract.buildProgramUri(3001L))) {
+                resolver.notifyChange(uri, null)
+                awaitPublicationNotification(owner)
+                org.robolectric.Shadows
+                    .shadowOf(android.os.Looper.getMainLooper())
+                    .idle()
+                check(queries.get() == 0)
+                check(TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN !in unavailable)
+            }
+        } finally {
+            provider.beforeProgramQuery = {}
+        }
     }
 
     private fun verifyUnrelatedProviderNotificationWithParentalControlsDisabled() {

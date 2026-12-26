@@ -1773,7 +1773,14 @@ class MaleicacidLiveSession(
 
     private fun reevaluateProviderRating() {
         val service = currentService ?: return
-        if (tvInputManager?.isParentalControlsEnabled != true) return
+        // 初回SI待ちの評価は通常のSI更新に任せ、別局の通知でTUNINGを失敗に変えない。
+        val awaitingInitialAccess =
+            playbackState == PlaybackStartState.Idle && lastParentalAccessState == ParentalAccessState.UNKNOWN
+        if (tvInputManager?.isParentalControlsEnabled != true ||
+            (awaitingInitialAccess && initialLiveSiPending(currentServicePolicy()))
+        ) {
+            return
+        }
         val authority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, service)
         if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed ||
             authority == CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast
