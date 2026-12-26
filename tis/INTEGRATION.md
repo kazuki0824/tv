@@ -261,16 +261,17 @@ m MaleicacidTvInput
 
 patchを適用した構成の実機ではprivate listenerのJava/JNI/native型接続と、`DESIGN_JA.md`がExact modeに要求する観測を確認する。TIS host CIはstock APIでの静的compileとrepository内契約を確認するものであり、このplatform patchのnative実行時確認を代替しない。未パッチ構成では公開Codec callbackを近似Compatibilityとして使用する。利用不能なprivate callbackだけを理由に正常視聴を停止させず、最終出力の厳密な継続監視は表明しない。未パッチ構成のruntime結果をExact modeの確認結果として扱わない。これらは任意patchを採用する製品の統合・検証gateなので`future_work/r53`へ重複配置しない。
 
-## MediaSyncの解放（#334）
+## MediaSyncの解放試験（#334）
 
-LineageOS 22.1 の frameworks/av（基準 c2d9d7b479e84a27c09468a41e39d7c6c58ae748）に、下記のパッチを一度だけ適用する。自動適用済みなら手動適用は不要。診断パッチとの併用時は診断を先に適用する。
+LineageOS 22.1のframeworks/avに対する循環参照の修正は、[android_device_maleicacid_androidtv_tools #33](https://github.com/kazuki0824/android_device_maleicacid_androidtv_tools/pull/33) が提供する。同修正を含むtoolsの `get_android_qcow2.sh` では、`patches/lineage-22.1/apply_patches.sh` が同じディレクトリの `frameworks_av_mediasync_listener_lifetime.patch` を診断パッチの直後に適用する。ビルドログの `MediaSync listener lifetime` が `APPLIED` または `PRESENT` であることを確認する。
+
+libstagefrightを含むシステムイメージで起動し、この試験を含むtvのツリーから次を実行する。
 
 ```bash
-git -C "$ANDROID_BUILD_TOP/frameworks/av" apply \
-  "$ANDROID_BUILD_TOP/vendor/maleicacid/tv/tis/platform_patches/lineage-22.1/frameworks_av_mediasync_listener_lifetime.patch"
+atest MaleicacidTvInputAcceptanceTests:com.maleicacid.tvinput.tis.MediaSyncLifetimeTest
 ```
 
-libstagefrightを含むシステムイメージを再ビルドして起動後、`atest MaleicacidTvInputAcceptanceTests:com.maleicacid.tvinput.tis.MediaSyncLifetimeTest` を実行する。実放送でも選局・復旧を繰り返し、解放後の生成・破棄の差とAudioFlingerの当該UIDの残数が累積しないことを確認する。
+MediaSyncとAudioTrackを1組ずつ48回生成・解放し、全回で初期化が成功することを確認する。実放送では選局・復旧を繰り返し、再生停止後にMediaSyncの生成数と破棄数の差、およびAudioFlingerの当該UIDのTrack残数が累積しないことも確認する。
 
 ## 黒画面・停止不能・旧映像の診断採取
 
