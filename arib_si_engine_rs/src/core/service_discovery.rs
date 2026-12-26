@@ -5098,7 +5098,7 @@ mod tests {
                             .state()
                             .table_requirements
                             .iter()
-                            .any(|status| status.component == "SDT-other"
+                            .any(|status| status.component == TableComponent::SdtOther
                                 && status.transport_stream_id == Some(tsid)));
                     }
                     assert_eq!(snapshot.services.len(), 3);
@@ -5229,7 +5229,7 @@ mod tests {
                     "previous={previously_observed} empty_first={empty_first}"
                 );
                 assert!(state.table_requirements.iter().any(|row| {
-                    row.component == "SDT-other"
+                    row.component == TableComponent::SdtOther
                         && row.original_network_id == Some(0x7fe0)
                         && row.transport_stream_id == Some(0x7fe1)
                         && row.required
