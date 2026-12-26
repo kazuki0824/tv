@@ -13,7 +13,8 @@ class MediaSyncLifetimeTest {
     @Test
     fun releasedGraphsDoNotExhaustPlaybackTracks() {
         val format =
-            AudioFormat.Builder()
+            AudioFormat
+                .Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .setSampleRate(48000)
