@@ -320,6 +320,12 @@ class PlaybackPipeline(
         }
     }
 
+    private sealed interface MediaSampleResult {
+        data object InputLost : MediaSampleResult
+
+        data object ContractRejected : MediaSampleResult
+    }
+
     private data class MediaSample(
         val event: MediaEvent,
         val block: MediaCodec.LinearBlock,
@@ -327,7 +333,7 @@ class PlaybackPipeline(
         val size: Int,
         val presentationTimeUs: Long,
         val isAudio: Boolean,
-    ) {
+    ) : MediaSampleResult {
         // キューの寿命に閉じた映像診断。開始時刻だけをworkerから完了前のownerへ公開する。
         var pendingSinceNs = 0L
             private set
@@ -1201,11 +1207,18 @@ class PlaybackPipeline(
                                                                 throw error
                                                             }
                                                             Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
-                                                            null
+                                                            MediaSampleResult.InputLost
                                                         }
-                                                if (sample == null) {
+                                                if (sample !is MediaSample) {
                                                     if (event.dataLength > 0L && inputIsCurrent()) {
-                                                        if (isHevcVideo) {
+                                                        val target = if (isAudio) targetAudioDecoder else targetVideoDecoder
+                                                        if (sample == MediaSampleResult.InputLost && target?.hasConfiguredCodec() == true) {
+                                                            inputIdentity.set(null)
+                                                            stopAfterCompressedInputLoss(
+                                                                filterGeneration,
+                                                                "MEDIA_EVENT_MATERIALIZATION_FAILED isAudio=$isAudio pid=$pidValue",
+                                                            )
+                                                        } else if (isHevcVideo) {
                                                             inputIdentity.set(null)
                                                             targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
                                                         } else if (isMpeg2Video) {
@@ -2054,28 +2067,28 @@ class PlaybackPipeline(
     private fun sampleFromEvent(
         event: MediaEvent,
         isAudio: Boolean,
-    ): MediaSample? {
+    ): MediaSampleResult {
         val offset = event.offset
         val length = event.dataLength
         val rangeDecision = mediaEventBoundsDecision(offset, length, Long.MAX_VALUE)
         if (rangeDecision == MediaEventBoundsDecision.MALFORMED) {
             malformedSamplesDropped++
             Log.w(LogTags.TIS, "MediaEvent の offset/length が不正なため破棄します offset=$offset length=$length malformed=$malformedSamplesDropped")
-            return null
+            return MediaSampleResult.InputLost
         }
         if (rangeDecision == MediaEventBoundsDecision.OVERSIZED) {
             oversizedSamplesDropped++
             Log.w(LogTags.TIS, "MediaEvent range をblock modelのInt範囲へ安全にnarrowできません offset=$offset length=$length")
-            return null
+            return MediaSampleResult.InputLost
         }
         if (event.isSecureMemory) {
             rejectSecureMediaEvent(isAudio)
-            return null
+            return MediaSampleResult.ContractRejected
         }
         val block =
             event.linearBlock ?: run {
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MISSING_LINEAR_BLOCK, isAudio)
-                return null
+                return MediaSampleResult.InputLost
             }
         var transferred = false
         try {
@@ -2087,11 +2100,11 @@ class PlaybackPipeline(
                         .capacity()
                         .toLong()
                 }.onFailure { Log.w(LogTags.TIS, "MediaEvent LinearBlock の map に失敗しました", it) }
-                    .getOrNull() ?: return null
+                    .getOrNull() ?: return MediaSampleResult.InputLost
             if (mediaEventBoundsDecision(offset, length, capacity) == MediaEventBoundsDecision.OUT_OF_BOUNDS) {
                 malformedSamplesDropped++
                 Log.w(LogTags.TIS, "MediaEvent が LinearBlock 範囲外です offset=$offset length=$length capacity=$capacity")
-                return null
+                return MediaSampleResult.InputLost
             }
             val rawPts = event.pts
             if (!isAuthoritativePtsValid(rawPts)) {
@@ -2105,7 +2118,7 @@ class PlaybackPipeline(
                 } else {
                     emitUnavailable(PlaybackUnavailableReason.INVALID_MEDIA_TIMESTAMP, detail)
                 }
-                return null
+                return MediaSampleResult.ContractRejected
             }
             val track = if (isAudio) PtsTrack.AUDIO else PtsTrack.VIDEO
             val presentationTimeUs = ptsEpochCoordinator.normalize(track, rawPts)
