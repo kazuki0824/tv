@@ -782,6 +782,8 @@ px4_drv backendはRF/carrier lockを直接返すuserspace APIを持たないた�
 
 HALは同ABIを`device/src/px4/abi.rs::PTX_GET_LOCK_STATUS`として固定し、active backend sessionの`observe_signal_state()`から副作用なくcurrent lockを取得する。したがってpx4の`FrontendInfo.statusCaps`には`DEMOD_LOCK`をadvertiseし、`getStatus(DEMOD_LOCK)`およびtune/scan workerのlock/lost-lock/relock判定は同一generationのfresh readbackから導出する。`PTX_GET_CNR`、TS packet到達、過去の`PTX_SET_CHANNEL`成功履歴だけをcurrent `DEMOD_LOCK`の代替にしてはならない。readback I/O failure、`EAGAIN`、古いgenerationは正常な`false`へ捏造せず既存backend failure/pending契約へ接続する。
 
+ライブ入力EOFで現行Tune workerが取消しなく正常終了し、backend停止・回収の成功が確認された場合は、現行のlock監視終了として既存終端受理でIdle／signal Unknownへ遷移する。EOFからRF lock喪失やNO_SIGNALを推定して通知しない。旧generation、取消し、NoData再試行、backend停止失敗は各既存の終了経路に従う。
+
 `PTX_SET_CHANNEL`が選局時に内部`check_lock()`を使用する既存動作は維持するが、その一回の成功履歴は後続current statusの代替にしない。transport health（188-byte境界、sync、TEI、continuity、無受信時間等）も`DEMOD_LOCK`/`RF_LOCK`の真値へ写像しない。採用driver commitを変更する場合は、新commitに同等のread-only lock ABIとfailure分離が存在することをproduct integration証跡として更新するまでpx4 `DEMOD_LOCK` capabilityを維持してはならない。
 
 ## px4_drv ISDB-S TMCC TSID list 方針

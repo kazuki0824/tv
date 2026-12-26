@@ -90,6 +90,10 @@ impl FrontendWorkerTerminalEvent {
         self.worker_kind
     }
 
+    pub(crate) fn completed_normally(&self) -> bool {
+        self.cleanup_succeeded && matches!(self.terminal_result, WorkerTerminalResult::Normal(()))
+    }
+
     pub fn into_terminal_result(self) -> WorkerTerminalResult<()> {
         self.terminal_result
     }

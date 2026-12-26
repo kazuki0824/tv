@@ -35,6 +35,7 @@ impl FrontendWorkerTerminationUseCase {
         let frontend_id = event.frontend_id();
         let owner_generation = event.owner_generation();
         let worker_kind = event.worker_kind();
+        let completed_normally = event.completed_normally();
         let terminal_failure = WorkerFailureClassifier::classify_terminal(
             event.into_terminal_result(),
             "frontend worker panicked or could not be joined",
@@ -71,6 +72,16 @@ impl FrontendWorkerTerminationUseCase {
                         .frontend_txn()
                         .mark_frontend_scan_session_backend_failed(frontend_id, owner_generation)?,
                 }
+            } else if completed_normally
+                && worker_kind == FrontendWorkerKind::Tune
+                && matches!(snapshot.state, FrontendRuntimeState::Tuning { generation } if generation == owner_generation)
+            {
+                // NO_SIGNALは既にIdleへ遷移済み。取消しは停止txnが所有する。
+                // 現行Tuneの正常終了(入力EOF)で監視が終わった場合、
+                // 過去のlockを残さずUnknownへ戻す。RFの喪失とは断定しない。
+                runtime
+                    .frontend_txn()
+                    .clear_frontend_live_reader_descriptor_and_idle(frontend_id)?;
             }
         }
 

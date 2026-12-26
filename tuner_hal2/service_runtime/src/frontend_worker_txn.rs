@@ -3653,6 +3653,282 @@ mod px4_stop_before_join_tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
+    #[test]
+    fn uncancelled_live_eof_retires_current_lock_only_after_successful_stop() {
+        use crate::{
+            ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
+            ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
+            ObjectQueryResponse,
+        };
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+
+        struct ReadUntilEof(Arc<AtomicBool>);
+        impl Read for ReadUntilEof {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if self.0.load(Ordering::Acquire) {
+                    Ok(0)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+        }
+        for (stop_fails, stale) in [(false, false), (true, false), (false, true)] {
+            let frontend_id = 1;
+            let mut service = TunerServiceRuntime::new();
+            service.boot_from_probe_results([crate::tests::available(
+                frontend_id,
+                FrontendBackendKind::Px4CharDevice,
+                FrontendSystem::IsdbT,
+                "/dev/test-px4",
+                None,
+            )]);
+            service
+                .install_filter_event_dispatcher(Arc::new(crate::tests::NoopFilterEventDispatcher))
+                .unwrap();
+            let object = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(
+                    frontend_id,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenFrontendById,
+                    },
+                )
+                .unwrap();
+            let demux = service.allocate_demux_runtime().unwrap();
+            service
+                .set_demux_frontend_data_source(demux.id.0, frontend_id)
+                .unwrap();
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbT,
+                frequency: 473_142_857,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: Some(6_000_000),
+                symbol_rate: None,
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            let mut txn = service.frontend_txn();
+            let generation = txn
+                .prepare_frontend_worker_replacement_generation(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                )
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+                .unwrap();
+            txn.commit_frontend_tune_after_fence(frontend_id, generation, request.clone())
+                .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let eof = Arc::new(AtomicBool::new(false));
+            let read_eof = eof.clone();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let resume_rx = Mutex::new(resume_rx);
+            let (notify_tx, notify_rx) = mpsc::channel();
+            let session = FrontendBackendSession::new_test_px4(
+                std::fs::File::open("/dev/null").unwrap(),
+                move || Box::new(ReadUntilEof(read_eof.clone())),
+                move || {
+                    stop_tx.send(()).unwrap();
+                    resume_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    if stop_fails {
+                        Err(HalError::Unsupported("STOP error"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            let mut workers = FrontendWorkerRegistry::default();
+            let worker_runtime = runtime.clone();
+            workers
+                .start(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                    generation,
+                    move |ctx| {
+                        let notifier: FrontendTuneNotifier = Arc::new(move |_, _, event| {
+                            notify_tx.send(event).unwrap();
+                            Ok(())
+                        });
+                        let mut cleanup_proof = None;
+                        let result = run_frontend_backend_tune_session_worker(
+                            worker_runtime.clone(),
+                            &ctx,
+                            session,
+                            FrontendBackendKind::Px4CharDevice,
+                            Instant::now() + Duration::from_secs(2),
+                            frontend_id,
+                            generation,
+                            notifier,
+                            &mut cleanup_proof,
+                        );
+                        finish_frontend_worker_execution(
+                            &worker_runtime,
+                            &ctx,
+                            result,
+                            cleanup_proof,
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                notify_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                FrontendTuneNotification::Locked
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let snapshot = runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap();
+                assert!(snapshot.tune_lock_qualified);
+                if snapshot
+                    .active_live_pump_progress
+                    .is_some_and(|p| p.would_block_retries > 0)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let status = || {
+                ObjectMethodUseCase::execute_query_after_live(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    ObjectQueryRequest::FrontendGetStatus {
+                        status_types: vec![ObjectFrontendStatusType::DemodLock],
+                    },
+                )
+            };
+            let readiness = || {
+                ObjectMethodUseCase::execute_query_after_live(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+                        status_types: vec![ObjectFrontendStatusType::DemodLock],
+                    },
+                )
+            };
+            assert!(
+                matches!(status().unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(true)])
+            );
+            assert!(
+                matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![ObjectFrontendStatusReadinessValue::Stable])
+            );
+            // WouldBlockは再試行。EOFを投入したときだけ正常終端が発生する。
+            eof.store(true, Ordering::Release);
+            stop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if stale {
+                let mut guard = runtime.lock().unwrap();
+                let mut txn = guard.frontend_txn();
+                txn.fence_frontend_worker_replacement_generation(frontend_id, generation + 1)
+                    .unwrap();
+                txn.commit_frontend_tune_after_fence(frontend_id, generation + 1, request.clone())
+                    .unwrap();
+                txn.record_frontend_signal_state(
+                    frontend_id,
+                    generation + 1,
+                    FrontendSignalState::Locked,
+                )
+                .unwrap();
+                txn.record_frontend_tune_lock_qualified(frontend_id, generation + 1)
+                    .unwrap();
+            }
+            resume_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let outcome = loop {
+                if let Some(outcome) = workers.take_completed(frontend_id, FrontendWorkerKind::Tune)
+                {
+                    break outcome;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            assert!(stop_rx.try_recv().is_err(), "EOFに対するSTOPは1回");
+            assert!(
+                notify_rx.try_recv().is_err(),
+                "EOFからRF喪失/NO_SIGNALを推定しない"
+            );
+            let after = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            assert!(after.active_live_pump_progress.is_none());
+            assert!(after
+                .live_pump_reports
+                .iter()
+                .any(|report| report.generation == generation
+                    && report.reached_eof
+                    && report.cancel_reason.is_none()));
+            if stop_fails {
+                assert!(matches!(
+                    outcome,
+                    FrontendWorkerStopOutcome::Completed {
+                        result: Err(_),
+                        cleanup_result: Err(_),
+                        ..
+                    }
+                ));
+                assert_eq!(after.state, FrontendRuntimeState::Failed);
+                assert!(workers.has_cleanup_obligations());
+                assert!(status().is_err());
+                assert!(
+                    matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![ObjectFrontendStatusReadinessValue::Unavailable])
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    FrontendWorkerStopOutcome::Completed {
+                        result: Ok(()),
+                        cleanup_result: Ok(()),
+                        ..
+                    }
+                ));
+                assert!(!workers.has_cleanup_obligations());
+                if stale {
+                    assert_eq!(
+                        after.state,
+                        FrontendRuntimeState::Tuning {
+                            generation: generation + 1
+                        }
+                    );
+                    assert!(after.tune_lock_qualified);
+                    assert!(
+                        matches!(status().unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(true)])
+                    );
+                } else {
+                    assert_eq!(after.state, FrontendRuntimeState::Idle);
+                    assert_eq!(after.signal_state, FrontendSignalState::Unknown);
+                    assert!(!after.tune_lock_qualified);
+                    assert!(after.active_tune_request.is_none());
+                    assert!(after.live_reader_descriptor.is_none());
+                    assert!(
+                        matches!(status().unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(false)])
+                    );
+                    assert!(
+                        matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![ObjectFrontendStatusReadinessValue::Unstable])
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn worker_body_cleanup_without_px4_stop_preserves_report_result() {
         for report_result in [Ok(()), Err(HalError::Unsupported("pump report failure"))] {

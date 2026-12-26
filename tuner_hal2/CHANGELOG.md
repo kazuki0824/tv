@@ -1,3 +1,7 @@
+# 2026-12-27 ライブ入力EOF後のロック監視状態を失効（#344）
+
+- 現行Tune workerの正常終端受理と物理回収成功を条件に既存runtimeをIdle／signal Unknownへ戻す。RF喪失の推定、通知追加、世代・回収責務の変更は行わない。制御したPX4 readerのWouldBlock、EOF、STOP成功/失敗、旧世代の遅延終端を既存公開状態照会まで試験する。製品Soong・実機は未確認。
+
 # 2026-12-27 旧Frontend世代のTS混入とDemux一時切断を区別（#344）
 
 - 起動時のFrontend generationを既存live pump sinkへ渡し、配送ロック内で旧世代を除外する。最後のDemux切断と再結合を通常状態として扱い、実read/配送障害は維持する。読取り境界を制御したhost pump試験で生成前切断・読取り中切断・再結合・旧世代の遅延読取りを検査する。製品Soong、実機VTSは未確認。
