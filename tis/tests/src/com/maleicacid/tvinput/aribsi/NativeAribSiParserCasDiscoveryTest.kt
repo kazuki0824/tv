@@ -1165,6 +1165,61 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    @Test
+    fun splitNitNetworkMetadataAllowsRegistrationInBothSectionOrders() {
+        val pat =
+            PAT_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+            }
+        val sdt =
+            SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+                it[8] = 0x7f
+                it[9] = 0xe0
+            }
+        val pmt = PMT_WITH_PROGRAM_AND_ES_CA_BODY.copyOf().also { it[18] = 0x02 }
+        val network = mutableListOf(0x40, 0xf0, 0, 0x7f, 0xe0, 0xc1, 0, 1, 0xf0, 8, 0x40, 2, 0x0e, 'N'.code)
+        network += listOf(0xfe, 2, 3, 0, 0xf0, 0)
+        val transportDescriptors = listOf(0xcd, 8, 1, 9, 0x0e, 'A'.code, 0x0f, 1, 0, 1, 0x41, 3, 0, 1, 1)
+        val transport =
+            mutableListOf(0x40, 0xf0, 0, 0x7f, 0xe0, 0xc1, 1, 1, 0xf0, 0, 0xf0, 6 + transportDescriptors.size)
+        transport += listOf(0x7f, 0xe0, 0x7f, 0xe0, 0xf0, transportDescriptors.size) + transportDescriptors
+        setSectionLength(network, 0xf0)
+        setSectionLength(transport, 0xf0)
+        for (order in listOf(listOf(network, transport), listOf(transport, network))) {
+            NativeAribSiParser().use { parser ->
+                parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+                for ((pid, body) in listOf(PID_PAT to pat, PID_SDT to sdt, PID_PMT to pmt)) {
+                    check(parser.ingestSection(TsPid(pid), section(body)) == SiStatus.OK)
+                }
+                check(parser.ingestSection(TsPid.NIT, section(order[0].toIntArray())) == SiStatus.OK)
+                val pending =
+                    parser
+                        .serviceRegistrationSnapshot()
+                        .semanticFactsByServiceKey.values
+                        .single()
+                check(
+                    !ServicePolicyEvaluator
+                        .evaluate(pending, expectedSmdBroadcastSystem = BroadcastSystem.ISDB_T)
+                        .registrationReady,
+                )
+                check(parser.ingestSection(TsPid.NIT, section(order[1].toIntArray())) == SiStatus.OK)
+                val snapshot = parser.serviceRegistrationSnapshot()
+                val facts = snapshot.semanticFactsByServiceKey.values.single()
+                val decision =
+                    ServicePolicyEvaluator.evaluate(
+                        facts,
+                        expectedSmdBroadcastSystem = BroadcastSystem.ISDB_T,
+                    )
+                check(decision.registrationReady) { "完成NITの登録不可: ${decision.reasons}" }
+                check(snapshot.actualTransportMetadata.single().networkName == "N")
+                check(snapshot.actualTransportMetadata.single().transportStreamName == "A")
+            }
+        }
+    }
+
     // 一つの契約の試験集合・時系列を保持し、検証シナリオを分断しない。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("LongMethod", "MaxLineLength")

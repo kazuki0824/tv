@@ -163,6 +163,11 @@ impl SectionTracker {
                 .is_some_and(|bytes| bytes == payload)
     }
 
+    pub(crate) fn complete_payloads(&self) -> Option<impl Iterator<Item = &[u8]>> {
+        self.is_complete()
+            .then(|| self.payloads.values().map(Vec::as_slice))
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         if self.inconsistent {
             return false;
