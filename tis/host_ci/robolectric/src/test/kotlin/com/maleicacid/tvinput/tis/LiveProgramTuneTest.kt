@@ -313,6 +313,7 @@ class LiveProgramTuneTest {
     @Test(timeout = 60_000)
     fun publicationCompletionReevaluatesBlockedUnratedProgram() {
         for (publication in RatingPublication.entries) verifyPublicationRating(publication)
+        verifyPublicationRating(RatingPublication.SAME_OCCURRENCE, blockRated = true)
         verifyPublicationRating(RatingPublication.NEW_PROGRAM, blockRated = true)
         verifyUnrelatedProviderNotificationWithParentalControlsDisabled()
         for (replacement in RatingReplacement.entries) {
@@ -322,7 +323,7 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE, NEW_PROGRAM }
+    private enum class RatingPublication { COMPLETE, PARTIAL, UNKNOWN, VIDEO, FULL_QUEUE, NEW_PROGRAM, SAME_OCCURRENCE }
 
     private enum class RatingReplacement { RETUNE, NEW_SESSION }
 
@@ -338,10 +339,12 @@ class LiveProgramTuneTest {
         val videoUpdate = publication == RatingPublication.VIDEO
         val fillDataQueue = publication == RatingPublication.FULL_QUEUE
         val newProgram = publication == RatingPublication.NEW_PROGRAM
+        val sameOccurrence = publication == RatingPublication.SAME_OCCURRENCE
         val application = RuntimeEnvironment.getApplication()
         val provider =
             ChannelOnlyProvider("rating").apply {
-                retainCurrentRating = true
+                retainCurrentRating = !sameOccurrence
+                trackProgramRows = sameOccurrence
                 notifyProgramWrites = replacement != null || fillDataQueue
             }
         val batches = AtomicInteger()
@@ -406,7 +409,8 @@ class LiveProgramTuneTest {
                 val now = System.currentTimeMillis()
                 val event =
                     sample.copy(
-                        startTimeMillis = now - 1_000L,
+                        startTimeMillis = now - if (sameOccurrence) 120_000L else 1_000L,
+                        durationMillis = if (sameOccurrence) 1_800_000L else sample.durationMillis,
                         source = sample.source.copy(tableId = 0x50),
                         descriptors = sample.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 9))),
                     )
@@ -447,6 +451,21 @@ class LiveProgramTuneTest {
                             mapOf(key to facts),
                     ),
                 )
+                if (sameOccurrence) {
+                    seedOverlappingFuturePf(provider, event)
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                    )
+                    check(
+                        ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() ==
+                            if (blockRated) "UNKNOWN" else "ALLOWED",
+                    )
+                    ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                    return@callControl
+                }
                 if (fromUnknown) {
                     check(surface.isValid)
                     ReflectionHelpers.setField(session, "surface", surface)
@@ -493,6 +512,27 @@ class LiveProgramTuneTest {
                 }
                 if (!videoUpdate) provider.beforeInsert = blockInsertion
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+            }
+            if (sameOccurrence) {
+                awaitPublicationNotification(owner)
+                owner.callControl(5_000L) {
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        session,
+                        "reevaluateParentalControls",
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+                        ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                    )
+                    check(
+                        provider.programRows.getValue(1001L).getAsString(TvContract.Programs.COLUMN_CONTENT_RATING) ==
+                            "com.android.tv/ISDB/ISDB_6",
+                    )
+                    check(provider.writtenChannelIds.isEmpty())
+                    check(
+                        ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() ==
+                            if (blockRated) "UNKNOWN" else "ALLOWED",
+                    )
+                }
+                return
             }
             if (videoUpdate) {
                 awaitPublicationNotification(owner)
@@ -602,6 +642,44 @@ class LiveProgramTuneTest {
             check(activeOwner.awaitTermination(5, TimeUnit.SECONDS))
             surface.release()
             texture.release()
+        }
+    }
+
+    private fun seedOverlappingFuturePf(
+        provider: ChannelOnlyProvider,
+        event: AribEvent,
+    ) {
+        val key = event.serviceKey
+        val future =
+            event.copy(
+                eventId = event.eventId + 1,
+                startTimeMillis = event.startTimeMillis + 180_000L,
+                durationMillis = 600_000L,
+                source = event.source.copy(tableId = 0x4f),
+            )
+        listOf(event, future).forEachIndexed { index, sample ->
+            val record =
+                ProgramRecord(
+                    key,
+                    sample.eventId,
+                    ProviderDataBridge.buildProgramKey(key, sample.eventId),
+                    sample.startTimeMillis,
+                    sample.durationMillis,
+                    "保存番組",
+                    "",
+                    source = sample.source,
+                    casFactsCanonicalJson = testCasFacts(false),
+                )
+            val encoded = ProviderDataBridge.buildProgramProviderData(record) as ProviderDataBridge.Success
+            provider.programRows[1001L + index] =
+                ContentValues().apply {
+                    put(TvContract.Programs.COLUMN_CHANNEL_ID, 2L)
+                    put(TvContract.Programs.COLUMN_EVENT_ID, sample.eventId)
+                    put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, sample.startTimeMillis)
+                    put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, sample.startTimeMillis + sample.durationMillis)
+                    put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/ISDB_6")
+                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
+                }
         }
     }
 
@@ -1097,6 +1175,9 @@ class LiveProgramTuneTest {
         verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true, failFirstC = true)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true, widerInFlightCorrection = true)
     }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
@@ -1242,6 +1323,8 @@ class LiveProgramTuneTest {
         empty: Boolean = false,
         publishPartial: Boolean = false,
         failFirstC: Boolean = false,
+        repeatInFlight: Boolean = false,
+        widerInFlightCorrection: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
@@ -1331,7 +1414,13 @@ class LiveProgramTuneTest {
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
             if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
             if (queueMode == DeletionQueueMode.IN_FLIGHT) {
-                return verifyInFlightDeletion(provider, resume) { v, split, end -> submitVersion(v, split, end) }
+                return verifyInFlightDeletion(
+                    provider,
+                    resume,
+                    repeatInFlight,
+                    failFirstC,
+                    widerInFlightCorrection,
+                ) { v, split, end -> submitVersion(v, split, end) }
             }
             submitVersion(2, 15, 20)
             if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
@@ -1381,6 +1470,9 @@ class LiveProgramTuneTest {
     private fun verifyInFlightDeletion(
         provider: ChannelOnlyProvider,
         resume: CountDownLatch,
+        repeat: Boolean,
+        failFirst: Boolean,
+        widerCorrection: Boolean,
         submit: (Int, Int, Int) -> Unit,
     ) {
         val entered = CountDownLatch(1)
@@ -1390,11 +1482,23 @@ class LiveProgramTuneTest {
         }
         submit(2, 15, 20)
         check(entered.await(5, TimeUnit.SECONDS))
-        submit(3, 16, 20)
+        if (repeat) submit(2, 15, 20)
+        if (failFirst) failNextProgramBatch(provider)
+        submit(3, 16, if (widerCorrection) 80 else 20)
         resume.countDown()
         awaitLivePublication()
         check(provider.saved == null)
-        check(provider.ranges.takeLast(2) == listOf(60L, 20L))
+        val expectedEnd =
+            when {
+                widerCorrection -> 80L
+                failFirst -> 60L
+                else -> 20L
+            }
+        if (failFirst) {
+            check(provider.ranges.last() == expectedEnd)
+        } else {
+            check(provider.ranges.takeLast(2) == listOf(60L, expectedEnd))
+        }
     }
 
     private fun pauseProgramPublication(resume: CountDownLatch) {

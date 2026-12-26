@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
@@ -39,7 +40,7 @@ internal class LiveProgramPublisher(
 
     private class DeletionCoverage(
         val profile: Int,
-        val acquisitions: Map<TsPid, Long>,
+        val sources: Map<TsPid, EitInstanceState>,
         val window: AribEpgUpdateWindow,
     )
 
@@ -98,16 +99,29 @@ internal class LiveProgramPublisher(
     // actual p/fの表IDは規格値として直接照合する。
     @Suppress("MagicNumber")
     private fun rememberDeletionWindows(latest: ProgramPublishSnapshot) {
-        val acquisitions =
+        val sourcesByService =
             latest.eitInstances
                 .filter { it.tableId == 0x4e && it.currentNextIndicator && !it.inconsistent }
                 .groupBy { it.serviceKey }
-                .mapValues { (_, instances) -> instances.associate { it.pid to it.acquisitionSequence } }
+                .mapValues { (_, instances) -> instances.associateBy { it.pid } }
         deletionCoverage.removeAll { prior ->
-            prior.profile != latest.discoveryProfile || prior.acquisitions != acquisitions[prior.window.serviceKey]
+            prior.profile != latest.discoveryProfile ||
+                prior.sources.mapValues { it.value.acquisitionSequence } !=
+                sourcesByService[prior.window.serviceKey]?.mapValues { it.value.acquisitionSequence }
         }
         latest.updateWindows.filter { it.deletionAuthoritative }.forEach { incoming ->
-            val sources = acquisitions[incoming.serviceKey] ?: return@forEach
+            val sources = sourcesByService[incoming.serviceKey] ?: return@forEach
+            // 書込み中と同じ版・同じ範囲の再提出は、成功なら既存の根拠と一緒に消費される。
+            // 失敗した根拠は既存の集合に残るため、別の削除範囲を作る必要はない。
+            if (writingDeletionCoverage.any { prior ->
+                    prior.profile == latest.discoveryProfile && prior.sources == sources &&
+                        prior.window.serviceKey == incoming.serviceKey &&
+                        prior.window.windowStartMillis <= incoming.windowStartMillis &&
+                        incoming.windowEndMillis <= prior.window.windowEndMillis
+                }
+            ) {
+                return@forEach
+            }
             val overlaps =
                 deletionCoverage.filter { prior ->
                     val window = prior.window
