@@ -1175,9 +1175,9 @@ class LiveProgramTuneTest {
         verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true, failFirstC = true)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT, repeatInFlight = true, widerInFlightCorrection = true)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_FAILURE)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_WIDER)
     }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
@@ -1294,7 +1294,17 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class DeletionQueueMode { SERIAL, COALESCED, REPLAY_COMMITTED, IN_FLIGHT }
+    private enum class DeletionQueueMode(
+        val inFlight: Boolean = false,
+    ) {
+        SERIAL,
+        COALESCED,
+        REPLAY_COMMITTED,
+        IN_FLIGHT(true),
+        IN_FLIGHT_REPEAT(true),
+        IN_FLIGHT_FAILURE(true),
+        IN_FLIGHT_WIDER(true),
+    }
 
     private fun verifyCommittedDeletionSkipped(
         publisher: LiveProgramPublisher,
@@ -1323,8 +1333,6 @@ class LiveProgramTuneTest {
         empty: Boolean = false,
         publishPartial: Boolean = false,
         failFirstC: Boolean = false,
-        repeatInFlight: Boolean = false,
-        widerInFlightCorrection: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
@@ -1360,7 +1368,7 @@ class LiveProgramTuneTest {
                     val following =
                         when {
                             v == 1 -> 103
-                            queueMode == DeletionQueueMode.IN_FLIGHT && v == 3 -> 106
+                            queueMode.inFlight && v == 3 -> 106
                             else -> 104
                         }
                     buildList {
@@ -1413,14 +1421,10 @@ class LiveProgramTuneTest {
             awaitLivePublication()
             check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
             if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
-            if (queueMode == DeletionQueueMode.IN_FLIGHT) {
-                return verifyInFlightDeletion(
-                    provider,
-                    resume,
-                    repeatInFlight,
-                    failFirstC,
-                    widerInFlightCorrection,
-                ) { v, split, end -> submitVersion(v, split, end) }
+            if (queueMode.inFlight) {
+                return verifyInFlightDeletion(provider, resume, queueMode) { v, split, end ->
+                    submitVersion(v, split, end)
+                }
             }
             submitVersion(2, 15, 20)
             if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
@@ -1470,9 +1474,7 @@ class LiveProgramTuneTest {
     private fun verifyInFlightDeletion(
         provider: ChannelOnlyProvider,
         resume: CountDownLatch,
-        repeat: Boolean,
-        failFirst: Boolean,
-        widerCorrection: Boolean,
+        mode: DeletionQueueMode,
         submit: (Int, Int, Int) -> Unit,
     ) {
         val entered = CountDownLatch(1)
@@ -1482,7 +1484,9 @@ class LiveProgramTuneTest {
         }
         submit(2, 15, 20)
         check(entered.await(5, TimeUnit.SECONDS))
-        if (repeat) submit(2, 15, 20)
+        val failFirst = mode == DeletionQueueMode.IN_FLIGHT_FAILURE
+        val widerCorrection = mode == DeletionQueueMode.IN_FLIGHT_WIDER
+        if (mode != DeletionQueueMode.IN_FLIGHT) submit(2, 15, 20)
         if (failFirst) failNextProgramBatch(provider)
         submit(3, 16, if (widerCorrection) 80 else 20)
         resume.countDown()

@@ -42,7 +42,18 @@ internal class LiveProgramPublisher(
         val profile: Int,
         val sources: Map<TsPid, EitInstanceState>,
         val window: AribEpgUpdateWindow,
-    )
+    ) {
+        fun covers(
+            incoming: AribEpgUpdateWindow,
+            incomingProfile: Int,
+            incomingSources: Map<TsPid, EitInstanceState>,
+        ): Boolean {
+            val sameSource = profile == incomingProfile && sources == incomingSources
+            return sameSource && window.serviceKey == incoming.serviceKey &&
+                window.windowStartMillis <= incoming.windowStartMillis &&
+                incoming.windowEndMillis <= window.windowEndMillis
+        }
+    }
 
     // 未確定範囲はCoordinatorの失敗履歴と同じ上限。空白を結合せず、超過時は古い提出から破棄する。
     private val deletionCoverage = linkedSetOf<DeletionCoverage>()
@@ -113,15 +124,7 @@ internal class LiveProgramPublisher(
             val sources = sourcesByService[incoming.serviceKey] ?: return@forEach
             // 書込み中と同じ版・同じ範囲の再提出は、成功なら既存の根拠と一緒に消費される。
             // 失敗した根拠は既存の集合に残るため、別の削除範囲を作る必要はない。
-            if (writingDeletionCoverage.any { prior ->
-                    prior.profile == latest.discoveryProfile && prior.sources == sources &&
-                        prior.window.serviceKey == incoming.serviceKey &&
-                        prior.window.windowStartMillis <= incoming.windowStartMillis &&
-                        incoming.windowEndMillis <= prior.window.windowEndMillis
-                }
-            ) {
-                return@forEach
-            }
+            if (writingDeletionCoverage.any { it.covers(incoming, latest.discoveryProfile, sources) }) return@forEach
             val overlaps =
                 deletionCoverage.filter { prior ->
                     val window = prior.window
