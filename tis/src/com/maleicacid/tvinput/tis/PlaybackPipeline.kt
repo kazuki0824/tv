@@ -3754,6 +3754,9 @@ class PlaybackPipeline(
         val steadyBackpressureDeadlineMs: Long,
     ) {
         companion object {
+            // 1件が保持するMediaEventとLinearBlockは映像方式によらない。payloadは別途codec別に制限する。
+            private const val MAX_PENDING_VIDEO_SAMPLES = 64
+
             // 設計で固定したcodec別のメモリ予算・待機時間を、この表で直接照合する。
             @Suppress("MagicNumber")
             fun forVideo(kind: VideoCodecKind): PlaybackBudget =
@@ -3762,7 +3765,7 @@ class PlaybackPipeline(
                         PlaybackBudget(
                             6 * MIB,
                             QueueBudget(24L * MIB, 24),
-                            QueueBudget(36L * MIB, 48),
+                            QueueBudget(36L * MIB, MAX_PENDING_VIDEO_SAMPLES),
                             4_000L,
                             2_000L,
                         )
@@ -3772,7 +3775,7 @@ class PlaybackPipeline(
                         PlaybackBudget(
                             12 * MIB,
                             QueueBudget(48L * MIB, 32),
-                            QueueBudget(72L * MIB, 64),
+                            QueueBudget(72L * MIB, MAX_PENDING_VIDEO_SAMPLES),
                             5_000L,
                             2_000L,
                         )
@@ -3782,7 +3785,7 @@ class PlaybackPipeline(
                         PlaybackBudget(
                             16 * MIB,
                             QueueBudget(64L * MIB, 32),
-                            QueueBudget(96L * MIB, 64),
+                            QueueBudget(96L * MIB, MAX_PENDING_VIDEO_SAMPLES),
                             5_000L,
                             2_000L,
                         )
