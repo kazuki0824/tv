@@ -5,8 +5,8 @@ use crate::ca_descriptor::{
 };
 use crate::discovery_requirements::{optional_table_requirement, DiscoveryProfile};
 use crate::sections::{
-    parse_section_header, section_crc_valid, section_has_malformed_descriptor_loop, SectionHeader,
-    SectionTracker,
+    descriptor_loop_well_formed, parse_section_header, section_crc_valid,
+    section_has_malformed_descriptor_loop, SectionHeader, SectionTracker,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -248,9 +248,34 @@ pub struct DiscoverySnapshotEnvelope {
     pub snapshot: DiscoverySnapshot,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TableComponent {
+    Bat,
+    NitActual,
+    NitOther,
+    Pat,
+    Pmt,
+    SdtActual,
+    SdtOther,
+}
+
+impl TableComponent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bat => "BAT",
+            Self::NitActual => "NIT",
+            Self::NitOther => "NIT-other",
+            Self::Pat => "PAT",
+            Self::Pmt => "PMT",
+            Self::SdtActual => "SDT",
+            Self::SdtOther => "SDT-other",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableRequirementStatus {
-    pub component: &'static str,
+    pub component: TableComponent,
     pub original_network_id: Option<u16>,
     pub transport_stream_id: Option<u16>,
     pub service_id: Option<u16>,
@@ -277,6 +302,7 @@ pub struct ServiceSemanticFacts {
     pub eit_schedule: Option<bool>,
     pub eit_layer_flags: Option<u8>,
     pub missing_components: Vec<&'static str>,
+    pub only_sdt_actual_missing: bool,
     pub semantic_diagnostics: Vec<&'static str>,
     pub name: Option<String>,
     pub provider_name: Option<String>,
@@ -309,7 +335,7 @@ impl DiscoveryCollectionState {
             .table_requirements
             .iter()
             .filter(|status| status.required && !status.complete)
-            .map(|status| status.component)
+            .map(|status| status.component.label())
             .collect::<Vec<_>>();
         missing.sort_unstable();
         missing.dedup();
@@ -326,7 +352,7 @@ impl DiscoveryCollectionState {
     }
 
     #[cfg(test)]
-    fn component_complete(&self, component: &str) -> bool {
+    fn component_complete(&self, component: TableComponent) -> bool {
         let statuses = self
             .table_requirements
             .iter()
@@ -1739,7 +1765,7 @@ impl ServiceDiscoveryCollector {
         let req = optional_table_requirement(self.discovery_profile);
         let bat_complete = self.table_complete(0x0011, 0x4a);
         let mut table_requirements = vec![TableRequirementStatus {
-            component: "PAT",
+            component: TableComponent::Pat,
             original_network_id: None,
             transport_stream_id: None,
             service_id: None,
@@ -1747,7 +1773,7 @@ impl ServiceDiscoveryCollector {
             complete: pat_complete,
         }];
         if actual_transports.is_empty() {
-            for component in ["SDT", "NIT"] {
+            for component in [TableComponent::SdtActual, TableComponent::NitActual] {
                 table_requirements.push(TableRequirementStatus {
                     component,
                     original_network_id: None,
@@ -1760,8 +1786,14 @@ impl ServiceDiscoveryCollector {
         }
         for &(tsid, onid) in &actual_transports {
             for (component, complete) in [
-                ("SDT", self.sdt_actual_complete_for_transport(onid, tsid)),
-                ("NIT", self.nit_complete_for_transport(0x40, onid, tsid)),
+                (
+                    TableComponent::SdtActual,
+                    self.sdt_actual_complete_for_transport(onid, tsid),
+                ),
+                (
+                    TableComponent::NitActual,
+                    self.nit_complete_for_transport(0x40, onid, tsid),
+                ),
             ] {
                 table_requirements.push(TableRequirementStatus {
                     component,
@@ -1776,7 +1808,7 @@ impl ServiceDiscoveryCollector {
         // SDT-otherの必要集合は観測した他TS。現在TSを他TS表へ要求しない。
         if other_transports.is_empty() {
             table_requirements.push(TableRequirementStatus {
-                component: "SDT-other",
+                component: TableComponent::SdtOther,
                 original_network_id: None,
                 transport_stream_id: None,
                 service_id: None,
@@ -1786,7 +1818,7 @@ impl ServiceDiscoveryCollector {
         }
         for &(tsid, onid) in &other_transports {
             table_requirements.push(TableRequirementStatus {
-                component: "SDT-other",
+                component: TableComponent::SdtOther,
                 original_network_id: Some(onid),
                 transport_stream_id: Some(tsid),
                 service_id: None,
@@ -1796,7 +1828,7 @@ impl ServiceDiscoveryCollector {
         }
         // NIT-otherは他networkの表であり、actual TSを含むことを条件にしない。
         table_requirements.push(TableRequirementStatus {
-            component: "NIT-other",
+            component: TableComponent::NitOther,
             original_network_id: None,
             transport_stream_id: None,
             service_id: None,
@@ -1811,7 +1843,7 @@ impl ServiceDiscoveryCollector {
             .collect();
         if bat_scopes.is_empty() {
             table_requirements.push(TableRequirementStatus {
-                component: "BAT",
+                component: TableComponent::Bat,
                 original_network_id: None,
                 transport_stream_id: None,
                 service_id: None,
@@ -1821,7 +1853,7 @@ impl ServiceDiscoveryCollector {
         } else {
             for (tsid, onid) in bat_scopes {
                 table_requirements.push(TableRequirementStatus {
-                    component: "BAT",
+                    component: TableComponent::Bat,
                     original_network_id: Some(onid),
                     transport_stream_id: Some(tsid),
                     service_id: None,
@@ -1832,7 +1864,7 @@ impl ServiceDiscoveryCollector {
         }
         if snapshot.services.is_empty() && snapshot.pmt_pids_by_service.is_empty() {
             table_requirements.push(TableRequirementStatus {
-                component: "PMT",
+                component: TableComponent::Pmt,
                 original_network_id: None,
                 transport_stream_id: None,
                 service_id: None,
@@ -1842,7 +1874,7 @@ impl ServiceDiscoveryCollector {
         }
         for service in &snapshot.services {
             table_requirements.push(TableRequirementStatus {
-                component: "PMT",
+                component: TableComponent::Pmt,
                 original_network_id: Some(service.original_network_id),
                 transport_stream_id: Some(service.transport_stream_id),
                 service_id: Some(service.service_id),
@@ -1861,7 +1893,7 @@ impl ServiceDiscoveryCollector {
                     && service.service_id == mapping.service_id
             }) {
                 table_requirements.push(TableRequirementStatus {
-                    component: "PMT",
+                    component: TableComponent::Pmt,
                     original_network_id: Some(mapping.original_network_id),
                     transport_stream_id: Some(mapping.transport_stream_id),
                     service_id: Some(mapping.service_id),
@@ -1888,7 +1920,10 @@ impl ServiceDiscoveryCollector {
                     // 現在TSの単独service登録にまで他networkの未受信を波及させない。
                     status.required
                         && !status.complete
-                        && !matches!(status.component, "SDT-other" | "NIT-other")
+                        && !matches!(
+                            status.component,
+                            TableComponent::SdtOther | TableComponent::NitOther
+                        )
                         && status
                             .original_network_id
                             .map(|value| value == service.original_network_id)
@@ -1911,7 +1946,15 @@ impl ServiceDiscoveryCollector {
                     service.transport_stream_id,
                 )
             {
-                missing_for_service.push("SDT");
+                missing_for_service.push(TableComponent::SdtActual);
+            }
+            if !self.sdt_actual_complete_for_transport(
+                service.original_network_id,
+                service.transport_stream_id,
+            ) && missing_for_service.contains(&TableComponent::SdtActual)
+                && service.service_type.is_none()
+            {
+                missing_for_service.push(TableComponent::NitActual);
             }
             missing_for_service.sort_unstable();
             missing_for_service.dedup();
@@ -2002,7 +2045,17 @@ impl ServiceDiscoveryCollector {
                 ca_descriptors_resolved,
                 free_ca_mode: service.free_ca_mode,
                 system_management: service.system_management.clone(),
-                missing_components: missing_for_service.clone(),
+                only_sdt_actual_missing: missing_for_service == [TableComponent::SdtActual]
+                    && actual_tsids.contains(&service.transport_stream_id)
+                    && !self.sdt_actual_complete_for_transport(
+                        service.original_network_id,
+                        service.transport_stream_id,
+                    )
+                    && service.service_type.is_some(),
+                missing_components: missing_for_service
+                    .into_iter()
+                    .map(TableComponent::label)
+                    .collect(),
                 semantic_diagnostics,
                 name: service.service_name.clone(),
                 provider_name: service.provider_name.clone(),
@@ -2325,7 +2378,7 @@ fn validate_nit_transport_loop(section: &[u8]) -> Option<()> {
     let body_end = section.len().checked_sub(4)?;
     let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
     let mut cursor = checked_end(10, descriptors_length, body_end)?;
-    if cursor + 2 > body_end {
+    if !descriptor_loop_well_formed(&section[10..cursor]) || cursor + 2 > body_end {
         return None;
     }
     let transport_loop_length =
@@ -2340,6 +2393,9 @@ fn validate_nit_transport_loop(section: &[u8]) -> Option<()> {
             (((section[cursor + 4] & 0x0f) as usize) << 8) | section[cursor + 5] as usize;
         let desc_start = cursor + 6;
         let desc_end = checked_end(desc_start, desc_len, transport_end)?;
+        if !descriptor_loop_well_formed(&section[desc_start..desc_end]) {
+            return None;
+        }
         cursor = desc_end;
     }
     (cursor == transport_end).then_some(())
@@ -2880,7 +2936,7 @@ fn retain_text_decode_diagnostic(
 mod tests {
     use super::{
         DiscoveryCollectionState, DiscoveryPublishStage, ServiceDiscoveryCollector,
-        ServiceDiscoveryEngine, TableRequirementStatus,
+        ServiceDiscoveryEngine, TableComponent, TableRequirementStatus,
     };
     use crate::discovery_requirements::DiscoveryProfile;
     use crate::sections::crc32_mpeg;
@@ -2890,7 +2946,7 @@ mod tests {
         let mut state = DiscoveryCollectionState {
             table_requirements: vec![
                 TableRequirementStatus {
-                    component: "PAT",
+                    component: TableComponent::Pat,
                     original_network_id: None,
                     transport_stream_id: None,
                     service_id: None,
@@ -2898,7 +2954,7 @@ mod tests {
                     complete: true,
                 },
                 TableRequirementStatus {
-                    component: "PMT",
+                    component: TableComponent::Pmt,
                     original_network_id: None,
                     transport_stream_id: None,
                     service_id: None,
@@ -2947,7 +3003,7 @@ mod tests {
         let bat = state
             .table_requirements
             .iter()
-            .find(|status| status.component == "BAT")
+            .find(|status| status.component == TableComponent::Bat)
             .unwrap();
         assert_eq!(bat.original_network_id, Some(0x0004));
         assert_eq!(bat.transport_stream_id, Some(0x4010));
@@ -3172,7 +3228,7 @@ mod tests {
         assert!(state
             .table_requirements
             .iter()
-            .any(|status| status.component == "PMT" && status.complete));
+            .any(|status| status.component == TableComponent::Pmt && status.complete));
     }
 
     #[test]
@@ -3203,15 +3259,17 @@ mod tests {
         assert!(!state
             .table_requirements
             .iter()
-            .any(|row| row.component == "SDT-other" && row.transport_stream_id == Some(0x11)));
+            .any(|row| row.component == TableComponent::SdtOther
+                && row.transport_stream_id == Some(0x11)));
         assert!(!state
             .table_requirements
             .iter()
-            .any(|row| row.component == "SDT" && row.transport_stream_id == Some(0x12)));
+            .any(|row| row.component == TableComponent::SdtActual
+                && row.transport_stream_id == Some(0x12)));
         assert!(state
             .table_requirements
             .iter()
-            .any(|row| row.component == "PMT"
+            .any(|row| row.component == TableComponent::Pmt
                 && row.transport_stream_id == Some(0x12)
                 && !row.required));
         collector.set_discovery_profile(DiscoveryProfile::Cs110);
@@ -3249,11 +3307,13 @@ mod tests {
                 "satellite completion must still require other tables"
             );
             assert!(state.table_requirements.iter().any(|status| {
-                status.component == "SDT-other" && status.required && !status.complete
+                status.component == TableComponent::SdtOther && status.required && !status.complete
             }));
             if profile == DiscoveryProfile::Cs110 {
                 assert!(state.table_requirements.iter().any(|status| {
-                    status.component == "NIT-other" && status.required && !status.complete
+                    status.component == TableComponent::NitOther
+                        && status.required
+                        && !status.complete
                 }));
             }
             let current = state
@@ -3268,6 +3328,357 @@ mod tests {
             );
             assert!(current.pmt_parsed && current.pmt_pid_resolved && current.pcr_pid_resolved);
         }
+    }
+
+    // 同じTSを指すactual/otherを別の版としてcollectorへ通す。
+    fn nit_for_smd(table_id: u8, version: u8, tsid: u8, descriptors: &[u8]) -> Vec<u8> {
+        let mut section = vec![
+            table_id,
+            0xf0,
+            0,
+            0,
+            0x22,
+            0xc1 | (version << 1),
+            0,
+            0,
+            0xf0,
+            descriptors.len() as u8,
+        ];
+        section.extend_from_slice(descriptors);
+        section.extend_from_slice(&[0xf0, 6, 0, tsid, 0, 0x22, 0xf0, 0]);
+        section[2] = (section.len() + 1) as u8;
+        section_with_crc(section)
+    }
+
+    #[test]
+    fn early_start_requires_unambiguous_service_membership_in_the_applicable_nit() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        for (network, list, verified) in [
+            (0xe0, b"\x41\x03\x00\x01\x01".as_slice(), true),
+            (0xe1, b"\x41\x03\x00\x01\x01", false),
+            (0xe0, b"\x41\x04\x00\x01\x01\x00", false),
+            (0xe0, b"\x41\x06\x00\x01\x02\x00\x01\x01", false),
+        ] {
+            let mut nit = vec![
+                0x40, 0xb0, 0, 0x7f, network, 0xc1, 0, 0, 0xf0, 4, 0xfe, 2, 3, 0,
+            ];
+            nit.extend([
+                0xf0,
+                6 + list.len() as u8,
+                0x7f,
+                0xe0,
+                0x7f,
+                0xe0,
+                0xf0,
+                list.len() as u8,
+            ]);
+            nit.extend(list);
+            nit[2] = (nit.len() + 1) as u8;
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            collector.push_section(0x10, &section_with_crc(nit));
+            assert_eq!(
+                collector
+                    .state()
+                    .semantic_facts_by_service
+                    .iter()
+                    .any(|facts| facts.only_sdt_actual_missing),
+                verified,
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_nit_descriptor_does_not_poison_a_valid_same_version_retransmission() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x02, 0xe1, 1, 0xf0, 0,
+        ]);
+        let nit = |descriptors: &[u8], transport_suffix: &[u8]| {
+            let mut body = vec![
+                0x40,
+                0xb0,
+                0,
+                0x7f,
+                0xe0,
+                0xc1,
+                0,
+                0,
+                0xf0,
+                descriptors.len() as u8,
+            ];
+            body.extend_from_slice(descriptors);
+            body.extend([
+                0xf0,
+                11 + transport_suffix.len() as u8,
+                0x7f,
+                0xe0,
+                0x7f,
+                0xe0,
+                0xf0,
+                5 + transport_suffix.len() as u8,
+                0x41,
+                3,
+                0,
+                1,
+                1,
+            ]);
+            body.extend_from_slice(transport_suffix);
+            body[2] = (body.len() + 1) as u8;
+            section_with_crc(body)
+        };
+        let ready = |collector: &ServiceDiscoveryCollector| {
+            collector
+                .state()
+                .semantic_facts_by_service
+                .iter()
+                .any(|facts| {
+                    facts.only_sdt_actual_missing
+                        && facts.system_management.broadcast_system
+                            == Some(super::BroadcastSystem::IsdbT)
+                })
+        };
+        for (descriptors, transport_suffix) in [
+            (b"\xfe".as_slice(), b"".as_slice()),
+            (b"\xfe\x02\x03\x00\xfe", b""),
+            (b"\xfe\x02\x03\x00\xfe\x02", b""),
+            (b"\xfe\x02\x03\x00", b"\x40"),
+            (b"\xfe\x02\x03\x00", b"\x40\x02"),
+        ] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            let rejected = nit(descriptors, transport_suffix);
+            assert!(!collector.push_section_at(0x10, &rejected, std::time::Instant::now()));
+            assert!(!collector.has_complete_actual_section(0x10, &rejected));
+            assert!(!ready(&collector));
+            let retransmitted = nit(&[0xfe, 2, 3, 0], &[]);
+            assert!(collector.push_section_at(0x10, &retransmitted, std::time::Instant::now()));
+            assert!(collector.has_complete_actual_section(0x10, &retransmitted));
+            assert!(ready(&collector));
+        }
+        let mut collector = ServiceDiscoveryCollector::default();
+        collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+        collector.push_section(0, &pat);
+        collector.push_section(0x100, &pmt);
+        let no_smd = nit(&[], &[]);
+        assert!(collector.push_section_at(0x10, &no_smd, std::time::Instant::now()));
+        assert!(collector.has_complete_actual_section(0x10, &no_smd));
+        assert!(!ready(&collector));
+    }
+
+    #[test]
+    fn foreign_nit_actual_cannot_complete_or_invalidate_local_nit() {
+        for (profile, tsid, onid, foreign, smd) in [
+            (DiscoveryProfile::Bs, 0x4010u16, 4u16, 5u16, 2),
+            (DiscoveryProfile::IsdbT, 0x7fe0, 0x7fe0, 0x7fe1, 3),
+        ] {
+            let nit = |network: u16, version: u8, number, last, has_service| {
+                let [ts_hi, ts_lo] = tsid.to_be_bytes();
+                let [on_hi, on_lo] = onid.to_be_bytes();
+                let [net_hi, net_lo] = network.to_be_bytes();
+                let mut section = vec![
+                    0x40,
+                    0xf0,
+                    0,
+                    net_hi,
+                    net_lo,
+                    0xc1 | (version << 1),
+                    number,
+                    last,
+                    0xf0,
+                    4,
+                    0xfe,
+                    2,
+                    smd,
+                    0,
+                ];
+                if has_service {
+                    section.extend([
+                        0xf0, 11, ts_hi, ts_lo, on_hi, on_lo, 0xf0, 5, 0x41, 3, 0, 1, 1,
+                    ]);
+                } else {
+                    section.extend([0xf0, 0]);
+                }
+                section[2] = (section.len() + 1) as u8;
+                section_with_crc(section)
+            };
+            let [ts_hi, ts_lo] = tsid.to_be_bytes();
+            let pat = section_with_crc(vec![0, 0xb0, 13, ts_hi, ts_lo, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+            let pmt = section_with_crc(vec![
+                2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x02, 0xe1, 1, 0xf0, 0,
+            ]);
+            let ready = |collector: &ServiceDiscoveryCollector| {
+                collector
+                    .state()
+                    .semantic_facts_by_service
+                    .iter()
+                    .any(|facts| facts.only_sdt_actual_missing)
+            };
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(profile);
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            collector.push_section(0x10, &nit(onid, 1, 0, 1, true));
+            assert!(!ready(&collector));
+            collector.push_section(0x10, &nit(foreign, 0, 0, 0, true));
+            assert!(!ready(&collector));
+            collector.push_section(0x10, &nit(onid, 1, 1, 1, false));
+            assert!(ready(&collector));
+            collector.push_section(0x10, &nit(foreign, 1, 0, 0, true));
+            assert!(ready(&collector));
+            collector.push_section(0x10, &nit(onid, 2, 0, 1, true));
+            assert!(!ready(&collector));
+            collector.push_section(0x10, &nit(onid, 2, 1, 1, false));
+            assert!(ready(&collector));
+        }
+    }
+
+    #[test]
+    fn terrestrial_early_start_uses_only_the_first_transport_of_a_valid_nit() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let nit = |entries: &[(u8, u8)], extra_inside, extra_outside| {
+            let mut section = vec![
+                0x40,
+                0xf0,
+                0,
+                0x7f,
+                0xe0,
+                0xc1,
+                0,
+                0,
+                0xf0,
+                4,
+                0xfe,
+                2,
+                3,
+                0,
+                0xf0,
+                (entries.len() * 11 + usize::from(extra_inside)) as u8,
+            ];
+            for &(sid, service_type) in entries {
+                section.extend([
+                    0x7f,
+                    0xe0,
+                    0x7f,
+                    0xe0,
+                    0xf0,
+                    5,
+                    0x41,
+                    3,
+                    0,
+                    sid,
+                    service_type,
+                ]);
+            }
+            if extra_inside || extra_outside {
+                section.push(0);
+            }
+            section[2] = (section.len() + 1) as u8;
+            section_with_crc(section)
+        };
+        for (entries, inside, outside, ready) in [
+            (&[(2, 1), (1, 1), (2, 1)][..], false, false, false),
+            (&[(1, 1), (1, 2), (1, 1)][..], false, false, true),
+            (&[(1, 1)][..], true, false, false),
+            (&[(1, 1)][..], false, true, false),
+        ] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &pmt);
+            assert_eq!(
+                collector.push_section_at(
+                    0x10,
+                    &nit(entries, inside, outside),
+                    std::time::Instant::now()
+                ),
+                !inside && !outside
+            );
+            assert_eq!(
+                collector
+                    .state()
+                    .semantic_facts_by_service
+                    .iter()
+                    .any(|facts| facts.only_sdt_actual_missing),
+                ready
+            );
+            if inside || outside {
+                assert!(collector.push_section_at(
+                    0x10,
+                    &nit(&[(1, 1)], false, false),
+                    std::time::Instant::now()
+                ));
+                assert!(collector
+                    .state()
+                    .semantic_facts_by_service
+                    .iter()
+                    .any(|facts| facts.only_sdt_actual_missing));
+            }
+        }
+    }
+
+    #[test]
+    fn actual_nit_owns_smd_even_when_missing_or_malformed() {
+        let other = [0xfe, 2, 2, 1];
+        for (actual, expected) in [
+            (
+                &[0xfe, 2, 4, 1][..],
+                Some(super::BroadcastSystem::IsdbS110Cs),
+            ),
+            (&[][..], None),
+            (&[0xfe, 1, 3][..], None),
+        ] {
+            for actual_first in [false, true] {
+                let mut collector = collector_with_pmt(&[], &[], 0x101);
+                let actual_section = nit_for_smd(0x40, 0, 0x11, actual);
+                let other_section = nit_for_smd(0x41, 0, 0x11, &other);
+                let order = if actual_first {
+                    [&actual_section, &other_section]
+                } else {
+                    [&other_section, &actual_section]
+                };
+                for section in order {
+                    collector.push_section(0x10, section);
+                }
+                collector.push_section(0x10, &nit_for_smd(0x41, 1, 0x11, &other));
+                let state = collector.state();
+                let smd = &state.semantic_facts_by_service[0].system_management;
+                assert_eq!(smd.broadcast_system, expected);
+                assert_eq!(smd.descriptor_present, !actual.is_empty());
+                assert_eq!(smd.syntax_valid, expected.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_actual_nit_retires_the_old_transport_smd() {
+        let mut collector = collector_with_pmt(&[], &[], 0x101);
+        let prior = [0xfe, 2, 4, 1];
+        let satellite = [0xfe, 2, 2, 1];
+        collector.push_section(0x10, &nit_for_smd(0x40, 0, 0x11, &prior));
+        collector.push_section(0x10, &nit_for_smd(0x40, 1, 0x12, &prior));
+        let state = collector.state();
+        assert_eq!(
+            state.semantic_facts_by_service[0].system_management,
+            super::SystemManagementFacts::default()
+        );
+        collector.push_section(0x10, &nit_for_smd(0x41, 0, 0x11, &satellite));
+        assert_eq!(
+            collector.state().semantic_facts_by_service[0]
+                .system_management
+                .broadcast_system,
+            None
+        );
     }
 
     #[test]
@@ -3360,7 +3771,7 @@ mod tests {
             assert!(state
                 .table_requirements
                 .iter()
-                .any(|status| status.component == "PMT" && !status.complete));
+                .any(|status| status.component == TableComponent::Pmt && !status.complete));
         }
     }
 
@@ -4779,13 +5190,13 @@ mod tests {
         assert!(state
             .missing_components_by_scope()
             .iter()
-            .any(|m| m.component == "SDT-other"
+            .any(|m| m.component == TableComponent::SdtOther
                 && m.original_network_id == Some(0x0004)
                 && m.transport_stream_id == Some(0x4010)));
         assert!(state
             .missing_components_by_scope()
             .iter()
-            .all(|m| m.component != "BAT"));
+            .all(|m| m.component != TableComponent::Bat));
     }
 
     #[test]
@@ -4797,7 +5208,10 @@ mod tests {
         assert!(terrestrial
             .table_requirements
             .iter()
-            .filter(|status| matches!(status.component, "SDT-other" | "NIT-other" | "BAT"))
+            .filter(|status| matches!(
+                status.component,
+                TableComponent::SdtOther | TableComponent::NitOther | TableComponent::Bat
+            ))
             .all(|status| !status.required));
 
         collector.set_discovery_profile(DiscoveryProfile::Bs);
@@ -4805,27 +5219,30 @@ mod tests {
         assert!(bs
             .table_requirements
             .iter()
-            .any(|status| status.component == "SDT-other" && status.required));
+            .any(|status| status.component == TableComponent::SdtOther && status.required));
         assert!(bs
             .table_requirements
             .iter()
-            .any(|status| status.component == "NIT-other" && !status.required));
+            .any(|status| status.component == TableComponent::NitOther && !status.required));
         assert!(bs
             .table_requirements
             .iter()
-            .any(|status| status.component == "BAT" && !status.required));
+            .any(|status| status.component == TableComponent::Bat && !status.required));
 
         collector.set_discovery_profile(DiscoveryProfile::Cs110);
         let cs110 = collector.state();
         assert!(cs110
             .table_requirements
             .iter()
-            .filter(|status| matches!(status.component, "SDT-other" | "NIT-other"))
+            .filter(|status| matches!(
+                status.component,
+                TableComponent::SdtOther | TableComponent::NitOther
+            ))
             .all(|status| status.required));
         assert!(cs110
             .table_requirements
             .iter()
-            .any(|status| status.component == "BAT" && !status.required));
+            .any(|status| status.component == TableComponent::Bat && !status.required));
     }
 
     #[test]
@@ -4954,20 +5371,20 @@ mod tests {
         let mut collector = ServiceDiscoveryCollector::default();
         collector.push_section(0x0000, &pat);
         let state = collector.state();
-        assert!(state.component_complete("PAT"));
+        assert!(state.component_complete(TableComponent::Pat));
         assert!(!state.is_complete());
 
         collector.push_section(0x0010, &nit);
         collector.push_section(0x0011, &sdt);
         let state = collector.state();
-        assert!(state.component_complete("NIT"));
-        assert!(state.component_complete("SDT"));
-        assert!(!state.component_complete("PMT"));
+        assert!(state.component_complete(TableComponent::NitActual));
+        assert!(state.component_complete(TableComponent::SdtActual));
+        assert!(!state.component_complete(TableComponent::Pmt));
         assert!(!state.is_complete());
 
         collector.push_section(0x0100, &pmt);
         let state = collector.state();
-        assert!(state.component_complete("PMT"));
+        assert!(state.component_complete(TableComponent::Pmt));
         assert!(state.is_complete());
     }
 }
@@ -4976,7 +5393,7 @@ mod tests {
 mod staged_tests {
     use super::*;
 
-    fn required_status(component: &'static str, complete: bool) -> TableRequirementStatus {
+    fn required_status(component: TableComponent, complete: bool) -> TableRequirementStatus {
         TableRequirementStatus {
             component,
             original_network_id: None,
@@ -5004,10 +5421,10 @@ mod staged_tests {
             pmt_pid: 0x0100,
         });
         state.table_requirements = vec![
-            required_status("PAT", true),
-            required_status("PMT", true),
-            required_status("SDT", false),
-            required_status("NIT", false),
+            required_status(TableComponent::Pat, true),
+            required_status(TableComponent::Pmt, true),
+            required_status(TableComponent::SdtActual, false),
+            required_status(TableComponent::NitActual, false),
         ];
         let env = state.best_available_snapshot().expect("partial env");
         assert_eq!(env.stage, DiscoveryPublishStage::Partial);
@@ -5030,10 +5447,10 @@ mod staged_tests {
             pmt_pid: 0x0100,
         });
         state.table_requirements = vec![
-            required_status("PAT", true),
-            required_status("PMT", true),
-            required_status("SDT", false),
-            required_status("NIT", false),
+            required_status(TableComponent::Pat, true),
+            required_status(TableComponent::Pmt, true),
+            required_status(TableComponent::SdtActual, false),
+            required_status(TableComponent::NitActual, false),
         ];
         assert_eq!(
             state.best_available_snapshot().unwrap().stage,
@@ -5042,7 +5459,12 @@ mod staged_tests {
         state
             .table_requirements
             .iter_mut()
-            .filter(|status| matches!(status.component, "SDT" | "NIT"))
+            .filter(|status| {
+                matches!(
+                    status.component,
+                    TableComponent::SdtActual | TableComponent::NitActual
+                )
+            })
             .for_each(|status| status.complete = true);
         assert_eq!(
             state.best_available_snapshot().unwrap().stage,
@@ -5585,7 +6007,7 @@ mod semantic_facts_coverage_tests {
 
 #[cfg(test)]
 mod current_version_tests {
-    use super::ServiceDiscoveryCollector;
+    use super::{ServiceDiscoveryCollector, TableComponent};
     use crate::sections::crc32_mpeg;
 
     fn section_with_crc(mut body: Vec<u8>) -> Vec<u8> {
@@ -5635,7 +6057,7 @@ mod current_version_tests {
         ]);
         let mut collector = ServiceDiscoveryCollector::default();
         collector.push_section(0x0000, &pat_next);
-        assert!(!collector.state().component_complete("PAT"));
+        assert!(!collector.state().component_complete(TableComponent::Pat));
     }
 
     #[test]
@@ -5697,11 +6119,11 @@ mod current_version_tests {
         ]);
         collector.push_section(0x0000, &pat_v1);
         assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
-        assert!(collector.state().component_complete("PAT"));
+        assert!(collector.state().component_complete(TableComponent::Pat));
 
         collector.push_section(0x0000, &pat_v2_sec0);
         let state = collector.state();
-        assert!(!state.component_complete("PAT"));
+        assert!(!state.component_complete(TableComponent::Pat));
         assert!(state
             .snapshot
             .pmt_pids_by_service
@@ -5729,7 +6151,7 @@ mod current_version_tests {
         ]);
         collector.push_section(0x0000, &pat_v1_sec0);
         collector.push_section(0x0000, &pat_v2_sec1);
-        assert!(!collector.state().component_complete("PAT"));
+        assert!(!collector.state().component_complete(TableComponent::Pat));
     }
 }
 

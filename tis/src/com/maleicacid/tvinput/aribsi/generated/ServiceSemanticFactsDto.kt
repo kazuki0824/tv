@@ -20,6 +20,7 @@ data class ServiceSemanticFactsDto(
     val eitLayerFlags: Int?,
     val smd: SmdSemanticFactsDto,
     val missingComponents: List<String>,
+    val onlySdtActualMissing: Boolean,
     val semanticDiagnostics: List<String>,
     val name: String?,
     val providerName: String?,

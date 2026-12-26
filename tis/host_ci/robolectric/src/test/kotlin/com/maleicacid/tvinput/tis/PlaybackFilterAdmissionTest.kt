@@ -159,6 +159,7 @@ class PlaybackFilterAdmissionTest {
                 ReflectionHelpers.callInstanceMethod<Unit>(
                     fixture.session,
                     "notifyAllowedContent",
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
                     ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
                 )
                 reevaluateParentalControls(fixture.session)
@@ -4703,39 +4704,7 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(session, "latestVideoMetadataByProgramKey", linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>())
             ReflectionHelpers.setField(session, "dualMonoPresentation", PlaybackPipeline.DualMonoPresentation.MAIN)
             ReflectionHelpers.setField(session, "preferredAudioTrackId", TunerSelectionPolicy.trackIdForAudio(selection.audio!!))
-            val programs =
-                com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot(
-                    discoveryProfile = 0,
-                    ingestSequence = 0L,
-                    events = emptyList(),
-                    updateWindows = emptyList(),
-                    semanticFactsByServiceKey = emptyMap(),
-                    descriptorDiagnostics = emptyList(),
-                    parserDiagnostics = emptyList(),
-                )
-            val service =
-                com.maleicacid.tvinput.aribsi.AribService(
-                    selection.serviceKey,
-                    "test",
-                    serviceType = 1,
-                    pcrPid = selection.pcrPid,
-                    streams = listOfNotNull(selection.video, selection.audio, next.audio),
-                )
-            ReflectionHelpers.setField(
-                session,
-                "latestLiveSnapshot",
-                com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot(
-                    programs,
-                    0L,
-                    listOf(service),
-                    emptyList(),
-                    emptyMap(),
-                    emptyList(),
-                    emptyMap(),
-                    emptyList(),
-                    emptyList(),
-                ),
-            )
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", registeredAudioSnapshot(selection, next))
             val signature =
                 AvPlaybackSignature(
                     selection.serviceKey,
@@ -4753,6 +4722,77 @@ class PlaybackFilterAdmissionTest {
             }
             return session
         }
+
+        private fun registeredAudioSnapshot(
+            selection: TunerController.AvStreamSelection,
+            next: TunerController.AvStreamSelection,
+        ): LivePlaybackSnapshot {
+            val key = selection.serviceKey
+            val pmtPid = TsPid(0x30)
+            val service =
+                AribService(
+                    key,
+                    "test",
+                    serviceType = 1,
+                    pcrPid = selection.pcrPid,
+                    streams = listOfNotNull(selection.video, selection.audio, next.audio).distinct(),
+                )
+            val factsByKey = mapOf(key to registeredAudioFacts(service, pmtPid))
+            return LivePlaybackSnapshot(
+                programs =
+                    ProgramPublishSnapshot(
+                        SiDiscoveryProfile.ISDB_T,
+                        ingestSequence = 0L,
+                        events = emptyList(),
+                        updateWindows = emptyList(),
+                        semanticFactsByServiceKey = factsByKey,
+                        descriptorDiagnostics = emptyList(),
+                        parserDiagnostics = emptyList(),
+                    ),
+                ingestSequence = 0L,
+                services = listOf(service),
+                caMetadata = emptyList(),
+                pmtPids = mapOf(key to pmtPid),
+                catEmmPids = emptyList(),
+                semanticFactsByServiceKey = factsByKey,
+                descriptorDiagnostics = emptyList(),
+                parserDiagnostics = emptyList(),
+            )
+        }
+
+        private fun registeredAudioFacts(
+            service: AribService,
+            pmtPid: TsPid,
+        ): ServiceSemanticFacts =
+            ServiceSemanticFacts(
+                serviceKey = service.serviceKey,
+                serviceType = service.serviceType,
+                pmtPidResolved = true,
+                pmtParsed = true,
+                pcrPidResolved = true,
+                elementaryStreams = service.streams,
+                requiresCas = false,
+                caDescriptorsResolved = true,
+                freeCaMode = false,
+                smd =
+                    SmdSemanticFacts(
+                        descriptorPresent = true,
+                        syntaxValid = true,
+                        systemManagementId = 0,
+                        broadcastingFlag = 0,
+                        broadcastingIdentifier = 0,
+                        broadcastSystem = BroadcastSystem.ISDB_T,
+                        additionalBroadcastingIdentification = 0,
+                        additionalIdentificationInfoHex = "",
+                        semanticState = SmdSemanticState.SUPPORTED_BROADCAST,
+                        diagnostic = null,
+                    ),
+                missingComponents = emptyList(),
+                semanticDiagnostics = emptyList(),
+                pmtPid = pmtPid,
+                pcrPid = service.pcrPid,
+                casFactsCanonicalJson = testCasFacts(false),
+            )
 
         fun selectAudio(
             session: MaleicacidLiveSession,

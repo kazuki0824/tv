@@ -69,29 +69,63 @@ object ServicePolicyEvaluator {
             else -> null
         }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
+    // NIT actualで登録済み局の実TSを確認できた場合、残るSDTの受信を再生開始条件にしない。
     fun evaluateLive(
         snapshot: LivePlaybackSnapshot?,
         key: ServiceKey?,
-    ): ServicePolicyDecision =
-        evaluate(
-            facts = snapshot?.semanticFactsByServiceKey?.get(key),
-            fallbackKey = key,
-            expectedSmdBroadcastSystem = snapshot?.programs?.discoveryProfile?.let(::expectedSmdBroadcastSystem),
+    ): ServicePolicyDecision {
+        val facts = snapshot?.semanticFactsByServiceKey?.get(key)
+        val system = snapshot?.programs?.discoveryProfile?.let(::expectedSmdBroadcastSystem)
+        val earlySdtException =
+            snapshot != null && key != null && facts != null && system != null &&
+                facts.onlySdtActualMissing && canUseCurrentServiceBeforeSdt(snapshot, key)
+        return evaluateWithTablePolicy(
+            facts,
+            key,
+            hasPhysicalTune = true,
+            hasInternalTuneKey = true,
+            expectedSmdBroadcastSystem = system,
+            earlySdtException = earlySdtException,
         )
+    }
 
-    // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
-    // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
+    private fun canUseCurrentServiceBeforeSdt(
+        snapshot: LivePlaybackSnapshot,
+        key: ServiceKey,
+    ): Boolean =
+        snapshot.semanticFactsByServiceKey.keys.none {
+            it.transportStreamId == key.transportStreamId && it.serviceId == key.serviceId && it != key
+        }
+
     fun evaluate(
         facts: ServiceSemanticFacts?,
         fallbackKey: ServiceKey? = facts?.serviceKey,
         hasPhysicalTune: Boolean = true,
         hasInternalTuneKey: Boolean = true,
         expectedSmdBroadcastSystem: BroadcastSystem? = null,
-    ): ServicePublishabilityDiagnostic {
+    ): ServicePublishabilityDiagnostic =
+        evaluateWithTablePolicy(
+            facts,
+            fallbackKey,
+            hasPhysicalTune,
+            hasInternalTuneKey,
+            expectedSmdBroadcastSystem,
+            earlySdtException = false,
+        )
+
+    // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
+    // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
+    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
+    // 既存の独立した判定入力を、別の状態保持型へ移さない。
+    @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength", "LongParameterList")
+    private fun evaluateWithTablePolicy(
+        facts: ServiceSemanticFacts?,
+        fallbackKey: ServiceKey?,
+        hasPhysicalTune: Boolean,
+        hasInternalTuneKey: Boolean,
+        expectedSmdBroadcastSystem: BroadcastSystem?,
+        earlySdtException: Boolean,
+    ): ServicePolicyDecision {
         val key = facts?.serviceKey ?: fallbackKey ?: ServiceKey(0, 0, 0)
         if (facts == null) {
             return ServicePolicyDecision(
@@ -104,7 +138,7 @@ object ServicePolicyEvaluator {
             )
         }
 
-        var pending = facts.missingComponents.isNotEmpty()
+        var pending = false
         var unsupported = false
         val registrationReasons = mutableListOf<String>()
         registrationReasons += facts.missingComponents
@@ -170,7 +204,7 @@ object ServicePolicyEvaluator {
         if (!hasPhysicalTune) registrationReasons += "NO_PHYSICAL_TUNE"
         if (!hasInternalTuneKey) registrationReasons += "NO_INTERNAL_TUNE_KEY"
         val normalizedRegistrationReasons = registrationReasons.distinct().sorted()
-        val state =
+        val inputState =
             when {
                 unsupported || facts.smd.semanticState == SmdSemanticState.NON_BROADCAST ||
                     facts.smd.semanticState == SmdSemanticState.UNSUPPORTED_BROADCAST_SYSTEM -> ServicePolicyState.UNSUPPORTED
@@ -182,10 +216,17 @@ object ServicePolicyEvaluator {
 
                 else -> ServicePolicyState.READY
             }
+        val state =
+            if (inputState == ServicePolicyState.READY && facts.missingComponents.isNotEmpty()) {
+                ServicePolicyState.PENDING
+            } else {
+                inputState
+            }
         val registrationReady = state == ServicePolicyState.READY
         return ServicePolicyDecision(
             serviceKey = key,
             registrationReady = registrationReady,
+            earlyLiveInputVerified = earlySdtException && inputState == ServicePolicyState.READY,
             requiresCas = facts.requiresCas,
             caDescriptorsResolved = facts.caDescriptorsResolved,
             state = state,

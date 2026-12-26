@@ -1933,6 +1933,7 @@ class TunerController(
         pmtPids: Set<TsPid>,
         generation: Long,
         casDecisionReady: Boolean,
+        confirmedClear: Boolean = false,
         retryableOpenDenial: ((Long) -> Boolean)? = null,
     ): CasController.UpdateResult? =
         callOnController {
@@ -1948,11 +1949,16 @@ class TunerController(
                                 it.serviceKey != null &&
                                     it.source != com.maleicacid.tvinput.aribsi.CaMetadataSource.CAT
                             }
-                        controller.updateFromCaMetadata(
-                            acceptedMetadata,
-                            generation,
-                            if (needsDescrambler) ({ DirectTunerDescramblerBridge(tuner) }) else null,
-                        )
+                        if (confirmedClear) {
+                            check(casDecisionReady && metadata.isEmpty())
+                            controller.updateConfirmedClearService(generation)
+                        } else {
+                            controller.updateFromCaMetadata(
+                                acceptedMetadata,
+                                generation,
+                                if (needsDescrambler) ({ DirectTunerDescramblerBridge(tuner) }) else null,
+                            )
+                        }
                     },
                     commitFilters = { result ->
                         try {
