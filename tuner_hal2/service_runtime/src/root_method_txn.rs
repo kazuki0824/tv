@@ -1,5 +1,5 @@
 use crate::boot::TunerServiceRuntime;
-use crate::method_dispatch::plan_object_method_dispatch;
+use crate::method_validation::validate_method_request;
 use crate::registry::{FrontendCapabilitySnapshot, FrontendRegistryEntry, LnbRegistryProfile};
 use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendSystem};
 use maleicacid_tuner_hal2_common::{HalError, HalInvalidArgumentKind};
@@ -185,11 +185,7 @@ fn preflight_root_method_dispatch(
     method: AidlMethodCall,
 ) -> Result<(), HalError> {
     let method_plan = AidlMethodAdapter::plan(method)?;
-    plan_object_method_dispatch(
-        runtime,
-        method_plan.command_plan,
-        method_plan.executable_request.clone(),
-    )
+    validate_method_request(runtime, method_plan.executable_request.as_ref())
 }
 
 impl TunerServiceRuntime {

@@ -1,6 +1,6 @@
 use crate::boot::TunerServiceRuntime;
 use crate::error_mapping::{object_table_error_to_hal, registry_commit_error_to_hal};
-use crate::method_dispatch::plan_object_method_dispatch;
+use crate::method_validation::validate_method_request;
 use crate::open_rollback::finish_open_rollback;
 use crate::root_method_txn::{is_public_demux_id, published_demux_ids};
 use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
@@ -69,11 +69,7 @@ fn preflight_root_method_dispatch(
     method: AidlMethodCall,
 ) -> Result<(), HalError> {
     let method_plan = AidlMethodAdapter::plan(method)?;
-    plan_object_method_dispatch(
-        runtime,
-        method_plan.command_plan,
-        method_plan.executable_request.clone(),
-    )
+    validate_method_request(runtime, method_plan.executable_request.as_ref())
 }
 
 /// 公開root objectのopen transactionごとに生成する、呼出し単位のowner。
@@ -97,7 +93,7 @@ impl RootOpenTxn<'_> {
         method: AidlMethodCall,
     ) -> Result<RuntimeObjectEntry, HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
-        let Some(frontend) = self.runtime.frontend_entry(frontend_id) else {
+        let Some(frontend) = self.runtime.query().frontend_entry(frontend_id) else {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "frontend id is not published by the capability snapshot",
@@ -159,7 +155,7 @@ impl RootOpenTxn<'_> {
         let demux_id = published_demux_ids(self.runtime.capability_snapshot())?
             .iter()
             .copied()
-            .find(|demux_id| !self.runtime.has_demux_id(*demux_id))
+            .find(|demux_id| !self.runtime.query().has_demux_id(*demux_id))
             .ok_or(HalError::Unsupported(
                 "no published demux lease is available",
             ))?;
@@ -200,7 +196,7 @@ impl RootOpenTxn<'_> {
                 "demux id is not published by the capability snapshot",
             ));
         }
-        if self.runtime.has_demux_id(demux_id) {
+        if self.runtime.query().has_demux_id(demux_id) {
             return Err(HalError::Unsupported(
                 "published demux id is already leased",
             ));
@@ -269,7 +265,7 @@ impl RootOpenTxn<'_> {
     ) -> Result<RuntimeObjectEntry, HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
-        if !self.runtime.has_lnb_id(lnb_id) {
+        if !self.runtime.query().has_lnb_id(lnb_id) {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "LNB id is not published by the capability snapshot",
