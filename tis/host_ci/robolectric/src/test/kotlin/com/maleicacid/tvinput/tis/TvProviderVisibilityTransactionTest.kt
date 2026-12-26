@@ -13,6 +13,9 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.media.tv.TvContract
 import android.net.Uri
+import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.common.ServiceKey
+import com.maleicacid.tvinput.db.ProgramRecord
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -85,6 +88,77 @@ class TvProviderVisibilityTransactionTest {
     fun successfulBatchMakesAllPendingRowsBrowsable() {
         check(writer.finalizeSetupChannels(true, setOf(2L), setOf(1L, 2L, 3L)) == TvProviderWriter.SetupFinalization())
         for (id in 1L..3L) check(rowState(id) == (1 to 0L))
+    }
+
+    @Test
+    fun authoritativeProgramWindowPreservesAdjacentRows() {
+        val key = ServiceKey(4, 16625, 101)
+        val epoch = 1_700_000_000_000L
+
+        fun program(
+            eventId: Int,
+            start: Long,
+            end: Long,
+        ) = ProgramRecord(
+            key,
+            eventId,
+            ProviderDataBridge.buildProgramKey(key, eventId),
+            epoch + start * 60_000L,
+            (end - start) * 60_000L,
+            "Program $eventId",
+            "",
+            casFactsCanonicalJson = testCasFacts(false),
+        )
+        val current = program(102, 10, 20)
+        val previous = program(101, 0, 10)
+        val next = program(103, 20, 30)
+        val obsolete = program(105, 12, 14)
+        val otherOwner = program(106, 12, 14)
+        val overlapsLeft = program(107, 9, 11)
+        val overlapsRight = program(108, 19, 21)
+        val ownPackage = RuntimeEnvironment.getApplication().packageName
+        listOf(previous, current, next, obsolete, otherOwner, overlapsLeft, overlapsRight).forEach { row ->
+            provider.database.insertOrThrow(
+                "programs",
+                null,
+                writer.programValues(1L, row, true).apply {
+                    val data = ProviderDataBridge.buildProgramProviderData(row) as ProviderDataBridge.Success
+                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, data.bytes)
+                    put(TvContract.Programs._ID, row.eventId.toLong())
+                    put(TvContract.Programs.COLUMN_PACKAGE_NAME, if (row == otherOwner) "other.package" else ownPackage)
+                },
+            )
+        }
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                current.startTimeMillis,
+                current.startTimeMillis + current.durationMillis,
+                setOf(current.stableIdentity),
+                deletionAuthoritative = true,
+            )
+        val publication =
+            TvProviderWriter.PreparedProgramPublication(
+                listOf(
+                    TvProviderWriter.PreparedServicePrograms(
+                        key,
+                        1L,
+                        listOf(current to writer.programValues(1L, current, true)),
+                        listOf(window),
+                        verifiedEmptyActualPf = false,
+                        pfNotBroadcast = false,
+                    ),
+                ),
+                emptyList(),
+            )
+        val result = writer.upsertPreparedPrograms(publication)
+        check(result.failures.isEmpty()) { result.failures.toString() }
+        val remainingIds = mutableSetOf<Int>()
+        provider.database.rawQuery("SELECT _id FROM programs", null).use { cursor ->
+            while (cursor.moveToNext()) remainingIds += cursor.getInt(0)
+        }
+        check(remainingIds == setOf(101, 102, 103, 106)) { "remaining=$remainingIds result=$result" }
+        check(result.deleted == 3)
     }
 
     private fun assertMissingRowRollsBack(

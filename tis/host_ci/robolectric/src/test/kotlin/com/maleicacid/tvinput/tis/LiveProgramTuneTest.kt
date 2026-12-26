@@ -402,6 +402,8 @@ class LiveProgramTuneTest {
                         TvContract.Programs._ID,
                         TvContract.Programs.COLUMN_PACKAGE_NAME,
                         TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+                        TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS,
+                        TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS,
                     )
                 ) {
                     obsoleteQueries++

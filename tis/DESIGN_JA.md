@@ -555,7 +555,7 @@ SI更新時の一時解除維持処理は、解除を保持していなければ
 
 EIT publish/delete対象のtable範囲は `../開発規則.md` のrelease scopeを唯一の正本とする。TISは同scopeで有効化されたtableだけをpublication transactionへ接続し、未採用tableから更新・削除区間を生成しない。
 
-EIT 更新時の update/削除区間は、追加・変更・削除された event の既存 `[start,end)` と新 `[start,end)` の union とする。同一版・異なる版を問わず、重なるか隣接する区間のみを統合し、間の空白は削除根拠としない。現行仕様では長期固定 lookahead window を導入しない。長期 EPG lookahead window を扱う場合は、EIT scope / version / event identity / authoritative 条件を設計正本へ固定してから併用する。EIT table scope の version 変更で既存 section が消えた場合は、消えた event の既存 window も廃止行削除対象に含める。
+EIT 更新時の update/削除区間は、追加・変更・削除された event の既存 `[start,end)` と新 `[start,end)` の union とする。同一版・異なる版を問わず、重なるか隣接する区間のみを統合し、間の空白は削除根拠としない。 TvProviderの時刻範囲照会は両端に接する行も返すため、開始・終了時刻を取得し、行と削除区間が半開区間として重なることを確認してから削除する。現行仕様では長期固定 lookahead window を導入しない。長期 EPG lookahead window を扱う場合は、EIT scope / version / event identity / authoritative 条件を設計正本へ固定してから併用する。EIT table scope の version 変更で既存 section が消えた場合は、消えた event の既存 window も廃止行削除対象に含める。
 
 公開判断はKotlin `EpgPublicationPolicy`が所有し、`EpgSectionPolicy`の同じsection選択を収集完了判定と共有する。Rustのcurrent/next別instance事実からcurrent actual p/fを選び、地上波は0..last、BS/110CSは0..min(last,1)の受信・整合・safeSectionsを確認する。Program行の対象はDEFINED、削除のvalid identity集合にはDEFINEDとUNDEFINED_TIMEを採用する。両時刻未定義・構造破損・未完成・同版矛盾は削除権限を与えない。未知descriptorのUnsupportedValueだけでは削除を抑止せず、raw診断を保持する。`EventModelMapper`は同じpolicyの行採用判定を利用し、独立したscope/timing基準を持たない。
 

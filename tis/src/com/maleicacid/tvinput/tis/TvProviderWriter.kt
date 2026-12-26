@@ -1498,6 +1498,8 @@ class TvProviderWriter private constructor(
                         TvContract.Programs._ID,
                         TvContract.Programs.COLUMN_PACKAGE_NAME,
                         TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+                        TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS,
+                        TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS,
                     )
                 val uri = TvContract.buildProgramsUriForChannel(channelId, windowStartMs, windowEndMs)
                 val cursor =
@@ -1505,7 +1507,14 @@ class TvProviderWriter private constructor(
                         ?: error("TvProvider obsolete program queryがnull cursorを返しました")
                 val deleteIds = mutableListOf<Long>()
                 cursor.use { cursor ->
+                    val startIndex = cursor.getColumnIndexOrThrow(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    val endIndex = cursor.getColumnIndexOrThrow(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
                     while (cursor.moveToNext()) {
+                        // TvProviderの時刻照会は両端を含むため、削除根拠の半開区間との重なりを再確認する。
+                        val hasDefinedTiming = !cursor.isNull(startIndex) && !cursor.isNull(endIndex)
+                        if (!hasDefinedTiming || cursor.getLong(startIndex) >= windowEndMs || cursor.getLong(endIndex) <= windowStartMs) {
+                            continue
+                        }
                         val id = cursor.getLong(0)
                         val ownerPackage = cursor.getString(1)
                         val key = parseProgramKey(providerDataBytes(cursor, 2))
