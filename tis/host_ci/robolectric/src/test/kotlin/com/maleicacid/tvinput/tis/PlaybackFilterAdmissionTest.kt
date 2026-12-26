@@ -1969,7 +1969,8 @@ class PlaybackFilterAdmissionTest {
                 val block = ReflectionHelpers.callConstructor(MediaCodec.LinearBlock::class.java)
                 Shadow.extract<NativeLinearBlock>(block).data = bytes
                 val sample = constructor.newInstance(event, block, 0, bytes.size, 0L, false)
-                val format = probe.invoke(decoder, sample) as MediaFormat?
+                val result = probe.invoke(decoder, sample)
+                val format = result?.let { ReflectionHelpers.getField<MediaFormat>(it, "format") }
                 if (chunk < 6) {
                     assertEquals(null, format)
                 } else {
@@ -2016,6 +2017,73 @@ class PlaybackFilterAdmissionTest {
             returnCodecInputAndAwaitEventRelease(codec, first)
             fixture.drain()
             assertStartupEventReturned(first)
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpeg2ConfigurationDiscardsOnlyWholeSamplesBeforeTheHeader() {
+        val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+        registerTestDecoder(kind.mime, false, kind)
+        val bytes = byteArrayOf(0, 0, 1, 0xb3.toByte(), 0x5a, 4, 0x38, 0x30)
+        val fragments =
+            (1 until bytes.size).map { split ->
+                listOf(bytes.copyOfRange(0, split), bytes.copyOfRange(split, bytes.size))
+            } + listOf(listOf(bytes), bytes.map { byteArrayOf(it) })
+        fragments.forEach { chunks ->
+            verifyMpeg2HeaderInput(chunks, kind)
+        }
+    }
+
+    private fun verifyMpeg2HeaderInput(
+        chunks: List<ByteArray>,
+        kind: PlaybackPipeline.VideoCodecKind,
+    ) {
+        Fixture().use { fixture ->
+            fixture.decoder(videoKind = kind)
+            fixture.executor.callControl(5_000L) {
+                ReflectionHelpers
+                    .getField<PlaybackPipeline.PtsEpochCoordinator>(fixture.pipeline, "ptsEpochCoordinator")
+                    .normalize(PlaybackPipeline.PtsTrack.AUDIO, 0L)
+            }
+            val filter = fixture.avFilter(false, videoKind = kind)
+            val old = List(3) { mappedMediaEvent(byteArrayOf(0, 0, 1, 0, 0x55), (it + 1L) * 90_000L) }
+            val header =
+                chunks.mapIndexed { index, chunk ->
+                    val prefix = if (index == 0) byteArrayOf(0x55, 0x55) else byteArrayOf()
+                    val suffix = if (index == chunks.lastIndex) byteArrayOf(0, 0, 1, 0, 0, 0x0f) else byteArrayOf()
+                    mappedMediaEvent(prefix + chunk + suffix, (index + 4L) * 90_000L, offset = index + 1)
+                }
+            (old + header.dropLast(1)).forEach { deliver(filter, it) }
+            fixture.drain()
+            assertEquals(old + header.dropLast(1), fixture.pendingEvents(false))
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            deliver(filter, header.last())
+            fixture.drain()
+            assertEquals(header, fixture.pendingEvents(false))
+            old.forEach(::assertStartupEventReturned)
+            val following = mappedMediaEvent(byteArrayOf(0, 0, 1, 0, 0x55), (header.size + 4L) * 90_000L, offset = 12)
+            deliver(filter, following)
+            fixture.drain()
+            val codec = ReflectionHelpers.getField<MediaCodec>(decoder, "codec")
+            val native = Shadow.extract<NativeCodec>(codec)
+            (header + following).forEachIndexed { index, event ->
+                val submitted = CountDownLatch(1)
+                native.onInputQueue = { submitted.countDown() }
+                postCodecCallback(codec, 1, index, null)
+                assertTrue(submitted.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(event).block)
+                assertEquals(event.offset.toInt(), native.lastInputOffset)
+                assertEquals(event.dataLength.toInt(), native.lastInputSize)
+                assertEquals(((1L shl 32) + event.pts) * 1_000_000L / 90_000L, native.lastInputPtsUs)
+                assertEquals(0, Shadow.extract<NativeMediaEvent>(event).releases)
+            }
+            assertEquals(old.size.toLong(), fixture.progress().count(PlaybackDataPathProgress.Stage.INPUT_REJECTED, false))
+            assertTrue(fixture.unavailable.isEmpty())
+            fixture.pipeline.stop()
+            (old + header + following).forEach(::assertStartupEventReturned)
         }
     }
 
