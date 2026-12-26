@@ -1429,7 +1429,12 @@ mod fixed_power_begin_tests {
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
         use std::sync::{Arc, Mutex};
 
-        for close in [false, true] {
+        for (close, non_voltage_operation) in [
+            (false, None),
+            (true, None),
+            (false, Some(false)),
+            (true, Some(true)),
+        ] {
             let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
@@ -1535,6 +1540,34 @@ mod fixed_power_begin_tests {
                         .voltage,
                     LnbVoltage::None
                 );
+            }
+            if let Some(position) = non_voltage_operation {
+                // Aはcloseしていないので古いendpoint確定値は残る。BのOFF後は
+                // tone/position候補も現在の需要なしから導出し、15Vを復活させない。
+                let mut guard = runtime.lock().unwrap();
+                let prepared = if position {
+                    guard.lnb_control_txn().prepare_satellite_position(
+                        lnb_id.0,
+                        maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
+                            position: 0,
+                        },
+                    )
+                } else {
+                    guard.lnb_control_txn().prepare_tone(
+                        lnb_id.0,
+                        maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
+                    )
+                }
+                .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
+                assert_eq!(lnb.backend_committed_state().voltage, LnbVoltage::None);
+                assert!(!lnb.has_public_voltage_demand());
+                continue;
             }
             // 現物I/Oが必要なら /dev/null の適用失敗に到達する。古い個別状態を用いた成功は不可。
             assert!(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
