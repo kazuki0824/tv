@@ -7755,6 +7755,7 @@ mod scan_contract_tests {
                             } else {
                                 Ok(())
                             },
+                            terminal_diagnostic_receipt: std::sync::Arc::default(),
                         }
                     },
                 )
@@ -9323,6 +9324,7 @@ mod scan_contract_tests {
                             } else {
                                 Ok(())
                             },
+                            terminal_diagnostic_receipt: std::sync::Arc::default(),
                         }
                     },
                 )

@@ -1287,6 +1287,7 @@ mod fixed_power_begin_tests {
                         } else {
                             Ok(())
                         },
+                        terminal_diagnostic_receipt: std::sync::Arc::default(),
                     }
                 })
                 .unwrap();
