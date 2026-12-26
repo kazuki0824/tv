@@ -1176,7 +1176,8 @@ class LiveProgramTuneTest {
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_FAILURE)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE)
+        verifyBounds(DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_WIDER)
     }
 
@@ -1302,7 +1303,8 @@ class LiveProgramTuneTest {
         REPLAY_COMMITTED,
         IN_FLIGHT(true),
         IN_FLIGHT_REPEAT(true),
-        IN_FLIGHT_FAILURE(true),
+        IN_FLIGHT_UPSERT_FAILURE(true),
+        IN_FLIGHT_DELETE_FAILURE(true),
         IN_FLIGHT_WIDER(true),
     }
 
@@ -1482,27 +1484,38 @@ class LiveProgramTuneTest {
             entered.countDown()
             check(resume.await(10, TimeUnit.SECONDS))
         }
+        val rangesBeforeB = provider.ranges.size
         submit(2, 15, 20)
         check(entered.await(5, TimeUnit.SECONDS))
-        val failFirst = mode == DeletionQueueMode.IN_FLIGHT_FAILURE
-        val widerCorrection = mode == DeletionQueueMode.IN_FLIGHT_WIDER
+        val deleteAttempts = AtomicInteger()
         if (mode != DeletionQueueMode.IN_FLIGHT) submit(2, 15, 20)
-        if (failFirst) failNextProgramBatch(provider)
-        submit(3, 16, if (widerCorrection) 80 else 20)
+        if (mode == DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE) failNextProgramBatch(provider)
+        if (mode == DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE) {
+            provider.beforeDelete = {
+                // Bの失敗では旧行を残し、Cの再試行時にも同じ行が存在することを確認する。
+                check(provider.saved != null)
+                if (deleteAttempts.incrementAndGet() == 1) error("一時的な旧番組削除失敗")
+            }
+        }
+        submit(3, 16, if (mode == DeletionQueueMode.IN_FLIGHT_WIDER) 80 else 20)
         resume.countDown()
         awaitLivePublication()
-        check(provider.saved == null)
-        val expectedEnd =
-            when {
-                widerCorrection -> 80L
-                failFirst -> 60L
-                else -> 20L
+        check(provider.saved == null) { "版Aの次番組103が残る" }
+        val expected =
+            when (mode) {
+                // Bは保存失敗で削除未着手。CでBとCの両方の範囲を照合する。
+                DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE -> listOf(60L, 20L)
+
+                // Bの削除失敗に続き、CでBの範囲を再試行してからC自身の範囲を照合する。
+                DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE -> listOf(60L, 60L, 20L)
+
+                DeletionQueueMode.IN_FLIGHT_WIDER -> listOf(60L, 80L)
+
+                else -> listOf(60L, 20L)
             }
-        if (failFirst) {
-            check(provider.ranges.last() == expectedEnd)
-        } else {
-            check(provider.ranges.takeLast(2) == listOf(60L, expectedEnd))
-        }
+        val actual = provider.ranges.drop(rangesBeforeB)
+        check(actual == expected) { "mode=$mode 削除照会範囲=$actual expected=$expected" }
+        if (mode == DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE) check(deleteAttempts.get() == 2)
     }
 
     private fun pauseProgramPublication(resume: CountDownLatch) {
@@ -1734,6 +1747,7 @@ class LiveProgramTuneTest {
         val ranges = mutableListOf<Long>()
         var beforeProgramQuery: () -> Unit = {}
         var beforeInsert: () -> Unit = {}
+        var beforeDelete: () -> Unit = {}
         var obsoleteQueries = 0
         var lastVideoWidth: Int? = null
         val videoWidthsByEvent = mutableMapOf<Int, Int?>()
@@ -1920,6 +1934,7 @@ class LiveProgramTuneTest {
                 }
             if (tracked != null) return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
             check(retainOldProgram && uri.lastPathSegment == "1002")
+            beforeDelete()
             saved = null
             return 1
         }
