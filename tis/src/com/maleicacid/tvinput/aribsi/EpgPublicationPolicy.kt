@@ -59,8 +59,7 @@ internal class EpgPublicationPolicy {
             val keys = current.map(::identity).toSet()
             authoritative[key] = keys
             val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
-            val bounds = unionBounds(ranges)
-            if (bounds != null) {
+            for (bounds in mergeAdjacentBounds(ranges)) {
                 windows +=
                     AribEpgUpdateWindow(
                         serviceKey = key,
@@ -220,6 +219,20 @@ internal class EpgPublicationPolicy {
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
                 table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
             }.toMap()
+    }
+
+    // 版ごとの確定区間は、重なりまたは隣接するときだけ結合する。
+    private fun mergeAdjacentBounds(ranges: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for (range in ranges.sortedBy { it.first }) {
+            val prior = merged.lastOrNull()
+            if (prior != null && range.first <= prior.second) {
+                merged[merged.lastIndex] = prior.first to maxOf(prior.second, range.second)
+            } else {
+                merged += range
+            }
+        }
+        return merged
     }
 
     private fun unionBounds(ranges: List<Pair<Long, Long>>): Pair<Long, Long>? =

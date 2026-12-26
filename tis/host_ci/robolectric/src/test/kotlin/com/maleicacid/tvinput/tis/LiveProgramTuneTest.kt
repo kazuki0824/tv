@@ -1050,6 +1050,7 @@ class LiveProgramTuneTest {
         verifyBounds(DeletionQueueMode.COALESCED, partial = true, publishPartial = true)
         verifySeparateDeletionWindows()
         verifySeparateDeletionWindows(bounded = true)
+        verifySeparateDeletionWindows(projectVersions = true)
         verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
@@ -1057,7 +1058,10 @@ class LiveProgramTuneTest {
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
     @Suppress("LongMethod")
-    private fun verifySeparateDeletionWindows(bounded: Boolean = false) {
+    private fun verifySeparateDeletionWindows(
+        bounded: Boolean = false,
+        projectVersions: Boolean = false,
+    ) {
         val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("disjoint").apply { retainOldProgram = true }
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
@@ -1082,6 +1086,10 @@ class LiveProgramTuneTest {
                     .evaluateLive(full, key),
                 emptyMap(),
             )
+        val policy =
+            com.maleicacid.tvinput.aribsi
+                .EpgPublicationPolicy()
+        val facts = mapOf(key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4))
         val startPublish = CountDownLatch(1)
         val workerPaused = CountDownLatch(1)
         val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
@@ -1121,14 +1129,23 @@ class LiveProgramTuneTest {
                         validProgramStableIdentities = emptyList(),
                         deletionAuthoritative = true,
                     )
+                val publication =
+                    if (projectVersions) {
+                        val source = AribProgramSource(tableId = 0x4e, version = version, lastSectionNumber = 1)
+                        val event = windowEvent(scheduled, source, 200 + index, start, first until last)
+                        policy.project(SiDiscoveryProfile.ISDB_T, listOf(event), listOf(instance), facts)
+                    } else {
+                        null
+                    }
                 publisher.submit(
                     input.copy(
                         snapshot =
                             input.snapshot.copy(
-                                events = emptyList(),
-                                updateWindows = listOf(window),
+                                events = publication?.events.orEmpty(),
+                                updateWindows = publication?.windows ?: listOf(window),
                                 eitInstances = listOf(instance),
-                                authoritativeProgramKeysByService = mapOf(key to emptySet()),
+                                authoritativeProgramKeysByService =
+                                    publication?.authoritativeProgramKeysByService ?: mapOf(key to emptySet()),
                             ),
                     ),
                 )
@@ -1367,20 +1384,43 @@ class LiveProgramTuneTest {
         val key = ServiceKey(4, 1, 2)
         val facts = snapshot.semanticFactsByServiceKey.getValue(key)
         val invalid = facts.copy(smd = facts.smd.copy(semanticState = SmdSemanticState.UNDEFINED_BROADCAST_CLASS))
-        for ((i, rejected) in listOf(facts.copy(serviceType = 0xff), invalid).withIndex()) {
+        val pending = facts.copy(missingComponents = listOf("SDT"))
+        val window =
+            snapshot.programs.events.single { it.serviceKey == key }.let {
+                AribEpgUpdateWindow(
+                    serviceKey = key,
+                    windowStartMillis = it.startTimeMillis,
+                    windowEndMillis = it.startTimeMillis + it.durationMillis,
+                    validProgramStableIdentities = listOf(checkNotNull(it.stableIdentity)),
+                    deletionAuthoritative = true,
+                )
+            }
+        for ((i, rejected) in listOf(facts.copy(serviceType = 0xff), invalid, pending, facts).withIndex()) {
             val current = snapshot.semanticFactsByServiceKey + (key to rejected)
             // 別TSの番組変更により、各snapshotで実際に公開が起きることも確認する。
             val events = snapshot.programs.events.map { if (it.serviceKey == key) it else it.copy(title = "新番組$i") }
-            val programs = snapshot.programs.copy(semanticFactsByServiceKey = current, events = events)
+            val programs =
+                snapshot.programs.copy(
+                    semanticFactsByServiceKey = current,
+                    events = events,
+                    updateWindows = listOf(window),
+                )
             ReflectionHelpers.setField(
                 session,
                 "latestLiveSnapshot",
                 snapshot.copy(semanticFactsByServiceKey = current, programs = programs),
             )
             provider.writtenChannelIds.clear()
+            val obsoleteBefore = provider.obsoleteQueries
             ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
             awaitLivePublication()
-            check(provider.writtenChannelIds == listOf(1L))
+            if (rejected == facts) {
+                check(provider.writtenChannelIds.sorted() == listOf(1L, 2L))
+                check(provider.obsoleteQueries == obsoleteBefore + 1)
+            } else {
+                check(provider.writtenChannelIds == listOf(1L))
+                check(provider.obsoleteQueries == obsoleteBefore)
+            }
         }
     }
 

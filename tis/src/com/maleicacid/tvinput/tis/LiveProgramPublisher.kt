@@ -7,7 +7,6 @@ import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
-import com.maleicacid.tvinput.aribsi.ServicePolicyState
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.common.TsPid
@@ -237,14 +236,13 @@ internal class LiveProgramPublisher(
                 ratingProfileByServiceKey = profiles,
             )
         if (!canWrite() || (input.videoKeys != null && records.isEmpty())) return null
-        val state = input.decision.state
         val allowed =
             when {
                 input.videoKeys != null -> {
                     setOf(key)
                 }
 
-                state == ServicePolicyState.UNSUPPORTED || state == ServicePolicyState.INVALID -> {
+                !input.decision.registrationReady -> {
                     (records.map { it.serviceKey } + snapshot.updateWindows.map { it.serviceKey }).toSet() - key
                 }
 
