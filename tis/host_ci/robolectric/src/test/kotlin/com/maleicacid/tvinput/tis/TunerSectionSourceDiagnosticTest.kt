@@ -116,23 +116,23 @@ class TunerSectionSourceDiagnosticTest {
                 fixture.sdkReadFaults(source, full = true)
                 check(fixture.ingest.inputDeliveryLossCount == 5 * (index + 1))
                 check(bridge.calls == 0)
-                val logs = ecmLogs()
-                if (!debug) {
-                    check(logs.isEmpty())
-                } else {
-                    check(logs.size == 10)
-                    for (accepted in listOf(true, false)) {
-                        for (status in listOf("MALFORMED", "OVERSIZED", "INCOMPLETE_DRAIN")) {
-                            check(logs.count { "accepted=$accepted readStatus=$status" in it } == 1)
-                        }
-                        check(logs.count { "accepted=$accepted readStatus=READ_ERROR" in it } == 2)
-                    }
-                    for (entry in logs) {
-                        check(timestamp(entry, "readNs") <= timestamp(entry, "enqueueNs"))
-                        check(timestamp(entry, "enqueueNs") <= timestamp(entry, "decisionNs"))
-                    }
-                }
+                if (debug) verifyFaultLogs() else check(ecmLogs().isEmpty())
             }
+        }
+    }
+
+    private fun verifyFaultLogs() {
+        val logs = ecmLogs()
+        check(logs.size == 10)
+        for (accepted in listOf(true, false)) {
+            for (status in listOf("MALFORMED", "OVERSIZED", "INCOMPLETE_DRAIN")) {
+                check(logs.count { "accepted=$accepted readStatus=$status" in it } == 1)
+            }
+            check(logs.count { "accepted=$accepted readStatus=READ_ERROR" in it } == 2)
+        }
+        for (entry in logs) {
+            check(timestamp(entry, "readNs") <= timestamp(entry, "enqueueNs"))
+            check(timestamp(entry, "enqueueNs") <= timestamp(entry, "decisionNs"))
         }
     }
 

@@ -1756,7 +1756,12 @@ class TunerController(
                         handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.MALFORMED) },
                         onAdmission =
-                            ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), SectionReadFault.MALFORMED.name),
+                            ecmAdmissionDiagnostic(
+                                pid,
+                                generation,
+                                ecmReadTimestamp(handle),
+                                SectionReadFault.MALFORMED.name,
+                            ),
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionMalformedDrop(pid, "dataLength=$length")
@@ -1806,7 +1811,12 @@ class TunerController(
                     handle,
                     onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.READ_ERROR) },
                     onAdmission =
-                        ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), SectionReadFault.READ_ERROR.name),
+                        ecmAdmissionDiagnostic(
+                            pid,
+                            generation,
+                            ecmReadTimestamp(handle),
+                            SectionReadFault.READ_ERROR.name,
+                        ),
                 ) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                     recordSectionReadError(
