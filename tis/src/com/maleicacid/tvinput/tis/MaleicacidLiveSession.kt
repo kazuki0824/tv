@@ -205,6 +205,18 @@ class MaleicacidLiveSession(
         tunerController.setOnVideoFormatDiscoveredCallback { generation, info ->
             enqueueSessionAction { updateCurrentProgramVideoMetadata(generation, info) }
         }
+        tunerController.setOnCaptionInputStartedCallback { generation, input ->
+            sessionExecutor.executeOrderedCallback(releaseOnce::get, ::handleSubmissionFailure) {
+                if (generation != currentGeneration) return@executeOrderedCallback
+                val wanted = selectedSubtitleIntent ?: return@executeOrderedCallback
+                if (wanted.input != null || !input.stream.sameCaptionSource(wanted.stream)) {
+                    return@executeOrderedCallback
+                }
+                // 通知が遅れたときも、最初の実入力へだけ結び付ける。既に退役していれば通常の選択に戻す。
+                selectedSubtitleIntent = wanted.copy(input = input)
+                if (currentServicePolicy().registrationReady) latestService?.let(::updateTracks)
+            }
+        }
         tunerController.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
             onSubtitleInputInvalidated(generation, trackId, input)
         }
@@ -1483,7 +1495,7 @@ class MaleicacidLiveSession(
             return
         }
         val wanted = selectedSubtitleIntent
-        val pending = wanted?.takeIf { it.awaitsManagement(tracks) }?.currentStream(streams) != null
+        val pending = wanted?.takeIf { it.awaitsManagement() }?.currentStream(streams) != null
         val selected =
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {

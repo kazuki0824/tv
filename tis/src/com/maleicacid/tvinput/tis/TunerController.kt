@@ -133,13 +133,7 @@ class TunerController(
 
         internal fun matchesSubtitleIntent(wanted: SubtitleIntent?): Boolean =
             wanted != null && captionLanguageId == wanted.languageId &&
-                captionInput?.let { input ->
-                    input.isCurrent &&
-                        (
-                            input === wanted.input ||
-                                (wanted.input == null && input.stream.sameCaptionSource(wanted.stream))
-                        )
-                } == true
+                captionInput?.let { it === wanted.input && it.isCurrent } == true
     }
 
     internal data class SubtitleIntent(
@@ -150,8 +144,7 @@ class TunerController(
         fun currentStream(streams: List<AribElementaryStream>): AribElementaryStream? =
             if (input?.isCurrent != false) streams.firstOrNull { it.sameCaptionSource(stream) } else null
 
-        fun awaitsManagement(tracks: List<TisTrack>): Boolean =
-            input?.languages?.isEmpty() ?: tracks.none { it.captionInput?.stream?.sameCaptionSource(stream) == true }
+        fun awaitsManagement(): Boolean = input?.languages?.isEmpty() ?: true
     }
 
     private data class SectionFilterArtifact(
@@ -422,6 +415,8 @@ class TunerController(
     private val casWarningCounts = linkedMapOf<String, Long>()
     private var casWarningGeneration = -1L
     private val captionInputs = ConcurrentHashMap<TsPid, PlaybackPipeline.CaptionInput>()
+
+    @Volatile private var onCaptionInputStartedCallback: ((Long, PlaybackPipeline.CaptionInput) -> Unit)? = null
 
     private class CaptionPmt(
         val pid: TsPid,
@@ -2500,15 +2495,21 @@ class TunerController(
         playbackPipeline.retireCaptionInputs(retired)
     }
 
+    internal fun setOnCaptionInputStartedCallback(callback: (Long, PlaybackPipeline.CaptionInput) -> Unit) {
+        onCaptionInputStartedCallback = callback
+    }
+
     private fun beginCaptionInput(stream: AribElementaryStream): PlaybackPipeline.CaptionInput {
         val pid = stream.elementaryPid
         val input = PlaybackPipeline.CaptionInput(stream) { tuneAccepted && captionInputs[pid] === it }
-        val previous =
+        val (previous, generation) =
             synchronized(captionInputs) {
                 check(captionInputAllowed(stream)) { "確定PMTにない字幕入力です pid=$pid" }
                 captionInputFor(stream)?.let { return it }
-                captionInputs.put(pid, input)
+                captionInputs.put(pid, input) to tuneGeneration
             }
+        // 管理PESより前に実入力の寿命を通知する。PMT再取得で後から同じPIDが戻っても別の入力とする。
+        if (TunerSelectionPolicy.isCaptionStream(stream)) onCaptionInputStartedCallback?.invoke(generation, input)
         previous?.let { playbackPipeline.retireCaptionInputs(listOf(it)) }
         return input
     }
