@@ -5,6 +5,7 @@ import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribEpgUpdateWindow
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitInstanceState
+import com.maleicacid.tvinput.aribsi.EpgPublicationPolicy
 import com.maleicacid.tvinput.aribsi.EventModelMapper
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ServicePolicyDecision
@@ -129,7 +130,7 @@ internal class LiveProgramPublisher(
         val changed = changedDeletionVersions(latest, sourcesByService)
         val incomingWindows =
             latest.updateWindows.filter { it.deletionAuthoritative }.flatMap { window ->
-                if (window.serviceKey in changed) listOf(window) else currentVersionWindows(window)
+                versionWindows(window, changed[window.serviceKey].orEmpty())
             }
         incomingWindows.forEach { incoming ->
             val sources = sourcesByService[incoming.serviceKey] ?: return@forEach
@@ -158,6 +159,7 @@ internal class LiveProgramPublisher(
                     windowEndMillis = end,
                     validProgramStableIdentities = emptyList(),
                     currentVersionBounds = null,
+                    previousVersionBoundsByPid = emptyMap(),
                 )
             val coverage = DeletionCoverage(latest.discoveryProfile, sources, merged)
             deletionCoverage.add(coverage)
@@ -170,26 +172,42 @@ internal class LiveProgramPublisher(
     private fun changedDeletionVersions(
         latest: ProgramPublishSnapshot,
         sourcesByService: Map<ServiceKey, Map<TsPid, EitInstanceState>>,
-    ): Set<ServiceKey> {
+    ): Map<ServiceKey, Set<TsPid>> {
         if (submittedDeletionProfile != latest.discoveryProfile) {
             submittedDeletionSources.clear()
             submittedDeletionProfile = latest.discoveryProfile
         }
-        submittedDeletionSources.entries.removeAll { (service, prior) ->
-            prior.mapValues { it.value.acquisitionSequence } !=
-                sourcesByService[service]?.mapValues { it.value.acquisitionSequence }
-        }
-        return latest.authoritativeProgramKeysByService.keys.filterTo(mutableSetOf()) { key ->
-            val sources = sourcesByService[key] ?: return@filterTo false
-            val prior = submittedDeletionSources.put(key, sources)
-            prior?.mapValues { it.value.version } != sources.mapValues { it.value.version }
+        submittedDeletionSources.keys.retainAll(sourcesByService.keys)
+        return latest.authoritativeProgramKeysByService.keys.associateWith { key ->
+            val sources = sourcesByService[key].orEmpty()
+            val prior = submittedDeletionSources.put(key, sources).orEmpty()
+            sources.keys.filterTo(mutableSetOf()) { pid ->
+                val before = prior[pid]
+                val now = sources.getValue(pid)
+                before == null || before.acquisitionSequence != now.acquisitionSequence || before.version != now.version
+            }
         }
     }
 
-    private fun currentVersionWindows(window: AribEpgUpdateWindow): List<AribEpgUpdateWindow> =
-        window.currentVersionBounds?.map { (start, end) ->
-            window.copy(windowStartMillis = start, windowEndMillis = end, currentVersionBounds = null)
-        } ?: listOf(window)
+    private fun versionWindows(
+        window: AribEpgUpdateWindow,
+        changedPids: Set<TsPid> = emptySet(),
+    ): List<AribEpgUpdateWindow> {
+        val current = window.currentVersionBounds ?: return listOf(window)
+        val previous =
+            window.previousVersionBoundsByPid
+                .filterKeys { it in changedPids }
+                .values
+                .flatten()
+        return EpgPublicationPolicy.mergeAdjacentBounds(current + previous).map { (start, end) ->
+            window.copy(
+                windowStartMillis = start,
+                windowEndMillis = end,
+                currentVersionBounds = null,
+                previousVersionBoundsByPid = emptyMap(),
+            )
+        }
+    }
 
     private fun withRetainedWindows(
         input: Input,
@@ -206,7 +224,7 @@ internal class LiveProgramPublisher(
         val current =
             latest.updateWindows
                 .filterNot { it.serviceKey in retained }
-                .flatMap(::currentVersionWindows)
+                .flatMap { versionWindows(it) }
         return input.copy(snapshot = latest.copy(updateWindows = current + windows))
     }
 

@@ -740,6 +740,7 @@ class NativeAribSiParserCasDiscoveryTest {
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
         verifyUnannouncedEitRequiresReacquisition()
         verifyStoppedScheduleKeepsActualPfHistory()
+        verifyPfHistoryKeepsSourcePid()
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -832,6 +833,48 @@ class NativeAribSiParserCasDiscoveryTest {
                         (initial.windowStartMillis + 3_600_000L) to (initial.windowEndMillis + 3_600_000L),
                     ),
             )
+        }
+    }
+
+    private fun verifyPfHistoryKeepsSourcePid() {
+        NativeAribSiParser().use { parser ->
+            announcePfLayers(parser, 5)
+
+            fun send(
+                pid: TsPid,
+                version: Int,
+                minutes: Int,
+            ) {
+                val present =
+                    eitWithDescriptors(emptyList()).apply {
+                        this[5] = 0xc1 or (version shl 1)
+                        this[7] = 1
+                        this[22] = minutes
+                    }
+                val following =
+                    present.copyOf().apply {
+                        this[6] = 1
+                        this[15] = 0x35
+                        this[19] = minutes
+                        if (version == 3) this[24] = 0x60
+                    }
+                check(parser.ingestSection(pid, section(present)) == SiStatus.OK)
+                check(parser.ingestSection(pid, section(following)) == SiStatus.OK)
+            }
+            val pids = listOf(TsPid.EIT, TsPid.L_EIT)
+            pids.forEach { send(it, 1, 0x30) }
+            val first = parser.takeProgramPublishSnapshot().updateWindows.single()
+            val start = first.windowStartMillis
+            val longBounds = listOf(start to start + 3_600_000L)
+            val shortBounds = listOf(start to start + 1_200_000L)
+            pids.forEach { send(it, 2, 0x10) }
+            val shortened = parser.takeProgramPublishSnapshot().updateWindows.single()
+            check(shortened.currentVersionBounds == shortBounds)
+            check(shortened.previousVersionBoundsByPid == pids.associateWith { longBounds })
+            send(TsPid.L_EIT, 3, 0x10)
+            val changed = parser.takeProgramPublishSnapshot().updateWindows.single()
+            check(changed.currentVersionBounds == shortBounds)
+            check(changed.previousVersionBoundsByPid == mapOf(TsPid.EIT to longBounds, TsPid.L_EIT to shortBounds))
         }
     }
 

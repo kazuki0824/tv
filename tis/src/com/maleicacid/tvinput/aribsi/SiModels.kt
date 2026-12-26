@@ -415,6 +415,8 @@ data class AribEpgUpdateWindow(
     val deletionAuthoritative: Boolean = false,
     // nullは区間全体が現行版。空リストは旧版だけに由来する区間。
     val currentVersionBounds: List<Pair<Long, Long>>? = null,
+    // 送出元の改版時だけ追加可能な前版区間。現行版との重なりも送出元の事実として残す。
+    val previousVersionBoundsByPid: Map<TsPid, List<Pair<Long, Long>>> = emptyMap(),
 )
 
 typealias EpgUpdateWindow = AribEpgUpdateWindow

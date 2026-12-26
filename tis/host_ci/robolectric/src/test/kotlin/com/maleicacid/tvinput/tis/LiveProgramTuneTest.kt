@@ -1174,6 +1174,8 @@ class LiveProgramTuneTest {
         verifySeparateDeletionWindows(projectVersions = true)
         verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
         verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
+        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED_HIGH)
+        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED_LOW)
         verifyBounds(DeletionQueueMode.IN_FLIGHT)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT)
         verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT_ONLY)
@@ -1301,10 +1303,14 @@ class LiveProgramTuneTest {
         val inFlight: Boolean = false,
         val repeatOnly: Boolean = false,
         val failDeletion: Boolean = false,
+        val replayCommitted: Boolean = false,
+        val advancePid: TsPid? = null,
     ) {
         SERIAL,
         COALESCED,
-        REPLAY_COMMITTED,
+        REPLAY_COMMITTED(replayCommitted = true),
+        REPLAY_COMMITTED_HIGH(replayCommitted = true, advancePid = TsPid.EIT),
+        REPLAY_COMMITTED_LOW(replayCommitted = true, advancePid = TsPid.L_EIT),
         IN_FLIGHT(true),
         IN_FLIGHT_REPEAT(true),
         IN_FLIGHT_REPEAT_ONLY(inFlight = true, repeatOnly = true),
@@ -1318,6 +1324,7 @@ class LiveProgramTuneTest {
         publisher: LiveProgramPublisher,
         provider: ChannelOnlyProvider,
         dirty: AtomicBoolean,
+        mode: DeletionQueueMode,
         submit: (Int, Int, Int) -> Unit,
     ) {
         check(provider.saved == null)
@@ -1332,8 +1339,10 @@ class LiveProgramTuneTest {
             check(provider.ranges.last() == 20L)
             check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
         }
-        dirty.set(true)
-        submit(3, 16, 20)
+        // H/Lの片方だけの改版でも、変更されていない送出元の過去区間を復活させない。
+        val layerChanged = mode.advancePid != null
+        dirty.set(!layerChanged)
+        submit(3, if (layerChanged) 15 else 16, 20)
         awaitLivePublication()
         check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
         check(provider.ranges.last() == 20L)
@@ -1383,10 +1392,9 @@ class LiveProgramTuneTest {
                 .EpgPublicationPolicy()
         val full = snapshotForBothStations()
         val key = ServiceKey(4, 1, 2)
-        val facts =
-            mapOf(
-                key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = 4, eitPresentFollowing = true),
-            )
+        val layerFlags = if (queueMode.advancePid == null) 4 else 5
+        val semantic = full.semanticFactsByServiceKey.getValue(key)
+        val facts = mapOf(key to semantic.copy(eitLayerFlags = layerFlags, eitPresentFollowing = true))
         val start = 1_700_000_000_000L
         val ends = mutableListOf<Long>()
 
@@ -1398,7 +1406,8 @@ class LiveProgramTuneTest {
             end: Int,
             complete: Boolean = true,
         ) {
-            val source = AribProgramSource(tableId = 0x4e, version = v, lastSectionNumber = 1)
+            val highVersion = if (v == 3 && queueMode.advancePid == TsPid.L_EIT) 2 else v
+            val source = AribProgramSource(tableId = 0x4e, version = highVersion, lastSectionNumber = 1)
             val events =
                 if (empty && v != 1) {
                     emptyList()
@@ -1421,7 +1430,7 @@ class LiveProgramTuneTest {
                     com.maleicacid.tvinput.aribsi.EitInstanceState(
                         key,
                         0x4e,
-                        v,
+                        highVersion,
                         true,
                         1,
                         if (complete) listOf(0, 1) else listOf(0),
@@ -1431,7 +1440,8 @@ class LiveProgramTuneTest {
                         false,
                     ),
                 )
-            val data = policy.project(SiDiscoveryProfile.ISDB_T, events, instances, facts)
+            val (received, tables) = withLowLayer(events, instances, v, queueMode.advancePid)
+            val data = policy.project(SiDiscoveryProfile.ISDB_T, received, tables, facts)
             ends += data.windows.singleOrNull()?.let { (it.windowEndMillis - start) / 60_000 } ?: -1L
             val snap =
                 full.programs.copy(
@@ -1439,7 +1449,7 @@ class LiveProgramTuneTest {
                     events = data.events,
                     updateWindows = data.windows,
                     semanticFactsByServiceKey = facts,
-                    eitInstances = instances,
+                    eitInstances = tables,
                     authoritativeProgramKeysByService = data.authoritativeProgramKeysByService,
                 )
             publisher.submit(
@@ -1466,8 +1476,8 @@ class LiveProgramTuneTest {
             }
             submitVersion(2, 15, 20)
             if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
-            if (queueMode == DeletionQueueMode.REPLAY_COMMITTED) {
-                return verifyCommittedDeletionSkipped(publisher, provider, dirty) { v, split, end ->
+            if (queueMode.replayCommitted) {
+                return verifyCommittedDeletionSkipped(publisher, provider, dirty, queueMode) { v, split, end ->
                     submitVersion(v, split, end)
                 }
             }
@@ -1491,6 +1501,19 @@ class LiveProgramTuneTest {
             resume.countDown()
             publisher.reset()
         }
+    }
+
+    private fun withLowLayer(
+        events: List<AribEvent>,
+        tables: List<com.maleicacid.tvinput.aribsi.EitInstanceState>,
+        version: Int,
+        advancePid: TsPid?,
+    ): Pair<List<AribEvent>, List<com.maleicacid.tvinput.aribsi.EitInstanceState>> {
+        if (advancePid == null) return events to tables
+        val lowVersion = if (version == 3 && advancePid == TsPid.EIT) 2 else version
+        val lowEvents = events.map { it.copy(source = it.source.copy(pid = TsPid.L_EIT, version = lowVersion)) }
+        val lowTables = tables.map { it.copy(pid = TsPid.L_EIT, version = lowVersion) }
+        return (events + lowEvents) to (tables + lowTables)
     }
 
     private fun windowEvent(
