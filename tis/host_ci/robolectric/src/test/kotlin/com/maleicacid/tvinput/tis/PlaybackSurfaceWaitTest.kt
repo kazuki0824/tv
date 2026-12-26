@@ -171,7 +171,7 @@ class PlaybackSurfaceWaitTest {
 
     @Suppress("LongMethod", "MaxLineLength")
     private fun verifyRetiredSubtitleIntentDoesNotFollowReturnedPid(retireBeforeManagement: Boolean? = null) {
-        val management = RealTsCaptionFactTest.CaptionPes(sectionBytes("80fff0000000000a3f011a6a706ea00000008736"), 1_000L)
+        val management = RealTsCaptionFactTest.CaptionPes(sectionBytes("80fff0000000000f3f021a6a706ea03a656e67a0000000bdf9"), 1_000L)
         withSurfaceWaitSession(
             audioOnly = true,
             caption = true,
@@ -243,7 +243,7 @@ class PlaybackSurfaceWaitTest {
             check(av.subtitle?.elementaryPid == other.elementaryPid)
             deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), twoLanguages, input = returned)
             val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
-            check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 3)
+            check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 4)
             check(selected.last() == otherId)
         }
     }
@@ -297,6 +297,10 @@ class PlaybackSurfaceWaitTest {
                         handles.remove(pid)
                     }
                 }
+            val prePmt = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine").livePlaybackSnapshot()
+            val prePmtService = prePmt.services.single { it.serviceKey == channel.serviceKey }
+            check(prePmtService.streams.isEmpty())
+            check(prePmt.semanticFactsByServiceKey.getValue(channel.serviceKey).pmtParsed == false)
             set(controller, "tuneGeneration", generation)
             owner.executeControl {
                 ReflectionHelpers.callInstanceMethod<Unit>(
@@ -307,6 +311,16 @@ class PlaybackSurfaceWaitTest {
                 )
                 set(session, "currentService", channel.serviceKey)
                 set(session, "currentGeneration", generation)
+                // 現PMT未取得の実snapshotでも、切り離した第2言語の希望を維持する。
+                val detached = checkNotNull(subtitleIntent(session))
+                check(detached.input == null && detached.languageId == 2)
+                set(session, "latestLiveSnapshot", prePmt)
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "updateTracks",
+                    ReflectionHelpers.ClassParameter.from(AribService::class.java, prePmtService),
+                )
+                check(subtitleIntent(session) == detached)
             }
             controller.setOnSectionIngestedCallback { _, _, value ->
                 ReflectionHelpers.callInstanceMethod<Unit>(

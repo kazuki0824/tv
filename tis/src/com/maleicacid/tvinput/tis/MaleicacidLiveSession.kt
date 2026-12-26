@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.view.Surface
 import android.view.View
-import com.maleicacid.tvinput.aribsi.AribElementaryStream
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
 import com.maleicacid.tvinput.aribsi.AribSiEngine
@@ -229,7 +228,7 @@ class MaleicacidLiveSession(
                 }
                 // 通知が遅れたときも、最初の実入力へだけ結び付ける。既に退役していれば通常の選択に戻す。
                 selectedSubtitleIntent = wanted.copy(input = input)
-                if (currentServicePolicy().registrationReady) latestService?.let(::updateTracks)
+                latestService?.let(::updateTracks)
             }
         }
         tunerController.setOnSubtitleContinuityLostCallback { generation, trackId, input ->
@@ -492,7 +491,7 @@ class MaleicacidLiveSession(
             latestService?.let {
                 updateSubtitleSelection(
                     tunerController.tracksFor(it.streams, currentDefaultComponentGroupTags(it.serviceKey)),
-                    it.streams,
+                    it,
                 )
             }
         }
@@ -1450,7 +1449,7 @@ class MaleicacidLiveSession(
             retractPublishedTracks()
             updateSubtitleSelection(
                 tunerController.tracksFor(service.streams, currentDefaultComponentGroupTags(service.serviceKey)),
-                service.streams,
+                service,
                 publishSelection = false,
             )
             return
@@ -1539,14 +1538,14 @@ class MaleicacidLiveSession(
             }
         }
         // 同じID・言語でも再開した字幕入力のparserが別なら内部選択を更新する。
-        updateSubtitleSelection(tracks, service.streams)
+        updateSubtitleSelection(tracks, service)
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     private fun updateSubtitleSelection(
         tracks: List<TunerController.TisTrack>,
-        streams: List<AribElementaryStream>,
+        service: AribService,
         publishSelection: Boolean = true,
     ) {
         if (subtitleExplicitlyDisabled) {
@@ -1555,7 +1554,11 @@ class MaleicacidLiveSession(
             return
         }
         val wanted = selectedSubtitleIntent
-        val pending = wanted?.takeIf { it.awaitsManagement() }?.currentStream(streams) != null
+        val pmtParsed = latestLiveSnapshot?.semanticFactsByServiceKey?.get(service.serviceKey)?.pmtParsed == true
+        // 同一局再試行の切り離した希望は、現PMTで入力の有無を確認するまで失効させない。
+        val pending =
+            wanted != null && wanted.awaitsManagement() &&
+                (wanted.currentStream(service.streams) != null || (wanted.input == null && !pmtParsed))
         val selected =
             tracks.firstOrNull { it.type == TvTrackInfo.TYPE_SUBTITLE && it.matchesSubtitleIntent(wanted) }
                 ?: if (!pending) {
