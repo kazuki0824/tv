@@ -161,8 +161,6 @@ class TvProviderVisibilityTransactionTest {
         check(result.deleted == 3)
     }
 
-    // 同じSQLite保存先で所有者・局・開始時刻の対照をまとめて検査する。
-    @Suppress("LongMethod")
     @Test
     fun scheduleOnlyReplacesOwnInvalidExactOccurrenceWithoutDeletingOtherRows() {
         val key = ServiceKey(4, 16625, 101)
@@ -184,22 +182,7 @@ class TvProviderVisibilityTransactionTest {
                 title = "schedule",
                 source = old.source.copy(tableId = 0x50),
             )
-        val data = (ProviderDataBridge.buildProgramProviderData(old) as ProviderDataBridge.Success).bytes
-        val v1 = JSONObject(data.toString(Charsets.UTF_8)).put("schemaVersion", 1).toString().toByteArray()
-        val own = RuntimeEnvironment.getApplication().packageName
-        val rows = listOf(old, old, old.copy(eventId = 11), old.copy(startTimeMillis = start - 1L), old, old)
-        rows.forEachIndexed { index, row ->
-            provider.database.insertOrThrow(
-                "programs",
-                null,
-                writer.programValues(if (index == 5) 2L else 1L, row, true).apply {
-                    put(TvContract.Programs._ID, (index + 10).toLong())
-                    put(TvContract.Programs.COLUMN_PACKAGE_NAME, if (index == 4) "other.package" else own)
-                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, v1)
-                    put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
-                },
-            )
-        }
+        seedInvalidProgramOccurrences(old)
         val publication =
             TvProviderWriter.PreparedProgramPublication(
                 listOf(
@@ -231,6 +214,26 @@ class TvProviderVisibilityTransactionTest {
         check(10 !in remaining && 11 !in remaining)
         val repeated = writer.upsertPreparedPrograms(publication)
         check(repeated.failures.isEmpty() && repeated.inserted == 0 && repeated.deleted == 0)
+    }
+
+    private fun seedInvalidProgramOccurrences(old: ProgramRecord) {
+        val data = (ProviderDataBridge.buildProgramProviderData(old) as ProviderDataBridge.Success).bytes
+        val v1 = JSONObject(data.toString(Charsets.UTF_8)).put("schemaVersion", 1).toString().toByteArray()
+        val own = RuntimeEnvironment.getApplication().packageName
+        val otherStart = old.copy(startTimeMillis = old.startTimeMillis - 1L)
+        val rows = listOf(old, old, old.copy(eventId = 11), otherStart, old, old)
+        rows.forEachIndexed { index, row ->
+            provider.database.insertOrThrow(
+                "programs",
+                null,
+                writer.programValues(if (index == 5) 2L else 1L, row, true).apply {
+                    put(TvContract.Programs._ID, (index + 10).toLong())
+                    put(TvContract.Programs.COLUMN_PACKAGE_NAME, if (index == 4) "other.package" else own)
+                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, v1)
+                    put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
+                },
+            )
+        }
     }
 
     private fun assertMissingRowRollsBack(

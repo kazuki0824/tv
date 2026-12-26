@@ -1356,8 +1356,6 @@ class TvProviderWriter private constructor(
                 out
             }
 
-        // 同じCursorの所有者・形式・時刻の照合を一つの読取境界に保つ。
-        @Suppress("LongMethod")
         override fun indexExistingProgramEntriesForWindow(
             channelId: Long,
             windowStartMs: Long,
@@ -1402,29 +1400,30 @@ class TvProviderWriter private constructor(
                                     )
                             }
                         } else {
-                            val hasDefinedTiming =
-                                !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) &&
-                                    !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
-                            check(hasDefinedTiming) {
-                                "TvProvider program index rowの時刻が未定義です " +
-                                    "id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
-                            }
-                            out.getOrPut(key.key) { mutableListOf() } +=
-                                ExistingProgramIndexEntry(
-                                    programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
-                                    sourceTableId = key.tableId,
-                                    startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
-                                    endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
-                                    values =
-                                        ContentValues().also { values ->
-                                            android.database.DatabaseUtils.cursorRowToContentValues(rows, values)
-                                        },
-                                )
+                            out.getOrPut(key.key) { mutableListOf() } += existingProgramIndexEntry(rows, key.tableId)
                         }
                     }
                 }
                 ExistingProgramIndex(out, invalidRows)
             }
+
+        private fun existingProgramIndexEntry(
+            rows: android.database.Cursor,
+            tableId: Int,
+        ): ExistingProgramIndexEntry {
+            val hasDefinedTiming =
+                !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) && !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
+            check(hasDefinedTiming) {
+                "TvProvider program index rowの時刻が未定義です id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
+            }
+            return ExistingProgramIndexEntry(
+                programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
+                sourceTableId = tableId,
+                startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
+                endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
+                values = ContentValues().also { android.database.DatabaseUtils.cursorRowToContentValues(rows, it) },
+            )
+        }
 
         override fun indexExistingProgramsForService(channelId: Long): Result<Map<String, Long>> =
             runCatching {
