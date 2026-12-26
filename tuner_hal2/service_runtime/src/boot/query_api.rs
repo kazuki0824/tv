@@ -538,7 +538,7 @@ impl<'a> RuntimeQuery<'a> {
             .registry
             .lnb_for_frontend(FrontendRuntimeId(entry.id.0))
             .and_then(|lnb| self.registry.lnb_runtime(lnb.id))
-            .map(|lnb| lnb.backend_committed_state().voltage);
+            .map(|lnb| lnb.committed_state().voltage);
         Ok(ObjectFrontendStatusSnapshot {
             backend: entry.backend,
             system: entry.system,
