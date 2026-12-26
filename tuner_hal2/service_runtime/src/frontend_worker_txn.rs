@@ -10778,9 +10778,16 @@ mod scan_contract_tests {
                     );
                 } else {
                     let deadline = Instant::now() + Duration::from_secs(2);
-                    while reaper.pending_state(frontend_id.0, replacement).unwrap()
-                        != FrontendWorkerReaperPendingState::Replacement(replacement)
-                    {
+                    loop {
+                        // 初回予約も状態ロック内で確定する構成では、予約の存在だけでは
+                        // 旧worker停止票の取得・待機開始が完了したことにならない。
+                        let pending = {
+                            let _guard = runtime.lock().unwrap();
+                            reaper.pending_state(frontend_id.0, replacement).unwrap()
+                        };
+                        if pending == FrontendWorkerReaperPendingState::Replacement(replacement) {
+                            break;
+                        }
                         assert!(
                             Instant::now() < deadline,
                             "actual begin never entered replacement wait"
