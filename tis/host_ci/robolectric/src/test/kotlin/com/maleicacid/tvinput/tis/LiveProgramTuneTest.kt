@@ -1011,7 +1011,7 @@ class LiveProgramTuneTest {
             pauseProgramPublication(resume)
             owner.callControl(5_000L) {
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                publishFixtureSnapshot(session)
                 repeat(2) {
                     reevaluateRating(session)
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
