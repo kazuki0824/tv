@@ -161,6 +161,75 @@ class TvProviderVisibilityTransactionTest {
         check(result.deleted == 3)
     }
 
+    @Test
+    fun scheduleOnlyReplacesOwnInvalidExactOccurrenceWithoutDeletingOtherRows() {
+        val key = ServiceKey(4, 16625, 101)
+        val start = 1_700_000_000_000L
+        val old =
+            ProgramRecord(
+                key,
+                10,
+                ProviderDataBridge.buildProgramKey(key, 10),
+                start,
+                60_000L,
+                "old",
+                "",
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val schedule =
+            old.copy(
+                durationMillis = 50_000L,
+                title = "schedule",
+                source = old.source.copy(tableId = 0x50),
+            )
+        val data = (ProviderDataBridge.buildProgramProviderData(old) as ProviderDataBridge.Success).bytes
+        val v1 = JSONObject(data.toString(Charsets.UTF_8)).put("schemaVersion", 1).toString().toByteArray()
+        val own = RuntimeEnvironment.getApplication().packageName
+        val rows = listOf(old, old, old.copy(eventId = 11), old.copy(startTimeMillis = start - 1L), old, old)
+        rows.forEachIndexed { index, row ->
+            provider.database.insertOrThrow(
+                "programs",
+                null,
+                writer.programValues(if (index == 5) 2L else 1L, row, true).apply {
+                    put(TvContract.Programs._ID, (index + 10).toLong())
+                    put(TvContract.Programs.COLUMN_PACKAGE_NAME, if (index == 4) "other.package" else own)
+                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, v1)
+                    put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
+                },
+            )
+        }
+        val publication =
+            TvProviderWriter.PreparedProgramPublication(
+                listOf(
+                    TvProviderWriter.PreparedServicePrograms(
+                        key,
+                        1L,
+                        listOf(schedule to writer.programValues(1L, schedule, false)),
+                        emptyList(),
+                        verifiedEmptyActualPf = false,
+                        pfNotBroadcast = false,
+                    ),
+                ),
+                emptyList(),
+            )
+        val result = writer.upsertPreparedPrograms(publication)
+        check(result.failures.isEmpty() && result.inserted == 1 && result.deleted == 2) { result.toString() }
+        val remaining = mutableSetOf<Int>()
+        provider.database.rawQuery("SELECT _id,title,content_rating,end_time_utc_millis FROM programs", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                remaining += cursor.getInt(0)
+                if (cursor.getString(1) == "schedule") {
+                    check(cursor.isNull(2))
+                    check(cursor.getLong(3) == start + schedule.durationMillis)
+                }
+            }
+        }
+        check(remaining.containsAll(setOf(12, 13, 14, 15)) && remaining.size == 5)
+        check(10 !in remaining && 11 !in remaining)
+        val repeated = writer.upsertPreparedPrograms(publication)
+        check(repeated.failures.isEmpty() && repeated.inserted == 0 && repeated.deleted == 0)
+    }
+
     private fun assertMissingRowRollsBack(
         missingId: Long,
         insertedId: Long,

@@ -158,6 +158,47 @@ class TvProviderWriterProgramsTest {
     }
 
     @Test
+    fun scheduleOnlyReplacesInvalidSameOccurrenceWithCorrectedEndAndRetriesCleanup() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blob = TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA
+        val firstId =
+            store.programs.entries
+                .single { it.value.getAsString(TvContract.Programs.COLUMN_TITLE) == first.title }
+                .key
+        val old = store.programs.getValue(firstId)
+        val v1 = org.json.JSONObject(old.getAsByteArray(blob).toString(Charsets.UTF_8)).put("schemaVersion", 1)
+        old.put(blob, v1.toString().toByteArray())
+        old.put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
+        val duplicate = ContentValues(old)
+        store.programs[100L] = duplicate
+        store.programs[101L] = ContentValues(old).apply { put(TvContract.Programs.COLUMN_EVENT_ID, second.eventId) }
+        store.programs[102L] =
+            ContentValues(old).apply {
+                put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, first.startTimeMillis - 1L)
+            }
+        val schedule =
+            first.copy(
+                title = "schedule",
+                contentRatings = emptyList(),
+                durationMillis = first.durationMillis - 1L,
+                source = first.source.copy(tableId = 0x50),
+            )
+        store.failInvalidCleanupOnce = true
+        val failed = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
+        check(failed.failures.single().operation == "program-replace-invalid")
+        check(failed.inserted == 1 && failed.deleted == 0)
+        val retried = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
+        check(retried.failures.isEmpty() && retried.inserted == 0 && retried.deleted == 2)
+        check(firstId !in store.programs && 100L !in store.programs)
+        check(101L in store.programs && 102L in store.programs)
+        val current = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "schedule" }
+        check(current.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING) == null)
+        check(current.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) == first.startTimeMillis + schedule.durationMillis)
+    }
+
+    @Test
     fun concurrentLiveAndDailyPublicationKeepsOnePresentRow() {
         val store = FakeStore()
         val live = TvProviderWriter("input.test", store, testOnly = true)
@@ -965,7 +1006,7 @@ class TvProviderWriterProgramsTest {
             store
                 .indexExistingProgramEntriesForWindow(channelId, time, time + 1)
                 .getOrThrow()
-                .values
+                .entries.values
                 .flatten()
                 .singleOrNull()
 
@@ -2390,9 +2431,10 @@ class TvProviderWriterProgramsTest {
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<TvProviderWriter.ExistingProgramIndexEntry>>> {
+        ): Result<TvProviderWriter.ExistingProgramIndex> {
             programWindowQueryCount++
             val out = linkedMapOf<String, MutableList<TvProviderWriter.ExistingProgramIndexEntry>>()
+            val invalidRows = mutableListOf<TvProviderWriter.InvalidProgramRow>()
             programs.entries.forEach { (id, values) ->
                 if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@forEach
                 val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
@@ -2401,12 +2443,28 @@ class TvProviderWriterProgramsTest {
                 val key =
                     ProviderDataBridge.extractProgramKeyResult(
                         values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                    ) ?: return@forEach
+                    )
+                if (key == null) {
+                    values.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)?.let {
+                        invalidRows += TvProviderWriter.InvalidProgramRow(id, it, start)
+                    }
+                    return@forEach
+                }
                 out.getOrPut(key.key) { mutableListOf() } +=
                     TvProviderWriter.ExistingProgramIndexEntry(id, start, end, values, key.tableId)
             }
             afterProgramIndex?.invoke()
-            return Result.success(out)
+            return Result.success(TvProviderWriter.ExistingProgramIndex(out, invalidRows))
+        }
+
+        var failInvalidCleanupOnce = false
+
+        override fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> {
+            if (failInvalidCleanupOnce) {
+                failInvalidCleanupOnce = false
+                return Result.failure(IllegalStateException("cleanup failure"))
+            }
+            return Result.success(programIds.count { programs.remove(it) != null })
         }
 
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
