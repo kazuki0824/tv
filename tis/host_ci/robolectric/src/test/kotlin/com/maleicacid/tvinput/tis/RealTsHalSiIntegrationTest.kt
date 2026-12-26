@@ -398,11 +398,13 @@ class RealTsHalSiIntegrationTest {
                 assertEquals(1L, lostEvents.get())
                 assertEquals(1, signalStop.closes)
                 assertFalse(nextPid in handles(tuner))
-                seed(tune())
-                tune()
-                replay(tuner, owner, listOf(pat))
-                val replacement = patAtNextVersion(patWithDifferentService(pat, service.serviceId))
-                verifyWarmPmtLookupFailure(tuner, owner, replacement, pmtPid)
+                for (reason in listOf("JNI_INPUT", "JNI_OUTPUT")) {
+                    seed(tune())
+                    tune()
+                    replay(tuner, owner, listOf(pat))
+                    val replacement = patAtNextVersion(pat)
+                    verifyWarmPmtLookupFailure(tuner, owner, replacement, pmtPid, reason)
+                }
             } finally {
                 tuner.release()
             }
@@ -454,19 +456,28 @@ class RealTsHalSiIntegrationTest {
         owner: ControllerSerialExecutor,
         replacement: RealTsSection,
         pid: TsPid,
+        reason: String,
     ) {
+        val generation = tuner.currentGeneration()
         val old = Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(filters(tuner).getValue(pid).single())
         val notifications = AtomicLong()
         tuner.setOnSectionIngestedCallback { source, _, _ -> if (source == TsPid.PAT) notifications.incrementAndGet() }
-        PatLookupBoundary.failNext.set(true)
+        PatLookupBoundary.failureReason.set(reason)
         try {
             replay(tuner, owner, listOf(replacement))
-            assertFalse(PatLookupBoundary.failNext.get())
+            assertNull(PatLookupBoundary.failureReason.get())
             assertEquals(1L, notifications.get())
             assertEquals(1, old.closes)
             assertFalse(pid in handles(tuner))
+            // 正常な対象なしの対照とは異なり、対象SIDは有効な現行PATに含まれている。
+            // 照会障害後は当該世代の先行取得を断念する。PAT再送の通知と通常取得を妨げない。
+            replay(tuner, owner, listOf(replacement))
+            assertEquals(2L, notifications.get())
+            assertFalse(pid in filters(tuner))
+            tuner.updatePmtFilters(setOf(pid), generation)
+            assertTrue(pid in filters(tuner))
         } finally {
-            PatLookupBoundary.failNext.set(false)
+            PatLookupBoundary.failureReason.set(null)
         }
     }
 
@@ -479,7 +490,7 @@ class RealTsHalSiIntegrationTest {
             key: ServiceKey,
             section: ByteArray,
         ): CurrentPatPmtPid {
-            if (failNext.getAndSet(false)) throw NativeSiException("JNI_INPUT", "先行PMT照会の障害注入")
+            failureReason.getAndSet(null)?.let { throw NativeSiException(it, "先行PMT照会の障害注入") }
             return Shadow.directlyOn(
                 ingest,
                 SectionIngestController::class.java,
@@ -490,7 +501,7 @@ class RealTsHalSiIntegrationTest {
         }
 
         companion object {
-            val failNext = AtomicBoolean()
+            val failureReason = AtomicReference<String?>()
         }
     }
 

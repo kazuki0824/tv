@@ -1331,7 +1331,11 @@ class TunerController(
                     throw failure
                 }
                 Log.w(LogTags.TIS, "先行PMT PIDを照会できません generation=$tuneGeneration", failure)
-                CurrentPatPmtPid.Current(null)
+                // 照会未成立は正常な対象PIDなしではない。先行受信だけを断念し、PAT通知は呼出元で続ける。
+                sameTransportPmtWarmup = false
+                closeEarlyPmtFilter()
+                attemptedEarlyPmtPid = null
+                null
             }
         val currentPid =
             when (update) {
@@ -1529,7 +1533,10 @@ class TunerController(
 
         // SDKのopen結果だけを受付の正本とし、実際の失敗時だけ低優先EITを解放して一度再要求する。
         var filter = open()
-        if (!allowEitYield) return filter
+        if (!allowEitYield) {
+            if (filter == null && !isSetupCancelled()) throw SectionOpenDenied(pid, attemptStartedAt)
+            return filter
+        }
         val canYield = filter == null && tuneAccepted && !isSetupCancelled()
         if (canYield && releaseLowerPriorityEit(pid)) {
             filter = open()
