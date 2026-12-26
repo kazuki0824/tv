@@ -205,6 +205,10 @@ class PlaybackPipeline(
         val dispatchedNs = if (sample.isAudio) 0L else System.nanoTime()
     }
 
+    private class VideoInputStateFailure(
+        cause: IllegalStateException,
+    ) : IllegalStateException(cause.message, cause)
+
     private enum class VideoAvailabilityMode {
         MEDIA_SYNC_FINAL_OUTPUT_EXACT,
         MEDIA_CODEC_TO_MEDIASYNC_INPUT_COMPAT,
@@ -734,6 +738,7 @@ class PlaybackPipeline(
         generation: Long,
         reason: PlaybackUnavailableReason,
         detail: String,
+        deferredRender: RenderSubmission? = null,
     ) {
         if (generation != playbackGeneration) return
         // 資源解放前の累計と所有状態を残す。採取完了を待たず既存の停止へ進む。
@@ -748,15 +753,28 @@ class PlaybackPipeline(
             stopOnPlaybackExecutor()
             // Workerの完了や停止中に判明した回収を、元の再生世代へ通知する。
             val reclaimed = video?.reclaimedCodecError(generation) ?: audio?.reclaimedCodecError(generation)
+            val renderError = deferredRender?.completed?.getNow(null) as? MediaCodec.CodecException
             val failure =
-                if (reclaimed != null) {
-                    PlaybackUnavailable(
-                        PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
-                        reclaimed.diagnosticInfo,
-                        generation,
-                    )
-                } else {
-                    PlaybackUnavailable(reason, detail, generation)
+                when {
+                    reclaimed != null -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.CODEC_RESOURCES_RECLAIMED,
+                            reclaimed.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    renderError?.errorCode == CODEC_RENDER_NO_INIT -> {
+                        PlaybackUnavailable(
+                            PlaybackUnavailableReason.VIDEO_OUTPUT_RENDER_FAILED,
+                            renderError.diagnosticInfo,
+                            generation,
+                        )
+                    }
+
+                    else -> {
+                        PlaybackUnavailable(reason, detail, generation)
+                    }
                 }
             onVideoUnavailable(failure)
         }
@@ -2703,11 +2721,17 @@ class PlaybackPipeline(
                         submission.queued = true
                     }
                     null
+                } catch (error: MediaCodec.CodecException) {
+                    error
+                } catch (error: IllegalStateException) {
+                    if (submission.sample.isAudio) error else VideoInputStateFailure(error)
                 } catch (error: RuntimeException) {
-                    if (!submission.sample.isAudio) videoInputFailed.set(true)
-                    markCodecReclaimed(error)
                     error
                 }
+            if (failure != null) {
+                if (!submission.sample.isAudio) videoInputFailed.set(true)
+                markCodecReclaimed(failure)
+            }
             submission.completed.complete(failure)
         }
 
@@ -3149,6 +3173,14 @@ class PlaybackPipeline(
                 markCodecReclaimed(error)
                 handleCodecError(error, generation, isAudio = false)
                 return
+            }
+            if (error is VideoInputStateFailure) {
+                // Surface喪失通知の後に入力が状態例外を返した場合、停止時に対応する描画結果を確認する。
+                val deferredRender = renderSubmissions.firstOrNull { it.deferredFatal != null }
+                if (deferredRender != null) {
+                    failPlayback(generation, PlaybackUnavailableReason.VIDEO_CODEC_ERROR, error.message.orEmpty(), deferredRender)
+                    return
+                }
             }
             errorSink(
                 if (error is UnsupportedCodecFormat) {
