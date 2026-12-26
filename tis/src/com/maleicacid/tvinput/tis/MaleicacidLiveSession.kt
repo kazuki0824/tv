@@ -752,6 +752,7 @@ class MaleicacidLiveSession(
         channelUri: Uri,
         retry: Boolean = false,
     ) {
+        if (retry) retractPublishedTracks()
         programPublisher.reset()
         lastPlaybackGateDiagnostic = null
         notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_TUNING)
@@ -1495,6 +1496,18 @@ class MaleicacidLiveSession(
         captionController.selectTrack(selected)
         val effective = selected?.id.takeIf { captionEnabled }
         if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
+    }
+
+    // Frameworkはトラック一覧と選択IDを別々に保持する。内部再選局では両方を撤回する。
+    private fun retractPublishedTracks() {
+        for (type in listOf(TvTrackInfo.TYPE_VIDEO, TvTrackInfo.TYPE_AUDIO)) {
+            if (publishedTracks.any { it.type == type }) notifyTrackSelected(type, null)
+        }
+        if (publishedSubtitleTrackId != null) notifySubtitleSelection(null)
+        if (publishedTracks.isNotEmpty()) {
+            publishedTracks = emptySet()
+            notifyTracksChanged(emptyList())
+        }
     }
 
     private fun notifySubtitleSelection(trackId: String?) {

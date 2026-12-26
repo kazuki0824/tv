@@ -19,6 +19,7 @@ import android.media.tv.TvInputManager
 import android.media.tv.TvTrackInfo
 import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
+import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribElementaryStream
@@ -39,6 +40,8 @@ import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
+import com.maleicacid.tvinput.common.CaptionPtsMillis
+import com.maleicacid.tvinput.common.CaptionTimestamp
 import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.LogTags
 import com.maleicacid.tvinput.common.ServiceKey
@@ -3451,6 +3454,9 @@ class LiveProgramTuneTest {
         val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val exerciseCaption = emm && !failCleanup && !returnBetweenDenials
+        val tracks = if (encrypted && exerciseCaption) RetryTrackNotifications(session) else null
+        var selectedCaptionId: String? = null
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val denials = AtomicInteger()
@@ -3479,6 +3485,25 @@ class LiveProgramTuneTest {
                     val drained = CountDownLatch(1)
                     owner.executeData { drained.countDown() }
                     check(drained.await(5, TimeUnit.SECONDS))
+                }
+            }
+
+            fun prepareUserSelection() {
+                check(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
+                session.onSetCaptionEnabled(true)
+                if (tracks != null) {
+                    selectedCaptionId = publishRetryCaption(session, controller)
+                    drainRefresh()
+                }
+                check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, selectedCaptionId))
+                owner.callControl(5_000L) {
+                    // 縮退済みの状態も別の対照で維持する。
+                    ReflectionHelpers.setField(session, "audioFallbackDisabled", emm)
+                    ReflectionHelpers.setField(
+                        session,
+                        "dualMonoPresentation",
+                        PlaybackPipeline.DualMonoPresentation.SUB,
+                    )
                 }
             }
 
@@ -3517,7 +3542,14 @@ class LiveProgramTuneTest {
             }
             if (encrypted) {
                 // program CA descriptorのECM PID 0x120、映像と二つの音声ESの準備済みPMTを更新する。
-                ingest(TsPid(0x101), "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc")
+                val pmt =
+                    if (tracks == null) {
+                        "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc"
+                    } else {
+                        "02b02f0002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000" +
+                            "06e114f008520131fd030008010c88513d"
+                    }
+                ingest(TsPid(0x101), pmt)
             } else {
                 ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
                 ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
@@ -3527,18 +3559,7 @@ class LiveProgramTuneTest {
                 // 管理MediaCasのconstructor、同じinstanceの初期容量、Controller通知、Session再評価の順に進める。
                 check(denials.get() == 0)
                 if (!failCleanup && !returnBetweenDenials) {
-                    check(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
-                    session.onSetCaptionEnabled(true)
-                    check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, null))
-                    owner.callControl(5_000L) {
-                        // 縮退済みの状態も別の対照で維持する。
-                        ReflectionHelpers.setField(session, "audioFallbackDisabled", emm)
-                        ReflectionHelpers.setField(
-                            session,
-                            "dualMonoPresentation",
-                            PlaybackPipeline.DualMonoPresentation.SUB,
-                        )
-                    }
+                    prepareUserSelection()
                 }
                 FailureMediaCas.Faults.pluginFailure = failCleanup
                 if (returnBetweenDenials) {
@@ -3566,6 +3587,23 @@ class LiveProgramTuneTest {
                     ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry")
                 }
             check((wait != null) == returning)
+            if (tracks != null) {
+                // 旧Sessionの返却前、同じ選局の公開だけ撤回されていることを実通知で検査する。
+                shadowOf(Looper.getMainLooper()).idle()
+                tracks.assertRetracted(checkNotNull(selectedCaptionId))
+                owner.callControl(5_000L) {
+                    val wanted =
+                        checkNotNull(
+                            ReflectionHelpers.getField<TunerController.SubtitleIntent?>(
+                                session,
+                                "selectedSubtitleIntent",
+                            ),
+                        )
+                    check(wanted.input == null)
+                    val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted.stream, wanted.languageId)
+                    check(wantedId == selectedCaptionId)
+                }
+            }
             if (encrypted) {
                 check(FailureMediaCas.Faults.creates == 1)
                 check(FailureMediaCas.Faults.pluginCloses == 1)
@@ -3585,7 +3623,7 @@ class LiveProgramTuneTest {
                     check(sdk.requested.size == 2)
                     check(controller.currentGeneration() != generation)
                     if (encrypted) {
-                        assertRetrySelection(session, emm)
+                        assertRetrySelection(session, emm, subtitleDisabled = tracks == null)
                         val presentation =
                             ReflectionHelpers.getField<PlaybackPipeline.DualMonoPresentation>(
                                 session,
@@ -3603,7 +3641,7 @@ class LiveProgramTuneTest {
                     ingest(TsPid(0x101), "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc")
                     drainRefresh()
                     owner.callControl(5_000L) {
-                        assertRetrySelection(session, emm)
+                        assertRetrySelection(session, emm, subtitleDisabled = tracks == null)
                     }
                 }
                 if (denyAgain) {
@@ -3629,6 +3667,11 @@ class LiveProgramTuneTest {
             } else {
                 owner.callControl(5_000L) { check(sdk.requested.size == 1) }
             }
+            if (tracks != null) {
+                // 新PMTに字幕がない場合も旧字幕選択は復活せず、新一覧には映像・音声だけを公開する。
+                shadowOf(Looper.getMainLooper()).idle()
+                tracks.assertRepublishedWithoutSubtitle()
+            }
         } finally {
             FailureMediaCas.Faults.pluginFailure = false
             resume.countDown()
@@ -3637,13 +3680,83 @@ class LiveProgramTuneTest {
         }
     }
 
+    private fun publishRetryCaption(
+        session: MaleicacidLiveSession,
+        controller: TunerController,
+    ): String {
+        val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+        val key = ReflectionHelpers.getField<ServiceKey>(session, "currentService")
+        val stream =
+            snapshot.services
+                .single { it.serviceKey == key }
+                .streams
+                .single(TunerSelectionPolicy::isCaptionStream)
+        val input =
+            ReflectionHelpers.callInstanceMethod<PlaybackPipeline.CaptionInput>(
+                controller,
+                "beginCaptionInput",
+                ClassParameter.from(AribElementaryStream::class.java, stream),
+            )
+        val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
+        val callback: (Long, String, PlaybackPipeline.CaptionInput, ByteArray, CaptionTimestamp) -> Unit =
+            ReflectionHelpers.getField(pipeline, "onSubtitlePes")
+        // 管理PESから実字幕parserを通し、通常の受信callbackで言語trackを公開する。
+        val pes = "80fff0000000000a3f011a6a706ea00000008736".chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        callback(
+            pipeline.playbackGeneration,
+            input.sourceId,
+            input,
+            pes,
+            CaptionTimestamp.Pts(CaptionPtsMillis(1_000L)),
+        )
+        return TunerSelectionPolicy.trackIdForSubtitle(stream)
+    }
+
+    private class RetryTrackNotifications(
+        session: MaleicacidLiveSession,
+    ) {
+        private val lists = mutableListOf<List<TvTrackInfo>>()
+        private val selections = mutableListOf<Pair<Int, String?>>()
+
+        init {
+            val type = Class.forName("android.media.tv.ITvInputSessionCallback")
+            val callback =
+                java.lang.reflect.Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, arguments ->
+                    when (method.name) {
+                        "onTracksChanged" -> lists += (arguments!![0] as List<*>).filterIsInstance<TvTrackInfo>()
+                        "onTrackSelected" -> selections += (arguments!![0] as Int) to (arguments[1] as String?)
+                    }
+                    null
+                }
+            ReflectionHelpers.setField(session, "mSessionCallback", callback)
+            ReflectionHelpers.setField(session, "mHandler", Handler(Looper.getMainLooper()))
+        }
+
+        fun assertRetracted(subtitleId: String) {
+            check(lists.any { list -> list.any { it.type == TvTrackInfo.TYPE_SUBTITLE && it.id == subtitleId } })
+            check(lists.last().isEmpty())
+            check(lists.count { it.isEmpty() } == 1)
+            check((TvTrackInfo.TYPE_SUBTITLE to subtitleId) in selections)
+            for (type in listOf(TvTrackInfo.TYPE_VIDEO, TvTrackInfo.TYPE_AUDIO, TvTrackInfo.TYPE_SUBTITLE)) {
+                val ids = selections.filter { it.first == type }.map { it.second }
+                check(ids.any { it != null } && ids.last() == null && ids.count { it == null } == 1)
+            }
+        }
+
+        fun assertRepublishedWithoutSubtitle() {
+            check(lists.last().map { it.type }.toSet() == setOf(TvTrackInfo.TYPE_VIDEO, TvTrackInfo.TYPE_AUDIO))
+            check(selections.last { it.first == TvTrackInfo.TYPE_SUBTITLE }.second == null)
+        }
+    }
+
     private fun assertRetrySelection(
         session: MaleicacidLiveSession,
         audioDisabled: Boolean,
+        subtitleDisabled: Boolean,
     ) {
         check(ReflectionHelpers.getField<String>(session, "preferredAudioTrackId") == "audio:${TsPid(0x104)}")
         check(ReflectionHelpers.getField<Boolean>(session, "audioFallbackDisabled") == audioDisabled)
-        check(ReflectionHelpers.getField<Boolean>(session, "subtitleExplicitlyDisabled"))
+        check(ReflectionHelpers.getField<Boolean>(session, "subtitleExplicitlyDisabled") == subtitleDisabled)
     }
 
     private fun assertDeniedCasPids(emm: Boolean) {
