@@ -1,6 +1,8 @@
 # 2026-12-26 MediaSync解放後のAudioTrack枯渇を検出する端末試験を追加（#334）
 
-- MediaSyncとAudioTrackの生成・解放を48回繰り返す端末試験、AudioTrackを接続したrate 0のMediaSyncへのframe投入が返却待ちになったときにMediaSyncのreleaseで復帰しAudioTrackのJava側を解放する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。製品Soongと実機での試験結果・残数は未確認。
+- MediaSyncとAudioTrackの正常解放・事前出力切断・接続したまま出力consumerを破棄する経路をそれぞれ独立に48回繰り返す端末試験、AudioTrackを接続したrate 0のMediaSyncへのframe投入が返却待ちになったときにMediaSyncのreleaseで復帰しAudioTrackのJava側を解放する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。
+- `tis/Android.bp` の端末試験 `MaleicacidTvInputAcceptanceTests` に `tests/device/**/*.kt` を追加し、ホスト試験は従来どおり `tests/src` を対象とする。`kotlin-quality-ci.yml` で端末試験の両globと各Kotlinファイルのビルド所有者を確認する。
+- 製品Soongと実機での試験結果・残数は未確認。
 
 # 2026-12-26 映像出力待ちとCodec入力投入を分離
 

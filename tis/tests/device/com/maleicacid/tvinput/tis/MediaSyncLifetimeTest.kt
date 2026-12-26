@@ -18,17 +18,25 @@ import java.util.concurrent.TimeoutException
 
 class MediaSyncLifetimeTest {
     @Test
-    fun releasedGraphsDoNotExhaustPlaybackTracks() {
+    fun releasedGraphsDoNotExhaustPlaybackTracks() = verifyReleasedGraphs { _, _ -> }
+
+    @Test
+    fun explicitlyDetachedGraphsDoNotExhaustPlaybackTracks() = verifyReleasedGraphs { sync, _ -> sync.setSurface(null) }
+
+    @Test
+    fun abandonedOutputGraphsDoNotExhaustPlaybackTracks() = verifyReleasedGraphs { _, texture -> texture.release() }
+
+    private fun verifyReleasedGraphs(beforeRelease: (MediaSync, SurfaceTexture) -> Unit) {
         val format = stereoPcmFormat()
         // 同一UID・同一出力で観測した上限40本を超える。各回の所有は常に1本。
         repeat(48) { index ->
             val texture = SurfaceTexture(false)
             val surface = Surface(texture)
             try {
-                verifyGraph(format, surface, index)
+                verifyGraph(format, surface, index) { sync -> beforeRelease(sync, texture) }
             } finally {
                 surface.release()
-                texture.release()
+                if (!texture.isReleased) texture.release()
             }
         }
     }
@@ -116,6 +124,7 @@ class MediaSyncLifetimeTest {
         format: AudioFormat,
         surface: Surface,
         index: Int,
+        beforeRelease: (MediaSync) -> Unit,
     ) {
         val sync = MediaSync()
         var input: Surface? = null
@@ -126,7 +135,7 @@ class MediaSyncLifetimeTest {
             track = AudioTrack.Builder().setAudioFormat(format).build()
             check(track.state == AudioTrack.STATE_INITIALIZED) { "${index + 1}本目の初期化失敗" }
             sync.setAudioTrack(track)
-            if (index % 2 == 0) sync.setSurface(null)
+            beforeRelease(sync)
         } finally {
             try {
                 sync.release()
