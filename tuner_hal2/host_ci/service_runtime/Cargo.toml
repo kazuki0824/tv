@@ -25,3 +25,4 @@ static_assertions = "=1.1.0"
 
 [dev-dependencies]
 maleicacid_tuner_hal2_device = { package = "maleicacid-tuner-hal2-device-host-ci", path = "../device", features = ["test-px4-session"] }
+maleicacid_tuner_hal2_demux = { package = "maleicacid-tuner-hal2-demux-host-ci", path = "../demux", features = ["rollback-test-support"] }

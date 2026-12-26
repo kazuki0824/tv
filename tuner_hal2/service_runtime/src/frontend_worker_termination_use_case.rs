@@ -1,6 +1,6 @@
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_device::{
-    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind,
+    FrontendRuntimeState, FrontendScanPhase, FrontendWorkerCancelReason, FrontendWorkerKind,
 };
 
 use crate::boot::TunerServiceRuntime;
@@ -51,10 +51,17 @@ impl FrontendWorkerTerminationUseCase {
             );
         }
 
+        let scan_waiting_for_continuation = worker_kind == FrontendWorkerKind::Scan
+            && snapshot.state == FrontendRuntimeState::Idle
+            && snapshot.scan_session.as_ref().is_some_and(|session| {
+                session.generation() == owner_generation
+                    && session.phase() == FrontendScanPhase::LockedReported
+            });
         if matches!(
             snapshot.state,
             FrontendRuntimeState::Tuning { .. } | FrontendRuntimeState::Scanning { .. }
-        ) {
+        ) || scan_waiting_for_continuation
+        {
             if let Some((_, error)) = terminal_failure {
                 match worker_kind {
                     FrontendWorkerKind::Tune => runtime
