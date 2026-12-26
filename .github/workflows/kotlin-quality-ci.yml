@@ -82,7 +82,8 @@ jobs:
                   'name: "MaleicacidTvInput"',
                   'srcs: ["src/**/*.kt"]',
                   'name: "MaleicacidTvInputAcceptanceTests"',
-                  'srcs: [\n        "tests/src/**/*.kt",\n        "tests/device/**/*.kt",\n    ]',
+                  '"tests/src/**/*.kt"',
+                  '"tests/device/**/*.kt"',
               ),
               "tis/arib_parental_rating/Android.bp": (
                   'name: "AribContentRatings"',
