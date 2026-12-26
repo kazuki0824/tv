@@ -15,6 +15,7 @@ import android.media.tv.ITvInputManager
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.media.tv.TvInputManager
+import android.media.tv.TvTrackInfo
 import android.media.tv.tuner.filter.Filter
 import android.net.Uri
 import android.os.Handler
@@ -34,6 +35,7 @@ import com.maleicacid.tvinput.aribsi.CaDescriptorScope
 import com.maleicacid.tvinput.aribsi.EitInstanceState
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceListBuilder
@@ -1501,7 +1503,8 @@ class RealTsHalSiIntegrationTest {
         val surface = Surface(texture)
         val notifications = mutableListOf<String>()
         val accessNotifications = mutableListOf<String>()
-        observeEarlyTrackNotifications(session, notifications, accessNotifications)
+        val trackSelections = mutableListOf<Pair<Int, String?>>()
+        observeEarlyTrackNotifications(session, notifications, accessNotifications, trackSelections)
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val tuner = ReflectionHelpers.getField<TunerController>(session, "tunerController")
         val tunerOwner = ReflectionHelpers.getField<ControllerSerialExecutor>(tuner, "sectionExecutor")
@@ -1576,7 +1579,7 @@ class RealTsHalSiIntegrationTest {
             assertTrue(notifications.toString(), notifications.isEmpty())
             parentalEnabled.set(true)
             owner.callControl(5000L) {
-                useSatellitePresentRatingBeforeSdt(session, engine.livePlaybackSnapshot(), key)
+                useSatellitePresentRatingBeforeSdt(session, engine.livePlaybackSnapshot(), key, parentalEnabled)
             }
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(0, ratingQueries.get())
@@ -1592,6 +1595,7 @@ class RealTsHalSiIntegrationTest {
             assertEquals(false, factsAfterSdt.eitPresentFollowing)
             assertTrue(notifications.contains("onTracksChanged"))
             assertTrue(notifications.contains("onTrackSelected"))
+            verifyTrackWithdrawalAndRepublish(session, owner, trackSelections)
             assertTrue(accessNotifications.toString(), accessNotifications.isEmpty())
             assertTrue(ratingQueries.get() > 0)
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
@@ -1629,6 +1633,7 @@ class RealTsHalSiIntegrationTest {
         session: MaleicacidLiveSession,
         snapshot: LivePlaybackSnapshot,
         key: ServiceKey,
+        parentalEnabled: AtomicBoolean,
     ) {
         val facts = snapshot.semanticFactsByServiceKey.getValue(key)
         val satelliteFacts = facts.copy(smd = facts.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
@@ -1677,6 +1682,7 @@ class RealTsHalSiIntegrationTest {
         ReflectionHelpers.setField(session, "latestLiveSnapshot", early)
         reevaluateSessionRating(session)
         verifyEarlyUnblockExpiresWhenPresentDisappears(session, early, present)
+        verifyEarlyUnblockTracksObservedPresentWhileControlsOff(session, early, present, parentalEnabled)
         reevaluateSessionRating(session)
     }
 
@@ -1714,6 +1720,89 @@ class RealTsHalSiIntegrationTest {
         ReflectionHelpers.setField(session, "latestLiveSnapshot", early)
     }
 
+    private fun verifyEarlyUnblockTracksObservedPresentWhileControlsOff(
+        session: MaleicacidLiveSession,
+        early: LivePlaybackSnapshot,
+        present: AribEvent,
+        parentalEnabled: AtomicBoolean,
+    ) {
+        val grants = ReflectionHelpers.getField<TemporaryContentUnblocks>(session, "temporaryUnblocks")
+        val descriptor = AribParentalRating("JPN", 12)
+        val rating =
+            checkNotNull(AribRatingMapper.toTvContentRating(descriptor, AribRatingMapper.BroadcastProfile.BS_CS))
+        val now = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        val blocked = present.copy(descriptors = present.descriptors.copy(parentalRatings = listOf(descriptor)))
+        val programs = early.programs.copy(events = listOf(blocked))
+        grants.updateProgram(present.serviceKey, present.eventId)
+        assertTrue(grants.grant(rating, present.startTimeMillis + present.durationMillis, now, elapsed))
+        parentalEnabled.set(false)
+
+        fun refresh(snapshot: ProgramPublishSnapshot) {
+            ReflectionHelpers.setField(session, "latestLiveSnapshot", early.copy(programs = snapshot))
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "refreshCurrentProgramRatingState",
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            )
+        }
+        refresh(programs.copy(events = emptyList(), eitInstances = emptyList()))
+        assertTrue(grants.contains(rating, now, elapsed))
+        val shortened = blocked.copy(durationMillis = 30_000L)
+        refresh(programs.copy(events = listOf(shortened)))
+        assertFalse(grants.contains(rating, shortened.startTimeMillis + shortened.durationMillis, elapsed))
+        grants.updateProgram(present.serviceKey, present.eventId)
+        assertTrue(grants.grant(rating, present.startTimeMillis + present.durationMillis, now, elapsed))
+        val empty =
+            programs.copy(events = emptyList(), eitInstances = programs.eitInstances.map { it.copy(version = 1) })
+        refresh(empty)
+        assertFalse(grants.hasGrants)
+        refresh(empty.copy(events = listOf(blocked.copy(source = blocked.source.copy(version = 1)))))
+        parentalEnabled.set(true)
+        val decision = ReflectionHelpers.callInstanceMethod<Any>(session, "contentAccessDecision")
+        assertEquals("Block", decision.javaClass.simpleName)
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", early)
+    }
+
+    private fun verifyTrackWithdrawalAndRepublish(
+        session: MaleicacidLiveSession,
+        owner: LifecycleSerialExecutor,
+        trackSelections: MutableList<Pair<Int, String?>>,
+    ) {
+        val previous = trackSelections.filter { it.second != null }.toMap()
+        assertTrue(TvTrackInfo.TYPE_VIDEO in previous && TvTrackInfo.TYPE_AUDIO in previous)
+        trackSelections.clear()
+        owner.callControl(5_000L) {
+            val published = ReflectionHelpers.getField<Set<TvTrackInfo>>(session, "publishedTracks")
+            val subtitle = TvTrackInfo.Builder(TvTrackInfo.TYPE_SUBTITLE, "withdrawal-subtitle").build()
+            ReflectionHelpers.setField(session, "publishedTracks", published + subtitle)
+            ReflectionHelpers.setField(session, "publishedSubtitleTrackId", subtitle.id)
+            val preferred = ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId")
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "retractPublishedTracks")
+            assertEquals(preferred, ReflectionHelpers.getField<String?>(session, "preferredAudioTrackId"))
+            assertNull(ReflectionHelpers.getField<String?>(session, "publishedSubtitleTrackId"))
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(
+            setOf(TvTrackInfo.TYPE_VIDEO to null, TvTrackInfo.TYPE_AUDIO to null, TvTrackInfo.TYPE_SUBTITLE to null),
+            trackSelections.toSet(),
+        )
+        trackSelections.clear()
+        owner.callControl(5_000L) {
+            val key = ReflectionHelpers.getField<ServiceKey>(session, "currentService")
+            val snapshot = ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot")
+            val service = snapshot.services.first { it.serviceKey == key }
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                session,
+                "updateTracks",
+                ReflectionHelpers.ClassParameter.from(AribService::class.java, service),
+            )
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(previous[TvTrackInfo.TYPE_VIDEO], trackSelections.toMap()[TvTrackInfo.TYPE_VIDEO])
+        assertEquals(previous[TvTrackInfo.TYPE_AUDIO], trackSelections.toMap()[TvTrackInfo.TYPE_AUDIO])
+    }
+
     private fun reevaluateSessionRating(session: MaleicacidLiveSession) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
@@ -1749,11 +1838,13 @@ class RealTsHalSiIntegrationTest {
         session: MaleicacidLiveSession,
         notifications: MutableList<String>,
         accessNotifications: MutableList<String>,
+        trackSelections: MutableList<Pair<Int, String?>>,
     ) {
         val type = Class.forName("android.media.tv.ITvInputSessionCallback")
         val callback =
-            Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, _ ->
+            Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
                 if (method.name == "onTracksChanged" || method.name == "onTrackSelected") notifications += method.name
+                if (method.name == "onTrackSelected") trackSelections += (args[0] as Int) to (args[1] as String?)
                 if (method.name == "onContentAllowed" || method.name == "onContentBlocked") {
                     accessNotifications += method.name
                 }

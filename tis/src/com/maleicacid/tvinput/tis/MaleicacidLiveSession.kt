@@ -876,6 +876,7 @@ class MaleicacidLiveSession(
         val service = transaction.services.firstOrNull { it.serviceKey == serviceKey }
         val pmtPids = transaction.pmtPidsFor(serviceKey)
         val decision = currentServicePolicy()
+        refreshCurrentProgramRatingState(decision.registrationReady)
         // 登録可能と判定したPMT trackは、CA descriptor解決・CAS確立・AV再生開始を待たずに通知する。
         // 不完全／不適格なserviceは広告せず、字幕言語は管理PES受信後だけ追加する。
         if (service == null) {
@@ -947,7 +948,6 @@ class MaleicacidLiveSession(
                 notifyVideoUnavailable(TvInputManager.VIDEO_UNAVAILABLE_REASON_BUFFERING)
             }
         }
-        if (decision.registrationReady) refreshCurrentProgramRatingState()
         if (!decision.casDecisionReady) return
         val casLinkageReady = currentCasLinkageReady()
         // 接続待ちと実際のCAS失敗を区別する。未準備をCAS_UNKNOWNへ昇格させない。
@@ -1427,8 +1427,19 @@ class MaleicacidLiveSession(
 
     private fun retractPublishedTracks() {
         if (publishedTracks.isEmpty()) return
+        clearWithdrawnAvSelections(emptySet())
+        if (publishedSubtitleTrackId != null) notifySubtitleSelection(null)
         publishedTracks = emptySet()
         notifyTracksChanged(emptyList())
+    }
+
+    // TIFの選択IDは一覧とは独立して保持される。消えた種別だけを解除する。
+    private fun clearWithdrawnAvSelections(next: Set<TvTrackInfo>) {
+        for (type in listOf(TvTrackInfo.TYPE_VIDEO, TvTrackInfo.TYPE_AUDIO)) {
+            if (publishedTracks.any { it.type == type } && next.none { it.type == type }) {
+                notifyTrackSelected(type, null)
+            }
+        }
     }
 
     @Suppress("CyclomaticComplexMethod", "LongMethod", "MaxLineLength")
@@ -1500,6 +1511,7 @@ class MaleicacidLiveSession(
         val projectedTrackSet = projectedTracks.toSet()
         val tracksChanged = projectedTrackSet != publishedTracks
         if (tracksChanged) {
+            clearWithdrawnAvSelections(projectedTrackSet)
             publishedTracks = projectedTrackSet
             notifyTracksChanged(projectedTracks)
             // 映像・音声の選択通知はトラック集合の更新時に行う。
@@ -2223,15 +2235,22 @@ class MaleicacidLiveSession(
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun refreshCurrentProgramRatingState() {
+    private fun refreshCurrentProgramRatingState(registrationReady: Boolean) {
         if (!temporaryUnblocks.hasGrants) return
+        val programs = latestLiveSnapshot?.programs
+        val authority = currentProgramRatingResolver.eitAuthority(programs, currentService)
+        // 登録前も確定済みpresentは解除維持に反映する。未確定時はProvider照会を増やさない。
+        val confirmed =
+            authority == CurrentProgramRatingResolver.EitAuthority.AuthoritativeEmpty ||
+                authority is CurrentProgramRatingResolver.EitAuthority.PresentObserved
+        if (!registrationReady && !confirmed) return
         when (
             val result =
                 currentProgramRatingResolver.resolveDetailed(
                     channelUri = currentChannelUri,
                     serviceKey = currentService,
-                    latestEvents = latestLiveSnapshot?.programs?.events.orEmpty(),
-                    eitAuthority = currentProgramRatingResolver.eitAuthority(latestLiveSnapshot?.programs, currentService),
+                    latestEvents = programs?.events.orEmpty(),
+                    eitAuthority = authority,
                     ratingProfile = currentRatingProfile,
                 )
         ) {

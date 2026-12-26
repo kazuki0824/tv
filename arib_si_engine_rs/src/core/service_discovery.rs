@@ -5,8 +5,8 @@ use crate::ca_descriptor::{
 };
 use crate::discovery_requirements::{optional_table_requirement, DiscoveryProfile};
 use crate::sections::{
-    descriptor_loop_well_formed, parse_section_header, section_crc_valid,
-    section_has_malformed_descriptor_loop, SectionHeader, SectionTracker,
+    parse_section_header, section_crc_valid, section_has_malformed_descriptor_loop, SectionHeader,
+    SectionTracker,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1635,11 +1635,43 @@ impl ServiceDiscoveryCollector {
     }
 
     pub fn push_section_at(&mut self, pid: u16, section: &[u8], now: std::time::Instant) -> bool {
+        self.push_section_at_with_diagnostics(pid, section, now).0
+    }
+
+    /// 版採用の有無とdescriptor loopの構造不正を返す。不正NITは版採用前に拒否する。
+    pub fn push_section_at_with_diagnostics(
+        &mut self,
+        pid: u16,
+        section: &[u8],
+        now: std::time::Instant,
+    ) -> (bool, bool) {
+        let Some(&table_id) = section.first() else {
+            return (false, true);
+        };
+        let malformed = section_has_malformed_descriptor_loop(
+            pid,
+            table_id,
+            section,
+            self.is_known_pmt_pid(pid),
+        );
+        (
+            self.push_section_at_validating_nit(pid, section, now, malformed),
+            malformed,
+        )
+    }
+
+    fn push_section_at_validating_nit(
+        &mut self,
+        pid: u16,
+        section: &[u8],
+        now: std::time::Instant,
+        malformed: bool,
+    ) -> bool {
         if !valid_current_section(section) {
             return false;
         }
         match (pid, section[0]) {
-            (0x10, 0x40 | 0x41) if validate_nit_transport_loop(section).is_none() => return false,
+            (0x10, 0x40 | 0x41) if malformed => return false,
             (0x11, 0x42 | 0x46) if !sdt_service_loop_complete(section) => return false,
             _ => {}
         }
@@ -2145,14 +2177,6 @@ impl ServiceDiscoveryCollector {
             {
                 missing_for_service.push(TableComponent::SdtActual);
             }
-            if !self.sdt_actual_complete_for_transport(
-                service.original_network_id,
-                service.transport_stream_id,
-            ) && missing_for_service.contains(&TableComponent::SdtActual)
-                && service.service_type.is_none()
-            {
-                missing_for_service.push(TableComponent::NitActual);
-            }
             missing_for_service.sort_unstable();
             missing_for_service.dedup();
             let semantic_requires_cas = effective_ca_bindings(
@@ -2243,6 +2267,8 @@ impl ServiceDiscoveryCollector {
                 free_ca_mode: service.free_ca_mode,
                 system_management: service.system_management.clone(),
                 only_sdt_actual_missing: missing_for_service == [TableComponent::SdtActual]
+                    // PATのTSが複数なら現PMTの帰属が一意でなく、登録前の早期開始には使えない。
+                    && actual_tsids.len() == 1
                     && actual_tsids.contains(&service.transport_stream_id)
                     && !self.sdt_actual_complete_for_transport(
                         service.original_network_id,
@@ -2566,36 +2592,6 @@ fn sdt_service_loop_complete(section: &[u8]) -> bool {
 
 fn nit_scope_applies(subtable: (u8, u16), scope: (u16, u16), terrestrial: bool) -> bool {
     subtable.0 != 0x40 || !terrestrial || scope == (subtable.1, subtable.1)
-}
-
-fn validate_nit_transport_loop(section: &[u8]) -> Option<()> {
-    if section.len() < 10 {
-        return None;
-    }
-    let body_end = section.len().checked_sub(4)?;
-    let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;
-    let mut cursor = checked_end(10, descriptors_length, body_end)?;
-    if !descriptor_loop_well_formed(&section[10..cursor]) || cursor + 2 > body_end {
-        return None;
-    }
-    let transport_loop_length =
-        (((section[cursor] & 0x0f) as usize) << 8) | section[cursor + 1] as usize;
-    cursor += 2;
-    let transport_end = checked_end(cursor, transport_loop_length, body_end)?;
-    if transport_end != body_end {
-        return None;
-    }
-    while cursor + 6 <= transport_end {
-        let desc_len =
-            (((section[cursor + 4] & 0x0f) as usize) << 8) | section[cursor + 5] as usize;
-        let desc_start = cursor + 6;
-        let desc_end = checked_end(desc_start, desc_len, transport_end)?;
-        if !descriptor_loop_well_formed(&section[desc_start..desc_end]) {
-            return None;
-        }
-        cursor = desc_end;
-    }
-    (cursor == transport_end).then_some(())
 }
 
 fn bat_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u16)>> {
@@ -3802,6 +3798,93 @@ mod tests {
                     .iter()
                     .any(|facts| facts.only_sdt_actual_missing),
                 verified,
+            );
+        }
+    }
+
+    #[test]
+    fn early_start_rejects_ambiguous_pat_transport_and_distinguishes_service_type() {
+        let pat = |tsid| section_with_crc(vec![0, 0xb0, 13, 0x7f, tsid, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let nit = |tsid, service_type| {
+            section_with_crc(vec![
+                0x40,
+                0xb0,
+                0x1c,
+                0x7f,
+                tsid,
+                0xc1,
+                0,
+                0,
+                0xf0,
+                4,
+                0xfe,
+                2,
+                3,
+                0,
+                0xf0,
+                11,
+                0x7f,
+                tsid,
+                0x7f,
+                tsid,
+                0xf0,
+                5,
+                0x41,
+                3,
+                0,
+                1,
+                service_type,
+            ])
+        };
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let mut collector = ServiceDiscoveryCollector::default();
+        collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+        collector.push_section(0, &pat(0xe0));
+        collector.push_section(0x10, &nit(0xe0, 1));
+        collector.push_section(0x100, &pmt);
+        assert!(collector
+            .state()
+            .semantic_facts_by_service
+            .iter()
+            .any(|f| f.only_sdt_actual_missing));
+        collector.push_section(0, &pat(0xe1));
+        collector.push_section(0x100, &pmt);
+        assert!(collector
+            .state()
+            .semantic_facts_by_service
+            .iter()
+            .all(|f| !f.only_sdt_actual_missing));
+        collector.push_section(0x10, &nit(0xe1, 1));
+        assert!(collector
+            .state()
+            .semantic_facts_by_service
+            .iter()
+            .all(|f| !f.only_sdt_actual_missing));
+
+        for service_type in [1, 0xff] {
+            collector.reset_collection();
+            collector.push_section(0, &pat(0xe0));
+            collector.push_section(0x100, &pmt);
+            collector.push_section(0x10, &nit(0xe0, service_type));
+            let state = collector.state();
+            let facts = state
+                .semantic_facts_by_service
+                .iter()
+                .find(|f| f.service_id == 1)
+                .unwrap();
+            assert!(state
+                .table_requirements
+                .iter()
+                .any(|r| r.component == TableComponent::NitActual && r.complete));
+            assert_eq!(facts.missing_components, ["SDT"]);
+            assert_eq!(facts.only_sdt_actual_missing, service_type == 1);
+            assert_eq!(
+                facts
+                    .semantic_diagnostics
+                    .contains(&"SERVICE_TYPE_UNRESOLVED"),
+                service_type == 0xff
             );
         }
     }
