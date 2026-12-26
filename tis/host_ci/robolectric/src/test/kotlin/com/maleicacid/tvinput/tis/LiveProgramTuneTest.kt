@@ -2562,6 +2562,9 @@ class LiveProgramTuneTest {
     fun committedDeletionWindowDoesNotDeleteNewProgramOnReplay() = verifyCommittedDeletionSkipped()
 
     @Test(timeout = 30_000)
+    fun deferredSnapshotDoesNotDeleteNewProgramInCommittedWindow() = verifyCommittedDeletionSkipped(fullRead = true)
+
+    @Test(timeout = 30_000)
     fun highLayerAdvancePreservesNewProgramInCommittedWindow() = verifyCommittedDeletionSkipped(advancePid = TsPid.EIT)
 
     @Test(timeout = 30_000)
@@ -3229,8 +3232,10 @@ class LiveProgramTuneTest {
         return attempts
     }
 
-    private fun verifyCommittedDeletionSkipped(advancePid: TsPid? = null) =
-        withDeletionPublication(advancePid) {
+    private fun verifyCommittedDeletionSkipped(
+        advancePid: TsPid? = null,
+        fullRead: Boolean = false,
+    ) = withDeletionPublication(advancePid, fullRead) {
             submitVersion(2, 15, 20)
             awaitLivePublication()
             check(provider.saved == null)
@@ -3280,9 +3285,10 @@ class LiveProgramTuneTest {
 
     private fun withDeletionPublication(
         advancePid: TsPid? = null,
+        fullRead: Boolean = false,
         verify: DeletionPublication.() -> Unit,
     ) {
-        val fixture = DeletionPublication(advancePid)
+        val fixture = DeletionPublication(advancePid, fullRead)
         try {
             fixture.submitVersion(1, 30, 60)
             awaitLivePublication()
@@ -3299,6 +3305,7 @@ class LiveProgramTuneTest {
     // 同じ初期保存行から、異なる公開順序と失敗境界を検査するための共通fixture。
     private inner class DeletionPublication(
         private val advancePid: TsPid?,
+        private val fullRead: Boolean,
     ) {
         private val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
@@ -3385,6 +3392,7 @@ class LiveProgramTuneTest {
                     com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
                         .evaluateLive(full, key),
                     emptyMap(),
+                    readSnapshot = { full.copy(programs = snap) }.takeIf { fullRead },
                 ),
             )
         }
