@@ -457,6 +457,14 @@ impl NitServices {
         }
     }
 
+    fn uses_satellite_network_name(&self, onid: u16) -> bool {
+        is_satellite_original_network(onid)
+            || matches!(
+                self.system_management.broadcast_system,
+                Some(BroadcastSystem::IsdbSBs | BroadcastSystem::IsdbS110Cs)
+            )
+    }
+
     fn transport_network_name<'a>(
         &'a self,
         facts: &'a NitTransportFacts,
@@ -465,7 +473,7 @@ impl NitServices {
         let satellite_name = facts
             .satellite_network_name
             .as_ref()
-            .filter(|_| self.satellite_network || is_satellite_original_network(onid));
+            .filter(|_| self.uses_satellite_network_name(onid));
         satellite_name.or(self.network_name.as_ref())
     }
 
@@ -482,6 +490,7 @@ impl NitServices {
 struct NitTransportFacts {
     metadata: DiscoveredTransport,
     satellite_network_name: Option<DecodedSiText>,
+    satellite_network_name_conflict: bool,
     satellite_network_name_diagnostics: Vec<SiTextDiagnostic>,
     partial_services: BTreeSet<u16>,
     satellite_delivery: bool,
@@ -1264,8 +1273,20 @@ impl ServiceDiscoveryEngine {
                     .as_ref()
                     .and_then(|name| name.diagnostic.clone()),
             );
-            if facts.satellite_network_name.is_none() {
-                facts.satellite_network_name = metadata.network_name;
+            if let Some(name) = metadata
+                .network_name
+                .filter(|_| !facts.satellite_network_name_conflict)
+            {
+                if facts
+                    .satellite_network_name
+                    .as_ref()
+                    .is_some_and(|previous| previous != &name)
+                {
+                    facts.satellite_network_name = None;
+                    facts.satellite_network_name_conflict = true;
+                } else {
+                    facts.satellite_network_name = Some(name);
+                }
             }
             if transport.ts_name.is_none() {
                 transport.ts_name = metadata
@@ -1777,7 +1798,7 @@ impl ServiceDiscoveryCollector {
                             Some(diagnostic.clone()),
                         );
                     }
-                    if nit.satellite_network || is_satellite_original_network(key.1) {
+                    if nit.uses_satellite_network_name(key.1) {
                         for diagnostic in &facts.satellite_network_name_diagnostics {
                             retain_text_decode_diagnostic(
                                 &mut transport.text_decode_diagnostics,
@@ -3982,15 +4003,11 @@ mod tests {
     #[test]
     fn split_nit_retains_smd_syntax_reason_in_both_orders() {
         let n = 0x7fe0;
-        let malformed = [0x40, 5, 0x0e];
+        let malformed = [0xfe, 1, 0];
         let ts = b"\x41\x03\0\x01\x01";
         for (prefix, expected_system, expected_diagnostic) in [
-            (&[][..], None, Some("SMD_DESCRIPTOR_LENGTH_INVALID")),
-            (
-                &[0xfe, 2, 3, 0][..],
-                Some(super::BroadcastSystem::IsdbT),
-                None,
-            ),
+            (&[][..], None, Some("SMD_DESCRIPTOR_TOO_SHORT")),
+            (&[0xfe, 2, 3, 0][..], None, Some("SMD_DESCRIPTOR_CONFLICT")),
         ] {
             let a = split_nit_section(n, 0, 0, 1, prefix, None);
             let b = split_nit_section(n, 0, 1, 1, &malformed, Some(ts));
@@ -4005,6 +4022,73 @@ mod tests {
                 assert_eq!(smd.broadcast_system, expected_system);
                 assert_eq!(smd.diagnostic, expected_diagnostic);
                 assert_eq!(state.snapshot.services[0].system_management, *smd);
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_smd_cannot_select_satellite_transport_name_or_diagnostic() {
+        for (onid, expected_satellite) in [(0x7fe0, false), (4, true)] {
+            for name in [&b"\x40\x02\x0eX"[..], &b"\x40\x03\x1b$X"[..]] {
+                let mut ts = b"\x41\x03\0\x01\x01".to_vec();
+                ts.extend(name);
+                let first =
+                    split_nit_section(onid, 0, 0, 1, b"\x40\x02\x0eN\xfe\x02\x03\0", Some(&ts));
+                let second = split_nit_section(onid, 0, 1, 1, &[0xfe, 2, 2, 0], None);
+                for pair in [[&first, &second], [&second, &first]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    for section in pair {
+                        collector.push_section(0x10, section);
+                    }
+                    let snapshot = collector.state().snapshot;
+                    let transport = &snapshot.transports[0];
+                    assert_eq!(
+                        transport.system_management.diagnostic,
+                        Some("SMD_DESCRIPTOR_CONFLICT")
+                    );
+                    if expected_satellite {
+                        assert_ne!(transport.network_name.as_deref(), Some("N"));
+                    } else {
+                        assert_eq!(transport.network_name.as_deref(), Some("N"));
+                    }
+                    assert_eq!(
+                        transport.text_decode_diagnostics.len(),
+                        usize::from(expected_satellite && name.len() == 5)
+                    );
+                    assert_eq!(snapshot.services[0].network_name, transport.network_name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_satellite_transport_name_conflict_falls_back_until_new_version() {
+        let n = 0x22;
+        let network = b"\x40\x02\x0eN\xfe\x02\x02\0";
+        let a = split_nit_section(n, 0, 0, 2, network, None);
+        let x = b"\x40\x02\x0eX\x41\x03\0\x01\x01";
+        let b = split_nit_section(n, 0, 1, 2, &[], Some(x));
+        for (candidate, expected) in [
+            (&b"\x40\x02\x0eY\x41\x03\0\x01\x01"[..], "N"),
+            (&x[..], "X"),
+        ] {
+            let c = split_nit_section(n, 0, 2, 2, &[], Some(candidate));
+            for sections in [[&a, &b, &c], [&a, &c, &b], [&c, &b, &a]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                for section in sections {
+                    collector.push_section(0x10, section);
+                }
+                let snapshot = collector.state().snapshot;
+                assert_eq!(
+                    snapshot.transports[0].network_name.as_deref(),
+                    Some(expected)
+                );
+                assert_eq!(snapshot.services[0].network_name.as_deref(), Some(expected));
+                let next = split_nit_section(n, 1, 0, 0, network, Some(x));
+                collector.push_section(0x10, &next);
+                let snapshot = collector.state().snapshot;
+                assert_eq!(snapshot.transports[0].network_name.as_deref(), Some("X"));
+                assert_eq!(snapshot.services[0].network_name.as_deref(), Some("X"));
             }
         }
     }
