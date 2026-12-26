@@ -1448,6 +1448,11 @@ class MaleicacidLiveSession(
         updateSuperimposeSelection(service)
         if (!currentServicePolicy().registrationReady) {
             retractPublishedTracks()
+            updateSubtitleSelection(
+                tunerController.tracksFor(service.streams, currentDefaultComponentGroupTags(service.serviceKey)),
+                service.streams,
+                publishSelection = false,
+            )
             return
         }
         val defaultComponentGroupTags = currentDefaultComponentGroupTags(service.serviceKey)
@@ -1542,6 +1547,7 @@ class MaleicacidLiveSession(
     private fun updateSubtitleSelection(
         tracks: List<TunerController.TisTrack>,
         streams: List<AribElementaryStream>,
+        publishSelection: Boolean = true,
     ) {
         if (subtitleExplicitlyDisabled) {
             selectedSubtitleIntent = null
@@ -1561,7 +1567,7 @@ class MaleicacidLiveSession(
         if (selected != null || !pending) selectedSubtitleIntent = selected?.subtitleIntent()
         captionController.selectTrack(selected)
         val effective = selected?.id.takeIf { captionEnabled }
-        if (effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
+        if (publishSelection && effective != publishedSubtitleTrackId) notifySubtitleSelection(effective)
     }
 
     // Frameworkはトラック一覧と選択IDを別々に保持する。内部再選局では両方を撤回する。

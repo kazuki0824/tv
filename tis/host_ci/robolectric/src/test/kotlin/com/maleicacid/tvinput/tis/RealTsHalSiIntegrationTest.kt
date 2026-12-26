@@ -1561,6 +1561,9 @@ class RealTsHalSiIntegrationTest {
             assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter") != null)
             assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "audioFilter") != null)
             assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).registrationReady)
+            // 字幕有効時でも未登録trackが漏れないことを確認する。
+            session.onSetCaptionEnabled(true)
+            drainLiveSession(owner)
             // Codecの出力情報の受け口を呼び、早く開始した経路から未登録trackが漏れないことを確認する。
             owner.callControl(5000L) {
                 val info = PlaybackPipeline.VideoFormatInfo(2, "video/mpeg2", 1920, 1080)
@@ -1571,6 +1574,7 @@ class RealTsHalSiIntegrationTest {
                     ReflectionHelpers.ClassParameter.from(PlaybackPipeline.VideoFormatInfo::class.java, info),
                 )
                 verifySuperimposeBeforeRegistration(session, tuner)
+                verifySubtitleBeforeRegistration(session, tuner)
                 val actual: Pair<Long, PlaybackPipeline.VideoFormatInfo>? =
                     ReflectionHelpers.getField(session, "videoTrackFormat")
                 assertEquals(pipeline.playbackGeneration to info, actual)
@@ -1834,6 +1838,31 @@ class RealTsHalSiIntegrationTest {
         }
     }
 
+    private fun verifySubtitleBeforeRegistration(
+        session: MaleicacidLiveSession,
+        tuner: TunerController,
+    ) {
+        val input = captionInputsOf(tuner).getValue(TsPid(0x130))
+        val japanese = NativeAribCaptionFactParser.Language(0, "jpn", 0, true, null, 0, 0, 0)
+        val english = japanese.copy(languageTag = 1, iso639LanguageCode = "eng")
+        val controller = ReflectionHelpers.getField<AribCaptionController>(session, "captionController")
+        // 同じPIDの管理更新で選択言語が消えても、SDT前は内部選択だけを更新する。
+        val transitions =
+            listOf(
+                listOf(japanese, english) to "subtitle:304:48:lang1",
+                listOf(english) to "subtitle:304:48:lang2",
+                emptyList<NativeAribCaptionFactParser.Language>() to null,
+                listOf(japanese) to "subtitle:304:48:lang1",
+            )
+        for ((management, expected) in transitions) {
+            input.languages = management
+            ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshDynamicSiAndCasFilters")
+            val selected = ReflectionHelpers.getField<TunerController.TisTrack?>(controller, "requestedTrack")
+            assertEquals(expected, selected?.id)
+            assertNull(ReflectionHelpers.getField<String?>(session, "publishedSubtitleTrackId"))
+        }
+    }
+
     private fun observeEarlyTrackNotifications(
         session: MaleicacidLiveSession,
         notifications: MutableList<String>,
@@ -1967,7 +1996,9 @@ class RealTsHalSiIntegrationTest {
         val es = byteArrayOf(2, 0xe1.toByte(), 0x11, 0xf0.toByte(), 0, 0x0f, 0xe1.toByte(), 0x12, 0xf0.toByte(), 0)
         val superimpose =
             byteArrayOf(6, 0xe1.toByte(), 0x38, 0xf0.toByte(), 8, 0xfd.toByte(), 3, 0, 8, 0x0c, 0x52, 1, 0x38)
-        val section = protected.copyOfRange(0, 12) + es + superimpose + ByteArray(4)
+        val caption =
+            byteArrayOf(6, 0xe1.toByte(), 0x30, 0xf0.toByte(), 8, 0xfd.toByte(), 3, 0, 8, 0x31, 0x52, 1, 0x30)
+        val section = protected.copyOfRange(0, 12) + es + caption + superimpose + ByteArray(4)
         section[1] = 0xb0.toByte()
         section[2] = (section.size - 3).toByte()
         section[5] = nextPmtVersion(protected[5])
