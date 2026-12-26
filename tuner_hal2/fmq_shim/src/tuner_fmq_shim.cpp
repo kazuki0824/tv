@@ -157,11 +157,6 @@ extern "C" int tuner_fmq_queue_wake(tuner_fmq_queue* queue, uint32_t bits) {
     return queue->event_flag->wake(bits);
 }
 
-extern "C" int tuner_fmq_queue_wait(tuner_fmq_queue* queue, uint32_t bits, int64_t timeout_ns, uint32_t* state) {
-    if (queue == nullptr || queue->event_flag == nullptr) return -1;
-    return queue->event_flag->wait(bits, state, timeout_ns, true);
-}
-
 extern "C" int32_t tuner_fmq_queue_quantum(const tuner_fmq_queue* queue) {
     if (queue == nullptr || !queue->desc.valid) return 0;
     return queue->desc.quantum;

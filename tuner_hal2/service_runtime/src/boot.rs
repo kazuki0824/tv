@@ -1667,7 +1667,9 @@ mod raw_filter_event_projection_tests {
             demux_id,
             1,
             &PipelineReport {
-                diagnostics: vec![PipelineDiagnostic::ResidualBytesDrop],
+                diagnostics: vec![PipelineDiagnostic::MalformedTsPacket {
+                    reason: maleicacid_tuner_hal2_demux::TsPacketValidationError::MissingSyncByte,
+                }],
                 ..PipelineReport::default()
             },
             None,
@@ -1758,21 +1760,20 @@ mod raw_filter_event_projection_tests {
     fn packet_drop_diagnostics_retain_generation_and_bounded_loss_count() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(2);
-        let report = PipelineReport {
-            diagnostics: vec![PipelineDiagnostic::ResidualBytesDrop],
-            ..PipelineReport::default()
-        };
         let mut packet = packet_with_payload(0x123, true, &[0, 0, 1]);
         packet[1] |= 0x80;
         packet[3] |= 0x8a;
         packet[5] |= 0x80;
+        let validated = ValidatedTsPacket::validate(&packet).unwrap();
+        let diagnostic = PipelineDiagnostic::TeiAssemblySuppressed {
+            pid: validated.pid(),
+        };
+        let report = PipelineReport {
+            diagnostics: vec![diagnostic.clone()],
+            ..PipelineReport::default()
+        };
         runtime.record_packet_pipeline_diagnostics(7, 1, &report, None);
-        runtime.record_packet_pipeline_diagnostics(
-            7,
-            2,
-            &report,
-            ValidatedTsPacket::validate(&packet).ok(),
-        );
+        runtime.record_packet_pipeline_diagnostics(7, 2, &report, Some(validated));
         runtime.record_packet_pipeline_diagnostics(7, 3, &report, None);
         let snapshot = runtime.packet_pipeline_diagnostics();
         assert_eq!(snapshot.dropped_count(), 1);
@@ -1785,10 +1786,7 @@ mod raw_filter_event_projection_tests {
         assert!(snapshot.records()[0].recorded_unix_us.is_some());
         assert!(snapshot.records()[1].frontend_input.is_none());
         assert_eq!(snapshot.records()[1].demux_id, 7);
-        assert_eq!(
-            snapshot.records()[1].diagnostic,
-            PipelineDiagnostic::ResidualBytesDrop
-        );
+        assert_eq!(snapshot.records()[1].diagnostic, diagnostic);
     }
 
     #[test]

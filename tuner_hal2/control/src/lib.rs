@@ -1843,7 +1843,6 @@ pub enum FmqObjectKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FmqDeliveryPhase {
-    CapacityCheck,
     Write,
     Wake,
 }
@@ -1854,7 +1853,6 @@ use maleicacid_tuner_hal2_common::FmqFailureKind;
 pub enum FmqDeliveryAction {
     Continue,
     WakePending,
-    Overflow,
     RuntimeFailed(FmqFailureKind),
 }
 
@@ -1868,15 +1866,11 @@ pub struct FmqDeliveryResult {
 
 pub struct FmqDeliveryTxn {
     object_kind: FmqObjectKind,
-    phase: FmqDeliveryPhase,
 }
 
 impl FmqDeliveryTxn {
     pub fn new(object_kind: FmqObjectKind) -> Self {
-        Self {
-            object_kind,
-            phase: FmqDeliveryPhase::CapacityCheck,
-        }
+        Self { object_kind }
     }
 
     pub fn commit_payload(
@@ -1923,15 +1917,6 @@ impl FmqDeliveryTxn {
                     FmqDeliveryAction::RuntimeFailed(err)
                 },
             },
-        }
-    }
-
-    pub fn overflow(self) -> FmqDeliveryResult {
-        FmqDeliveryResult {
-            object_kind: self.object_kind,
-            phase: self.phase,
-            bytes: 0,
-            action: FmqDeliveryAction::Overflow,
         }
     }
 }
