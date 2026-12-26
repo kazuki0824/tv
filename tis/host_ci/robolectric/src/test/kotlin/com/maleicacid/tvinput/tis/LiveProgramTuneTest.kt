@@ -1531,6 +1531,122 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
+    fun dynamicPmtDenialRetriesOnlyAfterReturningLiveTuner() {
+        for (returning in listOf(false, true)) verifyDynamicDenial(returning, encrypted = false)
+    }
+
+    @Test(timeout = 60_000)
+    @Config(shadows = [FailureMediaCas::class, FailureCasSession::class])
+    fun dynamicEcmDenialRollsBackCasBeforeRetry() {
+        FailureMediaCas.Faults.reset()
+        try {
+            verifyDynamicDenial(returning = true, encrypted = true)
+        } finally {
+            FailureMediaCas.Faults.reset()
+        }
+    }
+
+    @Suppress("LongMethod")
+    private fun verifyDynamicDenial(
+        returning: Boolean,
+        encrypted: Boolean,
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("dynamic-overlap", ServiceKey(0x7fe0, 0x7fe0, 2))
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val old = MaleicacidLiveSession(context, context, "dynamic-overlap", "old")
+        val oldSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        val session = MaleicacidLiveSession(context, context, "dynamic-overlap", "new")
+        val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
+        val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val denials = AtomicInteger()
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        try {
+            check(old.onTune(TvContract.buildChannelUri(1L)))
+            oldOwner.executeControl {
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+            }
+            check(entered.await(5, TimeUnit.SECONDS))
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) { check(sdk.requested.size == 1) }
+            val generation = controller.currentGeneration()
+
+            // 対象局のCRC付きPSI/SIを実JNIに投入し、通常のSI更新callbackから必須Filterを要求する。
+            fun ingest(
+                pid: TsPid,
+                hex: String,
+            ) {
+                controller.onSection(pid, hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), generation)
+            }
+
+            fun drainRefresh() {
+                repeat(2) {
+                    val drained = CountDownLatch(1)
+                    owner.executeData { drained.countDown() }
+                    check(drained.await(5, TimeUnit.SECONDS))
+                }
+            }
+            if (encrypted) {
+                ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+                ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
+                ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
+                drainRefresh()
+                check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "dynamicPmtPids"))
+                check(FailureMediaCas.Faults.creates == 0)
+            }
+            if (returning) old.onRelease()
+            sdk.sectionFilterCapacityReached = {
+                (oldSdk.fullClosed == 0).also { if (it) denials.incrementAndGet() }
+            }
+            if (encrypted) {
+                // program CA descriptorのECM PID 0x120、映像/音声ESの準備済みPMTを更新する。
+                ingest(TsPid(0x101), "02b01d0002c10000e102f00609040005e1201be102f0000fe103f000e4ba9e7b")
+            } else {
+                ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+                ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
+            }
+            drainRefresh()
+            val wait =
+                owner.callControl(5_000L) {
+                    check(denials.get() > 0)
+                    check(sdk.requested.size == 1)
+                    ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry")
+                }
+            check((wait != null) == returning)
+            if (encrypted) {
+                check(FailureMediaCas.Faults.creates == 1)
+                check(FailureMediaCas.Faults.pluginCloses == 1)
+            } else if (!returning) {
+                check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "failedDynamicPmtPids"))
+            }
+            if (returning) {
+                check(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
+            }
+            resume.countDown()
+            old.releaseAndAwait()
+            if (returning) {
+                check(checkNotNull(wait).get(1, TimeUnit.SECONDS) == true)
+                owner.callControl(5_000L) {
+                    check(sdk.requested.size == 2)
+                    check(controller.currentGeneration() != generation)
+                }
+            } else {
+                owner.callControl(5_000L) { check(sdk.requested.size == 1) }
+            }
+        } finally {
+            resume.countDown()
+            old.releaseAndAwait()
+            session.releaseAndAwait()
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun onlyMandatoryInitialFilterAndReturningTunerCanTriggerRetry() {
         verifyRelevantReturn(eit = true)
         verifyRelevantReturn(eit = false, peer = UnrelatedPeer.NO_LEASE)
@@ -2482,6 +2598,7 @@ class LiveProgramTuneTest {
 
     private class ChannelOnlyProvider(
         private val inputId: String,
+        private val secondKey: ServiceKey = ServiceKey(4, 1, 2),
     ) : ContentProvider() {
         val channelReads = AtomicInteger()
         val writtenChannelIds = mutableListOf<Long>()
@@ -2582,7 +2699,7 @@ class LiveProgramTuneTest {
                         listOf(it).filter { id -> id in 1L..2L }
                     } ?: listOf(1L, 2L)
                 ids.forEach { id ->
-                    val key = if (id == 1L) ServiceKey(4, 2, 1) else ServiceKey(4, 1, 2)
+                    val key = if (id == 1L) ServiceKey(4, 2, 1) else secondKey
                     val channel =
                         ChannelRecord(
                             key,

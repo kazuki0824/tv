@@ -59,6 +59,7 @@ class MaleicacidLiveSession(
     private var tunerReturned = false
 
     private var filterRetry: CompletableFuture<*>? = null
+    private var filterRetryUsed = false
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
 
@@ -583,28 +584,30 @@ class MaleicacidLiveSession(
     private fun onTuneOnSessionExecutor(channelUri: Uri?): Boolean {
         if (channelUri == null) return false
         cancelFilterRetry()
+        filterRetryUsed = false
         prepareSessionForTune(channelUri)
         return try {
             tuneLiveChannel(channelUri)
         } catch (denied: TunerController.SectionOpenDenied) {
             if (!denied.rollbackCompleted) throw denied
-            val attempt = denied.attemptStartedAtNanos
-            val returning =
-                ChannelScanManager
-                    .otherLiveSessions(this)
-                    .filter { peer ->
-                        if (!peer.releaseOnce.get()) return@filter false
-                        val controller = peer.tunerController
-                        // SDK応答から保持への切替で、どちらも未取得に見えない順で読む。
-                        val opening = controller.sectionFilterOpenInFlight
-                        val held = controller.hasSectionFilterLease
-                        val returnedAt = controller.sectionFilterReturnedAtNanos
-                        opening || held || (returnedAt != null && returnedAt - attempt >= 0)
-                    }
-            retryAfterReturn(channelUri, returning, denied)
+            retryAfterReturn(channelUri, returningLiveSessions(denied.attemptStartedAtNanos), denied)
             true
         }
     }
+
+    private fun returningLiveSessions(attempt: Long): List<MaleicacidLiveSession> =
+        ChannelScanManager.otherLiveSessions(this).filter { peer ->
+            if (!peer.releaseOnce.get()) return@filter false
+            val controller = peer.tunerController
+            // SDK応答から保持への切替で、どちらも未取得に見えない順で読む。
+            val opening = controller.sectionFilterOpenInFlight
+            val held = controller.hasSectionFilterLease
+            val returnedAt = controller.sectionFilterReturnedAtNanos
+            opening || held || (returnedAt != null && returnedAt - attempt >= 0)
+        }
+
+    private fun hasReturningLiveSession(attempt: Long): Boolean =
+        returningLiveSessions(attempt).isNotEmpty() || ChannelScanManager.liveSectionFilterReturnedSince(attempt)
 
     private fun cancelFilterRetry() {
         val previous = filterRetry
@@ -637,6 +640,7 @@ class MaleicacidLiveSession(
                 peer.addSectionReturnWaiter(receiveReturn)
             }
         }
+        filterRetryUsed = true
         filterRetry = wait
         wait.orTimeout(SESSION_CONTROL_WAIT_MS, TimeUnit.MILLISECONDS).whenComplete { returned, failure ->
             // 置換・期限切れ・解放では、相手のTuner返却より先に待機登録を解除する。
@@ -777,13 +781,38 @@ class MaleicacidLiveSession(
             else -> TvInputManager.VIDEO_UNAVAILABLE_REASON_UNKNOWN
         }
 
+    // 巻き戻しと再試行の境界でSDK・ownerの実行時失敗を既存の選局終端へ渡す。
+    @Suppress("TooGenericExceptionCaught")
+    private fun refreshDynamicSiAndCasFilters() {
+        if (filterRetry != null) return
+        try {
+            refreshDynamicSiAndCasFiltersOnSessionExecutor()
+        } catch (denied: TunerController.SectionOpenDenied) {
+            val uri = currentChannelUri ?: throw denied
+            if (denied.suppressed.isNotEmpty()) {
+                handleAcceptedTuneFailure(uri, denied, retry = filterRetryUsed)
+                return
+            }
+            // CAS更新の拒否処理も成功した場合のみ、選局全体を巻き戻して同じ再試行へ渡す。
+            try {
+                tunerController.rollbackDynamicSectionDenial(currentGeneration, denied)
+                if (!denied.rollbackCompleted || filterRetryUsed) throw denied
+                prepareSessionForTune(uri)
+                retryAfterReturn(uri, returningLiveSessions(denied.attemptStartedAtNanos), denied)
+            } catch (failure: RuntimeException) {
+                if (failure !== denied) denied.addSuppressed(failure)
+                handleAcceptedTuneFailure(uri, denied, retry = filterRetryUsed)
+            }
+        }
+    }
+
     // 同じ入力に対する分岐・項目写像を保持し、処理分割による状態の受け渡しを増やさない。
     // 同じ入力と資源寿命を扱う手順を一続きに確認できる形に保つ。
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     // 境界呼出しの失敗を漏らさず扱い、既存の診断・解放・失敗伝播へ渡す。
     @Suppress("CyclomaticComplexMethod", "ComplexCondition", "LongMethod", "MaxLineLength", "ReturnCount", "TooGenericExceptionCaught")
-    private fun refreshDynamicSiAndCasFilters() {
+    private fun refreshDynamicSiAndCasFiltersOnSessionExecutor() {
         val serviceKey = currentService ?: return
         val previouslyPending = initialLiveSiPending(currentServicePolicy())
         val transaction = aribSiEngine.livePlaybackSnapshot()
@@ -802,7 +831,7 @@ class MaleicacidLiveSession(
                 "SI_PENDING servicePresent=${service != null} pmtPids=$pmtPids " +
                     "state=${decision.state} reasons=${decision.reasons}$nitDelivery$sdtDelivery",
             )
-            tunerController.updatePmtFilters(pmtPids, currentGeneration)
+            tunerController.updatePmtFilters(pmtPids, currentGeneration, ::hasReturningLiveSession)
             publishLiveProgramSnapshot()
             return
         }
@@ -810,7 +839,15 @@ class MaleicacidLiveSession(
         val caMetadata = SectionFilterPolicy.metadataForLiveService(decision.requiresCas, serviceKey, allCaMetadata)
         val casResult =
             try {
-                tunerController.updateCasMetadataAndFilters(caMetadata, pmtPids, currentGeneration, decision.casDecisionReady)
+                tunerController.updateCasMetadataAndFilters(
+                    caMetadata,
+                    pmtPids,
+                    currentGeneration,
+                    decision.casDecisionReady,
+                    ::hasReturningLiveSession,
+                )
+            } catch (denied: TunerController.SectionOpenDenied) {
+                throw denied
             } catch (failure: Exception) {
                 cancelPlaybackRetry()
                 playbackState = PlaybackStartState.Stopped

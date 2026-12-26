@@ -89,6 +89,8 @@
 
 # 2026-12-18 ライブ初期Filter取得の返却待ち
 
+- ライブSI/CAS更新後の必須PMT/ECM/EMMも、別ライブSessionの解放と重なる実SDK open拒否に限り、CAS・Filterの巻き戻し後に既存の返却待ちを使う。初期取得と動的取得の再試行予算を選局要求ごとに共有する。RobolectricのPMT拒否／解放中でない対照と暗号化サービスのECM拒否・CAS解放試験を追加し、LiveProgramTuneTestを15件とした。
+
 - 候補が解放中の一覧を離れた場合も、`recordLiveSectionFilterReturn` と `liveSectionFilterReturnedSince` で取得開始以降の返却を確認する。設計書に待機・取消し条件を記載した。明示解放後は既存の受付ロックで再選局と終了通知を抑止する。
 - 初期必須Section Filterのopen拒否を型付きで伝え、巻き戻し成功後にのみ解放中のTunerの返却を1,500 msまで待ち、一度再試行する。任意EIT取得や解放失敗は再試行対象としない。 任意EITの初期open/configure/start失敗は返却成功なら選局を維持し、未返却なら失敗とする。SDK試験で地上・衛星の任意用途、全衛星EPGの必須用途、他Tuner返却時の再試行有無を対照する。OptionalEitFilterBudgetTestは5件。 既存の衛星ライブ・EPG対照試験では必須EITのopen拒否をSectionOpenDeniedで確認し、巻き戻し完了と実Filter返却を検査する。
 - 解放中でSection Filterを保有または取得中のSessionを待機候補とし、今回の取得開始以降のFilter返却とTuner解放成功が確認できた場合だけ再試行する。待機終了時は相手Sessionから登録を外し、置換済み要求を保持しない。再試行でTunerが失敗結果を返した場合も、置換先がなければ終端解放へ進む。
