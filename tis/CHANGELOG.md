@@ -1,3 +1,7 @@
+# 2026-12-27 公開待ち中の基本schedule短縮による視聴制限を保留（#344）
+
+- 現在の保存基本scheduleと同じ放送回が現在以前の終了へ訂正された場合、現在候補がなければUNRATEDを公開待ちの判定に加える。単なる候補未受信、別放送回、保存済みp/fの優先規則は維持する。
+
 # 2026-12-26 MediaSync解放後のAudioTrack枯渇を検出する端末試験を追加（#334）
 
 - MediaSyncとAudioTrackの正常解放・事前出力切断・接続したまま出力consumerを破棄する経路をそれぞれ独立に48回繰り返す端末試験、AudioTrackを接続したrate 0のMediaSyncへのframe投入が返却待ちになったときにMediaSyncのreleaseで復帰しAudioTrackのJava側を解放する端末試験、tools側の修正を組み込んだ製品での確認手順を追加した。

@@ -355,38 +355,7 @@ class LiveProgramTuneTest {
         }
         provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
-        val manager =
-            TvInputManager(
-                object : ITvInputManager.Default() {
-                    override fun getTvInputList(userId: Int): List<android.media.tv.TvInputInfo> = emptyList()
-
-                    override fun isParentalControlsEnabled(userId: Int) = true
-
-                    override fun isRatingBlocked(
-                        rating: String,
-                        userId: Int,
-                    ) = if (blockRated) {
-                        TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
-                    } else {
-                        rating == TvContentRating.UNRATED.flattenToString()
-                    }
-                },
-                0,
-            )
-        val context =
-            object : ContextWrapper(application) {
-                override fun getApplicationContext(): Context = this
-
-                override fun getSystemServiceName(serviceClass: Class<*>): String? =
-                    if (serviceClass == TvInputManager::class.java) {
-                        Context.TV_INPUT_SERVICE
-                    } else {
-                        super.getSystemServiceName(serviceClass)
-                    }
-
-                override fun getSystemService(name: String): Any? =
-                    if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
-            }
+        val context = ratingTestContext(application, blockRated)
         val session = MaleicacidLiveSession(context, context, "rating", "rating")
         var active = session
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
@@ -643,6 +612,208 @@ class LiveProgramTuneTest {
             surface.release()
             texture.release()
         }
+    }
+
+    private fun ratingTestContext(
+        application: Context,
+        blockRated: Boolean,
+    ): Context {
+        val manager =
+            TvInputManager(
+                object : ITvInputManager.Default() {
+                    override fun getTvInputList(userId: Int): List<android.media.tv.TvInputInfo> = emptyList()
+
+                    override fun isParentalControlsEnabled(userId: Int) = true
+
+                    override fun isRatingBlocked(
+                        rating: String,
+                        userId: Int,
+                    ) = if (blockRated) {
+                        TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
+                    } else {
+                        rating == TvContentRating.UNRATED.flattenToString()
+                    }
+                },
+                0,
+            )
+        return object : ContextWrapper(application) {
+            override fun getApplicationContext(): Context = this
+
+            override fun getSystemServiceName(serviceClass: Class<*>): String? =
+                if (serviceClass == TvInputManager::class.java) {
+                    Context.TV_INPUT_SERVICE
+                } else {
+                    super.getSystemServiceName(serviceClass)
+                }
+
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.TV_INPUT_SERVICE) manager else super.getSystemService(name)
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun shortenedCurrentScheduleIsNotAllowedWhilePublicationWaits() {
+        verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true)
+        verifyShortenedSchedule(previouslyAllowed = true, blockUnrated = true)
+        verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = false)
+        verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true, pfBroadcast = false)
+    }
+
+    // 同じ保存行とSessionの判定を公開キュー保留から実書込み後まで照合する。
+    @Suppress("LongMethod")
+    private fun verifyShortenedSchedule(
+        previouslyAllowed: Boolean,
+        blockUnrated: Boolean,
+        pfBroadcast: Boolean = true,
+    ) {
+        val application = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("shortened-rating").apply { trackProgramRows = true }
+        provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val context = ratingTestContext(application, blockRated = !blockUnrated)
+        val session = MaleicacidLiveSession(context, context, "shortened-rating", "shortened-rating")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val resume = CountDownLatch(1)
+        val key = ServiceKey(4, 1, 2)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val now = System.currentTimeMillis()
+        val full = snapshotForBothStations()
+        val original =
+            full.programs.events.single { it.serviceKey == key }.let {
+                it.copy(
+                    startTimeMillis = now - 900_000L,
+                    durationMillis = 1_200_000L,
+                    source = it.source.copy(tableId = 0x50),
+                    descriptors = it.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 3))),
+                )
+            }
+        val shortened = original.copy(durationMillis = 780_000L, source = original.source.copy(version = 1))
+        val facts =
+            full.semanticFactsByServiceKey.getValue(key).let {
+                it.copy(eitPresentFollowing = pfBroadcast, smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+            }
+        val snapshot =
+            full.copy(
+                programs =
+                    full.programs.copy(
+                        discoveryProfile = SiDiscoveryProfile.BS,
+                        events = listOf(shortened),
+                        semanticFactsByServiceKey = mapOf(key to facts),
+                    ),
+                semanticFactsByServiceKey = mapOf(key to facts),
+            )
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+                seedScheduleRating(provider, original)
+                verifyShorteningControls(context, original, shortened)
+                if (previouslyAllowed) {
+                    reevaluateRating(session)
+                    check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
+                    val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+                    ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+                }
+            }
+            awaitLivePublication()
+            pauseProgramPublication(resume)
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                repeat(2) {
+                    reevaluateRating(session)
+                    val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                    check(access == if (blockUnrated) "UNKNOWN" else "ALLOWED") { "公開待ちの視聴制限=$access" }
+                    if (previouslyAllowed) {
+                        val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
+                        check(state == PlaybackStartState.Stopped)
+                    }
+                }
+                val stored = provider.programRows.getValue(1001L)
+                check(stored.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) > now)
+            }
+            resume.countDown()
+            awaitPublicationNotification(owner)
+            owner.callControl(5_000L) {
+                val stored = provider.programRows.getValue(1001L)
+                check(stored.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) < now)
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == if (blockUnrated) "BLOCKED" else "ALLOWED") { "公開後の視聴制限=$access" }
+                if (blockUnrated) {
+                    val blocked = ReflectionHelpers.getField<TvContentRating>(session, "lastBlockedRating")
+                    check(blocked == TvContentRating.UNRATED)
+                }
+            }
+        } finally {
+            resume.countDown()
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    private fun reevaluateRating(session: MaleicacidLiveSession) {
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            session,
+            "reevaluateParentalControls",
+            ClassParameter.from(Boolean::class.javaPrimitiveType, false),
+            ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+        )
+    }
+
+    private fun seedScheduleRating(
+        provider: ChannelOnlyProvider,
+        event: AribEvent,
+    ) {
+        val record =
+            ProgramRecord(
+                event.serviceKey,
+                event.eventId,
+                ProviderDataBridge.buildProgramKey(event.serviceKey, event.eventId),
+                event.startTimeMillis,
+                event.durationMillis,
+                "保存番組",
+                "",
+                source = event.source,
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val encoded = ProviderDataBridge.buildProgramProviderData(record) as ProviderDataBridge.Success
+        provider.programRows[1001L] =
+            ContentValues().apply {
+                put(TvContract.Programs.COLUMN_CHANNEL_ID, 2L)
+                put(TvContract.Programs.COLUMN_EVENT_ID, event.eventId)
+                put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, event.startTimeMillis)
+                put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, event.startTimeMillis + event.durationMillis)
+                put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/ISDB_6")
+                put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
+            }
+    }
+
+    private fun verifyShorteningControls(
+        context: Context,
+        original: AribEvent,
+        shortened: AribEvent,
+    ) {
+        val resolver = CurrentProgramRatingResolver(context)
+        val profile = AribRatingMapper.BroadcastProfile.BS_CS
+        val current =
+            resolver.resolveDetailed(TvContract.buildChannelUri(2L), original.serviceKey, emptyList(), profile)
+                as CurrentProgramRatingResolver.ResolveResult.Ratings
+        val stored = current.ratingSet
+        check(stored.providerTableId == original.source.tableId)
+        val unrelated =
+            listOf(
+                shortened.copy(eventId = shortened.eventId + 1),
+                shortened.copy(serviceKey = ServiceKey(4, 2, 1)),
+                shortened.copy(startTimeMillis = shortened.startTimeMillis - 86_400_000L),
+                shortened.copy(timingState = com.maleicacid.tvinput.aribsi.EitTimingState.UNDEFINED_TIME),
+                shortened.copy(source = shortened.source.copy(tableId = 0x58)),
+            )
+        check(resolver.unpublishedScheduleRating(stored, emptyList(), profile) == null)
+        unrelated.forEach {
+            check(resolver.unpublishedScheduleRating(stored, listOf(it), profile) == null)
+        }
+        val storedPf = stored.copy(providerTableId = 0x4e)
+        check(resolver.unpublishedScheduleRating(storedPf, listOf(shortened), profile) == null)
     }
 
     private fun seedOverlappingFuturePf(

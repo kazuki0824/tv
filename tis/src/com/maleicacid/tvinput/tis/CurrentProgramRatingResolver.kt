@@ -84,6 +84,26 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
+        internal fun shortenedBy(
+            events: List<AribEvent>,
+            nowMillis: Long,
+        ): Boolean {
+            if (source != Source.TV_PROVIDER_CURRENT_PROGRAM ||
+                providerTableId?.let(::isBasicSchedule) != true || !hasCurrentRowSelection()
+            ) {
+                return false
+            }
+            return events.any { event ->
+                val sameOccurrence =
+                    event.serviceKey == serviceKey && event.eventId == eventId &&
+                        event.startTimeMillis == startTimeMillis
+                if (!sameOccurrence || !isBasicSchedule(event.source.tableId)) return@any false
+                if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@any false
+                val end = runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
+                end != null && end <= nowMillis
+            }
+        }
+
         internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
             val changedRating = scheduled.ratingsForBlocking().toSet() != ratingsForBlocking().toSet()
             if (!sameOccurrence(scheduled)) return hasCurrentRowSelection() || changedRating
@@ -328,16 +348,17 @@ class CurrentProgramRatingResolver internal constructor(
         current: CurrentProgramRatingSet,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
-    ): CurrentProgramRatingSet? =
-        fromLatestEit(
-            current.serviceKey,
-            latestEvents,
-            ratingProfile,
-            System.currentTimeMillis(),
-            pfNotBroadcast = true,
-        )?.takeIf { scheduled ->
-            !current.takesPrecedenceOverSchedule(scheduled) && current.needsSchedulePublication(scheduled)
+    ): CurrentProgramRatingSet? {
+        val nowMillis = System.currentTimeMillis()
+        val scheduled = fromLatestEit(current.serviceKey, latestEvents, ratingProfile, nowMillis, pfNotBroadcast = true)
+        // 同じ放送回の明示的な短縮で保存行が現在時刻を覆わなくなる場合だけ、未掲載の根拠にする。
+        if (current.shortenedBy(latestEvents, nowMillis)) {
+            return scheduled ?: unresolvedRatingFallback(current.serviceKey)
         }
+        return scheduled?.takeIf {
+            !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it)
+        }
+    }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
@@ -356,7 +377,7 @@ class CurrentProgramRatingResolver internal constructor(
                     val tableId = event.source.tableId
                     val eligible =
                         if (pfNotBroadcast) {
-                            EpgSectionPolicy.isSchedule(tableId) && !EpgSectionPolicy.isExtendedSchedule(tableId)
+                            isBasicSchedule(tableId)
                         } else {
                             tableId == 0x4e
                         }
@@ -397,6 +418,9 @@ class CurrentProgramRatingResolver internal constructor(
 
     companion object {
         private const val EIT_PF_ACTUAL = 0x4e
+
+        private fun isBasicSchedule(tableId: Int): Boolean =
+            EpgSectionPolicy.isSchedule(tableId) && !EpgSectionPolicy.isExtendedSchedule(tableId)
 
         private const val EVENT_ID_COLUMN = 1
         private const val START_TIME_COLUMN = 2

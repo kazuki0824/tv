@@ -1614,8 +1614,22 @@ class MaleicacidLiveSession(
         authority: CurrentProgramRatingResolver.EitAuthority,
         programs: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
     ): ContentAccessDecision {
+        val mayAwaitSchedule =
+            when (authority) {
+                CurrentProgramRatingResolver.EitAuthority.Unconfirmed -> {
+                    true
+                }
+
+                CurrentProgramRatingResolver.EitAuthority.PfNotBroadcast -> {
+                    ratingSet.source == CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM
+                }
+
+                else -> {
+                    false
+                }
+            }
         val pending =
-            if (authority == CurrentProgramRatingResolver.EitAuthority.Unconfirmed && programs != null) {
+            if (mayAwaitSchedule && programs != null) {
                 currentProgramRatingResolver.unpublishedScheduleRating(
                     ratingSet,
                     programs.events,
