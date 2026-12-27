@@ -824,8 +824,11 @@ class NativeAribSiParserCasDiscoveryTest {
             val windows = updated.updateWindows
             check(updated.eitInstances.none { it.tableId == 0x50 })
             check(windows.all { it.deletionAuthoritative })
-            check(windows.first().currentVersionBounds == emptyList<Pair<Long, Long>>())
-            check(windows.last().currentVersionBounds == null)
+            check(windows.first().currentVersionBoundsByPid == emptyMap<TsPid, List<Pair<Long, Long>>>())
+            check(
+                windows.last().currentVersionBoundsByPid ==
+                    mapOf(TsPid.EIT to listOf(windows.last().windowStartMillis to windows.last().windowEndMillis)),
+            )
             check(
                 windows.map { it.windowStartMillis to it.windowEndMillis } ==
                     listOf(
@@ -869,11 +872,11 @@ class NativeAribSiParserCasDiscoveryTest {
             val shortBounds = listOf(start to start + 1_200_000L)
             pids.forEach { send(it, 2, 0x10) }
             val shortened = parser.takeProgramPublishSnapshot().updateWindows.single()
-            check(shortened.currentVersionBounds == shortBounds)
+            check(shortened.currentVersionBoundsByPid == pids.associateWith { shortBounds })
             check(shortened.previousVersionBoundsByPid == pids.associateWith { longBounds })
             send(TsPid.L_EIT, 3, 0x10)
             val changed = parser.takeProgramPublishSnapshot().updateWindows.single()
-            check(changed.currentVersionBounds == shortBounds)
+            check(changed.currentVersionBoundsByPid == pids.associateWith { shortBounds })
             check(changed.previousVersionBoundsByPid == mapOf(TsPid.EIT to longBounds, TsPid.L_EIT to shortBounds))
         }
     }

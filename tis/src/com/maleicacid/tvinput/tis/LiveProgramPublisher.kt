@@ -44,6 +44,12 @@ internal class LiveProgramPublisher(
         val sources: Map<TsPid, EitInstanceState>,
         val window: AribEpgUpdateWindow,
     ) {
+        fun hasContinuousSources(incoming: Map<TsPid, EitInstanceState>?): Boolean =
+            incoming != null &&
+                sources.all { (pid, source) ->
+                    incoming[pid]?.acquisitionSequence == source.acquisitionSequence
+                }
+
         fun covers(
             incoming: AribEpgUpdateWindow,
             incomingProfile: Int,
@@ -124,48 +130,52 @@ internal class LiveProgramPublisher(
                 .mapValues { (_, instances) -> instances.associateBy { it.pid } }
         deletionCoverage.removeAll { prior ->
             prior.profile != latest.discoveryProfile ||
-                prior.sources.mapValues { it.value.acquisitionSequence } !=
-                sourcesByService[prior.window.serviceKey]?.mapValues { it.value.acquisitionSequence }
+                !prior.hasContinuousSources(sourcesByService[prior.window.serviceKey])
         }
         val changed = changedDeletionVersions(latest, sourcesByService)
-        val incomingWindows =
-            latest.updateWindows.filter { it.deletionAuthoritative }.flatMap { window ->
-                versionWindows(window, changed[window.serviceKey].orEmpty())
+        latest.updateWindows.filter { it.deletionAuthoritative }.forEach { window ->
+            val sources = sourcesByService[window.serviceKey] ?: return@forEach
+            window.sourceCoverage(sources, changed[window.serviceKey].orEmpty()).forEach { (range, provenance) ->
+                rememberCoverage(range, latest.discoveryProfile, provenance)
             }
-        incomingWindows.forEach { incoming ->
-            val sources = sourcesByService[incoming.serviceKey] ?: return@forEach
-            // 書込み中と同じ版・同じ範囲の再提出は、成功なら既存の根拠と一緒に消費される。
-            // 失敗した根拠は既存の集合に残るため、別の削除範囲を作る必要はない。
-            if (writingDeletionCoverage.any { it.covers(incoming, latest.discoveryProfile, sources) }) return@forEach
-            val overlaps =
-                deletionCoverage.filter { prior ->
-                    val window = prior.window
-                    prior !in writingDeletionCoverage && window.serviceKey == incoming.serviceKey &&
-                        window.windowStartMillis <= incoming.windowEndMillis &&
-                        incoming.windowStartMillis <= window.windowEndMillis
-                }
-            deletionCoverage.removeAll(overlaps.toSet())
-            val start =
-                overlaps.fold(incoming.windowStartMillis) { first, range ->
-                    minOf(first, range.window.windowStartMillis)
-                }
-            val end =
-                overlaps.fold(incoming.windowEndMillis) { last, range ->
-                    maxOf(last, range.window.windowEndMillis)
-                }
-            val merged =
-                incoming.copy(
-                    windowStartMillis = start,
-                    windowEndMillis = end,
-                    validProgramStableIdentities = emptyList(),
-                    currentVersionBounds = null,
-                    previousVersionBoundsByPid = emptyMap(),
-                )
-            val coverage = DeletionCoverage(latest.discoveryProfile, sources, merged)
-            deletionCoverage.add(coverage)
-            if (deletionCoverage.size > ProgramPublishCoordinator.MAX_DIRTY_WINDOWS) {
-                deletionCoverage.remove(deletionCoverage.first())
+        }
+    }
+
+    private fun rememberCoverage(
+        incoming: AribEpgUpdateWindow,
+        profile: Int,
+        sources: Map<TsPid, EitInstanceState>,
+    ) {
+        // 書込み中の同じPID・版・区間は、成功なら既存根拠と一緒に消費される。
+        if (writingDeletionCoverage.any { it.covers(incoming, profile, sources) }) return
+        val overlaps =
+            deletionCoverage.filter { prior ->
+                val window = prior.window
+                prior !in writingDeletionCoverage && prior.sources.keys == sources.keys &&
+                    window.serviceKey == incoming.serviceKey &&
+                    window.windowStartMillis <= incoming.windowEndMillis &&
+                    incoming.windowStartMillis <= window.windowEndMillis
             }
+        deletionCoverage.removeAll(overlaps.toSet())
+        val start =
+            overlaps.fold(incoming.windowStartMillis) { first, range ->
+                minOf(first, range.window.windowStartMillis)
+            }
+        val end =
+            overlaps.fold(incoming.windowEndMillis) { last, range ->
+                maxOf(last, range.window.windowEndMillis)
+            }
+        val merged =
+            incoming.copy(
+                windowStartMillis = start,
+                windowEndMillis = end,
+                validProgramStableIdentities = emptyList(),
+                currentVersionBoundsByPid = null,
+                previousVersionBoundsByPid = emptyMap(),
+            )
+        deletionCoverage.add(DeletionCoverage(profile, sources, merged))
+        if (deletionCoverage.size > ProgramPublishCoordinator.MAX_DIRTY_WINDOWS) {
+            deletionCoverage.remove(deletionCoverage.first())
         }
     }
 
@@ -190,26 +200,6 @@ internal class LiveProgramPublisher(
         }
     }
 
-    private fun versionWindows(
-        window: AribEpgUpdateWindow,
-        changedPids: Set<TsPid> = emptySet(),
-    ): List<AribEpgUpdateWindow> {
-        val current = window.currentVersionBounds ?: return listOf(window)
-        val previous =
-            window.previousVersionBoundsByPid
-                .filterKeys { it in changedPids }
-                .values
-                .flatten()
-        return EpgPublicationPolicy.mergeAdjacentBounds(current + previous).map { (start, end) ->
-            window.copy(
-                windowStartMillis = start,
-                windowEndMillis = end,
-                currentVersionBounds = null,
-                previousVersionBoundsByPid = emptyMap(),
-            )
-        }
-    }
-
     private fun withRetainedWindows(
         input: Input,
         attempted: List<DeletionCoverage>,
@@ -219,16 +209,35 @@ internal class LiveProgramPublisher(
         val windows =
             retained.flatMap { (key, ranges) ->
                 val validKeys = latest.authoritativeProgramKeysByService.getValue(key).sorted()
-                ranges.map { it.window.copy(validProgramStableIdentities = validKeys) }
+                val sourceBounds = ranges.map { it.window.windowStartMillis to it.window.windowEndMillis }
+                EpgPublicationPolicy.mergeAdjacentBounds(sourceBounds).map { (start, end) ->
+                    AribEpgUpdateWindow(
+                        serviceKey = key,
+                        windowStartMillis = start,
+                        windowEndMillis = end,
+                        validProgramStableIdentities = validKeys,
+                        deletionAuthoritative = true,
+                    )
+                }
             }
         // 再提出済みの現版区間は、保持区間に完全に含まれる区間だけ重複を避ける。過去版は再活性化しない。
         val current =
             latest.updateWindows
-                .flatMap { versionWindows(it) }
-                .filterNot { current ->
-                    retained[current.serviceKey].orEmpty().any { prior ->
-                        prior.window.windowStartMillis <= current.windowStartMillis &&
-                            current.windowEndMillis <= prior.window.windowEndMillis
+                .flatMap { window ->
+                    val bounds = window.currentVersionBoundsByPid ?: return@flatMap listOf(window)
+                    EpgPublicationPolicy.mergeAdjacentBounds(bounds.values.flatten()).map { (start, end) ->
+                        window.copy(
+                            windowStartMillis = start,
+                            windowEndMillis = end,
+                            currentVersionBoundsByPid = null,
+                            previousVersionBoundsByPid = emptyMap(),
+                        )
+                    }
+                }.filterNot { current ->
+                    windows.any { prior ->
+                        prior.serviceKey == current.serviceKey &&
+                            prior.windowStartMillis <= current.windowStartMillis &&
+                            current.windowEndMillis <= prior.windowEndMillis
                     }
                 }
         return input.copy(snapshot = latest.copy(updateWindows = current + windows))
@@ -239,11 +248,14 @@ internal class LiveProgramPublisher(
         result: ProgramPublishCoordinator.ProgramPublishResult,
     ) {
         if (result.committedDeletionWindows.isEmpty()) return
-        val byRange = attempted.groupBy { ProgramPublishCoordinator.EpgUpdateWindow(it.window) }
         val committed =
-            result.committedDeletionWindows
-                .flatMap { window ->
-                    byRange[window.copy(validProgramKeys = emptySet())].orEmpty()
+            attempted
+                .filter { prior ->
+                    result.committedDeletionWindows.any { window ->
+                        window.serviceKey == prior.window.serviceKey &&
+                            window.windowStartMs <= prior.window.windowStartMillis &&
+                            prior.window.windowEndMillis <= window.windowEndMs
+                    }
                 }.toSet()
         synchronized(this) {
             if (canWrite()) deletionCoverage.removeAll(committed)
@@ -358,5 +370,20 @@ internal class LiveProgramPublisher(
             ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue()) { task ->
                 Thread(task, "maleicacid-live-programs")
             }
+    }
+}
+
+// 保存する範囲は送出元ごとに分け、削除の実行時まで互いに結合しない。
+private fun AribEpgUpdateWindow.sourceCoverage(
+    sources: Map<TsPid, EitInstanceState>,
+    changedPids: Set<TsPid>,
+): List<Pair<AribEpgUpdateWindow, Map<TsPid, EitInstanceState>>> {
+    val current = currentVersionBoundsByPid ?: return listOf(this to sources)
+    val previous = previousVersionBoundsByPid.filterKeys { it in changedPids }
+    return (current.keys + previous.keys).flatMap { pid ->
+        val source = sources[pid] ?: return@flatMap emptyList()
+        EpgPublicationPolicy.mergeAdjacentBounds(current[pid].orEmpty() + previous[pid].orEmpty()).map { (start, end) ->
+            copy(windowStartMillis = start, windowEndMillis = end) to mapOf(pid to source)
+        }
     }
 }

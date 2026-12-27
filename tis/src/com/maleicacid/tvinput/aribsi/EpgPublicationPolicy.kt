@@ -79,9 +79,12 @@ internal class EpgPublicationPolicy {
         bySource: Map<TsPid, VersionBounds>,
     ): List<AribEpgUpdateWindow> {
         val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
-        val currentBounds = mergeAdjacentBounds(bySource.values.mapNotNull { it.current })
         return mergeAdjacentBounds(ranges).map { (startMillis, endMillis) ->
-            val currentInWindow = currentBounds.filter { it.first >= startMillis && it.second <= endMillis }
+            val currentByPid =
+                bySource
+                    .mapValues { (_, source) ->
+                        listOfNotNull(source.current).filter { it.first >= startMillis && it.second <= endMillis }
+                    }.filterValues { it.isNotEmpty() }
             val previousByPid =
                 bySource
                     .mapValues { (_, source) ->
@@ -93,7 +96,7 @@ internal class EpgPublicationPolicy {
                 windowEndMillis = endMillis,
                 validProgramStableIdentities = keys.toList().sorted(),
                 deletionAuthoritative = true,
-                currentVersionBounds = currentInWindow.takeUnless { it == listOf(startMillis to endMillis) },
+                currentVersionBoundsByPid = currentByPid,
                 previousVersionBoundsByPid = previousByPid,
             )
         }

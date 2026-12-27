@@ -1302,7 +1302,11 @@ class LiveProgramTuneTest {
             for (count in 1..2) {
                 val access = if (sameOccurrence) "UNKNOWN" else "ALLOWED"
                 verifyCurrentRatingPublication(
-                    "ISDB_18", access, access, "ISDB_6", expectNoWrites = true,
+                    "ISDB_18",
+                    access,
+                    access,
+                    "ISDB_6",
+                    expectNoWrites = true,
                 ) { original, now ->
                     val start = now / 1_000L * 1_000L - 600_000L
                     val saved = ratingEvent(original, original.eventId, start, start + 1_200_000L, 3)
@@ -1323,7 +1327,10 @@ class LiveProgramTuneTest {
 
     private fun encodeScheduleRatingEvent(event: AribEvent): List<Int> {
         fun bcd(value: Int) = (value / 10 shl 4) or (value % 10)
-        val local = java.time.Instant.ofEpochMilli(event.startTimeMillis).atOffset(java.time.ZoneOffset.ofHours(9))
+        val local =
+            java.time.Instant
+                .ofEpochMilli(event.startTimeMillis)
+                .atOffset(java.time.ZoneOffset.ofHours(9))
         val mjd = (local.toLocalDate().toEpochDay() + 40_587).toInt()
         val seconds = (event.durationMillis / 1_000).toInt()
         return listOf(
@@ -1344,7 +1351,9 @@ class LiveProgramTuneTest {
             'J'.code,
             'P'.code,
             'N'.code,
-            event.descriptors.parentalRatings.single().rawRatingByte,
+            event.descriptors.parentalRatings
+                .single()
+                .rawRatingByte,
         )
     }
 
@@ -2315,6 +2324,252 @@ class LiveProgramTuneTest {
     @Test(timeout = 30_000)
     fun inFlightDisjointRepeatDoesNotReviveCommittedOldWindow() = verifyDisjointRepeat(failOld = false)
 
+    @Test(timeout = 60_000)
+    fun changingOtherLayerPreservesUncommittedContinuousPidCoverage() {
+        for (pid in listOf(TsPid.EIT, TsPid.L_EIT)) {
+            for (addLayer in listOf(false, true)) {
+                for (alreadyWriting in listOf(false, true)) {
+                    withRealLayerPublication(pid, addLayer) {
+                        verifyTransition(alreadyWriting)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun changingOtherLayerDoesNotReviveCommittedOrReacquiredPidCoverage() {
+        for (pid in listOf(TsPid.EIT, TsPid.L_EIT)) {
+            for (addLayer in listOf(false, true)) {
+                withRealLayerPublication(pid, addLayer) {
+                    verifyCommitted()
+                }
+            }
+            withRealLayerPublication(pid, addLayer = true) {
+                verifyReacquired()
+            }
+        }
+    }
+
+    private fun withRealLayerPublication(
+        pid: TsPid,
+        addLayer: Boolean,
+        verify: RealLayerPublication.() -> Unit,
+    ) {
+        RealLayerPublication(pid, addLayer).use { fixture ->
+            fixture.publishInitial()
+            fixture.verify()
+        }
+    }
+
+    private inner class RealLayerPublication(
+        private val pid: TsPid,
+        private val addLayer: Boolean,
+    ) : AutoCloseable {
+        private val context = RuntimeEnvironment.getApplication()
+        private val key = ServiceKey(0x7fe0, 0x7fe0, 2)
+        private val provider =
+            ChannelOnlyProvider("layer-coverage").apply {
+                trackProgramRows = true
+                secondChannelKey = key
+            }
+        private val publisher = LiveProgramPublisher(context, "layer-coverage", AtomicBoolean(), AtomicBoolean())
+        private val full = snapshotForBothStations()
+        private val originalKey = ServiceKey(4, 1, 2)
+        private val decision = ServicePolicyEvaluator.evaluateLive(full, originalKey)
+        private val engine = AribSiEngine(context)
+        private val resume = CountDownLatch(1)
+        private val other = if (pid == TsPid.EIT) TsPid.L_EIT else TsPid.EIT
+        private val flags = if (pid == TsPid.EIT) 4 else 1
+        private lateinit var first: AribEvent
+        private lateinit var submitted: ProgramPublishSnapshot
+
+        init {
+            provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+            ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+            engine.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            receive(TsPid.PAT, listOf(0, 0xb0, 13, 0x7f, 0xe0, 0xc1, 0, 0, 0, 2, 0xe1, 0))
+            declare(0, if (addLayer) flags else 5)
+            if (!addLayer) receivePf(other, 0, 0, 0)
+        }
+
+        private fun receive(
+            source: TsPid,
+            body: List<Int>,
+        ) {
+            val bytes = (body + listOf(0, 0, 0, 0)).map(Int::toByte).toByteArray()
+            writeSectionCrc(bytes)
+            check(engine.ingestSection(source, bytes).status == SiStatus.OK)
+        }
+
+        private fun declare(
+            version: Int,
+            layers: Int,
+        ) {
+            receive(
+                TsPid.SDT_BAT,
+                listOf(
+                    0x42,
+                    0xf0,
+                    17,
+                    0x7f,
+                    0xe0,
+                    0xc1 or (version shl 1),
+                    0,
+                    0,
+                    0x7f,
+                    0xe0,
+                    0xff,
+                    0,
+                    2,
+                    0xe1 or (layers shl 2),
+                    0x80,
+                    0,
+                ),
+            )
+        }
+
+        private fun receivePf(
+            source: TsPid,
+            version: Int,
+            id: Int,
+            hour: Int,
+        ) {
+            for (number in 0..1) {
+                val event =
+                    if (number == 0 && id != 0) {
+                        listOf(0, id, 0xee, 0, hour, 0, 0, 0, 0x20, 0, 0x80, 0)
+                    } else {
+                        emptyList()
+                    }
+                receive(
+                    source,
+                    listOf(
+                        0x4e,
+                        0xf0,
+                        15 + event.size,
+                        0,
+                        2,
+                        0xc1 or (version shl 1),
+                        number,
+                        1,
+                        0x7f,
+                        0xe0,
+                        0x7f,
+                        0xe0,
+                        1,
+                        0x4e,
+                    ) + event,
+                )
+            }
+        }
+
+        private fun snapshot(): ProgramPublishSnapshot = engine.takeProgramPublishSnapshot()
+
+        private fun submit(snapshot: ProgramPublishSnapshot) {
+            check(snapshot.authoritativeProgramKeysByService.containsKey(key))
+            publisher.submit(
+                LiveProgramPublisher.Input(
+                    snapshot.copy(
+                        semanticFactsByServiceKey =
+                            mapOf(key to full.semanticFactsByServiceKey.getValue(originalKey).copy(serviceKey = key)),
+                    ),
+                    key,
+                    AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                    decision,
+                    emptyMap(),
+                ),
+            )
+        }
+
+        private fun ids() =
+            provider.programRows.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet()
+
+        fun publishInitial() {
+            receivePf(pid, 0, 10, 0x10)
+            val initial = snapshot()
+            first = initial.events.single()
+            submit(initial)
+            awaitLivePublication()
+            check(ids() == setOf(10))
+            receivePf(pid, 1, 12, 0x12)
+            submitted = snapshot()
+            check(submitted.updateWindows.size == 2)
+        }
+
+        private fun changeOtherLayer(): ProgramPublishSnapshot {
+            declare(1, if (addLayer) 5 else flags)
+            if (addLayer) receivePf(other, 0, 0, 0)
+            val latest = snapshot()
+            val before = submitted.eitInstances.single { it.pid == pid }
+            val after = latest.eitInstances.single { it.pid == pid }
+            check(before.acquisitionSequence == after.acquisitionSequence)
+            check(before.versionSequence == after.versionSequence)
+            check(latest.eitInstances.any { it.pid == other } == addLayer)
+            return latest
+        }
+
+        fun verifyTransition(alreadyWriting: Boolean) {
+            if (alreadyWriting) {
+                val entered = CountDownLatch(1)
+                provider.beforeProgramQuery = {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+                submit(submitted)
+                check(entered.await(5, TimeUnit.SECONDS))
+                failNextProgramBatch(provider)
+            } else {
+                pauseProgramPublication(resume)
+                submit(submitted)
+            }
+            submit(changeOtherLayer())
+            resume.countDown()
+            awaitLivePublication()
+            check(ids() == setOf(12)) {
+                "same acquisition retained old rows=${ids()} add=$addLayer pid=$pid writer=$alreadyWriting"
+            }
+        }
+
+        fun verifyCommitted() {
+            submit(submitted)
+            awaitLivePublication()
+            check(ids() == setOf(12))
+            val inserted = first.copy(eventId = 20, source = first.source.copy(tableId = 0x50))
+            seedScheduleRating(provider, inserted, 1202L)
+            submit(changeOtherLayer())
+            awaitLivePublication()
+            check(ids() == setOf(12, 20))
+        }
+
+        fun verifyReacquired() {
+            pauseProgramPublication(resume)
+            submit(submitted)
+            declare(1, if (pid == TsPid.EIT) 1 else 4)
+            receivePf(other, 0, 0, 0)
+            submit(snapshot())
+            declare(2, 5)
+            receivePf(pid, 1, 12, 0x12)
+            val reacquired = snapshot()
+            check(
+                submitted.eitInstances.single { it.pid == pid }.acquisitionSequence !=
+                    reacquired.eitInstances.single { it.pid == pid }.acquisitionSequence,
+            )
+            submit(reacquired)
+            resume.countDown()
+            awaitLivePublication()
+            check(ids() == setOf(10, 12))
+        }
+
+        override fun close() {
+            resume.countDown()
+            publisher.reset()
+            engine.close()
+        }
+    }
+
     @Suppress("LongMethod")
     @Test(timeout = 30_000)
     fun wrappedActualPfVersionDeletesPriorObservedIntervalOnlyOnce() {
@@ -2407,7 +2662,7 @@ class LiveProgramTuneTest {
                 check(
                     wrapped.updateWindows.any {
                         it.windowStartMillis == firstEvent.startTimeMillis &&
-                            it.currentVersionBounds == emptyList<Pair<Long, Long>>()
+                            it.currentVersionBoundsByPid == emptyMap<TsPid, List<Pair<Long, Long>>>()
                     },
                 )
                 submit(wrapped)
@@ -2452,7 +2707,7 @@ class LiveProgramTuneTest {
                     windowEndMillis = old.second,
                     validProgramStableIdentities = valid,
                     deletionAuthoritative = true,
-                    currentVersionBounds = emptyList(),
+                    currentVersionBoundsByPid = emptyMap(),
                     previousVersionBoundsByPid = mapOf(TsPid.EIT to listOf(old)),
                 ),
                 AribEpgUpdateWindow(
@@ -3090,6 +3345,7 @@ class LiveProgramTuneTest {
         var trackBatchRows = false
         var trackProgramRows = false
         var programRatingSatellite = false
+        var secondChannelKey = ServiceKey(4, 1, 2)
         val programRows = mutableMapOf<Long, ContentValues>()
         val previewRanges = mutableListOf<Pair<Long, Long>>()
         val batchRows = mutableMapOf<Long, ByteArray>()
@@ -3185,7 +3441,7 @@ class LiveProgramTuneTest {
             return MatrixCursor(checkNotNull(projection).toList().toTypedArray()).apply {
                 val ids = uri.lastPathSegment?.toLongOrNull()?.let { listOf(it) } ?: listOf(1L, 2L)
                 ids.forEach { id ->
-                    val key = if (id == 1L) ServiceKey(4, 2, 1) else ServiceKey(4, 1, 2)
+                    val key = if (id == 1L) ServiceKey(4, 2, 1) else secondChannelKey
                     val channel =
                         ChannelRecord(
                             key,
