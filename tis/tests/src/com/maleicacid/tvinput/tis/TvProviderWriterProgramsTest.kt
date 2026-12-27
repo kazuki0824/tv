@@ -2488,28 +2488,9 @@ class TvProviderWriterProgramsTest {
             windowEndMs: Long,
         ): Result<TvProviderWriter.ExistingProgramIndex> {
             programWindowQueryCount++
-            val out = linkedMapOf<String, MutableList<TvProviderWriter.ExistingProgramIndexEntry>>()
-            val invalidRows = mutableListOf<TvProviderWriter.InvalidProgramRow>()
-            programs.entries.forEach { (id, values) ->
-                if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@forEach
-                val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
-                if (end <= windowStartMs || start >= windowEndMs) return@forEach
-                val key =
-                    ProviderDataBridge.extractProgramKeyResult(
-                        values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                    )
-                if (key == null) {
-                    values.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)?.let {
-                        invalidRows += TvProviderWriter.InvalidProgramRow(id, it, start)
-                    }
-                    return@forEach
-                }
-                out.getOrPut(key.key) { mutableListOf() } +=
-                    TvProviderWriter.ExistingProgramIndexEntry(id, start, end, values, key.tableId)
-            }
+            val index = testIndexExistingProgramEntriesForWindow(programs, channelId, windowStartMs, windowEndMs)
             afterProgramIndex?.invoke()
-            return Result.success(TvProviderWriter.ExistingProgramIndex(out, invalidRows))
+            return Result.success(index)
         }
 
         var failInvalidCleanupOnce = false

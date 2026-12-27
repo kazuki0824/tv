@@ -3125,24 +3125,7 @@ class TisR51FixedPlanAcceptanceTest {
             windowStartMs: Long,
             windowEndMs: Long,
         ): Result<TvProviderWriter.ExistingProgramIndex> =
-            Result.success(
-                TvProviderWriter.ExistingProgramIndex(
-                    programs.entries
-                        .mapNotNull { (id, values) ->
-                            if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
-                                return@mapNotNull null
-                            }
-                            val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                            val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
-                            if (end <= windowStartMs || start >= windowEndMs) return@mapNotNull null
-                            val key =
-                                TvProviderWriter.parseProgramKey(
-                                    values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                                ) ?: return@mapNotNull null
-                            key to TvProviderWriter.ExistingProgramIndexEntry(id, start, end)
-                        }.groupBy({ it.first }, { it.second }),
-                ),
-            )
+            Result.success(testIndexExistingProgramEntriesForWindow(programs, channelId, windowStartMs, windowEndMs))
 
         override fun deleteObsoletePrograms(
             channelId: Long,

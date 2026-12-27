@@ -4,6 +4,38 @@
 package com.maleicacid.tvinput.tis
 
 import android.content.ContentValues
+import android.media.tv.TvContract
+import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+
+/** 全fixtureで同じ時刻境界、保存形式、送出元の索引を返す。 */
+internal fun testIndexExistingProgramEntriesForWindow(
+    rows: Map<Long, ContentValues>,
+    channelId: Long,
+    windowStartMs: Long,
+    windowEndMs: Long,
+): TvProviderWriter.ExistingProgramIndex {
+    val out = linkedMapOf<String, MutableList<TvProviderWriter.ExistingProgramIndexEntry>>()
+    val invalidRows = mutableListOf<TvProviderWriter.InvalidProgramRow>()
+    rows.forEach { (id, values) ->
+        if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@forEach
+        val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+        val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+        if (end <= windowStartMs || start >= windowEndMs) return@forEach
+        val key =
+            ProviderDataBridge.extractProgramKeyResult(
+                values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
+            )
+        if (key == null) {
+            values.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)?.let {
+                invalidRows += TvProviderWriter.InvalidProgramRow(id, it, start)
+            }
+            return@forEach
+        }
+        out.getOrPut(key.key) { mutableListOf() } +=
+            TvProviderWriter.ExistingProgramIndexEntry(id, start, end, ContentValues(values), key.tableId)
+    }
+    return TvProviderWriter.ExistingProgramIndex(out, invalidRows)
+}
 
 /** fixtureも64操作単位のbatchをstageし、当該batchの成功後にだけrowをcommitする。 */
 internal fun testUpsertProgramsBatch(
