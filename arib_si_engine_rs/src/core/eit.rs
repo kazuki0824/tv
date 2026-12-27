@@ -541,11 +541,11 @@ mod eit_scope_contract_tests {
         for (is_title, limit) in [(true, 40), (false, 80)] {
             for outside in [0xa3, 0xa4] {
                 for (mut text, visible, expected_prefix) in [
-                    (b"?M".repeat(limit - 1), "あ", "f49b302066a2"),
+                    (b"?M".repeat(limit - 1), "あ", Some("f49b302066a2")),
                     (
                         [vec![0xa2; limit - 1], b"\x89\x0eA\x8a\x0f".to_vec()].concat(),
                         "A",
-                        "f49b302066",
+                        None,
                     ),
                 ] {
                     text.extend_from_slice(b"\xf4\x9b0 f");
@@ -564,12 +564,16 @@ mod eit_scope_contract_tests {
                     let [event] = &parse_eit_section_facts(H_EIT_PID, &section).events[..] else {
                         panic!("番組情報は1件");
                     };
-                    let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
-                        panic!("未割当の診断は1件");
-                    };
-                    assert!(diagnostic
-                        .message
-                        .contains(&format!("input_prefix_hex:{expected_prefix} code:GR")));
+                    if let Some(expected_prefix) = expected_prefix {
+                        let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                            panic!("表示された代替の未割当診断は1件");
+                        };
+                        assert!(diagnostic
+                            .message
+                            .contains(&format!("input_prefix_hex:{expected_prefix} code:GR")));
+                    } else {
+                        assert!(event.descriptors.diagnostics.is_empty());
+                    }
                     let fields = event_provider_fields(&event.descriptors);
                     let decoded = if is_title {
                         fields.title
