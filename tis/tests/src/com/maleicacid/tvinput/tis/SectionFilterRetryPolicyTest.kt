@@ -150,6 +150,20 @@ class SectionFilterRetryPolicyTest {
         check(result.isFailure)
         check(cleanupAttempts == 1)
         check(failed.isEmpty())
+        check(current == setOf(pid))
+
+        SectionFilterPolicy.replaceDynamicPids(
+            current = current,
+            next = emptySet(),
+            close = {
+                check(it == pid)
+                cleanupAttempts++
+            },
+            open = { error("empty request must not open") },
+            isOpen = { false },
+            failedWhileRequested = failed,
+        )
+        check(cleanupAttempts == 2 && current.isEmpty() && failed.isEmpty())
     }
 
     @Test

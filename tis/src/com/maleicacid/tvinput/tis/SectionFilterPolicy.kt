@@ -51,7 +51,9 @@ object SectionFilterPolicy {
         open: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid> = linkedSetOf(),
-        reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit = close,
+        reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit = { pid ->
+            if (pid in current && !isOpen(pid)) close(pid)
+        },
     ) {
         retireDynamicPids(current, next, close, failedWhileRequested)
         acquireDynamicPids(current, next, reclaim, open, isOpen, failedWhileRequested)
@@ -160,6 +162,8 @@ internal fun retireDynamicPids(
 ) {
     val noLongerRequested = failedWhileRequested - next
     val cleanupTargets = (current - next) + noLongerRequested
+    // 要求終了で開始失敗印を消しても、回収の責任はclose成功まで既存集合に残す。
+    current += noLongerRequested
     failedWhileRequested.removeAll(noLongerRequested)
     SectionFilterPolicy.completeCleanup(
         *cleanupTargets
@@ -186,11 +190,10 @@ internal fun acquireDynamicPids(
     next
         .filter { (it !in current || !isOpen(it)) && it !in failedWhileRequested }
         .forEach { pid ->
-            // 既存handleの回収失敗は新規開始失敗ではない。回収できるまで所有を維持する。
-            if (pid in current && !isOpen(pid)) {
-                reclaim(pid)
-                current.remove(pid)
-            }
+            // 別用途が同じ更新中に残したhandleも含め、開始失敗の記録外で実体を回収する。
+            val hadInactive = pid in current && !isOpen(pid)
+            reclaim(pid)
+            if (hadInactive) current.remove(pid)
             try {
                 if (open(pid)) {
                     current += pid
