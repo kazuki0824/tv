@@ -1338,7 +1338,7 @@ class TunerController(
         } catch (error: RuntimeException) {
             // stop失敗でも全artifactのclose成功なら返却成立。解放未完了の失敗は伝播する。
             if (pid in sectionFilterHandles) throw error
-            Log.w(LogTags.TIS, "EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$pid", error)
+            Log.w(LogTags.TIS, "低優先EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$pid", error)
         }
         return owned && pid !in sectionFilterHandles
     }
