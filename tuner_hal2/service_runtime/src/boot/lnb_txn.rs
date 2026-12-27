@@ -403,7 +403,7 @@ impl<'a> LnbMutationContext<'a> {
                 if self
                     .runtime
                     .frontend_txn()
-                    .has_uncollected_frontend_cleanup(frontend_id.0)
+                    .has_uncollected_frontend_cleanup(frontend_id.0, None)
                 {
                     return Err(HalError::invalid_state(
                         HalInvalidStateKind::InvalidLifecycle,

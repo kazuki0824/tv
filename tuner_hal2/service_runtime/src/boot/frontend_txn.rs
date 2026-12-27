@@ -617,6 +617,7 @@ impl<'a> FrontendTxn<'a> {
         self.prepare_frontend_worker_replacement_generation(frontend_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_frontend_worker_running_for_generation(
         &mut self,
         frontend_id: i32,
@@ -1036,10 +1037,14 @@ impl<'a> FrontendTxn<'a> {
             .start_with_prepared_submit(ticket, job)
     }
 
-    pub(crate) fn has_uncollected_frontend_cleanup(&self, frontend_id: i32) -> bool {
+    pub(crate) fn has_uncollected_frontend_cleanup(
+        &self,
+        frontend_id: i32,
+        kind: Option<FrontendWorkerKind>,
+    ) -> bool {
         self.runtime
             .frontend_workers
-            .has_uncollected_frontend_cleanup(frontend_id)
+            .has_uncollected_frontend_cleanup(frontend_id, kind)
     }
 
     pub(crate) fn has_frontend_cleanup_obligations(

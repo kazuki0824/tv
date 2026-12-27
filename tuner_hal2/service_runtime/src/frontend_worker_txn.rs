@@ -7267,11 +7267,7 @@ fn stop_frontend_object_without_join(
         if other_operation_current
             || guard
                 .frontend_txn()
-                .is_frontend_worker_running_for_generation(
-                    frontend_id,
-                    other_kind,
-                    snapshot.generation,
-                )
+                .has_uncollected_frontend_cleanup(frontend_id, Some(other_kind))
         {
             return Ok(());
         }
@@ -10627,7 +10623,12 @@ mod scan_contract_tests {
             LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
         };
 
-        for replacement in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+        for (old_kind, replacement) in [
+            (FrontendWorkerKind::Tune, FrontendWorkerKind::Tune),
+            (FrontendWorkerKind::Tune, FrontendWorkerKind::Scan),
+            (FrontendWorkerKind::Scan, FrontendWorkerKind::Tune),
+            (FrontendWorkerKind::Scan, FrontendWorkerKind::Scan),
+        ] {
             for (
                 after_timeout,
                 complete_before_timeout,
@@ -10638,9 +10639,11 @@ mod scan_contract_tests {
                 (false, false, false, false, false),
                 (false, false, false, false, true),
                 (false, false, false, true, false),
+                (false, false, false, true, true),
                 (true, false, false, false, false),
                 (true, false, false, false, true),
                 (true, false, false, true, false),
+                (true, false, false, true, true),
                 (false, true, false, false, true),
                 (false, true, false, true, false),
                 (false, false, true, false, true),
@@ -10695,7 +10698,7 @@ mod scan_contract_tests {
                 start_frontend_worker_fixture(
                     &mut service,
                     frontend_id.0,
-                    FrontendWorkerKind::Tune,
+                    old_kind,
                     0,
                     move |_| {
                         started_tx.send(()).unwrap();
@@ -10950,7 +10953,28 @@ mod scan_contract_tests {
                 reaper
                     .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
                     .unwrap();
-                let guard = runtime.lock().unwrap();
+                // 予約が消滅しても別種の旧workerの回収義務が残る場合は、
+                // 同じ停止要求を再度受理しても世代・固定給電を変更しない。
+                if cleanup_failed && old_kind != replacement {
+                    assert!(runtime
+                        .lock()
+                        .unwrap()
+                        .frontend_txn()
+                        .has_uncollected_frontend_cleanup(frontend_id.0, Some(old_kind)));
+                    assert_eq!(
+                        reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                        FrontendWorkerReaperPendingState::NotPending
+                    );
+                    stop_operation_for_test(&runtime, object_id, object_generation, replacement)
+                        .unwrap();
+                }
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard
+                        .frontend_txn()
+                        .has_uncollected_frontend_cleanup(frontend_id.0, Some(old_kind)),
+                    cleanup_failed
+                );
                 assert!(!guard.failure_state().snapshot().service_critical);
                 assert_eq!(
                     guard

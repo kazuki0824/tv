@@ -910,7 +910,14 @@ impl FrontendWorkerRegistry {
     }
 
     /// 未回収の所有権を参照するだけで、サービス状態ロック下のjoinは行わない。
-    pub fn has_uncollected_frontend_cleanup(&self, frontend_id: i32) -> bool {
+    pub fn has_uncollected_frontend_cleanup(
+        &self,
+        frontend_id: i32,
+        kind: Option<FrontendWorkerKind>,
+    ) -> bool {
+        let matches = |key: &FrontendWorkerKey| {
+            key.frontend_id == frontend_id && kind.map_or(true, |kind| key.kind == kind)
+        };
         self.cleanup
             .iter()
             .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
