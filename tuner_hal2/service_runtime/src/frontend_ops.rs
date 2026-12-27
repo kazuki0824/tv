@@ -896,14 +896,10 @@ impl FrontendLnbRelationTxn {
             .commit_frontend_lnb_assignment(executed)
     }
 
-    pub(crate) fn release(
-        runtime: &mut TunerServiceRuntime,
-        frontend_id: i32,
-    ) -> Result<(), HalError> {
+    pub(crate) fn release(runtime: &mut TunerServiceRuntime, frontend_id: i32) {
         runtime
             .registry_mut()
             .release_lnb_assignment(crate::registry::FrontendRuntimeId(frontend_id));
-        Ok(())
     }
 }
 
@@ -1352,7 +1348,7 @@ mod fixed_power_begin_tests {
             .registry_mut_for_test()
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
-        FrontendLnbRelationTxn::release(&mut service, frontend.0).unwrap();
+        FrontendLnbRelationTxn::release(&mut service, frontend.0);
         let registry = service.registry_mut_for_test();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(own), Some(0));
