@@ -4381,6 +4381,159 @@ mod tests {
     }
 
     #[test]
+    fn optional_pes_markers_gate_shared_demux_and_record_index() {
+        let origin = TsInputOrigin::frontend(1);
+        let payload = [0, 0, 1, 0xb3, 0x55];
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        type MarkerCase = (u8, &'static [u8], &'static [(usize, u8)]);
+        let cases: [MarkerCase; 5] = [
+            (
+                0x20,
+                &[0x04, 0, 0x04, 0, 0x04, 1],
+                &[(0, 4), (2, 4), (4, 4), (5, 1)],
+            ),
+            (0x10, &[0x81, 0, 1], &[(0, 0x80), (2, 1)]),
+            (0x04, &[0x80], &[(0, 0x80)]),
+            (0x01, &[0x2e, 0x80, 0x80], &[(1, 0x80), (2, 0x80)]),
+            (0x01, &[0x1e, 0x40, 0], &[(1, 0x40), (1, 0x80)]),
+        ];
+        for (flag, valid, mutations) in cases {
+            for mutation in std::iter::once(None).chain(mutations.iter().copied().map(Some)) {
+                let mut optional = pts_field(90_000).to_vec();
+                optional.extend_from_slice(valid);
+                if let Some((byte, bit)) = mutation {
+                    optional[5 + byte] ^= bit;
+                }
+                let mut pes = vec![
+                    0,
+                    0,
+                    1,
+                    0xe0,
+                    0,
+                    (3 + optional.len() + payload.len()) as u8,
+                    0x80,
+                    0x80 | flag,
+                    optional.len() as u8,
+                ];
+                pes.extend_from_slice(&optional);
+                pes.extend_from_slice(&payload);
+                for split in [false, true] {
+                    for prior in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for (id, kind) in
+                            [(73, FilterOpenType::TsPes), (74, FilterOpenType::TsRecord)]
+                        {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                                .unwrap();
+                            demux
+                                .configure_filter_runtime(
+                                    id,
+                                    FilterPipelineConfig {
+                                        tpid: Some(0x100),
+                                        raw: false,
+                                        record_index: (id == 74).then_some(RecordIndexSettings {
+                                            ts_index_mask: 0,
+                                            sc_index_type: RECORD_SC_TYPE_SC,
+                                            sc_index_mask: 1 << 3,
+                                        }),
+                                    },
+                                )
+                                .unwrap();
+                            demux.start_filter_runtime(id).unwrap();
+                        }
+                        demux
+                            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                                75,
+                                1,
+                                DvrKind::Record,
+                                8192,
+                                true,
+                            ))
+                            .unwrap();
+                        demux.configure_dvr_runtime(75).unwrap();
+                        demux.attach_dvr_filter(75, 74).unwrap();
+                        demux.start_dvr_runtime(75).unwrap();
+                        let mut input = Vec::new();
+                        if prior {
+                            input.push(exact_pes_ts(0x100, 0, true, false, &previous));
+                        }
+                        let cc = u8::from(prior);
+                        if split {
+                            // 固定ヘッダーとPTSまでの受理後、任意フィールドが次のTSで完成する。
+                            input.push(exact_pes_ts(0x100, cc, true, false, &pes[..14]));
+                            input.push(exact_pes_ts(0x100, cc + 1, false, false, &pes[14..]));
+                        } else {
+                            input.push(exact_pes_ts(0x100, cc, true, false, &pes));
+                        }
+                        let mut packets = Vec::new();
+                        let mut indices = Vec::new();
+                        let mut optional_error = false;
+                        for ts in &input {
+                            let report = demux.push_ts_packet_from_origin(ts, origin);
+                            for event in report.generated_events {
+                                match event {
+                                    PipelineGeneratedEvent::PesPacketReady {
+                                        filter_id: 73,
+                                        packet,
+                                        ..
+                                    } => packets.push(packet.raw_bytes),
+                                    PipelineGeneratedEvent::RecordIndex {
+                                        filter_id: 74,
+                                        data,
+                                    } => indices.push(data),
+                                    _ => {}
+                                }
+                            }
+                            optional_error |= report.diagnostics.iter().any(|diagnostic| {
+                                matches!(
+                                    diagnostic,
+                                    PipelineDiagnostic::PesAssemblerDrop {
+                                        filter_id: 73,
+                                        reason: PesDropReason::MalformedPes(
+                                            PesHeaderError::OptionalFields
+                                        ) | PesDropReason::MalformedNextPes {
+                                            cause: PesHeaderError::OptionalFields,
+                                            ..
+                                        },
+                                        ..
+                                    }
+                                )
+                            });
+                        }
+                        let expected = if mutation.is_some() {
+                            vec![]
+                        } else if prior {
+                            vec![previous.to_vec(), pes.clone()]
+                        } else {
+                            vec![pes.clone()]
+                        };
+                        assert_eq!(
+                            packets, expected,
+                            "flag={flag:#x}, mutation={mutation:?}, split={split}, prior={prior}"
+                        );
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                            expected.concat()
+                        );
+                        assert_eq!(optional_error, mutation.is_some());
+                        assert_eq!(indices.len(), usize::from(mutation.is_none()));
+                        if let Some(index) = indices.first() {
+                            assert_eq!(index.pts, 90_000);
+                            assert_eq!(index.sc_index_mask_bits, 1 << 3);
+                        }
+                        // 録画は検証済みTSを保持し、不正なPESヘッダーから索引だけを作らない。
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            input.concat()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn continuation_bytes_only_complete_the_pending_section() {
         let origin = TsInputOrigin::frontend(1);
         let old = [0x70, 0x70, 5, 0xe8, 1, 0x10, 0x20, 0x30];

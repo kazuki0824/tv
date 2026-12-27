@@ -1,3 +1,8 @@
+# 2026-12-27 PES任意ヘッダーの必須マーカーを検証する（#344）
+
+- 共用PES構文判定でH.222.0表2-21に従いESCR、ES_rate、additional_copy_info、program_packet_sequence_counterのマーカーとP-STD_bufferの固定欄を検査する。不正な次開始による旧未完PESの完成を抑止する。
+- 実Demux入口の単一・分割TSと先行長さ未指定PES有無、録画索引の回帰試験を追加。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 Section継続領域とTS adaptation長を検証する（#344）
 
 - 旧Sectionの継続領域は1個の完成に限り、pointer指定位置以外の残余から新規Sectionを作らない。AFCとadaptation長の一致を検証し、構造不正TSを配送しない。

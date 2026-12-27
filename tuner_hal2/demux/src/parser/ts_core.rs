@@ -140,7 +140,24 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
 
     for (flag, length) in [(0x20, 6), (0x10, 3), (0x08, 1), (0x04, 1), (0x02, 2)] {
         if (flags2 & flag) != 0 {
+            let start = cursor;
             advance_optional_field(&mut cursor, length, optional_header.len())?;
+            let field = &optional_header[start..cursor];
+            // H.222.0 表2-21の必須マーカーを長さの検査と同じ位置で確認する。
+            let markers_valid = match flag {
+                0x20 => {
+                    field[0] & 0x04 != 0
+                        && field[2] & 0x04 != 0
+                        && field[4] & 0x04 != 0
+                        && field[5] & 0x01 != 0
+                }
+                0x10 => field[0] & 0x80 != 0 && field[2] & 0x01 != 0,
+                0x04 => field[0] & 0x80 != 0,
+                _ => true,
+            };
+            if !markers_valid {
+                return None;
+            }
         }
     }
     if (flags2 & 0x01) == 0 {
@@ -162,10 +179,18 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
         advance_optional_field(&mut cursor, pack_header_len, optional_header.len())?;
     }
     if (extension_flags & 0x20) != 0 {
+        let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
+        if optional_header[start] & 0x80 == 0 || optional_header[start + 1] & 0x80 == 0 {
+            return None;
+        }
     }
     if (extension_flags & 0x10) != 0 {
+        let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
+        if optional_header[start] & 0xc0 != 0x40 {
+            return None;
+        }
     }
     if (extension_flags & 0x01) != 0 {
         let extension_length = *optional_header.get(cursor)?;
