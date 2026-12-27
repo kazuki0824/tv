@@ -1011,7 +1011,7 @@ pub fn build_program_provider_data(
         if let Some(language) =
             previous_display.filter(|language| !updated_languages.contains(language))
         {
-            // 旧v1で詳細の欠落先が不明なら、旧標準列を保持する判断にだけ使う。
+            // 現行v2行で詳細の欠落先が不明なら、既存長文列を保持する判断にだけ使う。
             let legacy_drops = previous
                 .diagnostics
                 .provider_data_dropped_counts
@@ -1156,7 +1156,7 @@ fn description_language(data: &ProgramProviderDataV2) -> Option<&str> {
 }
 
 fn legacy_extended_text_may_be_shortened(data: &ProgramProviderDataV2, language: &str) -> bool {
-    // 旧v1では後ろの拡張本文を空にしてから前の本文へ進む。最後の空でない本文より前は完全。
+    // 現行v2では後ろの拡張本文を空にしてから前の本文へ進む。最後の空でない本文より前は完全。
     let texts = &data.extended_texts;
     let first_possible = texts
         .iter()
