@@ -785,7 +785,6 @@ class PlaybackFailureCallbacksTest {
             val pmt = TsPid(0x100)
             val shared = TsPid(0x123)
             val sharedFilter = live.playback.create(Filter::class.java)
-            FailureTuner.nextFilter = sharedFilter
             val shadow = Shadow.extract<FailureFilter>(sharedFilter)
             val cat =
                 com.maleicacid.tvinput.aribsi
@@ -793,13 +792,37 @@ class PlaybackFailureCallbacksTest {
             val program =
                 com.maleicacid.tvinput.aribsi
                     .CaMetadata(live.key, 5, shared, null, TsPid(0x101))
-            for (metadata in listOf(listOf(cat), listOf(program), listOf(cat, program), listOf(cat), listOf(program))) {
+            // ECMの実open拒否ではCAS更新を拒否し、同じ要求だけで再取得しない。
+            FailureTuner.nextFilter = null
+            FailureTuner.openFilterCalls = 0
+            repeat(2) {
+                val rejected =
+                    runCatching { live.controller.updateCasMetadataAndFilters(listOf(program), setOf(pmt), 7L, true) }
+                check(rejected.isFailure)
+                check(live.dynamicPids("failedDynamicEcmPids") == setOf(shared))
+                check(live.dynamicPids("dynamicEcmPids").isEmpty())
+                check(FailureTuner.openFilterCalls == 1)
+            }
+            // EMMとして取得できたFilterをECMにも登録し、以降のECM単独要求でも保持する。
+            FailureTuner.nextFilter = sharedFilter
+            val roleChanges =
+                listOf(
+                    listOf(cat, program),
+                    listOf(program),
+                    listOf(cat),
+                    listOf(cat, program),
+                    listOf(cat),
+                    listOf(program),
+                )
+            for (metadata in roleChanges) {
                 val result = checkNotNull(live.controller.updateCasMetadataAndFilters(metadata, setOf(pmt), 7L, true))
                 check(result.diagnostics.isEmpty())
                 check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
                 check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
                 check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
                 check(shadow.starts == 1 && shadow.closes == 0)
+                check(FailureTuner.openFilterCalls == 2)
+                check(live.dynamicPids("failedDynamicEcmPids").isEmpty())
                 FailureMediaCas.Faults.calls.clear()
                 // ECM処理後のkey取得は別契約。ここでは実CAS配送先の切替を観測する。
                 FailureMediaCas.Faults.argumentFailureAt = FailureMediaCas.Operation.ECM

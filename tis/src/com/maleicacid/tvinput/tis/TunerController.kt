@@ -1760,6 +1760,10 @@ class TunerController(
                 }
             },
         )
+        // 他用途が取得した同じPIDのFilterを、失敗記録が残る用途にも登録する。
+        registerOpenDynamicPids(dynamicPmtPids, failedDynamicPmtPids, pmtPids)
+        registerOpenDynamicPids(dynamicEcmPids, failedDynamicEcmPids, ecmPids)
+        registerOpenDynamicPids(dynamicEmmPids, failedDynamicEmmPids, emmPids)
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT || optionalSatelliteEit) {
             if (releasedFilter) failedEitPids.removeAll(sectionPidsDeniedByTuner)
             updateEitFilters(generation)
@@ -1867,9 +1871,12 @@ class TunerController(
                     commitFilters = { result ->
                         try {
                             updateDynamicSectionFiltersOnController(pmtPids, result.ecmPids, result.emmPids, generation)
-                            check((pmtPids + result.ecmPids + result.emmPids).all { sectionFilterHandles[it]?.isOpen == true }) {
-                                "CAS/SI filter集合を開始できません"
-                            }
+                            val registered =
+                                dynamicPmtPids == pmtPids && dynamicEcmPids == result.ecmPids && dynamicEmmPids == result.emmPids
+                            check(
+                                registered &&
+                                    (pmtPids + result.ecmPids + result.emmPids).all { sectionFilterHandles[it]?.isOpen == true },
+                            ) { "CAS/SI filter集合を開始できません" }
                             if (!casDecisionReady) playbackPipeline.stopIfActive()
                         } catch (failure: RuntimeException) {
                             failedEcmRequestsToRetain += failedDynamicEcmPids.intersect(result.ecmPids)
@@ -1910,6 +1917,19 @@ class TunerController(
             tuneAccepted && generation == tuneGeneration &&
                 casController?.isServiceDescramblingReady(serviceKey, generation) == true
         }
+
+    private fun registerOpenDynamicPids(
+        current: MutableSet<TsPid>,
+        failedWhileRequested: MutableSet<TsPid>,
+        requested: Set<TsPid>,
+    ) {
+        for (pid in requested) {
+            if (sectionFilterHandles[pid]?.isOpen == true) {
+                current += pid
+                failedWhileRequested.remove(pid)
+            }
+        }
+    }
 
     private fun replaceDynamicPidSet(
         current: MutableSet<TsPid>,
