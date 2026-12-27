@@ -985,6 +985,201 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun currentScheduleStartCorrectionRespectsProviderOrder() {
+        for (startMinutes in listOf(-23L, -20L, -19L)) {
+            val losesPriority = startMinutes <= -20L
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (losesPriority) "UNKNOWN" else "ALLOWED",
+                after = if (losesPriority) "BLOCKED" else "ALLOWED",
+                currentRating = if (losesPriority) "ISDB_18" else "ISDB_6",
+            ) { original, now ->
+                val other = ratingEvent(original, original.eventId + 1, now - 1_200_000L, now + 300_000L, 15)
+                val corrected = ratingEvent(original, original.eventId, now + startMinutes * 60_000L, now + 300_000L, 3)
+                listOf(original to "ISDB_6", other to "ISDB_18") to listOf(corrected)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun currentScheduleEndCorrectionRespectsProviderOrder() {
+        for (endMinutes in listOf(10L, 8L, 7L)) {
+            val losesPriority = endMinutes >= 8L
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (losesPriority) "UNKNOWN" else "ALLOWED",
+                after = if (losesPriority) "BLOCKED" else "ALLOWED",
+                currentRating = if (losesPriority) "ISDB_18" else "ISDB_6",
+            ) { original, now ->
+                val other = ratingEvent(original, original.eventId + 1, original.startTimeMillis, now + 480_000L, 15)
+                val corrected = ratingEvent(original, original.eventId, original.startTimeMillis, now + endMinutes * 60_000L, 3)
+                listOf(original to "ISDB_6", other to "ISDB_18") to listOf(corrected)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun missingCurrentRowAllowsOnlyWhenBothRatingsAreAllowed() {
+        for (blocked in listOf("ISDB_18", "ISDB_6", null)) {
+            for (overlap in listOf(true, false)) {
+                val before =
+                    when (blocked) {
+                        "ISDB_18" -> "ALLOWED"
+                        "ISDB_6" -> "UNKNOWN"
+                        else -> "BLOCKED"
+                    }
+                val after =
+                    when {
+                        overlap -> before
+                        blocked == "ISDB_6" -> "BLOCKED"
+                        else -> "ALLOWED"
+                    }
+                verifyCurrentRatingPublication(
+                    blockedRating = blocked,
+                    before = before,
+                    after = after,
+                    currentRating = if (overlap) "UNRATED" else "ISDB_6",
+                ) { original, now ->
+                    val offset = if (overlap) 600_000L else 2_400_000L
+                    val pf =
+                        ratingEvent(original, original.eventId + 1, now + offset, now + offset + 1_200_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+                    val incoming = ratingEvent(original, original.eventId, now - 180_000L, now + 1_020_000L, 3)
+                    listOf(pf to "ISDB_6") to listOf(incoming)
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun receivedPfOtherUsesPublicationPriorityBeforeAllowing() {
+        for ((table, offset) in listOf(0x4f to -180_000L, 0x50 to -180_000L, 0x4f to 2_400_000L)) {
+            val blocks = offset < 0
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (blocks) "UNKNOWN" else "ALLOWED",
+                after = if (blocks) "BLOCKED" else "ALLOWED",
+                currentRating = if (blocks) "ISDB_18" else "UNRATED",
+            ) { original, now ->
+                val moved = ratingEvent(original, original.eventId, now - 1_380_000L, now - 180_000L, 3)
+                val next =
+                    ratingEvent(original, original.eventId + 1, now + offset, now + offset + 1_200_000L, 15)
+                        .let { it.copy(source = it.source.copy(tableId = table)) }
+                listOf(original to "ISDB_6") to listOf(moved, next)
+            }
+        }
+        // 保存行の訂正がなくても、公開されるp/f otherの現在評価を反映する。
+        verifyCurrentRatingPublication("ISDB_18", "UNKNOWN", "BLOCKED", "ISDB_18") { original, now ->
+            val next =
+                ratingEvent(original, original.eventId + 1, now - 180_000L, now + 1_020_000L, 15)
+                    .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+            listOf(original to "ISDB_6") to listOf(next)
+        }
+    }
+
+    private fun ratingEvent(
+        original: AribEvent,
+        eventId: Int,
+        start: Long,
+        end: Long,
+        rawRating: Int,
+    ): AribEvent =
+        original.copy(
+            eventId = eventId,
+            stableIdentity = ProviderDataBridge.buildProgramKey(original.serviceKey, eventId),
+            startTimeMillis = start,
+            durationMillis = end - start,
+            source = original.source.copy(version = 1),
+            descriptors = original.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", rawRating))),
+        )
+
+    // 各試験は初回視聴判定、実際の公開worker、保存後の再評価と現在行を同じ採取時刻で比較する。
+    @Suppress("LongMethod", "LongParameterList", "MaxLineLength")
+    private fun verifyCurrentRatingPublication(
+        blockedRating: String?,
+        before: String,
+        after: String,
+        currentRating: String,
+        scenario: (AribEvent, Long) -> Pair<List<Pair<AribEvent, String>>, List<AribEvent>>,
+    ) {
+        val application = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("current-rating-publication").apply { trackProgramRows = true }
+        provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val context = ratingTestContext(application, blockRated = false, blockedRating = blockedRating)
+        val session = MaleicacidLiveSession(context, context, "current-rating-publication", "current-rating-publication")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val resume = CountDownLatch(1)
+        val key = ServiceKey(4, 1, 2)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val now = System.currentTimeMillis()
+        val full = snapshotForBothStations()
+        val original =
+            full.programs.events.single { it.serviceKey == key }.let {
+                it.copy(
+                    startTimeMillis = now - 900_000L,
+                    durationMillis = 1_200_000L,
+                    source = it.source.copy(tableId = 0x50),
+                    descriptors = it.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 3))),
+                )
+            }
+        val (stored, incoming) = scenario(original, now)
+        val facts =
+            full.semanticFactsByServiceKey.getValue(key).let {
+                it.copy(eitPresentFollowing = true, smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+            }
+        val snapshot =
+            full.copy(
+                programs =
+                    full.programs.copy(
+                        discoveryProfile = SiDiscoveryProfile.BS,
+                        events = incoming,
+                        semanticFactsByServiceKey = mapOf(key to facts),
+                    ),
+                semanticFactsByServiceKey = mapOf(key to facts),
+            )
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+                stored.forEachIndexed { index, (event, rating) -> seedScheduleRating(provider, event, 1001L + index, rating) }
+            }
+            awaitLivePublication()
+            pauseProgramPublication(resume)
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                reevaluateRating(session)
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == before) { "公開前 expected=$before actual=$access incoming=$incoming blocked=$blockedRating" }
+            }
+            resume.countDown()
+            awaitPublicationNotification(owner)
+            owner.callControl(5_000L) {
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == after) { "公開後 expected=$after actual=$access incoming=$incoming blocked=$blockedRating" }
+                reevaluateRating(session)
+                check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == after)
+                val resolver = CurrentProgramRatingResolver(context, "current-rating-publication")
+                val result =
+                    resolver.resolveDetailed(TvContract.buildChannelUri(2L), key, emptyList(), AribRatingMapper.BroadcastProfile.BS_CS)
+                        as CurrentProgramRatingResolver.ResolveResult.Ratings
+                val expected =
+                    if (currentRating == "UNRATED") {
+                        TvContentRating.UNRATED
+                    } else {
+                        TvContentRating.createRating("com.android.tv", "ISDB", currentRating)
+                    }
+                check(result.ratingSet.ratingsForBlocking() == listOf(expected))
+            }
+        } finally {
+            resume.countDown()
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
     private fun reevaluateRating(session: MaleicacidLiveSession) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
@@ -1051,7 +1246,7 @@ class LiveProgramTuneTest {
             resolver.unpublishedScheduleRating(stored, snapshot.copy(events = events), profile, channelUri = channelUri)
         check(pendingFor(emptyList()) == null)
         val originalEnd = original.startTimeMillis + original.durationMillis
-        check(stored.movedOutsideCurrentTime(listOf(original), originalEnd) == null)
+        check(stored.changesCurrentSelection(listOf(original), originalEnd) == null)
         unrelated.forEach {
             check(pendingFor(listOf(it)) == null)
         }
@@ -2295,7 +2490,7 @@ class LiveProgramTuneTest {
                         }
                     }
                 }
-                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection))
+                if (trackProgramRows) return queryProgramRows(uri, checkNotNull(projection), sortOrder)
                 return MatrixCursor(checkNotNull(projection).toList().toTypedArray())
             }
             channelReads.incrementAndGet()
@@ -2334,6 +2529,7 @@ class LiveProgramTuneTest {
         private fun queryProgramRows(
             uri: Uri,
             projection: Array<out String>,
+            sortOrder: String?,
         ): Cursor =
             MatrixCursor(projection.toList().toTypedArray()).apply {
                 val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
@@ -2344,7 +2540,18 @@ class LiveProgramTuneTest {
                 ) {
                     previewRanges += start to end
                 }
-                programRows.forEach { (id, program) ->
+                val rows =
+                    if (sortOrder?.startsWith(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == true) {
+                        programRows.entries.sortedWith(
+                            compareByDescending<Map.Entry<Long, ContentValues>> {
+                                it.value.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                            }.thenBy { it.value.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) }
+                                .thenByDescending { it.key },
+                        )
+                    } else {
+                        programRows.entries
+                    }
+                rows.forEach { (id, program) ->
                     if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
                         return@forEach
                     }

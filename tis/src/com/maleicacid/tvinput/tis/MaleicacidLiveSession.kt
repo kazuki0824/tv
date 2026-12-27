@@ -1672,7 +1672,7 @@ class MaleicacidLiveSession(
         stored: CurrentProgramRatingResolver.CurrentProgramRatingSet,
         pending: CurrentProgramRatingResolver.CurrentProgramRatingSet?,
     ): Boolean =
-        pending != null && stored.hasCurrentRowSelection() &&
+        pending != null &&
             pending.ratingsForBlocking().none(manager::isRatingBlocked) &&
             stored.ratingsForBlocking().none(manager::isRatingBlocked)
 
