@@ -1,3 +1,5 @@
+use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+
 use crate::runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbElectricalState, LnbOwnerIdentity, LnbRuntime,
     LnbRuntimeState,
@@ -29,6 +31,7 @@ pub struct PreparedLnbStateApply {
     target_state: LnbElectricalState,
     public_voltage: bool,
     recovery: Option<LnbFailureRecord>,
+    fixed_release: Option<(FrontendRuntimeId, LnbOwnerIdentity)>,
 }
 
 impl PreparedLnbStateApply {
@@ -50,7 +53,20 @@ impl PreparedLnbStateApply {
             target_state,
             public_voltage,
             recovery: None,
+            fixed_release: None,
         })
+    }
+
+    pub(crate) fn bind_fixed_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        owner_identity: LnbOwnerIdentity,
+    ) {
+        self.fixed_release = Some((frontend_id, owner_identity));
+    }
+
+    pub(crate) fn fixed_release(&self) -> Option<&(FrontendRuntimeId, LnbOwnerIdentity)> {
+        self.fixed_release.as_ref()
     }
 
     pub const fn lnb_id(&self) -> i32 {
@@ -108,6 +124,7 @@ pub fn prepare_fixed_power_off_recovery(
         target_state: LnbElectricalState::safe(),
         public_voltage: false,
         recovery: Some(recovery),
+        fixed_release: None,
     })
 }
 

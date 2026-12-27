@@ -19,7 +19,7 @@ use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
 };
 
-use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
+use maleicacid_tuner_hal2_lnb::{FixedPowerBeginReservation, FixedPowerLeaseRelease};
 
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
 
@@ -386,25 +386,6 @@ impl FrontendTuneScanTxn {
         FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)
     }
 
-    fn restore_fixed_power_lease_after_failure(
-        runtime: &mut TunerServiceRuntime,
-        frontend_id: FrontendRuntimeId,
-        lnb_id: LnbRuntimeId,
-        primary: HalError,
-    ) -> HalError {
-        match runtime
-            .registry_mut()
-            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-        {
-            Ok(_) => primary,
-            Err(cleanup) => compose_primary_cleanup_failure(
-                "fixed LNB power failure and rail lease restoration both failed",
-                primary,
-                cleanup,
-            ),
-        }
-    }
-
     fn rollback_new_fixed_power_lease(
         runtime: &mut TunerServiceRuntime,
         frontend_id: FrontendRuntimeId,
@@ -418,8 +399,11 @@ impl FrontendTuneScanTxn {
             .registry_mut()
             .release_frontend_fixed_power_lease(frontend_id)
         {
-            Ok(Some(_)) => primary,
-            Ok(None) => compose_primary_cleanup_failure(
+            // 物理復帰が必要なら元のleaseを後片付け義務として維持する。
+            Ok(FixedPowerLeaseRelease::Released | FixedPowerLeaseRelease::RequiresOff(_)) => {
+                primary
+            }
+            Ok(FixedPowerLeaseRelease::Absent) => compose_primary_cleanup_failure(
                 "fixed LNB power preparation failed after its rail lease disappeared",
                 primary,
                 HalError::internal(
@@ -713,69 +697,34 @@ impl FrontendTuneScanTxn {
                         return Ok(());
                     }
                 }
-                let state_is_safe = guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
-                    matches!(
-                        lnb.state(),
-                        maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
-                            | maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
-                    ) && lnb.registry_state()
-                        == maleicacid_tuner_hal2_lnb::LnbElectricalState::safe()
-                });
-                // 公開ILnbの電圧要求は内部固定給電のleaseとは別の由来を持つ。
-                let public_power_is_requested =
-                    guard.registry().rail_has_public_voltage_demand(lnb_id);
-                let remaining_fixed_leases = match guard
+                match guard
                     .registry_mut()
                     .release_frontend_fixed_power_lease(frontend_id)?
                 {
-                    Some((released_lnb_id, remaining)) if released_lnb_id == lnb_id => remaining,
-                    Some(_) => {
+                    FixedPowerLeaseRelease::Released | FixedPowerLeaseRelease::Absent => {
+                        return Ok(())
+                    }
+                    FixedPowerLeaseRelease::RequiresOff(released_lnb_id)
+                        if released_lnb_id == lnb_id => {}
+                    FixedPowerLeaseRelease::RequiresOff(_) => {
                         return Err(HalError::internal(
                             HalInternalKind::InvariantViolation,
                             "fixed-power release changed physical LNB identity",
-                        ));
-                    }
-                    None => return Ok(()),
-                };
-                if remaining_fixed_leases != 0 || state_is_safe || public_power_is_requested {
-                    return Ok(());
-                }
-                match guard.lnb_control_txn().prepare_internal_fixed_off(lnb_id.0) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        return Err(Self::restore_fixed_power_lease_after_failure(
-                            &mut guard,
-                            frontend_id,
-                            lnb_id,
-                            error,
-                        ));
+                        ))
                     }
                 }
+                guard
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_off(lnb_id, frontend_id)?
             };
 
             let completed = prepared.execute(&permit);
-            let finish_result = {
-                let mut guard = TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "固定給電解放の完了処理中にservice runtimeのロックが汚染されました",
-                )?;
-                guard.lnb_control_txn().finish(completed)
-            };
-            match finish_result {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let mut guard = TunerServiceRuntime::lock_shared(
-                        runtime.as_ref(),
-                        "固定給電lease復元中にservice runtimeのロックが汚染されました",
-                    )?;
-                    Err(Self::restore_fixed_power_lease_after_failure(
-                        &mut guard,
-                        frontend_id,
-                        lnb_id,
-                        error,
-                    ))
-                }
-            }
+            TunerServiceRuntime::lock_shared(
+                runtime.as_ref(),
+                "固定給電解放の完了処理中にservice runtimeのロックが汚染されました",
+            )?
+            .lnb_control_txn()
+            .finish(completed)
         })
     }
 
@@ -916,7 +865,7 @@ pub fn set_frontend_lnb_object_use_case(
         }
         let authority = guard
             .registry()
-            .lnb_physical_io_authority(crate::registry::LnbRuntimeId(lnb_id))
+            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (frontend_id, authority)
     };
@@ -1292,9 +1241,6 @@ mod fixed_power_begin_tests {
             ..LnbElectricalState::safe()
         };
         let registry = service.registry_mut_for_test();
-        registry
-            .release_frontend_fixed_power_lease(frontend)
-            .unwrap();
         let assignment = registry
             .prepare_lnb_assignment_lease(frontend, own)
             .unwrap()
@@ -1306,6 +1252,12 @@ mod fixed_power_begin_tests {
         registry
             .finish_lnb_state_apply(peer, peer_demand, LnbBackendApplyOutcome::Applied)
             .unwrap();
+        assert_eq!(
+            registry
+                .release_frontend_fixed_power_lease(frontend)
+                .unwrap(),
+            FixedPowerLeaseRelease::Released
+        );
         // 先にLNB closeを確定し、物理gate解放後にpeerの適用を開始する。
         let close = service
             .lnb_mutation_context()

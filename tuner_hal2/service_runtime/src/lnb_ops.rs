@@ -1030,11 +1030,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .registry_mut_for_test()
                 .release_frontend_fixed_power_lease(frontend_id)
                 .unwrap(),
-            Some((lnb_id, 0))
+            maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::RequiresOff(lnb_id)
         );
         let prepared = guard
             .lnb_control_txn()
-            .prepare_internal_fixed_off(lnb_id.0)
+            .prepare_internal_fixed_off(lnb_id, frontend_id)
             .unwrap();
         guard
             .lnb_control_txn()
@@ -1227,10 +1227,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(lnb_id.0, reason)
             .is_err());
-        service
-            .registry_mut_for_test()
-            .release_frontend_fixed_power_lease(FrontendRuntimeId(2))
-            .unwrap();
+        assert_eq!(
+            service
+                .registry_mut_for_test()
+                .release_frontend_fixed_power_lease(FrontendRuntimeId(2))
+                .unwrap(),
+            maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::Released
+        );
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1537,10 +1540,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original);
             assert_eq!(retain.is_err(), same_rail);
             if retain.is_ok() {
-                service
-                    .registry_mut_for_test()
-                    .release_frontend_fixed_power_lease(FrontendRuntimeId(1))
-                    .unwrap();
+                assert_eq!(
+                    service
+                        .registry_mut_for_test()
+                        .release_frontend_fixed_power_lease(FrontendRuntimeId(1))
+                        .unwrap(),
+                    maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::Released
+                );
             }
             assert_eq!(
                 service
@@ -1741,11 +1747,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         .registry_mut_for_test()
                         .release_frontend_fixed_power_lease(fixed_frontend)
                         .unwrap(),
-                    Some((b, 0))
+                    maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::RequiresOff(b)
                 );
                 let prepared = service
                     .lnb_control_txn()
-                    .prepare_internal_fixed_off(b.0)
+                    .prepare_internal_fixed_off(b, fixed_frontend)
                     .unwrap();
                 service
                     .lnb_control_txn()
@@ -2043,7 +2049,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .registry_mut_for_test()
                 .release_frontend_fixed_power_lease(frontend_id)
                 .unwrap(),
-            Some((lnb_id, 0))
+            maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::Released
         );
     }
 }

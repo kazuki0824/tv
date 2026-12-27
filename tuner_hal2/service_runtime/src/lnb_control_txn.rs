@@ -12,7 +12,7 @@ use crate::boot::TunerServiceRuntime;
 use crate::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
-use crate::registry::{LnbPhysicalIoPermit, LnbRuntimeId};
+use crate::registry::{FrontendRuntimeId, LnbPhysicalIoPermit, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
@@ -81,7 +81,7 @@ impl TunerServiceRuntime {
 enum ApplyOrigin {
     PublicVoltage,
     Internal,
-    FixedPowerOff,
+    FixedPowerOff(FrontendRuntimeId),
 }
 
 impl LnbControlTxn<'_> {
@@ -128,13 +128,13 @@ impl LnbControlTxn<'_> {
 
     pub(crate) fn prepare_internal_fixed_off(
         &mut self,
-        lnb_id: i32,
+        lnb_key: LnbRuntimeId,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
         self.prepare_candidate(
             lnb_key,
             maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
-            ApplyOrigin::FixedPowerOff,
+            ApplyOrigin::FixedPowerOff(frontend_id),
         )
     }
 
@@ -209,7 +209,9 @@ impl LnbControlTxn<'_> {
                 registry.prepare_public_lnb_voltage_apply(lnb_key, candidate)
             }
             ApplyOrigin::Internal => registry.prepare_lnb_state_apply(lnb_key, candidate),
-            ApplyOrigin::FixedPowerOff => registry.prepare_lnb_fixed_power_off(lnb_key),
+            ApplyOrigin::FixedPowerOff(frontend_id) => {
+                registry.prepare_lnb_fixed_power_off(lnb_key, frontend_id)
+            }
         }
         .map_err(map_lnb_failure)?;
         Ok(PreparedLnbControlTxn {

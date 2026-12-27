@@ -5674,11 +5674,11 @@ mod frontend_root_reopen_tests {
                         .registry_mut_for_test()
                         .release_frontend_fixed_power_lease(frontend)
                         .unwrap(),
-                    Some((a, 0))
+                    maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::RequiresOff(a)
                 );
                 let prepared = guard
                     .lnb_control_txn()
-                    .prepare_internal_fixed_off(a.0)
+                    .prepare_internal_fixed_off(a, frontend)
                     .unwrap();
                 guard
                     .lnb_control_txn()
@@ -5847,7 +5847,7 @@ mod frontend_root_reopen_tests {
                         .registry_mut_for_test()
                         .release_frontend_fixed_power_lease(frontend_id)
                         .unwrap(),
-                    Some((lnb_id, 0))
+                    maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::RequiresOff(lnb_id)
                 );
                 assert!(guard
                     .registry_mut_for_test()
@@ -5858,7 +5858,7 @@ mod frontend_root_reopen_tests {
                     .is_err());
                 let prepared = guard
                     .lnb_control_txn()
-                    .prepare_internal_fixed_off(lnb_id.0)
+                    .prepare_internal_fixed_off(lnb_id, frontend_id)
                     .unwrap();
                 guard
                     .lnb_control_txn()

@@ -34,8 +34,8 @@ use maleicacid_tuner_hal2_descrambler::{
 };
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
-    FixedPowerBeginReservation, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord,
-    LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
+    FixedPowerBeginReservation, FixedPowerLeaseRelease, LnbBackendApplyOutcome, LnbElectricalState,
+    LnbFailureRecord, LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
     PreparedLnbStateApply,
 };
 
@@ -928,6 +928,7 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.rail_is_shared(id.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry
             .rails
@@ -957,8 +958,11 @@ impl RuntimeRegistry {
     pub(crate) fn prepare_lnb_fixed_power_off(
         &mut self,
         id: LnbRuntimeId,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        self.lnb_registry.rails.prepare_fixed_power_off(id.0)
+        self.lnb_registry
+            .rails
+            .prepare_fixed_power_off(id, frontend_id)
     }
 
     pub(crate) fn finish_lnb_state_apply(
@@ -1113,7 +1117,7 @@ impl RuntimeRegistry {
     pub(crate) fn release_frontend_fixed_power_lease(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<Option<(LnbRuntimeId, usize)>, HalError> {
+    ) -> Result<FixedPowerLeaseRelease, HalError> {
         self.lnb_registry
             .rails
             .release_fixed_power_lease(frontend_id)
