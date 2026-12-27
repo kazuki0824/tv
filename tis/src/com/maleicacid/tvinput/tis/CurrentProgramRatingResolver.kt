@@ -602,7 +602,14 @@ class CurrentProgramRatingResolver internal constructor(
         val winners = possibleNew.map { it.first } + listOfNotNull(highestExisting?.first)
         return when {
             winners.isEmpty() -> {
-                null
+                // 不採用の別放送回を除外しても、同一放送回の受信評価は失効しない。
+                if (accepted.isNotEmpty()) return null
+                basic
+                    .map { ratingFromEvent(it, ratingProfile) }
+                    .firstOrNull {
+                        current.sameOccurrence(it) && !current.takesPrecedenceOverSchedule(it) &&
+                            current.needsSchedulePublication(it)
+                    }?.let { PendingScheduleRating.Known(it) }
             }
 
             winners.size == 1 -> {

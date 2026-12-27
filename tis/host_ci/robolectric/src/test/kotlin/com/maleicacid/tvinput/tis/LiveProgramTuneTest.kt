@@ -1297,6 +1297,92 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
+    fun rejectedScheduleKeepsSameOccurrenceRatingRegardlessOfCandidateCount() {
+        for (sameOccurrence in listOf(true, false)) {
+            for (count in 1..2) {
+                val access = if (sameOccurrence) "UNKNOWN" else "ALLOWED"
+                verifyCurrentRatingPublication(
+                    "ISDB_18", access, access, "ISDB_6", expectNoWrites = true,
+                ) { original, now ->
+                    val start = now / 1_000L * 1_000L - 600_000L
+                    val saved = ratingEvent(original, original.eventId, start, start + 1_200_000L, 3)
+                    val future =
+                        ratingEvent(original, original.eventId + 5, start + 1_200_000L, start + 2_400_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4e)) }
+                    val events =
+                        (1..count).map { index ->
+                            val id = if (sameOccurrence && index == 1) original.eventId else original.eventId + index
+                            ratingEvent(original, id, start - (index - 1) * 180_000L, start + 1_620_000L, 15)
+                        }
+                    val incoming = receiveScheduleRatings(events)
+                    listOf(saved to "ISDB_6", future to "ISDB_6") to incoming
+                }
+            }
+        }
+    }
+
+    private fun encodeScheduleRatingEvent(event: AribEvent): List<Int> {
+        fun bcd(value: Int) = (value / 10 shl 4) or (value % 10)
+        val local = java.time.Instant.ofEpochMilli(event.startTimeMillis).atOffset(java.time.ZoneOffset.ofHours(9))
+        val mjd = (local.toLocalDate().toEpochDay() + 40_587).toInt()
+        val seconds = (event.durationMillis / 1_000).toInt()
+        return listOf(
+            event.eventId shr 8,
+            event.eventId and 255,
+            mjd shr 8,
+            mjd and 255,
+            bcd(local.hour),
+            bcd(local.minute),
+            bcd(local.second),
+            bcd(seconds / 3_600),
+            bcd(seconds / 60 % 60),
+            bcd(seconds % 60),
+            0x80,
+            6,
+            0x55,
+            4,
+            'J'.code,
+            'P'.code,
+            'N'.code,
+            event.descriptors.parentalRatings.single().rawRatingByte,
+        )
+    }
+
+    private fun receiveScheduleRatings(events: List<AribEvent>): List<AribEvent> {
+        val key = events.first().serviceKey
+        val eventLoop = events.flatMap(::encodeScheduleRatingEvent)
+        val length = 15 + eventLoop.size
+        val bytes =
+            (
+                listOf(
+                    0x50,
+                    0xf0 or (length shr 8),
+                    length and 255,
+                    key.serviceId shr 8,
+                    key.serviceId and 255,
+                    0xc3,
+                    0,
+                    0,
+                    key.transportStreamId shr 8,
+                    key.transportStreamId and 255,
+                    key.originalNetworkId shr 8,
+                    key.originalNetworkId and 255,
+                    0,
+                    0x50,
+                ) + eventLoop + listOf(0, 0, 0, 0)
+            ).map(Int::toByte).toByteArray()
+        writeSectionCrc(bytes)
+        return AribSiEngine(RuntimeEnvironment.getApplication()).use { engine ->
+            engine.setDiscoveryProfile(SiDiscoveryProfile.BS)
+            check(engine.ingestSection(TsPid.EIT, bytes).status == SiStatus.OK)
+            engine.takeProgramPublishSnapshot().events.also { received ->
+                val receivedTimes = received.map { it.eventId to it.startTimeMillis }.toSet()
+                check(receivedTimes == events.map { it.eventId to it.startTimeMillis }.toSet())
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun rejectedScheduleRetainsReceivedRatingsWithoutCurrentRow() {
         for (blocked in listOf("ISDB_18", "ISDB_6", null)) {
             for (reverse in listOf(false, true)) {
