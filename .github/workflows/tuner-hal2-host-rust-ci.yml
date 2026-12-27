@@ -126,6 +126,9 @@ jobs:
           persist-credentials: false
       - name: Packageのunit testsを実行
         run: cargo test -p "${{ matrix.package }}" --lib --locked
+      - name: 所有境界のcompile_fail試験を実行
+        if: matrix.package == 'maleicacid-tuner-hal2-control-host-ci'
+        run: cargo test -p "${{ matrix.package }}" --doc --locked
 
   concurrency-loom:
     runs-on: ubuntu-latest
