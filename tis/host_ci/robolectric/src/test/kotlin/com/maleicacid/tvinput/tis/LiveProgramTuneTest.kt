@@ -1772,32 +1772,155 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 30_000)
-    fun coalescedVersionRetainsUnpublishedDeletionWindow() {
-        verifyBounds(DeletionQueueMode.SERIAL)
-        verifyBounds(DeletionQueueMode.COALESCED)
-        verifyBounds(DeletionQueueMode.COALESCED, partial = true)
-        verifyBounds(DeletionQueueMode.COALESCED, empty = true)
-        verifyBounds(DeletionQueueMode.COALESCED, partial = true, publishPartial = true)
-        verifySeparateDeletionWindows()
-        verifySeparateDeletionWindows(bounded = true)
-        verifySeparateDeletionWindows(projectVersions = true)
-        verifyBounds(DeletionQueueMode.COALESCED, failFirstC = true)
-        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED)
-        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED_HIGH)
-        verifyBounds(DeletionQueueMode.REPLAY_COMMITTED_LOW)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_REPEAT_ONLY)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY)
-        verifyBounds(DeletionQueueMode.IN_FLIGHT_WIDER)
-    }
+    fun serialVersionsRetainDeletionWindow() =
+        withDeletionPublication {
+            submitVersion(2, 15, 20)
+            awaitLivePublication()
+            publishAndRepeatFinalVersion(listOf(60L, 60L, 20L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun coalescedVersionRetainsUnpublishedDeletionWindow() =
+        withDeletionPublication {
+            pauseProgramPublication(resume)
+            submitVersion(2, 15, 20)
+            publishAndRepeatFinalVersion(listOf(60L, 60L, 20L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun coalescedPartialVersionRetainsUnpublishedDeletionWindow() =
+        withDeletionPublication {
+            pauseProgramPublication(resume)
+            submitVersion(2, 15, 20)
+            submitVersion(3, 16, 20, following = null)
+            publishAndRepeatFinalVersion(listOf(60L, 60L, -1L, 20L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun coalescedEmptyVersionsRetainUnpublishedDeletionWindow() =
+        withDeletionPublication {
+            pauseProgramPublication(resume)
+            submitVersion(2, 15, 20, empty = true)
+            publishAndRepeatFinalVersion(listOf(60L, 60L, -1L, -1L), empty = true)
+        }
+
+    @Test(timeout = 30_000)
+    fun publishedPartialVersionDoesNotDeleteBeforeCompleteVersion() =
+        withDeletionPublication {
+            pauseProgramPublication(resume)
+            submitVersion(2, 15, 20)
+            submitVersion(3, 16, 20, following = null)
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.saved != null)
+            publishAndRepeatFinalVersion(listOf(60L, 60L, -1L, 20L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun separateDeletionWindowsDoNotFillUnprovenGap() = verifySeparateDeletionWindows()
+
+    @Test(timeout = 30_000)
+    fun separateDeletionWindowsRetainNewestBoundedCoverage() =
+        verifySeparateDeletionWindows(windowCount = ProgramPublishCoordinator.MAX_DIRTY_WINDOWS + 2)
+
+    @Test(timeout = 30_000)
+    fun projectedDeletionWindowsDoNotFillUnprovenGap() = verifySeparateDeletionWindows(projectVersions = true)
+
+    @Test(timeout = 30_000)
+    fun coalescedWriteFailureRetainsDeletionWindowForRetry() =
+        withDeletionPublication {
+            pauseProgramPublication(resume)
+            submitVersion(2, 15, 20)
+            failNextProgramBatch(provider)
+            submitVersion(3, 16, 20)
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.saved != null)
+            submitVersion(3, 16, 20)
+            awaitLivePublication()
+            checkBoundsResult(listOf(60L, 60L, 20L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun committedDeletionWindowDoesNotDeleteNewProgramOnReplay() = verifyCommittedDeletionSkipped()
+
+    @Test(timeout = 30_000)
+    fun highLayerAdvancePreservesNewProgramInCommittedWindow() = verifyCommittedDeletionSkipped(advancePid = TsPid.EIT)
+
+    @Test(timeout = 30_000)
+    fun lowLayerAdvancePreservesNewProgramInCommittedWindow() = verifyCommittedDeletionSkipped(advancePid = TsPid.L_EIT)
+
+    @Test(timeout = 30_000)
+    fun inFlightDeletionUsesCommittedAndLatestWindows() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(3, 16, 20, following = 106)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightRepeatDoesNotRestoreCommittedWindow() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            submitVersion(3, 16, 20, following = 106)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightRepeatOnlyDoesNotRestoreCommittedWindow() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            dirty.set(true)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightUpsertFailureRetainsUnattemptedDeletionWindow() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            failNextProgramBatch(provider)
+            submitVersion(3, 16, 20, following = 106)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 20L))
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightDeletionFailureRetriesBeforeLatestWindow() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            val deleteAttempts = failFirstDeletion(provider)
+            submitVersion(3, 16, 20, following = 106)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 60L, 20L))
+            check(deleteAttempts.get() == 2)
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightDeletionFailureRetriesOnRepeatOnly() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            val deleteAttempts = failFirstDeletion(provider)
+            dirty.set(true)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 60L))
+            check(deleteAttempts.get() == 2)
+        }
+
+    @Test(timeout = 30_000)
+    fun inFlightDeletionIncludesLatestWiderWindow() =
+        withDeletionPublication {
+            val rangesBeforeB = beginInFlightDeletion()
+            submitVersion(2, 15, 20)
+            submitVersion(3, 16, 80, following = 106)
+            completeInFlightDeletion(rangesBeforeB, listOf(60L, 80L))
+        }
 
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
     @Suppress("LongMethod")
     private fun verifySeparateDeletionWindows(
-        bounded: Boolean = false,
+        windowCount: Int = 2,
         projectVersions: Boolean = false,
     ) {
         val context = RuntimeEnvironment.getApplication()
@@ -1841,8 +1964,7 @@ class LiveProgramTuneTest {
             }
             check(workerPaused.await(5, TimeUnit.SECONDS))
             val limit = ProgramPublishCoordinator.MAX_DIRTY_WINDOWS
-            val windows = if (bounded) limit + 2 else 2
-            for (index in 0 until windows) {
+            for (index in 0 until windowCount) {
                 val version = index % 32
                 val range = index * 120 to index * 120 + 60
                 val (first, last) = range
@@ -1889,10 +2011,10 @@ class LiveProgramTuneTest {
                 )
             }
             val coverage = ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage")
-            check(coverage.size == minOf(limit, windows))
+            check(coverage.size == minOf(limit, windowCount))
             startPublish.countDown()
             awaitLivePublication()
-            val ranges = (maxOf(0, windows - limit) until windows).map { it * 120L + 60L }
+            val ranges = (maxOf(0, windowCount - limit) until windowCount).map { it * 120L + 60L }
             check(provider.ranges == ranges)
             check(provider.saved != null)
         } finally {
@@ -1908,54 +2030,40 @@ class LiveProgramTuneTest {
         }
     }
 
-    private enum class DeletionQueueMode(
-        val inFlight: Boolean = false,
-        val repeatOnly: Boolean = false,
-        val failDeletion: Boolean = false,
-        val replayCommitted: Boolean = false,
-        val advancePid: TsPid? = null,
-    ) {
-        SERIAL,
-        COALESCED,
-        REPLAY_COMMITTED(replayCommitted = true),
-        REPLAY_COMMITTED_HIGH(replayCommitted = true, advancePid = TsPid.EIT),
-        REPLAY_COMMITTED_LOW(replayCommitted = true, advancePid = TsPid.L_EIT),
-        IN_FLIGHT(true),
-        IN_FLIGHT_REPEAT(true),
-        IN_FLIGHT_REPEAT_ONLY(inFlight = true, repeatOnly = true),
-        IN_FLIGHT_UPSERT_FAILURE(true),
-        IN_FLIGHT_DELETE_FAILURE(inFlight = true, failDeletion = true),
-        IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY(inFlight = true, repeatOnly = true, failDeletion = true),
-        IN_FLIGHT_WIDER(true),
+    private fun failFirstDeletion(provider: ChannelOnlyProvider): AtomicInteger {
+        val attempts = AtomicInteger()
+        provider.beforeDelete = {
+            // Bの失敗では旧行を残し、再提出時にも同じ行が存在することを確認する。
+            check(provider.saved != null)
+            if (attempts.incrementAndGet() == 1) error("一時的な旧番組削除失敗")
+        }
+        return attempts
     }
 
-    private fun verifyCommittedDeletionSkipped(
-        publisher: LiveProgramPublisher,
-        provider: ChannelOnlyProvider,
-        dirty: AtomicBoolean,
-        mode: DeletionQueueMode,
-        submit: (Int, Int, Int) -> Unit,
-    ) {
-        check(provider.saved == null)
-        // 別セッションが、既に削除を終えたAだけの区間に新しい番組を保存する。
-        publishOtherProgramAfterShortening()
-        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
-        for (providerChanged in listOf(true, false, true)) {
-            dirty.set(providerChanged)
-            submit(2, 15, 20)
+    private fun verifyCommittedDeletionSkipped(advancePid: TsPid? = null) =
+        withDeletionPublication(advancePid) {
+            submitVersion(2, 15, 20)
+            awaitLivePublication()
+            check(provider.saved == null)
+            // 別セッションが、既に削除を終えたAだけの区間に新しい番組を保存する。
+            publishOtherProgramAfterShortening()
+            check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+            for (providerChanged in listOf(true, false, true)) {
+                dirty.set(providerChanged)
+                submitVersion(2, 15, 20)
+                awaitLivePublication()
+                check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+                check(provider.ranges.last() == 20L)
+                check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+            }
+            // H/Lの片方だけの改版でも、変更されていない送出元の過去区間を復活させない。
+            val layerChanged = advancePid != null
+            dirty.set(!layerChanged)
+            submitVersion(3, if (layerChanged) 15 else 16, 20)
             awaitLivePublication()
             check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
             check(provider.ranges.last() == 20L)
-            check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
         }
-        // H/Lの片方だけの改版でも、変更されていない送出元の過去区間を復活させない。
-        val layerChanged = mode.advancePid != null
-        dirty.set(!layerChanged)
-        submit(3, if (layerChanged) 15 else 16, 20)
-        awaitLivePublication()
-        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
-        check(provider.ranges.last() == 20L)
-    }
 
     private fun publishOtherProgramAfterShortening() {
         val context = RuntimeEnvironment.getApplication()
@@ -1981,56 +2089,71 @@ class LiveProgramTuneTest {
         }
     }
 
-    // 完成・不完全版と削除範囲を同じ試験時系列で照合する。
-    @Suppress("CyclomaticComplexMethod")
-    private fun verifyBounds(
-        queueMode: DeletionQueueMode,
-        partial: Boolean = false,
-        empty: Boolean = false,
-        publishPartial: Boolean = false,
-        failFirstC: Boolean = false,
+    private fun withDeletionPublication(
+        advancePid: TsPid? = null,
+        verify: DeletionPublication.() -> Unit,
     ) {
-        val context = RuntimeEnvironment.getApplication()
+        val fixture = DeletionPublication(advancePid)
+        try {
+            fixture.submitVersion(1, 30, 60)
+            awaitLivePublication()
+            check(fixture.provider.saved != null) {
+                "Aの次番組の保存失敗 rows=${fixture.provider.writtenChannelIds} ranges=${fixture.provider.ranges}"
+            }
+            fixture.verify()
+        } finally {
+            fixture.resume.countDown()
+            fixture.publisher.reset()
+        }
+    }
+
+    // 同じ初期保存行から、異なる公開順序と失敗境界を検査するための共通fixture。
+    private inner class DeletionPublication(
+        private val advancePid: TsPid?,
+    ) {
+        private val context = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("window").apply { retainOldProgram = true }
-        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
-        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+
+        init {
+            provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+            ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        }
+
         val dirty = AtomicBoolean()
         val publisher = LiveProgramPublisher(context, "window", AtomicBoolean(), dirty)
-        val policy =
+        val resume = CountDownLatch(1)
+        private val policy =
             com.maleicacid.tvinput.aribsi
                 .EpgPublicationPolicy()
-        val full = snapshotForBothStations()
-        val key = ServiceKey(4, 1, 2)
-        val layerFlags = if (queueMode.advancePid == null) 4 else 5
-        val semantic = full.semanticFactsByServiceKey.getValue(key)
-        val facts = mapOf(key to semantic.copy(eitLayerFlags = layerFlags, eitPresentFollowing = true))
-        val start = 1_700_000_000_000L
-        val ends = mutableListOf<Long>()
-
-        val sample = full.programs.events.single { it.serviceKey == key }
+        private val full = snapshotForBothStations()
+        private val key = ServiceKey(4, 1, 2)
+        private val layerFlags = if (advancePid == null) 4 else 5
+        private val facts =
+            mapOf(
+                key to full.semanticFactsByServiceKey.getValue(key).copy(eitLayerFlags = layerFlags, eitPresentFollowing = true),
+            )
+        private val start = 1_700_000_000_000L
+        private val ends = mutableListOf<Long>()
+        private val sample = full.programs.events.single { it.serviceKey == key }
 
         fun submitVersion(
             v: Int,
             split: Int,
             end: Int,
-            complete: Boolean = true,
+            empty: Boolean = false,
+            following: Int? = if (v == 1) 103 else 104,
         ) {
-            val highVersion = if (v == 3 && queueMode.advancePid == TsPid.L_EIT) 2 else v
+            val complete = following != null
+            val highVersion = if (v == 3 && advancePid == TsPid.L_EIT) 2 else v
             val source = AribProgramSource(tableId = 0x4e, version = highVersion, lastSectionNumber = 1)
             val events =
-                if (empty && v != 1) {
+                if (empty) {
                     emptyList()
                 } else {
-                    val following =
-                        when {
-                            v == 1 -> 103
-                            queueMode.inFlight && v == 3 -> 106
-                            else -> 104
-                        }
                     buildList {
                         add(windowEvent(sample, source, 102, start, 0 until split))
-                        if (complete) {
-                            add(windowEvent(sample, source.copy(sectionNumber = 1), following, start, split until end))
+                        following?.let {
+                            add(windowEvent(sample, source.copy(sectionNumber = 1), it, start, split until end))
                         }
                     }
                 }
@@ -2049,7 +2172,7 @@ class LiveProgramTuneTest {
                         false,
                     ),
                 )
-            val (received, tables) = withLowLayer(events, instances, v, queueMode.advancePid)
+            val (received, tables) = withLowLayer(events, instances, v, advancePid)
             val data = policy.project(SiDiscoveryProfile.ISDB_T, received, tables, facts)
             ends += data.windows.singleOrNull()?.let { (it.windowEndMillis - start) / 60_000 } ?: -1L
             val snap =
@@ -2072,43 +2195,45 @@ class LiveProgramTuneTest {
                 ),
             )
         }
-        val resume = CountDownLatch(1)
-        try {
-            submitVersion(1, 30, 60)
+
+        fun publishAndRepeatFinalVersion(
+            expectedEnds: List<Long>,
+            empty: Boolean = false,
+        ) {
+            submitVersion(3, 16, 20, empty = empty)
+            resume.countDown()
             awaitLivePublication()
-            check(provider.saved != null) { "Aの次番組の保存失敗 rows=${provider.writtenChannelIds} ranges=${provider.ranges}" }
-            if (queueMode == DeletionQueueMode.COALESCED) pauseProgramPublication(resume)
-            if (queueMode.inFlight) {
-                return verifyInFlightDeletion(provider, resume, queueMode, dirty) { v, split, end ->
-                    submitVersion(v, split, end)
-                }
+            submitVersion(3, 16, 20, empty = empty)
+            awaitLivePublication()
+            checkBoundsResult(expectedEnds)
+        }
+
+        fun checkBoundsResult(expectedEnds: List<Long>) {
+            check(ends == expectedEnds) { "ends=$ends expected=$expectedEnds" }
+            check(provider.saved == null) { "版Aの次番組 103 が残る" }
+        }
+
+        fun beginInFlightDeletion(): Int {
+            val entered = CountDownLatch(1)
+            provider.beforeProgramQuery = {
+                entered.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
             }
+            val rangesBeforeB = provider.ranges.size
             submitVersion(2, 15, 20)
-            if (queueMode != DeletionQueueMode.COALESCED) awaitLivePublication()
-            if (queueMode.replayCommitted) {
-                return verifyCommittedDeletionSkipped(publisher, provider, dirty, queueMode) { v, split, end ->
-                    submitVersion(v, split, end)
-                }
-            }
-            if (partial) {
-                submitVersion(3, 16, 20, complete = false)
-                if (publishPartial) {
-                    resume.countDown()
-                    awaitLivePublication()
-                    check(provider.saved != null)
-                }
-            }
-            if (failFirstC) failNextProgramBatch(provider)
-            submitVersion(3, 16, 20)
+            check(entered.await(5, TimeUnit.SECONDS))
+            return rangesBeforeB
+        }
+
+        fun completeInFlightDeletion(
+            rangesBeforeB: Int,
+            expected: List<Long>,
+        ) {
             resume.countDown()
             awaitLivePublication()
-            if (failFirstC) check(provider.saved != null)
-            submitVersion(3, 16, 20)
-            awaitLivePublication()
-            checkBoundsResult(ends, partial, empty, provider.saved)
-        } finally {
-            resume.countDown()
-            publisher.reset()
+            check(provider.saved == null) { "版Aの次番組103が残る" }
+            val actual = provider.ranges.drop(rangesBeforeB)
+            check(actual == expected) { "削除照会範囲=$actual expected=$expected" }
         }
     }
 
@@ -2141,58 +2266,6 @@ class LiveProgramTuneTest {
             source = source,
         )
 
-    private fun verifyInFlightDeletion(
-        provider: ChannelOnlyProvider,
-        resume: CountDownLatch,
-        mode: DeletionQueueMode,
-        dirty: AtomicBoolean,
-        submit: (Int, Int, Int) -> Unit,
-    ) {
-        val entered = CountDownLatch(1)
-        provider.beforeProgramQuery = {
-            entered.countDown()
-            check(resume.await(10, TimeUnit.SECONDS))
-        }
-        val rangesBeforeB = provider.ranges.size
-        submit(2, 15, 20)
-        check(entered.await(5, TimeUnit.SECONDS))
-        val deleteAttempts = AtomicInteger()
-        if (mode != DeletionQueueMode.IN_FLIGHT) submit(2, 15, 20)
-        if (mode == DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE) failNextProgramBatch(provider)
-        if (mode.failDeletion) {
-            provider.beforeDelete = {
-                // Bの失敗では旧行を残し、Cの再試行時にも同じ行が存在することを確認する。
-                check(provider.saved != null)
-                if (deleteAttempts.incrementAndGet() == 1) error("一時的な旧番組削除失敗")
-            }
-        }
-        if (mode.repeatOnly) {
-            dirty.set(true)
-        } else {
-            submit(3, 16, if (mode == DeletionQueueMode.IN_FLIGHT_WIDER) 80 else 20)
-        }
-        resume.countDown()
-        awaitLivePublication()
-        check(provider.saved == null) { "版Aの次番組103が残る" }
-        val expected =
-            when (mode) {
-                // Bは保存失敗で削除未着手。CでBとCの両方の範囲を照合する。
-                DeletionQueueMode.IN_FLIGHT_UPSERT_FAILURE -> listOf(60L, 20L)
-
-                // Bの削除失敗に続き、CでBの範囲を再試行してからC自身の範囲を照合する。
-                DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE -> listOf(60L, 60L, 20L)
-
-                DeletionQueueMode.IN_FLIGHT_DELETE_FAILURE_REPEAT_ONLY -> listOf(60L, 60L)
-
-                DeletionQueueMode.IN_FLIGHT_WIDER -> listOf(60L, 80L)
-
-                else -> listOf(60L, 20L)
-            }
-        val actual = provider.ranges.drop(rangesBeforeB)
-        check(actual == expected) { "mode=$mode 削除照会範囲=$actual expected=$expected" }
-        if (mode.failDeletion) check(deleteAttempts.get() == 2)
-    }
-
     private fun pauseProgramPublication(resume: CountDownLatch) {
         val worker = ReflectionHelpers.getStaticField<ExecutorService>(LiveProgramPublisher::class.java, "worker")
         val blocked = CountDownLatch(1)
@@ -2201,18 +2274,6 @@ class LiveProgramTuneTest {
             check(resume.await(10, TimeUnit.SECONDS))
         }
         check(blocked.await(5, TimeUnit.SECONDS))
-    }
-
-    private fun checkBoundsResult(
-        ends: List<Long>,
-        partial: Boolean,
-        empty: Boolean,
-        saved: ContentValues?,
-    ) {
-        val finalEnd = if (empty) -1L else 20L
-        val expected = listOf(60L, 60L) + (if (partial) listOf(-1L) else emptyList()) + listOf(finalEnd, finalEnd)
-        check(ends == expected) { "ends=$ends expected=$expected" }
-        check(saved == null) { "版Aの次番組 103 が残る" }
     }
 
     private fun verifyRejectedServicePublication(
