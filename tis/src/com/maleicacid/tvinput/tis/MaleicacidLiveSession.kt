@@ -46,7 +46,7 @@ class MaleicacidLiveSession(
     private val tunerController = TunerController(serviceContext, inputId, sessionId = sessionId, sessionContext = sessionContext)
     private val casController =
         CasController(mediaCasFactory = FrameworkMediaCasBridgeFactory(serviceContext, sessionId))
-    private val currentProgramRatingResolver = CurrentProgramRatingResolver(appContext)
+    private val currentProgramRatingResolver = CurrentProgramRatingResolver(appContext, inputId)
     private val releaseOnce = AtomicBoolean(false)
     private var releaseCleanup: ResourceCleanup? = null
     private var parentalReceiverRegistered = false
@@ -1618,9 +1618,10 @@ class MaleicacidLiveSession(
             programs?.let {
                 currentProgramRatingResolver.unpublishedScheduleRating(
                     ratingSet,
-                    it.events,
+                    it,
                     currentRatingProfile,
                     authority,
+                    currentChannelUri,
                 )
             }
         // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。

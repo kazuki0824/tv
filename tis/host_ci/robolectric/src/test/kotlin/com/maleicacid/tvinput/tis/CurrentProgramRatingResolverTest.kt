@@ -223,12 +223,24 @@ class CurrentProgramRatingResolverTest {
                 resolver.resolveDetailed(TvContract.buildChannelUri(7L), key, listOf(event), profile, now) as
                     CurrentProgramRatingResolver.ResolveResult.Ratings
             assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, result.ratingSet.source)
-            assertEquals(pending, resolver.unpublishedScheduleRating(result.ratingSet, listOf(event), profile) != null)
+            val pendingRating = resolver.unpublishedScheduleRating(result.ratingSet, scheduleSnapshot(event), profile)
+            assertEquals(pending, pendingRating != null)
             val savedPresent = result.ratingSet.copy(providerTableId = 0x4e)
-            assertEquals(null, resolver.unpublishedScheduleRating(savedPresent, listOf(event), profile))
+            assertEquals(null, resolver.unpublishedScheduleRating(savedPresent, scheduleSnapshot(event), profile))
             if (storedRating == "ISDB_6") verifyUnratedReplacement(resolver, result.ratingSet, event)
         }
     }
+
+    private fun scheduleSnapshot(event: AribEvent): ProgramPublishSnapshot =
+        ProgramPublishSnapshot(
+            discoveryProfile = SiDiscoveryProfile.BS,
+            ingestSequence = 1L,
+            events = listOf(event),
+            updateWindows = emptyList(),
+            semanticFactsByServiceKey = emptyMap(),
+            descriptorDiagnostics = emptyList(),
+            parserDiagnostics = emptyList(),
+        )
 
     private fun verifyUnratedReplacement(
         resolver: CurrentProgramRatingResolver,
@@ -238,10 +250,10 @@ class CurrentProgramRatingResolverTest {
         val profile = AribRatingMapper.BroadcastProfile.BS_CS
         val unrated = event.copy(descriptors = AribEventDescriptors())
         val replacement = unrated.copy(eventId = event.eventId + 1, startTimeMillis = event.startTimeMillis + 1_000L)
-        val next = resolver.unpublishedScheduleRating(stored, listOf(replacement), profile)
+        val next = resolver.unpublishedScheduleRating(stored, scheduleSnapshot(replacement), profile)
         assertEquals(replacement.eventId, next?.eventId)
         assertEquals(listOf(TvContentRating.UNRATED), next?.ratingsForBlocking())
-        assertEquals(null, resolver.unpublishedScheduleRating(stored, listOf(unrated), profile))
+        assertEquals(null, resolver.unpublishedScheduleRating(stored, scheduleSnapshot(unrated), profile))
     }
 
     @Test

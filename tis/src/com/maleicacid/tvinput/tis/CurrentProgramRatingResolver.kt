@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import android.content.ContentUris
 import android.content.Context
 import android.media.tv.TvContentRating
 import android.media.tv.TvContract
@@ -8,25 +9,65 @@ import com.maleicacid.tvinput.aribsi.AribEvent
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitTimingState
 import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
+import com.maleicacid.tvinput.aribsi.EventModelMapper
+import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.ServiceKey
 
 class CurrentProgramRatingResolver internal constructor(
+    private val previewScheduleTarget: (
+        (
+            Uri,
+            AribEvent,
+            ProgramPublishSnapshot,
+            AribRatingMapper.BroadcastProfile,
+        ) -> Result<Long?>
+    )? = null,
     private val queryPrograms: (Uri, Array<String>, String?, Array<String>?, String?) -> android.database.Cursor?,
 ) {
-    constructor(context: Context) : this({ uri, projection, selection, args, order ->
-        val startedNs = System.nanoTime()
-        try {
-            context.contentResolver.query(uri, projection, selection, args, order)
-        } finally {
-            val elapsedNs = System.nanoTime() - startedNs
-            val tag = com.maleicacid.tvinput.common.LogTags.TIS
-            if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
-                android.util.Log.d(tag, "RATING_PROVIDER_QUERY queryNs=$elapsedNs")
+    constructor(context: Context, inputId: String) : this(
+        { uri, event, snapshot, profile ->
+            val records =
+                EventModelMapper().toProgramRecords(
+                    events = snapshot.events.filter { it.serviceKey == event.serviceKey },
+                    profile = snapshot.discoveryProfile,
+                    semanticFactsByServiceKey = snapshot.semanticFactsByServiceKey,
+                    malformedCaDescriptorCountByServiceKey = snapshot.malformedCaDescriptorCountByServiceKey,
+                    ratingProfileByServiceKey = mapOf(event.serviceKey to profile),
+                )
+            val candidate =
+                records.firstOrNull {
+                    it.eventId == event.eventId && it.startTimeMillis == event.startTimeMillis &&
+                        it.source == event.source
+                }
+            if (candidate == null) {
+                Result.success(null)
+            } else {
+                TvProviderWriter(context, inputId).scheduleUpdateTarget(
+                    ContentUris.parseId(uri),
+                    candidate,
+                    records,
+                    snapshot.updateWindows
+                        .filter { it.serviceKey == event.serviceKey }
+                        .map(ProgramPublishCoordinator::EpgUpdateWindow),
+                    snapshot.semanticFactsByServiceKey[event.serviceKey]?.eitPresentFollowing == false,
+                )
             }
-        }
-    })
+        },
+        { uri, projection, selection, args, order ->
+            val startedNs = System.nanoTime()
+            try {
+                context.contentResolver.query(uri, projection, selection, args, order)
+            } finally {
+                val elapsedNs = System.nanoTime() - startedNs
+                val tag = com.maleicacid.tvinput.common.LogTags.TIS
+                if (android.util.Log.isLoggable(tag, android.util.Log.DEBUG)) {
+                    android.util.Log.d(tag, "RATING_PROVIDER_QUERY queryNs=$elapsedNs")
+                }
+            }
+        },
+    )
 
     enum class Source { TV_PROVIDER_CURRENT_PROGRAM, LATEST_EIT_CACHE, UNRATED_FALLBACK }
 
@@ -53,6 +94,7 @@ class CurrentProgramRatingResolver internal constructor(
     }
 
     private data class Candidate(
+        val programId: Long,
         val eventId: Int,
         val start: Long,
         val end: Long,
@@ -68,6 +110,7 @@ class CurrentProgramRatingResolver internal constructor(
         val startTimeMillis: Long?,
         val endTimeMillis: Long?,
         val providerTableId: Int? = null,
+        val providerProgramId: Long? = null,
     ) {
         fun sameOccurrence(other: CurrentProgramRatingSet): Boolean =
             hasCurrentRowSelection() &&
@@ -84,23 +127,29 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
-        internal fun shortenedBy(
+        internal fun movedOutsideCurrentTime(
             events: List<AribEvent>,
             nowMillis: Long,
-        ): Boolean {
+        ): AribEvent? {
+            val previousStart = startTimeMillis
             val previousEnd = endTimeMillis
             val storedBasicSchedule =
                 source == Source.TV_PROVIDER_CURRENT_PROGRAM && providerTableId?.let(::isBasicSchedule) == true
-            return storedBasicSchedule && previousEnd != null &&
-                events.any { event ->
-                    val sameOccurrence =
-                        event.serviceKey == serviceKey && event.eventId == eventId &&
-                            event.startTimeMillis == startTimeMillis
-                    if (!sameOccurrence || !isBasicSchedule(event.source.tableId)) return@any false
-                    if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@any false
-                    val end = runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
-                    end != null && end < previousEnd && end <= nowMillis
+            if (!storedBasicSchedule || previousStart == null || previousEnd == null) return null
+            return events.firstOrNull { event ->
+                val sameKey = event.serviceKey == serviceKey && event.eventId == eventId
+                if (!sameKey || !isBasicSchedule(event.source.tableId)) {
+                    return@firstOrNull false
                 }
+                if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@firstOrNull false
+                val end =
+                    runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
+                        ?: return@firstOrNull false
+                nowMillis in previousStart until previousEnd &&
+                    nowMillis !in event.startTimeMillis until end &&
+                    previousEnd > TvProviderWriter.reuseGuardStart(event.startTimeMillis) &&
+                    previousStart < TvProviderWriter.reuseGuardEnd(end)
+            }
         }
 
         internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
@@ -292,6 +341,7 @@ class CurrentProgramRatingResolver internal constructor(
                 startTimeMillis = selected.start,
                 endTimeMillis = selected.end,
                 providerTableId = selected.sourceTableId,
+                providerProgramId = selected.programId,
             )
         return TvProviderLookupResult.Success(ratingSet)
     }
@@ -340,23 +390,46 @@ class CurrentProgramRatingResolver internal constructor(
         val start = cursor.getLong(START_TIME_COLUMN)
         val end = cursor.getLong(END_TIME_COLUMN)
         if (nowMillis !in start until end) return null
-        return Candidate(key.eventId, start, end, cursor.getString(CONTENT_RATING_COLUMN), key.tableId)
+        return Candidate(
+            cursor.getLong(0),
+            key.eventId,
+            start,
+            end,
+            cursor.getString(CONTENT_RATING_COLUMN),
+            key.tableId,
+        )
     }
 
     internal fun unpublishedScheduleRating(
         current: CurrentProgramRatingSet,
-        latestEvents: List<AribEvent>,
+        programs: ProgramPublishSnapshot,
         ratingProfile: AribRatingMapper.BroadcastProfile,
         authority: EitAuthority = EitAuthority.Unconfirmed,
+        channelUri: Uri? = null,
     ): CurrentProgramRatingSet? {
         val mayAwaitSchedule =
             authority == EitAuthority.Unconfirmed ||
                 (authority == EitAuthority.PfNotBroadcast && current.source == Source.TV_PROVIDER_CURRENT_PROGRAM)
         if (!mayAwaitSchedule) return null
         val nowMillis = System.currentTimeMillis()
-        val scheduled = fromLatestEit(current.serviceKey, latestEvents, ratingProfile, nowMillis, pfNotBroadcast = true)
-        // 同じ放送回の明示的な短縮で保存行が現在時刻を覆わなくなる場合だけ、未掲載の根拠にする。
-        return if (current.shortenedBy(latestEvents, nowMillis)) {
+        val scheduled =
+            fromLatestEit(current.serviceKey, programs.events, ratingProfile, nowMillis, pfNotBroadcast = true)
+        val moved = current.movedOutsideCurrentTime(programs.events, nowMillis)
+        // 現在行を移動する候補がある場合だけ、Writerと同じ所有行index・行選択を照合する。
+        val target =
+            if (moved != null && channelUri != null) {
+                runCatching { previewScheduleTarget?.invoke(channelUri, moved, programs, ratingProfile) }
+                    .getOrElse { Result.failure(it) }
+            } else {
+                null
+            }
+        target?.exceptionOrNull()?.let {
+            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
+        }
+        val targetId = target?.getOrNull()
+        val currentRowWillMove =
+            target?.isFailure == true || (targetId != null && targetId == current.providerProgramId)
+        return if (currentRowWillMove) {
             scheduled ?: unresolvedRatingFallback(current.serviceKey)
         } else {
             scheduled?.takeIf {

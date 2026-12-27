@@ -1892,7 +1892,7 @@ class TisR51FixedPlanAcceptanceTest {
                     error("provider unavailable")
                 }
             }
-        val resolver = CurrentProgramRatingResolver(context)
+        val resolver = CurrentProgramRatingResolver(context, "rating-query")
         val uri = android.net.Uri.parse("content://android.media.tv/channel/1")
         val event = aribEvent(parentalRatings = listOf(AribParentalRating("JPN", 12)))
         val current = resolver.resolveDetailed(uri, key, listOf(event), AribRatingMapper.BroadcastProfile.BS_CS, event.startTimeMillis + 1)

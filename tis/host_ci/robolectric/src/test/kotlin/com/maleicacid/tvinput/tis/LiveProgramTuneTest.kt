@@ -657,14 +657,30 @@ class LiveProgramTuneTest {
         verifyShortenedSchedule(previouslyAllowed = true, blockUnrated = true)
         verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = false)
         verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true, pfBroadcast = false)
+        for (move in ScheduleMove.entries.filterNot { it == ScheduleMove.SHORTEN }) {
+            verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true, move = move)
+        }
+    }
+
+    private enum class ScheduleMove(
+        val movesCurrentRow: Boolean = true,
+    ) {
+        SHORTEN,
+        EARLIER,
+        LATER,
+        FAR(false),
+        OTHER_TARGET(false),
+        FOREIGN_PEER,
+        PF_PROTECTED(false),
     }
 
     // 同じ保存行とSessionの判定を公開キュー保留から実書込み後まで照合する。
-    @Suppress("LongMethod")
+    @Suppress("LongMethod", "CyclomaticComplexMethod")
     private fun verifyShortenedSchedule(
         previouslyAllowed: Boolean,
         blockUnrated: Boolean,
         pfBroadcast: Boolean = true,
+        move: ScheduleMove = ScheduleMove.SHORTEN,
     ) {
         val application = RuntimeEnvironment.getApplication()
         val provider = ChannelOnlyProvider("shortened-rating").apply { trackProgramRows = true }
@@ -687,7 +703,28 @@ class LiveProgramTuneTest {
                     descriptors = it.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 3))),
                 )
             }
-        val shortened = original.copy(durationMillis = 780_000L, source = original.source.copy(version = 1))
+        val corrected =
+            when (move) {
+                ScheduleMove.SHORTEN -> {
+                    original.copy(durationMillis = 780_000L)
+                }
+
+                ScheduleMove.EARLIER -> {
+                    original.copy(startTimeMillis = now - 1_380_000L)
+                }
+
+                ScheduleMove.LATER, ScheduleMove.OTHER_TARGET, ScheduleMove.FOREIGN_PEER, ScheduleMove.PF_PROTECTED -> {
+                    original.copy(
+                        startTimeMillis =
+                            now + 300_000L,
+                    )
+                }
+
+                ScheduleMove.FAR -> {
+                    original.copy(startTimeMillis = now + 90_000_000L)
+                }
+            }.let { it.copy(source = it.source.copy(version = 1)) }
+        val blockAfterMove = blockUnrated && move.movesCurrentRow
         val facts =
             full.semanticFactsByServiceKey.getValue(key).let {
                 it.copy(
@@ -700,7 +737,7 @@ class LiveProgramTuneTest {
                 programs =
                     full.programs.copy(
                         discoveryProfile = SiDiscoveryProfile.BS,
-                        events = listOf(shortened),
+                        events = listOf(corrected),
                         semanticFactsByServiceKey = mapOf(key to facts),
                     ),
                 semanticFactsByServiceKey = mapOf(key to facts),
@@ -710,7 +747,26 @@ class LiveProgramTuneTest {
             owner.callControl(5_000L) {
                 ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
                 seedScheduleRating(provider, original)
-                verifyShorteningControls(context, original, shortened)
+                verifyShorteningControls(context, original, snapshot.programs)
+                when (move) {
+                    ScheduleMove.OTHER_TARGET, ScheduleMove.FOREIGN_PEER -> {
+                        seedScheduleRating(provider, original.copy(startTimeMillis = now + 3_600_000L), rowId = 1002L)
+                        if (move == ScheduleMove.FOREIGN_PEER) {
+                            val peer = provider.programRows.getValue(1002L)
+                            peer.put(TvContract.Programs.COLUMN_PACKAGE_NAME, "other.package")
+                        }
+                    }
+
+                    ScheduleMove.PF_PROTECTED -> {
+                        val futurePf =
+                            corrected.copy(eventId = 103, source = corrected.source.copy(tableId = 0x4f))
+                        seedScheduleRating(provider, futurePf, rowId = 1002L)
+                    }
+
+                    else -> {
+                        Unit
+                    }
+                }
                 if (previouslyAllowed) {
                     reevaluateRating(session)
                     check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
@@ -726,7 +782,9 @@ class LiveProgramTuneTest {
                 repeat(2) {
                     reevaluateRating(session)
                     val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                    check(access == if (blockUnrated) "UNKNOWN" else "ALLOWED") { "公開待ちの視聴制限=$access" }
+                    check(access == if (blockAfterMove) "UNKNOWN" else "ALLOWED") {
+                        "move=$move 公開待ちの視聴制限=$access"
+                    }
                     if (previouslyAllowed) {
                         val state = ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState")
                         check(state == PlaybackStartState.Stopped)
@@ -739,10 +797,25 @@ class LiveProgramTuneTest {
             awaitPublicationNotification(owner)
             owner.callControl(5_000L) {
                 val stored = provider.programRows.getValue(1001L)
-                check(stored.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) < now)
+                if (move == ScheduleMove.PF_PROTECTED) {
+                    val storedStart = stored.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    check(storedStart == original.startTimeMillis)
+                    check(provider.writtenChannelIds.isEmpty())
+                } else {
+                    val targetId = if (move == ScheduleMove.OTHER_TARGET || move == ScheduleMove.FAR) 1002L else 1001L
+                    val updated = provider.programRows.getValue(targetId)
+                    val updatedStart = updated.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    check(updatedStart == corrected.startTimeMillis)
+                    val correctedEnd = corrected.startTimeMillis + corrected.durationMillis
+                    check(updated.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) == correctedEnd)
+                }
+                val stillCurrent =
+                    now in stored.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) until
+                        stored.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+                check(stillCurrent == !move.movesCurrentRow)
                 val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
-                check(access == if (blockUnrated) "BLOCKED" else "ALLOWED") { "公開後の視聴制限=$access" }
-                if (blockUnrated) {
+                check(access == if (blockAfterMove) "BLOCKED" else "ALLOWED") { "move=$move 公開後の視聴制限=$access" }
+                if (blockAfterMove) {
                     val blocked = ReflectionHelpers.getField<TvContentRating>(session, "lastBlockedRating")
                     check(blocked == TvContentRating.UNRATED)
                 }
@@ -766,6 +839,7 @@ class LiveProgramTuneTest {
     private fun seedScheduleRating(
         provider: ChannelOnlyProvider,
         event: AribEvent,
+        rowId: Long = 1001L,
     ) {
         val record =
             ProgramRecord(
@@ -780,7 +854,7 @@ class LiveProgramTuneTest {
                 casFactsCanonicalJson = testCasFacts(false),
             )
         val encoded = ProviderDataBridge.buildProgramProviderData(record) as ProviderDataBridge.Success
-        provider.programRows[1001L] =
+        provider.programRows[rowId] =
             ContentValues().apply {
                 put(TvContract.Programs.COLUMN_CHANNEL_ID, 2L)
                 put(TvContract.Programs.COLUMN_EVENT_ID, event.eventId)
@@ -794,9 +868,10 @@ class LiveProgramTuneTest {
     private fun verifyShorteningControls(
         context: Context,
         original: AribEvent,
-        shortened: AribEvent,
+        snapshot: ProgramPublishSnapshot,
     ) {
-        val resolver = CurrentProgramRatingResolver(context)
+        val shortened = snapshot.events.single()
+        val resolver = CurrentProgramRatingResolver(context, "shortened-rating")
         val profile = AribRatingMapper.BroadcastProfile.BS_CS
         val current =
             resolver.resolveDetailed(TvContract.buildChannelUri(2L), original.serviceKey, emptyList(), profile)
@@ -807,18 +882,22 @@ class LiveProgramTuneTest {
             listOf(
                 shortened.copy(eventId = shortened.eventId + 1),
                 shortened.copy(serviceKey = ServiceKey(4, 2, 1)),
-                shortened.copy(startTimeMillis = shortened.startTimeMillis - 86_400_000L),
+                original.copy(startTimeMillis = original.startTimeMillis - 90_000_000L),
                 shortened.copy(timingState = com.maleicacid.tvinput.aribsi.EitTimingState.UNDEFINED_TIME),
                 shortened.copy(source = shortened.source.copy(tableId = 0x58)),
             )
-        check(resolver.unpublishedScheduleRating(stored, emptyList(), profile) == null)
+        val channelUri = TvContract.buildChannelUri(2L)
+
+        fun pendingFor(events: List<AribEvent>) =
+            resolver.unpublishedScheduleRating(stored, snapshot.copy(events = events), profile, channelUri = channelUri)
+        check(pendingFor(emptyList()) == null)
         val originalEnd = original.startTimeMillis + original.durationMillis
-        check(!stored.shortenedBy(listOf(original), originalEnd))
+        check(stored.movedOutsideCurrentTime(listOf(original), originalEnd) == null)
         unrelated.forEach {
-            check(resolver.unpublishedScheduleRating(stored, listOf(it), profile) == null)
+            check(pendingFor(listOf(it)) == null)
         }
         val storedPf = stored.copy(providerTableId = 0x4e)
-        check(resolver.unpublishedScheduleRating(storedPf, listOf(shortened), profile) == null)
+        check(resolver.unpublishedScheduleRating(storedPf, snapshot, profile, channelUri = channelUri) == null)
     }
 
     private fun seedOverlappingFuturePf(
@@ -2112,7 +2191,8 @@ class LiveProgramTuneTest {
                     val row =
                         ContentValues(program).apply {
                             put(TvContract.Programs._ID, id)
-                            put(TvContract.Programs.COLUMN_PACKAGE_NAME, checkNotNull(context).packageName)
+                            val owner = getAsString(TvContract.Programs.COLUMN_PACKAGE_NAME)
+                            put(TvContract.Programs.COLUMN_PACKAGE_NAME, owner ?: checkNotNull(context).packageName)
                         }
                     addRow(projection.map(row::get).toTypedArray())
                 }
@@ -2139,7 +2219,8 @@ class LiveProgramTuneTest {
             }
             lastVideoWidth = program.getAsInteger(TvContract.Programs.COLUMN_VIDEO_WIDTH)
             videoWidthsByEvent[program.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID)] = lastVideoWidth
-            val id = 1000L + writtenChannelIds.size
+            val next = 1000L + writtenChannelIds.size
+            val id = if (trackProgramRows) maxOf(next, (programRows.keys.maxOrNull() ?: 1000L) + 1L) else next
             if (trackProgramRows) programRows[id] = ContentValues(program)
             if (trackBatchRows) {
                 batchRows[id] = checkNotNull(program.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA))

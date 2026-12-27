@@ -471,14 +471,12 @@ class TvProviderWriter private constructor(
                 } else {
                     val guardStart =
                         sortedPrograms.minOf { (program, _) ->
-                            runCatching { Math.subtractExact(program.startTimeMillis, EVENT_ID_REUSE_GUARD_MS) }
-                                .getOrDefault(Long.MIN_VALUE)
+                            reuseGuardStart(program.startTimeMillis)
                         }
                     val guardEnd =
                         sortedPrograms.maxOf { (program, _) ->
                             val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
-                            runCatching { Math.addExact(programEnd, EVENT_ID_REUSE_GUARD_MS) }
-                                .getOrDefault(Long.MAX_VALUE)
+                            reuseGuardEnd(programEnd)
                         }
                     val queryStartedAtNs = System.nanoTime()
                     val indexResult = channelStore.indexExistingProgramEntriesForWindow(channelId, guardStart, guardEnd)
@@ -498,77 +496,17 @@ class TvProviderWriter private constructor(
                     val values: ContentValues,
                     val existingId: Long?,
                 )
-                val incomingPf =
-                    sortedPrograms.map { it.first }.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
-                val pfKeys = incomingPf.associate { it.eventId to programIdentity(it) }
-
-                fun matchingExistingEntry(
-                    program: ProgramRecord,
-                    key: String,
-                ): ExistingProgramIndexEntry? {
-                    val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
-                    val guardStart =
-                        runCatching { Math.subtractExact(program.startTimeMillis, EVENT_ID_REUSE_GUARD_MS) }
-                            .getOrDefault(Long.MIN_VALUE)
-                    val guardEnd =
-                        runCatching { Math.addExact(programEnd, EVENT_ID_REUSE_GUARD_MS) }
-                            .getOrDefault(Long.MAX_VALUE)
-                    return existingPrograms[key]
-                        .orEmpty()
-                        .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
-                        .maxByOrNull { it.programId }
-                }
-                val existingPfRows =
-                    existingPrograms.flatMap { (key, entries) ->
-                        entries.filter { entry ->
-                            !service.pfNotBroadcast && entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                serviceWindows.none { window ->
-                                    window.deletionAuthoritative && key !in window.validProgramKeys &&
-                                        entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
-                                }
-                        }
-                    }
-
-                fun blockedByPf(
-                    program: ProgramRecord,
-                    existingEntry: ExistingProgramIndexEntry?,
-                    rows: List<ExistingProgramIndexEntry>,
-                ): Boolean {
-                    val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
-                    return rows.any { row ->
-                        row.sourceTableId < program.source.tableId &&
-                            (
-                                row.programId == existingEntry?.programId ||
-                                    (row.startTimeMillis < programEnd && program.startTimeMillis < row.endTimeMillis)
-                            )
-                    } ||
-                        incomingPf.any { other ->
-                            other.source.tableId < program.source.tableId && other.startTimeMillis < programEnd &&
-                                program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(other))
-                        }
-                }
-
-                // 同じ公開で更新できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
-                val replacedPfRowIds =
-                    incomingPf
-                        .mapNotNull { program ->
-                            val entry = matchingExistingEntry(program, pfKeys.getValue(program.eventId)) ?: return@mapNotNull null
-                            entry
-                                .takeIf {
-                                    it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
-                                        !blockedByPf(program, entry, existingPfRows)
-                                }?.programId
-                        }.toSet()
-                val pfRows = existingPfRows.filterNot { it.programId in replacedPfRowIds }
+                val selection =
+                    ProgramWriteSelection(sortedPrograms.map { it.first }, existingPrograms, serviceWindows, service.pfNotBroadcast)
                 val publicationKeys = linkedSetOf<String>()
                 val writes =
                     sortedPrograms.mapNotNull { (program, values) ->
-                        val key = pfKeys[program.eventId] ?: programIdentity(program)
+                        val key = selection.keyOf(program)
                         if (!publicationKeys.add(key)) {
                             failures += Diagnostic(serviceKey, "program-batch", "同一publication内に重複program keyがあります key=$key")
                             return@mapNotNull null
                         }
-                        val existingEntry = matchingExistingEntry(program, key)
+                        val existingEntry = selection.matchingExistingEntry(program)
                         val sameOccurrence = existingEntry?.takeIf { it.startTimeMillis == program.startTimeMillis }
                         if (videoOnly) {
                             // 行の作成・削除はEIT公開が担う。映像属性だけで旧行を再生成しない。
@@ -586,7 +524,7 @@ class TvProviderWriter private constructor(
                             }
                             return@mapNotNull PendingWrite(video, sameOccurrence.programId)
                         }
-                        val blocked = blockedByPf(program, existingEntry, pfRows)
+                        val blocked = selection.blockedByPf(program, existingEntry)
                         val hasExtended =
                             program.descriptors.extendedTexts.isNotEmpty() || program.descriptors.extendedItems.isNotEmpty() ||
                                 program.observedScheduleDetails.values.any {
@@ -986,6 +924,118 @@ class TvProviderWriter private constructor(
         }
     }
 
+    // 公開処理と公開前の視聴制限判定で、同じProgram行選択・p/f優先規則を使う。
+    private inner class ProgramWriteSelection(
+        programs: List<ProgramRecord>,
+        private val existingPrograms: Map<String, List<ExistingProgramIndexEntry>>,
+        serviceWindows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
+        pfNotBroadcast: Boolean,
+    ) {
+        private val incomingPf =
+            programs.filter { it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER }
+        private val pfKeys = incomingPf.associate { it.eventId to programIdentity(it) }
+
+        fun matchingExistingEntry(program: ProgramRecord): ExistingProgramIndexEntry? {
+            val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
+            val guardStart = reuseGuardStart(program.startTimeMillis)
+            val guardEnd = reuseGuardEnd(programEnd)
+            return existingPrograms[keyOf(program)]
+                .orEmpty()
+                .filter { it.endTimeMillis > guardStart && it.startTimeMillis < guardEnd }
+                .maxByOrNull { it.programId }
+        }
+
+        private val existingPfRows =
+            existingPrograms.flatMap { (key, entries) ->
+                entries.filter { entry ->
+                    !pfNotBroadcast && entry.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                        serviceWindows.none { window ->
+                            window.deletionAuthoritative && key !in window.validProgramKeys &&
+                                entry.startTimeMillis < window.windowEndMs && window.windowStartMs < entry.endTimeMillis
+                        }
+                }
+            }
+
+        private fun blockedByPf(
+            program: ProgramRecord,
+            existingEntry: ExistingProgramIndexEntry?,
+            rows: List<ExistingProgramIndexEntry>,
+        ): Boolean {
+            val programEnd = checkNotNull(checkedProgramEndTimeMillis(program))
+            return rows.any { row ->
+                row.sourceTableId < program.source.tableId &&
+                    (
+                        row.programId == existingEntry?.programId ||
+                            (row.startTimeMillis < programEnd && program.startTimeMillis < row.endTimeMillis)
+                    )
+            } ||
+                incomingPf.any { other ->
+                    other.source.tableId < program.source.tableId && other.startTimeMillis < programEnd &&
+                        program.startTimeMillis < checkNotNull(checkedProgramEndTimeMillis(other))
+                }
+        }
+
+        // 同じ公開で更新できる既存p/f行だけ、旧区間の保護から外す。上位p/fが妨げる行は保持する。
+        private val replacedPfRowIds =
+            incomingPf
+                .mapNotNull { program ->
+                    val entry = matchingExistingEntry(program) ?: return@mapNotNull null
+                    entry
+                        .takeIf {
+                            it.sourceTableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER &&
+                                !blockedByPf(program, entry, existingPfRows)
+                        }?.programId
+                }.toSet()
+        private val pfRows = existingPfRows.filterNot { it.programId in replacedPfRowIds }
+
+        fun keyOf(program: ProgramRecord): String = pfKeys[program.eventId] ?: programIdentity(program)
+
+        fun blockedByPf(
+            program: ProgramRecord,
+            existingEntry: ExistingProgramIndexEntry?,
+        ): Boolean = blockedByPf(program, existingEntry, pfRows)
+    }
+
+    // 公開前の観測失敗・更新対象外を発生点で区別する。
+    @Suppress("ReturnCount", "MaxLineLength")
+    internal fun scheduleUpdateTarget(
+        channelId: Long,
+        candidate: ProgramRecord,
+        programs: List<ProgramRecord>,
+        windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
+        pfNotBroadcast: Boolean,
+    ): Result<Long?> {
+        val indexed = existingProgramChannels(setOf(candidate.serviceKey), programs)
+        if (indexed is ExistingProgramChannelsResult.Failure) {
+            return Result.failure(IllegalStateException(indexed.diagnostics.toString()))
+        }
+        val channels = indexed as ExistingProgramChannelsResult.Success
+        if (channels.channelIds[candidate.serviceKey] != channelId) return Result.success(null)
+        val prepared =
+            prepareProgramPublication(
+                programs,
+                windows,
+                indexedChannels = channels,
+                pfNotBroadcast = if (pfNotBroadcast) setOf(candidate.serviceKey) else emptySet(),
+            ).services.singleOrNull() ?: return Result.success(null)
+        val sorted = prepared.programs.map { it.first }.sortedBy { it.startTimeMillis }
+        val program =
+            sorted.firstOrNull {
+                it.eventId == candidate.eventId && it.startTimeMillis == candidate.startTimeMillis &&
+                    it.source == candidate.source
+            } ?: return Result.success(null)
+        val start = sorted.minOf { reuseGuardStart(it.startTimeMillis) }
+        val end = sorted.maxOf { reuseGuardEnd(checkNotNull(checkedProgramEndTimeMillis(it))) }
+        return channelStore.indexExistingProgramEntriesForWindow(channelId, start, end).mapCatching { existing ->
+            val selection = ProgramWriteSelection(sorted, existing, prepared.windows, prepared.pfNotBroadcast)
+            if (sorted.distinctBy(selection::keyOf).size != sorted.size) {
+                null
+            } else {
+                selection.matchingExistingEntry(program)?.takeUnless { selection.blockedByPf(program, it) }?.programId
+            }
+        }
+    }
+
     private fun hasAuthoritativeOptionalColumnSnapshot(
         program: ProgramRecord,
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
@@ -1060,6 +1110,13 @@ class TvProviderWriter private constructor(
          */
         const val PROGRAM_KEY_FIELD = "programKey"
         internal const val EVENT_ID_REUSE_GUARD_MS = 24L * 60L * 60L * 1_000L
+
+        internal fun reuseGuardStart(start: Long): Long =
+            runCatching { Math.subtractExact(start, EVENT_ID_REUSE_GUARD_MS) }.getOrDefault(Long.MIN_VALUE)
+
+        internal fun reuseGuardEnd(end: Long): Long =
+            runCatching { Math.addExact(end, EVENT_ID_REUSE_GUARD_MS) }.getOrDefault(Long.MAX_VALUE)
+
         private const val INITIAL_BROWSABLE_PENDING = 1L
         const val COLUMN_SCRAMBLED = "scrambled"
         const val COLUMN_SERIES_ID = "series_id"
