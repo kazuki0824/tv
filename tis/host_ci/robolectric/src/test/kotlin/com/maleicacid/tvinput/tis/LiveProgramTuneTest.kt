@@ -1177,6 +1177,47 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun currentScheduleCorrectionRanksNewCandidateAgainstRevisedTime() {
+        for (startMinutes in listOf(-18L, -13L)) {
+            val blocked = startMinutes < -15L
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (blocked) "UNKNOWN" else "ALLOWED",
+                after = if (blocked) "BLOCKED" else "ALLOWED",
+                currentRating = if (blocked) "ISDB_18" else "ISDB_6",
+            ) { original, now ->
+                val saved = ratingEvent(original, original.eventId, now - 600_000L, now + 600_000L, 3)
+                val correctedStart = now + startMinutes * 60_000L
+                val corrected = ratingEvent(original, original.eventId, correctedStart, correctedStart + 1_200_000L, 3)
+                val incoming = ratingEvent(original, original.eventId + 1, now - 900_000L, now + 300_000L, 15)
+                listOf(saved to "ISDB_6") to listOf(corrected, incoming)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun lowerPfOtherDoesNotKeepAccessPending() {
+        for (startMinutes in listOf(-15L, -5L)) {
+            val blocked = startMinutes > -10L
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (blocked) "UNKNOWN" else "ALLOWED",
+                after = if (blocked) "BLOCKED" else "ALLOWED",
+                currentRating = if (blocked) "ISDB_18" else "ISDB_6",
+            ) { original, now ->
+                val saved =
+                    ratingEvent(original, original.eventId, now - 600_000L, now + 600_000L, 3)
+                        .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+                val start = now + startMinutes * 60_000L
+                val incoming =
+                    ratingEvent(original, original.eventId + 1, start, start + 1_200_000L, 15)
+                        .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+                listOf(saved to "ISDB_6") to listOf(incoming)
+            }
+        }
+    }
+
     private fun ratingEvent(
         original: AribEvent,
         eventId: Int,
@@ -2020,6 +2061,120 @@ class LiveProgramTuneTest {
             completeInFlightDeletion(rangesBeforeB, listOf(60L, 80L))
         }
 
+    @Test(timeout = 30_000)
+    fun inFlightDisjointRepeatRetriesCurrentAfterOldFailure() = verifyDisjointRepeat(failOld = true)
+
+    @Test(timeout = 30_000)
+    fun inFlightDisjointRepeatDoesNotReviveCommittedOldWindow() = verifyDisjointRepeat(failOld = false)
+
+    // 同版再提出の旧・現版区間と各Provider行を一続きで比較する。
+    @Suppress("LongMethod")
+    private fun verifyDisjointRepeat(failOld: Boolean) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("disjoint-repeat").apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, "disjoint-repeat", AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val sample = full.programs.events.single { it.serviceKey == key }
+        val source = AribProgramSource(tableId = 0x4e, version = 2, lastSectionNumber = 1)
+        val start = 1_700_000_000_000L
+        val currentEvent = windowEvent(sample, source, 106, start, 120 until 140)
+        val valid = listOf(checkNotNull(currentEvent.stableIdentity))
+        val old = start to start + 20 * 60_000L
+        val current = start + 120 * 60_000L to start + 140 * 60_000L
+        val windows =
+            listOf(
+                AribEpgUpdateWindow(
+                    serviceKey = key,
+                    windowStartMillis = old.first,
+                    windowEndMillis = old.second,
+                    validProgramStableIdentities = valid,
+                    deletionAuthoritative = true,
+                    currentVersionBounds = emptyList(),
+                    previousVersionBoundsByPid = mapOf(TsPid.EIT to listOf(old)),
+                ),
+                AribEpgUpdateWindow(
+                    serviceKey = key,
+                    windowStartMillis = current.first,
+                    windowEndMillis = current.second,
+                    validProgramStableIdentities = valid,
+                    deletionAuthoritative = true,
+                ),
+            )
+        val instance =
+            com.maleicacid.tvinput.aribsi.EitInstanceState(
+                key,
+                0x4e,
+                2,
+                true,
+                1,
+                listOf(0, 1),
+                emptyList(),
+                listOf(0, 1),
+                true,
+                false,
+            )
+        val snapshot =
+            full.programs.copy(
+                events = listOf(currentEvent),
+                updateWindows = windows,
+                eitInstances = listOf(instance),
+                authoritativeProgramKeysByService = mapOf(key to valid.toSet()),
+            )
+        val input =
+            LiveProgramPublisher.Input(
+                snapshot,
+                key,
+                AribRatingMapper.BroadcastProfile.UNRESOLVED,
+                com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                    .evaluateLive(full, key),
+                emptyMap(),
+            )
+        seedScheduleRating(provider, windowEvent(sample, source, 103, start, 0 until 20), 1101L)
+        seedScheduleRating(provider, windowEvent(sample, source, 104, start, 60 until 80), 1102L)
+        seedScheduleRating(provider, windowEvent(sample, source, 105, start, 120 until 140), 1103L)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        provider.beforeDelete = {
+            when (attempts.incrementAndGet()) {
+                1 -> {
+                    entered.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                    if (failOld) error("旧区間の削除失敗")
+                }
+
+                2 -> {
+                    // 照会済みの現在区間に別セッションが書いた別IDの行を再提出時に削除する。
+                    seedScheduleRating(provider, windowEvent(sample, source, 107, start, 120 until 140), 1201L)
+                    if (!failOld) {
+                        seedScheduleRating(provider, windowEvent(sample, source, 108, start, 0 until 20), 1202L)
+                    }
+                }
+            }
+        }
+        try {
+            publisher.submit(input)
+            check(entered.await(5, TimeUnit.SECONDS))
+            publisher.submit(input)
+            resume.countDown()
+            awaitLivePublication()
+            check(provider.ranges.take(2) == listOf(20L, 140L))
+            val expectedRetry = if (failOld) listOf(20L, 140L) else listOf(140L)
+            check(provider.ranges.drop(2).sorted() == expectedRetry)
+            check(1101L !in provider.programRows && 1103L !in provider.programRows && 1201L !in provider.programRows)
+            check(1102L in provider.programRows)
+            check(provider.programRows.values.any { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 106 })
+            check((1202L in provider.programRows) == !failOld)
+            check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
+        } finally {
+            resume.countDown()
+            publisher.reset()
+        }
+    }
+
     // 保留・公開と削除後の同じProvider行を一続きで確認する。
     @Suppress("LongMethod")
     private fun verifySeparateDeletionWindows(
@@ -2631,6 +2786,10 @@ class LiveProgramTuneTest {
                     obsoleteQueries++
                     requireNotNull(uri.getQueryParameter("start_time"))
                     requireNotNull(uri.getQueryParameter("end_time"))
+                    if (trackProgramRows) {
+                        val end = requireNotNull(uri.getQueryParameter("end_time")).toLong()
+                        ranges += (end - 1_700_000_000_000L) / 60_000L
+                    }
                     if (trackBatchRows) {
                         return MatrixCursor(projection.toList().toTypedArray()).apply {
                             batchRows.forEach { (id, bytes) ->
@@ -2798,7 +2957,10 @@ class LiveProgramTuneTest {
                 } else {
                     null
                 }
-            if (tracked != null) return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
+            if (tracked != null) {
+                beforeDelete()
+                return if (tracked.remove(ContentUris.parseId(uri)) != null) 1 else 0
+            }
             check(retainOldProgram && uri.lastPathSegment == "1002")
             beforeDelete()
             saved = null

@@ -195,6 +195,7 @@ class CurrentProgramRatingResolver internal constructor(
             events: List<AribEvent>,
             nowMillis: Long,
             allowPf: Boolean = true,
+            incomingCandidates: List<AribEvent> = emptyList(),
         ): AribEvent? {
             val previousStart = startTimeMillis
             val previousEnd = endTimeMillis
@@ -216,10 +217,27 @@ class CurrentProgramRatingResolver internal constructor(
                 val losesPriority =
                     providerProgramId != null &&
                         competingProviderRow?.precedes(event.startTimeMillis, end, providerProgramId) == true
+                val timingChanged = event.startTimeMillis != previousStart || end != previousEnd
+                val competesWithIncoming =
+                    timingChanged && correctedOrderMayLoseToIncoming(event, end, incomingCandidates)
                 nowMillis in previousStart until previousEnd &&
-                    (nowMillis !in event.startTimeMillis until end || losesPriority) &&
+                    (nowMillis !in event.startTimeMillis until end || losesPriority || competesWithIncoming) &&
                     previousEnd > TvProviderWriter.reuseGuardStart(event.startTimeMillis) &&
                     previousStart < TvProviderWriter.reuseGuardEnd(end)
+            }
+        }
+
+        private fun correctedOrderMayLoseToIncoming(
+            corrected: AribEvent,
+            correctedEnd: Long,
+            incomingCandidates: List<AribEvent>,
+        ): Boolean {
+            val id = providerProgramId ?: return false
+            val order = ProviderRowOrder(corrected.startTimeMillis, correctedEnd, id)
+            return incomingCandidates.any { other ->
+                val competing = other.eventId != eventId
+                val otherEnd = runCatching { Math.addExact(other.startTimeMillis, other.durationMillis) }.getOrNull()
+                competing && otherEnd != null && !order.precedes(other.startTimeMillis, otherEnd, null)
             }
         }
 
@@ -506,7 +524,13 @@ class CurrentProgramRatingResolver internal constructor(
             }
         val basic = latestEitCandidates(current.serviceKey, programs.events, nowMillis, ::isBasicSchedule)
         val scheduled = (pfOther.ifEmpty { basic }).firstOrNull()?.let { ratingFromEvent(it, ratingProfile) }
-        val moved = current.changesCurrentSelection(programs.events, nowMillis, authority == EitAuthority.Unconfirmed)
+        val moved =
+            current.changesCurrentSelection(
+                programs.events,
+                nowMillis,
+                authority == EitAuthority.Unconfirmed,
+                pfOther.ifEmpty { basic },
+            )
         val previewEvent =
             moved ?: pfOther.firstOrNull()
                 ?: basic.firstOrNull()?.takeIf {
