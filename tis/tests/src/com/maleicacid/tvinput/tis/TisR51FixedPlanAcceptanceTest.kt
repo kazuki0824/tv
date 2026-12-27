@@ -2453,24 +2453,18 @@ class TisR51FixedPlanAcceptanceTest {
         }
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
     @Test
     fun sectionShortReadIsDiagnosticAndNotIngest() {
         check(
-            SectionFilterPolicy.readDecision(expected = 64, actual = 64, sourceIsCurrent = true) == SectionFilterPolicy.ReadDecision.INGEST,
+            SectionFilterPolicy.readDecision(expected = 64, actual = 64) == SectionFilterPolicy.ReadDecision.INGEST,
         )
         check(
-            SectionFilterPolicy.readDecision(expected = 64, actual = 12, sourceIsCurrent = true) ==
+            SectionFilterPolicy.readDecision(expected = 64, actual = 12) ==
                 SectionFilterPolicy.ReadDecision.SHORT_READ,
         )
         check(
-            SectionFilterPolicy.readDecision(expected = 64, actual = 0, sourceIsCurrent = true) ==
+            SectionFilterPolicy.readDecision(expected = 64, actual = 0) ==
                 SectionFilterPolicy.ReadDecision.READ_ERROR,
-        )
-        check(
-            SectionFilterPolicy.readDecision(expected = 64, actual = 64, sourceIsCurrent = false) ==
-                SectionFilterPolicy.ReadDecision.STALE_SOURCE,
         )
     }
 

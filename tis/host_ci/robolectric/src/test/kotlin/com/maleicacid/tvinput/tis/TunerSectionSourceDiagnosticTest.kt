@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
@@ -18,6 +19,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -47,6 +49,24 @@ class TunerSectionSourceDiagnosticTest {
     @Test
     fun oldGenerationCannotIncrementInputDeliveryLoss() = checkDeliveryLoss(retune = true)
 
+    @Test
+    fun queuedSdkDeliveryFromReplacedFilterCannotReachSi() = checkQueuedSdkDelivery(retune = false)
+
+    @Test
+    fun queuedSdkDeliveryFromOldGenerationCannotReachSi() = checkQueuedSdkDelivery(retune = true)
+
+    private fun checkQueuedSdkDelivery(retune: Boolean) {
+        Fixture(retune).use { fixture ->
+            fixture.replaceAfterQueuedSdkDelivery(retune)
+            fixture.awaitData()
+            check("sdtActualRead=0" in fixture.ingest.sdtDeliveryDiagnostic())
+            check(fixture.ingest.inputDeliveryLossCount == 0)
+            fixture.sdkCurrentDelivery()
+            fixture.awaitData()
+            check("sdtActualRead=1" in fixture.ingest.sdtDeliveryDiagnostic())
+        }
+    }
+
     private fun checkEvents(retune: Boolean) {
         Fixture(retune).use { fixture ->
             fixture.event(fixture.stale, 0L)
@@ -75,9 +95,17 @@ class TunerSectionSourceDiagnosticTest {
                 fixture.deliver(fixture.current)
                 fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
                 check(fixture.ingest.inputDeliveryLossCount == 1)
+                for (read in listOf(-1, 0, 20)) fixture.deliver(fixture.current, read, expected = 40)
+                fixture.executor.submitControl {}.get(5, TimeUnit.SECONDS)
+                check(fixture.ingest.inputDeliveryLossCount == 4)
+                fixture.checkReadCounts(errors = 2, short = 1)
             } finally {
                 slots.release(permits)
             }
+            for (read in listOf(-1, 0, 20)) fixture.deliver(fixture.current, read, expected = 40)
+            fixture.awaitData()
+            check(fixture.ingest.inputDeliveryLossCount == 4)
+            fixture.checkReadCounts(errors = 4, short = 2)
         }
     }
 
@@ -121,6 +149,47 @@ class TunerSectionSourceDiagnosticTest {
             check((stale.generation != current.generation) == retune)
         }
 
+        fun replaceAfterQueuedSdkDelivery(retune: Boolean) {
+            executor
+                .submitControl {
+                    val queuedBefore = executor.queue.size
+                    sdkDelivery(source())
+                    check(executor.queue.size == queuedBefore + 1)
+                    if (retune) {
+                        val candidate =
+                            ScanCandidate(
+                                ChannelRecord.DELIVERY_SYSTEM_ISDB_T,
+                                FrequencyHz(473_142_857L),
+                                displayChannel = "13",
+                            )
+                        check(controller.tuneForScan(candidate).success)
+                    } else {
+                        controller.closeSectionFilter(pid)
+                        check(controller.openSectionFilter(pid).isOpen)
+                    }
+                }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun sdkCurrentDelivery() = sdkDelivery(source())
+
+        private fun sdkDelivery(source: Source) {
+            val bytes = byteArrayOf(0x42, 0, 0)
+            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(source.filter).offer(bytes)
+            val event =
+                ReflectionHelpers.callConstructor(
+                    SectionEvent::class.java,
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, bytes.size.toLong()),
+                )
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                source.filter,
+                "onFilterEvent",
+                ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+            )
+        }
+
         private fun source(): Source {
             val filters = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
             val handles =
@@ -147,8 +216,23 @@ class TunerSectionSourceDiagnosticTest {
             invoke("handleSectionFilterEvent", source.filter, event, source.handle)
         }
 
-        fun deliver(source: Source) {
-            invoke("deliverSectionRead", source.filter, byteArrayOf(0x42), 1, source.handle)
+        fun deliver(
+            source: Source,
+            read: Int = 1,
+            expected: Int = 1,
+        ) {
+            val data = ByteArray(expected).apply { this[0] = 0x42 }
+            invoke("deliverSectionRead", source.filter, data, read, source.handle)
+        }
+
+        fun checkReadCounts(
+            errors: Int,
+            short: Int,
+        ) {
+            val errorCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
+            val shortCounts = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionShortReadCounters")
+            check(errorCounts[pid] == errors)
+            check(shortCounts[pid] == short)
         }
 
         private fun invoke(
