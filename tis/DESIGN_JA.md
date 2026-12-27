@@ -695,7 +695,7 @@ provider-data の soft limit / hard limit、診断情報・長文補助情報の
 
 TIS の PSI/SI section path は allocation 前に `SectionEvent.dataLength` を検証する。`MAX_SECTION_BYTES` は 4096 bytes とし、`dataLength` が 1..4096 の範囲にある場合だけ ByteArray 確保と `AribSiEngine` / CAS / Program publish への投入を許可する。section read size 不一致、0 length、負値相当、4096 bytes 超過は parser に渡さず診断カウンターに記録する。
 
-SIの性能診断は既存のAribSiEngine lockの取得待ち、保持時間、typed JNI呼出し時間を区別する。ECM用途で取得・再利用を要求したFilterについて、既存controllerへの受付／拒否と、現行PID集合の配送判断を通ったECM処理の始終を観測する。これらは診断のみとし、lock・受付枠・配送順・CAS状態は変更しない。診断に生section、鍵、不透明token等を含めない。
+SIの性能診断は既存のAribSiEngine lockの取得待ち、保持時間、typed JNI呼出し時間を区別する。現行ECM登録を既存Filter handleの診断用途へ投影し、既存controllerへの受付／拒否と、現行PID集合の配送判断を通ったECM処理の始終を観測する。初回start内の通知だけは取得用途を使用し、動的PID更新の成否が確定した時点で現行登録と照合する。同じPIDの別用途からECMへ登録された場合もECM診断へ接続し、ECM登録の解除後は別用途の受付をECMと記録しない。これらは診断のみとし、lock・受付枠・配送順・CAS状態は変更しない。診断に生section、鍵、不透明token等を含めない。
 
 ### transaction DTO API
 

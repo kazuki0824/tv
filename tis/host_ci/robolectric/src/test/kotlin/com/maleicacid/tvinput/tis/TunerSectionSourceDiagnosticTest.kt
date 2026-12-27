@@ -162,6 +162,37 @@ class TunerSectionSourceDiagnosticTest {
         }
     }
 
+    @Test
+    fun sdkEcmAdmissionAndCompletionFollowCurrentCasRoles() {
+        Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
+            val pid = TsPid(0x123)
+            val bridge = DiagnosticCasBridge()
+            fixture.configureCasBridge(bridge)
+            ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+            var ecmCalls = 0
+            var emmCalls = 0
+            for ((ecm, emm) in listOf(false to true, true to true, true to false, false to true, true to true)) {
+                val source = fixture.updateCasRoles(pid, ecm, emm)
+                ShadowLog.clear()
+                fixture.sdkEcmDelivery(source)
+                fixture.awaitData()
+                if (ecm) {
+                    ecmCalls++
+                    val logs = ecmLogs()
+                    check(logs.size == 2)
+                    val receipt = logs.single { it.startsWith("ECM_FILTER_DELIVERY ") }
+                    val processed = logs.single { it.startsWith("ECM_DISPATCH_COMPLETE ") }
+                    check("accepted=true readStatus=INGEST" in receipt)
+                    check(timestamp(receipt, "readNs") == timestamp(processed, "readNs"))
+                } else {
+                    check(ecmLogs().isEmpty())
+                }
+                if (emm) emmCalls++
+                check(bridge.calls == ecmCalls && bridge.emmCalls == emmCalls)
+            }
+        }
+    }
+
     private fun verifyEcmLogs(generation: Long) {
         val logs = ecmLogs()
         check(logs.size == 7)
@@ -200,12 +231,16 @@ class TunerSectionSourceDiagnosticTest {
         CasController.MediaCasBridge,
         CasController.MediaCasSessionBridge {
         var calls = 0
+        var emmCalls = 0
 
         override fun setPrivateData(privateData: ByteArray): Result<Unit> = Result.success(Unit)
 
         override fun openSession(): Result<CasController.MediaCasSessionBridge> = Result.success(this)
 
-        override fun processEmm(section: ByteArray): Result<Unit> = Result.success(Unit)
+        override fun processEmm(section: ByteArray): Result<Unit> {
+            emmCalls++
+            return Result.success(Unit)
+        }
 
         override fun processEcm(section: ByteArray): Result<EcmProcessResult> {
             calls++
@@ -429,10 +464,9 @@ class TunerSectionSourceDiagnosticTest {
             return source(pid)
         }
 
-        fun configureEcm(
-            pid: TsPid,
-            bridge: DiagnosticCasBridge,
-        ): Source {
+        fun sdkEcmDelivery(source: Source) = sdkEvent(source, 1, byteArrayOf(0x82.toByte()))
+
+        fun configureCasBridge(bridge: DiagnosticCasBridge) {
             val cas =
                 CasController(
                     mediaCasFactory =
@@ -441,16 +475,31 @@ class TunerSectionSourceDiagnosticTest {
                         },
                 )
             controller.setCasController(cas)
+        }
+
+        fun configureEcm(
+            pid: TsPid,
+            bridge: DiagnosticCasBridge,
+        ): Source {
+            configureCasBridge(bridge)
+            return updateCasRoles(pid, ecm = true, emm = false)
+        }
+
+        fun updateCasRoles(pid: TsPid, ecm: Boolean, emm: Boolean): Source {
             val service = ServiceKey(4, 16625, 101)
-            val metadata = CaMetadata(service, 5, pid, null, null, byteArrayOf(), CaMetadataSource.PROGRAM)
+            val metadata = buildList {
+                if (ecm) add(CaMetadata(service, 5, pid, null, null, byteArrayOf(), CaMetadataSource.PROGRAM))
+                if (emm) add(CaMetadata(null, 5, null, pid, null, byteArrayOf(), CaMetadataSource.CAT))
+            }
             val result =
                 controller.updateCasMetadataAndFilters(
-                    listOf(metadata),
+                    metadata,
                     emptySet(),
                     controller.currentGeneration(),
                     casDecisionReady = true,
                 )
-            check(checkNotNull(result).ecmPids == setOf(pid))
+            check(checkNotNull(result).ecmPids == if (ecm) setOf(pid) else emptySet())
+            check(result.emmPids == if (emm) setOf(pid) else emptySet())
             check(result.diagnostics.isEmpty())
             return source(pid)
         }

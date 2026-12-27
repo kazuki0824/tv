@@ -176,8 +176,8 @@ class TunerController(
         override val pid: TsPid,
         private val artifacts: MutableList<SectionFilterArtifact>,
         val generation: Long,
-        // ECMとして取得・再利用された既存handleの診断上の用途。配送判断には使用しない。
-        @Volatile var openedForEcm: Boolean = false,
+        // 現行ECM登録の診断用投影。初回start内の通知だけは取得用途で初期化し、配送判断には使用しない。
+        @Volatile var ecmDiagnosticRole: Boolean = false,
     ) : SectionFilterHandle {
         @Volatile private var closing = false
         val isStale: Boolean get() = closing || generation != tuneGeneration
@@ -1536,7 +1536,7 @@ class TunerController(
                 createSectionFilter(pid, generation, retryableOpenDenial = retryableOpenDenial, openedForEcm = openedForEcm)
             }
         // 既存PIDを引き継ぐ場合にも、ECM用途で要求されたhandleであることを診断へ投影する。
-        if (openedForEcm && handle is TunerSectionFilterHandle) handle.openedForEcm = true
+        if (openedForEcm && handle is TunerSectionFilterHandle) handle.ecmDiagnosticRole = true
         return handle
     }
 
@@ -1846,7 +1846,7 @@ class TunerController(
         }
 
     private fun ecmReadTimestamp(handle: TunerSectionFilterHandle): Long? =
-        if (handle.openedForEcm && tvInputSessionId != null && Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
+        if (handle.ecmDiagnosticRole && tvInputSessionId != null && Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
             System.nanoTime()
         } else {
             null
@@ -2143,6 +2143,11 @@ class TunerController(
         } catch (failure: SectionOpenDenied) {
             otherDenials.forEach(failure::addSuppressed)
             throw failure
+        } finally {
+            // 更新完了時（途中失敗も含む）の実配送集合を、既存handleの診断用途へ反映する。
+            sectionFilterHandles.values.filterIsInstance<TunerSectionFilterHandle>().forEach { handle ->
+                handle.ecmDiagnosticRole = handle.pid in dynamicEcmPids && handle.isOpen
+            }
         }
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT || optionalSatelliteEit) {
             if (releasedFilter) failedEitPids.removeAll(sectionPidsDeniedByTuner)

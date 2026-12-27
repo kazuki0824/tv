@@ -1,3 +1,7 @@
+# 2026-12-27 ECM診断の用途を現行PID登録へ同期
+
+- 既存FilterのECM診断用途を動的PID登録の更新結果から同期し、用途の追加・解除と受付／処理完了の照合を維持する。受付容量・CAS配送・Filter寿命は変更しない。SDK callbackでECM/EMMの用途遷移を照合する。
+
 # 2026-12-27 不採用のp/f otherでも同一放送回の明示評価を維持
 
 - 保存現在行が変わらない場合の既存評価保持をp/f otherにも適用し、p/f actual優先と別放送回除外を維持する。実SI JNIとWriterで6条件を確認するSDK試験を追加し、LiveProgramTuneTestのCI件数を49→50件に更新。
