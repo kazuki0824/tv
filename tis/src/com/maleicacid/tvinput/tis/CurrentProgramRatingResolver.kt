@@ -603,11 +603,12 @@ class CurrentProgramRatingResolver internal constructor(
         return when {
             winners.isEmpty() -> {
                 // 別放送回の下位行が保存されても、現在行が変わらなければ同一放送回の受信評価は失効しない。
-                basic
-                    .map { ratingFromEvent(it, ratingProfile) }
+                candidates
+                    .filter { event ->
+                        current.providerTableId?.let { priorityTable(it) < priorityTable(event.source.tableId) } != true
+                    }.map { ratingFromEvent(it, ratingProfile) }
                     .firstOrNull {
-                        current.sameOccurrence(it) && !current.takesPrecedenceOverSchedule(it) &&
-                            current.needsSchedulePublication(it)
+                        current.sameOccurrence(it) && current.needsSchedulePublication(it)
                     }?.let { PendingScheduleRating.Known(it) }
             }
 

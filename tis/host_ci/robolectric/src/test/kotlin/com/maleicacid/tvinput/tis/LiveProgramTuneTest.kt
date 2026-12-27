@@ -1318,8 +1318,37 @@ class LiveProgramTuneTest {
                             val id = if (sameOccurrence && index == 1) original.eventId else original.eventId + index
                             ratingEvent(original, id, start - (index - 1) * 180_000L, start + 1_620_000L, 15)
                         }
-                    val incoming = receiveScheduleRatings(events)
+                    val incoming = receiveRatingEvents(events)
                     listOf(saved to "ISDB_6", future to "ISDB_6") to incoming
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun rejectedPfOtherKeepsOnlyEligibleSameOccurrenceRating() {
+        for (storedTable in listOf(0x4f, 0x4e, 0x50)) {
+            for (sameOccurrence in listOf(true, false)) {
+                val access = if (sameOccurrence && storedTable != 0x4e) "UNKNOWN" else "ALLOWED"
+                verifyCurrentRatingPublication(
+                    "ISDB_18",
+                    access,
+                    access,
+                    "ISDB_6",
+                    expectNoWrites = true,
+                ) { original, now ->
+                    val start = now / 1_000L * 1_000L - 600_000L
+                    val saved =
+                        ratingEvent(original, original.eventId, start, start + 1_200_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = storedTable)) }
+                    val future =
+                        ratingEvent(original, original.eventId + 5, start + 1_200_000L, start + 2_400_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4e)) }
+                    val id = if (sameOccurrence) original.eventId else original.eventId + 1
+                    val corrected =
+                        ratingEvent(original, id, start, start + 1_620_000L, 15)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+                    listOf(saved to "ISDB_6", future to "ISDB_6") to receiveRatingEvents(listOf(corrected))
                 }
             }
         }
@@ -1351,7 +1380,7 @@ class LiveProgramTuneTest {
                     val otherEnd = start + if (other == OtherScheduleSelection.REJECTED) 1_620_000L else 900_000L
                     val candidate = ratingEvent(original, original.eventId + 1, otherStart, otherEnd, 3)
                     val events = listOf(corrected, candidate)
-                    val incoming = receiveScheduleRatings(if (reverse) events.reversed() else events)
+                    val incoming = receiveRatingEvents(if (reverse) events.reversed() else events)
                     listOf(saved to "ISDB_6", future to "ISDB_6") to incoming
                 }
             }
@@ -1360,7 +1389,7 @@ class LiveProgramTuneTest {
 
     private enum class OtherScheduleSelection { LOWER, REJECTED, CURRENT }
 
-    private fun encodeScheduleRatingEvent(event: AribEvent): List<Int> {
+    private fun encodeRatingEvent(event: AribEvent): List<Int> {
         fun bcd(value: Int) = (value / 10 shl 4) or (value % 10)
         val local =
             java.time.Instant
@@ -1392,14 +1421,16 @@ class LiveProgramTuneTest {
         )
     }
 
-    private fun receiveScheduleRatings(events: List<AribEvent>): List<AribEvent> {
+    private fun receiveRatingEvents(events: List<AribEvent>): List<AribEvent> {
         val key = events.first().serviceKey
-        val eventLoop = events.flatMap(::encodeScheduleRatingEvent)
+        val tableId = events.first().source.tableId
+        check(events.all { it.source.tableId == tableId })
+        val eventLoop = events.flatMap(::encodeRatingEvent)
         val length = 15 + eventLoop.size
         val bytes =
             (
                 listOf(
-                    0x50,
+                    tableId,
                     0xf0 or (length shr 8),
                     length and 255,
                     key.serviceId shr 8,
@@ -1412,7 +1443,7 @@ class LiveProgramTuneTest {
                     key.originalNetworkId shr 8,
                     key.originalNetworkId and 255,
                     0,
-                    0x50,
+                    tableId,
                 ) + eventLoop + listOf(0, 0, 0, 0)
             ).map(Int::toByte).toByteArray()
         writeSectionCrc(bytes)
@@ -1420,6 +1451,7 @@ class LiveProgramTuneTest {
             engine.setDiscoveryProfile(SiDiscoveryProfile.BS)
             check(engine.ingestSection(TsPid.EIT, bytes).status == SiStatus.OK)
             engine.takeProgramPublishSnapshot().events.also { received ->
+                check(received.all { it.source.tableId == tableId })
                 val receivedTimes = received.map { it.eventId to it.startTimeMillis }.toSet()
                 check(receivedTimes == events.map { it.eventId to it.startTimeMillis }.toSet())
             }
