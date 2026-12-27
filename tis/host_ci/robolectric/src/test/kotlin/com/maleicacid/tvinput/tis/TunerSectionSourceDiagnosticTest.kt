@@ -113,9 +113,14 @@ class TunerSectionSourceDiagnosticTest {
                 ShadowLog.clear()
                 ShadowLog.setLoggable(LogTags.TIS, if (debug) Log.DEBUG else Log.INFO)
                 fixture.sdkReadFaults(source, full = false)
+                check(fixture.ingest.inputDeliveryLossCount == 2 * index) {
+                    "debug=$debug full=false losses=${fixture.ingest.inputDeliveryLossCount} expected=${2 * index}"
+                }
                 fixture.sdkReadFaults(source, full = true)
                 // 長さ不正・過大は元々配送対象外。読み取り失敗した通常長の2件だけを配送喪失に数える。
-                check(fixture.ingest.inputDeliveryLossCount == 2 * (index + 1))
+                check(fixture.ingest.inputDeliveryLossCount == 2 * (index + 1)) {
+                    "debug=$debug full=true losses=${fixture.ingest.inputDeliveryLossCount} expected=${2 * (index + 1)}"
+                }
                 fixture.checkSdkReadFaultCounts(TsPid(0x123), index + 1)
                 check(bridge.calls == 0)
                 if (debug) verifyFaultLogs() else check(ecmLogs().isEmpty())
@@ -514,6 +519,8 @@ class TunerSectionSourceDiagnosticTest {
             val finished = CountDownLatch(1)
             executor.executeData { finished.countDown() }
             check(finished.await(5, TimeUnit.SECONDS))
+            // dataのdelegate終了後に受付枠が返却されるため、その後のcontrol完了まで待つ。
+            executor.submitControl {}.get(5, TimeUnit.SECONDS)
         }
 
         fun checkCounters(expected: Int) {
