@@ -1,5 +1,6 @@
 package com.maleicacid.tvinput.tis
 
+import com.maleicacid.tvinput.aribsi.MAX_RETAINED_EPG_WINDOWS
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ProgramRecord
@@ -333,7 +334,7 @@ class ProgramPublishCoordinator(
     }
 
     private fun trimDirtyWindows() {
-        while (dirtyWindows.size > MAX_DIRTY_WINDOWS) {
+        while (dirtyWindows.size > MAX_RETAINED_EPG_WINDOWS) {
             val oldest = dirtyWindows.keys.firstOrNull() ?: return
             dirtyWindows.remove(oldest)
         }
@@ -355,7 +356,6 @@ class ProgramPublishCoordinator(
 
     companion object {
         private const val RETRY_COOLDOWN_MS: Long = 60_000L
-        private const val MAX_DIRTY_WINDOWS: Int = 512
 
         fun filterServiceKeysForMode(
             mode: ChannelScanController.PublishMode,

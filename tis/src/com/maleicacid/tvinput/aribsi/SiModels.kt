@@ -406,6 +406,9 @@ data class DescriptorDiagnostic(
     val message: String,
 )
 
+// 旧削除区間・再検証要求として保持するwindow件数の製品資源上限。
+internal const val MAX_RETAINED_EPG_WINDOWS = 512
+
 data class AribEpgUpdateWindow(
     val sectionNumber: Int = 0,
     val serviceKey: ServiceKey,

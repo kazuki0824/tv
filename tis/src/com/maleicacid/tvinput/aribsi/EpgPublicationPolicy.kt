@@ -225,6 +225,10 @@ internal class EpgPublicationPolicy {
                         sameVersion -> prior.previous
                         prior.emitted -> prior.current
                         else -> unionBounds(prior.previous + prior.current)
+                    }.let { ranges ->
+                        // 上限超過では古い削除根拠を失効させ、現版の受信事実から取り直す。
+                        // 離れた区間の結合や未受信の空白を削除根拠にしない。
+                        ranges.takeIf { it.size <= MAX_RETAINED_EPG_WINDOWS }.orEmpty()
                     }
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
                 table.pid to

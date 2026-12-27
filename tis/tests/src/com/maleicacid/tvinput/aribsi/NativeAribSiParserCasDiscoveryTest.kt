@@ -801,6 +801,74 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    @Test
+    fun unfinishedLowPfBoundsRetireOverflowedHistoryWithoutWideningDeletion() {
+        for ((updates, retainedFrom) in listOf(513 to 0, 514 to 513, 1024 to 513)) {
+            verifyHistoryWindowBound(updates, retainedFrom)
+        }
+    }
+
+    private fun verifyHistoryWindowBound(
+        updates: Int,
+        retainedFrom: Int,
+    ) {
+        NativeAribSiParser().use { parser ->
+            announcePfLayers(parser, 5)
+
+            fun emptyLow(number: Int) =
+                eitWithDescriptors(emptyList())
+                    .take(14)
+                    .toMutableList()
+                    .also {
+                        it[6] = number
+                        it[7] = 1
+                        setSectionLength(it, 0xf0)
+                    }.toIntArray()
+
+            check(parser.ingestSection(TsPid.L_EIT, section(emptyLow(0))) == SiStatus.OK)
+            var start = 0L
+            for (index in 0 until updates) {
+                val hour = index / 60
+                val minute = index % 60
+                val high =
+                    eitWithDescriptors(emptyList()).apply {
+                        this[5] = 0xc1 or ((index % 32) shl 1)
+                        this[18] = (hour / 10 shl 4) or (hour % 10)
+                        this[19] = (minute / 10 shl 4) or (minute % 10)
+                        this[21] = 0
+                        this[22] = 0
+                        this[23] = 0x30
+                    }
+                check(parser.ingestSection(TsPid.EIT, section(high)) == SiStatus.OK)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                val event = snapshot.events.single()
+                if (index == 0) start = event.startTimeMillis
+                check(event.startTimeMillis == start + index * 60_000L)
+                check(snapshot.updateWindows.isEmpty())
+                check(snapshot.authoritativeProgramKeysByService.isEmpty())
+            }
+            check(parser.ingestSection(TsPid.L_EIT, section(emptyLow(1))) == SiStatus.OK)
+            val expected =
+                (retainedFrom until updates).map { index ->
+                    val begin = start + index * 60_000L
+                    begin to begin + 30_000L
+                }
+            repeat(2) {
+                val completed = parser.takeProgramPublishSnapshot()
+                check(completed.events.size == 1)
+                check(
+                    completed.authoritativeProgramKeysByService.values
+                        .single()
+                        .size == 1,
+                )
+                check(completed.updateWindows.all { it.deletionAuthoritative })
+                check(completed.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected) {
+                    "updates=$updates expected=${expected.size} actual=${completed.updateWindows.size}"
+                }
+            }
+        }
+    }
+
     private fun verifyStoppedScheduleKeepsActualPfHistory() {
         NativeAribSiParser().use { parser ->
             val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also { it[13] = 0xf3 }
